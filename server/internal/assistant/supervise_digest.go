@@ -726,12 +726,33 @@ func (s *Service) digestEntryChecked(ctx context.Context, g superviseSignal, web
 	case sigParentCloseout:
 		return s.parentCloseoutDigestEntry(ctx, g, web)
 	case sigCardlessWait:
+		// P1-1: an unreadable acceptance book is not evidence of no card — restore and retry before any claim logic.
+		if s.cardlessDigestShouldRetry(g) {
+			return prompts.SuperviseEntry{}, false, true // acceptance book unreadable: restore and retry, never render on an unknown ledger
+		}
 		if valid, retry := s.completeCardlessClaim(ctx, g); !valid {
 			return prompts.SuperviseEntry{}, false, retry
 		}
 	}
 	e, ok := s.digestEntry(ctx, g, web)
 	return e, ok, false
+}
+
+// cardlessDigestShouldRetry reports that a cardless entry's delivery-time revalidation could not run because the
+// acceptance book could not be read. The signal is then restored for a later digest instead of being dropped or
+// rendered against an unknown ledger. Every other outcome (a card/worker now answers, or the claim still holds) is
+// left to the two-state digestEntry, which re-runs the same checks against a readable book.
+func (s *Service) cardlessDigestShouldRetry(g superviseSignal) bool {
+	t, ok := s.todoNow(g.Todo)
+	if !ok || t.Supervision == nil {
+		return false
+	}
+	v := t.Supervision
+	if v.state(t) != reviewPending || v.CardlessToldAt == nil {
+		return false // reviewed or handed back meanwhile: moot, not a transient retry
+	}
+	_, readable, _ := s.askCopyReadable(t.ID)
+	return !readable
 }
 
 // todoReadyDigestEntry builds the supervision entry for a sigTodoReady signal, returning retry=true on transient
@@ -953,8 +974,8 @@ func (s *Service) digestEntry(ctx context.Context, g superviseSignal, web string
 		// Re-run the conditions that made the signal valid against current data: a card or active worker can have
 		// appeared while the entry waited in a queued/batched digest, in which case the "no card" claim is stale and
 		// must not be rendered (#12648 semantic review).
-		if a, ok := s.askCopy(t.ID); ok && !acceptAskStale(&a, t) && a.AcceptedAt.IsZero() {
-			return prompts.SuperviseEntry{}, false // an owner answer now stands
+		if a, readable, ok := s.askCopyReadable(t.ID); !readable || ok && !acceptAskStale(&a, t) && a.AcceptedAt.IsZero() {
+			return prompts.SuperviseEntry{}, false // no safe conclusion about a missing owner card
 		}
 		// taskAgents, like taskAgentsIn, omits a machine whose session list cannot be read; a machine that went
 		// unreachable between the signal and delivery therefore still reads as stopped and the entry is delivered,
