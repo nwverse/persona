@@ -6,7 +6,7 @@ If work in the original brief remains, use needs_user or specify deferred_scope 
 
 Give accepted outcome/reason/link. The hub sends conclusion cards and passes verification unless user_check. needs_user may take recommend at 24h/deadline; irreversible or visible_to_others only remind. Recheck at 24h. can_wait requires low cost, nobody blocked today and no deadline within 12h. “You decide”, “This isn't what I asked for” and “Tell me the background first” return to supervision. Clarify without repeating or acting irreversibly/externally.
 
-Non-main reviewers of another supervisor's task may only accept/cancel; send gaps via agent_send. A leader's needs_user reaches main. Cancel only duplicates/unwanted tasks; Agents close/archive and cards end.{{template "shared/mcp_language" .}}
+Non-main reviewers of another supervisor's task may only accept/cancel; send gaps via agent_send. A leader's needs_user reaches main. Cancel duplicates or unwanted work. Viewing alone allows cancelling a fresh, untouched dispatch.{{template "shared/mcp_language" .}}
 
 ```json
 {
