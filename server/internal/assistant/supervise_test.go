@@ -451,7 +451,13 @@ func TestTaskPlanSuggestsIdleAgentAfterPreviousTodoClosed(t *testing.T) {
 		proto.Session{SessionID: "lead0001", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
 		proto.Session{SessionID: "other-machine", MachineID: "server", Cwd: agent.Cwd, Status: proto.StatusIdle})
 	for _, readonly := range []bool{false, true} {
-		res, err := s.toolTaskPlan(ctx, "lead0001", planArgs(readonly))
+		// A direction lead can now dispatch writable tasks without approval.
+		// Use the main conversation to exercise the writable waiting receipt.
+		caller := "conv1"
+		if readonly {
+			caller = "lead0001"
+		}
+		res, err := s.toolTaskPlan(ctx, caller, planArgs(readonly))
 		if err != nil {
 			t.Fatal(err)
 		}
