@@ -375,7 +375,9 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 	}
 	// Only what the owner really has to approve waits on a card: confirmed words, a request gate, and an ordinary
 	// conversation's writable work where the owner has not let such work start by itself.
-	needsOwner := policy.ConfirmOutbound || planOwnerStep(p.Tasks) != "" || slices.ContainsFunc(p.Tasks, func(task PlanTask) bool { return task.RequestGate != "" })
+	step := planOwnerStep(p.Tasks)
+	needsOwner := policy.ConfirmOutbound || step != "" ||
+		slices.ContainsFunc(p.Tasks, func(task PlanTask) bool { return task.RequestGate != "" })
 	var autoStartReasons []string
 	if !needsOwner && !orchestrates {
 		autoStartReasons = s.planAutoStartReasons(ctx, p.Tasks, granted)
@@ -430,7 +432,9 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 	fmt.Fprintf(&b, "Queued %d task(s) for dispatch without asking (plan %s):\n", len(started.Tasks), started.ID)
 	for i, t := range started.Tasks {
 		reason := "delegated by the direction lead"
-		if !orchestrates {
+		if orchestrates && !s.isLeader(ctx, sessionID) {
+			reason = "released by you as their supervisor"
+		} else if !orchestrates {
 			reason = autoStartReasons[i]
 		}
 		if t.Error != "" {
