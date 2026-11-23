@@ -2678,7 +2678,7 @@
   },
   {
     "name": "task_review",
-    "description": "accepted closes work after the delivery gate (default delivery_gate=merged: park verified open PRs; linked issues must close). user_check keeps the task and Agent open until owner Pass and routes feedback to that Agent. If opted in at Start, accepted done cleans up the idle tab unless user_check. Report closed/skipped/pending; never close the tab yourself. rework caps stalled/low-ROI churn at 2 rounds (external_input/substantive_new cap at 10 total); accept with a brief note instead of bouncing for low-ROI edge cases or style nitpicks. Replace stopped Agents via agent_start. Use parked with evidence for external waits and needs_user if only the owner can contact, approve, or trigger work.\n\nFor accepted (outcome=done), include each done_when criterion once in checks (met=true, nonblank evidence), even with user_check. outcome=cannot, cancelled and no-criteria tasks are unchanged. Other verdicts can omit checks and keep progress. Report each criterion met/not_met/dropped, then also_done. Judge the scoped brief over handovers or Agent claims.\n\nIf an outcome decision or your review leaves part of the original brief for later, use needs_user to ask, or include deferred_scope with user_check or an open linked follow_up_todo_id. Keep the remaining scope visible even when every done_when check passes.\n\nGive accepted outcome/reason/link. The hub sends conclusion cards and passes verification unless user_check. needs_user can default to recommend at 24h/deadline. Irreversible or visible_to_others only remind. Recheck at 24h. can_wait needs low cost, nobody blocked today and no deadline within 12h. “You decide”, “This isn't what I asked for” and “Tell me the background first” return to supervision. Clarify without repeating or acting irreversibly/externally.\n\nA non-main reviewer of another supervisor's task may only accept/cancel; send gaps via agent_send. A leader's needs_user reaches main too. Cancel only duplicates/unwanted tasks; their Agents close/archive and cards end.\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
+    "description": "accepted closes work after its delivery gate (default merged: park verified open PRs; linked issues must close). user_check keeps the task and Agent open until owner Pass and routes feedback back. Start opt-in cleans up the idle tab after accepted done unless user_check. Report closed/skipped/pending; never close the tab yourself. Cap stalled/low-ROI rework at 2 and all rework at 10. Accept minor issues with a note. Replace stopped Agents via agent_start. Park external waits with evidence. Use needs_user when only the owner can contact, approve or act.\n\nFor accepted done, include each done_when criterion once in checks (met=true, with evidence); other outcomes or no-criteria tasks keep existing rules. Other verdicts may omit checks and preserve progress. Report criteria met/not_met/dropped, then also_done. Judge the scoped brief over handovers or Agent claims.\n\nIf work in the original brief remains, use needs_user or specify deferred_scope with user_check or an open linked follow_up_todo_id, even if all checks pass.\n\nGive accepted outcome/reason/link. The hub sends conclusion cards and passes verification unless user_check. needs_user may take recommend at 24h/deadline; irreversible or visible_to_others only remind. Recheck at 24h. can_wait requires low cost, nobody blocked today and no deadline within 12h. “You decide”, “This isn't what I asked for” and “Tell me the background first” return to supervision. Clarify without repeating or acting irreversibly/externally.\n\nNon-main reviewers of another supervisor's task may only accept/cancel; send gaps via agent_send. A leader's needs_user reaches main. Cancel only duplicates/unwanted tasks; Agents close/archive and cards end.\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
     "input_schema": {
       "type": "object",
       "required": [
@@ -2688,7 +2688,7 @@
       "properties": {
         "todo_id": {
           "type": "string",
-          "description": "the task's todo id (todo_…), from the 督办 message or the context snapshot"
+          "description": "task ID (todo_…) from the supervision message or context"
         },
         "verdict": {
           "type": "string",
@@ -2721,18 +2721,18 @@
             "properties": {
               "criterion": {
                 "type": "string",
-                "description": "one done_when criterion (or what the task was for, when it had none)"
+                "description": "one done_when criterion, or the task's purpose if none"
               },
               "met": {
                 "type": "boolean"
               },
               "evidence": {
                 "type": "string",
-                "description": "what shows it is met (a link, a command's output), or what is missing"
+                "description": "evidence such as a link or command output, or the gap"
               }
             }
           },
-          "description": "each criterion (met or not) with evidence/gap; updates persisted state, evidence, time, and supervisor. Omitted entries keep progress"
+          "description": "criteria with evidence or gaps; records status, evidence, time and supervisor. Omitted entries keep progress"
         },
         "note": {
           "type": "string",
@@ -2769,7 +2769,7 @@
         },
         "recommend": {
           "type": "string",
-          "description": "needs_user (required): recommended option label (first in options); owner OK sends it to the agent"
+          "description": "needs_user: recommended first option label; owner OK sends it to the agent"
         },
         "why_owner": {
           "type": "string",
@@ -2803,7 +2803,7 @@
               }
             }
           },
-          "description": "needs_user (required): 2 to 4 options the user chooses from, the recommended one first"
+          "description": "needs_user: 2–4 options, recommendation first"
         },
         "cost_of_waiting": {
           "type": "string",
@@ -2827,7 +2827,7 @@
           "items": {
             "type": "string"
           },
-          "description": "accepted, optional: what was done beyond the task's brief (one line each); the task's page lists it after the criteria"
+          "description": "accepted: optional work beyond the brief (one line each), shown after the criteria"
         },
         "user_check": {
           "type": "boolean",
@@ -2836,15 +2836,15 @@
         "deferred_scope": {
           "type": "string",
           "maxLength": 600,
-          "description": "accepted: describe in the owner's language which work in the original brief is deferred or requires separate approval. The personal verification card shows the first 120 characters"
+          "description": "accepted: deferred work or separate approvals, in the owner's language. Personal verification shows the first 120 characters"
         },
         "follow_up_todo_id": {
           "type": "string",
-          "description": "With deferred_scope and without user_check, identify the open to-do that owns the remaining work. Its part_of must name this to-do, or its after must name this piece of the same request"
+          "description": "If deferred_scope without user_check: open to-do for the remainder. Its part_of or after must name this to-do"
         },
         "reversible": {
           "type": "boolean",
-          "description": "with deadline: whether taking recommend can be undone; false for delete/external send/spend/prod change (never auto-taken; required false for irreversible/visible_to_others)"
+          "description": "can recommend be undone? false for deletion, external send, spending, prod changes, irreversible or visible_to_others; never auto-take those"
         },
         "evidence": {
           "type": "object",
