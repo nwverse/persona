@@ -110,6 +110,8 @@ type Node struct {
 	networkDiagAt func() machineNetworkOptions
 	// fileReadDeps replaces file.read's filesystem operations in tests.
 	fileReadDeps *fileReadDependencies
+	// repoMirrors coordinates opt-in managed bare mirrors under ~/.persona/repos/ (repo_mirror.go).
+	repoMirrors repoMirrorManager
 
 	home         string
 	sessionScope *nodeSessionScope
@@ -1188,8 +1190,8 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if method == nodeproto.StopIfIdle && (!a.Retire || !a.StopCause.AllowsSupervisorResume()) {
 			return nil, refusal(notRetirable, "an automatic stop needs retire and an automatic stop cause", nil)
 		}
-		if method == nodeproto.StopIfIdle && a.CloseTerminal && a.StopCause != proto.StopTaskCompleted {
-			return nil, refusal(notRetirable, "only a completed task may close its terminal automatically", nil)
+		if method == nodeproto.StopIfIdle && a.CloseTerminal && a.StopCause != proto.StopTaskCompleted && a.StopCause != proto.StopIdle {
+			return nil, refusal(notRetirable, "automatic terminal close requires a completed task or idle stop", nil)
 		}
 		cause := proto.StopUser
 		if a.Retire && a.StopCause.AllowsSupervisorResume() {
