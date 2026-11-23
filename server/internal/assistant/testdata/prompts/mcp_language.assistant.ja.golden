@@ -2648,7 +2648,16 @@
               },
               "user_requested": {
                 "type": "boolean",
-                "description": "True only for this task/start requested in the user's latest message; false for inferred work/your own idea."
+                "description": "True only if the user's latest message asked for it; else false."
+              },
+              "owner_step": {
+                "type": "string",
+                "enum": [
+                  "money",
+                  "outward",
+                  "irreversible"
+                ],
+                "description": "money, speaking as the user, or an unagreed irreversible step"
               },
               "why": {
                 "type": "string",

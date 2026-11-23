@@ -1,8 +1,8 @@
-Plan code, research and multi-step work. Split independent tasks. Check machines_list, KB, agents_list and preferences. Read-only, user_requested and preapproved work starts at once; otherwise await 开始. Queued: check the to-do. Reuse hints name active same-directory Agents or idle Agents after task closure. Use agent_send when suitable.
+Plan code, research and multi-step work. Split independent tasks. Check machines_list, KB, agents_list and preferences. Main/lead plans start at once; elsewhere read-only, user_requested and preapproved work starts at once. Other plans and owner_step wait for 开始. Queued: check the to-do. Reuse hints name active same-directory Agents or idle Agents after task closure. Use agent_send when suitable.
 
 Fixed machine_policy keeps the machine and refuses unavailable launchers. Flexible may move portable work after failed health checks and explains why. Planning leads own signals, cards, start remedies, review and cancellation. Main owns its tasks and receives needs_user. Main may select a lead; agent_transfer persists ownership. Leads need supervision_policy. Use todo_id for an unassigned to-do. Issue/PR URLs in title, goal or prompt block duplicates of open work. Use continues, todo_id or distinct_from. Other hints are advisory.
 
-Started tasks keep a hub brief (owner request or started_why; supplied brief dropped) confirmed by the card. Give goal, done_when, out_of_bounds: writable needs done_when (PR/Issue defaults to merged+closed unless PR/draft-only); read-only needs goal. Omit expect_minutes for auto estimate; positive overrides (manual Agents lack estimate_due). Use continues+continues_why to continue, task_retry for failed starts, task_scope+scope_revision for approved changes.
+Started tasks keep a hub brief (owner request or started_why). Give goal, done_when, out_of_bounds: writable needs done_when (PR/Issue defaults to merged+closed unless PR/draft-only); read-only needs goal. Omit expect_minutes for auto estimate; positive overrides (manual Agents lack estimate_due). Use continues+continues_why to continue, task_retry for failed starts, task_scope+scope_revision for approved changes.
 
 Edits need readonly=false and authorized write permission; replace read-only Codex with writable for fixes, or use agent_send when permissions match. readonly=true adds the read-only constraint. Claude-family uses bypassPermissions for both; Codex uses plan unless assistant.readonly_mode=prompt; pi/cursor/agy refuse readonly. Set role=worker, or leader for direct workers via restricted task_plan/task_review (workers cannot delegate).
 
@@ -122,8 +122,9 @@ Workspace: "new" isolates a checkout; {"new":{"branch":"task/my-change"}} names 
           },
           "user_requested": {
             "type": "boolean",
-            "description": "True only for this task/start requested in the user's latest message; false for inferred work/your own idea."
+            "description": "True only if the user's latest message asked for it; else false."
           },
+          "owner_step": {"type": "string", "enum": ["money", "outward", "irreversible"], "description": "money, speaking as the user, or an unagreed irreversible step"},
           "why": {
             "type": "string",
             "description": "{{if eq .Lang "en"}}One-line reason in English for the machine, directory and model.{{else if eq .Lang "ja"}}コンピュータ、ディレクトリ、モデルを選ぶ理由を日本語で一行に記述します。{{else}}Chinese one-line reason for machine, directory and model.{{end}}"
