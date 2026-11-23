@@ -98,7 +98,7 @@ Non-main reviewers of another supervisor's task may only accept/cancel; send gap
     },
     "can_wait": {
       "type": "boolean",
-      "description": "needs_user, optional: defer to next daily briefing (no deadline <12h, low cost_of_waiting); no push/card, listed in Needs you. Ignored for irreversible/visible_to_others, deadline <12h, reversible=false, or no briefing with facts due within 24h and >=12h before deadline; default false"
+      "description": "needs_user: defer to briefing without push/card; remains in Needs you. Requires low cost, reversible action, and a briefing within 24h and >=12h before the deadline. Excludes irreversible/visible_to_others. Default false"
     },
     "deadline": {
       "type": "string",
@@ -157,7 +157,7 @@ Non-main reviewers of another supervisor's task may only accept/cancel; send gap
             "request": {"type": "string", "maxLength": 600},
             "status": {"type": "string", "enum": ["sent"]}
           },
-          "description": "Sent request, required for person_reply and merge_review"
+          "description": "Sent request for person_reply and merge_review (required)"
         },
         "ready": {"type": "boolean", "enum": [true], "description": "merge_review only. The PR/MR is ready for the reviewer"},
         "reply": {
@@ -173,7 +173,7 @@ Non-main reviewers of another supervisor's task may only accept/cancel; send gap
             "thread_id": {"type": "string", "description": "provider topic ID, not root-message ID"},
             "request_message_id": {"type": "string"}
           },
-          "description": "person_reply: exact IDs from a configured lark-cli reader, never names. contact.url must be the sent request's matching topic AppLink. A verified reply asks the current supervisor to review, not direct Agent delivery"
+          "description": "person_reply: exact configured lark-cli IDs, never names. contact.url must match the sent topic AppLink. Verified replies go to supervisor review"
         }
       },
       "description": "Required for parked. Inspect the source. recorded_by is output only. Missing legacy evidence is unverified"
