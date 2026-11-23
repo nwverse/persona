@@ -192,7 +192,7 @@ func reuseHintText(kind string, hints []reuseHint) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "\n\nAn Agent is already active on related work in this directory. Before starting a new one, check whether the owner's request can go to it (the id is exact, copy it):\n")
 	for _, h := range hints {
-		fmt.Fprintf(&b, "- to-do %s (%q): agent_send machine=%s session_id=%s", h.todoID, clip(oneLine(h.todoTitle), 40), h.machineID, short(h.sessionID))
+		fmt.Fprintf(&b, "- to-do %s (%q): agent_send machine=%s session_id=%s", h.todoID, clip(oneLine(h.todoTitle), 40), h.machineID, h.sessionID)
 		switch kind {
 		case "task_plan":
 			b.WriteString("; once that to-do is closed and its Agent released, task_plan with its todo_id and continues reuses the to-do")

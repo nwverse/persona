@@ -446,6 +446,14 @@ func TestTaskPlanSuggestsIdleAgentAfterPreviousTodoClosed(t *testing.T) {
 		proto.Session{SessionID: "other-checkout", Cwd: "/code/app-feature", Worktree: "/code/app-feature", Status: proto.StatusIdle},
 		proto.Session{SessionID: "same-worktree", Cwd: "/code/app/test", Worktree: "/code/app", Status: proto.StatusIdle})
 	onBoxTask(t, s, "assigned-session", "conv1", false)
+	open, err := s.createTodo(ctx, "Check yesterday's imports", "", "lead0001", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const openSession = "open-linked-agent-full-id"
+	if err := s.linkTodoAgent(ctx, open.ID, "box", openSession, open.Title, agent.Cwd, "claude"); err != nil {
+		t.Fatal(err)
+	}
 	f.setSessions("server",
 		proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
 		proto.Session{SessionID: "lead0001", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
@@ -472,6 +480,11 @@ func TestTaskPlanSuggestsIdleAgentAfterPreviousTodoClosed(t *testing.T) {
 			}
 		}
 		if want := "nothing has started"; readonly {
+			for _, hint := range []string{"An Agent is already active on related work", open.ID, "machine=box session_id=" + openSession} {
+				if !strings.Contains(res, hint) {
+					t.Errorf("missing open to-do reuse hint %q in %s", hint, res)
+				}
+			}
 			if !strings.Contains(res, "Queued 1 task") {
 				t.Errorf("read-only dispatch changed: %s", res)
 			}
