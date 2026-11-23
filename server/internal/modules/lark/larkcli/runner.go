@@ -204,14 +204,6 @@ func (r *Runner) ThreadRoot(ctx context.Context, message Message) (Message, erro
 	return Message{}, nil
 }
 
-// ConfigInfo is the public, non-secret part of one lark-cli profile. The CLI
-// has emitted both JSON and key/value output across its releases, so callers
-// should use AppID and ignore the original presentation.
-type ConfigInfo struct {
-	AppID string
-	Brand string
-}
-
 // ConfigShow reads the selected profile's app binding. It never returns the
 // app secret or any other credential material.
 func (r *Runner) ConfigShow(ctx context.Context) (ConfigInfo, error) {
