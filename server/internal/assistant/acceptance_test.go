@@ -152,6 +152,7 @@ func TestAcceptanceReminderNextMorning(t *testing.T) {
 	s.accept.mu.Unlock()
 	now := time.Now().In(loc)
 	morning := time.Date(now.Year(), now.Month(), now.Day(), 10, 0, 0, 0, loc)
+	waitReportQueue(t, s) // report cards go out on their own timer: count only after them (#14138)
 	n := len(posts())
 	s.remindAcceptance(morning)
 	s.remindAcceptance(morning.Add(time.Hour))
@@ -192,6 +193,7 @@ func TestUnacceptedInTheMorningBriefing(t *testing.T) {
 	s.accept.asks[todo.ID].AskedAt = time.Now().Add(-30 * time.Hour)
 	s.accept.mu.Unlock()
 	now := time.Now().In(loc)
+	waitReportQueue(t, s) // report cards go out on their own timer: count only after them (#14138)
 	n := len(posts())
 	s.remindAcceptance(time.Date(now.Year(), now.Month(), now.Day(), 8, 20, 0, 0, loc))
 	if len(posts()) != n {
@@ -333,6 +335,7 @@ func TestAcceptanceAskEndedElsewhere(t *testing.T) {
 			s.accept.asks[id].AskedAt = time.Now().Add(-30 * time.Hour)
 			s.accept.mu.Unlock()
 			now := time.Now().In(s.location(ctx))
+			waitReportQueue(t, s) // report cards go out on their own timer: count only after them (#14138)
 			n := len(posts())
 			s.remindAcceptance(time.Date(now.Year(), now.Month(), now.Day(), 10, 0, 0, 0, s.location(ctx)))
 			got := posts()[n:]
@@ -541,6 +544,7 @@ func TestAcceptanceReopenRound(t *testing.T) {
 			s.accept.asks[id].AskedAt = time.Now().Add(-30 * time.Hour)
 			s.accept.mu.Unlock()
 			now := time.Now().In(s.location(ctx))
+			waitReportQueue(t, s) // report cards go out on their own timer: count only after them (#14138)
 			n := len(posts())
 			s.remindAcceptance(time.Date(now.Year(), now.Month(), now.Day(), 10, 0, 0, 0, s.location(ctx)))
 			if got := posts()[n:]; len(got) != 0 || askOf(s, id) != nil {
