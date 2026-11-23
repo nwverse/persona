@@ -7,6 +7,12 @@ permission-card waiting message separate from a pending delivery outcome;
 reusing `pending` silently replaced the approval instructions with a delivery
 badge. Exercise the pending card and the outcome badge independently.
 
+## Closed-task links keep native navigation and the app base (#6819)
+
+Build closed-task banner links with the router's `href` and handle clicks with `onLinkClick`. Plain clicks stay
+in-app, modified clicks retain native navigation, and native destinations retain the reverse-proxy base path.
+Test the rendered anchor and its click behavior at both the root and a nested base path, not only the router helper.
+
 ## A folded launcher must retain its identity (#10249)
 
 When replacing a launcher rail, do not promote the current launcher's models into a separate Recommended group or
