@@ -785,6 +785,90 @@ Not orphaned: a done to-do; one with no Agent yet (not started, or its start fai
 
 The assistant's snapshot says it on the task's line, and a supervised task's supervisor gets the `orphaned` signal once (`docs/assistant/unified-entry.md`, "Supervision": the supervisor loop's signals). Clients that do not know the field show the to-do as before; showing it on the task card and row is each client's own work: the web (`docs/web/web.md`), Android (`docs/android/android.md`, "Closeout, decisions and tasks nobody works on") and the iOS app (`OrphanedLine`, `docs/apple/ios.md` "Closeout, orphaned tasks and answerable decisions (#3612, #3618, #3804)") do.
 
+## Outward follow-up promises
+
+For people who ask Persona to reply on their behalf, a promise to return with an
+update is work to follow up, not an external dependency to park (#9754).
+
+- Successful bot topic answers, source-group reports, task-topic updates, and
+  Inbox source replies record recognized promises. Inbox replies include GitHub
+  connector comments, confirmed drafts, and confirmed handoff replies. The
+  associated open to-do gets the exact sent wording, original topic link, and
+  deadline in its notes. A promise with no open task gets a supervised follow-up
+  to-do. The ledger is an assistant-owned Postgres setting, not a JSON file.
+- Detection is deterministic and deliberately narrow: common first-person English
+  promises to share results later, and literal Chinese follow-up phrases used in
+  sent messages. Quoted lines, fenced examples, and ordinary result messages do
+  not introduce a promise. There is no extra model call or model-specific behavior.
+  Other send tools can explicitly record their actual receipt through
+  `todo_update.outward_reply`: original HTTPS topic, sent-message permalink,
+  exact text, and provider send time. Optional `promise` handles other wording;
+  `due_at` states an exact deadline. This records an already-sent message and never
+  sends one. An explicit receipt is the sender's attestation, not independent
+  verification by the provider. Its sent-message permalink must resolve to the
+  same topic: a GitHub issue/PR, a Feishu/Lark thread, or a generic HTTPS URL
+  differing only in its fragment. Unrecognized permalink relationships are
+  rejected rather than guessed. An uncertain send is not such a receipt.
+- The default deadline is 24 hours after successful sending. Recognized message
+  times are RFC3339 timestamps, numeric English/Chinese minute/hour/day durations,
+  and today/tomorrow with `HH:MM` in the owner's time zone. An explicit receipt's
+  `due_at` wins. Unsupported natural-language dates use the default; the sender
+  can supply their resolved deadline explicitly.
+- A later **successfully sent** update in the same topic fulfills earlier
+  promises there only when its preparation time is strictly after the promise's
+  successful send, including after a manager restart. An update prepared at or
+  before that send cannot fulfill the promise just because delivery finishes
+  later. An unknown preparation time cannot prove eligibility. Explicit provider
+  receipts retain their provided send time for this ordering.
+  A retry of the same delivery, an incoming reply, another topic, or a
+  failed/unconfirmed send does not.
+  Automatic bot status or delivery-error notes never create or fulfill promises;
+  a missing-pieces warning is not a successfully delivered answer. Real bot
+  answers, including their plain-text fallback, keep their normal receipt path.
+  GitHub comment fragments do not change the topic. A task's separate Lark work
+  topic is never substituted for its actual outward source. Newly captured
+  Feishu source requests retain their original thread id. Migrated Inbox chat
+  replies and old source reports resolve a native source chat/message with one
+  readback, bounded to two seconds. Only that exact, non-deleted source message
+  in that chat can supply the shared bot thread identity; a forwarded inner
+  message cannot. Their internal item/task URL remains the display link.
+  Unreadable or opaque sources keep an exact source-message identity (shared
+  with a report to that message), with secondary legacy accounts isolated.
+  Unthreaded legacy chats without a message anchor use their account-scoped
+  `migratedThread`, not the transient Inbox item ID. A topic without an anchor
+  stays item-scoped rather than conflating all topics in a group. No name-based
+  mapping or extra retry is attempted; unavailable source identity cannot prove
+  cross-topic fulfillment. A sender can record a verified topic explicitly.
+- At expiry the task's existing supervisor gets a source-linked blocked-work
+  signal. After another 24 hours, the task enters the existing Needs you decision
+  flow, with options to prepare an update for approval or keep waiting. Nothing is
+  sent externally by either deadline. Fulfillment updates the task's readable
+  record, retires its matching owner decision, restores the prior supervision
+  state, and invalidates queued reminders. Unrelated decisions stay in place.
+- Automatic completion and supervisor acceptance cannot retire an outstanding
+  sent promise or a follow-up waiting for source readback. Explicit owner completion/cancellation remains authoritative;
+  fulfillment never means that all the original task's work is accepted.
+
+Delivery and recording are separate. Source validation and local duplicate checks
+precede a relevant send's intent; a failed intent write prevents the provider
+attempt. A locally repeated reply neither prepares nor confirms another receipt.
+Only provider readback of that exact send is an older delivery; a fresh provider
+delivery keeps its actual send time. Confirmed-delivery bookkeeping is retried
+without sending again, retaining its original timestamp and deadline until the
+receipt, task notes, supervision, and task association are durable. After a
+restart, a provider's `Already` readback never fulfills another promise, whether
+its intent was saved earlier or first created by that call. Without a known
+delivery timestamp, intent time is only a conservative recording bound, not
+evidence that a fresh update was sent. A definitive refusal clears the intent
+for that attempt. A send that might have landed stays unresolved. Without a
+saved receipt for that send, after 24 hours it becomes a
+source-readback task and supervisor signal. This is not another outbox and never
+blindly retries a potentially delivered message.
+
+The existing supervisor watch checks these deadlines (normally every 30 seconds);
+there is no user-created recurring patrol or extra scheduling setup. These
+obligations are the opposite direction from #9601's named-person reply waits.
+
 ## Decision records
 
 A standing authorization answer records an Agent decision naming the grant, original user words and source. It is
@@ -928,9 +1012,10 @@ When recovery needs the owner’s terminal Resume, give that instruction in the 
 
 - **The field**: `task_review` with `needs_user` takes an optional `can_wait: true`, set by the supervisor when nothing is due within 12 hours and waiting costs little. `cost_of_waiting` stays the sentence the owner reads; `can_wait` is a boolean beside it (as `user_check` and `reversible` are) because the hub only has to know push now or not, and a sentence cannot be tested. Absent or `false`: pushed as before. On any other verdict it is refused.
 - **Held**: a decision that can wait gets no `decide` push and no Lark card when it is raised. It is the to-do's `ask` at once, so Needs you in the apps and the board show it, with its options and fixed answers as any decision; its `ask` says `for_briefing: true` while nothing was pushed for it. The ask is kept with `for_briefing` and `no_card` in `assistant.acceptance`; a hold that cannot be written is not kept in memory only, the decision is pushed at once.
-- **Always pushed**: `can_wait` is ignored, and `task_review`'s answer says why, when `why_owner` is `irreversible` or `visible_to_others`, when the review's own deadline says `reversible: false`, when the deadline is less than 12 hours away, and when no briefing comes in time. In time means: the next run of an enabled daily routine with `facts` (the routines "Questions that can wait" count on, `docs/extensions/bots.md`) is within 24 hours and at least 12 hours before the decision's deadline. The deadline is counted from when the decision is raised, as for any decision, so with the default of 24 hours a decision is held when a briefing is due within 12 hours; a review that can wait longer gives a longer `deadline`.
+- **Always pushed**: `can_wait` is ignored, and `task_review`'s answer says why, when `why_owner` is `irreversible` or `visible_to_others`, when the review's own deadline says `reversible: false`, when the deadline is less than 12 hours away, and when a briefing is on but none comes in time. In time means: the next run of an enabled daily routine with `facts` (the routines "Questions that can wait" count on, `docs/extensions/bots.md`) is within 24 hours and at least 12 hours before the decision's deadline. The deadline is counted from when the decision is raised, as for any decision, so with the default of 24 hours a decision is held when a briefing is due within 12 hours; a review that can wait longer gives a longer `deadline`.
 - **In the briefing**: a run of a routine with `facts` lists it under "To verify" with its recommendation and **Take the recommendation**, where every open decision already is (`docs/extensions/bots.md`, "Morning and evening briefings"). The hold ends (`for_briefing` cleared, for the round the run listed) once that briefing reached the owner: the run ended normally and its finished push with the counts was sent (the run's `brief` item lists every row), or its Lark card went out with the decision's row on it. A run that was only sent, failed, or whose card had no room for the row does not end it. A decision a briefing brought to the owner stays card-less: the briefing and the to-do are where it is answered.
-- **Never lost**: a held decision is pushed after all as soon as one of three things is true: no such routine is on any more, 24 hours passed since it was raised, or its deadline is 11 hours away (an hour after the latest briefing it could count on, so the owner has at least 11 hours to answer before a default is taken). Checked once a minute with the deadlines. The hold ends when the hub took the push; a push it did not take is tried again a minute later. The decision's Lark card is then due as when a decision is raised: posted on the next tick of the card retry (within 10 minutes), and tried again for 45 minutes from the push. One the owner hid in the apps (Don't handle) is not pushed.
+- **No briefing on at all** (11-23): a decision that can wait is held all the same and never pushed, not when it is raised and not later. Needs you is where the owner answers it, and a reversible default is taken at its deadline as any other's. The owner chose no briefings; that is no reason to ring their phone for what the supervisor said can wait. `task_review`'s answer says it stays in Needs you. A held decision whose briefing is switched off later stays held the same way.
+- **Never lost**: while a briefing is on, a held decision is pushed after all as soon as 24 hours passed since it was raised or its deadline is 11 hours away (an hour after the latest briefing it could count on, so the owner has at least 11 hours to answer before a default is taken). Checked once a minute with the deadlines. The hold ends when the hub took the push; a push it did not take is tried again a minute later. The decision's Lark card is then due as when a decision is raised: posted on the next tick of the card retry (within 10 minutes), and tried again for 45 minutes from the push. One the owner hid in the apps (Don't handle) is not pushed.
 - **A leader's or the background supervisor's held decision** is not sent to the main conversation when it is raised (`escalated`, `docs/assistant/unified-entry.md` "Leader conversations", "Background supervisor"): nothing went to the owner, and the main conversation is not woken for what can wait. It is sent when the decision is pushed after all; one a briefing brought to the owner is not sent at all. The held decision keeps who raised it (`raised_by` in `assistant.accept`, cleared with the hold), because a background supervisor's task names the main conversation in its ledger; one held by a manager from before that is sent when its task is a leader's.
 - **Unchanged**: the 24-hour default of a reversible decision, a deadline the review gives, the `recheck` after 24 hours, `undecidable` and `owner_cannot_answer`. The owner can answer a held decision at any time from Needs you.
 - **The supervisor** is told that nothing went out and not to ask the owner itself; when `can_wait` was ignored it is told why and the answer goes on as for any decision.

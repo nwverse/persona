@@ -212,7 +212,33 @@ func (f feishuSink) recalled(ctx context.Context, m channel.Folded) {
 // still turns the progress card into that line — or, when that card was refused or the run gave it back on a held
 // wait, posts it as a card of its own under a key (so a retry lands once) — so the chat never stays on "Working" and
 // is never left silent.
-func (f feishuSink) answer(ctx context.Context, r *channel.Run, answer, note string, took time.Duration, final, quiet bool, end channel.End) (answerErr error) {
+func (f feishuSink) answer(ctx context.Context, r *channel.Run, answer, note string, took time.Duration, final, quiet bool, end channel.End) error {
+	out := f.s.outboundRunReply(ctx, r, answer)
+	if quiet {
+		out = outboundReply{}
+	}
+	prepared, err := f.s.prepareOutbound(ctx, out, time.Now())
+	if err != nil {
+		return err
+	}
+	delivery := answerDelivery{allRefused: true}
+	err = f.answerDelivery(ctx, r, answer, note, took, final, quiet, end, &delivery, f.s.outboundTracksTopic(out))
+	if err == nil && delivery.complete {
+		if receiptErr := f.s.finishOutbound(ctx, out, time.Now()); receiptErr != nil {
+			f.s.logf("bot reply delivered; commitment receipt not saved: %v", receiptErr)
+		}
+	} else if delivery.allRefused {
+		f.s.rejectOutbound(ctx, out, prepared)
+	}
+	return err
+}
+
+type answerDelivery struct {
+	complete   bool
+	allRefused bool
+}
+
+func (f feishuSink) answerDelivery(ctx context.Context, r *channel.Run, answer, note string, took time.Duration, final, quiet bool, end channel.End, delivery *answerDelivery, strictTopic bool) (answerErr error) {
 	ctx = feishuSendAs(ctx, "answer", r.MachineID, r.SessionID)
 	s := f.s
 	l := s.botLang(ctx)
@@ -283,6 +309,9 @@ func (f feishuSink) answer(ctx context.Context, r *channel.Run, answer, note str
 	}
 	// r is a copy of the run (channels_answer.go): its Ext is read without the lock.
 	to := runTo(r.Ext)
+	if strictTopic {
+		to.NoDetour = true
+	}
 	var missing []int // the pieces that did not get out (1-based): said at the end, not sent again
 	defer func() {
 		if len(missing) > 0 {
@@ -360,8 +389,10 @@ func (f feishuSink) answer(ctx context.Context, r *channel.Run, answer, note str
 					s.logf("bots: fold the progress card: %v", ferr)
 				}
 			} else if unreachable(err) {
-				return err // nothing went out: the whole answer is tried again later, under the same key
+				delivery.allRefused = false
+				return err // nothing is confirmed: the whole answer is tried again later, under the same key
 			} else {
+				delivery.allRefused = delivery.allRefused && outboundDefinitelyRejected(err)
 				s.logf("bots: answer as a new card: %v; writing it into the progress card", err)
 				mid = ""
 			}
@@ -370,6 +401,7 @@ func (f feishuSink) answer(ctx context.Context, r *channel.Run, answer, note str
 			if err = s.botUpdateAnswerCard(ctx, card, c); err == nil {
 				mid = card
 			} else {
+				delivery.allRefused = delivery.allRefused && outboundDefinitelyRejected(err)
 				s.logf("bots: answer into the progress card: %v; sending it", err)
 			}
 		}
@@ -382,6 +414,7 @@ func (f feishuSink) answer(ctx context.Context, r *channel.Run, answer, note str
 			}
 			mid, err = s.botPostTo(ctx, to, r.ReplyTo, c, piece, key)
 		}
+		delivery.allRefused = delivery.allRefused && outboundDefinitelyRejected(err)
 		if err != nil {
 			if i == 0 && unreachable(err) {
 				return err // nothing went out: the whole answer is tried again later
@@ -397,6 +430,7 @@ func (f feishuSink) answer(ctx context.Context, r *channel.Run, answer, note str
 			s.rememberBotThread(mid, botTargetOf(r), r.Label)
 		}
 	}
+	delivery.complete = !quiet && len(missing) == 0
 	if !final {
 		return nil
 	}
