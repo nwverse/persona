@@ -37,6 +37,7 @@ inbox_folders
 inbox_move
 inbox_post
 message_send
+inbox_replay
 kb_search
 kb_list
 kb_get
