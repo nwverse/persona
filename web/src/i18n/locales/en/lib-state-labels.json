@@ -1,7 +1,7 @@
 {
   "needs_you": "Needs you",
   "working": "Working",
-  "unread": "Unread",
+  "unread": "New reply",
   "idle": "Seen",
   "offline": "Not running",
   "unknown": "Unknown",
@@ -9,6 +9,7 @@
   "bg_waiting": "Waiting in the background",
   "awaits_reply": "Awaiting your reply",
   "just_finished": "Just finished",
+  "task_waiting": "Waiting",
   "done": "Done",
   "interrupted": "Interrupted",
   "follow_up": "Follow-up",

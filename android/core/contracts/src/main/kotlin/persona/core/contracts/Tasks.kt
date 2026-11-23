@@ -383,6 +383,7 @@ data class TaskReview(
     val round: Int = 0,
     val checks: List<ReviewCheck> = emptyList(),
     val note: String? = null,
+    val by: String? = null,
 )
 
 /**
@@ -402,6 +403,8 @@ data class Supervision(
     @WireTime @SerialName("updated_at") val updatedAt: String? = null,
     /** When the task entered `pending_review`; null in every other state, and from an older hub. */
     @WireTime @SerialName("pending_since") val pendingSince: String? = null,
+    /** A confirmed supervisor review or Agent send; automatic ledger updates do not reset this clock. */
+    @WireTime @SerialName("followed_up_at") val followedUpAt: String? = null,
     /** The agent's explicit report; missing counts never imply a percentage. */
     val progress: TaskProgress? = null,
 )

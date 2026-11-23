@@ -141,8 +141,8 @@ describe("its words and color", () => {
   });
 
   it("the tray's status column says the same, Waiting on you in attention", () => {
-    expect([agentRowLabel("waiting", "owner"), agentRowTone("waiting", "owner")]).toEqual(["等你", "text-attention"]);
-    expect([agentRowLabel("waiting", "delivery"), agentRowTone("waiting", "delivery")]).toEqual(["等合入 / 部署", "text-ink-2"]);
+    expect([agentRowLabel("waiting", undefined, "owner"), agentRowTone("waiting", "owner")]).toEqual(["等你", "text-attention"]);
+    expect([agentRowLabel("waiting", undefined, "delivery"), agentRowTone("waiting", "delivery")]).toEqual(["等合入 / 部署", "text-ink-2"]);
     expect([agentRowLabel("waiting"), agentRowTone("waiting")]).toEqual(["暂停中（不需要你）", "text-ink-2"]);
     expect(agentRowTone("needs_you")).toBe("text-attention");
   });

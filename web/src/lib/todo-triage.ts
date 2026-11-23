@@ -5,6 +5,7 @@
 import { acceptanceStands, decisionDismissed, latestReview, reviewState } from "./supervision";
 import { heldDelivery, isCancelled, openAsk, todoDueBy, todoStatus, waitsForOwner, type PRFacts, type SessionLookup, type Todo, type TodoStatus } from "./todos";
 import { TODO_LIST_SECTIONS, TODO_REASONS } from "./todo-view-wire";
+import { taskExecution } from "./task-execution";
 
 /** Where a to-do shows: merge waits join explicit holds on the web (#9325); cancelled stays apart from Done (#5732). */
 export type TriageSection = "waiting" | "working" | "parked" | "just_done" | "other" | "shelved" | "done" | "cancelled";
@@ -192,14 +193,16 @@ export function triage(todo: Todo, lookup: SessionLookup | undefined, now: numbe
   // a parked hold is its supervisor's reading of the latest turn: an agent session left unread does not hide its PR
   // accepted or delivered work keeps its finished semantics whatever its PR facts say (#7614, #5732)
   const settled = !concern && (acceptanceStands(todo) || todo.delivery?.state === "live");
+  if (!todo.done_at && reviewState(todo) === "parked" && taskExecution(todo, lookup ?? (() => undefined)).running) return at("working", "agent_running");
   if (!settled && !(finished && (!seen(last) || acceptanceRequired) && review !== "parked") && waitingForMerge(todo, lookup, now)) {
     // Only work with no acceptance still required becomes an external merge wait.
     return at("parked", "pr_open");
   }
+  // A generic external waiting label is not execution and must not hide a supervisor's explicit hold.
+  if (!todo.done_at && review === "parked") return at("parked", "parked");
   if (status === "working" || status === "waiting") return at("working", "agent_running");
   if (todo.done_at) return at(todo.kind === "concern" && fresh(ms(todo.done_at)) ? "just_done" : "done", "closed");
   // A fallback date is not a state transition: keep overdue waits visible until the hub actually wakes them.
-  if (review === "parked") return at("parked", "parked");
   if (!concern && acceptanceStands(todo)) return at("done", "accepted");
   // Live is delivery, not acceptance: an unreviewed live task stays open and awaiting review, however old or seen (#5732).
   if (!concern && todo.delivery?.state === "live") return at("just_done", "finished_unseen");
