@@ -306,7 +306,9 @@ func (s *Service) digestTo(ctx context.Context, cfg Settings, g superviseSignal)
 	}
 	if t, ok := s.todoNow(g.Todo); ok && t.Supervision != nil {
 		sup := t.Supervision.Supervisor
-		if sup != cfg.Main && slices.Contains(cfg.Leaders, sup) && !s.legacyLeaderPlanSupervision(ctx, t) {
+		// A card-less review goes back to the leader who still owns it, including legacy review rounds.
+		if sup != cfg.Main && slices.Contains(cfg.Leaders, sup) &&
+			(g.Kind == sigCardlessWait || !s.legacyLeaderPlanSupervision(ctx, t)) {
 			if t.Supervision.state(t) == reviewNeedsUser {
 				return cfg.Main
 			}
