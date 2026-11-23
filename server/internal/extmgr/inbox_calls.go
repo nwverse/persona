@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -161,7 +162,7 @@ func (h *Manager) inboxAppCall(ctx context.Context, p assistantwire.AppCall) (js
 				return nil, true, errors.New("this source does not support the selected sender identity")
 			}
 			sent.Already, err = h.sendInboxOnce(ctx, a.SendID, a.Source, func(ctx context.Context) error {
-				return in.Reply(connector.WithSendIdentity(ctx, a.SenderIdentity), a.Reply)
+				return in.Reply(connectorwire.WithSendIdentity(ctx, a.SenderIdentity), a.Reply)
 			})
 			out = sent
 		}

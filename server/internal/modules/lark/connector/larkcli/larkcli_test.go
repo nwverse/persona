@@ -523,8 +523,8 @@ func TestInboxReplyHonorsExplicitSender(t *testing.T) {
 	logPath := filepath.Join(t.TempDir(), "args.log")
 	t.Setenv("LARKCLI_FAKE_LOG", logPath)
 	c := inboxTestConnector(t, "inbox")
-	ctx := connector.WithSendIdentity(context.Background(), "user")
-	if err := c.Reply(ctx, connector.InboxReply{Thread: "larkcli:chat:oc_example_group", Text: "Explicit owner message"}); err != nil {
+	ctx := connectorwire.WithSendIdentity(context.Background(), "user")
+	if err := c.Reply(ctx, connectorwire.InboxReply{Thread: "larkcli:chat:oc_example_group", Text: "Explicit owner message"}); err != nil {
 		t.Fatal(err)
 	}
 	raw, _ := os.ReadFile(logPath)

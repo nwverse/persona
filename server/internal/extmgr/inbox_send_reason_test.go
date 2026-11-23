@@ -98,7 +98,7 @@ func TestInboxSenderOverrideCrossesAppBoundary(t *testing.T) {
 			argsPath := filepath.Join(t.TempDir(), "args")
 			bin, runs := fakeLarkCLI(t, "printf '%s\\n' \"$*\" > '"+argsPath+"'\nprintf '{\"code\":0,\"data\":{}}\\n'")
 			h, _ := sendTestManager(t, bin, 5*time.Second)
-			raw, _ := json.Marshal(map[string]any{"source": larkconn.ID, "sender_identity": identity, "send_id": "selected-sender",
+			raw, _ := json.Marshal(map[string]any{"source": cliwire.ConnectorID, "sender_identity": identity, "send_id": "selected-sender",
 				"reply": connector.InboxReply{Thread: "larkcli:chat:oc_example_chat", Text: "Example reply."}})
 			_, _, err := h.AppCall(context.Background(), assistantwire.AppCall{AppID: assistantwire.AppInbox, Method: assistantwire.InboxReply, Params: raw})
 			if err != nil {
