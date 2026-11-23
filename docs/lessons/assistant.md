@@ -1021,3 +1021,8 @@ synthetic placeholder only when the conversation resumes. Keep the latest verifi
 recovery claim, and check that input when the node lists the conversation again. Read the current transcript,
 since indexed history can predate the echo that identifies the app input. A guarded send that finds the same
 transcript but no process leaves a retry notice. A Stop or later owner input makes the earlier attempt obsolete.
+
+## Tool discovery can invalidate an entire warm conversation (#13719)
+
+Adding an always-loaded tool to the top-level list can invalidate a warm Claude conversation prefix. Test
+the full ordered list before and after discovery and reconnection, including a different upstream order.
