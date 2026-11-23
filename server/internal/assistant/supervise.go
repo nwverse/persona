@@ -134,6 +134,9 @@ type TaskReview struct {
 	// UserCheck: an accepted review that still wants the owner to look themselves (task_review user_check): its
 	// "Please verify" waits for them instead of being passed by the supervisor (acceptance_supervisor.go, #3240).
 	UserCheck bool `json:"user_check,omitempty"`
+	// DeferredScope and FollowUpTodoID record what an accepted review handed back or assigned separately.
+	DeferredScope  string `json:"deferred_scope,omitempty"`
+	FollowUpTodoID string `json:"follow_up_todo_id,omitempty"`
 	// A needs_user review's decision (#3804, decision.go): why only the owner can decide, what is to be decided, the
 	// option recommended, the options (the recommended first) and what waiting costs.
 	WhyOwner      string           `json:"why_owner,omitempty"`
@@ -503,15 +506,19 @@ type taskReviewClose struct {
 // updateSupervisionWithClose validates on a private ledger, then commits it with a terminal review's closure before
 // the caller records any review effects. A late activity refusal therefore leaves no review on the open task.
 func (s *Service) updateSupervisionWithClose(ctx context.Context, id string, change func(*Supervision) bool, closing *taskReviewClose) (Supervision, bool, error) {
+	return s.updateSupervisionWithCloseGuarded(ctx, id, nil, change, closing)
+}
+
+func (s *Service) updateSupervisionWithCloseGuarded(ctx context.Context, id string, guard func(Todo) bool, change func(*Supervision) bool, closing *taskReviewClose) (Supervision, bool, error) {
 	if closing == nil {
-		return s.updateSupervision(ctx, id, change)
+		return s.updateSupervisionGuarded(ctx, id, guard, change)
 	}
 	s.loadSeen(ctx)
 	_ = s.loadTaskActivity(ctx)
 	// Match guarded supervision writes: the to-do writer must be acquired before the ledger writer.
 	s.todos.writing.Lock()
 	s.supervise.writeMu.Lock()
-	v, changed, err := s.updateSupervisionGuardedLockedAt(ctx, id, time.Now().UTC(), nil, change, closing)
+	v, changed, err := s.updateSupervisionGuardedLockedAt(ctx, id, time.Now().UTC(), guard, change, closing)
 	s.supervise.writeMu.Unlock()
 	s.todos.writing.Unlock()
 	if closing.after != nil {
