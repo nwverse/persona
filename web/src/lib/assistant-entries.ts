@@ -4,7 +4,7 @@ import { cardBucket, taskCardSlots, type TaskCardMetadata } from "./task-cards";
 import { acceptanceStands, decisionDismissed, linkedParkInteraction, parkInteractionID, reviewState, withoutParkInteraction } from "./supervision";
 import { STOP_FOLLOWUP_MS, taskExecution } from "./task-execution";
 import { finishedAt, hubNeedsYou, JUST_DONE_MS, openByView, supersededFailedStarts, triage } from "./todo-triage";
-import { awaitsReview, dockAgents, heldDelivery, heldForSupervisor, makeSessionLookup, openAsk, todoRank, todoStatus, withInteractionLookup, type SessionLookup, type Todo, type TodoStatus } from "./todos";
+import { awaitsReview, dockAgents, heldDelivery, heldForSupervisor, makeSessionLookup, openAsk, personalVerificationAsk, todoRank, todoStatus, withInteractionLookup, type SessionLookup, type Todo, type TodoStatus } from "./todos";
 import { byTime } from "./times";
 import { homeKey } from "./folded-rows";
 import type { Interaction, Session } from "./types";
@@ -205,7 +205,9 @@ export function assistantEntries(input: AssistantEntriesInput): AssistantEntries
     const unfinished = !supervisorHold && own.length === active.length && !settled && !!todo.agents?.some((a) => !a.released_at && !a.start_error)
       && !execution.running && !external && status !== "usage_limit" && execution.closeout?.status !== "done";
     const unattended = unfinished && execution.unattendedSince > 0 && now - execution.unattendedSince > STOP_FOLLOWUP_MS;
-    const hub = hubNeedsYou(todo, openOf);
+    // Quiet tasks leave the global badge alone. The supervising conversation still has their explicit verification.
+    const quietVerificationHere = todo.quiet && todo.supervision?.supervisor === conversation && personalVerificationAsk(todo);
+    const hub = hubNeedsYou(quietVerificationHere ? { ...todo, quiet: false } : todo, openOf);
     if (asks.length) asking.push({ kind: "task", key, todo, status, asks, countsOpen });
     else if (hub ?? (waits || decision || deliveryApproval || unattended)) {
       // Only the review decision is hidden; a live Agent question above still has its home.
@@ -276,14 +278,14 @@ export function assistantEntries(input: AssistantEntriesInput): AssistantEntries
   };
 }
 
-/** Needs you's rows by the conversation supervising them (#4314, docs/assistant/assistant.md "Background rounds"): a
- *  task's `origin`, else `conversation` (agents, plans, message cards, hand-made to-dos). This conversation's group comes
+/** Needs you's rows by conversation (#4314, docs/assistant/assistant.md "Background rounds"): a personal verification
+ *  follows its supervisor, other tasks use their origin. This conversation's group comes
  *  first, then the others in the order their first row appears; the rows and their order within a group are as given,
  *  so the entry's count is unchanged. One group when every row is this conversation's. */
 export function needsYouBySupervisor(items: readonly NeedsYouItem[], conversation: string): { supervisor: string; items: NeedsYouItem[] }[] {
   const groups = new Map<string, NeedsYouItem[]>([[conversation, []]]);
   for (const item of items) {
-    const supervisor = item.kind === "task" && item.todo.origin ? item.todo.origin :
+    const supervisor = item.kind === "task" ? (personalVerificationAsk(item.todo) && item.todo.supervision?.supervisor) || item.todo.origin || conversation :
       item.kind === "plan" ? item.plan.conversation || conversation : conversation;
     const group = groups.get(supervisor);
     if (group) group.push(item);
