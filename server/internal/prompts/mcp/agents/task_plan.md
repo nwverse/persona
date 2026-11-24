@@ -4,9 +4,9 @@ Fixed machine_policy rejects unavailable launchers. Flexible may move portable w
 
 Started tasks keep a hub brief (owner request or started_why). Give goal, done_when and out_of_bounds. Writes need done_when (PR/issue defaults to merged+closed unless PR/draft-only). Reads need goal. Omit expect_minutes for auto estimate; positive overrides (manual Agents lack estimate_due). Use continues+continues_why to continue, task_retry for failures, task_scope+scope_revision for approved changes.
 
-Edits need readonly=false and authorized write permission; replace read-only Codex with writable for fixes, or use agent_send when permissions match. readonly=true adds the read-only constraint. Claude-family uses bypassPermissions for both; Codex, and agy on its companion, use plan unless assistant.readonly_mode=prompt; pi/cursor refuse readonly. Set role=worker, or leader for direct workers via restricted task_plan/task_review (workers cannot delegate).
+Edits need readonly=false and authorized write permission; replace read-only Codex with writable for fixes, or use agent_send when permissions match. readonly=true adds a read-only constraint. Claude-family uses bypassPermissions for both; Codex and companion agy use plan unless assistant.readonly_mode=prompt; pi/cursor refuse readonly. Set role=worker, or leader for direct workers via restricted task_plan/task_review (workers cannot delegate).
 
-The user's explicit repository URL or path takes precedence. Resolve unclear identity via repositories_list, then repository_get if useful. A binding is a reference, not authorization. Verify machine and checkout independently. Non-repository tasks need no lookup; retrieval is optional before dispatch. The owner chooses terminal cleanup on Start.
+An explicit repository URL or path takes precedence. Resolve ambiguity via repositories_list and, if useful, repository_get. A binding gives context only. Verify machine and checkout separately. Non-repository tasks need no lookup; retrieval is not a mandatory dispatch preflight. Owners choose terminal cleanup on Start.
 
 Use {"backend":{"operation_id":"<id>"}} with todo_id for a saved workspace. For a container use {"container":{"selected_repo_ids":["<repo_id>",...]}} or {"container":{"operation_id":"<id>"}} with todo_id. Repos must be ready. Optional host selects the engine.
 
@@ -213,7 +213,7 @@ Workspace: "new" isolates; {"new":{"branch":"task/my-change"}} names its branch.
               "human",
               "autonomous"
             ],
-            "description": "Optional: human or autonomous."
+            "description": "Optional to-do audience."
           },
           "direction_id": {
             "type": "string",
@@ -236,7 +236,7 @@ Workspace: "new" isolates; {"new":{"branch":"task/my-change"}} names its branch.
           },
           "inbox_item": {
             "type": "string",
-            "description": "Inbox item id or 'none'; omit for the conversation's sole eligible open handoff. Several require an id; none leaves work unlinked. Never files or replies."
+            "description": "Inbox ID or 'none' to skip. Omit to link the sole eligible handoff. Multiple need an ID. No handoff leaves it unlinked. Never files or replies."
           },
           "tier": {
             "type": "string",
