@@ -7,9 +7,9 @@ Update supplied fields immediately. "" clears notes/due/remind/project/part_of/a
   "properties": {
     "id": {"type": "string"},
     "title": {"type": "string"},
-    "notes": {"type": "string", "description": "Replacement; preserve still-needed notes."},
+    "notes": {"type": "string", "description": "Keep needed notes."},
     "due": {"type": "string", "description": "YYYY-MM-DD or RFC3339."},
-    "remind": {"type": "string", "description": "Future datetime or 30m/2h/1d; new times notify again."},
+    "remind": {"type": "string", "description": "Future time or 30m/2h/1d. Renotifies."},
     "priority": {"type": "string", "enum": ["high", "normal", "low"]},
     "project": {"type": "string", "description": "Existing KB project slug/name; avoid duplicates."},
     "audience": {"type": "string", "description": "human, autonomous, or blank to clear."},
