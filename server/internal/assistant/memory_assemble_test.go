@@ -493,3 +493,10 @@ func memoryEvents(s *Service, todoID string) int {
 	}
 	return n
 }
+func entryIDList(entries []proto.AssistantEntry) []string {
+	ids := make([]string, len(entries))
+	for i, e := range entries {
+		ids[i] = e.ID
+	}
+	return ids
+}
