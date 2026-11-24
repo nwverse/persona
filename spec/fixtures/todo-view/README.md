@@ -12,7 +12,7 @@ unchanged (Go `server/internal/assistantwire/todo_view_gen_test.go`, Kotlin
 
 | File | What it pins | Cases |
 | --- | --- | --- |
-| `todo_view.json` | One to-do, its runs' sessions and pending cards → its view | 57: every phase and section at least once, every reason the hub produces, each kind of ask's risk, supervisor-held cards and failed starts, unfinished closeout and pending acceptance |
+| `todo_view.json` | One to-do, its runs' sessions and pending cards → its view | 65: every phase and section at least once, every reason the hub produces, each kind of ask's risk, supervisor-held cards and failed starts, unfinished closeout, pending acceptance, and compatibility edge cases |
 
 ## Format
 
