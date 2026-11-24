@@ -56,6 +56,7 @@ export function waitingForMerge(todo: Todo, lookup: SessionLookup | undefined, n
   if (todo.done_at || !openMergePRs(todo, now).length) return false;
   const status = todoStatus(todo, lookup);
   if (status === "failed" || status === "needs_you" || status === "interrupted" || status === "working" || status === "waiting") return false;
+  if (hasActiveAgentWork(todo, lookup)) return false;
   if (reviewState(todo) === "user_check") return false;
   if (!decisionDismissed(todo) && waitsForOwner(todo)) return false;
   return true;
@@ -103,6 +104,15 @@ function ms(at: string | null | undefined): number {
   if (!at) return 0;
   const v = Date.parse(at);
   return Number.isNaN(v) ? 0 : v;
+}
+
+/** Unread on one session does not hide another session's live turn or background work. */
+function hasActiveAgentWork(todo: Todo, lookup: SessionLookup | undefined): boolean {
+  return (todo.agents ?? []).some((a) => {
+    if (a.released_at || a.start_error) return false;
+    const background = lookup?.(a.machine_id, a.session_id)?.background_working;
+    return background || ["working", "waiting"].includes(todoStatus({ ...todo, agents: [a] }, lookup));
+  });
 }
 
 /** The last moment the to-do or any of its agents moved: its own times, its supervision's (reviews, reports), its
@@ -193,14 +203,14 @@ export function triage(todo: Todo, lookup: SessionLookup | undefined, now: numbe
   // a parked hold is its supervisor's reading of the latest turn: an agent session left unread does not hide its PR
   // accepted or delivered work keeps its finished semantics whatever its PR facts say (#7614, #5732)
   const settled = !concern && (acceptanceStands(todo) || todo.delivery?.state === "live");
-  if (!todo.done_at && reviewState(todo) === "parked" && taskExecution(todo, lookup ?? (() => undefined)).running) return at("working", "agent_running");
+  if (!todo.done_at && reviewState(todo) === "parked" && (taskExecution(todo, lookup ?? (() => undefined)).running || todo.agents?.some((a) => !a.released_at && !a.start_error && lookup?.(a.machine_id, a.session_id)?.background_working))) return at("working", "agent_running");
   if (!settled && !(finished && (!seen(last) || acceptanceRequired) && review !== "parked") && waitingForMerge(todo, lookup, now)) {
     // Only work with no acceptance still required becomes an external merge wait.
     return at("parked", "pr_open");
   }
   // A generic external waiting label is not execution and must not hide a supervisor's explicit hold.
   if (!todo.done_at && review === "parked") return at("parked", "parked");
-  if (status === "working" || status === "waiting") return at("working", "agent_running");
+  if (status === "working" || status === "waiting" || (!settled && hasActiveAgentWork(todo, lookup))) return at("working", "agent_running");
   if (todo.done_at) return at(todo.kind === "concern" && fresh(ms(todo.done_at)) ? "just_done" : "done", "closed");
   // A fallback date is not a state transition: keep overdue waits visible until the hub actually wakes them.
   if (!concern && acceptanceStands(todo)) return at("done", "accepted");

@@ -1,3 +1,5 @@
+import { Suspense } from "react";
+import { lazyPage } from "../../lib/lazy-page";
 import { taskMeter, type TaskCardMetadata } from "../../lib/task-cards";
 import { backgroundWorkLine, type BackgroundWork } from "../../lib/background-work";
 import { usageLimitLabel } from "../../lib/usage-limit";
@@ -170,7 +172,7 @@ export function WaitingTaskRow({ rowKey, todo, status, countsOpenAttr, tasks }: 
       </div>
       {unattended && <div className="pl-6 text-xs text-ink-2">{t("assistant-task-details.tray_unattended")}</div>}
       {unattended && <div className="flex min-w-0 flex-col gap-1 break-words pl-6 text-xs text-ink-2">
-        <span data-task-status={agentKey}>{agentRowLabel(agentKey, task?.lead)}</span>
+        <span data-task-status={agentKey}>{agentRowLabel(agentKey, task?.lead, task?.wait)}</span>
         {chip && <span data-task-todo-state>{todoChipLabel(chip)}</span>}
       </div>}
       {line && <div className={cx("truncate pl-6 text-xs", cutOff ? "text-ink" : "text-ink-2")}>{line}</div>}
@@ -185,6 +187,8 @@ export function WaitingTaskRow({ rowKey, todo, status, countsOpenAttr, tasks }: 
     </div>
   );
 }
+
+const TaskActivityDetail = lazyPage(() => import("./TaskActivityDetail").then((m) => m.TaskActivityDetail));
 
 export function ProgressTaskRow({ card, conversation, activity, countsOpen, inFinished, fresh = false, onOpen, tasks }: { card: TaskCardMetadata; conversation: string; activity?: BackgroundWork; countsOpen: boolean; inFinished?: boolean; fresh?: boolean; onOpen?: () => void; tasks: typeof draftTasks }) {
   const todo = tasks.useTodo(card.todo_id);
@@ -217,7 +221,8 @@ export function ProgressTaskRow({ card, conversation, activity, countsOpen, inFi
   const agentKey = agentRowKey({ live: !!liveWork, status: state, lead: task?.lead, todo: !!todo, starting });
   const rowIsFinished = !countsOpen && finished;
   const isNew = fresh && !countsOpen;
-  const chip = todoChipState({ toStart, status: state, done: finished, stage: todo?.stage, pr, todo });
+  const active = !!liveWork || ["working", "waiting", "unread"].includes(state);
+  const chip = todoChipState({ toStart, status: liveWork ? "working" : state, done: finished, stage: todo?.stage, pr, todo });
   const ask = useStore((s) => tasks.taskAsk(todo ? tasks.taskInteraction(todo, s.interactions, task?.lead) : undefined));
   // what a waiting task waits for (#3274): its agent's own line for it
   const waits = useStore((s) => (todo && state === "waiting" ? waitingLine(todo, taskSessionLookup(s)) : undefined));
@@ -254,13 +259,13 @@ export function ProgressTaskRow({ card, conversation, activity, countsOpen, inFi
           <span className="min-w-0 truncate text-sm font-semibold" title={title}>{title}</span>
           {chip && <span data-task-todo-state className="max-w-1/2 shrink-0 truncate rounded-full bg-field px-1.5 text-xs text-ink-2">{todoChipLabel(chip)}</span>}
         </div>
-        <tasks.BackgroundWorkDetail activity={liveWork} detail={detail} pr={prNumber ? t("assistant-tasks.progress_pr", { number: prNumber }) : undefined} />
+        <Suspense fallback={null}><TaskActivityDetail activity={liveWork} detail={detail} pr={prNumber ? t("assistant-tasks.progress_pr", { number: prNumber }) : undefined} todo={active && todo?.supervision?.parked?.waiting_on === "date" ? todo : undefined} /></Suspense>
         {!finished && state !== "cancelled" && meter && <TaskProgressMeter value={meter.value} total={meter.total} blocked={blocked} title={title} />}
       </div>
       {/* the status in its own right-aligned column (the rows' states scan down it), then the row's end: › where it opens
           something, ✓ once finished, ⓘ for a usage limit (#5569) */}
-      <span data-task-status={isNew ? "just_finished" : rowIsFinished ? "done" : agentKey} className={cx("col-start-2 row-start-2 min-w-0 break-words text-xs sm:max-w-[40%] sm:shrink-0 sm:text-right", isNew ? "text-green" : rowIsFinished ? "text-ink-2" : agentRowTone(agentKey))}>
-        {isNew ? stateName("just_finished") : rowIsFinished ? (accepted ? t("assistant-tasks.review_accepted") : TODO_STATUS_INFO.done.label) : agentRowLabel(agentKey, task?.lead)}
+      <span data-task-status={isNew ? "just_finished" : rowIsFinished ? "done" : agentKey} data-task-wait={!isNew && agentKey === "waiting" ? task?.wait ?? "unknown" : undefined} className={cx("col-start-2 row-start-2 min-w-0 break-words text-xs sm:max-w-[40%] sm:shrink-0 sm:text-right", isNew ? "text-green" : rowIsFinished ? "text-ink-2" : agentRowTone(agentKey, task?.wait))}>
+        {isNew ? stateName("just_finished") : rowIsFinished ? (accepted ? t("assistant-tasks.review_accepted") : TODO_STATUS_INFO.done.label) : agentRowLabel(agentKey, task?.lead, task?.wait)}
       </span>
       <span className="col-start-3 row-start-1 flex w-4 shrink-0 justify-center">
         {finished ? <Icon name="check" className="text-green" /> : state === "usage_limit" ? <Icon name="info" className="text-orange" /> : <Icon name="chevronRight" className="text-ink-3" />}
