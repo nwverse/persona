@@ -806,7 +806,7 @@ function TaskHandoffs({ item }: { item: FeedItem }) {
 
 /** One slot, one row: live task/session state wins over historical feed metadata. `fresh`: a Finished row the owner has
  *  not opened since it finished (#10922), drawn as new with Just finished's mark and word, as the To-dos page names it. */
-export function ProgressTaskRow(props: { card: TaskCardMetadata; conversation: string; activity?: BackgroundWork; countsOpen: boolean; fresh?: boolean; onOpen?: () => void }) {
+export function ProgressTaskRow(props: { card: TaskCardMetadata; conversation: string; activity?: BackgroundWork; countsOpen: boolean; inFinished?: boolean; fresh?: boolean; onOpen?: () => void }) {
   return <Suspense fallback={<Loading />}><ProgressTaskPart {...props} tasks={draftTasks} /></Suspense>;
 }
 

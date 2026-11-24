@@ -19,7 +19,7 @@ import { askRow, later, field, startInFlight, useFeed, type FeedItem } from "../
 import { defaultManager, MANAGER_HEADER, shownManager } from "../../lib/manager-choice";
 import { getState, putTodo, refreshTodos, taskSessionLookup, useStore } from "../../lib/store";
 import { acceptanceStands, latestReview, parkedLine, progressLine } from "../../lib/supervision";
-import { acceptedAtRest, askOptions, isCancelled, openAsk, interruption, orphanedLine, stoppedReason, waitingLine, TODO_STATUS_INFO, type Todo, type TodoStatus } from "../../lib/todos";
+import { acceptedAtRest, askOptions, awaitsReview, isCancelled, openAsk, interruption, orphanedLine, stoppedReason, waitingLine, TODO_STATUS_INFO, type Todo, type TodoStatus } from "../../lib/todos";
 import { Button, toast, cx, useNow } from "../../ui/atoms";
 import { AcceptRow } from "./Brief";
 import { BriefingMark } from "./BriefingMark";
@@ -182,7 +182,7 @@ export function WaitingTaskRow({ rowKey, todo, status, countsOpenAttr, tasks }: 
   );
 }
 
-export function ProgressTaskRow({ card, conversation, activity, countsOpen, fresh = false, onOpen, tasks }: { card: TaskCardMetadata; conversation: string; activity?: BackgroundWork; countsOpen: boolean; fresh?: boolean; onOpen?: () => void; tasks: typeof draftTasks }) {
+export function ProgressTaskRow({ card, conversation, activity, countsOpen, inFinished, fresh = false, onOpen, tasks }: { card: TaskCardMetadata; conversation: string; activity?: BackgroundWork; countsOpen: boolean; inFinished?: boolean; fresh?: boolean; onOpen?: () => void; tasks: typeof draftTasks }) {
   const todo = tasks.useTodo(card.todo_id);
   const task = tasks.useTaskNow(todo);
   const plans = useFeed((s) => s.plans);
@@ -198,7 +198,7 @@ export function ProgressTaskRow({ card, conversation, activity, countsOpen, fres
   const clock = useNow(30_000, state === "usage_limit"); // the limit's grace running out
   const blocked = ["needs_you", "interrupted", "usage_limit", "failed"].includes(state) || (!finished && todo?.supervision?.progress?.kind === "blocked");
   const meter = taskMeter(todo, task?.lead);
-  const report = feed.find((it) => it.id === card.report_id);
+  const report = feed.find((it) => it.id === card.report_id && it.kind === "report");
   const receipt = feed.find((it) => it.id === card.receipt_id);
   const pr = todo?.pr_url ?? (receipt && field(receipt, "pr"));
   const prNumber = pr ? /\/(\d+)\/?$/.exec(pr)?.[1] : undefined;
@@ -226,9 +226,16 @@ export function ProgressTaskRow({ card, conversation, activity, countsOpen, fres
   // a usage limit says what stopped it and when it goes on (the status word on the right says only that it did)
   const limit = state === "usage_limit" ? usageLimitLabel(task?.lead, clock) : undefined;
   const closeout = shownCloseout(task?.lead);
-  const detail = finished || state === "cancelled"
-    ? latestReview(todo?.supervision)?.note ?? todo?.done_reason ?? (receipt && field(receipt, "summary"))
-    : limit ?? liveLine ?? parked ?? (closeout?.status === "blocked" ? closeout.waiting : undefined) ?? waits ?? nobody ?? stopped ?? progressLine(todo?.supervision) ?? ask ?? task?.lead?.plan?.current ?? tasks.progressOf(task?.lead)?.text ?? (report && field(report, "text"));
+  const review = latestReview(todo?.supervision);
+  const resultReady = finished || inFinished || (!liveWork && todo && task && awaitsReview(todo, task.status));
+  const conclusion = resultReady ? (review?.verdict === "accepted" && review.note?.trim()) || todo?.done_reason?.trim()
+    || (todo?.supervision?.progress?.kind === "done" && progressLine(todo.supervision))
+    || (report && field(report, "kind") === "done" && field(report, "text")?.trim())
+    || (receipt && field(receipt, "state") === "done" && field(receipt, "summary")?.trim())
+    || plainMarkdown(task?.lead?.last_text?.trim() ?? "") || undefined : undefined;
+  const detail = state === "cancelled" ? review?.note ?? todo?.done_reason ?? (receipt && field(receipt, "summary"))
+    : finished || inFinished ? conclusion
+    : conclusion ?? limit ?? liveLine ?? parked ?? (closeout?.status === "blocked" ? closeout.waiting : undefined) ?? waits ?? nobody ?? stopped ?? progressLine(todo?.supervision) ?? ask ?? task?.lead?.plan?.current ?? tasks.progressOf(task?.lead)?.text ?? (report && field(report, "text"));
   return (
     <button type="button" data-task-slot={card.id} data-counts-open={countsOpen ? "true" : "false"} disabled={!todo && !card.plan_id} onClick={() => {
       onOpen?.();
