@@ -295,6 +295,7 @@ func testOutwardInboxSend(t *testing.T, mode string) {
 }
 
 func TestOutboundPromiseOriginalSourceIsNotTheWorkTopic(t *testing.T) {
+	needsLarkLayer(t)
 	ctx := context.Background()
 	st := &memStore{}
 	s, f, run, _ := outwardBot(t, st)
