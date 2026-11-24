@@ -210,9 +210,14 @@ func TestDeployedWorkKeepsPleaseVerifyWithTheVerdictOnTop(t *testing.T) {
 	needsLarkLayer(t)
 	s, f, todo, posts, _ := conclusionService(t, false)
 	s.ownerVerifiesAll = true
+	hub := &runningHub{commit: newHub}
+	s.deploy.hubBuild = hub.build
+	s.deploy.forge = &fakeForge{merged: true, sha: mergeSHA, contains: map[string]bool{newHub: true}}
+	s.deploy.listPaths = []string{}
 	f.judge = `{"changed":"飞书机器人多了任务进展开关","link":"https://hub.example.com/settings?tab=feishu","how":"打开设置看开关"}`
 	agentTurn(s, f, proto.StatusWorking, "", 0)
-	turnWithRecordedDeployment(t, s, f)
+	s.setTaskStage(t.Context(), todo.ID, "", "https://github.com/o/r/pull/9")
+	agentTurn(s, f, proto.StatusDone, deployedReply+"\n交付：已上线并实测；卡点：无；谁来解：无", 0)
 	waitFor(t, "the 请验收 card", func() bool { a := askOf(s, todo.ID); return a != nil && a.MessageID != "" })
 	card := acceptCardOf(posts())
 	top, lines := strings.Index(card, "✅ 做完了：已部署，按下面验收"), strings.Index(card, "改了什么")
