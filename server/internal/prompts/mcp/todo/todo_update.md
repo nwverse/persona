@@ -1,4 +1,4 @@
-Update supplied fields immediately. "" clears notes/due/remind/project/part_of; [] clears after. New reminders notify again. Use todo_complete or todo_reopen. outward_reply records a sent reply's original HTTPS topic, permalink, exact text and RFC3339 provider time. Retry recording only. promise overrides detection; due_at overrides 24h.{{template "shared/mcp_language" .}}
+Update supplied fields immediately. "" clears notes/due/remind/project/part_of/audience/direction_id; [] clears after. New reminders notify again. Use todo_complete or todo_reopen. outward_reply records a sent reply's original HTTPS topic, permalink, exact text and RFC3339 provider time. Retry recording only. promise overrides detection; due_at overrides 24h.{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -12,6 +12,8 @@ Update supplied fields immediately. "" clears notes/due/remind/project/part_of; 
     "remind": {"type": "string", "description": "Future datetime or 30m/2h/1d; new times notify again."},
     "priority": {"type": "string", "enum": ["high", "normal", "low"]},
     "project": {"type": "string", "description": "Existing KB project slug/name; avoid duplicates."},
+    "audience": {"type": "string", "description": "human, autonomous, or blank to clear."},
+    "direction_id": {"type": "string", "description": "Direction id, or blank to clear."},
     "part_of": {"type": "string", "description": "Request id; changing clears after."},
     "after": {"type": "array", "items": {"type": "string"}, "description": "Sibling piece ids."},
     "outward_reply": {

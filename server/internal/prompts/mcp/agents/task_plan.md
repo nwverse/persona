@@ -4,7 +4,7 @@ Fixed machine_policy rejects unavailable launchers. Flexible may move portable w
 
 Started tasks keep a hub brief (owner request or started_why). Give goal, done_when and out_of_bounds. Writes need done_when (PR/issue defaults to merged+closed unless PR/draft-only). Reads need goal. Omit expect_minutes for auto estimate; positive overrides (manual Agents lack estimate_due). Use continues+continues_why to continue, task_retry for failures, task_scope+scope_revision for approved changes.
 
-Edits need readonly=false and authorized write permission; replace read-only Codex with writable for fixes, or use agent_send when permissions match. readonly=true adds the read-only constraint. Claude-family uses bypassPermissions for both; Codex uses plan unless assistant.readonly_mode=prompt; pi/cursor/agy refuse readonly. Set role=worker, or leader for direct workers via restricted task_plan/task_review (workers cannot delegate).
+Edits need readonly=false and authorized write permission; replace read-only Codex with writable for fixes, or use agent_send when permissions match. readonly=true adds the read-only constraint. Claude-family uses bypassPermissions for both; Codex, and agy on its companion, use plan unless assistant.readonly_mode=prompt; pi/cursor refuse readonly. Set role=worker, or leader for direct workers via restricted task_plan/task_review (workers cannot delegate).
 
 The user's explicit repository URL or path takes precedence. Resolve unclear identity via repositories_list, then repository_get if useful. A binding is a reference, not authorization. Verify machine and checkout independently. Non-repository tasks need no lookup; retrieval is optional before dispatch. The owner chooses terminal cleanup on Start.
 
@@ -122,7 +122,7 @@ Workspace: "new" isolates; {"new":{"branch":"task/my-change"}} names its branch.
           },
           "readonly": {
             "type": "boolean",
-            "description": "true only for a task that must remain read-only; false for explicitly authorized file changes (a Codex read-only sandbox: see the description). The first message adds「本任务只读：不改项目文件、不提交、不对外写入」 only when true"
+            "description": "true only for a task that must remain read-only; false for explicitly authorized file changes (see the description). The first message adds「本任务只读：不改项目文件、不提交、不对外写入」 only when true"
           },
           "user_requested": {
             "type": "boolean",
@@ -196,20 +196,32 @@ Workspace: "new" isolates; {"new":{"branch":"task/my-change"}} names its branch.
             "items": {
               "type": "string"
             },
-            "description": "abs paths of pictures/files user gave in this chat (Claude Code path or app attachment); copied to agent with updated mentions; others refused"
+            "description": "Abs paths of chat pictures/files (Claude/app); copied with updated mentions; others refused."
           },
           "expect_minutes": {
             "type": "integer",
             "minimum": 0,
-            "description": "Optional minutes override. Omit/0: comparable history, or the 60-minute system_default; positive: override. Review at 1×; stuck at 1.5× (min 20m); overdue at 3× (min 24h)."
+            "description": "Optional minutes override (omit/0: history or 60m default). Review 1×; stuck 1.5× (min 20m); overdue 3× (min 24h)."
           },
           "project": {
             "type": "string",
             "description": "Existing kb_list projects slug/name for a clear long-term area; no near-duplicates."
           },
+          "audience": {
+            "type": "string",
+            "enum": [
+              "human",
+              "autonomous"
+            ],
+            "description": "Optional: human or autonomous."
+          },
+          "direction_id": {
+            "type": "string",
+            "description": "Direction id."
+          },
           "part_of": {
             "type": "string",
-            "description": "Optional request todo this is a piece of."
+            "description": "Request todo this is a piece of."
           },
           "after": {
             "type": "array",
@@ -224,7 +236,7 @@ Workspace: "new" isolates; {"new":{"branch":"task/my-change"}} names its branch.
           },
           "inbox_item": {
             "type": "string",
-            "description": "Inbox item id; omit for the conversation's sole eligible open handoff. Several require an id; none leaves work unlinked. Never files or replies."
+            "description": "Inbox item id or 'none'; omit for the conversation's sole eligible open handoff. Several require an id; none leaves work unlinked. Never files or replies."
           },
           "tier": {
             "type": "string",

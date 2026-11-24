@@ -4,7 +4,7 @@ For accepted done, check each done_when once (met=true, with evidence). Other ve
 
 If brief work remains, use needs_user or give deferred_scope with user_check or an open linked follow_up_todo_id, even if all checks pass.
 
-Give accepted outcome/reason/link. The hub sends conclusion cards and passes verification unless user_check. needs_user may take recommend at 24h/deadline; irreversible or visible_to_others only remind. Recheck at 24h. can_wait requires low cost, nobody blocked today and no deadline within 12h. “You decide”, “This isn't what I asked for” and “Tell me the background first” return to supervision. Clarify without repeating or acting irreversibly/externally.
+Give accepted outcome/reason/link. For needs_user, give a direct PR/MR/doc URL when available. The hub sends conclusion cards and passes verification unless user_check. needs_user may take recommend at 24h/deadline; irreversible or visible_to_others only remind. Recheck at 24h. can_wait requires low cost, nobody blocked today and no deadline within 12h. “You decide”, “This isn't what I asked for” and “Tell me the background first” return to supervision. Clarify without repeating or acting irreversibly/externally.
 
 Non-main reviewers of another supervisor's task may only accept/cancel; send gaps via agent_send. A leader's needs_user reaches main. Cancel duplicates or unwanted work. Viewing alone allows cancelling a fresh, untouched dispatch.{{template "shared/mcp_language" .}}
 
@@ -63,7 +63,7 @@ Non-main reviewers of another supervisor's task may only accept/cancel; send gap
     },
     "link": {
       "type": "string",
-      "description": "accepted/needs_user: one evidence link (PR/page/doc); defaults to task PR, note/checks link, or agent chat"
+      "description": "accepted/needs_user: direct PR/MR/doc URL when available (shown on decision card); defaults to task PR/MR, note/checks URL, or chat"
     },
     "recommend": {
       "type": "string",
@@ -82,7 +82,7 @@ Non-main reviewers of another supervisor's task may only accept/cancel; send gap
         "type": "object",
         "required": ["label", "leads_to"],
         "properties": {
-          "label": {"type": "string", "description": "the option in a few words, as a button says it"},
+          "label": {"type": "string", "description": "short button label"},
           "leads_to": {"type": "string", "description": "one sentence: what choosing it leads to"}
         }
       },
@@ -90,7 +90,7 @@ Non-main reviewers of another supervisor's task may only accept/cancel; send gap
     },
     "cost_of_waiting": {
       "type": "string",
-      "description": "needs_user (required): one sentence saying what it costs if the user does not answer soon"
+      "description": "needs_user (required): one sentence on the cost of waiting"
     },
     "question_quote": {
       "type": "string",
