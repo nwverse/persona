@@ -561,6 +561,13 @@ input clears the previous reply preview, including input with no visible text. T
 until the assistant writes response text. This keeps user-authored questions out of awaiting-reply detection while
 preserving genuine assistant questions. User messages and tool records remain available in the conversation items.
 
+agy leaves print-mode (`agy -p`) conversations untitled. Before falling back to the folder name, the session title uses
+the first non-empty line of the cached metadata `summary.Preview`, with agy's request wrapper and Persona's context
+removed, cut to 60 characters (#14629). Several one-shot runs in one folder then show their own prompts. Such a title
+carries `title_source: "prompt"`, so the node keeps that provenance for the agy pane and Persona's naming may replace it.
+A preview whose first line is Persona's context (`Content of persona-context:…`, `<persona-context …>`) gives no title:
+agy keeps only that line, so the block cannot be removed whole.
+
 A session is listed `unknown` when the evidence cannot say working, idle or done (`transcriptState` in
 `integrations/antigravity/lib/map.js`). It is never guessed as idle: an idle native summary closes a turn only when its
 step count covers the last exported step. The companion logs why, as reason counts, each time the tally across listed
@@ -570,6 +577,18 @@ summary's step count does not cover the last exported step), `no_step_index`, an
 response, tool result or error has been exported). A failed summary read is logged when it starts or its cause changes,
 with SQLite's result-code text only, and once more when reads recover, with the number of failures. The lines carry no
 session IDs, message text or paths; under `personad node` they appear in the node log after `agy runtime:`.
+
+What subagents and background tasks send back reaches the CLI companion's chat (#14625). agy 1.5.15 writes each
+as a `SYSTEM_MESSAGE` step whose body is `[Message] … sender=<id> … content=<text>`; the companion maps it to a
+`notice` item with a `task` note (`integrations/antigravity/lib/map.js`): a subagent's report or its "has gone idle"
+response is `kind: "agent"` with the report as `detail`, a background task's result (`sender=<conversation>/task-N`)
+is `kind: "task"` titled `task-N` with its status and exit code, and agy's own notices (stopped by a server restart)
+are `kind: "task"` too. A page cuts a `detail` longer than 24 KiB and sets `full_size`; `session.item` returns it
+whole. `SYSTEM_MESSAGE` steps without that header, such as agy's injected "Reminder" prompts, stay hidden. These
+notices never carry `wake`: when one wakes the agent after its reply, the generic `wake` notice described below still
+opens the new exchange with the resumed step, because a client may already hold the earlier notice. `invoke_subagent`
+cards take their description from `toolSummary`, else `Role`, else `TypeName`, and their prompt from `Subagents`,
+else `Prompt`. Panes read by the node (`server/internal/node/agytranscript.go`) do not map these yet.
 
 CLI companion sessions and herdr panes show images from exported tool results. Conversation pages carry only image
 references; Persona loads the bytes when an image is shown. It accepts PNG, JPEG, GIF and WebP up to 1,152 KiB from
