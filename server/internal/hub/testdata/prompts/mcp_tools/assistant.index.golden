@@ -43,6 +43,10 @@ kb_search
 kb_list
 kb_get
 kb_update
+kb_history_plan
+kb_history_status
+kb_history_stop
+kb_history_resume
 persona_settings
 secret_run
 skill_import
@@ -90,6 +94,7 @@ direction_name
 leader_progress
 decision_record
 decisions_query
+health_intake
 subscription_list
 subscription_get
 subscription_sources
