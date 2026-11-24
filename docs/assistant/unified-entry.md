@@ -158,6 +158,8 @@ Needs you, Working, Waiting, To do, Just finished, then folded Someday and Done
   On the web the hub view governs this badge and its rows when available, including quiet tasks and steps an open
   parent already carries. The main chat's direct-card fallback keeps owner questions and acceptance, and the
   unattended-stop rule still applies. A supervised start failure or a card held by the supervisor stays with that supervisor.
+  On the web, a current decision from a task review is answerable in the supervising conversation and in the main tray,
+  grouped by the current supervisor. Quiet decisions can appear there without contributing to the global To-dos badge.
 - **Stopped unfinished**: an open, unaccepted dispatched task with no actual execution, no explicit external hold,
   no active usage-limit wait and no `done` closeout. `not_done`, `blocked` and an absent closeout do not complete it.
   During the follow-up window it remains on To-dos, not among finished work. After the window it is Needs you with
