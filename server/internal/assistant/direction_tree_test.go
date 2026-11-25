@@ -809,11 +809,11 @@ func TestDirectionTreeSupervisorHeldDirectAndFoldedSubagentCards(t *testing.T) {
 	for _, d := range tr.Directions {
 		treeNeeds += d.Counts.NeedsYou
 	}
-	if treeNeeds != projCounts.NeedsYou || treeNeeds != 2 {
-		t.Fatalf("before escalation: treeNeeds=%d projCounts.NeedsYou=%d, want both 2", treeNeeds, projCounts.NeedsYou)
+	if treeNeeds != projCounts.NeedsYou || treeNeeds != 3 {
+		t.Fatalf("before escalation: treeNeeds=%d projCounts.NeedsYou=%d, want both 3", treeNeeds, projCounts.NeedsYou)
 	}
 
-	// Escalate the folded sub-agent's card to the user: counts must move to 2 in dir-alpha and 3 overall.
+	// Escalate the folded sub-agent's card to the user: counts rise to 3 in dir-alpha and 4 overall.
 	e.s.fleet.mu.Lock()
 	e.s.fleet.interactions["ix-alpha-sub-ro"].ix.Delegating = false
 	e.s.fleet.mu.Unlock()
@@ -824,16 +824,16 @@ func TestDirectionTreeSupervisorHeldDirectAndFoldedSubagentCards(t *testing.T) {
 	if alphaAfter[foldedHeldID].State != treeNeedsYou || alphaAfter[foldedHeldID].Agents[0].State != proto.StateNeedsYou {
 		t.Fatalf("after escalation: folded task=%+v, want task/agent needs_you", alphaAfter[foldedHeldID])
 	}
-	if dirAlphaAfter.Counts.NeedsYou != 2 {
-		t.Fatalf("after escalation: dir-alpha counts=%+v, want NeedsYou=2", dirAlphaAfter.Counts)
+	if dirAlphaAfter.Counts.NeedsYou != 3 {
+		t.Fatalf("after escalation: dir-alpha counts=%+v, want NeedsYou=3", dirAlphaAfter.Counts)
 	}
 	projAfter := e.s.todoProjectionOf(ctx, e.s.treeTodos(), now).counts()
 	treeNeedsAfter := 0
 	for _, d := range trAfter.Directions {
 		treeNeedsAfter += d.Counts.NeedsYou
 	}
-	if treeNeedsAfter != projAfter.NeedsYou || treeNeedsAfter != 3 {
-		t.Fatalf("after escalation: treeNeeds=%d projCounts.NeedsYou=%d, want both 3", treeNeedsAfter, projAfter.NeedsYou)
+	if treeNeedsAfter != projAfter.NeedsYou || treeNeedsAfter != 4 {
+		t.Fatalf("after escalation: treeNeeds=%d projCounts.NeedsYou=%d, want both 4", treeNeedsAfter, projAfter.NeedsYou)
 	}
 }
 

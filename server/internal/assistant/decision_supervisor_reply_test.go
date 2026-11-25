@@ -346,6 +346,8 @@ func TestAgentChatReplyOnLeaderTaskKeepsLegacyRouting(t *testing.T) {
 func TestSupervisorHandBackRoutingSurvivesRestart(t *testing.T) {
 	st := &memStore{}
 	first, f := newQuietServiceOn(t, st)
+	first.superviseTimes.gather = time.Hour // Keep the reply undelivered until the simulated restart.
+
 	setSettings(t, first, func(v *Settings) { v.Leaders = []string{"lead1"} })
 	first.accept.mu.Lock()
 	if !first.loadAcceptLocked(context.Background()) {
@@ -363,6 +365,7 @@ func TestSupervisorHandBackRoutingSurvivesRestart(t *testing.T) {
 	}
 	// A brand-new manager over the same store: nothing is carried in memory.
 	reloaded, _ := newQuietServiceOn(t, st)
+	reloaded.superviseTimes.gather = time.Hour
 	setSettings(t, reloaded, func(v *Settings) { v.Leaders = []string{"lead1"} })
 	putTodo(reloaded, Todo{ID: leader.ID, Title: leader.Title, Origin: "lead1",
 		Supervision: &Supervision{Supervisor: "lead1", State: reviewNeedsUser, Round: 1}})
