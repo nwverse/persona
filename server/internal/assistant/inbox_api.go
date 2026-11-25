@@ -412,6 +412,18 @@ func (s *Service) setInboxDone(ctx context.Context, id string, done, dismiss boo
 
 // ---- what the hub asks of the inbox ----
 
+// isGroupInboxItem reports whether a linked item originated in a group conversation.
+func (s *Service) isGroupInboxItem(ctx context.Context, id string) (bool, error) {
+	if err := s.inboxReady(ctx); err != nil {
+		return false, err
+	}
+	b := &s.inbox
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	it := b.items[id]
+	return it != nil && (it.Kind == KindGroup || it.Kind == KindMention || it.Lark != nil && it.Lark.IsGroup), nil
+}
+
 // InboxItemJSON is inbox.item: one item as it is stored (an extension's inbox_item slot draws it).
 func (s *Service) InboxItemJSON(ctx context.Context, id string) (json.RawMessage, bool) {
 	if s.inboxReady(ctx) != nil {
