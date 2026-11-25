@@ -3,8 +3,7 @@
 // while the comment waits there, its words stay lit in the transcript with the card's number beside them. The marks
 // are drawn in the scroller's own content, so they scroll with it; they are measured again when the transcript
 // re-renders or resizes (streaming, a fold opening), and go with the card when it is removed or sent.
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
-import { createPortal } from "react-dom";
+import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { anchorOf, onJumpToComment, rangeFor } from "../../lib/comment-marks";
 import { textQuote, type TextAnchor } from "../../lib/comments";
 import { addQuote, editNote, useQuotes } from "../../lib/drafts";

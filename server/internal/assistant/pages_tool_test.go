@@ -200,7 +200,7 @@ func TestPageToolCallers(t *testing.T) {
 	if pageListed(s, "server", "main-1") {
 		t.Fatal("listed while Dashboards are off")
 	}
-	if off := s.guardDiscoveryCursor(ctx, "server", "main-1", true, "base"); off == on || on != "base:page" {
+	if off := s.guardDiscoveryCursor(ctx, "server", "main-1", true, "base"); on != "base:page:external-sources" || off != "base:external-sources" {
 		t.Fatalf("the discovery cursor: on %q, off %q", on, off)
 	}
 	if _, err := callPage(s, "server", "main-1", map[string]any{"action": "list"}); err == nil || !strings.Contains(err.Error(), "Settings › Assistant") {

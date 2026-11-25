@@ -78,8 +78,8 @@ it("shows one correction and no periodic updates by default, without an extra re
   expect(control("interval")).toBeNull();
   expect(host.textContent).toContain("Names you set yourself are never replaced");
   expect(writes).toEqual([]);
-  // StrictMode rehearses the existing page read twice; the child does not add one.
-  expect(vi.mocked(fetch).mock.calls.filter(([path]) => String(path).endsWith("/assistant"))).toHaveLength(2);
+  // StrictMode rehearses the read twice. The two calls share one in-flight GET.
+  expect(vi.mocked(fetch).mock.calls.filter(([path]) => String(path).endsWith("/assistant"))).toHaveLength(1);
 });
 it("disables correction and restores it without changing the other preferences", async () => {
   await render(); await click("");

@@ -143,7 +143,9 @@ func (s *Service) toolSupervisionFinish(ctx context.Context, self string, args j
 		current := s.pendingSupervisionIsCurrent(ctx, key, pending)
 		b.mu.Lock()
 		hold = b.holds[key]
-		if current && !hold.active(time.Now()) && b.pendingHold[key] == pending {
+		latest := b.pendingHold[key]
+		if current && !hold.active(time.Now()) && latest.hold.At.Equal(pending.hold.At) &&
+			latest.hold.Visible == pending.hold.Visible && latest.clientID == pending.clientID && latest.machine == pending.machine {
 			hold = pending.hold
 			b.holds[key] = hold
 			b.holdsDirty = true

@@ -233,12 +233,12 @@ function PurposeEditor({ manager, id, sourceName, catalog, onClose, onSaved }: {
     if (!id) return;
     const at = ++loads.current;
     try {
-      const r = await modelPurpose(id, manager);
+      const r = await modelPurpose(id, manager, false);
       if (!alive.current || at !== loads.current) return;
       // A direct link can outlive the catalog request. A saved model override hides the parent model that clearing it
       // will inherit, so load that parent before offering model-specific efforts; failure keeps the retry visible.
       const parent = !catalog && r.purpose.override.model && r.purpose.parent
-        ? (await modelPurpose(r.purpose.parent, manager)).purpose : undefined;
+        ? (await modelPurpose(r.purpose.parent, manager, false)).purpose : undefined;
       if (!alive.current || at !== loads.current) return;
       setLinkedParent(parent);
       setData(r);

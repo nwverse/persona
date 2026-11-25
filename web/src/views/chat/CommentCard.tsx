@@ -112,7 +112,7 @@ export function goToComment(q: DraftQuote, navigation?: CommentNavigationHandler
   const c = q.comment;
   if (!c) return false;
   const handlers = typeof navigation === "string" ? undefined : navigation;
-  const file = fileCommentPanel(c.file, typeof navigation === "string" ? navigation : c.mid, sid ?? c.sid);
+  const file = fileCommentPanel(c.file, typeof navigation === "string" ? navigation : undefined, sid);
   if (file) {
     openPanel({ ...file, navigationId: uuid() });
     return true;

@@ -307,7 +307,7 @@ export function useRecordingMeeting(detail: KBDetail | null | undefined, rec: Re
     const from = asked.includes("lines") ? linesFrom(pos.next, pos.length) : undefined;
     const query = [parts === "all" ? "" : `parts=${asked.join(",")}`, from !== undefined ? `from=${from}` : ""].filter(Boolean).join("&");
     const path = `/recordings/${enc(id)}/live${query ? `?${query}` : ""}`;
-    api<RecordingLive>(path, request.current)
+    api<RecordingLive>(path, { ...request.current, dedupe: false })
       .then((r) => {
         if (!current() || shown.current !== id) return;
         if (apply(id, asked, r, from)) latest.current(["lines"]);

@@ -328,7 +328,7 @@ export function refreshReadiness(o: { force?: boolean; probe?: boolean; changed?
   const mine = ++asked;
   // a probe always lands: it is the only answer that carries "Try it"'s result, however long it took
   const lands = () => (o.probe || mine > answered) && ((answered = Math.max(answered, mine)), true);
-  const p = (o.probe ? api<Readiness>(`${READINESS_PATH}?probe=1`, { timeout: pastHub(PROBE_HUB_MS) }) : api<Readiness>(READINESS_PATH))
+  const p = (o.probe ? api<Readiness>(`${READINESS_PATH}?probe=1`, { timeout: pastHub(PROBE_HUB_MS) }) : api<Readiness>(READINESS_PATH, { dedupe: false }))
     .then((r) => {
       // a newer answer replaces a failed try's words, as it replaces a try's result
       if (!lands()) return;

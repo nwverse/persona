@@ -1,8 +1,8 @@
-Plan multi-step work. Check machines, KB, Agents, preferences and queue. Main/lead, readonly, user_requested and preapproved work can start now. Other plans or owner_step need 开始. Keep reminders/events separate. Reuse hints find same-directory tasks or idle Agents. Use agent_send if authorized.
+Plan work. Check machines, KB, Agents and preferences. Main/lead, readonly, user_requested and preapproved work can start; others and owner_step need 开始. Use agent_send if authorized. Separate reminders/events.
 
-Fixed machine_policy rejects unavailable launchers; flexible moves portable work after health failure with reason. Leads own signals, cards, remedies, reviews and cancellation and need supervision_policy. Main owns tasks and needs_user; transfer via agent_transfer. Check duplicates and supervisor. todo_id takes an unassigned task. Issue/PR URLs in title, goal or prompt prevent duplicates. Use continues, todo_id or distinct_from; other hints are advisory.
+Fixed machine_policy rejects unavailable launchers; flexible moves portable work after health failure with reason. Leads need supervision_policy. Transfer via agent_transfer. Issue/PR URLs prevent duplicates. Use continues, todo_id or distinct_from.
 
-Briefs preserve the owner's request or started_why. Set goal, done_when and out_of_bounds. Writes need criteria (PR/issue defaults to merged+closed unless PR/draft-only); reads need goal. expect_minutes overrides auto estimate. Manual Agents lack estimate_due. Use continues+continues_why to continue, task_retry for failures and task_scope+scope_revision for approved changes.
+Preserve the owner's request or started_why. Set goal, done_when and out_of_bounds. Writes need criteria (PR/issue defaults to merged+closed unless PR/draft-only); reads need goal. expect_minutes overrides auto estimate. Use task_retry for failures and task_scope+scope_revision for approved changes.
 
 Edits require readonly=false and authorized writes. Replace read-only Codex for edits, or agent_send when permissions fit. Claude uses bypassPermissions for both; readonly adds a constraint. Codex/agy read-only use plan unless assistant.readonly_mode=prompt. pi/cursor refuse readonly. role=leader may direct workers via restricted task_plan/task_review; workers cannot delegate.
 
@@ -12,8 +12,7 @@ Use {"backend":{"operation_id":"<id>"}} with todo_id for a saved workspace. For 
 
 Workspace: "new" isolates; {"new":{"branch":"task/my-change"}} names the branch. {"existing":"<cwd or workspace_id>","queue":true} selects it. queue:true or owner in after waits FIFO; otherwise returns owner. readonly defaults to "none" (no workspace). Writable Git uses assistant.task_workspace_preference; explicit existing never switches. Reuse clean checkouts with no active Agent or owner. Use the engine. Start previews default task/<todo id>. Failure starts nothing. Keep accepted workspaces. Respect org read-only.
 
-When machine is omitted, use auto-placement constraints. Writes with overlapping scopes may require a choice. Use the selected scope for execution.
-
+Omit machine to auto-place. Resolve overlapping write scopes and use the chosen scope.
 
 wait_seconds observes up to 50s after dispatch. Only an immediately dispatchable single task waits. Inline observation: completed this input's reply, pending question interaction_id, timeout, cancelled, unavailable, interrupted or failed. Results include known input and session IDs. Never answers questions, accepts tasks, resends or cancels. Normal supervision via task_review still applies. Older nodes time out rather than return an unrelated reply.{{template "shared/mcp_language" .}}
 
