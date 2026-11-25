@@ -302,7 +302,7 @@ describe("Assistant Needs you / In progress trays", () => {
     expect(status().className).toContain("text-ink-2");
   });
 
-  it("presents a mixed usage-limit and foreground-working recheck as active, not Parked", () => {
+  it("presents a mixed usage-limit and foreground-working recheck as active, not Parked", async () => {
     const until = new Date(now.getTime() + 4 * 3_600_000).toISOString();
     const limited: Session = { machine_id: "demo", session_id: "limited-worker", title: "Limited agent", cwd: "/demo", status: "idle", state: "idle", updated_at: at,
       turn_error: "You've hit your usage limit.", turn_error_kind: "usage_limit", turn_error_resets_at: until };
