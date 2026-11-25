@@ -313,15 +313,14 @@ describe("Assistant Needs you / In progress trays", () => {
         supervision: { ...todo.supervision!, state: "parked", parked: { reason: "Check the active work", until, waiting_on: "date", count: 1 } },
       });
     });
-    act(() => entry("running").click());
+    await act(async () => entry("running").click());
     const row = host.querySelector("[data-task-slot]")!;
     expect(row.querySelector("[data-task-status]")!.getAttribute("data-task-status")).toBe("usage_limit");
-    expect(row.querySelector("[data-task-todo-state]")).toBeNull();
     expect(row.textContent).toContain(t("task-wait.recheck", { time: formatDate(until, { dateStyle: "medium", timeStyle: "short" }) }));
     // Once the foreground turn ends, the quiet usage-limited Agent alone does not keep the task active.
     act(() => upsertSession({ machine_id: "demo", session_id: "worker", title: "Demo agent", cwd: "/demo", status: "idle", state: "idle", updated_at: at }));
-    expect(entry("running").textContent).toBe(label.running);
-    expect(entry("parked").textContent).toBe(`${label.parked}1`);
+    expect(host.querySelector("[data-task-slot]")).toBeNull();
+    expect(host.querySelector('[data-parked-task-row="tray-task"]')).not.toBeNull();
   });
 
   it("names what a waiting task waits on in its status column, in the neutral color (#11090)", async () => {

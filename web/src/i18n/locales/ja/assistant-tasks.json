@@ -118,6 +118,7 @@
   "review_parked": "保留中",
   "review_parked_until": "{time} まで保留 · {reason}",
   "review_parked_reason": "保留中 · {reason}",
+  "review_supervisor": "監督の確認待ち",
   "review_accepted": "検収済み",
   "review_cancelled": "取り消し",
   "review_ongoing": "監督中",

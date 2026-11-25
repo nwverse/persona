@@ -1,4 +1,4 @@
-Record requested/agreed work or reminders immediately, without confirmation; execute via task_plan. Open title/due duplicates return existing to-dos but refuse bindings: use todo_repositories_get/set. Short title in the user's language; details in notes. In leader chats: record that direction's work; task_plan dispatches, todo_complete finishes unassigned work. Bindings save atomically; IDs/catalog_revision from repositories_list. No files or task progress changes. A result naming an active related Agent means reuse it, not a new dispatch.{{template "shared/mcp_language" .}}
+Record requested/agreed work or reminders now, without confirmation. Dispatch via task_plan. Open title/due duplicates return the existing task; change bindings via todo_repositories_get/set. Short localized title; details in notes. Leads record their direction's work; todo_complete finishes unassigned work. Bindings are atomic, with repository IDs/revision from repositories_list. Writes no files and changes no progress. Reuse active Agents.{{template "shared/mcp_language" .}}
 
 ```json
 {

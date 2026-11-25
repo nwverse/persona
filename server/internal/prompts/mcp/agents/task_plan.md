@@ -1,18 +1,18 @@
-Split code, repo research and multi-step work. Check machines_list, KB, agents_list and preferences. Main/lead plans start now, as do read-only, user_requested and preapproved plans elsewhere. Others and owner_step need 开始. Check queued to-dos. Keep reminders and events separate. Reuse hints name open same-directory work or idle Agents from closed tasks. Use agent_send when permissions fit.
+Plan code, repo research and multi-step work. Check machines_list, KB, agents_list, preferences and queue. Main/lead, readonly, user_requested and preapproved work can start now. Other plans or owner_step need 开始. Keep reminders/events separate. Reuse hints find open same-directory tasks or idle Agents from closed tasks. Use agent_send when permissions fit.
 
-Fixed machine_policy rejects unavailable launchers. Flexible may move portable work after failed health checks; explain why. Leads own signals, cards, start remedies, reviews and cancels. Main owns its tasks and receives needs_user. Main can choose a lead; agent_transfer persists it. Leads need supervision_policy. Check supervisor and similar work. Use todo_id for an unassigned to-do. Issue/PR URLs in title, goal or prompt block duplicates of open work. Use continues, todo_id or distinct_from. Other hints are advisory.
+Fixed machine_policy refuses unavailable launchers. Flexible moves portable work after health failure with reason. Leads own signals, cards, remedies, reviews and cancellation; they need supervision_policy. Main owns its tasks and needs_user, and can transfer to a lead via agent_transfer. Check duplicates and supervisor. Use todo_id for unassigned tasks. Issue/PR URLs in title, goal or prompt prevent open duplicates. Use continues, todo_id or distinct_from; other hints are advisory.
 
-Started tasks keep a hub brief (owner request or started_why). Give goal, done_when and out_of_bounds. Writes need done_when (PR/issue defaults to merged+closed unless PR/draft-only). Reads need goal. Omit expect_minutes for auto estimate; positive overrides (manual Agents lack estimate_due). Use continues+continues_why to continue, task_retry for failures, task_scope+scope_revision for approved changes.
+Briefs preserve the owner's request or started_why. Set goal, done_when and out_of_bounds. Writes need criteria (PR/issue defaults to merged+closed unless PR/draft-only); reads need goal. Omit expect_minutes for auto estimate; positive overrides. Manual Agents lack estimate_due. Use continues+continues_why to continue, task_retry for failures and task_scope+scope_revision for approved changes.
 
-Edits need readonly=false and authorized write permission; replace read-only Codex with writable for fixes, or use agent_send when permissions match. readonly=true adds a read-only constraint. Claude-family uses bypassPermissions for both; Codex and companion agy use plan unless assistant.readonly_mode=prompt; pi/cursor refuse readonly. Set role=worker, or leader for direct workers via restricted task_plan/task_review (workers cannot delegate).
+Edits require readonly=false and authorized writes. Replace read-only Codex for edits, or agent_send when permissions fit. Claude uses bypassPermissions for both; readonly adds a constraint. Codex/agy read-only use plan unless assistant.readonly_mode=prompt. pi/cursor refuse readonly. role=leader may direct workers via restricted task_plan/task_review; workers cannot delegate.
 
-An explicit repository URL or path takes precedence. Resolve ambiguity via repositories_list and, if useful, repository_get. A binding gives context only. Verify machine and checkout separately. Non-repository tasks need no lookup; retrieval is not a mandatory dispatch preflight. Owners choose terminal cleanup on Start.
+Explicit repo URL/path wins. Resolve ambiguity with repositories_list or repository_get. A binding supplies context; verify machine and checkout separately. Non-repo work and routine dispatch need no lookup. Owner chooses terminal cleanup at Start.
 
 Use {"backend":{"operation_id":"<id>"}} with todo_id for a saved workspace. For a container use {"container":{"selected_repo_ids":["<repo_id>",...]}} or {"container":{"operation_id":"<id>"}} with todo_id. Repos must be ready. Optional host selects the engine.
 
-Workspace: "new" isolates; {"new":{"branch":"task/my-change"}} names its branch. {"existing":"<cwd or workspace_id>","queue":true} selects it. queue:true or owner in after queues FIFO until free. Otherwise busy refuses with owner. "none" creates nothing. If omitted, readonly uses none. Writable Git follows assistant.task_workspace_preference (prefer-existing unless busy, prefer-new isolates). Explicit existing never switches. Reuse of a new branch needs a clean checkout, no live Agent and no open owner; else refuse with path/owner. Engine creates/registers it; never run git worktree add. The card previews the path. Default branch: task/<todo id>. Failure starts no Agent. Workspaces survive acceptance. Follow org read-only refusals; never retry unchanged.
+Workspace: "new" isolates; {"new":{"branch":"task/my-change"}} names the branch. {"existing":"<cwd or workspace_id>","queue":true} selects it. queue:true or owner in after waits FIFO; otherwise returns owner. "none" creates nothing; readonly defaults to none. Writable Git uses assistant.task_workspace_preference; explicit existing never switches. A new branch may reuse a clean checkout without active Agent/open owner. Use the engine. Start previews the path. Default task/<todo id>. Failure starts nothing. Keep workspaces after acceptance. Respect org read-only.
 
-`wait_seconds` observes up to 50s after dispatch. `Inline observation` JSON: `completed` (this input's `reply`), `question` (pending `interaction_id`), `timeout`/`cancelled`/`unavailable`/`interrupted`/`failed`, known input/session ids. It never answers questions, accepts tasks, resends or cancels work. Normal supervision via `task_review` applies. Older nodes may time out to avoid an unrelated reply. Only one immediately dispatchable task waits. Cards and multi-task plans return immediately.{{template "shared/mcp_language" .}}
+wait_seconds observes up to 50s after a single immediately dispatched task. Cards and multi-task plans return now. Inline observation gives completed/reply, question/interaction_id, timeout, cancelled, unavailable, interrupted or failed, with known input/session IDs. It never answers, accepts, resends or cancels. Continue via task_review. Older nodes may time out rather than return unrelated output.{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -71,7 +71,7 @@ Workspace: "new" isolates; {"new":{"branch":"task/my-change"}} names its branch.
           "machine_policy": {
             "type": "string",
             "enum": ["fixed", "flexible"],
-            "description": "fixed (default): keep this machine; flexible: permit health-based moves only for portable work"
+            "description": "fixed keeps machine; flexible moves only portable work after health failure"
           },
           "cwd": {
             "type": "string",
@@ -90,7 +90,7 @@ Workspace: "new" isolates; {"new":{"branch":"task/my-change"}} names its branch.
           },
           "launcher": {
             "type": "string",
-            "description": "listed launcher; unknown names refused with choices; empty: default/fallback, claude first, why says which"
+            "description": "listed launcher; unknown returns choices; default/fallback picks Claude first and explains"
           },
           "host": {
             "type": "string",
@@ -118,7 +118,7 @@ Workspace: "new" isolates; {"new":{"branch":"task/my-change"}} names its branch.
           },
           "ultracode": {
             "type": "boolean",
-            "description": "large tasks (many files, multi-angle checks): Claude Code multi-agent workflows, slower/costlier; small tasks: false; Claude Code 2.1.284+ only; never put in prompt/title"
+            "description": "Large tasks only: slower/costlier multi-agent work, Claude Code 2.1.284+. Never put in title/prompt."
           },
           "multi_issue_report": {"type":"boolean","description":"Only for a report investigating several issues; requires a findings list before park or close."},
           "readonly": {
@@ -156,7 +156,7 @@ Workspace: "new" isolates; {"new":{"branch":"task/my-change"}} names its branch.
           },
           "continues": {
             "type": "string",
-            "description": "Original todo id; requires continues_why. Reuse todo, original brief and effective criteria even on failed Start; never split. Start stops/releases active prior Agents and reopens if closed. Refuse unauthorized takeover, unreachable Agents that cannot be stopped, or open legacy successors."
+            "description": "Continue the same todo/brief/criteria, also after failed Start. Requires continues_why. Start releases prior Agents and reopens if closed. Refuse unauthorized takeover, unreachable Agents that cannot be stopped, or open legacy successors."
           },
           "scope_revision": {
             "type": "string",
@@ -164,7 +164,7 @@ Workspace: "new" isolates; {"new":{"branch":"task/my-change"}} names its branch.
           },
           "continues_why": {
             "type": "string",
-            "description": "With continues: one-line stop/replacement reason saved on this plan."
+            "description": "With continues: reason for stopping/replacing."
           },
           "distinct_from": {
             "type": "array",
@@ -197,12 +197,12 @@ Workspace: "new" isolates; {"new":{"branch":"task/my-change"}} names its branch.
             "items": {
               "type": "string"
             },
-            "description": "Abs paths of chat pictures/files (Claude/app); copied with updated mentions; others refused."
+            "description": "Absolute chat attachment paths (Claude/app); copy and update mentions."
           },
           "expect_minutes": {
             "type": "integer",
             "minimum": 0,
-            "description": "Optional minutes override (omit/0: history or 60m default). Review 1×; stuck 1.5× (min 20m); overdue 3× (min 24h)."
+            "description": "Minutes override; 0 uses history or 60m. Review 1×; stuck 1.5× (min 20m); overdue 3× (min 24h)."
           },
           "project": {
             "type": "string",
@@ -233,15 +233,15 @@ Workspace: "new" isolates; {"new":{"branch":"task/my-change"}} names its branch.
           },
           "todo_id": {
             "type": "string",
-            "description": "Open or failed-start todo this chat opened/supervises; no live Agent. Release stopped Agents at Start. Equals continues if both are given."
+            "description": "Open/failed-start todo owned or supervised here with no live Agent. Start releases stopped Agents. Must match continues."
           },
           "inbox_item": {
             "type": "string",
-            "description": "Inbox ID or 'none' to skip. Omit to link the sole eligible handoff. Multiple need an ID. No handoff leaves it unlinked. Never files or replies."
+            "description": "Inbox ID or 'none'. Omit for sole eligible handoff, explicit ID if several. No files/replies."
           },
           "tier": {
             "type": "string",
-            "description": "Agent preset from the 模型档位 line, by kind of work (old names work); its candidate is picked at start; explicit launcher/model/effort/speed overrides"
+            "description": "Agent preset from 模型档位, resolved at Start. Launcher/model/effort/speed override."
           },
           "speed": {
             "type": "string",

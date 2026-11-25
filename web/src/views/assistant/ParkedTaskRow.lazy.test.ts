@@ -43,7 +43,7 @@ describe("wait information stays off the first screen", () => {
     expect(details).toContain("function TaskProgressMeter(");
     expect(details).toContain('lazyPage(() => import("./TaskActivityDetail").then((m) => m.TaskActivityDetail))');
     expect(details).toContain("<TaskActivityDetail ");
-    expect(details).toContain('data-task-status={isNew ? "just_finished" : rowIsFinished ? "done" : agentKey}');
+    expect(details).toContain('data-task-status={isNew ? "just_finished" : rowIsFinished ? "done" : reviewing ? "review" : agentKey}');
   });
 
   it("keeps all three workspace summary modes available before details load", () => {

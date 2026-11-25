@@ -174,7 +174,8 @@ function expected(kind: Kind, n: number, note: string) {
 describe("selection comments from the Agent's file panel", () => {
   it("reopens the selected HTML source line from a sent comment, even after switching back to Preview", async () => {
     await pick("html");
-    act(() => pill()!.click());
+    await act(async () => pill()!.click());
+    await vi.waitFor(() => expect(host.querySelector('[data-comment-card="1"] textarea')).toBe(document.activeElement));
     writeNote(1, "Check this heading.");
     const text = await send();
     await act(async () => root.render(<><QuoteStack blocks={splitQuotes(text)!.quotes} mid={MID} sid={SID} /><SidePanel /></>));
@@ -196,8 +197,13 @@ describe("selection comments from the Agent's file panel", () => {
     act(() => pill()!.click());
     writeNote(1, "Review these lines.");
     const text = await send();
-    act(() => { sendDraft(KEY, { type: "replace", text }); });
-    act(() => host.querySelector<HTMLButtonElement>('[data-comment-card="1"] button')!.click());
+    await act(async () => { sendDraft(KEY, { type: "replace", text }); });
+    const commentJump = await vi.waitFor(() => {
+      const button = host.querySelector<HTMLButtonElement>('[data-comment-card="1"] button');
+      expect(button).not.toBeNull();
+      return button!;
+    });
+    await act(async () => commentJump.click());
     expect(getPanel()).toMatchObject({ kind: "file", path: "/work/example.ts", mid: MID, sid: SID, line: 2, to: 3 });
   });
 

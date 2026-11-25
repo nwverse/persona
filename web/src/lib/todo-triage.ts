@@ -210,7 +210,7 @@ export function triage(todo: Todo, lookup: SessionLookup | undefined, now: numbe
   }
   // A generic external waiting label is not execution and must not hide a supervisor's explicit hold.
   if (!todo.done_at && review === "parked") return at("parked", "parked");
-  if (status === "working" || status === "waiting" || (!settled && hasActiveAgentWork(todo, lookup))) return at("working", "agent_running");
+  if (status === "working" || status === "waiting") return at("working", "agent_running");
   if (todo.done_at) return at(todo.kind === "concern" && fresh(ms(todo.done_at)) ? "just_done" : "done", "closed");
   if (!settled && hasActiveAgentWork(todo, lookup)) return at("working", "agent_running");
   // A fallback date is not a state transition: keep overdue waits visible until the hub actually wakes them.

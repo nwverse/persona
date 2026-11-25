@@ -59,7 +59,10 @@ export function CommentCard({ draftKey, quote, n, editing, onRemove }: { draftKe
       <div className="flex min-w-0 flex-1 flex-col gap-1 py-px">
         <button
           type="button"
-          onClick={() => goToComment(quote)}
+          onClick={() => {
+            const [mid, ...session] = draftKey.split("/");
+            goToComment(quote, mid, session.join("/"));
+          }}
           title={t("chat-comments.jump")}
           className="flex min-w-0 flex-col gap-0.5 rounded-[6px] text-left transition-colors hover:bg-hover-2 focus-visible:outline-2 focus-visible:outline-accent"
         >

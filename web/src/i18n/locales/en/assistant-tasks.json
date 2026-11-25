@@ -131,6 +131,7 @@
   "review_parked": "Parked",
   "review_parked_until": "Parked until {time} · {reason}",
   "review_parked_reason": "Parked · {reason}",
+  "review_supervisor": "Supervisor reviewing",
   "review_accepted": "Accepted",
   "review_cancelled": "Cancelled",
   "review_ongoing": "Supervised",
