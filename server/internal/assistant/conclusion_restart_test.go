@@ -29,7 +29,7 @@ func TestSupervisionConclusionSurvivesManagerRestart(t *testing.T) {
 		rawURL = newDatabase(t)
 	} else {
 		dsn, err := url.Parse(rawURL)
-		if err != nil || dsn.Scheme != "postgres" || !strings.HasPrefix(dsn.Path, "/persona_owndb_t_") {
+		if err != nil || (dsn.Scheme != "postgres" && dsn.Scheme != "postgresql") || !strings.HasPrefix(dsn.Path, "/persona_owndb_t_") {
 			t.Fatal("child requires the parent's disposable database")
 		}
 	}

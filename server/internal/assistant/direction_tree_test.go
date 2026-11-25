@@ -781,8 +781,8 @@ func TestDirectionTreeSupervisorHeldDirectAndFoldedSubagentCards(t *testing.T) {
 	if alphaTasks[failedStartID].State != treeWorking {
 		t.Errorf("supervised failed start state = %q, want %q", alphaTasks[failedStartID].State, treeWorking)
 	}
-	if alphaTasks[userCheckID].State != treeReview {
-		t.Errorf("user_check task state = %q, want %q", alphaTasks[userCheckID].State, treeReview)
+	if alphaTasks[userCheckID].State != treeNeedsYou {
+		t.Errorf("user_check task state = %q, want %q", alphaTasks[userCheckID].State, treeNeedsYou)
 	}
 	if alphaTasks[genuineDecideID].State != treeNeedsYou {
 		t.Errorf("owner decision task state = %q, want %q", alphaTasks[genuineDecideID].State, treeNeedsYou)
@@ -790,8 +790,8 @@ func TestDirectionTreeSupervisorHeldDirectAndFoldedSubagentCards(t *testing.T) {
 	if !dirAlpha.Running {
 		t.Errorf("dir-alpha Running = false, want true while supervisor handles held agent cards")
 	}
-	if dirAlpha.Counts.NeedsYou != 1 {
-		t.Fatalf("dir-alpha counts = %+v, want NeedsYou=1", dirAlpha.Counts)
+	if dirAlpha.Counts.NeedsYou != 2 {
+		t.Fatalf("dir-alpha counts = %+v, want owner decision and owner verification", dirAlpha.Counts)
 	}
 	if got := dirAlpha.Counts.Working + dirAlpha.Counts.NeedsYou + dirAlpha.Counts.Stuck + dirAlpha.Counts.Review + dirAlpha.Counts.Planned; got != len(dirAlpha.Tasks) {
 		t.Fatalf("dir-alpha 5-state sum = %d, len(tasks) = %d", got, len(dirAlpha.Tasks))

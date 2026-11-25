@@ -687,7 +687,7 @@ func (tb *treeBuild) directionOf(t Todo) string {
 }
 
 // state is listed task t's state in the tree (first match wins). Needs you follows the authoritative to-do projection
-// so supervisor-held cards, supervised failed starts, deferred can_wait decisions, user_check, and dismissed decisions
+// so supervisor-held cards, supervised failed starts, deferred can_wait decisions and dismissed decisions
 // stay out of counts.needs_you and agree with GET /api/v1/todos counts.needs_you.
 func (tb *treeBuild) state(t listedTodo) string {
 	tr := tb.placed[t.ID]
