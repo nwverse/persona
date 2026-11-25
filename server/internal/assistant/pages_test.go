@@ -76,6 +76,9 @@ func pagesTestService(t *testing.T, also ...func(string, ...any)) (*Service, *pa
 		t.Fatal(err)
 	}
 	t.Cleanup(database.Close)
+	if err := database.TruncateForTest(ctx); err != nil {
+		t.Fatal(err)
+	}
 	conn, err := pgx.Connect(ctx, url)
 	if err != nil {
 		t.Fatal(err)
