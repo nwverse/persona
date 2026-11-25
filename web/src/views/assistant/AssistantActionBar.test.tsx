@@ -182,8 +182,9 @@ describe("Assistant Needs you / In progress trays", () => {
     expect(rows.some((row) => row.querySelector(".text-green"))).toBe(false);
     expect(host.querySelectorAll("[data-pr-waiting-row]")).toHaveLength(1);
     expect(host.querySelectorAll('[data-parked-task-row] [data-wait-collapsed="true"]')).toHaveLength(2);
-    act(() => host.querySelector<HTMLButtonElement>("[data-pr-waiting-row] [data-wait-toggle]")!.click());
-    expect([...host.querySelectorAll<HTMLAnchorElement>("[data-pr-waiting-row] a")].map((a) => a.href)).toEqual([pr, "https://github.com/example/demo/pull/51"]);
+    const mergeRow = host.querySelector<HTMLElement>('[data-pr-waiting-row="merge-wait"]')!;
+    await act(async () => mergeRow.querySelector<HTMLButtonElement>("[data-wait-toggle]")!.click());
+    expect([...mergeRow.querySelectorAll<HTMLAnchorElement>("[data-wait-source]")].map((a) => a.href)).toEqual([pr, "https://github.com/example/demo/pull/51"]);
     expect(host.querySelectorAll("[data-task-slot]")).toHaveLength(1);
     expect(host.querySelectorAll("[data-parked-task-row]")).toHaveLength(2);
     const all = [...host.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent === t("assistant-tasks.all"))!;
@@ -510,12 +511,13 @@ describe("Assistant Needs you / In progress trays", () => {
     act(() => entry("running").click());
     const slots = host.querySelectorAll("[data-task-slot]");
     expect(slots).toHaveLength(1);
-    expect(host.textContent).toContain("Waiting on another team");
     // Its parked line and the shared open count survive the inactivity window.
-    expect(host.querySelector('[data-parked-task-row="tray-parked"] [data-wait-collapsed="true"]')).not.toBeNull();
-    act(() => host.querySelector<HTMLButtonElement>('[data-parked-task-row="tray-parked"] [data-wait-toggle]')!.click());
-    expect(host.textContent).toContain("Waiting on another team");
-    expect(host.querySelector('[data-parked-task-row="tray-parked"] .text-green')).toBeNull();
+    const parkedRow = host.querySelector<HTMLElement>('[data-parked-task-row="tray-parked"]')!;
+    expect(parkedRow.querySelector('[data-wait-collapsed="true"]')).not.toBeNull();
+    expect(parkedRow.querySelector("[data-wait-reason]")).toBeNull();
+    await act(async () => parkedRow.querySelector<HTMLButtonElement>("[data-wait-toggle]")!.click());
+    expect(parkedRow.querySelector("[data-wait-reason]")?.textContent).toBe("Waiting on another team");
+    expect(parkedRow.querySelector(".text-green")).toBeNull();
   });
 
   it("shows the recorded wait contact in the parked tray", async () => {

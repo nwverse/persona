@@ -26,7 +26,7 @@ describe("wait information stays off the first screen", () => {
   });
 
   it("loads task details' unchanged words after the first screen", () => {
-    expect(Object.keys(details)).toEqual(expect.arrayContaining(["workspace_engine_path", "plan_edit_model_placeholder_kept", "tray_unattended"]));
+    expect(Object.keys(details)).toEqual(expect.arrayContaining(["workspace_engine_path", "tray_unattended"]));
     const inStartup = startupMatcher(startup);
     for (const key of Object.keys(details)) {
       expect(tasks).not.toHaveProperty(key);
@@ -41,7 +41,8 @@ describe("wait information stays off the first screen", () => {
     expect(entry).not.toContain("function TaskProgressMeter(");
     expect(details).toContain("export function ProgressTaskRow(");
     expect(details).toContain("function TaskProgressMeter(");
-    expect(details).toContain("tasks.BackgroundWorkDetail");
+    expect(details).toContain('lazyPage(() => import("./TaskActivityDetail").then((m) => m.TaskActivityDetail))');
+    expect(details).toContain("<TaskActivityDetail ");
     expect(details).toContain('data-task-status={isNew ? "just_finished" : rowIsFinished ? "done" : agentKey}');
   });
 
