@@ -32,11 +32,12 @@ func (s *Service) checkOwnerResultBeforeAccept(ctx context.Context, t Todo) erro
 	if t.InboxItem == "" {
 		return nil
 	}
-	group, err := s.isGroupInboxItem(ctx, t.InboxItem)
-	if err != nil {
+	if err := s.inboxReady(ctx); err != nil {
 		return err
 	}
-	if group {
+	s.inbox.mu.Lock()
+	defer s.inbox.mu.Unlock()
+	if it := s.inbox.items[t.InboxItem]; it != nil && (it.Kind == KindGroup || it.Kind == KindMention || it.Lark != nil && it.Lark.IsGroup) {
 		return errOwnerResultNeedsReview
 	}
 	return nil
