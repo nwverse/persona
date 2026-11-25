@@ -2,7 +2,7 @@ accepted closes after delivery_gate (default merged: park verified open PRs, req
 
 Accepted done requires one met=true check with evidence per done_when, even with user_check. cannot, cancelled and criteria-free reviews are exempt. Other verdicts may omit checks. Report each met/not_met/dropped, then also_done. Judge the brief over claims.
 
-Uncovered original scope needs needs_user or deferred_scope with user_check or a linked open follow_up_todo_id, even when checks pass. Chat text alone is insufficient.
+For uncovered scope use needs_user or deferred_scope with user_check or a linked follow-up to-do (follow_up_todo_id), even if checks pass. Chat alone is insufficient.
 
 Give accepted outcome/reason/link, and direct PR/MR/doc URL for needs_user. Hub sends/verifies cards unless user_check. Recheck at 24h; reversible needs_user may take recommend at 24h/deadline, irreversible or visible_to_others only remind. can_wait needs low cost, nobody blocked today and at least 12h before deadline. Owner replies asking you to decide, correcting scope or asking context return to supervision. Clarify without repeating or irreversible/external action.
 

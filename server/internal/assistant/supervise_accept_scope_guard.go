@@ -426,7 +426,7 @@ func parseSmallItemNum(s string) int {
 
 func cleanScopeItem(s string) string {
 	s = strings.TrimSpace(s)
-	s = strings.TrimRight(s, ";；,，。.")
+	s = strings.TrimRight(s, ";；,，。.") // i18n-ignore: punctuation from localized numbered lists
 	s = strings.TrimSpace(s)
 	if strings.HasPrefix(s, "**") && strings.HasSuffix(s, "**") && len(s) > 4 {
 		s = strings.TrimSpace(s[2 : len(s)-2])

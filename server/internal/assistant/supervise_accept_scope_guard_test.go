@@ -533,7 +533,14 @@ func TestAcceptScopeGuardTreatsOwnerConfirmOutcomeDecisionAsOpenWait(t *testing.
 			}},
 		},
 	}
+	p, err := s.loadPlan(ctx, todo.PlanID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	s.setStore(func() Store { return st })
+	if err := s.savePlan(ctx, p); err != nil {
+		t.Fatal(err)
+	}
 	setSettings(t, s, func(v *Settings) { v.Main = "conv1" })
 	t.Cleanup(func() { s.tasks.outcomeRuns.Wait() })
 
@@ -542,7 +549,7 @@ func TestAcceptScopeGuardTreatsOwnerConfirmOutcomeDecisionAsOpenWait(t *testing.
 		"note":    "Code fix merged",
 		"checks":  []ReviewCheck{{Criterion: doneWhen[0], Met: true, Evidence: "PR #901 merged"}},
 	})
-	_, err := s.runTool(ctx, "server", "conv1", "task_review", raw)
+	_, err = s.runTool(ctx, "server", "conv1", "task_review", raw)
 	if err == nil || !strings.Contains(err.Error(), "bare accepted refused") || !strings.Contains(err.Error(), "Production data cleanup") {
 		t.Fatalf("expected unsettled outcome decision to refuse bare accepted, got: %v", err)
 	}

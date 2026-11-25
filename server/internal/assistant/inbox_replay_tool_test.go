@@ -3,6 +3,7 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -41,7 +42,7 @@ func TestInboxReplayToolForwardsBoundedReplay(t *testing.T) {
 	}
 	if req.Round != "" || req.LarkReplay == nil || req.LarkReplay.ChatID != "oc_example_chat" ||
 		req.LarkReplay.Start != "2026-11-13T10:00:00Z" || req.LarkReplay.End != "2026-11-13T10:30:00Z" ||
-		strings.Join(req.LarkReplay.MessageIDs, ",") != "om_first,om_second" {
+		!slices.Equal(req.LarkReplay.MessageIDs, []assistantwire.InboxReplayMessageID{"om_first", "om_second"}) {
 		t.Fatalf("InboxCollect replay request = %+v", req)
 	}
 }

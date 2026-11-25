@@ -189,7 +189,7 @@ func TestInboxAuthDoesNotCacheUnverifiedBotIdentity(t *testing.T) {
 	}
 	t.Setenv("LARKCLI_FAKE_BOT_INFO", `{"data":{"open_id":"ou_example_verified_bot"}}`)
 	auth, err := c.inboxAuth(context.Background())
-	if err != nil || auth.BotOpenID != "ou_example_verified_bot" || c.inboxBotOpenID != auth.BotOpenID {
+	if err != nil || auth.BotOpenID != "ou_example_verified_bot" || c.inboxBotOpenID != string(auth.BotOpenID) {
 		t.Fatalf("bot identity lookup was not retried: auth=%+v err=%v", auth, err)
 	}
 	t.Setenv("LARKCLI_FAKE_BOT_INFO", `{"data":{"open_id":"ou_"}}`)

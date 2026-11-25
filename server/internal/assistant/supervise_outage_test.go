@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -190,7 +191,7 @@ func TestGoldenOutageRecoveryLanguages(t *testing.T) {
 				Suppressed:   3,
 				Interrupted:  2,
 				Unjudged:     1,
-				LatestState:  outageStateLabel(tc.lang, "stopped_error"),
+				LatestState:  i18n.T(i18n.Lang(tc.locale), "assistant-outage_state.stopped_error"),
 				LatestDetail: "503 Service Unavailable: no eligible upstream account",
 			})
 			golden(t, "outage_recovery."+tc.locale, got)

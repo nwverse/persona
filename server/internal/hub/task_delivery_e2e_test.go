@@ -61,12 +61,12 @@ func TestTaskDeliveryTrackingOverTheBus(t *testing.T) {
 	now := time.Now().UTC()
 	editSessions(n.m, func([]proto.Session) []proto.Session {
 		return []proto.Session{{SessionID: "main-1", Cwd: convDir, Title: "Persona", UpdatedAt: now},
-			{SessionID: "side-2", Cwd: convDir, Title: "Side chat", UpdatedAt: now.Add(-time.Minute)}}
+			{SessionID: "side-2", Cwd: convDir, Title: "Side chat", SourceKind: proto.SourceRuntime, UpdatedAt: now.Add(-time.Minute)}}
 	})
 	n.known["main-1"], n.known["side-2"] = true, true
 	taskNode := connectTaskNode(t, h, "box")
 	taskNode.nextID = "agent-old-1"
-	// Leave the legacy switch off: new side-chat work must still be supervised by main, never by a new background stream.
+	// This legacy runtime has no supervision-policy channel, so its work falls back to main.
 	if err := store.PutSetting(ctx, "assistant", assistant.Settings{MachineID: "server", Main: "main-1", Timezone: "Asia/Shanghai"}); err != nil {
 		t.Fatal(err)
 	}

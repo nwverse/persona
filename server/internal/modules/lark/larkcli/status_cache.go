@@ -144,6 +144,12 @@ func (r *Runner) readVersion(ctx context.Context) (string, error) {
 	return version, nil
 }
 
+// FreshAuthStatus reads account identity directly for a bound operation that must detect account switches.
+func (r *Runner) FreshAuthStatus(ctx context.Context) (AuthStatus, error) {
+	out, err := r.execute(ctx, []string{"auth", "status"}, outputAuth)
+	return r.authResult(out, err)
+}
+
 // AuthStatus reads the user identity without touching credentials or changing lark-cli configuration. Results
 // are shared for authStatusTTL per execution profile, failures for failureTTL; anything that can change the
 // sign-in state drops them (invalidateAuth).

@@ -45,7 +45,11 @@ func (s *Service) toolInboxReplay(ctx context.Context, args json.RawMessage) (st
 		return "", err
 	}
 	if !in.ReadOnly {
-		req := assistantwire.InboxLarkReplay{ChatID: in.ChatID, Start: in.Start, End: in.End, MessageIDs: in.MessageIDs}
+		ids := make([]assistantwire.InboxReplayMessageID, len(in.MessageIDs))
+		for i, id := range in.MessageIDs {
+			ids[i] = assistantwire.InboxReplayMessageID(id)
+		}
+		req := assistantwire.InboxLarkReplay{ChatID: assistantwire.InboxReplayChatID(in.ChatID), Start: in.Start, End: in.End, MessageIDs: ids}
 		if err := s.appCall(ctx, assistantwire.AppInbox, assistantwire.InboxCollect,
 			assistantwire.InboxCollectRequest{LarkReplay: &req}, nil); err != nil {
 			return "", err

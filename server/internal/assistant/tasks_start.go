@@ -810,7 +810,7 @@ func (s *Service) activateDeferredTaskStart(ctx context.Context, t *PlanTask, mi
 // closeDeferredTaskStart discards a newly created ACP session that provably never got its first prompt. It is not used
 // for an uncertain activation: that session may already be running and remains linked for recovery instead.
 func (s *Service) closeDeferredTaskStart(ctx context.Context, t *PlanTask, mid, sid string) {
-	if t.deferredStart == nil {
+	if t.deferredStart == nil || t.startedAgent != "agy" {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), taskFailTimeout)

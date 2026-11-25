@@ -781,9 +781,20 @@
         "group": {"$ref": "#/$defs/ConnectorThingGroup"},
         "id": {"type": "string"},
         "meta": {"description": "An event's own state, kept and handed back by the hub as it is."},
-        "parent": {"$ref": "#/$defs/ConnectorThingParent"}
+        "parent": {"$ref": "#/$defs/ConnectorThingParent"},
+        "owner_promise": {"$ref": "#/$defs/ConnectorOwnerPromise"}
       },
       "required": ["thread", "kind"]
+    },
+    "ConnectorOwnerPromise": {
+      "type": "object",
+      "properties": {
+        "chat_id": {"type": "string"},
+        "topic_id": {"type": "string"},
+        "request_id": {"type": "string"},
+        "model": {"type": "boolean"}
+      },
+      "required": ["chat_id", "topic_id"]
     },
     "ConnectorTag": {
       "type": "object",

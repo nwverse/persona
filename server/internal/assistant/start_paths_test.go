@@ -46,7 +46,8 @@ var supervisedStarts = map[string]string{
 	// agent_send's resume of a stopped agent: on an open task of the caller's, or the task the send made (#8099)
 	"resumeAndSend": "resumeAndSend",
 	// a timed-out task's original session: the user's Resume keeps its existing supervision ledger
-	"continueTimedOut": "continueTimedOut",
+	"continueTimedOut":        "continueTimedOut",
+	"executeOwnerTodoHandoff": "startSupervisionRound", // the replacement is linked to the existing to-do
 }
 
 // startOptOuts are the start paths that stay unsupervised on purpose, with why. Each is the user's own conversation or

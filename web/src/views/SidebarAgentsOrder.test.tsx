@@ -224,9 +224,13 @@ describe("the paged list's Filter", () => {
     localStorage.setItem("persona.agentGrouping", "machine");
     await setup(true);
     display({ sort_by_activity: false });
-    await flush();
-    expect(host.querySelector("[data-paged-sessions]")).not.toBeNull();
-    expect(names()).toBe("first computer first");
+    await vi.waitFor(async () => {
+      await flush();
+      expect(host.querySelector("[data-paged-sessions]")).not.toBeNull();
+      expect(agentsText()).toContain("第一台");
+      expect(agentsText()).toContain("第二台");
+      expect(names()).toBe("first computer first");
+    });
   });
 
   it("orders the paged list's computers by their newest session when the sort is on", async () => {

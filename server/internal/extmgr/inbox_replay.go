@@ -49,7 +49,11 @@ func (h *Manager) replayLarkInbox(ctx context.Context, in assistantwire.InboxLar
 		return fmt.Errorf("lark-cli Inbox is not available")
 	}
 	stage = "read"
-	things, err := replay.ReplayMessages(ctx, in.ChatID, in.Start, in.End, in.MessageIDs)
+	ids := make([]string, len(in.MessageIDs))
+	for i, id := range in.MessageIDs {
+		ids[i] = string(id)
+	}
+	things, err := replay.ReplayMessages(ctx, string(in.ChatID), in.Start, in.End, ids)
 	if err != nil {
 		return err
 	}

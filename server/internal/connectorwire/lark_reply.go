@@ -40,16 +40,19 @@ type LarkReplyObservation struct {
 
 // LarkTopicWatch observes activity in an already linked topic, not a reply to a particular request.
 // Identity is empty only when establishing the binding's configured source for the first time.
+type LarkAppID string
+type LarkAccountOpenID string
+
 type LarkTopicIdentity struct {
-	Brand         string `json:"brand"`
-	AppID         string `json:"app_id"`
-	AccountOpenID string `json:"account_open_id"`
+	Brand         string            `json:"brand"`
+	AppID         LarkAppID         `json:"app_id"`
+	AccountOpenID LarkAccountOpenID `json:"account_open_id"`
 }
 
 type LarkTopicWatch struct {
 	Identity LarkTopicIdentity `json:"identity"`
-	ChatID   string            `json:"chat_id"`
-	ThreadID string            `json:"thread_id"`
+	ChatID   LarkChatID        `json:"chat_id"`
+	ThreadID LarkTopicID       `json:"thread_id"`
 	Since    time.Time         `json:"since"`
 }
 

@@ -6,7 +6,7 @@ For new supervised work, put done_when in task. More on your own task keeps its 
 
 Use handoff for your stopped task; node ack starts wait. Resume onto the Agent's own open task with todo_id, never task.
 
-wait_seconds observes up to 50s after dispatch. Inline observation gives completed/reply, question/interaction_id, timeout, cancelled, unavailable, interrupted or failed, with known input/session IDs. It never answers, accepts, resends or cancels. Continue via task_review. Older nodes may time out rather than return an unrelated reply.{{template "shared/mcp_language" .}}
+wait_seconds observes up to 50s after dispatch. Inline observation: completed this input's reply, pending question interaction_id, timeout, cancelled, unavailable, interrupted or failed. Results include known input and session IDs. Never answers questions, accepts tasks, resends or cancels. Normal supervision via task_review still applies. Older nodes time out rather than return an unrelated reply.{{template "shared/mcp_language" .}}
 
 ```json
 {

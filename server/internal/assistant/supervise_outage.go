@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modelretry"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -671,16 +672,16 @@ func (s *Service) recheckOutageHolds(ctx context.Context, now time.Time) {
 }
 
 func (s *Service) outageLatestState(t Todo, agents []proto.Session, o *superviseOutage, language string) string {
+	lang := i18n.ZhHans
+	switch language {
+	case i18n.En.Name():
+		lang = i18n.En
+	case "Japanese", i18n.Ja.Name():
+		lang = i18n.Ja
+	}
 	var parts []string
 	if t.Supervision != nil && t.Supervision.state(t) == reviewRework && t.Supervision.Round > 0 {
-		switch language {
-		case "English":
-			parts = append(parts, fmt.Sprintf("rework round %d", t.Supervision.Round))
-		case "Japanese", "日本語":
-			parts = append(parts, fmt.Sprintf("やり直し第 %d ラウンド", t.Supervision.Round))
-		default:
-			parts = append(parts, fmt.Sprintf("返工第 %d 轮", t.Supervision.Round))
-		}
+		parts = append(parts, i18n.T(lang, "assistant-outage_state.rework_round", i18n.Args{"n": t.Supervision.Round}))
 	}
 	var latest proto.Session
 	for _, c := range currentTaskAgents(agents, supersededAgents(t, agents)) {
@@ -691,91 +692,28 @@ func (s *Service) outageLatestState(t Todo, agents []proto.Session, o *supervise
 	if latest.SessionID != "" {
 		switch {
 		case latest.Status == proto.StatusOffline || latest.State == proto.StateOffline:
-			parts = append(parts, outageStateLabel(language, "offline"))
+			parts = append(parts, i18n.T(lang, "assistant-outage_state.offline"))
 		case latest.Status == proto.StatusInterrupted:
-			parts = append(parts, outageStateLabel(language, "interrupted"))
+			parts = append(parts, i18n.T(lang, "assistant-outage_state.interrupted"))
 		case latest.TurnError != "":
-			parts = append(parts, outageStateLabel(language, "stopped_error"))
+			parts = append(parts, i18n.T(lang, "assistant-outage_state.stopped_error"))
 		default:
-			parts = append(parts, outageStateLabel(language, "stopped"))
+			parts = append(parts, i18n.T(lang, "assistant-outage_state.stopped"))
 		}
 	} else if o != nil && o.LatestKind == sigUnjudged {
-		parts = append(parts, outageStateLabel(language, "unjudged"))
+		parts = append(parts, i18n.T(lang, "assistant-outage_state.unjudged"))
 	} else {
-		parts = append(parts, outageStateLabel(language, "interrupted"))
+		parts = append(parts, i18n.T(lang, "assistant-outage_state.interrupted"))
 	}
 	if o != nil && o.LatestKind != "" {
 		switch o.LatestKind {
 		case sigUnjudged:
-			parts = append(parts, outageStateLabel(language, "awaiting_judgment"))
+			parts = append(parts, i18n.T(lang, "assistant-outage_state.awaiting_judgment"))
 		case sigInterrupted:
-			parts = append(parts, outageStateLabel(language, "last_interrupted"))
+			parts = append(parts, i18n.T(lang, "assistant-outage_state.last_interrupted"))
 		}
 	}
-	sep := "，"
-	if language == "English" {
-		sep = ", "
-	} else if language == "Japanese" || language == "日本語" {
-		sep = "、"
-	}
-	return strings.Join(parts, sep)
-}
-
-func outageStateLabel(language, key string) string {
-	switch language {
-	case "English":
-		switch key {
-		case "offline":
-			return "agent offline"
-		case "interrupted":
-			return "agent interrupted"
-		case "stopped_error":
-			return "agent stopped with error"
-		case "stopped":
-			return "agent stopped"
-		case "unjudged":
-			return "completion unjudged"
-		case "awaiting_judgment":
-			return "latest symptom: unjudged"
-		case "last_interrupted":
-			return "latest symptom: interrupted"
-		}
-	case "Japanese", "日本語":
-		switch key {
-		case "offline":
-			return "Agent オフライン"
-		case "interrupted":
-			return "Agent 中断"
-		case "stopped_error":
-			return "Agent エラー停止"
-		case "stopped":
-			return "Agent 停止中"
-		case "unjudged":
-			return "完了未判定"
-		case "awaiting_judgment":
-			return "最新事象：未判定"
-		case "last_interrupted":
-			return "最新事象：中断"
-		}
-	default:
-		switch key {
-		case "offline":
-			return "Agent 离线"
-		case "interrupted":
-			return "Agent 已中断"
-		case "stopped_error":
-			return "Agent 因错误停止"
-		case "stopped":
-			return "Agent 已停止"
-		case "unjudged":
-			return "完成状态未判定"
-		case "awaiting_judgment":
-			return "最近一次为未判定"
-		case "last_interrupted":
-			return "最近一次为中断"
-		}
-	}
-	return key
+	return strings.Join(parts, i18n.T(lang, "assistant-outage_state.separator"))
 }
 
 func (s *Service) renderOutageRecovery(ctx context.Context, t Todo, agents []proto.Session, o *superviseOutage) string {

@@ -1,0 +1,11 @@
+{
+  "rework_round": "rework round {n}",
+  "separator": ", ",
+  "offline": "agent offline",
+  "interrupted": "agent interrupted",
+  "stopped_error": "agent stopped with error",
+  "stopped": "agent stopped",
+  "unjudged": "completion unjudged",
+  "awaiting_judgment": "latest symptom: unjudged",
+  "last_interrupted": "latest symptom: interrupted"
+}

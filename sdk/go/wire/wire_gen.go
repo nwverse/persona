@@ -4245,8 +4245,16 @@ type ConnectorInboxThing struct {
 	Group *ConnectorThingGroup `json:"group,omitempty"`
 	ID    string               `json:"id,omitempty"`
 	// An event's own state, kept and handed back by the hub as it is.
-	Meta   json.RawMessage       `json:"meta,omitempty"`
-	Parent *ConnectorThingParent `json:"parent,omitempty"`
+	Meta         json.RawMessage        `json:"meta,omitempty"`
+	Parent       *ConnectorThingParent  `json:"parent,omitempty"`
+	OwnerPromise *ConnectorOwnerPromise `json:"owner_promise,omitempty"`
+}
+
+type ConnectorOwnerPromise struct {
+	ChatID    string `json:"chat_id"`
+	TopicID   string `json:"topic_id"`
+	RequestID string `json:"request_id,omitempty"`
+	Model     bool   `json:"model,omitempty"`
 }
 
 type ConnectorTag struct {
@@ -8145,6 +8153,7 @@ var newDef = map[string]func() any{
 	"ConnectorMedia":                func() any { return new(ConnectorMedia) },
 	"ConnectorCollectResult":        func() any { return new(ConnectorCollectResult) },
 	"ConnectorInboxThing":           func() any { return new(ConnectorInboxThing) },
+	"ConnectorOwnerPromise":         func() any { return new(ConnectorOwnerPromise) },
 	"ConnectorTag":                  func() any { return new(ConnectorTag) },
 	"ConnectorThingExtra":           func() any { return new(ConnectorThingExtra) },
 	"ConnectorThingGroup":           func() any { return new(ConnectorThingGroup) },

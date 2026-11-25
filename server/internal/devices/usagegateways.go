@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/usagesource"
 )
@@ -69,10 +70,7 @@ type UsageSourceConfig struct {
 }
 
 // DirectUsageSource is an installed contribution, separate from persisted manager settings.
-type DirectUsageSource struct {
-	Extension, Contribution, Name string
-	UpdatedAt                     time.Time
-}
+type DirectUsageSource = extwire.DirectUsageSource
 
 // UnmarshalJSON reads a source as manager.json has it, older type names included (usagesource.StoredType): a section
 // written before the relay type had its name keeps working, and the next edit of the source saves the new name.

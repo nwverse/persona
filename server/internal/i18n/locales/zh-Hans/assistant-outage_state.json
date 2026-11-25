@@ -1,0 +1,11 @@
+{
+  "rework_round": "返工第 {n} 轮",
+  "separator": "，",
+  "offline": "Agent 离线",
+  "interrupted": "Agent 已中断",
+  "stopped_error": "Agent 因错误停止",
+  "stopped": "Agent 已停止",
+  "unjudged": "完成状态未判定",
+  "awaiting_judgment": "最近一次为未判定",
+  "last_interrupted": "最近一次为中断"
+}

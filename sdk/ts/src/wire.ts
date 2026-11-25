@@ -4548,6 +4548,14 @@ export interface ConnectorInboxThing {
   /** An event's own state, kept and handed back by the hub as it is. */
   meta?: unknown;
   parent?: ConnectorThingParent;
+  owner_promise?: ConnectorOwnerPromise;
+}
+
+export interface ConnectorOwnerPromise {
+  chat_id: string;
+  topic_id: string;
+  request_id?: string;
+  model?: boolean;
 }
 
 export interface ConnectorTag {

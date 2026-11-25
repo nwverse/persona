@@ -19,6 +19,7 @@ import (
 var terminalClosers = map[string][]string{
 	"session.close": {
 		"forceArchiveConfirmation",   // the user's force archive of an Agent blocked on a confirmation
+		"closeDeferredTaskStart",     // only an unused AGY Companion session, which has no terminal pane
 		"cleanAutoReview",            // a finished review's reviewer, an internal helper (#4754 decision 3)
 		"retireArchived",             // the user's "Archive and close" for a runtime whose declared close needs no terminal
 		"logicalSweep",               // only recorded assistant segment identities, never ordinary coding Agents

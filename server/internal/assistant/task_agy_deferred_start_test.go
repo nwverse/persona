@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -177,7 +178,7 @@ func TestAgyDeferredStartAdoptedAfterLostAnswerStillActivates(t *testing.T) {
 	}
 }
 
-type deferredStartLinkFailStore struct{ Store }
+type deferredStartLinkFailStore struct{ *db.DB }
 
 func (s *deferredStartLinkFailStore) LinkTodoAgentWithSource(context.Context, string, string, string, string, string, string, string, string, string, time.Time) ([]string, error) {
 	return nil, errors.New("injected deferred-start link failure")
@@ -189,7 +190,7 @@ func TestAgyDeferredStartCleansUpDefiniteFailures(t *testing.T) {
 			var s *Service
 			var f *fakeHub
 			if failure == "link" {
-				s, f = newQuietServiceOn(t, &deferredStartLinkFailStore{Store: todoTestDB(t)})
+				s, f = newQuietServiceOn(t, &deferredStartLinkFailStore{DB: todoTestDB(t)})
 			} else {
 				s, f = newQuietService(t)
 				f.failSend = &rpc.Error{Code: "mcp_start_failed", Message: "the MCP server could not start"}

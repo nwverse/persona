@@ -136,11 +136,14 @@ type InboxCollectRequest struct {
 
 // InboxLarkReplay selects source records, not client-supplied message bodies.
 // Search is bounded to one chat, one hour and ten exact message IDs.
+type InboxReplayChatID string
+type InboxReplayMessageID string
+
 type InboxLarkReplay struct {
-	ChatID     string   `json:"chat_id"`
-	Start      string   `json:"start"`
-	End        string   `json:"end"`
-	MessageIDs []string `json:"message_ids"`
+	ChatID     InboxReplayChatID      `json:"chat_id"`
+	Start      string                 `json:"start"`
+	End        string                 `json:"end"`
+	MessageIDs []InboxReplayMessageID `json:"message_ids"`
 }
 
 // TranslateLanguages are the languages translated into (BCP 47, as the apps' language detection names them; a
