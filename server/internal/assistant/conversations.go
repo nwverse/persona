@@ -959,10 +959,8 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 	s.availInput(machine, to, relayKind(msg), time.Now())
 	var res superviseRoundReply
 	if msg.Tool == superviseTool {
-		if hold {
-			// Register only after admission, but before dispatch: a fast MCP call may precede assistant.send's answer.
-			res.holdAt = s.holdPushes(ctx, to)
-		}
+		// Register only after admission, but before dispatch: a fast MCP call may precede assistant.send's answer.
+		res.holdAt = s.holdPushes(ctx, to)
 	}
 	// A supervision message rendered as a round starts from the first turn (supervise_round.go): what the text says
 	// and the switch now decide, also for one queued before a restart or a change of the switch, and whatever model runs it.
