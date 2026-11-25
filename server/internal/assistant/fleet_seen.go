@@ -92,7 +92,7 @@ func (s *Service) recordSessionSeen(ctx context.Context, machine, session string
 
 // markSeen handles read receipts explicitly reported by the owner or their client.
 func (s *Service) markSeen(ctx context.Context, machine, session string) {
-	s.rememberSessionActivity(ctx, machine, session)
+	s.rememberTaskActivity(ctx, machine, session, taskReadActivityPrefix+runtimeListID(machine, session))
 	s.markSessionRead(ctx, machine, session)
 }
 

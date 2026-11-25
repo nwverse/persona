@@ -15,6 +15,9 @@ const taskUserIdle = 10 * time.Minute
 
 const taskActivityKey = "assistant.task_activity"
 
+// An explicit read protects retirement, but can also come from a passive viewer.
+const taskReadActivityPrefix = "read:"
+
 // activityUnknown is sessionActivityReason's answer when the owner's recent activity could not be read.
 const activityUnknown = "the user's recent session activity could not be loaded"
 
@@ -104,19 +107,23 @@ func (s *Service) loadTaskActivity(ctx context.Context) error {
 	return nil
 }
 
-func (s *Service) rememberSessionActivity(ctx context.Context, machine, session string) time.Time {
+func (s *Service) rememberSessionActivity(ctx context.Context, machine, session string) {
+	s.rememberTaskActivity(ctx, machine, session, runtimeListID(machine, session))
+}
+
+func (s *Service) rememberTaskActivity(ctx context.Context, machine, session, key string) {
 	b := &s.taskActivity
 	b.mu.Lock()
 	if b.times == nil {
 		b.times = map[string]time.Time{}
 	}
 	now := time.Now().UTC()
-	b.times[runtimeListID(machine, session)] = now
+	b.times[key] = now
 	b.mu.Unlock()
 	s.cancelSessionRetirement(machine, session)
 	if err := s.loadTaskActivity(ctx); err != nil {
 		s.logf("task activity: load: %v (kept in memory)", err)
-		return now
+		return
 	}
 	// Publish input before storage can block. A transaction's final guard never waits on persistence.
 	b.writing.Lock()
@@ -134,14 +141,14 @@ func (s *Service) rememberSessionActivity(ctx context.Context, machine, session 
 			s.logf("task activity: save: %v (kept in memory)", err)
 		}
 	}
-	return now
 }
 
-func (s *Service) taskUserActivityAt(machine, session string) (time.Time, bool) {
+func (s *Service) taskUserActivityAt(machine, session string) (activity, read time.Time, loaded bool) {
 	b := &s.taskActivity
+	key := runtimeListID(machine, session)
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.times[runtimeListID(machine, session)], b.loaded
+	return b.times[key], b.times[taskReadActivityPrefix+key], b.loaded
 }
 
 type taskCloseHoldError struct {
@@ -237,7 +244,7 @@ func (s *Service) sessionActivitySnapshotReason(machine, session string, now tim
 }
 
 func (s *Service) sessionActivitySnapshotReasonExcept(machine, session string, now time.Time, untouched bool) string {
-	activity, activityLoaded := s.taskUserActivityAt(machine, session)
+	activity, read, activityLoaded := s.taskUserActivityAt(machine, session)
 	s.fleet.mu.Lock()
 	defer s.fleet.mu.Unlock()
 	for _, ref := range s.fleet.clients.Viewing {
@@ -250,6 +257,9 @@ func (s *Service) sessionActivitySnapshotReasonExcept(machine, session string, n
 	}
 	if !activityLoaded {
 		return activityUnknown
+	}
+	if read.After(activity) {
+		activity = read
 	}
 	if !activity.IsZero() && now.Sub(activity) < taskUserIdle {
 		return fmt.Sprintf("the user viewed or messaged Agent %s within the last 10 minutes", short(session))
