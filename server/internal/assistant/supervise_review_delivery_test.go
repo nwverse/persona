@@ -595,7 +595,7 @@ func TestDeliveryGateChecksLinkedRepositoryIssuesAndPRs(t *testing.T) {
 		st := newMemRepoStore()
 		s, _ := newQuietServiceOn(t, st)
 		ctx := context.Background()
-		// 1. Read-only task with linked open issue -> allowed under default merged.
+		// 1. A read-only result with a linked open issue can be sent for owner review under default merged.
 		rawRO, _ := json.Marshal(map[string]any{"tasks": []map[string]any{{
 			"title": "Investigate issue #42", "prompt": "Investigate issue #42",
 			"machine": "box", "cwd": "/code/app", "readonly": true, "user_requested": true, "why": "repo",
@@ -610,8 +610,11 @@ func TestDeliveryGateChecksLinkedRepositoryIssuesAndPRs(t *testing.T) {
 		s.deploy.forge = &fakeForge{merged: false, issueStates: map[string]string{"o/r#42": "open"}}
 		s.deploy.hubBuild = func(context.Context) (string, string, error) { return "dev", "", nil }
 		s.deploy.listPaths = []string{}
-		if _, err := acceptReview(s, roTodo.ID, map[string]any{"checks": []ReviewCheck{}}); err != nil {
+		if _, err := acceptReview(s, roTodo.ID, map[string]any{"checks": []ReviewCheck{}, "user_check": true}); err != nil {
 			t.Fatalf("read-only task was blocked under default merged: %v", err)
+		}
+		if got := todoNow(s, roTodo.ID); got.DoneAt != nil {
+			t.Fatal("read-only task closed before owner review")
 		}
 
 		// 2. Explicit PR-only writable task -> allowed under merged, still blocked under live.
