@@ -109,6 +109,9 @@ func TestAssistantPublicSendSkipsOwnerSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { f.n.stopAssistant(id) })
+	cliWait(t, "the fake CLI to consume the public input", func() bool {
+		return strings.Contains(f.file("stdin.jsonl"), "public mention request")
+	})
 	input := f.file("stdin.jsonl")
 	if !strings.Contains(input, "public mention request") || strings.Contains(input, "snapshot") {
 		t.Fatalf("public input carries an owner snapshot: %s", input)
