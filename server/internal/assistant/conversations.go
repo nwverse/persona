@@ -975,7 +975,7 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 	if msg.Tool == superviseTool {
 		if hold {
 			// Register only after admission, but before dispatch: a fast MCP call may precede assistant.send's answer.
-			res.holdAt, err = s.recordSupervisionHold(ctx, to)
+			res.holdAt, err = s.recordSupervisionHold(ctx, to, msg)
 		} else {
 			err = s.noteSideSupervisionPush(ctx, to, msg)
 		}

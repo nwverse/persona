@@ -12,6 +12,9 @@ Use {"backend":{"operation_id":"<id>"}} with todo_id for a saved workspace. For 
 
 Workspace: "new" isolates; {"new":{"branch":"task/my-change"}} names the branch. {"existing":"<cwd or workspace_id>","queue":true} selects it. queue:true or owner in after waits FIFO; otherwise returns owner. readonly defaults to "none" (no workspace). Writable Git uses assistant.task_workspace_preference; explicit existing never switches. Reuse clean checkouts with no active Agent or owner. Use the engine. Start previews default task/<todo id>. Failure starts nothing. Keep accepted workspaces. Respect org read-only.
 
+When machine is omitted, use auto-placement constraints. Writes with overlapping scopes may require a choice. Use the selected scope for execution.
+
+
 wait_seconds observes up to 50s after dispatch. Only an immediately dispatchable single task waits. Inline observation: completed this input's reply, pending question interaction_id, timeout, cancelled, unavailable, interrupted or failed. Results include known input and session IDs. Never answers questions, accepts tasks, resends or cancels. Normal supervision via task_review still applies. Older nodes time out rather than return an unrelated reply.{{template "shared/mcp_language" .}}
 
 ```json
@@ -28,7 +31,7 @@ wait_seconds observes up to 50s after dispatch. Only an immediately dispatchable
     },
     "supervisor": {
       "type": "string",
-      "description": "optional current leader id (assistant.leaders), selected by main; omitted: the planning lead, otherwise main"
+      "description": "optional leader id (assistant.leaders), selected by main; omitted: planning lead or main"
     },
     "tasks": {
       "type": "array",
@@ -40,7 +43,6 @@ wait_seconds observes up to 50s after dispatch. Only an immediately dispatchable
           "title",
           "prompt",
           "role",
-          "machine",
           "readonly",
           "user_requested",
           "why"
@@ -62,24 +64,36 @@ wait_seconds observes up to 50s after dispatch. Only an immediately dispatchable
           },
           "skip_project_memory": {
             "type": "boolean",
-            "description": "default false; true skips project/direction memory; prompt unchanged"
+            "description": "default false; true skips project/direction memory in prompt"
           },
           "machine": {
             "type": "string",
-            "description": "Machine id; fixed by default."
+            "description": "Machine id; omit for automatic placement."
           },
           "machine_policy": {
             "type": "string",
             "enum": ["fixed", "flexible"],
-            "description": "fixed keeps machine; flexible moves only portable work after health failure"
+            "description": "fixed (default) or flexible (health-based moves for portable work)"
+          },
+          "placement_constraints": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Optional auto-placement constraints when machine is omitted.",
+            "properties": {
+              "os": {"type": "string", "enum": ["linux", "darwin", "windows"]},
+              "capabilities": {"type": "array", "maxItems": 16, "items": {"type": "string"}},
+              "require_hub": {"type": "boolean", "description": "default false (excludes hub)"},
+              "workload": {"type": "string", "enum": ["light", "standard", "heavy"]},
+              "candidate_machines": {"type": "array", "maxItems": 32, "items": {"type": "string"}}
+            }
           },
           "cwd": {
             "type": "string",
-            "description": "Absolute or ~/ project dir, unless workspace.backend or workspace.container supplies it."
+            "description": "Abs or ~/ dir, unless workspace.backend/container supplies it."
           },
           "workspace": {
             "type": ["string", "object"],
-            "description": "workspace policy; omit for default; existing: abs/~/path or workspace id on that machine; no custom root",
+            "description": "workspace policy; omit for default; existing: path or workspace id",
             "oneOf": [
               { "type": "string", "enum": ["new", "none"] },
               { "type": "object", "required": ["backend"], "additionalProperties": false, "properties": { "backend": { "type": "object", "required": ["operation_id"], "additionalProperties": false, "properties": { "operation_id": { "type": "string", "minLength": 1 }, "host": { "type": "string" } } } } },
@@ -94,11 +108,11 @@ wait_seconds observes up to 50s after dispatch. Only an immediately dispatchable
           },
           "host": {
             "type": "string",
-            "description": "agy (Antigravity companion) or an enabled engine"
+            "description": "agy (companion) or enabled engine"
           },
           "model": {
             "type": "string",
-            "description": "model id or alias the agent takes; empty: the launcher's default"
+            "description": "model id/alias; empty: launcher default"
           },
           "permission": {
             "type": "string",
@@ -109,12 +123,12 @@ wait_seconds observes up to 50s after dispatch. Only an immediately dispatchable
               "auto",
               "bypassPermissions"
             ],
-            "description": "mode; empty: writable default; readonly/replacement/Codex rules: see description; TRAE CLI and omp take none"
+            "description": "mode; empty: writable default; TRAE/omp take none"
           },
           "role": {
             "type": "string",
             "enum": ["worker", "leader"],
-            "description": "worker: ordinary; leader (any conversation): starts/reviews direct workers"
+            "description": "worker or leader (starts/reviews direct workers)"
           },
           "ultracode": {
             "type": "boolean",
@@ -123,13 +137,13 @@ wait_seconds observes up to 50s after dispatch. Only an immediately dispatchable
           "multi_issue_report": {"type":"boolean","description":"Only for a report investigating several issues; requires a findings list before park or close."},
           "readonly": {
             "type": "boolean",
-            "description": "true only for a task that must remain read-only; false for explicitly authorized file changes (see the description). The first message adds「本任务只读：不改项目文件、不提交、不对外写入」 only when true"
+            "description": "true only for read-only tasks; false for authorized edits. Adds「本任务只读：不改项目文件、不提交、不对外写入」when true"
           },
           "user_requested": {
             "type": "boolean",
-            "description": "True only if the user's latest message asked for it; else false."
+            "description": "True only if user's latest message asked for it."
           },
-          "owner_step": {"type": "string", "enum": ["money", "outward", "irreversible"], "description": "money, speaking as the user, or an unagreed irreversible step"},
+          "owner_step": {"type": "string", "enum": ["money", "outward", "irreversible"], "description": "money, outward speech, or unagreed irreversible step"},
           "why": {
             "type": "string",
             "description": "{{if eq .Lang "en"}}One-line reason in English for the machine, directory and model.{{else if eq .Lang "ja"}}コンピュータ、ディレクトリ、モデルを選ぶ理由を日本語で一行に記述します。{{else}}Chinese one-line reason for machine, directory and model.{{end}}"
@@ -160,7 +174,7 @@ wait_seconds observes up to 50s after dispatch. Only an immediately dispatchable
           },
           "scope_revision": {
             "type": "string",
-            "description": "With continues after a scope change: exact task_scope scope_revision; refuse stale plans."
+            "description": "With continues after scope change: exact task_scope scope_revision."
           },
           "continues_why": {
             "type": "string",
@@ -189,7 +203,7 @@ wait_seconds observes up to 50s after dispatch. Only an immediately dispatchable
           },
           "started_why": {
             "type": "string",
-            "description": "If not just owner-requested (own idea, 督办 or routine): one-line start reason saved in brief."
+            "description": "Non-owner-requested start reason saved in brief."
           },
           "attachments": {
             "type": "array",
@@ -206,7 +220,7 @@ wait_seconds observes up to 50s after dispatch. Only an immediately dispatchable
           },
           "project": {
             "type": "string",
-            "description": "Existing kb_list projects slug/name for a clear long-term area; no near-duplicates."
+            "description": "Existing kb_list projects slug/name; no near-duplicates."
           },
           "audience": {
             "type": "string",
@@ -246,7 +260,7 @@ wait_seconds observes up to 50s after dispatch. Only an immediately dispatchable
           "speed": {
             "type": "string",
             "enum": ["standard", "fast", "ultrafast"],
-            "description": "new-start speed; standard/omitted: launcher default. Codex: fast, ultrafast; Claude Code: fast only"
+            "description": "new-start speed; standard/omitted: default; Codex: fast/ultrafast; Claude Code: fast"
           },
           "effort": {
             "type": "string",

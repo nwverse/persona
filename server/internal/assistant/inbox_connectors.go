@@ -182,6 +182,7 @@ func (b *inboxBook) applyConnector(id, name string, things []connector.InboxThin
 				b.roundWrite(open)
 				open.Count += moveCount(t)
 				fillConnectorItem(open, t)
+				b.setConnectorExternalPath(open, t)
 				b.replaceContextKeepingMergedMembers(open, open.Context)
 				index.note(open)
 				b.noteReceived(open, prev, nil)
@@ -239,6 +240,7 @@ func (b *inboxBook) applyConnector(id, name string, things []connector.InboxThin
 			it.Suggestion = &InboxSuggestion{Version: 1, Kind: SuggestTodo, Text: t.Preview, At: now.UTC()}
 			it.SuggestSeq = 1
 		}
+		b.setConnectorExternalPath(it, t)
 		b.noteReceived(it, inboxSeen{}, nil)
 		if t.Tier != "" {
 			b.noteTriaged(it)

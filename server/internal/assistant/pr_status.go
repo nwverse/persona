@@ -718,6 +718,7 @@ func (s *Service) applyPRStatus(ctx context.Context, t Todo, status TodoPRStatus
 			s.maybeEmitUnparkedPRMerged(ctx, t.ID, u, held, parkWoke, newlyClosed, preStage)
 		}
 	}
+	s.onPRStatusMergeTrain(ctx, t, status)
 	return nil
 }
 

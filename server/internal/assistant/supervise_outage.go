@@ -671,6 +671,18 @@ func (s *Service) recheckOutageHolds(ctx context.Context, now time.Time) {
 	}
 }
 
+func outageLang(language string) i18n.Lang {
+	switch language {
+	case "English":
+		return i18n.En
+	// i18n-ignore: language identifier returned by answerLanguage
+	case "Japanese", "日本語":
+		return i18n.Ja
+	default:
+		return i18n.ZhHans
+	}
+}
+
 func (s *Service) outageLatestState(t Todo, agents []proto.Session, o *superviseOutage, language string) string {
 	lang := i18n.ZhHans
 	switch language {
