@@ -13,29 +13,36 @@ import (
 )
 
 // promoteSupervision is monotone within a wake-up: a later silent finish cannot hide a user action.
-func (s *Service) promoteSupervision(self string) {
-	key := s.supervisionHoldKey(context.Background(), self)
+func (s *Service) promoteSupervision(self string) error {
+	ctx := context.Background()
+	key := s.supervisionHoldKey(ctx, self)
 	b := &s.supervise
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.init()
-	if _, held := b.hold[key]; held || !b.pendingHold[key].at.IsZero() {
-		b.visible[key] = true
+	if err := s.loadSupervisionHoldsLocked(ctx); err != nil {
+		return err
 	}
+	if pending, ok := b.pendingHold[key]; ok {
+		pending.hold.Visible = true
+		b.pendingHold[key] = pending
+	}
+	return s.promoteSupervisionLocked(ctx, key)
+}
+
+func (s *Service) promoteSupervisionLocked(ctx context.Context, key string) error {
+	b := &s.supervise
+	if hold := b.holds[key]; hold.active(time.Now()) && !hold.Visible {
+		hold.Visible = true
+		b.holds[key] = hold
+		b.holdsDirty = true
+	}
+	return s.saveSupervisionHoldsLocked(ctx)
 }
 
 type pendingSupervisionHold struct {
-	at       time.Time
+	hold     supervisionHold
 	machine  string
 	clientID string
-}
-
-func (s *Service) hasSupervisionHold(id string) bool {
-	b := &s.supervise
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	_, held := b.hold[id]
-	return held || !b.pendingHold[id].at.IsZero()
 }
 
 // A missed transcript check is not proof that the relay never started. Stop
@@ -44,12 +51,16 @@ func (s *Service) hasSupervisionHold(id string) bool {
 func (s *Service) deferSupervisionHold(machine, id, onceID string, at time.Time) {
 	b := &s.supervise
 	b.mu.Lock()
-	if held, ok := b.hold[id]; !ok || held != at {
+	hold := b.holds[id]
+	if at.IsZero() || !hold.At.Equal(at) {
 		b.mu.Unlock()
 		return
 	}
-	delete(b.hold, id)
-	b.pendingHold[id] = pendingSupervisionHold{at, machine, proto.SegmentOnceIDPrefix + onceID}
+	delete(b.holds, id)
+	b.init()
+	b.pendingHold[id] = pendingSupervisionHold{hold, machine, proto.SegmentOnceIDPrefix + onceID}
+	b.holdsDirty = true
+	_ = s.saveSupervisionHoldsLocked(context.Background())
 	b.mu.Unlock()
 	s.publish(context.Background())
 }
@@ -114,32 +125,41 @@ func (s *Service) toolSupervisionFinish(ctx context.Context, self string, args j
 	key := s.supervisionHoldKey(ctx, self)
 	b := &s.supervise
 	b.mu.Lock()
-	_, held := b.hold[key]
+	if err := s.loadSupervisionHoldsLocked(ctx); err != nil {
+		b.mu.Unlock()
+		return "", err
+	}
+	hold := b.holds[key]
 	pending := b.pendingHold[key]
-	restored := false
-	if !held && !pending.at.IsZero() && time.Since(pending.at) <= superviseHoldMax {
+	if !hold.active(time.Now()) && pending.hold.active(time.Now()) {
 		b.mu.Unlock()
 		current := s.pendingSupervisionIsCurrent(ctx, key, pending)
 		b.mu.Lock()
-		// An owner send, another relay, or a newer attempt can replace the hold while the read is in flight.
-		if current && b.pendingHold[key] == pending {
-			b.hold[key] = pending.at
+		hold = b.holds[key]
+		if current && !hold.active(time.Now()) && b.pendingHold[key] == pending {
+			hold = pending.hold
+			b.holds[key] = hold
+			b.holdsDirty = true
+			if err := s.saveSupervisionHoldsLocked(ctx); err != nil {
+				delete(b.holds, key)
+				b.mu.Unlock()
+				return "", err
+			}
 			delete(b.pendingHold, key)
-			restored = true
+			defer s.publish(ctx)
 		}
-		held = b.hold[key] == pending.at
 	}
-	if restored {
-		defer s.publish(ctx)
-	}
-	if !held || a.Visibility == "silent" && b.visible[key] {
+	if !hold.active(time.Now()) || a.Visibility == "silent" && hold.Visible {
 		b.mu.Unlock()
 		return "", errors.New("this is not an unpromoted supervision turn; normal user messages cannot be hidden")
 	}
 	level := "triage"
 	if a.Visibility == "user" {
 		level = "user"
-		b.visible[key] = true
+		if err := s.promoteSupervisionLocked(ctx, key); err != nil {
+			b.mu.Unlock()
+			return "", err
+		}
 	}
 	b.mu.Unlock()
 	body, err := json.Marshal(map[string]string{"visibility": a.Visibility, "summary": a.Summary, "level": level})

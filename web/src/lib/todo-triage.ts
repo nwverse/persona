@@ -107,7 +107,7 @@ function ms(at: string | null | undefined): number {
 }
 
 /** Unread on one session does not hide another session's live turn or background work. */
-function hasActiveAgentWork(todo: Todo, lookup: SessionLookup | undefined): boolean {
+export function hasActiveAgentWork(todo: Todo, lookup: SessionLookup | undefined): boolean {
   return (todo.agents ?? []).some((a) => {
     if (a.released_at || a.start_error) return false;
     const background = lookup?.(a.machine_id, a.session_id)?.background_working;
@@ -212,6 +212,7 @@ export function triage(todo: Todo, lookup: SessionLookup | undefined, now: numbe
   if (!todo.done_at && review === "parked") return at("parked", "parked");
   if (status === "working" || status === "waiting" || (!settled && hasActiveAgentWork(todo, lookup))) return at("working", "agent_running");
   if (todo.done_at) return at(todo.kind === "concern" && fresh(ms(todo.done_at)) ? "just_done" : "done", "closed");
+  if (!settled && hasActiveAgentWork(todo, lookup)) return at("working", "agent_running");
   // A fallback date is not a state transition: keep overdue waits visible until the hub actually wakes them.
   if (!concern && acceptanceStands(todo)) return at("done", "accepted");
   // Live is delivery, not acceptance: an unreviewed live task stays open and awaiting review, however old or seen (#5732).

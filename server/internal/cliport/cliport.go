@@ -42,6 +42,7 @@ type Connector interface {
 	SetStateStore(store cliwire.StateStore)
 	SetInboxSource(prefer string, gatewayAvailable func(context.Context) bool)
 	ObserveTopic(ctx context.Context, watch connectorwire.LarkTopicWatch) (connectorwire.LarkTopicObservation, error)
+	SetManagedInboxVisibility(chats []string, direct bool) error
 	ObserveReply(ctx context.Context, watch connectorwire.LarkReplyWatch) (connectorwire.LarkReplyObservation, error)
 }
 

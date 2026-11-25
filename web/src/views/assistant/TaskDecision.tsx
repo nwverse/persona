@@ -190,7 +190,7 @@ export function WaitingTaskRow({ rowKey, todo, status, countsOpenAttr, tasks }: 
 
 const TaskActivityDetail = lazyPage(() => import("./TaskActivityDetail").then((m) => m.TaskActivityDetail));
 
-export function ProgressTaskRow({ card, conversation, activity, countsOpen, inFinished, fresh = false, onOpen, tasks }: { card: TaskCardMetadata; conversation: string; activity?: BackgroundWork; countsOpen: boolean; inFinished?: boolean; fresh?: boolean; onOpen?: () => void; tasks: typeof draftTasks }) {
+export function ProgressTaskRow({ card, conversation, activity, countsOpen, inFinished, supervisorReview, fresh = false, onOpen, tasks }: { card: TaskCardMetadata; conversation: string; activity?: BackgroundWork; countsOpen: boolean; inFinished?: boolean; supervisorReview?: boolean; fresh?: boolean; onOpen?: () => void; tasks: typeof draftTasks }) {
   const todo = tasks.useTodo(card.todo_id);
   const task = tasks.useTaskNow(todo);
   const plans = useFeed((s) => s.plans);
@@ -216,13 +216,15 @@ export function ProgressTaskRow({ card, conversation, activity, countsOpen, inFi
   const liveWork = !finished && state !== "cancelled" ? activity : undefined;
   const liveLine = backgroundWorkLine(liveWork);
   // parked by its supervisor (#3804): the row says so, until when and why, ahead of what its agent last did
-  const parked = liveWork || finished || state === "cancelled" ? undefined : parkedLine(todo);
+  const agentActive = !finished && state !== "cancelled" && task?.active;
+  const active = !!liveWork || !!agentActive || ["working", "waiting", "unread"].includes(state);
+  const parked = active || finished || state === "cancelled" ? undefined : parkedLine(todo);
   // the status column is the Agent's own state, drawn with the Agents' marks; the to-do's own state is its chip (#6492)
   const agentKey = agentRowKey({ live: !!liveWork, status: state, lead: task?.lead, todo: !!todo, starting });
   const rowIsFinished = !countsOpen && finished;
   const isNew = fresh && !countsOpen;
-  const active = !!liveWork || ["working", "waiting", "unread"].includes(state);
-  const chip = todoChipState({ toStart, status: liveWork ? "working" : state, done: finished, stage: todo?.stage, pr, todo });
+  const reviewing = !!supervisorReview && !liveWork && !finished && state !== "cancelled";
+  const chip = todoChipState({ toStart, status: active ? "working" : state, done: finished, stage: todo?.stage, pr, todo });
   const ask = useStore((s) => tasks.taskAsk(todo ? tasks.taskInteraction(todo, s.interactions, task?.lead) : undefined));
   // what a waiting task waits for (#3274): its agent's own line for it
   const waits = useStore((s) => (todo && state === "waiting" ? waitingLine(todo, taskSessionLookup(s)) : undefined));
@@ -236,7 +238,7 @@ export function ProgressTaskRow({ card, conversation, activity, countsOpen, inFi
   const limit = state === "usage_limit" ? usageLimitLabel(task?.lead, clock) : undefined;
   const closeout = shownCloseout(task?.lead);
   const review = latestReview(todo?.supervision);
-  const resultReady = finished || inFinished || (!liveWork && todo && task && awaitsReview(todo, task.status));
+  const resultReady = finished || inFinished || reviewing || (!liveWork && todo && task && awaitsReview(todo, task.status));
   const conclusion = resultReady ? (review?.verdict === "accepted" && review.note?.trim()) || todo?.done_reason?.trim()
     || (todo?.supervision?.progress?.kind === "done" && progressLine(todo.supervision))
     || (report && field(report, "kind") === "done" && field(report, "text")?.trim())
@@ -251,7 +253,7 @@ export function ProgressTaskRow({ card, conversation, activity, countsOpen, inFi
       if (card.todo_id) openTask(card.todo_id);
       else window.dispatchEvent(new CustomEvent("persona:task-start", { detail: conversation }));
     }} className="grid w-full min-w-0 grid-cols-[1rem_minmax(0,1fr)_1rem] items-center gap-x-3 gap-y-0.5 px-3 py-2.5 text-left hover:bg-hover disabled:cursor-default sm:flex sm:gap-3">
-      <span data-task-mark={isNew ? "just_finished" : rowIsFinished ? "done" : agentKey} className="col-start-1 row-start-1 flex w-4 shrink-0 justify-center">
+      <span data-task-mark={isNew ? "just_finished" : rowIsFinished ? "done" : reviewing ? "review" : agentKey} className="col-start-1 row-start-1 flex w-4 shrink-0 justify-center">
         {isNew ? <StatusMark state="idle" finished size="sm" /> : rowIsFinished ? <tasks.TaskMark status="done" size={8} /> : <StatusMark state={agentRowMark(agentKey)} size="sm" />}
       </span>
       <div data-task-content className="col-start-2 row-start-1 min-w-0 flex-1">
@@ -264,8 +266,8 @@ export function ProgressTaskRow({ card, conversation, activity, countsOpen, inFi
       </div>
       {/* the status in its own right-aligned column (the rows' states scan down it), then the row's end: › where it opens
           something, ✓ once finished, ⓘ for a usage limit (#5569) */}
-      <span data-task-status={isNew ? "just_finished" : rowIsFinished ? "done" : agentKey} data-task-wait={!isNew && agentKey === "waiting" ? task?.wait ?? "unknown" : undefined} className={cx("col-start-2 row-start-2 min-w-0 break-words text-xs sm:max-w-[40%] sm:shrink-0 sm:text-right", isNew ? "text-green" : rowIsFinished ? "text-ink-2" : agentRowTone(agentKey, task?.wait))}>
-        {isNew ? stateName("just_finished") : rowIsFinished ? (accepted ? t("assistant-tasks.review_accepted") : TODO_STATUS_INFO.done.label) : agentRowLabel(agentKey, task?.lead, task?.wait)}
+      <span data-task-status={isNew ? "just_finished" : rowIsFinished ? "done" : reviewing ? "review" : agentKey} data-task-wait={!isNew && agentKey === "waiting" ? task?.wait ?? "unknown" : undefined} className={cx("col-start-2 row-start-2 min-w-0 break-words text-xs sm:max-w-[40%] sm:shrink-0 sm:text-right", isNew ? "text-green" : rowIsFinished || reviewing ? "text-ink-2" : agentRowTone(agentKey, task?.wait))}>
+        {isNew ? stateName("just_finished") : rowIsFinished ? (accepted ? t("assistant-tasks.review_accepted") : TODO_STATUS_INFO.done.label) : reviewing ? t("assistant-tasks.review_supervisor") : agentRowLabel(agentKey, task?.lead, task?.wait)}
       </span>
       <span className="col-start-3 row-start-1 flex w-4 shrink-0 justify-center">
         {finished ? <Icon name="check" className="text-green" /> : state === "usage_limit" ? <Icon name="info" className="text-orange" /> : <Icon name="chevronRight" className="text-ink-3" />}
