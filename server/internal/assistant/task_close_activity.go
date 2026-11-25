@@ -157,7 +157,6 @@ func (s *Service) taskCloseActivityError(ctx context.Context, t Todo, now time.T
 	if t.DoneAt != nil {
 		return nil
 	}
-	s.loadSeen(ctx)
 	_ = s.loadTaskActivity(ctx)
 	return s.taskCloseActivitySnapshotError(t, now)
 }
@@ -229,7 +228,6 @@ func (s *Service) deferTaskReview(ctx context.Context, id string, err error) err
 }
 
 func (s *Service) sessionActivityReason(ctx context.Context, machine, session string, now time.Time) string {
-	s.loadSeen(ctx)
 	_ = s.loadTaskActivity(ctx)
 	return s.sessionActivitySnapshotReason(machine, session, now)
 }
@@ -239,26 +237,21 @@ func (s *Service) sessionActivitySnapshotReason(machine, session string, now tim
 }
 
 func (s *Service) sessionActivitySnapshotReasonExcept(machine, session string, now time.Time, untouched bool) string {
-	persistent := s.fleetStore() != nil
 	activity, activityLoaded := s.taskUserActivityAt(machine, session)
 	s.fleet.mu.Lock()
 	defer s.fleet.mu.Unlock()
 	for _, ref := range s.fleet.clients.Viewing {
 		if ref.MachineID == machine && ref.SessionID == session {
-			if untouched && activityLoaded && (!persistent || s.fleet.seenLoaded) && activity.IsZero() {
+			if untouched && activityLoaded && activity.IsZero() {
 				return "" // this is only a passive viewer; actual activity still wins
 			}
 			return fmt.Sprintf("the user is viewing Agent %s", short(session))
 		}
 	}
-	if persistent && !s.fleet.seenLoaded || !activityLoaded {
+	if !activityLoaded {
 		return activityUnknown
 	}
-	at := s.fleet.seen[[2]string{machine, session}]
-	if activity.After(at) {
-		at = activity
-	}
-	if !at.IsZero() && now.Sub(at) < taskUserIdle {
+	if !activity.IsZero() && now.Sub(activity) < taskUserIdle {
 		return fmt.Sprintf("the user viewed or messaged Agent %s within the last 10 minutes", short(session))
 	}
 	return ""
