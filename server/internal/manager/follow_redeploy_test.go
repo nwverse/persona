@@ -448,6 +448,9 @@ func TestManagerRunUnsupervisedIgnoresBinaryReplacement(t *testing.T) {
 // current binary instead of exiting and does not retry that broken file.
 func TestManagerRunReverifyFailureAfterStopResumes(t *testing.T) {
 	dir, _, write := boundBinaryEnv(t)
+	// The idle probe atomically replaces a file before returning its answer.
+	// Give it time to finish even when the test suite is compiling other packages.
+	idleCheck = time.Second
 	var swapped atomic.Bool
 	release := make(chan struct{})
 	out, runs, err := runBoundInTest(
