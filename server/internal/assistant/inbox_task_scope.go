@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"context"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -159,4 +160,16 @@ func judgeEvidence(task prompts.InboxTask, ev string) bool {
 		return false
 	}
 	return strings.Contains(foldSpace(task.Title), ev) || strings.Contains(foldSpace(task.Notes), ev)
+}
+
+// isGroupInboxItem reports whether a linked item originated in a group conversation.
+func (s *Service) isGroupInboxItem(ctx context.Context, id string) (bool, error) {
+	if err := s.inboxReady(ctx); err != nil {
+		return false, err
+	}
+	b := &s.inbox
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	it := b.items[id]
+	return it != nil && (it.Kind == KindGroup || it.Kind == KindMention || it.Lark != nil && it.Lark.IsGroup), nil
 }
