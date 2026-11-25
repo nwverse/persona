@@ -105,9 +105,10 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		// conclusion card or push, its decision card closed as superseded (never recorded as the owner's choice).
 		WithdrawNeedsUser bool `json:"withdraw_needs_user"`
 		// parked (parked.go): until when it waits (a duration or a time; reason says for what), and on what kind of thing.
-		Until     string        `json:"until"`
-		WaitingOn string        `json:"waiting_on"`
-		Evidence  *ParkEvidence `json:"evidence"`
+		Until     string         `json:"until"`
+		WaitingOn string         `json:"waiting_on"`
+		Evidence  *ParkEvidence  `json:"evidence"`
+		Findings  *findingReview `json:"findings_review"`
 	}
 	if err := json.Unmarshal(args, &a); err != nil {
 		return "", fmt.Errorf("arguments: %v", err)
@@ -118,8 +119,9 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	a.FollowUpTodoID = strings.TrimSpace(a.FollowUpTodoID)
 	switch a.Verdict {
 	case reviewAccepted, reviewRework, reviewNeedsUser, reviewParked, reviewCancelled:
+	case reviewFindings:
 	default:
-		return "", fmt.Errorf("verdict must be accepted, rework, needs_user, parked or cancelled")
+		return "", fmt.Errorf("verdict must be accepted, rework, needs_user, parked, cancelled or findings")
 	}
 	if a.ReworkKind != "" && a.Verdict != reviewRework {
 		return "", fmt.Errorf("rework_kind applies to rework only")
@@ -206,6 +208,14 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	background := s.backgroundSupervises(ctx, self, t)
 	if !s.canReviewLedger(ctx, self, t, t.Supervision) {
 		return "", fmt.Errorf("task %s was not handed out from this conversation", t.ID)
+	}
+	if a.Verdict == reviewFindings {
+		return s.reviewInvestigationFindings(ctx, t, a.Findings, a.Checks, self, func(cur Todo) bool {
+			return s.canReviewLedger(ctx, self, cur, cur.Supervision)
+		})
+	}
+	if a.Findings != nil {
+		return "", errors.New("record findings_review with verdict findings before changing task state")
 	}
 	if withdraw {
 		if err := withdrawNeedsUserError(t, self, isMain); err != nil {
@@ -372,18 +382,39 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		}
 		closing = &taskReviewClose{reason: reason, accepted: verdict == reviewAccepted, untouched: untouched}
 	}
+	var findingErr error
 	var reviewedAt time.Time
 	withdrawGone := false // withdraw_needs_user, but the task stopped waiting for the user meanwhile: nothing is written
 	if ledger {
-		var followUpInvalid bool
 		var guard func(Todo) bool
-		if a.FollowUpTodoID != "" {
-			// Read the linked to-do inside the manager's write boundary.
+		checkFindings := verdict == reviewParked || verdict == reviewAccepted && !a.UserCheck || verdict == reviewCancelled
+		var followUpInvalid bool
+		if checkFindings || a.FollowUpTodoID != "" {
 			guard = func(cur Todo) bool {
-				followUp, ok := s.todoNow(a.FollowUpTodoID)
-				followUpInvalid = !ok || followUp.ID == cur.ID || followUp.DoneAt != nil ||
-					(followUp.PartOf != cur.ID && !slices.Contains(followUp.After, cur.ID))
-				return !followUpInvalid
+				if !s.canReviewLedger(ctx, self, cur, cur.Supervision) {
+					unauthorized = true
+					return false
+				}
+				if a.FollowUpTodoID != "" {
+					followUp, ok := s.todoNow(a.FollowUpTodoID)
+					followUpInvalid = !ok || followUp.ID == cur.ID || followUp.DoneAt != nil ||
+						(followUp.PartOf != cur.ID && !slices.Contains(followUp.After, cur.ID))
+					if followUpInvalid {
+						return false
+					}
+				}
+				if !checkFindings || cur.DoneAt != nil {
+					return true
+				}
+				findingErr = s.investigationTransitionError(ctx, cur, cur.Supervision, park.Evidence)
+				if findingErr == nil && verdict != reviewParked {
+					var acceptedChecks []ReviewCheck
+					if verdict == reviewAccepted && a.Outcome != outcomeCannot {
+						acceptedChecks = checks
+					}
+					findingErr = s.receivedFindingsCloseError(cur, acceptedChecks)
+				}
+				return findingErr == nil
 			}
 		}
 		v, _, err = s.updateSupervisionWithCloseGuarded(ctx, t.ID, guard, func(v *Supervision) bool {
@@ -484,6 +515,9 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	}
 	if err != nil {
 		return "", s.taskCloseToolError(ctx, s.deferTaskReview(ctx, t.ID, err))
+	}
+	if findingErr != nil {
+		return "", findingErr
 	}
 	if unauthorized {
 		return "", fmt.Errorf("task %s was not handed out from this conversation", t.ID)
@@ -949,6 +983,11 @@ func (s *Service) reviewDoneTodoLocked(ctx context.Context, id, reason string, a
 	}
 	if t, ok := s.todoNow(id); ok && t.isConcern() {
 		return false, nil, nil // only its report closes a concern (concerns.go)
+	}
+	if current, ok := s.todoNow(id); ok && current.DoneAt == nil && (ledger == nil || ownerPass) {
+		if err := s.investigationCloseError(ctx, current); err != nil {
+			return false, nil, err
+		}
 	}
 	now := time.Now().UTC()
 	var row db.TodoRow
