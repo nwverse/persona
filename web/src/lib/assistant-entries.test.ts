@@ -18,6 +18,31 @@ it("keeps an Agent interaction on a verifying task under its original conversati
   ]);
 });
 
+it("keeps a user_check child to-do visible in Needs you when its open parent belongs to another conversation or is quiet", () => {
+  const at = "2026-11-10T08:00:00Z";
+  const parent: Todo = {
+    id: "request", title: "Parent request", origin: "other-conversation", created_at: at, updated_at: at,
+    view: { section: "in_progress", reason: "active_agent" },
+  };
+  const step: Todo = {
+    id: "verify", title: "Verify fix", origin: "direction", part_of: "request", created_at: at, updated_at: at,
+    supervision: { state: "user_check", supervisor: "direction" },
+    view: { section: "needs_you", reason: "user_check" },
+    ask: { id: "ask-1", outcome: "done", verdict: "Ready to check", asked_at: at },
+  };
+  const got = assistantEntries({
+    conversation: "direction", main: "main", todos: [parent, step],
+    sessions: [], interactions: [], plans: {}, feed: [], now: Date.parse(at),
+  });
+  expect(got.needsYou).toMatchObject([{ key: "task:verify", todo: { id: "verify" } }]);
+  const quietParent: Todo = { ...parent, origin: "direction", quiet: true };
+  const gotQuiet = assistantEntries({
+    conversation: "direction", main: "main", todos: [quietParent, step],
+    sessions: [], interactions: [], plans: {}, feed: [], now: Date.parse(at),
+  });
+  expect(gotQuiet.needsYou).toMatchObject([{ key: "task:verify", todo: { id: "verify" } }]);
+});
+
 // Android reads the same fixture (AssistantEntriesFixtureTest): the two entries split the same input the same way.
 describe("the Assistant's Needs you and In progress entries (spec/fixtures/entries)", () => {
   for (const c of fixture.cases) {

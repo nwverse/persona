@@ -20,6 +20,7 @@ import persona.core.designsystem.icons.PersonaIcons
 import persona.core.domain.tasks.AssistantExtra
 import persona.core.domain.tasks.AssistantTaskCards
 import persona.core.domain.tasks.decisionOptions
+import persona.core.domain.tasks.reviewState
 import persona.core.domain.tasks.todoRuleCard
 
 /** Acceptance carries the exact round the user read, independently of any later task refresh. */
@@ -39,7 +40,7 @@ internal fun TaskOwnerDecision(todo: Todo, host: AssistantTaskHost) {
                 Text(stringResource(R.string.chat_tray_recommended, recommendation), style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink2)
             }
             if (ask.askedAt.isNotBlank() && (ask.outcome != "decide" || !ask.recommend.isNullOrBlank())) {
-                JButton(stringResource(R.string.chat_tray_accept), {
+                JButton(stringResource(if (todo.reviewState == "user_check") R.string.chat_tray_pass else R.string.chat_tray_accept), {
                     host.tasks.acceptTask(todo, host.onError) { host.onError(IllegalStateException(resources.getString(R.string.chat_tray_accept_changed))) }
                 }, Modifier.testTag("assistant-accept-${todo.id}"), loading = "accept:${todo.id}" in busy)
             }

@@ -217,7 +217,7 @@ export function assistantEntries(input: AssistantEntriesInput): AssistantEntries
     const supervisesHere = todo.supervision?.supervisor === conversation;
     const quietOwnerAskHere = todo.quiet && (isMain || supervisesHere) && (reviewState(todo) === "user_check" ||
       taskReviewDecisionAsk(todo) && !input.deferred?.[decisionLaterKey(todo)]);
-    const hub = hubNeedsYou(quietOwnerAskHere ? { ...todo, quiet: false } : todo, openOf);
+    const hub = hubNeedsYou(quietOwnerAskHere ? { ...todo, quiet: false } : todo, (id) => reviewState(todo) === "user_check" ? false : openOf(id));
     if (asks.length) asking.push({ kind: "task", key, todo, status, asks, countsOpen });
     else if (hub ?? (waits || decision || deliveryApproval || unattended)) {
       // Only the review decision is hidden; a live Agent question above still has its home.
