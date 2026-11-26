@@ -37,12 +37,8 @@ import {
   type TodayBody,
 } from "../../lib/feed";
 import { backgroundWorkLine, type BackgroundWork } from "../../lib/background-work";
-<<<<<<< ours
 import { workflowCounts } from "../../lib/workflows";
-import { dockAgents, type DockAgent, heldDelivery, isRemovable, mostUrgentAgent, openAsk, taskNow, todoStatus, type SessionLookup, type Todo, type TodoStatus } from "../../lib/todos";
-=======
-import { acceptedAtRest, dockAgents, type DockAgent, isRemovable, mostUrgentAgent, openAsk, orphanedLine, personalVerificationAsk, stoppedReason, taskNow, todoStatus, TODO_STATUS_INFO, waitingLine, type SessionLookup, type Todo, type TodoStatus } from "../../lib/todos";
->>>>>>> theirs
+import { dockAgents, type DockAgent, heldDelivery, isRemovable, mostUrgentAgent, openAsk, personalVerificationAsk, taskNow, todoStatus, type SessionLookup, type Todo, type TodoStatus } from "../../lib/todos";
 import { hasActiveAgentWork } from "../../lib/todo-triage";
 import { usageLimitLabel } from "../../lib/usage-limit";
 import { openAgent, openTask } from "../../lib/handoff";
@@ -77,10 +73,7 @@ const ruleLine = (of: RuleCard) => (of.suggestion || underCard.made?.has(of.id!)
 underCard.line = ruleLine;
 import { SentLine } from "./Sent";
 import { feedWake, HandoffCard, HandoffCards, TASK_LINE_SLACK_MS, taskHandoffs } from "./Handoff";
-<<<<<<< ours
-=======
-import { acceptanceStands, latestReview, parkedLine, progressLine, reviewState } from "../../lib/supervision";
->>>>>>> theirs
+import { reviewState } from "../../lib/supervision";
 import { namedLauncher, providerIdNote, providerTitle, useProviderNames } from "../../lib/provider-names";
 import { sameManager, useChosenManager, useLinkManager, useShownManager } from "../../lib/manager-choice";
 import { AnsweredSummary, InteractionCard, underCard } from "../chat/Interactions";
