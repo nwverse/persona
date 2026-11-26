@@ -248,7 +248,7 @@ export function useRecordingMeeting(detail: KBDetail | null | undefined, rec: Re
     const asked = revs.seen;
     const changed = !!revs.changed;
     revs.changed = false;
-    api<unknown>(`/recordings/${enc(id)}/photos`, request.current)
+    api<unknown>(`/recordings/${enc(id)}/photos`, { ...request.current, dedupe: false })
       .then((r) => {
         if (!current() || shown.current !== id || photoRevs.current !== revs) return;
         const list = recordingPhotos(r);
@@ -460,7 +460,7 @@ function useThread(conv: MeetingConversation | undefined, tick: number, auth: Au
     if (!key) return;
     let alive = true;
     // Session routes go to the conversation's own manager: no manager header of the page's.
-    api<ItemsPage>(`${sessionPath(mid, sid)}/items?${THREAD_PAGE}`, { token: auth.token, tokenOwner: auth.tokenOwner })
+    api<ItemsPage>(`${sessionPath(mid, sid)}/items?${THREAD_PAGE}`, { token: auth.token, tokenOwner: auth.tokenOwner, dedupe: false })
       .then((p) => { if (alive && current()) { setPage({ key, items: p.items ?? [], more: !!p.has_more }); setError(""); } })
       .catch((err) => { if (alive && current()) setError(errorText(err)); });
     return () => { alive = false; };

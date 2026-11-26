@@ -307,10 +307,28 @@ func (s *Service) editTodoWithCloseActivity(ctx context.Context, id string, e db
 		f(id)
 	}
 	reopening := e.Done != nil && !*e.Done
-	s.todos.writing.Lock()
+	var fencedSessions [][2]string
 	if reopening {
-		// Keep a concurrent ledger writer from publishing an older state over the reopened row.
-		s.supervise.writeMu.Lock()
+		fencedSessions = todoProtectedSessions(cur, e.Responsible)
+	} else if e.SetResponsible && e.Responsible != nil && e.Responsible.Kind == db.ResponsibleSession && e.Responsible.SessionID != "" {
+		fencedSessions = [][2]string{{e.Responsible.MachineID, e.Responsible.SessionID}}
+	}
+	for {
+		s.todos.writing.Lock()
+		if ch := s.idleCloseFenceForSessions(fencedSessions); ch != nil {
+			s.todos.writing.Unlock()
+			select {
+			case <-ch:
+				continue
+			case <-ctx.Done():
+				return Todo{}, ctx.Err()
+			}
+		}
+		if reopening {
+			// Keep a concurrent ledger writer from publishing an older state over the reopened row.
+			s.supervise.writeMu.Lock()
+		}
+		break
 	}
 	unlock := func() {
 		if reopening {
