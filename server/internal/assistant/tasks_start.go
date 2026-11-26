@@ -910,6 +910,49 @@ func (s *Service) closeDeferredTaskStart(ctx context.Context, t *PlanTask, mid, 
 	}
 }
 
+// parkActiveTodoBlockers checks whether t currently has active persistent blockers under todos_v2.
+// When blocked, it re-parks the plan task into blockerWaitQueueKey (clearing any prior Claimed/Gateway/Workspace
+// queue state while keeping t.Machine and t.Cwd intact) and returns true so runPlanTaskStart aborts launch cleanly
+// without marking the to-do failed. When todos_v2 is off, this is a zero-overhead no-op returning false.
+func (s *Service) parkActiveTodoBlockers(ctx context.Context, planID string, i int, t PlanTask, retry bool) bool {
+	if !s.settings(ctx).todosV2On() {
+		return false
+	}
+	refs := s.activeTodoBlockerRefs(ctx, t.TodoID)
+	if len(refs) == 0 {
+		return false
+	}
+	q := s.blockerWaitQueue(refs)
+	q.Retry = retry
+	pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), taskFailTimeout)
+	defer cancel()
+	switch {
+	case t.RequestGate != "" && t.Queue != nil:
+		s.replaceTaskQueue(pctx, t, q, queueOwnerStart)
+	case t.claimedGatewayStart():
+		s.replaceTaskQueue(pctx, t, q, queueQuotaStart)
+	case t.Queue != nil && t.Queue.Claimed:
+		s.replaceTaskQueue(pctx, t, q, queueCAS)
+	default:
+		var savedPlacement *placement
+		if err := s.patchPlanTask(pctx, planID, i, func(pt *PlanTask) {
+			if pt.TodoID != t.TodoID {
+				return
+			}
+			pt.Queue = q
+			pt.Placement = queuedPlacement(*pt, q)
+			savedPlacement = pt.Placement
+			pt.Error, pt.ErrorCode, pt.ErrorArgs = "", "", nil
+		}); err != nil {
+			s.logf("task %s: park active todo blockers: %v", t.TodoID, err)
+		} else if savedPlacement != nil {
+			s.savePlacement(pctx, savedPlacement)
+		}
+	}
+	s.logf("task %s: deferred start until active todo blockers clear (%d active)", t.TodoID, len(refs))
+	return true
+}
+
 // runPlanTaskStart is the shared start body; its caller owns the idle reservation through every return path.
 func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTask, retry bool) {
 	t.planID, t.planIndex = planID, i
@@ -938,6 +981,9 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 			t.admissionRelease = nil
 		}
 	}()
+	if s.parkActiveTodoBlockers(ctx, planID, i, t, retry) {
+		return
+	}
 	placed, placedWhy, placedPermission := t.Machine, t.Why, t.Permission
 	if t.Role == roleLeader { // legacy one-shot tool discovery may wait for this link (task_leader.go)
 		s.leaderStarts.Add(1)
@@ -1187,12 +1233,6 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 		failed.ErrorCode, failed.ErrorArgs = code, args
 		retryWith = s.retryLaunchers(ctx, m, failed, err)
 	}
-	if ferr := s.failTodo(ctx, t.TodoID, reason); ferr != nil {
-		s.logf("task %s: fail: %v", t.TodoID, ferr)
-	}
-	if t.HandoffID != "" {
-		_, _ = s.recordTodoHandoffDelivery(ctx, t.HandoffID, t.Machine, "", "", handoffDeliveryRejected, err.Error())
-	}
 	if perr := s.patchPlanTask(ctx, planID, i, func(pt *PlanTask) {
 		pt.Error = err.Error()
 		var problem *taskworkspace.Problem
@@ -1207,6 +1247,12 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 		}
 	}); perr != nil {
 		s.logf("plan %s: task %d's start error: %v", planID, i, perr)
+	}
+	if ferr := s.failTodo(ctx, t.TodoID, reason); ferr != nil {
+		s.logf("task %s: fail: %v", t.TodoID, ferr)
+	}
+	if t.HandoffID != "" {
+		_, _ = s.recordTodoHandoffDelivery(ctx, t.HandoffID, t.Machine, "", "", handoffDeliveryRejected, err.Error())
 	}
 	s.tasks.mu.Lock()
 	s.tasks.receipted[t.TodoID] = time.Now()
@@ -1442,8 +1488,20 @@ func (s *Service) retryTaskStart(ctx context.Context, todoID string, with retryW
 	}
 	t.Permission = strings.TrimSpace(t.Permission)
 	if t.Machine == "" {
-		if with.launcher != "" || with.answer != "" {
-			return nil, false, i18n.Err("assistant-tasks.no_machine", i18n.Args{"machine": strconv.Quote(t.Machine)})
+		if with.answer != "" {
+			return nil, false, errAnswerNotWaiting
+		}
+		if with.launcher == "" && with.model != "" {
+			return nil, false, planInvalid{i18n.Err("assistant-tasks.retry_model_without_launcher")}
+		}
+		if err := checkModelID(with.model); err != nil {
+			return nil, false, planInvalid{err}
+		}
+		from := s.ranLauncher(ctx, t)
+		if with.launcher != "" {
+			t.Launcher, t.Model, t.Tier = with.launcher, with.model, ""
+			t.LauncherDefaultModel = with.model == ""
+			t.RetryWith = nil
 		}
 		reopened, ok, err := s.reopenFailedTodo(ctx, todoID)
 		if err != nil {
@@ -1458,15 +1516,29 @@ func (s *Service) retryTaskStart(ctx context.Context, todoID string, with retryW
 		}
 		q := s.pendingPlacementQueueEntry(ctx, p.ID, 1, 0, s.placementNow())
 		q.Retry = true
+		var savedPlacement *placement
 		if err := s.patchPlanTask(ctx, p.ID, i, func(pt *PlanTask) {
 			*pt = t
 			pt.Queue = &q
+			pt.Placement = nil
 			pt.Placement = queuedPlacement(*pt, &q)
+			savedPlacement = pt.Placement
 			pt.WorkspaceError = nil
 			pt.Error, pt.ErrorCode, pt.ErrorArgs, pt.RetryWith = "", "", nil, nil
 		}); err != nil {
-			s.logf("plan %s: %v", p.ID, err)
+			s.logf("task %s: retry placement requeue failed (plan %s): %v", todoID, p.ID, err)
+			if ferr := s.failTodo(ctx, todoID, err.Error()); ferr != nil {
+				s.logf("task %s: retry placement rollback fail: %v", todoID, ferr)
+			}
+			return nil, false, err
 		}
+		if savedPlacement != nil {
+			s.savePlacement(ctx, savedPlacement)
+		}
+		if with.launcher != "" && with.launcher != from && with.by != "" {
+			s.remedyStep(ctx, p.Conversation, todoID, startRemedyBody{Action: "retry", By: with.by, LauncherFrom: from, LauncherTo: with.launcher})
+		}
+		s.logf("task %s: retrying its start via placement queue (plan %s)", todoID, p.ID)
 		started = true
 		s.endTaskStart(todoID, st, proto.Session{})
 		s.onPendingPlacementEnqueued(ctx, p.ID, todoID, 1)

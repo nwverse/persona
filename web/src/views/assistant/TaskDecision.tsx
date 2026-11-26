@@ -198,6 +198,7 @@ export function WaitingTaskRow({ rowKey, todo, status, countsOpenAttr, tasks }: 
 }
 
 const TaskActivityDetail = lazyPage(() => import("./TaskActivityDetail").then((m) => m.TaskActivityDetail));
+const TaskWaitInfo = lazyPage(() => import("./TaskWaitInfo").then((m) => m.TaskWaitInfo));
 
 export function ProgressTaskRow({ card, conversation, activity, countsOpen, inFinished, supervisorReview, fresh = false, onOpen, tasks }: { card: TaskCardMetadata; conversation: string; activity?: BackgroundWork; countsOpen: boolean; inFinished?: boolean; supervisorReview?: boolean; fresh?: boolean; onOpen?: () => void; tasks: typeof draftTasks }) {
   const todo = tasks.useTodo(card.todo_id);
@@ -227,7 +228,7 @@ export function ProgressTaskRow({ card, conversation, activity, countsOpen, inFi
   // parked by its supervisor (#3804): the row says so, until when and why, ahead of what its agent last did
   const agentActive = !finished && state !== "cancelled" && task?.active;
   const active = !!liveWork || !!agentActive || ["working", "waiting", "unread"].includes(state);
-  const parked = active || finished || state === "cancelled" ? undefined : parkedLine(todo);
+  const parked = todo?.wait != null || active || finished || state === "cancelled" ? undefined : parkedLine(todo);
   // the status column is the Agent's own state, drawn with the Agents' marks; the to-do's own state is its chip (#6492)
   const agentKey = agentRowKey({ live: !!liveWork, status: state, lead: task?.lead, todo: !!todo, starting });
   const rowIsFinished = !countsOpen && finished;
@@ -236,7 +237,7 @@ export function ProgressTaskRow({ card, conversation, activity, countsOpen, inFi
   const chip = todoChipState({ toStart, status: active ? "working" : state, done: finished, stage: todo?.stage, pr, todo });
   const ask = useStore((s) => tasks.taskAsk(todo ? tasks.taskInteraction(todo, s.interactions, task?.lead) : undefined));
   // what a waiting task waits for (#3274): its agent's own line for it
-  const waits = useStore((s) => (todo && state === "waiting" ? waitingLine(todo, taskSessionLookup(s)) : undefined));
+  const waits = useStore((s) => (todo && todo.wait == null && state === "waiting" ? waitingLine(todo, taskSessionLookup(s)) : undefined));
   // stopped and not done: the hub's completion check says why (#3180); an agent's open question or waiting line says more
   const why = ask || waits ? undefined : stoppedReason(todo, state);
   const stopped = why === undefined ? undefined : why ? t("assistant-tasks.progress_stopped_reason", { reason: why }) : t("assistant-tasks.progress_stopped");
@@ -244,7 +245,7 @@ export function ProgressTaskRow({ card, conversation, activity, countsOpen, inFi
   const orphan = todo && !ask ? orphanedLine(todo) : undefined;
   const nobody = orphan && (orphan.reason ? `${orphan.lead} · ${orphan.reason}` : orphan.lead);
   // a usage limit says what stopped it and when it goes on (the status word on the right says only that it did)
-  const limit = state === "usage_limit" ? usageLimitLabel(task?.lead, clock) : undefined;
+  const limit = todo?.wait == null && state === "usage_limit" ? usageLimitLabel(task?.lead, clock) : undefined;
   const closeout = shownCloseout(task?.lead);
   const review = latestReview(todo?.supervision);
   const resultReady = finished || inFinished || reviewing || (!liveWork && todo && task && awaitsReview(todo, task.status));
@@ -256,7 +257,7 @@ export function ProgressTaskRow({ card, conversation, activity, countsOpen, inFi
   const detail = state === "cancelled" ? review?.note ?? todo?.done_reason ?? (receipt && field(receipt, "summary"))
     : finished || inFinished ? conclusion
     : conclusion ?? limit ?? liveLine ?? parked ?? (closeout?.status === "blocked" ? closeout.waiting : undefined) ?? waits ?? nobody ?? stopped ?? progressLine(todo?.supervision) ?? ask ?? task?.lead?.plan?.current ?? tasks.progressOf(task?.lead)?.text ?? (report && field(report, "text"));
-  return (
+  const row = (
     <button type="button" data-task-slot={card.id} data-counts-open={countsOpen ? "true" : "false"} disabled={!todo && !card.plan_id} onClick={() => {
       onOpen?.();
       if (card.todo_id) openTask(card.todo_id);
@@ -270,7 +271,7 @@ export function ProgressTaskRow({ card, conversation, activity, countsOpen, inFi
           <span className="min-w-0 truncate text-sm font-semibold" title={title}>{title}</span>
           {chip && <span data-task-todo-state className="max-w-1/2 shrink-0 truncate rounded-full bg-field px-1.5 text-xs text-ink-2">{todoChipLabel(chip)}</span>}
         </div>
-        <Suspense fallback={null}><TaskActivityDetail activity={liveWork} detail={detail} pr={prNumber ? t("assistant-tasks.progress_pr", { number: prNumber }) : undefined} todo={active && todo?.supervision?.parked?.waiting_on === "date" ? todo : undefined} /></Suspense>
+        {(todo?.wait == null || liveWork) && <Suspense fallback={null}><TaskActivityDetail activity={liveWork} detail={detail} pr={prNumber ? t("assistant-tasks.progress_pr", { number: prNumber }) : undefined} todo={todo?.wait == null && active && todo?.supervision?.parked?.waiting_on === "date" ? todo : undefined} /></Suspense>}
         {!finished && state !== "cancelled" && meter && <TaskProgressMeter value={meter.value} total={meter.total} blocked={blocked} title={title} />}
       </div>
       {/* the status in its own right-aligned column (the rows' states scan down it), then the row's end: › where it opens
@@ -283,6 +284,8 @@ export function ProgressTaskRow({ card, conversation, activity, countsOpen, inFi
       </span>
     </button>
   );
+  if (todo?.wait == null) return row;
+  return <div>{row}<div className="px-3 pb-2.5"><Suspense fallback={null}><TaskWaitInfo todo={todo} /></Suspense></div></div>;
 }
 
 /** An honest count meter with a readable value and a larger hover target on its task row. */

@@ -9,6 +9,7 @@ import { openTask } from "../../lib/handoff";
 import { startFailureRowLine } from "../../lib/start-failure";
 import { planTaskOf, retryLauncher, retryOnLauncher, startFailureCodeLine } from "../../lib/start-retry";
 import { useStore } from "../../lib/store";
+import { waitSummary } from "../../lib/state-labels";
 import { statusWord, type WaitReason } from "../../lib/todo-wait-reason";
 import { TODO_STATUS_INFO, type Todo, type TodoStatus } from "../../lib/todos";
 import { toast } from "../../ui/atoms";
@@ -23,6 +24,7 @@ export const ROW_ACTIONS = "flex items-center gap-4 pl-6 text-[12.5px]";
 
 /** The task's line in Needs you when no card of its agent stands for it: what it waits for. */
 export function waitsLabel(todo: Todo, status: TodoStatus, wait?: WaitReason): string {
+  if (todo.wait != null) return waitSummary(todo.wait);
   if (todo.supervision?.state === "user_check") return t("assistant-tasks.review_user_check");
   if (todo.supervision?.state === "pending_review") return t("assistant-tasks.review_pending");
   if (todo.supervision?.state === "needs_user") return t("assistant-tasks.review_needs_user");
