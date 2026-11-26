@@ -964,7 +964,7 @@ func (s *Service) reviewDoneTodoWithSupervision(ctx context.Context, id, reason 
 	}
 	var cancelCheckedAgents []TodoAgent
 	cancelStaleAllowed := false
-	if !accepted {
+	if !accepted && (ledger == nil || ownerPass) {
 		if cur, ok := s.todoNow(id); ok {
 			cancelCheckedAgents, cancelStaleAllowed = s.canBypassStaleInvestigationCancel(ctx, cur)
 		}
