@@ -781,6 +781,8 @@ func TestDirectionTreeSupervisorHeldDirectAndFoldedSubagentCards(t *testing.T) {
 	if alphaTasks[failedStartID].State != treeWorking {
 		t.Errorf("supervised failed start state = %q, want %q", alphaTasks[failedStartID].State, treeWorking)
 	}
+	// An open personal verification is the owner's to pass: the projection lists it under Needs you (reason verify,
+	// #16002), and the tree follows the projection.
 	if alphaTasks[userCheckID].State != treeNeedsYou {
 		t.Errorf("user_check task state = %q, want %q", alphaTasks[userCheckID].State, treeNeedsYou)
 	}
@@ -791,7 +793,7 @@ func TestDirectionTreeSupervisorHeldDirectAndFoldedSubagentCards(t *testing.T) {
 		t.Errorf("dir-alpha Running = false, want true while supervisor handles held agent cards")
 	}
 	if dirAlpha.Counts.NeedsYou != 2 {
-		t.Fatalf("dir-alpha counts = %+v, want owner decision and owner verification", dirAlpha.Counts)
+		t.Fatalf("dir-alpha counts = %+v, want NeedsYou=2 (the owner decision and the personal verification)", dirAlpha.Counts)
 	}
 	if got := dirAlpha.Counts.Working + dirAlpha.Counts.NeedsYou + dirAlpha.Counts.Stuck + dirAlpha.Counts.Review + dirAlpha.Counts.Planned; got != len(dirAlpha.Tasks) {
 		t.Fatalf("dir-alpha 5-state sum = %d, len(tasks) = %d", got, len(dirAlpha.Tasks))
@@ -813,7 +815,7 @@ func TestDirectionTreeSupervisorHeldDirectAndFoldedSubagentCards(t *testing.T) {
 		t.Fatalf("before escalation: treeNeeds=%d projCounts.NeedsYou=%d, want both 3", treeNeeds, projCounts.NeedsYou)
 	}
 
-	// Escalate the folded sub-agent's card to the user: counts rise to 3 in dir-alpha and 4 overall.
+	// Escalate the folded sub-agent's card to the user: counts must move to 3 in dir-alpha and 4 overall.
 	e.s.fleet.mu.Lock()
 	e.s.fleet.interactions["ix-alpha-sub-ro"].ix.Delegating = false
 	e.s.fleet.mu.Unlock()
