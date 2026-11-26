@@ -734,7 +734,8 @@ describe("Assistant Needs you / In progress trays", () => {
 
     // Delivered task whose real progress arrived after an earlier reply shows the newer progress, not the stale reply.
     act(() => upsertSession({ machine_id: "demo", session_id: "export-worker", title: "Export worker", cwd: "/demo",
-      status: "idle", state: "unread", updated_at: t1, last_text: earlierReply }));
+      status: "idle", state: "unread", updated_at: t1, last_text: earlierReply,
+      work: { phase: "done", turn_at: t1, closeout: { status: "done" } } }));
     act(() => putTodo({
       ...delivered, delivery: { state: "live", at: t2 },
       supervision: { supervisor: conversation, progress: { kind: "progress", text: newerProgress, at: t2 } },
@@ -744,7 +745,8 @@ describe("Assistant Needs you / In progress trays", () => {
 
     // Once a newer final reply lands after that progress report, the reply wins over the older progress.
     act(() => upsertSession({ machine_id: "demo", session_id: "export-worker", title: "Export worker", cwd: "/demo",
-      status: "idle", state: "unread", updated_at: t3, last_text: result }));
+      status: "idle", state: "unread", updated_at: t3, last_text: result,
+      work: { phase: "done", turn_at: t3, closeout: { status: "done" } } }));
     expect(row()).toContain(result);
     expect(row()).not.toContain(newerProgress);
 
