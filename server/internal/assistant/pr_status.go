@@ -652,8 +652,11 @@ func (s *Service) applyPRStatus(ctx context.Context, t Todo, status TodoPRStatus
 		b.mu.Unlock()
 		b.stageWriting.Unlock()
 		if isExternalParkPR {
-			return s.applyExternalParkOnlyPRStatus(ctx, t, current, held, status)
+			if err := s.applyExternalParkOnlyPRStatus(ctx, t, current, held, status); err != nil {
+				return err
+			}
 		}
+		reconcileBlockers()
 		return nil // a new Agent reply replaced the PR while the request was in flight
 	}
 	store := s.store()
@@ -784,11 +787,7 @@ func (s *Service) applyPRStatus(ctx context.Context, t Todo, status TodoPRStatus
 			s.maybeEmitUnparkedPRMerged(ctx, t.ID, u, held, parkWoke, newlyClosed, preStage)
 		}
 	}
-	if terminalState && s.settings(ctx).todosV2On() {
-		if _, err := s.reconcileTodoBlockersForPR(ctx, status); err != nil {
-			s.logf("task %s: reconcile blockers for PR %s: %v", t.ID, status.URL, err)
-		}
-	}
+	reconcileBlockers()
 	s.onPRStatusMergeTrain(ctx, t, status)
 	return nil
 }
