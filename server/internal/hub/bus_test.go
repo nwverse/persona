@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
@@ -303,7 +302,7 @@ func TestBusWrongIdentity(t *testing.T) {
 
 // Only a bus token opens the bus, and it opens nothing else; a revoked or replaced token is cut off at once.
 func TestBusRejectsTokens(t *testing.T) {
-	h, srv, store := newBusHub(t)
+	h, srv, _ := newBusHub(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	for _, tok := range []string{"", "jb_" + randomHex(24), h.cfg.Token} {
@@ -346,20 +345,28 @@ func TestBusRejectsTokens(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// What createBusToken refuses; the store rejects other roles and their tokens cannot connect.
+	// What createBusToken refuses.
 	for _, id := range []string{"", "Bad", "a.b", strings.Repeat("a", 33)} {
 		if _, err := h.createBusToken(ctx, id, ""); err == nil {
 			t.Errorf("createBusToken(%q) took it", id)
 		}
 	}
-	other := "jb_" + randomHex(24)
-	var check *pgconn.PgError
-	if err := store.SaveBusIdentity(ctx, db.BusIdentity{ID: "later", Role: "app"}, hashToken(other)); !errors.As(err, &check) || check.Code != "23514" || check.ConstraintName != "bus_identities_role_check" {
-		t.Fatalf("the database must reject another bus role: %v", err)
-	}
-	if _, err := bus.Dial(ctx, srv.URL, other, nil); !errors.Is(err, bus.ErrRejected) {
-		t.Fatalf("a token of another role: %v", err)
-	}
+	t.Run("unsupported role", func(t *testing.T) {
+		// The database CHECK permits only manager on new writes. Inject an unsupported identity through the
+		// existing bus store seam to keep testing the upgrade's independent role check (including legacy rows).
+		h := newTestHub(t)
+		idents := &memIdents{}
+		h.bus.idents = idents
+		srv := httptest.NewServer(h.routes())
+		t.Cleanup(srv.Close)
+		other := "jb_" + randomHex(24)
+		if err := idents.SaveBusIdentity(ctx, db.BusIdentity{ID: "later", Role: "app"}, hashToken(other)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := bus.Dial(ctx, srv.URL, other, nil); !errors.Is(err, bus.ErrRejected) {
+			t.Fatalf("a token of another role: %v", err)
+		}
+	})
 }
 
 // A second connection of the same identity takes over when it says its handshake; the first is hung up.
