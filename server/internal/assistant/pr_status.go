@@ -704,8 +704,7 @@ func (s *Service) applyPRStatus(ctx context.Context, t Todo, status TodoPRStatus
 		if !conflictRouted && !refPR && !externalParkWoke &&
 			status.State == "open" && status.Conflicts && status.HeadOID != "" &&
 			t.Supervision != nil && !t.Supervision.externalPRConflictWoke(status.URL, status.HeadOID) {
-			s.signal(superviseSignal{Todo: t.ID, Kind: sigPRConflict, PRURL: status.URL, Key: status.URL + "@" + status.HeadOID,
-				Detail: fmt.Sprintf("PR %s at head %s is open and has merge conflicts.", status.URL, status.HeadOID)})
+			s.signal(superviseSignal{Todo: t.ID, Kind: sigPRConflict, PRURL: status.URL, Key: status.URL + "@" + status.HeadOID})
 		}
 		reviewChange := !reviewRouted && parkReviewChangeRequested(held, status)
 		if !externalParkWoke && held != nil && (terminal && (wasOpen || legacyHold || held.Evidence != nil) || reviewChange) {

@@ -956,6 +956,9 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 			v.externalPRConflictWoke(p.URL, p.HeadOID) {
 			return prompts.SuperviseEntry{}, false // resolved, closed, unfollowed, reference-only, or already woken by external PR park
 		}
+		if g.Detail == "" {
+			g.Detail = fmt.Sprintf("PR %s at head %s is open and has merge conflicts.", p.URL, p.HeadOID)
+		}
 	case sigPREvent:
 		if !s.prEventSignalStillHolds(t, g) {
 			return prompts.SuperviseEntry{}, false

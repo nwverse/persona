@@ -378,6 +378,7 @@ func (s *Service) onPRStatusMergeTrain(ctx context.Context, t Todo, status TodoP
 		s.signal(superviseSignal{
 			Todo:   t.ID,
 			Kind:   sigPRConflict,
+			PRURL:  status.URL,
 			Key:    status.URL + "@" + status.HeadOID,
 			Detail: outcome.Detail,
 		})

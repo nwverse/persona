@@ -135,12 +135,14 @@ func checkLeaderReviewDelivery(t *testing.T, status string, confirmed bool) {
 	// Seed the new manager with the same todo rows so this fixture exercises
 	// the persisted turn and deduplication ledgers.
 	s.todos.mu.RLock()
+	restarted.todos.mu.Lock()
 	restarted.todos.todos = make(map[string]*Todo, len(s.todos.todos))
 	for id, row := range s.todos.todos {
 		cloned := copyTodoLocked(row)
 		restarted.todos.todos[id] = &cloned
 	}
 	restarted.todos.loaded = true
+	restarted.todos.mu.Unlock()
 	s.todos.mu.RUnlock()
 	hub.setSessions("box",
 		proto.Session{SessionID: "s1", MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: proto.StatusIdle, UpdatedAt: time.Now()},
