@@ -688,20 +688,8 @@ func larkPurePipeFilter(s shellcmd.Segment) bool {
 	switch words[0] {
 	case "jq", "head", "tail", "grep", "egrep", "cut", "tr", "wc", "column":
 		return true
-	case "sort":
-		for _, a := range words[1:] {
-			if a == "-o" || strings.HasPrefix(a, "--output") || (strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.Contains(a[1:], "o")) {
-				return false
-			}
-		}
-		return true
-	case "uniq":
-		for _, a := range words[1:] {
-			if !strings.HasPrefix(a, "-") {
-				return false // avoid file output operands
-			}
-		}
-		return true
+	case "sort", "uniq":
+		return isSafeFilterInvocation(words[0], words[1:])
 	}
 	return false
 }
@@ -877,7 +865,7 @@ func larkLoopSafeLocalCommand(words []string) bool {
 		return false
 	}
 	name := words[0]
-	if larkFilters[name] {
+	if isLarkFilter(words) {
 		if name == "printf" {
 			return !slices.ContainsFunc(words[1:], func(w string) bool { return strings.HasPrefix(w, "-v") })
 		}
