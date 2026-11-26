@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { RpcError } from '../../runtime-sdk/index.js'
 import { startFakeNode, until } from '../../runtime-sdk/testing/fake-node.js'
@@ -2624,7 +2624,7 @@ test('creation reads changed symlinks again instead of reusing the display path 
   fake.handlers['project.list.request'] = () => ({ payload: { projects: [f.project('prj_original', f.alias)] } })
   await makeTree(node, f.repo)
   assert.equal(fake.requestsOf('workspace.create.request').at(-1).source.projectId, 'prj_original')
-  rmSync(f.alias)
+  unlinkSync(f.alias)
   const other = join(f.dir, 'other')
   mkdirSync(other)
   symlinkSync(other, f.alias)

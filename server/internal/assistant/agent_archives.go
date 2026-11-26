@@ -333,6 +333,7 @@ func (svc *Service) applyArchives(ctx context.Context, machine string, list []pr
 		if next == nil && !list[i].Assistant {
 			list[i].Archived = rec.Archived
 			list[i].ArchiveChangedAt = archiveChangedAt(rec.ChangedAt)
+			applyClosedArchiveOverlay(&list[i], rec)
 		}
 	}
 	var saveErr error
@@ -434,18 +435,22 @@ func markAgentArchives(machine string, list []proto.Session, records map[string]
 		}
 		list[i].Archived = rec.Archived && !restoring && !active
 		list[i].ArchiveChangedAt = archiveChangedAt(rec.ChangedAt)
-		if list[i].Archived && !rec.ClosedAt.IsZero() && rec.Session.ReadOnlyReason != "" && !agentArchiveBusy(list[i]) {
-			list[i].ReadOnlyReason = rec.Session.ReadOnlyReason
-			list[i].Status, list[i].State = proto.StatusOffline, proto.StateOffline
-			caps := &proto.SessionCapabilities{Read: true, Terminal: list[i].PaneID != ""}
-			if current := list[i].Capabilities; current != nil {
-				caps.Terminal = caps.Terminal || current.Terminal
-				caps.StopCause = current.StopCause
-			}
-			list[i].Capabilities = caps
-		}
+		applyClosedArchiveOverlay(&list[i], rec)
 	}
 	return listed.String()
+}
+
+func applyClosedArchiveOverlay(dst *proto.Session, rec agentArchive) {
+	if dst.Archived && !rec.ClosedAt.IsZero() && rec.Session.ReadOnlyReason != "" && !agentArchiveBusy(*dst) {
+		dst.ReadOnlyReason = rec.Session.ReadOnlyReason
+		dst.Status, dst.State = proto.StatusOffline, proto.StateOffline
+		caps := &proto.SessionCapabilities{Read: true, Terminal: dst.PaneID != ""}
+		if current := dst.Capabilities; current != nil {
+			caps.Terminal = caps.Terminal || current.Terminal
+			caps.StopCause = current.StopCause
+		}
+		dst.Capabilities = caps
+	}
 }
 
 func lookupArchiveKey(machine, session string, records map[string]agentArchive, listed *strings.Builder) (agentArchive, bool) {
