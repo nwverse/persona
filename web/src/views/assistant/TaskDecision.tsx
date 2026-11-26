@@ -17,16 +17,18 @@ import { useRef, useState } from "react";
 import { t } from "../../i18n";
 import { api, credentialOwner, enc, errorText } from "../../lib/api";
 import { decisionLaterKey, decisionRound, taskAwaitsDecision } from "../../lib/assistant-entries";
-import { askRow, later, field, startInFlight, useFeed, type FeedItem } from "../../lib/feed";
+import { askRow } from "../../lib/brief-rows";
+import { later, field, startInFlight, useFeed, type FeedItem } from "../../lib/feed";
 import { defaultManager, MANAGER_HEADER, shownManager } from "../../lib/manager-choice";
 import { getState, putTodo, refreshTodos, taskSessionLookup, useStore } from "../../lib/store";
-import { acceptanceStands, latestReview, parkedLine, progressLine } from "../../lib/supervision";
-import { acceptedAtRest, askOptions, awaitsReview, isCancelled, openAsk, interruption, orphanedLine, stoppedReason, waitingLine, TODO_STATUS_INFO, type Todo, type TodoStatus, type TodoAsk } from "../../lib/todos";
+import { acceptanceStands, latestReview, parkedLine, progressLine, reviewState } from "../../lib/supervision";
+import { acceptedAtRest, askOptions, awaitsReview, heldDelivery, isCancelled, openAsk, personalVerificationAsk, interruption, orphanedLine, stoppedReason, waitingLine, TODO_STATUS_INFO, type Todo, type TodoStatus } from "../../lib/todos";
 import { Button, toast, cx, useNow } from "../../ui/atoms";
 import { AcceptRow } from "./Brief";
 import { BriefingMark } from "./BriefingMark";
 import { DecisionRow } from "./DecisionRow";
 import { ExpiredQuestion } from "./ExpiredQuestion";
+import HeldDeliveryRow from "./WaitingTaskRow";
 import { FailedTaskRow, waitsLabel } from "./FailedTaskRow";
 import RuleSuggestionLine from "./RuleSuggestionLine";
 import type { RuleCard } from "../../lib/rule-suggestion";
@@ -124,12 +126,8 @@ export function TaskDecision({ todo, rowKey, hideTitle = false, onOpenChat }: { 
 }
 
 export type NeedsYouPartProps =
-  /** A task's decision in the tray. */
   | { decision: Todo; rowKey?: string; hideTitle?: boolean; onOpenChat?: () => void }
-  /** A task's open acceptance ask in the tray (not a decision review). */
-  | { accept: Todo; ask: TodoAsk; rowKey?: string; hideTitle?: boolean; countsOpenAttr: { "data-counts-open"?: string } }
-  /** A task whose Agent did not start, in the tray (#10365). */
-  | { failed: Todo; rowKey: string; countsOpenAttr: { "data-counts-open"?: string } }
+  | { task: Todo; status: TodoStatus; rowKey?: string; hideTitle?: boolean; countsOpenAttr: { "data-counts-open"?: string }; onOpenChat?: () => void; tasks?: typeof draftTasks }
   /** The suggested rule of a plan card or a passed-up question, under it. */
   | { rule: RuleCard };
 
@@ -138,14 +136,30 @@ export type NeedsYouPartProps =
  *  suggested rule's line (#5802). One chunk behind one component, so the first screen names one file for all. */
 export default function NeedsYouParts(props: NeedsYouPartProps) {
   if ("decision" in props) return <TaskDecision todo={props.decision} rowKey={props.rowKey} hideTitle={props.hideTitle} onOpenChat={props.onOpenChat} />;
-  if ("accept" in props) {
-    return (
-      <div data-needs-row={props.rowKey} {...props.countsOpenAttr} className="min-w-0 rounded-control bg-field px-3 py-2.5">
-        <AcceptRow stacked hideTitle={props.hideTitle} key={props.accept.id + props.ask.asked_at} row={askRow(props.accept, props.ask)} />
+  if ("task" in props) {
+    const { task, rowKey, hideTitle, countsOpenAttr, onOpenChat } = props;
+    const verifying = reviewState(task) === "user_check";
+    const ask = verifying ? personalVerificationAsk(task) : openAsk(task);
+    if (verifying && !ask) return (
+      <button type="button" data-needs-row={rowKey} {...countsOpenAttr} onClick={() => openTask(task.id)} className="flex min-w-0 items-center gap-2 rounded-control bg-field px-3 py-2 text-left text-sm hover:bg-hover">
+        <StatusMark state="needs_you" />
+        <span className="min-w-0 flex-1 truncate">{task.title}</span>
+        <span className="shrink-0 text-xs text-ink-2">{t("assistant-tasks.review_user_check")}</span>
+      </button>
+    );
+    if (!verifying && (task.supervision?.state === "needs_user" || ask?.outcome === "decide")) {
+      const round = task.supervision?.reviews?.at(-1)?.at || task.decision_review?.review_at || ask?.asked_at;
+      return <TaskDecision key={task.id + round} todo={task} rowKey={rowKey} hideTitle={hideTitle} onOpenChat={onOpenChat} />;
+    }
+    if (ask) return (
+      <div data-needs-row={rowKey} {...countsOpenAttr} className="min-w-0 rounded-control bg-field px-3 py-2.5">
+        <AcceptRow stacked hideTitle={hideTitle} key={task.id + ask.asked_at} verification={task} row={askRow(task, ask)} />
       </div>
     );
+    if (props.status === "failed") return <FailedTaskRow todo={task} rowKey={rowKey ?? `task:${task.id}`} countsOpenAttr={countsOpenAttr} />;
+    if (heldDelivery(task)?.unblock === "user" || !props.tasks) return <HeldDeliveryRow todo={task} status={props.status} rowKey={rowKey} countsOpenAttr={countsOpenAttr} />;
+    return <WaitingTaskRow todo={task} status={props.status} rowKey={rowKey} countsOpenAttr={countsOpenAttr} tasks={props.tasks} />;
   }
-  if ("failed" in props) return <FailedTaskRow todo={props.failed} rowKey={props.rowKey} countsOpenAttr={props.countsOpenAttr} />;
   return <RuleSuggestionLine of={props.rule} />;
 }
 

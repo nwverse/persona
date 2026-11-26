@@ -142,7 +142,8 @@ type TaskReview struct {
 	Note                string        `json:"note,omitempty"`
 	// UserCheck: an accepted review that still wants the owner to look themselves (task_review user_check): its
 	// "Please verify" waits for them instead of being passed by the supervisor (acceptance_supervisor.go, #3240).
-	UserCheck bool `json:"user_check,omitempty"`
+	UserCheck bool   `json:"user_check,omitempty"`
+	Link      string `json:"link,omitempty"` // Deliverable named by the supervisor for owner verification.
 	// DeferredScope and FollowUpTodoID record what an accepted review handed back or assigned separately.
 	DeferredScope  string `json:"deferred_scope,omitempty"`
 	FollowUpTodoID string `json:"follow_up_todo_id,omitempty"`

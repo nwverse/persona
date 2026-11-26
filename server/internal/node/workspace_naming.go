@@ -5,119 +5,69 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
-	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/taskworkspace"
 	"github.com/nwverse/persona/server/internal/workspacenaming"
 )
 
 func init() { nodeRPC("workspace.naming.resolve", (*Node).resolveWorkspaceNaming) }
 
-// workspaceNamingContext resolves symlinks on the node's own home and Persona
-// state directory before template expansion so hosts whose home directory lives
-// behind a system symlink (such as /home/<user> -> /data/home/<user> or macOS
-// /var -> /private/var) yield canonical physical workspace paths while still
-// rejecting symlinks at or below the workspace base directory.
-func (n *Node) workspaceNamingContext() workspacenaming.NodeContext {
-	home := n.home
-	if filepath.IsAbs(home) {
-		if real, err := n.realPath(filepath.Clean(home)); err == nil || errors.Is(err, fs.ErrNotExist) {
-			home = real
-		}
-	}
-	dir := n.dir
-	if dir != "" && filepath.IsAbs(dir) {
-		if real, err := n.realPath(filepath.Clean(dir)); err == nil || errors.Is(err, fs.ErrNotExist) {
-			dir = real
-		}
-	}
-	return workspacenaming.NodeContext{Home: home, PersonaHome: dir}
-}
-
 func (n *Node) resolveWorkspacePlan(source workspacenaming.Source) workspacenaming.Preview {
-	ctx := n.workspaceNamingContext()
-	preview := workspacenaming.Resolve(source, ctx)
-	if preview.Plan == nil {
-		return preview
-	}
-	cleanHome := filepath.Clean(n.home)
-	if !filepath.IsAbs(cleanHome) || ctx.Home == cleanHome {
-		return preview
-	}
-	base, ok := replacePathPrefix(preview.Plan.BasePath, cleanHome, ctx.Home)
-	if !ok {
-		return preview
-	}
-	plan := *preview.Plan
-	plan.BasePath = base
-	if root, ok := replacePathPrefix(plan.RootPath, cleanHome, ctx.Home); ok {
-		plan.RootPath = root
-	}
-	plan.Repositories = slices.Clone(plan.Repositories)
-	for i := range plan.Repositories {
-		if abs, ok := replacePathPrefix(plan.Repositories[i].AbsolutePath, cleanHome, ctx.Home); ok {
-			plan.Repositories[i].AbsolutePath = abs
-		}
-	}
-	plan.Digest = workspacenaming.Digest(plan)
-	preview.Plan = &plan
-	return preview
+	ctx := workspacenaming.NodeContext{Home: n.home, PersonaHome: n.dir}
+	return workspacenaming.ResolveWithPhysicalHome(source, ctx, n.workspacePhysicalHome())
 }
 
-// resolveHomeAlias rewrites a path under a symlinked node home to the home's
-// resolved physical prefix, leaving paths outside n.home and symlinks below
-// home untouched.
-func (n *Node) resolveHomeAlias(path string) string {
-	cleanHome := filepath.Clean(n.home)
-	if !filepath.IsAbs(cleanHome) || !filepath.IsAbs(path) {
-		return path
-	}
-	realHome, err := n.realPath(cleanHome)
-	if (err != nil && !errors.Is(err, fs.ErrNotExist)) || realHome == cleanHome {
-		return path
-	}
-	if rewritten, ok := replacePathPrefix(filepath.Clean(path), cleanHome, realHome); ok {
-		return rewritten
-	}
-	return path
-}
-
-func replacePathPrefix(path, from, to string) (string, bool) {
-	if from == "" || to == "" || from == to || !filepath.IsAbs(path) || !filepath.IsAbs(from) {
-		return path, false
-	}
-	rel, err := filepath.Rel(from, path)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
-		return path, false
-	}
-	if rel == "." {
-		return to, true
-	}
-	return filepath.Join(to, rel), true
-}
-
-// workspaceStateDir resolves symlinks on the node's own state directory
-// (such as a symlinked home ancestor or directory-symlinked PERSONA_HOME)
-// before checking that subdirectories created inside it contain no symlinks.
-func (n *Node) workspaceStateDir() (string, error) {
-	if n.dir == "" {
-		return "", errors.New("workspace state path unavailable")
-	}
-	clean := filepath.Clean(n.dir)
-	if !filepath.IsAbs(clean) {
-		return "", errors.New("workspace state path unavailable")
-	}
-	dir, err := n.realPath(clean)
+func (n *Node) workspacePhysicalHome() string {
+	home, err := n.realPath(filepath.Clean(n.home))
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return "", err
+		return n.home
 	}
-	if workspaceNoLinks(dir) != nil {
+	return home
+}
+
+func (n *Node) resolveHomeAlias(path string) string {
+	return workspacenaming.PhysicalHomePath(path, n.home, n.workspacePhysicalHome())
+}
+
+// workspaceControlDir follows the configured state prefix only. A link in
+// place of the control directory is inspected solely to classify the refusal.
+func (n *Node) workspaceControlDir(name string) (string, error) {
+	state, err := n.realPath(filepath.Clean(n.dir))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return "", errors.New("workspace state path unavailable")
 	}
-	return dir, nil
+	path := filepath.Join(state, name)
+	err = workspaceNoLinks(path)
+	if errors.Is(err, errWorkspaceSymlink) {
+		code := "path_symlink"
+		if target, err := os.Readlink(path); err == nil {
+			if !filepath.IsAbs(target) {
+				target = state + string(filepath.Separator) + target
+			}
+			if !n.workspacePathInScope(target, state) {
+				code = "base_scope_denied"
+			}
+		}
+		return "", taskworkspace.Failure(code, "validation", "", "", "")
+	}
+	return path, err
+}
+
+func (n *Node) workspacePathInScope(path, state string) bool {
+	real, err := n.realPath(path)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) || n.offLimitsResolved(real) != nil || workspacenaming.InPrivateState(real, state) {
+		return false
+	}
+	standard := filepath.Join(n.home, ".persona")
+	if n.dir == "" || n.dir == standard {
+		return true
+	}
+	standard, err = n.realPath(standard)
+	return (err == nil || errors.Is(err, fs.ErrNotExist)) && !workspacenaming.InPrivateState(real, standard)
 }
 
 func (n *Node) resolveWorkspaceNaming(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -169,11 +119,10 @@ func (n *Node) workspacePlanPathProblem(plan *workspacenaming.Plan) *workspacena
 		return scopeDenied("")
 	}
 	check := func(path, field, repoID string) *workspacenaming.Problem {
-		real, err := n.realPath(path)
-		if err != nil && !errors.Is(err, fs.ErrNotExist) || n.offLimitsResolved(real) != nil || workspacenaming.InPrivateState(real, state) {
+		if !n.workspacePathInScope(path, state) {
 			return scopeDenied(repoID)
 		}
-		switch err = workspaceNoLinks(path); {
+		switch err := workspaceNoLinks(path); {
 		case errors.Is(err, errWorkspaceSymlink):
 			return &workspacenaming.Problem{Code: "path_symlink", Field: field, RepoID: repoID, Severity: "error"}
 		case err != nil:
