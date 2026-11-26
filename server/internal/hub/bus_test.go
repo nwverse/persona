@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
@@ -345,15 +346,16 @@ func TestBusRejectsTokens(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// What createBusToken refuses; an identity of another role (none is made yet) is refused at the upgrade.
+	// What createBusToken refuses; the store rejects other roles and their tokens cannot connect.
 	for _, id := range []string{"", "Bad", "a.b", strings.Repeat("a", 33)} {
 		if _, err := h.createBusToken(ctx, id, ""); err == nil {
 			t.Errorf("createBusToken(%q) took it", id)
 		}
 	}
 	other := "jb_" + randomHex(24)
-	if err := store.SaveBusIdentity(ctx, db.BusIdentity{ID: "later", Role: "app"}, hashToken(other)); err != nil {
-		t.Fatal(err)
+	var check *pgconn.PgError
+	if err := store.SaveBusIdentity(ctx, db.BusIdentity{ID: "later", Role: "app"}, hashToken(other)); !errors.As(err, &check) || check.Code != "23514" || check.ConstraintName != "bus_identities_role_check" {
+		t.Fatalf("the database must reject another bus role: %v", err)
 	}
 	if _, err := bus.Dial(ctx, srv.URL, other, nil); !errors.Is(err, bus.ErrRejected) {
 		t.Fatalf("a token of another role: %v", err)
