@@ -3607,6 +3607,29 @@
         }
       }
     },
+    "%@ reached its usage limit [Todo Wait]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ reached its usage limit"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@が利用上限に達しました"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ 达到使用额度"
+          }
+        }
+      }
+    },
     "%@ recalled a message [Lark Chat View 9d25f6]": {
       "localizations": {
         "en": {
@@ -33137,6 +33160,29 @@
         }
       }
     },
+    "Back %@ [Todo Wait]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Back %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@に再開"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ 恢复"
+          }
+        }
+      }
+    },
     "Back 15 Seconds": {
       "localizations": {
         "en": {
@@ -34616,6 +34662,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "卡住了"
+          }
+        }
+      }
+    },
+    "Blocked by [Todo Wait]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Blocked by"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ブロック要因"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "阻塞原因"
           }
         }
       }
@@ -41495,6 +41564,29 @@
         }
       }
     },
+    "Changes requested [Todo Wait]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Changes requested"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "修正依頼あり"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "需要修改"
+          }
+        }
+      }
+    },
     "Changes stashed": {
       "extractionState": "manual",
       "localizations": {
@@ -42962,6 +43054,52 @@
         }
       }
     },
+    "Check-in due (%@) [Todo Wait]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Check-in due (%@)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "確認期限を過ぎました（%@）"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已到跟进时间（%@）"
+          }
+        }
+      }
+    },
+    "Check-in due [Todo Wait]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Check-in due"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "確認期限超過"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已过截止时间"
+          }
+        }
+      }
+    },
     "Checked %@; opening again within a minute reuses this result": {
       "localizations": {
         "en": {
@@ -43306,6 +43444,29 @@
         }
       }
     },
+    "Checks failing [Todo Wait]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Checks failing"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "チェック失敗"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "检查未通过"
+          }
+        }
+      }
+    },
     "Checks for itself": {
       "extractionState": "manual",
       "localizations": {
@@ -43347,6 +43508,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "检出到 %@"
+          }
+        }
+      }
+    },
+    "Checks running [Todo Wait]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Checks running"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "チェック実行中"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "检查运行中"
           }
         }
       }
@@ -66702,6 +66886,29 @@
       },
       "extractionState": "manual"
     },
+    "Details [Todo Wait]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Details"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "待機理由"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "等待原因"
+          }
+        }
+      }
+    },
     "Dev servers · .claude/launch.json": {
       "localizations": {
         "en": {
@@ -82493,6 +82700,29 @@
         }
       }
     },
+    "From step: %@ [Todo Wait]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "From step: %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ステップ：%@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "来自步骤：%@"
+          }
+        }
+      }
+    },
     "From subagent · %@": {
       "extractionState": "manual",
       "localizations": {
@@ -97353,29 +97583,6 @@
       },
       "extractionState": "manual"
     },
-    "Lark is turned off on the hub machine, so the Lark bot can't be set up or changed here. Everything you already have stays.": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Lark is turned off on the hub machine, so the Lark bot can't be set up or changed here. Everything you already have stays."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ハブのマシンでLarkがオフのため、ここではLarkボットの設定や変更はできません。すでにある内容はそのまま残ります。"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "hub 所在的机器上关闭了飞书，所以这里不能设置或更改飞书机器人。已有的内容都会保留。"
-          }
-        }
-      }
-    },
     "Lark account": {
       "localizations": {
         "en": {
@@ -97533,6 +97740,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "飞书的图片和文件打开时会重新下载。"
+          }
+        }
+      }
+    },
+    "Lark is turned off on the hub machine, so the Lark bot can't be set up or changed here. Everything you already have stays.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lark is turned off on the hub machine, so the Lark bot can't be set up or changed here. Everything you already have stays."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ハブのマシンでLarkがオフのため、ここではLarkボットの設定や変更はできません。すでにある内容はそのまま残ります。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "hub 所在的机器上关闭了飞书，所以这里不能设置或更改飞书机器人。已有的内容都会保留。"
           }
         }
       }
@@ -106797,6 +107027,29 @@
         }
       }
     },
+    "Merge conflicts [Todo Wait]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Merge conflicts"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "コンフリクトあり"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "存在合并冲突"
+          }
+        }
+      }
+    },
     "Merge into %@": {
       "localizations": {
         "en": {
@@ -112672,6 +112925,29 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Needs review [Todo Wait]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Needs review"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "レビュー待ち"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "等待审核"
+          }
+        }
+      }
     },
     "Needs you [Session Overview]": {
       "extractionState": "manual",
@@ -132409,6 +132685,29 @@
       },
       "extractionState": "manual"
     },
+    "Open Message [Todo Wait]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open Message"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "送信メッセージを開く"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "查看已发消息"
+          }
+        }
+      }
+    },
     "Open Minutes": {
       "extractionState": "manual",
       "localizations": {
@@ -133320,6 +133619,29 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Open Source [Todo Wait]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open Source"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "リンクを開く"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打开来源链接"
+          }
+        }
+      }
     },
     "Open Space": {
       "localizations": {
@@ -137214,16 +137536,39 @@
             "value": "Parked"
           }
         },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "保留"
+          }
+        },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
             "value": "搁置"
           }
+        }
+      }
+    },
+    "Parked [Todo Wait]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Parked"
+          }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "保留"
+            "value": "保留中"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已挂起"
           }
         }
       }
@@ -162844,6 +163189,29 @@
       },
       "extractionState": "manual"
     },
+    "Scheduled wake [Todo Wait]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Scheduled wake"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "再開予定"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "计划唤醒时间"
+          }
+        }
+      }
+    },
     "Screen & System Audio Recording: Cua Driver is allowed": {
       "localizations": {
         "en": {
@@ -167360,6 +167728,52 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Sent via %@ [Todo Wait]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sent via %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@で送信済み"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已通过 %@ 发送"
+          }
+        }
+      }
+    },
+    "Sent via %@ · %@ [Todo Wait]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sent via %1$@ · %2$@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@で送信済み · %2$@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已通过 %1$@ 发送 · %2$@"
+          }
+        }
+      }
     },
     "Sent, waiting for a reply": {
       "localizations": {
@@ -173097,6 +173511,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "%1$@ 起"
+          }
+        }
+      }
+    },
+    "Since %@ [Todo Wait]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Since %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@から"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "始于 %@"
           }
         }
       }
@@ -215073,6 +215510,29 @@
         }
       }
     },
+    "Until %@ [Todo Wait]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Until %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@まで"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "等到 %@"
+          }
+        }
+      }
+    },
     "Until [Notification Settings View 9a07c3]": {
       "extractionState": "manual",
       "localizations": {
@@ -215092,6 +215552,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "終了"
+          }
+        }
+      }
+    },
+    "Until [Todo Wait]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Until"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "期限"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "截止时间"
           }
         }
       }
@@ -217718,6 +218201,29 @@
         }
       }
     },
+    "Usage limit reached [Todo Wait]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Usage limit reached"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "利用上限に到達"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "达到使用额度"
+          }
+        }
+      }
+    },
     "Usage per core": {
       "localizations": {
         "en": {
@@ -219996,6 +220502,29 @@
       },
       "extractionState": "manual"
     },
+    "View PR [Todo Wait]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "View PR"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "PRを表示"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "查看 PR"
+          }
+        }
+      }
+    },
     "View Photo": {
       "extractionState": "manual",
       "localizations": {
@@ -221213,6 +221742,29 @@
         }
       }
     },
+    "Waiting [Todo Wait]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Waiting"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "待機中"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "等待中"
+          }
+        }
+      }
+    },
     "Waiting for %@ · Speak to resume": {
       "localizations": {
         "en": {
@@ -221703,6 +222255,52 @@
           "stringUnit": {
             "state": "translated",
             "value": "端末内の文字起こしを待っています"
+          }
+        }
+      }
+    },
+    "Waiting for reply [Todo Wait]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Waiting for reply"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "返信待ち"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "等待回复"
+          }
+        }
+      }
+    },
+    "Waiting for review [Todo Wait]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Waiting for review"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "レビュー待ち"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "等待审核"
           }
         }
       }
@@ -222463,6 +223061,29 @@
         }
       }
     },
+    "Waiting on %@ [Todo Wait]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Waiting on %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@を待機中"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "等待 %@"
+          }
+        }
+      }
+    },
     "Waiting on Your Computer": {
       "localizations": {
         "en": {
@@ -222485,6 +223106,167 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Waiting on [Todo Wait]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Waiting on"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "待機対象"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在等谁 / 等什么"
+          }
+        }
+      }
+    },
+    "Waiting on another Agent [Todo Wait]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Waiting on another Agent"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "別のAgent待ち"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "等待其他 Agent"
+          }
+        }
+      }
+    },
+    "Waiting on another to-do [Todo Wait]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Waiting on another to-do"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "別のTo-Do待ち"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "等待关联待办"
+          }
+        }
+      }
+    },
+    "Waiting on external event [Todo Wait]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Waiting on external event"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "外部イベント待ち"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "等待外部事件"
+          }
+        }
+      }
+    },
+    "Waiting since %@ [Todo Wait]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Waiting since %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@から待機中"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自 %@ 开始等待"
+          }
+        }
+      }
+    },
+    "Waiting to merge %@ [Todo Wait]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Waiting to merge %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@のマージ待ち"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "等待合并 %@"
+          }
+        }
+      }
+    },
+    "Waiting to merge [Todo Wait]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Waiting to merge"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "マージ待ち"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "等待合并"
+          }
+        }
+      }
     },
     "Waiting to send": {
       "localizations": {
@@ -222554,6 +223336,29 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Waiting until date [Todo Wait]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Waiting until date"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "日時待ち"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "等待到期"
+          }
+        }
+      }
     },
     "Waiting-for-You Board in Lark": {
       "localizations": {
@@ -222647,6 +223452,29 @@
       },
       "extractionState": "manual"
     },
+    "Wakes %@ [Todo Wait]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wakes %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@に再開"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ 唤醒"
+          }
+        }
+      }
+    },
     "Wakes an agent waiting on a deploy, CI or another agent to check again": {
       "extractionState": "manual",
       "localizations": {
@@ -222666,6 +223494,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "在等部署、CI 或另一个 Agent 的，到点叫醒它再查"
+          }
+        }
+      }
+    },
+    "Wakes when [Todo Wait]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wakes when"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "再開条件"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "唤醒条件"
           }
         }
       }

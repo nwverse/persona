@@ -565,10 +565,17 @@ node integrations/antigravity/desktop.mjs
 ```
 
 It discovers the local desktop hub through the current user's private descriptor under
-`~/.gemini/antigravity/daemon/`, lists existing conversations, watches exported transcript items,
-and forwards text replies and interrupts to the selected Cascade. Start each conversation with a message in the desktop app so replies can reuse its model and tool configuration.
-Handle approvals there as well. The desktop and CLI companions can run together. Override the desktop data directory
-with `--desktop-dir` or the Persona runtime socket with `--socket`. The desktop RPC is private and version dependent.
+`~/.gemini/antigravity/daemon/`, advertises an opt-in `antigravity-desktop` launcher, lists active
+conversations, watches exported transcript items, starts new conversations through
+`ConversationService/CreateConversation` (with model and effort selection via `launchers.models`
+and `session.start`), forwards text replies and settled interrupts, and supports native `rename`,
+`archive`, and `unarchive` controls through `ConversationService/UpdateConversation`.
+Desktop-UI-created conversations without an initialized configuration still require an initial turn
+in the desktop app so replies can reuse their model and tool configuration, and approvals stay in
+Antigravity Desktop. The desktop and CLI companions can run together. Override the desktop data
+directory with `--desktop-dir`, the Persona runtime socket with `--socket`, or the runtime identity
+and default model with `--runtime`, `--launcher`, `--display-name`, and `--model`. The desktop RPC
+is private and version dependent.
 
 ### Antigravity CLI
 
@@ -722,8 +729,10 @@ at startup, reuses a fresh catalog for five minutes on `models({launcher})`, and
 elapsed or the picker requests `models({launcher, refresh: true})` (`caps.models`, `launchers.models`; #15253).
 Discovery never sends a prompt. The native settings file determines the advertised
 default. New sessions and availability checks explicitly apply that model through ACP, since ACP may ignore the
-settings file when choosing its initial model. An explicit caller model takes precedence, and resumed sessions retain
-their native selection. An unavailable catalog returns the native error instead of advertising a built-in model list.
+settings file when choosing its initial model. An idle conversation resumed on a fresh ACP connection also applies
+the configured model before its first prompt. An explicit caller model takes precedence, and an acknowledged model
+choice stays in effect on that connection. Reading history does not change the model or resume the session. An
+unavailable catalog returns the native error instead of advertising a built-in model list.
 A CLI whose stored sign-in expired long ago does not fail `agy models`: it hangs. The companion kills it after 25 seconds
 and reports that the sign-in may have expired and that running `agy` once on the computer signs in again; each
 discovery in a row that times out doubles the backoff for unforced lookups (from five minutes up to an hour), while an
