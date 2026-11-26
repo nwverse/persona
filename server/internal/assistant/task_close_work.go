@@ -5,10 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/assistant/fleetview"
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/fleetview"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
@@ -141,6 +141,25 @@ func (s *Service) unconfirmedTaskClose(ctx context.Context, t Todo) *taskCloseWo
 		return nil
 	}
 	return work
+}
+
+// acceptTryFromApp asks before taking an owner Pass that would close a live Agent's work.
+// The answer path revalidates the round after the user responds to the card.
+func (s *Service) acceptTryFromApp(ctx context.Context, id, askedAt string) (acceptResult, error) {
+	t, ok := s.todoNow(id)
+	if ok && t.DoneAt == nil && userCheckAsked(t) {
+		a, found := s.askCopy(id)
+		at, err := time.Parse(timeKeyLayout, askedAt)
+		if err == nil && found && a.AskedAt.Equal(at) && a.AcceptedAt.IsZero() && !acceptAskStale(&a, t) {
+			if work := s.taskCloseWorkSnapshot(t, time.Now()); work != nil {
+				ctx, err = s.confirmOwnerTaskClose(ctx, t, work, true)
+				if err != nil {
+					return acceptResult{}, err
+				}
+			}
+		}
+	}
+	return s.acceptTryFromBrief(ctx, id, askedAt)
 }
 
 // The app's first press requests a one-time owner approval using the existing app

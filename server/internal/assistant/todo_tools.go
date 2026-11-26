@@ -572,6 +572,9 @@ func (s *Service) toolTodoDone(ctx context.Context, machine, self, name string, 
 	}
 	needsConfirm := todoHasWork(t)
 	if complete {
+		if err := s.taskCloseActivityError(ctx, t, now); err != nil {
+			return "", s.taskCloseToolError(ctx, err)
+		}
 		needsConfirm = s.todoCompleteNeedsConfirm(ctx, t, self)
 	}
 	if needsConfirm {

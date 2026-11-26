@@ -264,8 +264,8 @@ type Service struct {
 	extEvents        extEventBook           // extension_event.go
 	phoneKept        keptPhoneTools         // fleet_tools.go: the phone's tools as the hub last listed them
 	agentNames       agentNamingBook        // agent_naming.go
-	taskActivity     taskActivityBook       // owner input/view activity, separate from read receipts
-	taskCloseStops   taskCloseStopBook      // stopped Agents of completed tasks
+	taskActivity     taskActivityBook       // task_close_activity.go: owner input/view activity, not read receipts
+	taskCloseStops   taskCloseStopBook      // tasks_close_stops.go: stopped Agents of completed tasks
 	prefs            settingsBook           // profile.go
 	guard            dispatchGuardBook      // dispatch_guard.go
 	main             mainBook               // start.go
