@@ -196,4 +196,3 @@ func (s *Service) acceptTryFromBrief(ctx context.Context, id, askedAt string) (a
 	defer s.reviewDismissals.actions.release(id)
 	return s.acceptTryAsDismissalLocked(ctx, id, "", at, false)
 }
-

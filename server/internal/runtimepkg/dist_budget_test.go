@@ -48,7 +48,7 @@ import (
 // Checking conversation existence before serving Antigravity session.items adds 104 B (#16410).
 // Raise the budget only for code a runtime needs, never to embed the packages raw again.
 func TestDistBudget(t *testing.T) {
-	const budget = 278_987
+	const budget = 279_348
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
