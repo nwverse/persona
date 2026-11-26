@@ -133,8 +133,10 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 
 func (n *Node) assistantSendRuntimeWithStopAt(ctx context.Context, h *runtimeConn, id, cwd, launcher, text string, images []proto.Image, mode string, public, strict, modeExplicit bool, selected []assistantskills.Entry, previousStopAt int64, modelEffortPolicy ...string) (string, error) {
 	hasInput := strings.TrimSpace(text) != "" || len(images) != 0
-	if id != "" && hasInput && n.runtimes.compacting(id) {
-		return "", runtimeCompactingRefusal(ctx)
+	if id != "" && hasInput {
+		if active := n.runtimes.activeCompaction(id); active != nil && !active.silent {
+			return "", runtimeCompactingRefusal(ctx)
+		}
 	}
 	var pickedModel, pickedEffort, policy string
 	if len(modelEffortPolicy) > 0 {
@@ -249,6 +251,11 @@ func (n *Node) assistantSendRuntimeWithStopAt(ctx context.Context, h *runtimeCon
 	if !hasInput {
 		awaitList(n.notifySessionsSoon())
 		return id, nil
+	}
+	if !startedNew && h.agent() == agyAgent {
+		if err := n.agyIdleCompactBeforeInput(ctx, h, id, text, images, true, true); err != nil {
+			return "", err
+		}
 	}
 	// A message that is only a slash command goes on its own: with the context block in front, an agent that runs its own
 	// commands (Antigravity's /compact) takes the line for plain text, records it as `/compact/compact` and runs nothing.
