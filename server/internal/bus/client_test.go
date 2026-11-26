@@ -408,9 +408,13 @@ func TestClientRejectedTokenKeepsItsWait(t *testing.T) {
 	f.refuse.Store(true)
 	f.plain.Store(true)
 	var gone sync.Once
+	refusedAt := make(chan time.Time, 1)
 	l := listenAt(t, addr)
 	srv := serveOn(l, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gone.Do(func() { _ = l.Close() }) // out of reach before the client hears the refusal
+		gone.Do(func() {
+			_ = l.Close() // out of reach before the client hears the refusal
+			refusedAt <- time.Now()
+		})
 		f.ServeHTTP(w, r)
 	}))
 	defer srv.Close()
@@ -421,23 +425,32 @@ func TestClientRejectedTokenKeepsItsWait(t *testing.T) {
 		probeOver: time.Nanosecond, probeEvery: 10 * time.Millisecond}
 	runClient(t, c)
 	log.waitFor(t, "again in 300ms", 1, 5*time.Second)
-	refused := time.Now()
+	refused := <-refusedAt
 
-	var again events
+	type retry struct {
+		at    time.Time
+		dials int
+	}
+	again := make(chan retry, 1)
+	var firstRetry sync.Once
 	f2 := &fakeHub{}
 	f2.refuse.Store(true)
 	f2.plain.Store(true)
 	srv2 := serveOn(listenAt(t, addr), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		firstRetry.Do(func() { again <- retry{time.Now(), dials.count()} })
 		f2.ServeHTTP(w, r)
-		again.add()
 	}))
 	defer srv2.Close()
-	again.waitFor(t, "tries after the refusal", 1, 5*time.Second)
-	if took := time.Since(refused); took < 250*time.Millisecond {
-		t.Fatalf("tried again %s after the refusal, before its wait of %s", took, c.MaxBackoff)
-	}
-	if n := dials.count(); n != 2 {
-		t.Fatalf("%d dials for two tries with a refused token, want no probes between them", n)
+	select {
+	case got := <-again:
+		if took := got.at.Sub(refused); took < 250*time.Millisecond {
+			t.Fatalf("tried again %s after the refusal, before its wait of %s", took, c.MaxBackoff)
+		}
+		if got.dials != 2 {
+			t.Fatalf("%d dials for two tries with a refused token, want no probes between them", got.dials)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no retry after the refusal")
 	}
 }
 
