@@ -184,7 +184,7 @@ describe("Assistant Needs you / In progress trays", () => {
       wait: { kind: "pr_merge", waiting_on: "PR #77", pr_blockers: ["checks_failing"] },
     }];
     await act(async () => refreshTodos());
-    await act(async () => entry("parked").click());
+    await act(async () => { entry("running").click(); await import("./ParkedTaskRow"); });
     const row = host.querySelector('[data-parked-task-row="held"]')!;
     expect(row.querySelector("[data-wait-target]")?.textContent).toContain("PR #77");
     await act(async () => row.querySelector<HTMLButtonElement>("[data-wait-toggle]")!.click());
