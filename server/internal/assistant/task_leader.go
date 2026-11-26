@@ -817,10 +817,17 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 		}
 		closing = &taskReviewClose{reason: reason, accepted: verdict == reviewAccepted}
 	}
+	var cancelCheckedAgents []TodoAgent
+	cancelStaleAllowed := false
+	if verdict == reviewCancelled {
+		cancelCheckedAgents, cancelStaleAllowed = s.canBypassStaleInvestigationCancel(ctx, t)
+	}
 	var guard func(Todo) bool
 	if verdict == reviewAccepted || verdict == reviewCancelled {
 		guard = func(cur Todo) bool {
-			findingErr = s.investigationTransitionError(ctx, cur, cur.Supervision, nil)
+			if !(verdict == reviewCancelled && cancelStaleAllowed && staleInvestigationCancelAllowed(cur, cancelCheckedAgents)) {
+				findingErr = s.investigationTransitionError(ctx, cur, cur.Supervision, nil)
+			}
 			if findingErr == nil {
 				var acceptedChecks []ReviewCheck
 				if verdict == reviewAccepted {

@@ -385,6 +385,11 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	var findingErr error
 	var reviewedAt time.Time
 	withdrawGone := false // withdraw_needs_user, but the task stopped waiting for the user meanwhile: nothing is written
+	var cancelCheckedAgents []TodoAgent
+	cancelStaleAllowed := false
+	if ledger && verdict == reviewCancelled {
+		cancelCheckedAgents, cancelStaleAllowed = s.canBypassStaleInvestigationCancel(ctx, t)
+	}
 	if ledger {
 		var guard func(Todo) bool
 		checkFindings := verdict == reviewParked || verdict == reviewAccepted && !a.UserCheck || verdict == reviewCancelled
@@ -406,7 +411,9 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 				if !checkFindings || cur.DoneAt != nil {
 					return true
 				}
-				findingErr = s.investigationTransitionError(ctx, cur, cur.Supervision, park.Evidence)
+				if !(verdict == reviewCancelled && cancelStaleAllowed && staleInvestigationCancelAllowed(cur, cancelCheckedAgents)) {
+					findingErr = s.investigationTransitionError(ctx, cur, cur.Supervision, park.Evidence)
+				}
 				if findingErr == nil && verdict != reviewParked {
 					var acceptedChecks []ReviewCheck
 					if verdict == reviewAccepted && a.Outcome != outcomeCannot {
@@ -955,12 +962,19 @@ func (s *Service) reviewDoneTodoWithSupervision(ctx context.Context, id, reason 
 			return false, err
 		}
 	}
+	var cancelCheckedAgents []TodoAgent
+	cancelStaleAllowed := false
+	if !accepted {
+		if cur, ok := s.todoNow(id); ok {
+			cancelCheckedAgents, cancelStaleAllowed = s.canBypassStaleInvestigationCancel(ctx, cur)
+		}
+	}
 	if !ownerPass {
 		s.loadSeen(ctx)
 		_ = s.loadTaskActivity(ctx)
 	}
 	s.todos.writing.Lock()
-	ok, after, err := s.reviewDoneTodoLocked(ctx, id, reason, accepted, ledger, ownerPass, SessionRef{})
+	ok, after, err := s.reviewDoneTodoLocked(ctx, id, reason, accepted, ledger, ownerPass, SessionRef{}, cancelCheckedAgents, cancelStaleAllowed)
 	s.todos.writing.Unlock()
 	if after != nil {
 		after()
@@ -969,7 +983,7 @@ func (s *Service) reviewDoneTodoWithSupervision(ctx context.Context, id, reason 
 }
 
 // reviewDoneTodoLocked commits the closure while todos.writing is held and returns its post-commit effects.
-func (s *Service) reviewDoneTodoLocked(ctx context.Context, id, reason string, accepted bool, ledger *Supervision, ownerPass bool, untouched SessionRef) (bool, func(), error) {
+func (s *Service) reviewDoneTodoLocked(ctx context.Context, id, reason string, accepted bool, ledger *Supervision, ownerPass bool, untouched SessionRef, cancelCheckedAgents []TodoAgent, cancelStaleAllowed bool) (bool, func(), error) {
 	guard := func() error {
 		if t, ok := s.todoNow(id); ok {
 			if !ownerPass {
@@ -988,7 +1002,13 @@ func (s *Service) reviewDoneTodoLocked(ctx context.Context, id, reason string, a
 		return false, nil, nil // only its report closes a concern (concerns.go)
 	}
 	if current, ok := s.todoNow(id); ok && current.DoneAt == nil && (ledger == nil || ownerPass) {
-		if err := s.investigationCloseError(ctx, current); err != nil {
+		var err error
+		if !accepted && cancelStaleAllowed && staleInvestigationCancelAllowed(current, cancelCheckedAgents) {
+			err = s.receivedFindingsCloseError(current, nil)
+		} else {
+			err = s.investigationCloseError(ctx, current)
+		}
+		if err != nil {
 			return false, nil, err
 		}
 	}
