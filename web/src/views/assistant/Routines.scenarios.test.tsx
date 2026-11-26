@@ -105,7 +105,10 @@ const openScenario = async (key: ScenarioKey) => {
   await click(t(`assistant-scenario-templates.${key}_title`));
   expect(document.querySelector('[role="dialog"]')?.textContent).toContain(t(`assistant-scenario-templates.${key}_title`));
 };
-const review = () => click(t("assistant-scenario-templates.review"));
+const review = async () => {
+  await click(t("assistant-scenario-templates.review"));
+  await vi.waitFor(() => expect(document.querySelector("textarea")).not.toBeNull());
+};
 const add = () => click(t("assistant-taskeditor.add"));
 
 describe("scenario template UI", () => {
