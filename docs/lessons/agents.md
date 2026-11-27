@@ -1,5 +1,14 @@
 # Lessons: Claude Code, Codex, and herdr
 
+## A delivery label does not prove a disabled feature (#16936)
+
+- A structured closeout can mistakenly say `delivery: off` while its missing work is unrelated data backfill. Require
+  an explicit default-off statement in its missing or waiting gate before presenting that claim to the owner.
+- Apply the same guard to historical acceptance cards and model judgments. Preserve a deployed report when it gives
+  deployment evidence; without that evidence, keep an unverified delivery hold instead of inventing a disabled switch.
+- Exercise the closeout-to-title path and the judge's criterion checks together; a second assignment of the raw model
+  delivery can otherwise restore the unsupported state after normalization.
+
 ## Persona's own agy hooks: report only, own one key, prove the pane (#13729)
 
 - agy's global `hooks.json` is shared: herdr, Moshi and Orca each own a top-level group. Write only the `persona` key through the ordered-object editor (`editSettings`), never rewrite the others, and treat a changed command (moved binary) as stale, not as foreign.
@@ -800,6 +809,11 @@ an input box but herdr doesn't know claude is present (`agent_not_found` or empt
 `claude's input box is on screen but herdr did not recognise the agent within 3m0s (herdr sees <foreground process name> in front): is claude a wrapper? …`,
 then explain process-name / `HERDR_AGENT=claude` recognition and cases where the prefix doesn't reach claude. Foreground process name comes from herdr `pane.process_info`. With no input box, retain the shell-not-started error;
 other engines' panes (Orca) keep their original error.
+
+`pane.process_info` in herdr 0.9.5 names each foreground process by `name`, `argv` and `cmdline`, with no `argv0`, and Claude Code's `name` is its version
+(`2.1.330`). Its list starts with the foreground group's leader: a launcher's wrapper when claude runs under one. Code that takes the first process for
+claude itself must pick Claude Code out first (`herdr.Client.PaneProcesses`): matching `argv0` found nothing, and the port scan reported Claude Code's own
+loopback listener as a server the Agent runs, which kept every idle Agent behind a wrapper from Close (#14681).
 
 - A Claude Code turn ending with a model API error ("API Error: Connection lost mid-response…", overload, rate limit, expired login) is done in herdr just like normal completion, so hub counts it unread:
   task_plan tasks once showed green "Done" cards with the raw error as summary and "finished" in snapshots (#1516). Only the last text distinguishes this: when a session is stopped and `last_text` begins with these errors, hub sets `turn_error` (prefix only;
