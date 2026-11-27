@@ -310,7 +310,8 @@ func (l *leaderScope) workerTasks(args json.RawMessage) ([]PlanTask, error) {
 	for _, t := range in.Tasks {
 		pt := PlanTask{Title: t.Title, Prompt: t.Prompt, Role: t.Role, Machine: t.Machine, MachinePolicy: t.MachinePolicy, Cwd: t.Cwd,
 			Launcher: t.Launcher, Model: t.Model, Tier: t.Tier, Effort: t.Effort, Speed: t.Speed, Permission: t.Permission, Readonly: t.Readonly, MultiIssueReport: t.MultiIssueReport,
-			DoneWhen: t.DoneWhen, Goal: t.Goal, ExpectMinutes: t.ExpectMinutes, Why: t.Why, Parent: l.task.ID, Project: l.task.Project, DistinctFrom: t.DistinctFrom}
+			DoneWhen: t.DoneWhen, Goal: t.Goal, ExpectMinutes: t.ExpectMinutes, Why: t.Why, Parent: l.task.ID, Project: l.task.Project,
+			DistinctFrom: t.DistinctFrom}
 		if strings.TrimSpace(pt.Machine) == "" {
 			pt.Machine = l.agent.MachineID
 			if strings.TrimSpace(pt.Cwd) == "" {
@@ -516,7 +517,6 @@ func (s *Service) deliverToLeaderAgent(ctx context.Context, lead TodoAgent, list
 	}
 	if len(entries) == 0 {
 		s.ackSupervisePending(batch)
-		s.topicFollowupsTold(ctx, holds)
 		s.todoReadyTold(ctx, holds)
 		s.prMergeWakeTold(ctx, holds)
 		s.parentCloseoutTold(ctx, holds)
@@ -561,10 +561,8 @@ func (s *Service) deliverToLeaderAgent(ctx context.Context, lead TodoAgent, list
 		return false
 	}
 	s.logf("supervise: %d signal(s) to task leader %s", len(entries), short(lead.SessionID))
-	s.ackTopicFollowupDedup(ctx, kept)
 	s.ackSupervisePending(batch)
 	s.parkedDueTold(ctx, kept)
-	s.topicFollowupsTold(ctx, holds)
 	s.estimateDueTold(ctx, kept)
 	s.todoReadyTold(ctx, holds)
 	s.prMergeWakeTold(ctx, holds)
@@ -640,8 +638,6 @@ func (s *Service) leaderDelivered(ctx context.Context, lead TodoAgent, entries [
 	if _, _, _, err := s.reserveSupervision(ctx, entries, sent, time.Now()); err != nil {
 		s.logf("supervise: task leader %s took the message; deduplication not recorded: %v", short(lead.SessionID), err)
 	}
-	s.ackTopicFollowupDedup(ctx, sent)
-	s.topicFollowupsTold(ctx, receipts)
 	s.ackSupervisePending(all)
 	s.parkedDueTold(ctx, sent)
 	s.estimateDueTold(ctx, sent)
