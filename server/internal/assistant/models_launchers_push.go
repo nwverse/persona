@@ -37,16 +37,16 @@ func (s *Service) managedNodeCalls(ctx context.Context, machine string) []device
 	s.models.mu.Unlock()
 	if err != nil {
 		s.logf("launchers: prepare node configuration: %v", err)
-		return nil
+		return calls
 	}
 	if _, err := s.nodeLaunchers(stored); err != nil {
 		s.logf("launchers: prepare node configuration: %v", err)
-		return nil
+		return calls
 	}
 	catalog, legacy, err := s.nodeLaunchersFor(ctx, stored, keys, machine)
 	if err != nil {
 		s.logf("launchers: prepare node configuration: %v", err)
-		return nil
+		return calls
 	}
 	c, err := json.Marshal(map[string]any{"launchers": catalog})
 	if err != nil {

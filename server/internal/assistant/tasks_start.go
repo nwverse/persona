@@ -161,10 +161,6 @@ func (s *Service) startPlan(ctx context.Context, id string, edits []PlanTask, re
 			return nil, err
 		}
 	}
-	// Waiting cards may have changed, or gained a conflicting association, since planning.
-	if err := s.checkPlanRepositoryDuplicates(ctx, p.Tasks); err != nil {
-		return nil, planInvalid{err}
-	}
 	p.State = planStarted
 	for i := range p.Tasks {
 		p.Tasks[i].OwnerStarted = ownerStarts(ctx)
@@ -633,6 +629,12 @@ func (s *Service) todoAgentStopped(ctx context.Context, a TodoAgent) bool {
 	return s.todoAgentConfirmedMissing(ctx, a)
 }
 
+// todoAgentStopPresence is todoAgentStopped plus listed: listed says a session list answered and some row names
+// a.SessionID as its own id or one of its aliases. Aliases matter for Antigravity: while an agy-<conversation> runs
+// in a terminal pane, the node lists the pane row and puts agy-<conversation> in its aliases, so matching the row id
+// alone would call a live Agent absent. A listed live session therefore stays fail-closed against a contradictory
+// stop answer; an id no row or alias names can still be settled by the computer's authoritative "no such session"
+// stop answer.
 func (s *Service) todoAgentStopPresence(ctx context.Context, a TodoAgent) (stopped, listed bool) {
 	_, stopped, listed, _ = s.todoAgentStopPresenceRow(ctx, a)
 	return stopped, listed
@@ -649,6 +651,8 @@ func (s *Service) todoAgentStopPresenceRow(ctx context.Context, a TodoAgent) (ro
 	if err != nil {
 		return proto.Session{}, false, false, err
 	}
+	// Every row naming the id counts: a stopped alias row can sort before the live exact row (runtime
+	// fork aliases), so one stopped match must not hide another live match. Any live match wins.
 	live := false
 	liveHasTerminal := false
 	for _, c := range list {
@@ -673,6 +677,14 @@ func (s *Service) todoAgentStopPresenceRow(ctx context.Context, a TodoAgent) (ro
 		return proto.Session{}, false, false, nil
 	}
 	return row, !live, true, nil
+}
+
+// sessionNamesID reports whether row is id or names id as another of its machine-known ids (proto.Session.Aliases).
+func sessionNamesID(row proto.Session, id string) bool {
+	if row.SessionID == id {
+		return true
+	}
+	return slices.Contains(row.Aliases(), id)
 }
 
 // otherTodoOwnsNamedSession reports whether an ACTIVE row id/alias the machine lists for a.SessionID is
@@ -702,11 +714,6 @@ func (s *Service) otherTodoOwnsNamedSession(ctx context.Context, a TodoAgent, to
 		}
 	}
 	return false
-}
-
-// sessionNamesID reports whether row is id or carries id in its aliases.
-func sessionNamesID(row proto.Session, id string) bool {
-	return row.SessionID == id || slices.Contains(row.Aliases(), id)
 }
 
 // todoAgentConfirmedMissing probes a's computer directly via session.info to confirm that no such session exists
@@ -912,7 +919,7 @@ func runtimeSessionBusy(c proto.Session) bool {
 // session.close is attempted only if the live session list confirmed no terminal pane exists for it.
 func (s *Service) stopContinuedAgent(ctx context.Context, a TodoAgent, sess proto.Session, listed bool, listErr error) error {
 	targetID := a.SessionID
-	if listed && sess.SessionID != "" {
+	if listed && sess.SessionID != "" && (sess.PaneID != "" || runtimeCanClose(sess) || runtimeCanInterruptOnly(sess)) {
 		targetID = sess.SessionID
 	}
 	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
@@ -927,10 +934,11 @@ func (s *Service) stopContinuedAgent(ctx context.Context, a TodoAgent, sess prot
 		return s.call(cctx, a.MachineID, "session.interrupt", map[string]any{"session_id": targetID}, nil)
 	default:
 		err := s.call(cctx, a.MachineID, deviceSessionStop, map[string]any{"session_id": targetID}, nil)
-		var re *rpc.Error
-		if listErr == nil && !listed && !sess.Assistant && sess.PaneID == "" &&
-			(sess.Capabilities == nil || !sess.Capabilities.Terminal) &&
-			errors.As(err, &re) && re.Code == "no_terminal" {
+		canFallbackClose := listErr == nil &&
+			!sess.Assistant &&
+			sess.PaneID == "" &&
+			(sess.Capabilities == nil || (!sess.Capabilities.Terminal && (sess.Capabilities.Close == nil || *sess.Capabilities.Close)))
+		if canFallbackClose && isNoTerminalStopError(err) {
 			return s.call(cctx, a.MachineID, "session.close", map[string]any{"session_id": targetID}, nil)
 		}
 		return err
@@ -1000,16 +1008,22 @@ func (s *Service) stopContinuedTaskAgents(ctx context.Context, todo Todo) ([]Tod
 				msg:  fmt.Sprintf("continues: agent %s/%s on to-do %s has an unresolved approval or question; resolve it first", a.MachineID, short(a.SessionID), todo.ID),
 			}
 		}
+		// A list row that is live (listed and not stopped) contradicting the stop answer stays hard.
+		// "listed but stopped" only reaches stop for the companion-uuid verification call and may be
+		// reconciled by an authoritative not_found from the node.
 		liveListed := listed && !isStopped
-		if !isStopped && !listed && listErr == nil && !agyCompanionIDRe.MatchString(a.SessionID) && s.todoAgentConfirmedMissing(ctx, a) {
+		confirmedMissing := false
+		if !isStopped && !listed && listErr == nil && s.todoAgentConfirmedMissing(ctx, a) {
 			s.logf("continues: agent %s/%s on to-do %s is confirmed missing on its computer; letting its stale link go", a.MachineID, a.SessionID, todo.ID)
 			s.endSessionCards(a.MachineID, a.SessionID)
 			isStopped = true
+			confirmedMissing = true
 		}
 		// For the companion agy-<uuid> form a stopped exact row can coexist with two live panes whose
 		// double attribution made the node omit the alias, so presence alone cannot certify it stopped:
-		// always ask the node's raw-pane authority for that form even when the list says stopped.
-		if !isStopped || agyCompanionIDRe.MatchString(a.SessionID) {
+		// always ask the node's raw-pane authority for that form even when the list says stopped, unless
+		// session.info already certified confirmed_missing (which vetoes on raw pane attribution and presence lock).
+		if (!isStopped || agyCompanionIDRe.MatchString(a.SessionID)) && !confirmedMissing {
 			target := sess
 			if listed {
 				target = liveRow
@@ -1018,7 +1032,10 @@ func (s *Service) stopContinuedTaskAgents(ctx context.Context, todo Todo) ([]Tod
 			switch {
 			case err == nil:
 				s.endSessionCards(a.MachineID, a.SessionID)
-			case liveListed || (!sessionNotFound(err) && !stopErrSaysSessionGone(err, a.SessionID)):
+			case liveListed || !stopErrSaysSessionGone(err, a.SessionID):
+				// A session the list shows live, or any uncertain/refusal error, stays fail-closed: the handoff fails
+				// and a retry can reconcile it. Only an absent row plus the computer's own "no such session" answer is
+				// the idempotent already-gone case (an orphaned agy worker after its companion restarted).
 				return nil, fmt.Errorf("continues: cannot stop agent %s/%s on to-do %s: %w", a.MachineID, a.SessionID, todo.ID, err)
 			default:
 				s.logf("continues: agent %s/%s on to-do %s is no longer on its computer; letting its stale link go: %v",
@@ -1162,7 +1179,7 @@ func (s *Service) closeDeferredTaskStart(ctx context.Context, t *PlanTask, mid, 
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), taskFailTimeout)
 	defer cancel()
 	if err := s.call(ctx, mid, deviceSessionStop, map[string]any{"session_id": sid}, nil); err != nil {
-		s.logf("task %s: stop deferred Companion session %s/%s: %v", t.TodoID, mid, sid, err)
+		s.logf("task %s: close deferred Companion session %s/%s: %v", t.TodoID, mid, sid, err)
 	}
 }
 

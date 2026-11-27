@@ -132,12 +132,8 @@ func (s *Service) pendingInteractionSessionsFor(machine string) []string {
 }
 
 func (s *Service) agyNodeConfigureCall(ctx context.Context, machine string) (devicewire.NodeCall, bool) {
-	cfg := s.settings(ctx)
-	pending := s.pendingInteractionSessionsFor(machine)
-	if cfg.AgyIdleAutoCompact == nil && cfg.AgyIdleAutoCompactMinutes == nil && cfg.AgyIdleAutoCompactTokens == nil && len(pending) == 0 {
-		return devicewire.NodeCall{}, false
-	}
 	policy := s.agyIdleCompactionPolicy(ctx)
+	pending := s.pendingInteractionSessionsFor(machine)
 	raw, err := json.Marshal(map[string]any{
 		"agy_idle_compaction":          policy,
 		"pending_interaction_sessions": pending,

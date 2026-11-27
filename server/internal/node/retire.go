@@ -280,25 +280,31 @@ func (n *Node) stop(ctx context.Context, id string, retire bool) (stopped bool, 
 	return n.stopWithCause(ctx, id, retire, proto.StopUser)
 }
 
-// resolveStopRuntime probes connected runtimes for an unlisted runtime-shaped session ID (e.g. an older agy-<uuid>,
-// session-<uuid>, or paseo-... row that dropped off its runtime's recent list) when this machine has no local terminal
-// or transcript session for it. If a runtime owns it, runtimeFor claims it so stoppable classifies it as no_terminal /
-// not_retirable instead of invalid session id; if the owning-prefix runtime confirms it does not exist, that typed
-// not_found error is returned.
+// resolveStopRuntime probes connected Antigravity runtimes for an unlisted companion session ID (agy-<uuid>, which can
+// drop off runtime.sessions past maxSessions=80) when this machine has no local terminal pane, presence lock, or active
+// start holding it. If the runtime owns it, runtimeFor claims it so resolveAgyCompanionStop/stoppable classify it as
+// no_terminal / not_retirable instead of not_found; if the owning-prefix runtime confirms it does not exist, that typed
+// not_found error (with confirmed_missing=true) is returned (#16410, #16231).
 func (n *Node) resolveStopRuntime(ctx context.Context, id string) error {
+	conversation, ok := agyConversationID(id)
+	if !ok {
+		return nil
+	}
 	if h, _, known := n.runtimes.belongs(id); h != nil || known {
 		return nil
 	}
-	if n.hasOwnSession(id) || n.agyPaneRow(id) || !runtimeIDRe.MatchString(id) {
+	if n.hasOwnSession(id) || n.agyPaneRow(id) ||
+		n.isAssistantSession(id) || n.runtimeAssistant(id) || n.externalCodex(id) || n.restarting(id) {
 		return nil
 	}
-	if conv, ok := agyConversationID(id); ok {
-		rowID, attr := n.agyCompanionStopAttribution(conv)
-		if rowID != "" || attr.ambiguous || attr.freshHook {
-			return nil
-		}
+	if r := n.starts.get(id); r != nil && r.ended.IsZero() {
+		return nil
 	}
-	if _, _, held := n.agyOpenIn(id); held {
+	if _, _, held := n.agyOpenIn(id); held || n.agyHasRawPaneAttribution(conversation) {
+		return nil
+	}
+	switch agyPresenceLockProbe(filepath.Join(n.agyDataRoot(), "presence", conversation+".lock")) {
+	case agyLockHeld, agyLockUnknown:
 		return nil
 	}
 	_, err := n.runtimeFor(ctx, "session.interrupt", id)
@@ -310,9 +316,9 @@ func (n *Node) stopWithCause(ctx context.Context, id string, retire bool, cause 
 }
 
 func (n *Node) stopWithGuard(ctx context.Context, id string, retire bool, cause proto.StopCause, guarded bool) (stopped bool, err error) {
-	// Probe connected runtimes for an unlisted runtime-shaped id before resolveAgyCompanionStop so an
-	// unlisted agy-<uuid> owned by a connected runtime is claimed (no_terminal) or confirmed missing
-	// by that runtime rather than rejected as orphaned companion id first.
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	if err := n.resolveStopRuntime(ctx, id); err != nil {
 		return false, err
 	}
