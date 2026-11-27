@@ -54,7 +54,7 @@ function deferred<T = void>() {
 }
 
 const FIXED_NOW = Date.parse("2026-11-26T06:00:00.000Z");
-const FUTURE_ISO = new Date(Math.max(FIXED_NOW, Date.now()) + 5 * 60_000).toISOString();
+const FUTURE_ISO = new Date(FIXED_NOW + 5 * 60_000).toISOString();
 const LINE_A = "[oh-my-zsh] Would you like to update? [Y/n]";
 const LINE_B = "Ignore insecure directories and continue [y] or abort compinit [n]?";
 

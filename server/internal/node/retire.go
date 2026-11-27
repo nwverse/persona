@@ -292,6 +292,12 @@ func (n *Node) resolveStopRuntime(ctx context.Context, id string) error {
 	if n.hasOwnSession(id) || n.agyPaneRow(id) || !runtimeIDRe.MatchString(id) {
 		return nil
 	}
+	if conv, ok := agyConversationID(id); ok {
+		rowID, attr := n.agyCompanionStopAttribution(conv)
+		if rowID != "" || attr.ambiguous || attr.freshHook {
+			return nil
+		}
+	}
 	if _, _, held := n.agyOpenIn(id); held {
 		return nil
 	}
@@ -304,6 +310,12 @@ func (n *Node) stopWithCause(ctx context.Context, id string, retire bool, cause 
 }
 
 func (n *Node) stopWithGuard(ctx context.Context, id string, retire bool, cause proto.StopCause, guarded bool) (stopped bool, err error) {
+	// Probe connected runtimes for an unlisted runtime-shaped id before resolveAgyCompanionStop so an
+	// unlisted agy-<uuid> owned by a connected runtime is claimed (no_terminal) or confirmed missing
+	// by that runtime rather than rejected as orphaned companion id first.
+	if err := n.resolveStopRuntime(ctx, id); err != nil {
+		return false, err
+	}
 	// An Antigravity companion row id agy-<conversation-uuid> resolves here first: to its one live pane
 	// row, to an authoritative not_found for an orphaned conversation, or to a hard refusal. Every other
 	// id comes back unchanged. Resolving before the recovery lock also serializes companion-id stops with
@@ -322,9 +334,6 @@ func (n *Node) stopWithGuard(ctx context.Context, id string, retire bool, cause 
 		if err := n.refreshHosts(ctx); err != nil {
 			return false, err
 		}
-	}
-	if err := n.resolveStopRuntime(ctx, id); err != nil {
-		return false, err
 	}
 	if cause == proto.StopUser {
 		if err := n.saveStopCause(ctx, id, proto.StopUser); err != nil {

@@ -156,20 +156,16 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 }
 
 // recordAgyRuntimeStart persists an explicit permission mode chosen when Persona starts a non-assistant Antigravity
-// companion session, and records baseline Antigravity session state for idle auto-compaction (#16604).
-// The companion keeps per-session modes in memory only, so without a persisted record a companion,
+// companion session. The companion keeps per-session modes in memory only, so without a persisted record a companion,
 // node or machine restart falls back to local settings.json (losing bypassPermissions or escalating read-only plan).
-// Starts that left permission_mode empty keep AppMode empty so they continue to follow local settings.json.
+// Starts that left permission_mode empty stay unrecorded here so they continue to follow local settings.json.
 func (n *Node) recordAgyRuntimeStart(h *runtimeConn, s *proto.Session, p runtimeStartParams) {
-	if h == nil || h.agent() != agyAgent || s == nil || s.SessionID == "" || n.state == nil {
+	if h == nil || h.agent() != agyAgent || s == nil || s.SessionID == "" || n.state == nil || p.PermissionMode == "" {
 		return
 	}
-	mode := ""
-	if p.PermissionMode != "" {
-		mode = cmp.Or(s.PermissionMode, p.PermissionMode)
-	}
+	mode := cmp.Or(s.PermissionMode, p.PermissionMode)
 	if n.state.update(s.SessionID, func(st *sessionState) bool {
-		if mode == "" || st.AppMode == mode {
+		if st.AppMode == mode {
 			return false
 		}
 		st.AppMode = mode
