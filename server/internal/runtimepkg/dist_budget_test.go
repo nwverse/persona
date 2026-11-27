@@ -46,9 +46,10 @@ import (
 // After preserving Antigravity modes (#16300), the packages measured 278,334 B. Filtering botmux marker
 // lines before shortening runtime previews adds 549 B (#16310).
 // Checking conversation existence before serving Antigravity session.items adds 104 B (#16410).
+// Antigravity idle auto-compaction `/compact` divider mapping and empty-prompt exemption (#16604 / #16628) add 168 B (279,516 B).
 // Raise the budget only for code a runtime needs, never to embed the packages raw again.
 func TestDistBudget(t *testing.T) {
-	const budget = 279_348
+	const budget = 279_516
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {

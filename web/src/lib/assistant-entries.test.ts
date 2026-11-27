@@ -22,13 +22,13 @@ it("keeps a user_check child to-do visible in Needs you when its open parent bel
   const at = "2026-11-10T08:00:00Z";
   const parent: Todo = {
     id: "request", title: "Parent request", origin: "other-conversation", created_at: at, updated_at: at,
-    view: { section: "in_progress", reason: "active_agent" },
+    view: { phase: "working", section: "working", reason: "agent_running", rank: 10 },
   };
   const step: Todo = {
     id: "verify", title: "Verify fix", origin: "direction", part_of: "request", created_at: at, updated_at: at,
     supervision: { state: "user_check", supervisor: "direction" },
-    view: { section: "needs_you", reason: "user_check" },
-    ask: { id: "ask-1", outcome: "done", verdict: "Ready to check", asked_at: at },
+    view: { phase: "needs_you", section: "needs_you", reason: "verify", rank: 5 },
+    ask: { outcome: "done", verdict: "Ready to check", asked_at: at },
   };
   const got = assistantEntries({
     conversation: "direction", main: "main", todos: [parent, step],
