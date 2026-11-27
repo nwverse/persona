@@ -19,6 +19,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/nwverse/persona/server/internal/agentprompt"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 
@@ -127,16 +128,10 @@ func (n *Node) assistantEnvForRuntimeLease(h *runtimeConn, cwd, session string) 
 // instructions only a runtime needs (memory, Feishu). Runtimes that advertise caps.supervision_policy receive manager-owned
 // supervision_instructions as an explicit protocol field on session.start and session.send; non-capable runtimes keep
 // the runtimePolicyDropped boundary (refusing supervision deliveries, dropping policy for owner messages).
-func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd, launcher, text string, images []proto.Image, mode string, public, strict, modeExplicit bool, selected []assistantskills.Entry, modelEffortPolicy ...string) (string, error) {
-	return n.assistantSendRuntimeWithStopAt(ctx, h, id, cwd, launcher, text, images, mode, public, strict, modeExplicit, selected, 0, modelEffortPolicy...)
-}
-
-func (n *Node) assistantSendRuntimeWithStopAt(ctx context.Context, h *runtimeConn, id, cwd, launcher, text string, images []proto.Image, mode string, public, strict, modeExplicit bool, selected []assistantskills.Entry, previousStopAt int64, modelEffortPolicy ...string) (string, error) {
+func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd, launcher, text string, images []proto.Image, mode string, public, strict, modeExplicit bool, selected []assistantskills.Entry, previousStopAt int64, modelEffortPolicy ...string) (string, error) {
 	hasInput := strings.TrimSpace(text) != "" || len(images) != 0
-	if id != "" && hasInput {
-		if active := n.runtimes.activeCompaction(id); active != nil && !active.silent {
-			return "", runtimeCompactingRefusal(ctx)
-		}
+	if id != "" && hasInput && n.runtimes.compacting(id) {
+		return "", runtimeCompactingRefusal(ctx)
 	}
 	var pickedModel, pickedEffort, policy string
 	if len(modelEffortPolicy) > 0 {
@@ -252,16 +247,18 @@ func (n *Node) assistantSendRuntimeWithStopAt(ctx context.Context, h *runtimeCon
 		awaitList(n.notifySessionsSoon())
 		return id, nil
 	}
-	if !startedNew && h.agent() == agyAgent {
-		if err := n.agyIdleCompactBeforeInput(ctx, h, id, text, images, true, true); err != nil {
-			return "", err
-		}
-	}
 	// A message that is only a slash command goes on its own: with the context block in front, an agent that runs its own
 	// commands (Antigravity's /compact) takes the line for plain text, records it as `/compact/compact` and runs nothing.
 	// The snapshot is not marked as sent, so the next message carries it. A conversation's first message keeps its block:
-	// it holds the instructions the runtime needs.
-	command := runtimeCommandOnly(text, len(images)) && !st.AwaitingFirstMessage
+	// it holds the instructions the runtime needs. Antigravity's own workflow commands are different: agy still needs
+	// them at byte 0, but they run with Persona context, which its runtime puts after the command body.
+	workflow := false
+	if h.agent() == agentprompt.Antigravity {
+		if ordered, ok := agentprompt.WorkflowCommand(text); ok {
+			text, workflow = ordered, true
+		}
+	}
+	command := runtimeCommandOnly(text, len(images)) && !st.AwaitingFirstMessage && !workflow
 	live, commit := "", func() {}
 	if !command {
 		if !public {
@@ -397,11 +394,17 @@ func clientMsgIDFrom(ctx context.Context) string {
 	return id
 }
 
-// assistantModeOf is the permission mode the conversation was last set to (session.modes, or a message's), "" none.
+// assistantModeOf is the permission mode the conversation was last set to (session.modes, or a message's),
+// falling back to the persisted session state after a node restart, "" none.
 func (n *Node) assistantModeOf(id string) string {
 	n.mu.Lock()
-	defer n.mu.Unlock()
-	return n.modes[id].Mode
+	mode := n.modes[id].Mode
+	n.mu.Unlock()
+	if mode != "" || n.state == nil {
+		return mode
+	}
+	st, _ := n.state.get(id)
+	return st.AppMode
 }
 
 // assistantInterruptRuntime stops the turn of an assistant conversation a runtime runs; nothing when it is away.

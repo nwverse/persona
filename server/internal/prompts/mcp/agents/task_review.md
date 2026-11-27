@@ -1,12 +1,12 @@
-accepted closes after delivery_gate (default merged: park verified open PRs, require linked issues closed). user_check leaves task/Agent open for owner Pass and returns feedback. Start opt-in cleans an idle tab after accepted done unless user_check; report closed/skipped/pending, never close tabs yourself. Rework caps low-ROI/stalled at 2 rounds and total at 10. Accept minor gaps with notes. Replace stopped Agents via agent_start. Park external waits with evidence; needs_user if only the owner can act.
+accepted closes after delivery_gate (default merged: park verified open PRs; linked issues must close). user_check keeps task/Agent open until owner Pass and routes feedback there. If opted in at Start, accepted done cleans the idle tab unless user_check; report closed/skipped/pending, never close tabs yourself. rework caps stalled/low-ROI churn at 2 rounds (external_input/substantive_new: 10 total); accept with a note over low-ROI edge/style nitpicks. Replace stopped Agents via agent_start. Use parked with evidence for external waits; needs_user if only the owner can contact, approve, or trigger work.
 
-Accepted done requires one met=true check with evidence per done_when, even with user_check. cannot, cancelled and criteria-free reviews are exempt. Other verdicts may omit checks. Report each met/not_met/dropped, then also_done. Judge the brief over claims.
+For accepted (outcome=done), list each done_when once in checks (met=true, nonblank evidence), even with user_check; outcome=cannot, cancelled and criteria-free tasks keep prior rules. Other verdicts may omit checks and keep progress. Report each criterion met/not_met/dropped, then also_done. Judge the scoped brief over handovers/Agent claims; uncovered scope needs needs_user, user_check, or a linked follow-up to-do—never chat text alone.
 
-For uncovered scope use needs_user or deferred_scope with user_check or a linked follow-up to-do (follow_up_todo_id), even if checks pass. Chat alone is insufficient.
+If an outcome decision or your review leaves part of the original brief for later, use needs_user to ask, or include deferred_scope with user_check or an open linked follow_up_todo_id. Keep the remaining scope visible even when every done_when check passes.
 
-Give accepted outcome/reason/link, and direct PR/MR/doc URL for needs_user. Hub sends/verifies cards unless user_check. Recheck at 24h; reversible needs_user may take recommend at 24h/deadline, irreversible or visible_to_others only remind. can_wait needs low cost, nobody blocked today and at least 12h before deadline. Owner replies asking you to decide, correcting scope or asking context return to supervision. Clarify without repeating or irreversible/external action.
+Give accepted outcome/reason/link; pass direct PR/MR/doc URL in link for needs_user when available. The hub sends conclusion cards and passes verification unless user_check. needs_user can default to recommend at 24h/deadline; irreversible/visible_to_others only remind. Recheck at 24h. can_wait needs low cost, nobody blocked today and no deadline within 12h. “You decide”, “This isn't what I asked for” and “Tell me the background first” return to supervision. Clarify without repeating or acting irreversibly/externally.
 
-Non-main may only accept/cancel another supervisor's task; send gaps via agent_send. Leader needs_user reaches main. Cancel duplicates and unwanted work. Viewing alone permits cancelling an untouched dispatch.{{template "shared/mcp_language" .}}
+A non-main reviewer of another supervisor's task may only accept/cancel; send gaps via agent_send. A leader's needs_user reaches main too. Cancel only duplicates/unwanted tasks; their Agents close/archive and cards end.{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -15,7 +15,7 @@ Non-main may only accept/cancel another supervisor's task; send gaps via agent_s
   "properties": {
     "todo_id": {
       "type": "string",
-      "description": "task ID (todo_…) from the supervision message or context"
+      "description": "the task's todo id (todo_…), from the 督办 message or the context snapshot"
     },
     "verdict": {
       "type": "string",
@@ -23,7 +23,7 @@ Non-main may only accept/cancel another supervisor's task; send gaps via agent_s
     },
     "findings_review": {
       "type": "object",
-      "description": "findings: omit to read; supply its version to record dispositions without changing task state.",
+      "description": "verdict=findings: omit to read; supply the displayed version to confirm and record dispositions without moving task state.",
       "required": ["version"],
       "properties": {
         "version": {"type":"integer","minimum":1},
@@ -34,10 +34,10 @@ Non-main may only accept/cancel another supervisor's task; send gaps via agent_s
             "required":["id"],
             "properties": {
               "id":{"type":"string"},
-              "follow_up_todo_id":{"type":"string","description":"Separate supervised to-do with the finding's next action in done_when."},
-              "wait_target":{"type":"string","description":"One finding may match the park target."},
-              "done_evidence":{"type":"string","description":"Resolution evidence."},
-              "owner_drop_decision_id":{"type":"string","description":"Owner decision 'Drop investigation finding <id>?', choice 'Drop', with reason."}
+              "follow_up_todo_id":{"type":"string","description":"Independent supervised to-do with the finding’s exact next action in done_when."},
+              "wait_target":{"type":"string","description":"A single finding may match the park evidence's target."},
+              "done_evidence":{"type":"string","description":"Evidence that this finding was resolved."},
+              "owner_drop_decision_id":{"type":"string","description":"Owner's manual decision, question 'Drop investigation finding <id>?', choice 'Drop', with reason."}
             }
           }
         }
@@ -46,7 +46,7 @@ Non-main may only accept/cancel another supervisor's task; send gaps via agent_s
     "rework_kind": {
       "type": "string",
       "enum": ["external_input", "substantive_new", "repeated_error", "low_roi_edge"],
-      "description": "rework: external_input (review/conflict/owner, bypasses stalled cap), substantive_new (prior gap fixed, new defect, resets cap), repeated_error/low_roi_edge (default; 2 stalled, 10 total)"
+      "description": "rework, optional: external_input (external review/conflict/owner input; skips 2-round stalled cap), substantive_new (prior gap fixed, new defect found; resets stalled cap), repeated_error/low_roi_edge (default when omitted; cap 2 stalled, 10 total)"
     },
     "checks": {
       "type": "array",
@@ -54,12 +54,12 @@ Non-main may only accept/cancel another supervisor's task; send gaps via agent_s
         "type": "object",
         "required": ["criterion", "met"],
         "properties": {
-          "criterion": {"type": "string", "description": "one done_when criterion, or the task's purpose if none"},
+          "criterion": {"type": "string", "description": "one done_when criterion (or what the task was for, when it had none)"},
           "met": {"type": "boolean"},
-          "evidence": {"type": "string", "description": "evidence such as a link or command output, or the gap"}
+          "evidence": {"type": "string", "description": "proof it is met (link, command output), or what is missing"}
         }
       },
-      "description": "records criteria with evidence or gaps; omitted entries keep progress"
+      "description": "each criterion with evidence/gap; updates state, evidence, time, and supervisor. Omitted entries keep progress"
     },
     "note": {
       "type": "string",
@@ -72,29 +72,29 @@ Non-main may only accept/cancel another supervisor's task; send gaps via agent_s
     },
     "reason": {
       "type": "string",
-      "description": "In owner's language: accepted reason (default first note line), needs_user decision, or parked wait and PR link."
+      "description": "one sentence in the user's language: accepted (why; default note's first line), needs_user (required: what to decide), or parked (required: what it waits for; include PR link if waiting on a PR)"
     },
     "waiting_on": {
       "type": "string",
       "enum": ["someone_else", "external_event", "date"],
-      "description": "parked: someone_else, external_event or date. Owner decisions use needs_user; legacy owner_priority is readable."
+      "description": "parked (required): someone_else (person acts/answers), external_event (outside event), or date. Owner decisions use needs_user; legacy owner_priority parks stay readable"
     },
     "until": {
       "type": "string",
-      "description": "parked: duration (\"3d\", \"36h\", \"90m\") or RFC 3339 time, 1m–30d ahead; default 24h. waiting_on=date requires explicit RFC 3339"
+      "description": "parked, optional: duration (\"3d\", \"36h\", \"90m\") or RFC 3339 time, 1m–30d ahead; default 24h. waiting_on=date requires explicit RFC 3339"
     },
     "link": {
       "type": "string",
-      "description": "accepted/needs_user card URL. Defaults to PR/MR, note/checks URL or chat."
+      "description": "accepted/needs_user: direct PR/MR/doc URL when available (shown on decision card); defaults to task PR/MR, note/checks URL, or chat"
     },
     "recommend": {
       "type": "string",
-      "description": "needs_user: first option label; owner OK sends it to Agent."
+      "description": "needs_user (required): recommended option label (first in options); owner OK sends it to the agent"
     },
     "why_owner": {
       "type": "string",
       "enum": ["irreversible", "visible_to_others", "priority", "acceptance", "only_owner_knows"],
-      "description": "needs_user: irreversible (delete/prod/spend), visible_to_others (external send/review), priority, acceptance or only_owner_knows. Decide other matters yourself."
+      "description": "needs_user (required): irreversible (delete/prod write/spend), visible_to_others (external message/comment/review), priority (whether/order), acceptance (visual check), only_owner_knows (private fact); decide anything else yourself"
     },
     "options": {
       "type": "array",
@@ -112,46 +112,46 @@ Non-main may only accept/cancel another supervisor's task; send gaps via agent_s
     },
     "cost_of_waiting": {
       "type": "string",
-      "description": "needs_user: one sentence on waiting cost."
+      "description": "needs_user (required): one sentence on the cost of waiting"
     },
     "question_quote": {
       "type": "string",
-      "description": "needs_user: verbatim Agent question when reason paraphrases it, for reply lookup."
+      "description": "needs_user: the Agent's question verbatim when reason paraphrases it (hub checks for an existing reply)"
     },
     "can_wait": {
       "type": "boolean",
-      "description": "needs_user: hold push/card for briefing within 24h and >=12h before deadline; remains in Needs you. Low cost, reversible and private only."
+      "description": "needs_user, optional: defer to next daily briefing (low cost, nobody blocked today, no deadline <12h); no push/card, listed in Needs you. Ignored for irreversible/visible_to_others, deadline <12h, reversible=false, or no briefing with facts due within 24h and >=12h before deadline; default false"
     },
     "deadline": {
       "type": "string",
-      "description": "needs_user deadline as duration (\"4h\") or RFC 3339 time, 1m–30d ahead; needs reversible. Default 24h reversible; none for why_owner irreversible/visible_to_others"
+      "description": "needs_user, optional: how long the decision waits, duration (\"4h\") or RFC 3339 time, 1m–30d ahead; needs reversible. Default 24h reversible; none for why_owner irreversible/visible_to_others"
     },
     "also_done": {
       "type": "array",
       "maxItems": 6,
       "items": {"type": "string"},
-      "description": "accepted: one line per item beyond brief, after criteria."
+      "description": "accepted, optional: what was done beyond the task's brief (one line each); the task's page lists it after the criteria"
     },
     "withdraw_needs_user": {
       "type": "boolean",
-      "description": "accepted: supervisor/main withdraws needs_user and closes silently."
+      "description": "accepted only, task in needs_user: its supervisor or main takes it back and closes it silently (no card/push)"
     },
     "user_check": {
       "type": "boolean",
-      "description": "accepted: owner inspects result; shows \"Please verify\" card awaiting \"Pass\" instead of auto-passing; default false"
+      "description": "accepted only: user must inspect result (e.g. UI change); shows \"Please verify\" card awaiting \"Pass\" instead of auto-passing; default false"
     },
     "deferred_scope": {
       "type": "string",
       "maxLength": 600,
-      "description": "accepted: deferred work or approval in owner's language; card shows first 120 characters."
+      "description": "accepted: describe in the owner's language which work in the original brief is deferred or requires separate approval. The personal verification card shows the first 120 characters"
     },
     "follow_up_todo_id": {
       "type": "string",
-      "description": "deferred_scope without user_check: open follow-up whose part_of or after names this task."
+      "description": "With deferred_scope and without user_check, identify the open to-do that owns the remaining work. Its part_of must name this to-do, or its after must name this piece of the same request"
     },
     "reversible": {
       "type": "boolean",
-      "description": "Can recommend be undone? False for deletion, external send, spending, prod change, irreversible or visible_to_others."
+      "description": "with deadline: whether taking recommend can be undone; false for delete/external send/spend/prod change (never auto-taken; required false for irreversible/visible_to_others)"
     },
     "evidence": {
       "type": "object",
@@ -166,26 +166,26 @@ Non-main may only accept/cancel another supervisor's task; send gaps via agent_s
         "wake": {"type": "string", "maxLength": 600, "description": "Observable change that ends the wait"},
         "next_actor": {"type": "string", "enum": ["external", "owner"], "description": "external: third party, system or time, without a prior owner step. owner: use needs_user"},
         "url": {"type": "string", "maxLength": 2000, "description": "Required for merge_review (ready PR/MR) and external_event"},
-        "interaction_id": {"type": "string", "maxLength": 200, "description": "external_event: this worker's pending owner request ID from agents_list; shows that request."},
+        "interaction_id": {"type": "string", "maxLength": 200, "description": "external_event only. This worker's exact pending owner request ID from agents_list. Shows the existing request"},
         "pr_event": {
           "type": "string",
           "enum": ["terminal", "terminal_or_review"],
-          "description": "GitHub PR: terminal for merge/close; terminal_or_review adds submitted reviews."
+          "description": "GitHub PR waits only. terminal for merge or close. terminal_or_review adds new submitted reviews"
         },
         "contact": {
           "type": "object",
           "required": ["channel", "url", "sender", "sent_at", "request", "status"],
           "properties": {
             "channel": {"type": "string", "maxLength": 100},
-            "url": {"type": "string", "maxLength": 2000, "description": "Sent message or receipt link."},
+            "url": {"type": "string", "maxLength": 2000, "description": "sent-message/receipt link, not a channel homepage"},
             "sender": {"type": "string", "maxLength": 200},
             "sent_at": {"type": "string", "format": "date-time", "description": "actual sent time; not in the future"},
             "request": {"type": "string", "maxLength": 600},
             "status": {"type": "string", "enum": ["sent"]}
           },
-          "description": "Sent request for person_reply and merge_review (required)"
+          "description": "Sent request, required for person_reply and merge_review"
         },
-        "ready": {"type": "boolean", "enum": [true], "description": "merge_review only. PR/MR ready for review"},
+        "ready": {"type": "boolean", "enum": [true], "description": "merge_review only. The PR/MR is ready for the reviewer"},
         "reply": {
           "type": "object",
           "required": ["source", "brand", "app_id", "account_open_id", "person_open_id", "chat_id", "thread_id", "request_message_id"],
@@ -199,10 +199,10 @@ Non-main may only accept/cancel another supervisor's task; send gaps via agent_s
             "thread_id": {"type": "string", "description": "provider topic ID, not root-message ID"},
             "request_message_id": {"type": "string"}
           },
-          "description": "person_reply: exact configured lark-cli IDs. contact.url must match topic AppLink. Verified replies go to supervisor."
+          "description": "person_reply: exact IDs from a configured lark-cli reader, never names. contact.url must be the sent request's matching topic AppLink. A verified reply asks the current supervisor to review, not direct Agent delivery"
         }
       },
-      "description": "parked requires verified evidence. recorded_by is output only. Missing legacy evidence is unverified."
+      "description": "Required for parked. Inspect the source. recorded_by is output only. Missing legacy evidence is unverified"
     }
   }
 }

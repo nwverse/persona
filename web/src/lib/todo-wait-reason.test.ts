@@ -148,8 +148,8 @@ describe("its words and color", () => {
   });
 
   it("the tray's status column says the same, Waiting on you in attention", () => {
-    expect([agentRowLabel("waiting", undefined, "owner"), agentRowTone("waiting", "owner")]).toEqual(["等你", "text-attention"]);
-    expect([agentRowLabel("waiting", undefined, "delivery"), agentRowTone("waiting", "delivery")]).toEqual(["等合入 / 部署", "text-ink-2"]);
+    expect([agentRowLabel("waiting", "owner"), agentRowTone("waiting", "owner")]).toEqual(["等你", "text-attention"]);
+    expect([agentRowLabel("waiting", "delivery"), agentRowTone("waiting", "delivery")]).toEqual(["等合入 / 部署", "text-ink-2"]);
     expect([agentRowLabel("waiting"), agentRowTone("waiting")]).toEqual(["暂停中（不需要你）", "text-ink-2"]);
     expect(agentRowTone("needs_you")).toBe("text-attention");
   });
@@ -180,5 +180,22 @@ describe("the label and the sidebar's badge agree (#11085)", () => {
     const badge = ownerBadge(list, lookup, NOW);
     for (const td of list) expect(reason(td) === "owner", td.id).toBe(badge.has(td.id));
     expect([...badge].sort()).toEqual(["decide", "held"]);
+  });
+});
+
+describe("todoLook for open PRs and concerns without active agents", () => {
+  it("resolves projected pr_merge blockers, fresh PR facts, and concern Tracking with accurate tones", () => {
+    const fresh = new Date(NOW - 60_000).toISOString();
+    const prWait: Todo = {
+      id: "pr-wait", title: "PR wait", created_at: fresh, updated_at: fresh,
+      wait: { kind: "pr_merge", waiting_on: "PR #55", pr_blockers: ["conflicts", "checks_failing"] },
+    };
+    expect(todoLook(prWait, "not_started", undefined, undefined, NOW)).toEqual({ label: "存在合并冲突", tone: "red" });
+    expect(todoLook({ ...prWait, wait: { kind: "pr_merge", waiting_on: "PR #55", pr_blockers: ["changes_requested"] } }, "not_started", undefined, undefined, NOW))
+      .toEqual({ label: "需要修改", tone: "amber" });
+    expect(todoLook({ ...prWait, wait: { kind: "pr_merge", waiting_on: "PR #55" } }, "not_started", undefined, undefined, NOW))
+      .toEqual({ label: "等合入", tone: "idle" });
+    const concern: Todo = { id: "c1", title: "Concern", kind: "concern", created_at: fresh, updated_at: fresh };
+    expect(todoLook(concern, "not_started", undefined, undefined, NOW)).toEqual({ label: "跟进中", tone: "idle" });
   });
 });

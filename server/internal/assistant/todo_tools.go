@@ -41,6 +41,10 @@ func (s *Service) toolTodo(ctx context.Context, machine, self, name string, args
 		return s.toolTodoDone(ctx, machine, self, name, args)
 	case "todo_delete":
 		return s.toolTodoDelete(ctx, machine, self, args)
+	case "todo_split":
+		return s.toolTodoSplit(ctx, args)
+	case "todo_merge":
+		return s.toolTodoMerge(ctx, args)
 	}
 	return "", fmt.Errorf("unknown tool %s", name)
 }
@@ -299,10 +303,31 @@ func (s *Service) toolTodoCreate(ctx context.Context, machine, self string, args
 		PartOf             json.RawMessage `json:"part_of"`
 		After              json.RawMessage `json:"after"`
 		BlockedByPR        []string        `json:"blocked_by_pr"`
+		UnlockStage        string          `json:"unlock_stage"`
+		UnlockContracts    []string        `json:"unlock_contracts"`
 		RepositoryBindings json.RawMessage `json:"repository_bindings"`
+		TopicMessageID     string          `json:"topic_message_id"`
 	}
 	if err := json.Unmarshal(args, &a); err != nil {
 		return "", fmt.Errorf("arguments: %w", err)
+	}
+	title := strings.TrimSpace(a.Title)
+	if title == "" {
+		return "", errors.New("title is required")
+	}
+	if a.TopicMessageID != "" {
+		if a.Due != "" || a.Remind != "" || a.Priority != "" || a.Project != "" || a.Kind != "" ||
+			a.Audience != "" || a.DirectionID != "" || a.PartOf != nil || a.After != nil || a.RepositoryBindings != nil {
+			return "", errors.New("creating a Lark topic to-do takes only title, notes and topic_message_id")
+		}
+		run, ok := s.decidingTopicRun(ctx, machine, self, a.TopicMessageID)
+		if !ok {
+			return "", errors.New("topic_message_id must identify a pending Lark topic message for this main conversation")
+		}
+		if ok, outcome, err := s.confirmOutbound(ctx, machine, self, "todo_create", "", title, args); err != nil || !ok {
+			return todoNotAllowed(outcome, err)
+		}
+		return s.larkModule().DecideTopicTodo(ctx, run, title, strings.TrimSpace(a.Notes))
 	}
 	bindings, err := parseCreateBindings(a.RepositoryBindings)
 	if err != nil {
@@ -310,10 +335,6 @@ func (s *Service) toolTodoCreate(ctx context.Context, machine, self string, args
 	}
 	if err := s.resolveCreateBindings(ctx, bindings); err != nil { // before the store, outside todos.writing
 		return "", s.taskRepositoryToolError(ctx, err)
-	}
-	title := strings.TrimSpace(a.Title)
-	if title == "" {
-		return "", errors.New("title is required")
 	}
 	kind, err := todoKind(a.Kind)
 	if err != nil {
@@ -344,11 +365,20 @@ func (s *Service) toolTodoCreate(ctx context.Context, machine, self string, args
 		plan.DirectionID = &dir
 	}
 	var blockedByPR []string
-	if s.settings(ctx).todosV2On() && len(a.BlockedByPR) > 0 {
-		var prErr error
-		blockedByPR, prErr = parseBlockedByPRURLs(a.BlockedByPR)
-		if prErr != nil {
-			return "", prErr
+	var unlockStage string
+	var unlockContracts []string
+	if s.settings(ctx).todosV2On() {
+		if len(a.BlockedByPR) > 0 {
+			var prErr error
+			blockedByPR, prErr = parseBlockedByPRURLs(a.BlockedByPR)
+			if prErr != nil {
+				return "", prErr
+			}
+		}
+		var unlockErr error
+		unlockStage, unlockContracts, unlockErr = parseUnlockStageRule(a.UnlockStage, a.UnlockContracts)
+		if unlockErr != nil {
+			return "", unlockErr
 		}
 	}
 	if s.settings(ctx).todosV2On() && strings.TrimSpace(a.ItemType) != "" {
@@ -397,6 +427,9 @@ func (s *Service) toolTodoCreate(ctx context.Context, machine, self string, args
 		if err := s.persistExternalPRBlockers(ctx, t.ID, blockedByPR); err != nil {
 			s.logf("todo %s: persist external_pr blockers: %v", t.ID, err)
 		}
+		if len(t.After) > 0 {
+			s.syncAfterBlockers(ctx, t.ID, t.After, unlockStage, unlockContracts)
+		}
 		return "Created under your direction (you supervise it; to have an Agent do it, use task_plan with todo_id " + t.ID +
 			"): " + todoLine(t, now, loc) +
 			reuseHintText("todo_create", s.activeReuseHints(ctx, self, 3)), nil
@@ -410,6 +443,9 @@ func (s *Service) toolTodoCreate(ctx context.Context, machine, self string, args
 		if err := s.persistExternalPRBlockers(ctx, t.ID, blockedByPR); err != nil {
 			s.logf("todo %s: persist external_pr blockers: %v", t.ID, err)
 		}
+		if len(t.After) > 0 {
+			s.syncAfterBlockers(ctx, t.ID, t.After, unlockStage, unlockContracts)
+		}
 		return "Created as a piece of " + t.PartOf + " (to have an Agent do it when its turn comes, use task_plan with todo_id " + t.ID +
 			"): " + todoLine(t, now, loc), nil
 	}
@@ -420,25 +456,27 @@ func (s *Service) toolTodoCreate(ctx context.Context, machine, self string, args
 	if err := s.persistExternalPRBlockers(ctx, t.ID, blockedByPR); err != nil {
 		s.logf("todo %s: persist external_pr blockers: %v", t.ID, err)
 	}
+	if len(t.After) > 0 {
+		s.syncAfterBlockers(ctx, t.ID, t.After, unlockStage, unlockContracts)
+	}
 	return "Created: " + todoLine(t, now, loc) +
 		reuseHintText("todo_create", s.activeReuseHints(ctx, self, 3)), nil
 }
 
 func (s *Service) toolTodoUpdate(ctx context.Context, machine, self string, args json.RawMessage) (string, error) {
 	var a struct {
-		ID           string             `json:"id"`
-		Title        json.RawMessage    `json:"title"`
-		Notes        json.RawMessage    `json:"notes"`
-		Due          json.RawMessage    `json:"due"`
-		Remind       json.RawMessage    `json:"remind"`
-		Priority     json.RawMessage    `json:"priority"`
-		Project      json.RawMessage    `json:"project"`
-		Audience     json.RawMessage    `json:"audience"`
-		DirectionID  json.RawMessage    `json:"direction_id"`
-		ItemType     json.RawMessage    `json:"item_type"`
-		PartOf       json.RawMessage    `json:"part_of"`
-		After        json.RawMessage    `json:"after"`
-		OutwardReply *outwardAnnotation `json:"outward_reply"`
+		ID          string          `json:"id"`
+		Title       json.RawMessage `json:"title"`
+		Notes       json.RawMessage `json:"notes"`
+		Due         json.RawMessage `json:"due"`
+		Remind      json.RawMessage `json:"remind"`
+		Priority    json.RawMessage `json:"priority"`
+		Project     json.RawMessage `json:"project"`
+		Audience    json.RawMessage `json:"audience"`
+		DirectionID json.RawMessage `json:"direction_id"`
+		ItemType    json.RawMessage `json:"item_type"`
+		PartOf      json.RawMessage `json:"part_of"`
+		After       json.RawMessage `json:"after"`
 	}
 	if err := json.Unmarshal(args, &a); err != nil {
 		return "", fmt.Errorf("arguments: %w", err)
@@ -448,14 +486,6 @@ func (s *Service) toolTodoUpdate(ctx context.Context, machine, self string, args
 		return "", fmt.Errorf("no to-do %q: todo_list has their ids", a.ID)
 	}
 	now, loc := time.Now(), s.location(ctx)
-	var outward outboundReply
-	if a.OutwardReply != nil {
-		var err error
-		outward, err = a.OutwardReply.reply(t, now)
-		if err != nil {
-			return "", err
-		}
-	}
 	var e db.TodoEdit
 	changed := false
 	for _, f := range []struct {
@@ -527,27 +557,18 @@ func (s *Service) toolTodoUpdate(ctx context.Context, machine, self string, args
 	}
 	e.PartOf, e.After = links.PartOf, links.After
 	changed = changed || !pieces.empty()
-	if !changed && a.OutwardReply == nil {
-		return "", errors.New("nothing to change: give title, notes, due, remind, priority, project, audience, direction_id, part_of, after or outward_reply")
+	if !changed {
+		return "", errors.New("nothing to change: give title, notes, due, remind, priority, project, audience, direction_id, part_of or after")
 	}
 	if ok, outcome, err := s.confirmOutbound(ctx, machine, self, "todo_update", "", t.Title, args); err != nil || !ok {
 		return todoNotAllowed(outcome, err)
 	}
-	out := t
-	if changed {
-		out, err = s.editTodo(ctx, t.ID, e)
-		if err != nil {
-			return "", fmt.Errorf("the change could not be saved, nothing changed: %w", err)
-		}
+	out, err := s.editTodo(ctx, t.ID, e)
+	if err != nil {
+		return "", fmt.Errorf("the change could not be saved, nothing changed: %w", err)
 	}
-	if a.OutwardReply != nil {
-		if _, err := s.prepareOutbound(ctx, outward, a.OutwardReply.SentAt); err != nil {
-			return "", fmt.Errorf("outward reply receipt not recorded; retry recording it without resending: %w", err)
-		}
-		if err := s.finishOutbound(ctx, outward, a.OutwardReply.SentAt); err != nil {
-			return "", fmt.Errorf("outward reply receipt not recorded; retry recording it without resending: %w", err)
-		}
-		out, _ = s.todoNow(t.ID)
+	if e.After != nil {
+		s.syncAfterBlockers(ctx, out.ID, out.After, "", nil)
 	}
 	return "Updated: " + todoLine(out, now, loc), nil
 }
@@ -564,11 +585,6 @@ func (s *Service) toolTodoDone(ctx context.Context, machine, self, name string, 
 	}
 	if complete && t.isConcern() {
 		return "", fmt.Errorf("%s is a concern: it closes only when you report its outcome to the user with concern_report", t.ID)
-	}
-	if complete {
-		if err := s.taskCloseActivityError(ctx, t, now); err != nil {
-			return "", s.taskCloseToolError(ctx, err)
-		}
 	}
 	needsConfirm := todoHasWork(t)
 	if complete {

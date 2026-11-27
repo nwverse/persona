@@ -255,7 +255,12 @@ func (s *Service) pruneHandledStalls(ctx context.Context, openIDs map[string]boo
 
 // holdPushes records a supervision wake before dispatch so that even its first tool call can see the hold.
 func (s *Service) holdPushes(ctx context.Context, id string) error {
-	_, err := s.recordSupervisionHold(ctx, id, relayMsg{})
+	return s.holdPushesFor(ctx, id, relayMsg{})
+}
+
+// holdPushesFor records a supervision wake and any stalled/no_progress stretches carried by msg.
+func (s *Service) holdPushesFor(ctx context.Context, id string, msg relayMsg) error {
+	_, err := s.recordSupervisionHold(ctx, id, msg)
 	return err
 }
 

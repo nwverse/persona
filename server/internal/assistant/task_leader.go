@@ -595,7 +595,7 @@ func (e leaderEscalated) Unwrap() error { return e.err }
 // batch, including members suppressed by delivered dedup history (#5732). sent determines the text actually carried;
 // receipts includes the filtered members whose turn receipts close on delivery.
 func (s *Service) sendToLeader(ctx context.Context, lead TodoAgent, text string, all, sent, receipts []superviseSignal, delivered func(context.Context)) error {
-	if !s.autoSupervisionOn(ctx) {
+	if !supervisionSignalsAllowed(s.supervisionMode(ctx), sent) {
 		return errSupervisionSuppressed // the last look before the send (supervise_switch.go)
 	}
 	ctx = supervisionSourceContext(ctx, sent)
@@ -655,7 +655,7 @@ func (s *Service) leaderDelivered(ctx context.Context, lead TodoAgent, entries [
 // sendToLeaderNow is one attempt to put text into the leader's session, resuming it if closed; it waits up to
 // leaderResumeTime. Each attempt has its own time, so it can be called from a goroutine that outlives any request.
 func (s *Service) sendToLeaderNow(ctx context.Context, lead TodoAgent, text string, kept []superviseSignal) error {
-	if !s.autoSupervisionOn(ctx) {
+	if !supervisionSignalsAllowed(s.supervisionMode(ctx), kept) {
 		return errSupervisionSuppressed // also a retry or resume that was already running
 	}
 	ctx = supervisionSourceContext(ctx, kept)
@@ -672,8 +672,8 @@ func (s *Service) sendToLeaderNow(ctx context.Context, lead TodoAgent, text stri
 // acknowledges the complete original batch, including filtered members (#5732, #9607).
 func (s *Service) escalateLeaderMessage(lead TodoAgent, all, sent, receipts []superviseSignal, text string, uncertain bool, delivered func(context.Context)) {
 	ctx := context.Background()
-	if !s.autoSupervisionOn(ctx) {
-		return // automatic supervision messages are off: no escalation and no retry loop
+	if !supervisionSignalsAllowed(s.supervisionMode(ctx), sent) {
+		return // the mode drops it (off, or only routine checks under outcomes): no escalation and no retry loop
 	}
 	for _, g := range sent {
 		if w, ok := s.todoNow(g.Todo); ok {
@@ -792,6 +792,12 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 			return "", s.taskCloseToolError(ctx, s.deferTaskReview(ctx, t.ID, err))
 		}
 	}
+	if a.Verdict == reviewAccepted && t.DoneAt == nil {
+		if _, why := s.ownerInstructionBlock(ctx, t); why != "" {
+			return "", errors.New("accepted refused: " + why + ". Send the instruction back with rework, or ask the " +
+				"conversation above to collect the owner's explicit confirmation")
+		}
+	}
 	var up string // the conversation a needs_user goes to: whoever handed the leader its task
 	if lt, ok := s.leaderTaskOf(ctx, lead); ok && lt.Supervision != nil {
 		up = lt.Supervision.Supervisor
@@ -838,7 +844,7 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 			return findingErr == nil
 		}
 	}
-	v, _, err := s.updateSupervisionWithCloseGuarded(ctx, t.ID, guard, func(v *Supervision) bool {
+	v, _, err := s.updateSupervisionGuardedWithClose(ctx, t.ID, guard, func(v *Supervision) bool {
 		if verdict == reviewAccepted {
 			if criteriaErr = completeReviewCriteriaError(v.DoneWhen, a.Checks); criteriaErr != nil {
 				return false

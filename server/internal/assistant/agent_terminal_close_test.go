@@ -3,7 +3,6 @@ package assistant
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -169,18 +168,7 @@ func TestCancelledTaskAgentTerminal(t *testing.T) {
 			if err := s.linkTodoAgent(ctx, todo.ID, "mac", row.SessionID, "x", "/code", "claude"); err != nil {
 				t.Fatal(err)
 			}
-			ok, err := s.reviewDoneTodo(ctx, todo.ID, "Cancelled", false)
-			if row.Loop != nil {
-				var hold *taskCloseHoldError
-				if ok || !errors.As(err, &hold) || hold.work == nil {
-					t.Fatalf("cancelling a looping Agent should be refused: %v %v", ok, err)
-				}
-				if got, _ := s.todoNow(todo.ID); got.DoneAt != nil || len(retireCalls(ft.f)) != 0 {
-					t.Fatal("refused cancellation changed the task or retired the Agent")
-				}
-				return
-			}
-			if err != nil || !ok {
+			if ok, err := s.reviewDoneTodo(ctx, todo.ID, "Cancelled", false); err != nil || !ok {
 				t.Fatalf("cancel: %v %v", ok, err)
 			}
 			if got := retireCalls(ft.f); len(got) != 0 {

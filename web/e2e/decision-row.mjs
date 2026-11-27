@@ -107,7 +107,7 @@ async function run(browser, size, theme, language) {
   let list = todos();
   list[0] = { ...list[0], quiet: true, supervision: { ...list[0].supervision, supervisor: direction },
     view: { phase: "needs_you", section: "needs_you", reason: "owner_decides", rank: 0 } };
-  const agents = list.map((t) => ({ machine_id: "demo", session_id: `${t.id}-worker`, title: `${t.title} Agent`, todo: { id: t.id, title: t.title }, state: "idle", status: "idle", updated_at: AT, state_since: new Date().toISOString(), ...(t.id === "demo-legacy" ? { turn_error: "Synthetic transient runtime error", turn_error_kind: "transient" } : {}) }));
+  const agents = list.map((t) => ({ machine_id: "demo", session_id: `${t.id}-worker`, title: `${t.title} Agent`, todo: { id: t.id, title: t.title }, state: "idle", status: "idle", updated_at: AT, state_since: AT, ...(t.id === "demo-legacy" ? { turn_error: "Synthetic transient runtime error", turn_error_kind: "transient" } : {}) }));
   const sessions = [session, lead, ...agents];
   let dismissalGate;
   const writes = [];
@@ -234,10 +234,6 @@ async function run(browser, size, theme, language) {
       const input = page.locator(composerInput);
       if (source === "main") await input.fill("Existing draft");
       const askButton = rollout.getByRole("button", { name: askLabel[language], exact: true });
-      if (source === "agent") {
-        await rollout.locator("[data-decision-question]").waitFor();
-        await page.screenshot({ path: name("agent-decision") });
-      }
       await askButton.click();
       await page.waitForURL(base + `/persona/${sid}`);
       const draftQuote = page.locator("[data-quotes]").filter({ hasText: "Example rollout" });

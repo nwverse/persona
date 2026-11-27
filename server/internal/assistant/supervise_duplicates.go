@@ -192,7 +192,7 @@ func reuseHintText(kind string, hints []reuseHint) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "\n\nAn Agent is already active on related work in this directory. Before starting a new one, check whether the owner's request can go to it (the id is exact, copy it):\n")
 	for _, h := range hints {
-		fmt.Fprintf(&b, "- to-do %s (%q): agent_send machine=%s session_id=%s", h.todoID, clip(oneLine(h.todoTitle), 40), h.machineID, h.sessionID)
+		fmt.Fprintf(&b, "- to-do %s (%q): agent_send machine=%s session_id=%s", h.todoID, clip(oneLine(h.todoTitle), 40), h.machineID, short(h.sessionID))
 		switch kind {
 		case "task_plan":
 			b.WriteString("; once that to-do is closed and its Agent released, task_plan with its todo_id and continues reuses the to-do")
@@ -254,12 +254,11 @@ func (s *Service) planReuseHints(ctx context.Context, self string, tasks []PlanT
 	return out
 }
 
-// planDuplicates adds existing work and idle reuse hints to the task_plan receipt.
-// A nil reuseSpace excludes idle hints for Agent callers with restricted messaging.
-func (s *Service) planDuplicates(ctx context.Context, tasks []PlanTask, reuseSpace *string) string {
+// planDuplicates is what the task_plan tool adds to its answer about the plan's tasks that look like work already
+// going on (duplicateHints); "" when none does. A hint, not a refusal: the plan goes on as ever.
+func (s *Service) planDuplicates(ctx context.Context, tasks []PlanTask) string {
 	var open []Todo
-	todosLoaded := s.ensureTodosLoaded(ctx) == nil
-	if todosLoaded {
+	if s.ensureTodosLoaded(ctx) == nil {
 		own := map[string]bool{} // a todo a task runs on is that task, not a copy of it
 		for _, t := range tasks {
 			if t.ReuseTodo != "" {
@@ -307,16 +306,12 @@ func (s *Service) planDuplicates(ctx context.Context, tasks []PlanTask, reuseSpa
 		}
 		fmt.Fprintf(&b, "\n- 「%s」可能和这些重复：%s", t.Title, strings.Join(hints, "；"))
 	}
-	reuse := ""
-	if reuseSpace != nil && todosLoaded {
-		reuse = s.idlePlanReuse(*reuseSpace, tasks, sessions)
-	}
 	if b.Len() == 0 {
-		return reuse
+		return ""
 	}
 	return "\n\nPossible duplicates (work already going on): look at them (agent_read, the todo) before this goes on; if it is the " +
 		"same work, cancel the new task (task_review cancelled, or dismiss the plan) or send what is new to the agent already on it. " +
 		"If the new task takes over from one of them (a retry elsewhere, a rework round, a part split off), plan it again with " +
 		"continues set to that todo id and continues_why, so it keeps that task's brief (the owner's request and criteria); " +
-		"if it is different work, say why in your answer." + b.String() + reuse
+		"if it is different work, say why in your answer." + b.String()
 }

@@ -7,6 +7,7 @@ import type { AgentSession } from "../lib/agents";
 import type { Session } from "../lib/types";
 import { setAgentDetails } from "../lib/context-usage";
 import { AgentRow, PersonaRow, SessionRow } from "./Sidebar";
+import { unreadShown } from "./SidebarRows";
 import { conversationMenuItems } from "./ConversationMenu";
 
 // the sidebar's modules read the colour scheme and this browser's settings when they load
@@ -24,6 +25,23 @@ const session: Session = { machine_id: "mac", session_id: "s1", title: "整理�
 const rowProps = { s: session, k: "s:mac/s1", reg: () => () => {}, hover: () => {}, to: { name: "session", mid: "mac", sid: "s1" } as const, go: () => () => {}, onMenu: () => {} };
 const link = (html: string) => html.match(/<a [^>]*>/)![0];
 const more = (html: string) => html.match(/<button [^>]*aria-label="Agent 的操作"[^>]*>/)![0];
+
+describe("unread shown in sidebar counts", () => {
+  const unseen: Session["view"] = { phase: "done", reason: { kind: "unseen" }, rank: 30 };
+
+  it.each<{ name: string; patch: Partial<Session>; counted: boolean }>([
+    { name: "an unopened reply", patch: { view: unseen }, counted: true },
+    { name: "an unopened question", patch: { view: { phase: "done", reason: { kind: "asks", unseen: true }, rank: 30 } }, counted: true },
+    { name: "an opened question", patch: { view: { phase: "done", reason: { kind: "asks" }, rank: 31 } }, counted: false },
+    { name: "a just-finished turn", patch: { view: { phase: "done", reason: { kind: "just_finished" }, rank: 32 } }, counted: false },
+    { name: "a reply marked seen locally", patch: { view: unseen, locallySeen: true }, counted: false },
+    { name: "a usage-limit stop", patch: { state: "unread", view: { phase: "error", reason: { kind: "usage_limit" }, rank: 10 } }, counted: false },
+    { name: "a legacy unread reply", patch: { state: "unread", status: "done" }, counted: true },
+    { name: "a legacy usage-limit stop", patch: { state: "unread", status: "done", turn_error_kind: "usage_limit", turn_error: "Usage limit reached" }, counted: false },
+  ])("checks the unread count for $name", ({ patch, counted }) => {
+    expect(unreadShown({ ...session, ...patch })).toBe(counted);
+  });
+});
 
 describe("an agent's row", () => {
   it("is aria-current with the open row's fill when it is open", () => {
@@ -47,10 +65,11 @@ describe("where an agent was opened, as a mark at its row's end (#2526)", () => 
   const mark = (html: string) => html.match(/<span data-source="[^"]*"[^>]*>.*?<\/span>/)?.[0];
   it("draws a terminal pane's as the terminal icon, named but without words", () => {
     const html = render({ pane_id: "w1:p1" });
-    expect(mark(html)).toMatch(/aria-label="终端"/);
-    expect(mark(html)).toMatch(/title="终端"/);
+    expect(mark(html)).toMatch(/aria-label="在标签页中"/);
+    expect(mark(html)).toMatch(/title="在标签页中"/);
     expect(mark(html)).toContain("text-ink-3");
-    expect(mark(html)).toContain("<svg");
+    expect(mark(html)).toContain('<rect x="2" y="4" width="20" height="16" rx="2.5"');
+    expect(mark(html)).toContain("m6 9 3 3-3 3M12 15h5");
     expect(mark(html)).not.toMatch(/>终端</); // no visible word any more
     expect(link(html)).not.toContain(" title=");
   });
@@ -59,7 +78,7 @@ describe("where an agent was opened, as a mark at its row's end (#2526)", () => 
       const html = render(patch);
       expect(mark(html)).toMatch(/aria-label="桌面端"/);
       expect(mark(html)).toContain("text-source-desktop");
-      expect(mark(html)).not.toContain("text-source-terminal");
+      expect(mark(html)).not.toContain("m6 9 3 3-3 3M12 15h5");
     }
   });
   it("draws Lark's mark for a Lark group, a link to its topic when it has one", () => {
@@ -86,11 +105,11 @@ describe("where an agent was opened, as a mark at its row's end (#2526)", () => 
     expect(mark(render({ pane_id: "w1:p1" }))).toContain("group-hover/row:invisible");
     expect(mark(renderToStaticMarkup(<SessionRow {...rowProps} s={{ ...session, pane_id: "w1:p1" }} active />))).not.toContain("invisible");
   });
-  it("tells terminal and desktop apart by shape too: a framed terminal prompt, and a framed window", () => {
+  it("tells a framed terminal prompt and a desktop window apart by shape", () => {
     const svg = (html: string) => mark(html)!.match(/<svg[^>]*>(.*?)<\/svg>/)![1];
     const terminal = svg(render({ pane_id: "w1:p1" }));
     const desktop = svg(render({ space_kind: "codex_app", source_kind: "codex_history" }));
-    expect(terminal).toContain("<rect"); // framed terminal icon with prompt chevron and underscore
+    expect(terminal).toContain("<rect");
     expect(desktop).toContain("<rect");
     expect(terminal).not.toBe(desktop);
   });

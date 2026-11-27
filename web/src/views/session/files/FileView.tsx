@@ -310,7 +310,7 @@ export function FileView({
 
   const name = f?.name || fileName(path);
   const full = f?.path || path;
-  const comment = f && commentKey(mid, sid) ? { path: full, mid, sid, cwd } : undefined;
+  const comment = !readOnly && f && commentKey(mid, sid) ? { path: full, mid, sid, cwd } : undefined;
   const where = kind === "directory" ? shortPath(full) : shortPath(dirName(full)) || full; // the name is the title
   const actions = (
     <>
@@ -547,6 +547,7 @@ function CodeView({ doc, file, text, line, lineTo, note, where, source }: { doc:
       {key && pick.range && (
         <LineBox
           where={`${relativeTo(where.cwd, file.path)}:${rangeLabel(pick.range.from, pick.range.to)}`}
+          anchor={pick.anchor}
           onCancel={pick.clear}
           onAdd={(body) => {
             const r = pick.range!;
@@ -560,7 +561,7 @@ function CodeView({ doc, file, text, line, lineTo, note, where, source }: { doc:
   );
 }
 
-const NO_PICK: LinePick = { range: null, sweeping: null, down: () => {}, enter: () => {}, clear: () => {} };
+const NO_PICK: LinePick = { range: null, anchor: null, sweeping: null, down: () => {}, enter: () => {}, clear: () => {} };
 
 function CodeRow({ n, digits, text, tokens, cut, mark, picked, gutter }: { n: number; digits: number; text: string; tokens: Token[]; cut: boolean; mark: boolean; picked: boolean; gutter?: { pick: LinePick; marked?: number } }) {
   const parts: React.ReactNode[] = [];

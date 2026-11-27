@@ -324,8 +324,8 @@ func (s *Service) otherHostIssueDelivery(ctx context.Context, t Todo, issueURL s
 // todoLinkedDeliveryRefs reads saved repository pull_request and issue links for task id. Only delivery-role links,
 // issues included (#14050), are returned for gate verification; reference links are display-only. referencePRs carries
 // their normalized keys too, so acceptance cannot re-add a reference PR from legacy stage tracking. A pull_request still
-// stored with the default delivery role is downgraded to reference when the forge can prove someone else opened it,
-// so a merely referenced foreign PR no longer blocks acceptance.
+// stored with the default delivery role that the forge can prove was opened by someone else is downgraded to reference first, so a merely
+// referenced foreign PR no longer blocks acceptance.
 func (s *Service) todoLinkedDeliveryRefs(ctx context.Context, id string) (prs, issues []string, referencePRs map[string]bool, err error) {
 	if _, ok := s.store().(todoRepositoryStore); !ok {
 		return nil, nil, nil, nil
