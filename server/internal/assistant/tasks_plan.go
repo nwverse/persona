@@ -88,6 +88,23 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return "", fmt.Errorf("todos are unavailable: %v", err)
 	}
+	// Inspect the original fields before goal clipping or any workspace/brief side effects.
+	if err := s.checkPlanRepositoryDuplicates(ctx, a.Tasks); err != nil {
+		return "", err
+	}
+	var origin *briefRecord
+	for i := range a.Tasks {
+		task := &a.Tasks[i]
+		if task.Continues == "" && task.ReuseTodo == "" {
+			if origin == nil {
+				value := s.briefOrigin(ctx, machine, sessionID)
+				origin = &value
+			}
+			if err := s.checkDispatchReuse(ctx, sessionID, *task, origin.Request); err != nil {
+				return "", err
+			}
+		}
+	}
 	reused := map[string]bool{}
 	modes := map[string]string{} // each computer's Claude Code default mode, read once for this plan
 	for i := range a.Tasks {
@@ -202,6 +219,9 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		}
 		if t.Model != "" && !proto.ValidModelID(t.Model) { // it goes to the agent as --model (#1644)
 			return "", fmt.Errorf("task %d: model %q is not a model id: %s", i+1, t.Model, proto.ModelIDRule)
+		}
+		if err := t.ModelAliases.Validate(); err != nil {
+			return "", fmt.Errorf("task %d: %w", i+1, err)
 		}
 		if scope == nil { // a task leader has none to give and keeps its task's project
 			atts, err := cleanAttachments(t.Attachments)
@@ -388,7 +408,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 			a.Tasks[i].RequestGate = s.planRequestGate(a.Tasks[i])
 		}
 	}
-	if err := s.planBriefs(ctx, machine, sessionID, a.Tasks); err != nil {
+	if err := s.planBriefsFromOrigin(ctx, machine, sessionID, a.Tasks, origin); err != nil {
 		return "", err
 	}
 	for i := range a.Tasks {
@@ -679,6 +699,9 @@ func (s *Service) planSupervisor(ctx context.Context, self, lead string) (string
 
 // applyPlanEdit takes what the user changed on the card; an empty field keeps the assistant's.
 func applyPlanEdit(t *PlanTask, e PlanTask) {
+	if e.ModelAliases != nil {
+		t.ModelAliases = e.ModelAliases
+	}
 	if e.Workspace != nil {
 		t.Workspace, t.WorkspaceResolved, t.WorkspaceInferred = e.Workspace, nil, false
 	}

@@ -48,7 +48,20 @@ func (s *Service) startPlan(ctx context.Context, id string, edits []PlanTask, re
 		if i < len(edits) {
 			applyPlanEdit(&p.Tasks[i], edits[i])
 		}
+	}
+	// A waiting card can gain a matching task or repository link after planning.
+	if err := s.checkPlanRepositoryDuplicates(ctx, p.Tasks); err != nil {
+		return nil, planInvalid{err}
+	}
+	for i := range p.Tasks {
 		task := &p.Tasks[i]
+		var request *BriefRequest
+		if task.Brief != nil {
+			request = task.Brief.Request
+		}
+		if err := s.checkDispatchReuse(ctx, p.Conversation, *task, request); err != nil {
+			return nil, planInvalid{err}
+		}
 		task.CloseTabOnAccept = ownerStarts(ctx) && i < len(edits) && edits[i].CloseTabOnAccept
 		task.TerminalTarget, task.TerminalCleanup = taskTerminalTarget{}, ""
 		task.TerminalAuthorized = false
@@ -75,6 +88,9 @@ func (s *Service) startPlan(ctx context.Context, id string, edits []PlanTask, re
 			return nil, planInvalid{errors.New("workspace.backend and workspace.container require an explicit machine")}
 		}
 		if err := checkModelID(p.Tasks[i].Model); err != nil { // typed on the card (#1644): refused before anything starts
+			return nil, planInvalid{err}
+		}
+		if err := p.Tasks[i].ModelAliases.Validate(); err != nil {
 			return nil, planInvalid{err}
 		}
 		params := map[string]any{"speed": p.Tasks[i].Speed}
