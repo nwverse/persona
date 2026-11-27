@@ -11,6 +11,13 @@ import (
 	"github.com/nwverse/persona/server/internal/channel"
 )
 
+func testFeishuRunTarget(ext map[string]string) feishuTarget {
+	if ext["chat"] == "" || ext["thread"] == "" {
+		return feishuTarget{}
+	}
+	return feishuTarget{ChatID: ext["chat"], InThread: true}
+}
+
 func TestOutboundPromiseAutomaticBotNoteDoesNotCreatePromise(t *testing.T) {
 	st := &memStore{}
 	s, f, r, _ := outwardBot(t, st)
@@ -19,7 +26,7 @@ func TestOutboundPromiseAutomaticBotNoteDoesNotCreatePromise(t *testing.T) {
 		notes++
 		return map[string]any{"message_id": "om_note"}, nil
 	})
-	s.botNoteTo(context.Background(), runTo(r.Ext), r.ReplyTo, "I'll share the results later.")
+	s.botNoteTo(context.Background(), testFeishuRunTarget(r.Ext), r.ReplyTo, "I'll share the results later.")
 	if notes != 1 {
 		t.Fatalf("automatic note was not delivered: %d", notes)
 	}
@@ -43,7 +50,7 @@ func TestOutboundPromiseAutomaticBotNoteDoesNotFulfill(t *testing.T) {
 			promise := outwardReceipts(t, h.store())[0]
 			expired := promise.DueAt.Add(24 * time.Hour)
 			h.superviseWatch(ctx, expired)
-			h.botNoteTo(ctx, runTo(r.Ext), r.ReplyTo, "The answer could not be sent. Open the app.")
+			h.botNoteTo(ctx, testFeishuRunTarget(r.Ext), r.ReplyTo, "The answer could not be sent. Open the app.")
 			h.superviseWatch(ctx, expired.Add(time.Second))
 			got := outwardReceipts(t, h.store())
 			if len(got) != 1 || !got[0].FulfilledAt.IsZero() {

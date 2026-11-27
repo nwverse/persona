@@ -274,7 +274,7 @@ func (s *Service) sessionActivitySnapshotReasonExcept(machine, session string, n
 	if !activityLoaded {
 		return activityUnknown
 	}
-	if read.After(activity) {
+	if !untouched && read.After(activity) {
 		activity = read
 	}
 	if !activity.IsZero() && now.Sub(activity) < taskUserIdle {

@@ -308,7 +308,7 @@ func (s *Service) acceptTryAsDismissalLocked(ctx context.Context, id, card strin
 	}
 	// A finding can refer to another card from the same acceptance book.
 	var findingErr error
-	if todoOK && t.DoneAt == nil && t.Supervision.state(t) == reviewUserCheck {
+	if todoOK && t.Supervision != nil && (t.Supervision.state(t) == reviewUserCheck || t.Supervision.State == reviewUserCheck || t.Supervision.State == reviewAccepted && t.DoneAt != nil && !t.stageVerified) {
 		findingErr = s.investigationCloseError(ctx, t)
 	}
 	b := &s.accept
@@ -398,6 +398,19 @@ func (s *Service) acceptTryAsDismissalLocked(ctx context.Context, id, card strin
 						return acceptResult{}, err
 					}
 					return acceptResult{}, fmt.Errorf("%w: %w", errAcceptStore, err)
+				}
+			} else if cur, ok := s.todoNow(id); ok {
+				if err := s.investigationCloseError(ctx, cur); err != nil {
+					if !resumeOwnerPass {
+						b.mu.Lock()
+						if a := b.asks[id]; a != nil && a.AskedAt.Equal(cp.AskedAt) {
+							a.AcceptedAt = previousAcceptedAt
+							s.saveAcceptLocked(ctx)
+						}
+						b.mu.Unlock()
+						s.askChanged(ctx)
+					}
+					return acceptResult{}, err
 				}
 			}
 			v, changed, err := s.updateSupervision(ctx, id, func(v *Supervision) bool {
