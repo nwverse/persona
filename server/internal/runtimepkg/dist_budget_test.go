@@ -123,9 +123,10 @@ import (
 // Reconciling Antigravity silent background task terminations (TimerCondition cancellation, JSON-array manage_task(list), manage_task(status), one-shot timer expiry with cache invalidation/refresh, schedule MaxIterations, and manage_subagents; #17891) adds 2,393 B (323,686 B -> 326,079 B).
 // The Antigravity agy compatibility probe of the native port and methods, summaries schema and transcript fields, run once per
 // agy version (#16311), adds 3,435 B (326,079 B -> 329,514 B).
+// The supervised native AGY proxy and macOS guard add 1,274 B (329,514 B -> 330,788 B, #17373).
 // Raise the budget only for code a runtime needs, never to embed the packages raw again.
 func TestDistBudget(t *testing.T) {
-	const budget = 329_514
+	const budget = 330_788
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
