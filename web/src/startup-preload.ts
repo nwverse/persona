@@ -629,8 +629,8 @@ export async function brotliCopies(dir: string, files: string[]): Promise<{ file
 // gives both shells their data-mac-chrome). 77 B in every language, measured in one environment on base 4a81814ec7
 // (ja 485,962 B to 486,039 B; en 483,466 B to 483,543 B, zh-Hans 484,115 B to 484,192 B). The budget moves by the
 // same 77 B, keeping the room main had.
-// local/deploy2 combined web bundle adds 74 B on ja (486,560 B).
-export const FIRST_SCREEN_BUDGET = 486_560;
+// local/deploy2 combined web bundle adds 74 B on ja (486,560 B), then +189 B after merging upstream main (#17130/#17135/#17071) (486,749 B).
+export const FIRST_SCREEN_BUDGET = 486_749;
 // The hash in a built file's name: the 8 characters of Rollup's [hash] (url-safe base64) between "-" and the
 // extension, as vite.config.ts names every chunk and asset ("assets/[name]-[hash].js", "[name]-[hash][extname]").
 const NAME_HASH = /-([A-Za-z0-9_-]{8})\.[^./]+$/;
