@@ -231,3 +231,50 @@ func TestDefaultOffGateDoesNotTreatNegationAsEvidence(t *testing.T) {
 		}
 	}
 }
+
+func TestDefaultOffGateSeparatorsAndWordBoundaries(t *testing.T) {
+	type gateCase struct {
+		gate string
+		want bool
+	}
+	cases := []gateCase{
+		{"Feature is default.off", true},
+		{"Feature is default-off", true},
+		{"Feature is default off", true},
+		{"Feature is default_off", true},
+		{"The default office location needs review", false},
+		{"The default.offset needs review", false},
+		{"The nodefault.off value needs review", false},
+	}
+	for _, first := range []string{"-", ".", "_", " "} {
+		phrases := []string{"default" + first + "off"}
+		for _, second := range []string{"-", ".", "_", " "} {
+			phrases = append(phrases, "off"+first+"by"+second+"default", "disabled"+first+"by"+second+"default")
+		}
+		for _, phrase := range phrases {
+			cases = append(cases,
+				gateCase{"Feature is " + phrase + "; enable it in settings.", true},
+				gateCase{strings.ToUpper(phrase), true},
+				gateCase{"prefix" + phrase, false},
+				gateCase{phrase + "suffix", false},
+			)
+			for _, negation := range []string{"not", "never", "no longer"} {
+				cases = append(cases, gateCase{"Feature is " + negation + " " + phrase, false})
+			}
+		}
+	}
+	for _, phrase := range []string{"offset by default", "office by default", "disabled by defaulted"} {
+		cases = append(cases, gateCase{phrase, false})
+	}
+	for _, test := range cases {
+		t.Run(test.gate, func(t *testing.T) {
+			if got := hasDefaultOffGate(test.gate); got != test.want {
+				t.Errorf("hasDefaultOffGate(%q) = %v, want %v", test.gate, got, test.want)
+			}
+			title := verdictText(i18n.ZhHans, &acceptAsk{}, &TodoDelivery{State: deliveryOff, Gate: test.gate})
+			if got := strings.Contains(title, "默认关着"); got != test.want {
+				t.Errorf("default-off claim in title %q = %v, want %v", title, got, test.want)
+			}
+		})
+	}
+}
