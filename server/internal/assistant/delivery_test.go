@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -183,7 +182,7 @@ func TestDefaultOffVerificationRequiresExplicitReport(t *testing.T) {
 		{"unknown deployment", "The change was deployed; verification is pending.", deliveryMerged},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			delivery := judgedDelivery(deliveryOff, "Enable the feature", unblockUser, []prompts.TaskDoneReply{{Text: tc.reply}})
+			delivery := judgedDelivery(deliveryOff, "Enable the feature", unblockUser, []taskDoneReply{doneReply(tc.reply)})
 			if delivery.State != tc.state {
 				t.Fatalf("state = %q, want %q", delivery.State, tc.state)
 			}
@@ -202,7 +201,7 @@ func TestDefaultOffJudgeChecksUseNormalizedDelivery(t *testing.T) {
 	model := &cannedJSON{answer: `{"verdict":"done","delivery":"off","gate":"Data backfill pending","unblock":"other"}`}
 	check, err := judgeTaskDoneWith(context.Background(), model, taskDoneInput{
 		Title: "Release the name fix", Delivery: true, Checks: true,
-		Replies: []prompts.TaskDoneReply{{Text: "<closeout status=\"done\" deployed=\"yes\">\ndelivery: live\nverified: HTTP 200, 5/5 records have names.\n</closeout>"}},
+		Replies: []taskDoneReply{doneReply("<closeout status=\"done\" deployed=\"yes\">\ndelivery: live\nverified: HTTP 200, 5/5 records have names.\n</closeout>")},
 	})
 	if err != nil {
 		t.Fatal(err)
