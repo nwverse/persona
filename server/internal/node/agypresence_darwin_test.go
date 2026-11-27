@@ -1,8 +1,10 @@
 package node
 
 import (
+	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 )
 
@@ -30,5 +32,25 @@ func TestAgyPresenceLockStateDarwin(t *testing.T) {
 	}
 	if got := agyPresenceLockState(filepath.Join(dir, "presence", "d.lock")); got != agyLockMissing {
 		t.Fatalf("directory: got %d, want missing", got)
+	}
+}
+
+func TestAgyPresenceLocksDarwin(t *testing.T) {
+	oldRun := agyRunLsof
+	t.Cleanup(func() { agyRunLsof = oldRun })
+	agyRunLsof = func(_ context.Context, args ...string) ([]byte, int, error) {
+		if !slices.Equal(args, []string{"-p", "1234", "-Fn"}) {
+			t.Fatalf("unexpected lsof arguments: %q", args)
+		}
+		return []byte("p1234\nf3\nn/dev/null\nf4\nn/tmp/agy data/presence/" + agyTestID + ".lock\n"), 0, nil
+	}
+	if got := agyPresenceLocks(1234); got != agyTestID {
+		t.Errorf("agyPresenceLocks(1234) = %q, want %q", got, agyTestID)
+	}
+}
+
+func TestAgyPresenceScanSupportedDarwin(t *testing.T) {
+	if !agyPresenceScanSupported() {
+		t.Fatal("presence scans should be supported on macOS")
 	}
 }
