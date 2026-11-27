@@ -83,8 +83,9 @@ import (
 // Keeping Antigravity media-guard fail-closed when the optional partial JPEG copy fails, races, or receives a non-string state adds 55 B (294,638 B).
 // Checking conversation existence before serving Antigravity session.items (fail-closed on stat/metadata read errors) combined with the media-guard fix measures 294,912 B (#16410).
 // Raise the budget only for code a runtime needs, never to embed the packages raw again.
+// Paseo home-path expansion (#17008) adds 91 B (295,003 B).
 func TestDistBudget(t *testing.T) {
-	const budget = 294_912
+	const budget = 295_003
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
