@@ -1,5 +1,6 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import { initI18n } from "../i18n";
+import { waitName } from "./state-labels";
 import {
   selectSlimLine2Badges,
   slimSecondaryCue,
@@ -130,6 +131,16 @@ describe("slimWaitCue & slimSecondaryCue (#17938)", () => {
       wait: { kind: "external_event", waiting_on: "上游发布镜像" },
     });
     expect(slimWaitCue(genericWait, genericWait.wait!).text).toBe("等：上游发布镜像");
+  });
+
+  it("uses the shared external wait label when there is no target or reason", async () => {
+    await initI18n("en");
+    try {
+      const wait = { kind: "external_event" } as const;
+      expect(slimWaitCue(baseTodo({ wait }), wait).text).toBe(waitName("external"));
+    } finally {
+      await initI18n("zh-Hans");
+    }
   });
 
   it("omits duplicate line-1 PR number on wait cues and maps PR blockers concisely across locales", async () => {
