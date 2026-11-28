@@ -141,13 +141,20 @@ func relayToSocket(ctx context.Context, socket, host string, auth *proto.GateAut
 	}
 	ctx, cancel := context.WithTimeout(ctx, gateRelayFor)
 	defer cancel()
-	target := (&url.URL{
+	decodedPath, err := url.PathUnescape(p.Path)
+	if err != nil {
+		return proto.GateRelayAnswer{}, &rpc.Error{Code: "invalid_params", Message: "gate.relay: " + err.Error()}
+	}
+	u := &url.URL{
 		Scheme:   "http",
 		Host:     host,
-		Path:     p.Path,
+		Path:     decodedPath,
 		RawQuery: p.Query,
-	}).String()
-	req, err := http.NewRequestWithContext(ctx, p.Method, target, bytes.NewReader(p.Body))
+	}
+	if strings.ContainsRune(p.Path, '%') {
+		u.RawPath = p.Path
+	}
+	req, err := http.NewRequestWithContext(ctx, p.Method, u.String(), bytes.NewReader(p.Body))
 	if err != nil {
 		return proto.GateRelayAnswer{}, &rpc.Error{Code: "invalid_params", Message: "gate.relay: " + err.Error()}
 	}

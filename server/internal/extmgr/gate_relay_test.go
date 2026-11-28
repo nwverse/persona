@@ -74,10 +74,10 @@ func TestRelayToSocketRejectsInvalidPathsAndPreservesSafeEncoding(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	type seen struct{ path, query string }
+	type seen struct{ path, escaped, query string }
 	got := make(chan seen, 32)
 	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		got <- seen{r.URL.Path, r.URL.RawQuery}
+		got <- seen{r.URL.Path, r.URL.EscapedPath(), r.URL.RawQuery}
 		w.WriteHeader(http.StatusOK)
 	})}
 	go srv.Serve(ln)
@@ -100,6 +100,8 @@ func TestRelayToSocketRejectsInvalidPathsAndPreservesSafeEncoding(t *testing.T) 
 		"/accounts%3finjected=1",
 		"/accounts%23/safe",
 		"/accounts%5cadmin",
+		"/accounts/100%",
+		"/accounts/%zz",
 	}
 	for _, bp := range badPaths {
 		if _, err := relayToSocket(context.Background(), sock, "quota-x", auth, map[string]string{"T": "tok"},
@@ -113,14 +115,30 @@ func TestRelayToSocketRejectsInvalidPathsAndPreservesSafeEncoding(t *testing.T) 
 	default:
 	}
 
-	// Legitimate path containing spaces must be properly URL-encoded rather than failing or splitting.
-	ans, err := relayToSocket(context.Background(), sock, "quota-x", auth, map[string]string{"T": "tok"},
-		proto.GateRelayParams{Command: "quota-x", Method: "GET", Path: "/items/a b", Query: "fresh=1"})
-	if err != nil || ans.Status != http.StatusOK {
-		t.Fatalf("valid path with space failed: status=%d err=%v", ans.Status, err)
+	// Valid unescaped and already-percent-encoded paths (e.g. gateContextRead's url.PathEscape IDs)
+	// must arrive cleanly without double-encoding or splitting.
+	goodPaths := []struct {
+		in          string
+		query       string
+		wantPath    string
+		wantEscaped string
+	}{
+		{"/items/a b", "fresh=1", "/items/a b", "/items/a%20b"},
+		{"/conversations/chat%5B1%5D", "", "/conversations/chat[1]", "/conversations/chat%5B1%5D"},
+		{"/messages/msg%7B1%7D%7C2", "", "/messages/msg{1}|2", "/messages/msg%7B1%7D%7C2"},
+		{"/items/a%20b", "k=v", "/items/a b", "/items/a%20b"},
+		{"/items/a%2Bb", "", "/items/a+b", "/items/a%2Bb"},
 	}
-	s := <-got
-	if s != (seen{"/items/a b", "fresh=1"}) {
-		t.Fatalf("extension saw %+v, want {Path:/items/a b Query:fresh=1}", s)
+	for _, tc := range goodPaths {
+		ans, err := relayToSocket(context.Background(), sock, "quota-x", auth, map[string]string{"T": "tok"},
+			proto.GateRelayParams{Command: "quota-x", Method: "GET", Path: tc.in, Query: tc.query})
+		if err != nil || ans.Status != http.StatusOK {
+			t.Fatalf("valid path %q failed: status=%d err=%v", tc.in, ans.Status, err)
+		}
+		s := <-got
+		want := seen{path: tc.wantPath, escaped: tc.wantEscaped, query: tc.query}
+		if s != want {
+			t.Fatalf("path %q: extension saw %+v, want %+v", tc.in, s, want)
+		}
 	}
 }
