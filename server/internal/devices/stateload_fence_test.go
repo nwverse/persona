@@ -13,12 +13,13 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// heldStateStore keeps what PutNodeSession wrote, but holds every write until the test releases it, so a test can
-// show what a state.load answers while the write before it is still on its way.
+// heldStateStore keeps what PutNodeSession wrote, but holds every write until the test lets one (one) or all (let)
+// through, so a test can show what a state.load answers while the write before it is still on its way.
 type heldStateStore struct {
 	*memStore
 
 	entered     chan string
+	one         chan struct{}
 	release     chan struct{}
 	releaseOnce sync.Once
 
@@ -30,8 +31,8 @@ type heldStateStore struct {
 func (s *heldStateStore) let() { s.releaseOnce.Do(func() { close(s.release) }) }
 
 func newHeldStateStore() *heldStateStore {
-	return &heldStateStore{memStore: newMemStore(), entered: make(chan string, 64), release: make(chan struct{}),
-		sessions: map[string]db.NodeSession{}}
+	return &heldStateStore{memStore: newMemStore(), entered: make(chan string, 64), one: make(chan struct{}),
+		release: make(chan struct{}), sessions: map[string]db.NodeSession{}}
 }
 
 func (s *heldStateStore) PutNodeSession(_ context.Context, _, session string, state db.NodeSession) error {
@@ -39,7 +40,10 @@ func (s *heldStateStore) PutNodeSession(_ context.Context, _, session string, st
 	case s.entered <- session:
 	default:
 	}
-	<-s.release
+	select {
+	case <-s.one:
+	case <-s.release:
+	}
 	s.mu.Lock()
 	s.sessions[session] = state
 	s.mu.Unlock()
@@ -59,10 +63,11 @@ func (s *heldStateStore) NodeSessions(context.Context, string) (map[string]db.No
 // stateLoadWorld is a serving Machine and the node end of its connection, wired the way conn.go wires a node:
 // events through eventRetire on the read loop, requests on their own goroutine.
 type stateLoadWorld struct {
-	m    *Machine
-	st   *heldStateStore
-	node *rpc.Peer
-	ctx  context.Context
+	m     *Machine
+	st    *heldStateStore
+	node  *rpc.Peer
+	ctx   context.Context
+	loads chan struct{} // a state.load reached the Machine: every event sent before it was admitted
 }
 
 func newStateLoadWorld(t *testing.T, storeWait time.Duration) *stateLoadWorld {
@@ -80,7 +85,13 @@ func newStateLoadWorld(t *testing.T, storeWait time.Duration) *stateLoadWorld {
 		defer m.eventRetire.Unlock()
 		m.onEvent(event, params)
 	}
-	hubPeer.OnRequest = m.onRequest
+	loads := make(chan struct{}, 16)
+	hubPeer.OnRequest = func(ctx context.Context, method string, params json.RawMessage) (any, error) {
+		if method == "state.load" {
+			loads <- struct{}{}
+		}
+		return m.onRequest(ctx, method, params)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	go hubPeer.Serve(ctx, hubConn)
 	go nodePeer.Serve(ctx, nodeConn)
@@ -92,7 +103,7 @@ func newStateLoadWorld(t *testing.T, storeWait time.Duration) *stateLoadWorld {
 			t.Error("node-state writer did not stop")
 		}
 	})
-	return &stateLoadWorld{m: m, st: st, node: nodePeer, ctx: ctx}
+	return &stateLoadWorld{m: m, st: st, node: nodePeer, ctx: ctx, loads: loads}
 }
 
 func (w *stateLoadWorld) put(t *testing.T, session string, state map[string]any) {
@@ -197,5 +208,51 @@ func TestStateLoadAnswersWithinTheBudgetWhenTheWriteStalls(t *testing.T) {
 		}
 	case <-time.After(budget + 2*time.Second):
 		t.Fatalf("state.load still waiting %v after a %v budget: a stalled write holds it", budget+2*time.Second, budget)
+	}
+}
+
+// #17974: a newer state of the same session that coalesces while the older one is being written is still a state the
+// load must wait for: once the older write is in the Store and the newer one is still being written, the load keeps
+// waiting, then reads the newest, with the creation receipt the older one carried.
+func TestStateLoadReadsTheNewestStateOfASessionWrittenTwice(t *testing.T) {
+	w := newStateLoadWorld(t, time.Minute)
+	w.put(t, "s1", map[string]any{"launcher": "claude", "cwd": "/w1", "creation_id": "c-1", "incarnation": "i-1"})
+	// The first write is held in PutNodeSession; this one coalesces behind it.
+	if err := w.node.Notify("state.put", map[string]any{"session_id": "s1", "state": map[string]any{"launcher": "claude", "cwd": "/w2"}}); err != nil {
+		t.Fatalf("state.put: %v", err)
+	}
+	res := w.load()
+	select {
+	case <-w.loads: // the newer state was admitted (and coalesced) before the load
+	case <-time.After(5 * time.Second):
+		t.Fatal("state.load never reached the Machine")
+	}
+	select {
+	case w.st.one <- struct{}{}: // the first write goes through
+	case <-time.After(5 * time.Second):
+		t.Fatal("the first write never took its turn")
+	}
+	select {
+	case got := <-w.st.entered: // the newer state is now being written, and held
+		if got != "s1" {
+			t.Fatalf("PutNodeSession for %q, want s1", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the newer state was never written")
+	}
+	select {
+	case r := <-res:
+		t.Fatalf("state.load answered between the two writes of s1 (err %v, sessions %v)", r.err, r.sessions)
+	case <-time.After(200 * time.Millisecond):
+	}
+	w.st.let()
+	select {
+	case r := <-res:
+		got, ok := r.sessions["s1"]
+		if r.err != nil || !ok || got.Cwd != "/w2" || got.CreationID != "c-1" || got.Incarnation != "i-1" {
+			t.Fatalf("state.load = %+v (present %v, err %v), want the newer state with the older receipt", got, ok, r.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("state.load did not answer once both writes were in the Store")
 	}
 }

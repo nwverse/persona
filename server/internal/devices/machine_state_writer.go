@@ -66,7 +66,7 @@ type nodeStateWriter struct {
 	order   []string
 	pending map[string]*nodeStatePending
 	seq     uint64        // the sequence number of the last enqueued state
-	written chan struct{} // closed and replaced whenever a write succeeds or the writer stops (flushed waits on it)
+	written chan struct{} // closed and replaced whenever a write succeeds or the writer stops (flushed waits on it; nil until needed)
 	// exited is the terminal seal, set under mu exactly when the writer has stopped (or is committed to stop
 	// after a bounded drain give-up). enqueue reads it under the same mu as its insert, making the
 	// insert-versus-exit handshake atomic: an enqueue that sees false is owned by the writer and drained; one
@@ -95,7 +95,6 @@ func newNodeStateWriter(m *Machine, put nodeStateWrite) *nodeStateWriter {
 		wake:       make(chan struct{}, 1),
 		done:       make(chan struct{}),
 		pending:    map[string]*nodeStatePending{},
-		written:    make(chan struct{}),
 	}
 }
 
@@ -159,7 +158,9 @@ func (w *nodeStateWriter) seal() {
 
 // progressLocked wakes every flushed waiter to look again.
 func (w *nodeStateWriter) progressLocked() {
-	close(w.written)
+	if w.written != nil {
+		close(w.written)
+	}
 	w.written = make(chan struct{})
 }
 
@@ -179,6 +180,9 @@ func (w *nodeStateWriter) flushed(ctx context.Context) bool {
 		if done || w.exited {
 			w.mu.Unlock()
 			return done
+		}
+		if w.written == nil {
+			w.written = make(chan struct{})
 		}
 		written := w.written
 		w.mu.Unlock()
