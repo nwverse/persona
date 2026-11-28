@@ -536,7 +536,7 @@ describe("Assistant Needs you / In progress trays", () => {
     expect(card.tagName).toBe("BUTTON");
     // the Agent's own title, Started, and its state
     expect(card.textContent).toContain("Demo agent");
-    expect(card.querySelector('[data-handoff-wake="created"]')?.textContent).toBe(t("assistant-tasks.handoff_wake_created"));
+    expect(card.querySelector('[data-handoff-wake="started"]')?.textContent).toBe(t("assistant-tasks.handoff_wake_started"));
     expect(card.querySelector('[data-handoff-state="working"]')).not.toBeNull();
     act(() => card.click());
     expect(getPanel()).toEqual({ kind: "agent", mid: "demo", sid: "worker" });
