@@ -6,8 +6,10 @@ A lazy overlay saves useful first-screen code only when its items and rendering 
 row state, draft and dialog hosts eager; move the portal, positioning and item builders to `lazyOverlay`, with small
 shared definitions in an eager module instead of a dynamic-import cycle. Leave entangled menus alone when their dialogs
 must survive closing. Install dismissal listeners in the trigger handler: a suspended child may not commit the parent's
-effect in time, and a popover must not appear after an outside-click or Escape already cancelled it. Test that deferred
-case, and make synchronous unit suites preload the new boundary; the browser check still opens the real chunk.
+effect in time, and a popover must not appear after an outside-click or Escape already cancelled it. Keep the eager
+component's Tab, narrow-screen Back, IME and focus rules too (`openOverlay`, `composing`); do not replace them with a
+simplified Escape handler. Test the deferred cases, and make synchronous unit suites preload the new boundary; the
+browser check still opens the real chunk.
 New files need the named text tokens, not hard-coded pixel sizes with a zero font-ratchet baseline.
 
 ## Narrow startup locale entries against the built cold chunks

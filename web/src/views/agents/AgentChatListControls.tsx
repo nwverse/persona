@@ -13,6 +13,7 @@ import {
   type SearchPlan,
 } from "../../lib/agent-chatlist-filter";
 import { awaitsReply, justFinished, sessionSource, sourceName, type AgentMutes } from "../../lib/agent-groups";
+import { openOverlay } from "../../lib/back-close";
 import { activityOf, backgroundWaiting, sessionPreview, sessionTitle, stateOf, tabLabel } from "../../lib/format";
 import { rowCards } from "../../lib/supervisor-held";
 import { machineWithHub } from "../../lib/mesh";
@@ -22,6 +23,7 @@ import { href, type Route } from "../../lib/router";
 import { draftLine, rowLine } from "../../lib/row-line";
 import { useLeftDraft } from "../../lib/drafts";
 import { rememberSessionRow, useStore } from "../../lib/store";
+import { composing } from "../../lib/send-history";
 import type { Session } from "../../lib/types";
 import { ultracodeMarkShown } from "../../lib/ultracode";
 import { SessionMark } from "../../ui/AgentMark";
@@ -29,6 +31,7 @@ import { BackgroundStallHint } from "../../ui/BackgroundStallHint";
 import { cx, useMenu } from "../../ui/atoms";
 import { contextMenuProps } from "../../ui/context-menu";
 import { Icon } from "../../ui/icons";
+import { NARROW_QUERY, useMedia } from "../../ui/overlay";
 import { StatusMark } from "../../ui/StatusMark";
 import { UltraMark } from "../chat/Ultracode";
 import { CURRENT_ROW, type GoFn, type RegFn, type RowMenuFn } from "../SidebarParts";
@@ -63,6 +66,7 @@ export function AgentFilterButton({
   onToggleChatList: () => void;
 }) {
   const filterMenu = useMenu();
+  const narrow = useMedia(NARROW_QUERY);
   const count = activeFilterCount(filters);
 
   const dismissCleanup = useRef<(() => void) | null>(null);
@@ -73,24 +77,41 @@ export function AgentFilterButton({
   };
   const armDismissal = (anchor: HTMLElement) => {
     dismissCleanup.current?.();
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const handBack = () => {
+      const active = document.activeElement as HTMLElement | null;
+      if (active && active !== document.body && !active.closest('[role="menu"]')) return;
+      for (const el of [opener, anchor]) {
+        if (!el?.isConnected) continue;
+        el.focus({ preventScroll: true });
+        if (document.activeElement === el) return;
+      }
+    };
     const onDown = (e: PointerEvent) => {
       const target = e.target;
       if (target instanceof Element && target.closest('[role="menu"]')) return;
-      if (target instanceof Node && anchor?.contains(target)) return;
+      if (target instanceof Node && anchor.contains(target)) return;
       close();
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
+      if (e.key === "Tab") {
+        handBack();
+        close();
+        return;
+      }
+      if (e.key !== "Escape" || composing(e)) return;
       e.preventDefault();
       e.stopPropagation();
+      handBack();
       close();
-      anchor?.focus({ preventScroll: true });
     };
     document.addEventListener("pointerdown", onDown, true);
     window.addEventListener("keydown", onKey, true);
+    const backClose = narrow ? openOverlay(close) : undefined;
     dismissCleanup.current = () => {
       document.removeEventListener("pointerdown", onDown, true);
       window.removeEventListener("keydown", onKey, true);
+      backClose?.();
     };
   };
   useEffect(() => () => dismissCleanup.current?.(), []);

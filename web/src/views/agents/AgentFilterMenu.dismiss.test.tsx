@@ -3,6 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { DEFAULT_DIMENSION_FILTERS, NO_FACETS } from "../../lib/agent-chatlist-filter";
+import { NARROW_QUERY } from "../../ui/overlay";
 import { AgentFilterButton } from "./AgentChatListControls";
 
 const gate = vi.hoisted(() => ({ release: () => {} }));
@@ -14,32 +15,75 @@ vi.mock("./AgentFilterMenu", async (load) => {
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 let host: HTMLDivElement;
 let root: Root;
+let narrow = false;
 
 beforeEach(() => {
+  narrow = false;
+  history.replaceState(null, "", "/");
+  window.matchMedia = (query: string) => ({
+    get matches() { return query === NARROW_QUERY && narrow; },
+    media: query,
+    onchange: null,
+    addEventListener() {},
+    removeEventListener() {},
+    addListener() {},
+    removeListener() {},
+    dispatchEvent: () => false,
+  });
   host = document.createElement("div");
   document.body.append(host);
   root = createRoot(host);
 });
-afterEach(() => {
-  act(() => root.unmount());
+afterEach(async () => {
+  await act(async () => root.unmount());
   host.remove();
 });
 
-it("cancels outside-click and Escape while the filter menu chunk is pending", async () => {
+it("cancels Tab, outside-click, Back and plain Escape while the filter chunk is pending, but not IME Escape", async () => {
   await act(async () => root.render(
     <AgentFilterButton filters={DEFAULT_DIMENSION_FILTERS} onChange={() => {}} facets={NO_FACETS} chatList={false} onToggleChatList={() => {}} />,
   ));
   const button = () => host.querySelector<HTMLButtonElement>('[data-testid="agent-filter-button"]')!;
   const expanded = () => button().getAttribute("aria-expanded");
+
   await act(async () => button().click());
   expect(expanded()).toBe("true");
+  act(() => window.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true })));
+  await vi.waitFor(() => expect(expanded()).toBe("false"));
+
+  await act(async () => button().click());
   act(() => document.dispatchEvent(new Event("pointerdown", { bubbles: true })));
   await vi.waitFor(() => expect(expanded()).toBe("false"));
 
   await act(async () => button().click());
+  act(() => window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, isComposing: true })));
+  await act(async () => Promise.resolve());
   expect(expanded()).toBe("true");
   act(() => window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
   await vi.waitFor(() => expect(expanded()).toBe("false"));
+
+  narrow = true;
+  await act(async () => root.unmount());
+  root = createRoot(host);
+  await act(async () => root.render(
+    <AgentFilterButton filters={DEFAULT_DIMENSION_FILTERS} onChange={() => {}} facets={NO_FACETS} chatList={false} onToggleChatList={() => {}} />,
+  ));
+  await act(async () => button().click());
+  await act(async () => {
+    history.back();
+    window.dispatchEvent(new PopStateEvent("popstate"));
+  });
+  await vi.waitFor(() => expect(expanded()).toBe("false"));
+  narrow = false;
+
+  await act(async () => button().click());
+  const input = document.createElement("input");
+  document.body.append(input);
+  input.focus();
+  act(() => window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
+  await vi.waitFor(() => expect(expanded()).toBe("false"));
+  expect(document.activeElement).toBe(input);
+  input.remove();
 
   await act(async () => {
     gate.release();
