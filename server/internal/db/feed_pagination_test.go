@@ -105,3 +105,33 @@ func TestFeedPageSentAndDismissedCardListedOnce(t *testing.T) {
 		t.Fatalf("card counted twice: %+v %v", rows, err)
 	}
 }
+
+func TestFeedPageIncludesDispatchedPlanAtItsOriginalPosition(t *testing.T) {
+	d, err := Open(t.Context(), migratedDatabase(t, AllSets), AllSets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	ctx := t.Context()
+	at := time.Now().UTC().Truncate(time.Microsecond).Add(-time.Hour)
+	since, until := at.Add(time.Minute), at.Add(10*time.Minute)
+	plan := TaskPlanRow{ID: "plan", Conversation: "conversation", State: "open", Tasks: []byte("[]"), CreatedAt: at, UpdatedAt: at}
+	if err := d.CreateTaskPlan(ctx, plan); err != nil {
+		t.Fatal(err)
+	}
+	item := FeedRow{ID: "feed-plan", Conversation: plan.Conversation, At: at, Kind: "plan", Ref: plan.ID, Body: []byte("{}")}
+	if err := d.AppendFeed(ctx, item); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := d.UpdateTaskPlan(ctx, plan.ID, "open", "started", plan.Tasks, since.Add(time.Minute)); err != nil || !ok {
+		t.Fatalf("start: %v %v", ok, err)
+	}
+	rows, err := d.FeedPage(ctx, plan.Conversation, since, until, time.Time{}, "", 5)
+	if err != nil || len(rows) != 1 || rows[0].ID != item.ID || !rows[0].At.Equal(at) {
+		t.Fatalf("incremental page: %+v %v", rows, err)
+	}
+	rows, err = d.Feed(ctx, plan.Conversation, since, 5)
+	if err != nil || len(rows) != 1 || rows[0].ID != item.ID || !rows[0].At.Equal(at) {
+		t.Fatalf("incremental feed: %+v %v", rows, err)
+	}
+}

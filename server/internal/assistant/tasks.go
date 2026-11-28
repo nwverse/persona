@@ -422,6 +422,7 @@ type tasksState struct {
 	// waited on, as a card's). The tasks are one blob that movePlan writes whole, so two tasks changing at once (their
 	// starts failing together) would each write back the other's old fields.
 	planEdits   cardLocks
+	planStarts  cardLocks
 	reviews     cardLocks
 	writeScopes map[string]plannedWriteAssignment // by open task ID, guarded by mu
 	// trustMu serializes the read-modify-writes of tasks.trust (trustKinds, forgetTrust), so that two plans
@@ -665,7 +666,7 @@ func (s *Service) appendFeedItem(ctx context.Context, id string, once bool, conv
 			return FeedItem{}, false, err
 		}
 	}
-	s.event(ctx, map[string]any{"type": "assistant_feed", "conversation": conversation, "item": s.presentPlanFeed(ctx, it)})
+	s.event(ctx, map[string]any{"type": "assistant_feed", "conversation": conversation, "item": s.presentPlanFeed(ctx, it, nil)})
 	if kind == feedReceipt {
 		s.interruptsSoon() // a task went on after being cut off (interruptions.go)
 	}
@@ -674,9 +675,8 @@ func (s *Service) appendFeedItem(ctx context.Context, id string, once bool, conv
 
 const feedPage = 500
 
-// presentPlanFeed refreshes the duplicate plan in a feed body at the same read/event boundary as the plans map. Storage
-// keeps the body without TaskPlan.Start, so a restart or a later trust change cannot resurrect a stale presentation.
-func (s *Service) presentPlanFeed(ctx context.Context, it FeedItem) FeedItem {
+// presentPlanFeed projects an embedded plan from the current record when available.
+func (s *Service) presentPlanFeed(ctx context.Context, it FeedItem, current *TaskPlan) FeedItem {
 	if it.Kind != feedPlan || len(it.Body) == 0 {
 		return it
 	}
@@ -685,6 +685,9 @@ func (s *Service) presentPlanFeed(ctx context.Context, it FeedItem) FeedItem {
 	}
 	if err := json.Unmarshal(it.Body, &body); err != nil || body.Plan == nil {
 		return it
+	}
+	if current != nil && current.Conversation == it.Conversation {
+		body.Plan = current
 	}
 	raw, err := json.Marshal(map[string]any{"plan": s.planWithSpace(ctx, body.Plan)})
 	if err != nil {
@@ -701,12 +704,17 @@ func (s *Service) feedItems(ctx context.Context, conversation string, since time
 	if err != nil {
 		return nil, err
 	}
-	for i, item := range items {
-		items[i] = s.presentPlanFeed(ctx, readTaskNotice(item))
-	}
+	s.presentFeedItems(ctx, items)
 	s.settleCards(ctx, items)
 	s.fileCards(ctx, items)
 	return s.resolveInterruptions(ctx, conversation, items), nil
+}
+
+func (s *Service) presentFeedItems(ctx context.Context, items []FeedItem) {
+	plans := s.feedPlans(ctx, items)
+	for i, item := range items {
+		items[i] = s.presentPlanFeed(ctx, readTaskNotice(item), plans[item.Ref])
+	}
 }
 
 // rawFeed is feedItems as stored, with nothing worked out on reading.
@@ -716,7 +724,9 @@ func (s *Service) rawFeed(ctx context.Context, conversation string, since time.T
 		s.tasks.mu.Lock()
 		for _, it := range s.tasks.feed[conversation] {
 			at, changed := cardSentAt(it), cardChangedAt(it)
-			if it.At.After(since) || it.Kind == feedMessage && (at != nil && at.After(since) || changed != nil && changed.After(since)) {
+			plan := s.tasks.plans[it.Ref]
+			if it.At.After(since) || it.Kind == feedPlan && plan != nil && plan.UpdatedAt.After(since) ||
+				it.Kind == feedMessage && (at != nil && at.After(since) || changed != nil && changed.After(since)) {
 				items = append(items, it)
 			}
 		}
