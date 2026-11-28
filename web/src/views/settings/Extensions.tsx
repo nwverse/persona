@@ -683,22 +683,22 @@ function ExtensionResourceDetail({ binding, id, manager, onBack: back, headerBac
 /** "Isolation" (Android ExtensionModelParts sandbox()): whether the sandbox is in effect and why, what went through the
  *  egress proxy, and the last address it blocked said in words, with the way to the admin page where the owner allows it
  *  or switches the sandbox (#5696). Only looked at here: widening what an extension may reach is the owner's, in /admin. */
-export function SandboxGroup({ s, id, name, assistantId }: { s: ExtensionSandbox; id: string; name: string; assistantId?: string }) {
+export function SandboxGroup({ s, id, name, assistantId, embedded = false }: { s: ExtensionSandbox; id: string; name: string; assistantId?: string; embedded?: boolean }) {
   const e = s.egress;
   const blocked = e?.denied ?? 0;
-  return (
-    <Group title={t("settings-extensions.sandbox_title")} footer={e ? t("settings-extensions.sandbox_footer") : undefined}>
+  const body = (
+    <>
       <div className="flex items-start gap-3 px-4 py-2.5">
         <Icon name={s.enabled ? "lock" : "unlock"} size={14} className={cx("mt-0.5 shrink-0", s.active ? "text-green" : s.enabled ? "text-orange" : "text-ink-3")} />
         <div className="min-w-0 flex-1">
-          <div className="text-[13px] text-ink">{sandboxState(s)}</div>
-          {s.why && <div className="mt-0.5 text-[11.5px] leading-snug break-words text-ink-3">{s.why}</div>}
+          <div className="text-meta text-ink">{sandboxState(s)}</div>
+          {s.why && <div className="mt-0.5 text-submeta leading-snug break-words text-ink-3">{s.why}</div>}
         </div>
       </div>
       {e && (
         <div className="flex items-center gap-3 px-4 py-2.5" data-sandbox-egress>
-          <span className="min-w-0 flex-1 text-[13px] text-ink">{t("settings-extensions.sandbox_network")}</span>
-          <span className="shrink-0 text-[12.5px] whitespace-nowrap tabular-nums">
+          <span className="min-w-0 flex-1 text-meta text-ink">{t("settings-extensions.sandbox_network")}</span>
+          <span className="shrink-0 text-label whitespace-nowrap tabular-nums">
             <span className="text-green">{t("settings-extensions.sandbox_allowed_count", { count: e.allowed ?? 0 })}</span>
             <span className="text-ink-3"> · </span>
             <span className={blocked ? "text-red" : "text-ink-3"}>{t("settings-extensions.sandbox_blocked_count", { count: blocked })}</span>
@@ -710,10 +710,10 @@ export function SandboxGroup({ s, id, name, assistantId }: { s: ExtensionSandbox
           <div className="flex items-start gap-2.5 rounded-control bg-orange-tint px-3 py-2.5">
             <Icon name="warning" size={14} className="mt-0.5 shrink-0 text-orange" />
             <div className="min-w-0 flex-1">
-              <p className="text-[13px] leading-snug break-words text-ink">
-                {tRich("settings-extensions.sandbox_blocked_sentence", { name, host: <span className="font-mono text-[12px] select-text">{e.last_denied}</span> })}
+              <p className="text-meta leading-snug break-words text-ink">
+                {tRich("settings-extensions.sandbox_blocked_sentence", { name, host: <span className="font-mono text-label select-text">{e.last_denied}</span> })}
               </p>
-              {e.denied_at && <p className="mt-0.5 text-[11.5px] text-ink-3">{ago(e.denied_at)}</p>}
+              {e.denied_at && <p className="mt-0.5 text-submeta text-ink-3">{ago(e.denied_at)}</p>}
               <Button tone="secondary" icon="external" className="mt-2" onClick={() => window.open(adminNetworkURL(id, assistantId), "_blank", "noopener")}>
                 {t("settings-extensions.sandbox_go_admin")}
               </Button>
@@ -721,6 +721,19 @@ export function SandboxGroup({ s, id, name, assistantId }: { s: ExtensionSandbox
           </div>
         </div>
       )}
+    </>
+  );
+  if (embedded) {
+    return (
+      <div className="divide-y divide-line">
+        {body}
+        {e && <SettingsHint>{t("settings-extensions.sandbox_footer")}</SettingsHint>}
+      </div>
+    );
+  }
+  return (
+    <Group title={t("settings-extensions.sandbox_title")} footer={e ? t("settings-extensions.sandbox_footer") : undefined}>
+      {body}
     </Group>
   );
 }
@@ -1309,12 +1322,13 @@ export function SecretDialog({ extension, secret, onClose, mutate }: { extension
  * A secret provider's page (docs/extensions/secret-providers.md): the settings that hold its references, each the
  * user's standing approval, and the Always rules of hand-offs to Agents, each removable (the next hand-off asks again).
  */
-export function SecretProviderGroups({ extension, users, rules, editable, mutate }: {
+export function SecretProviderGroups({ extension, users, rules, editable, mutate, embedded = false }: {
   extension: string;
   users?: SecretUser[];
   rules?: HandoffRule[];
   editable: boolean;
   mutate: ExtensionMutation;
+  embedded?: boolean;
 }) {
   const machines = useStore((s) => s.machines);
   const [removing, setRemoving] = useState<HandoffRule | null>(null);
@@ -1338,51 +1352,73 @@ export function SecretProviderGroups({ extension, users, rules, editable, mutate
         ? t("settings-extensions.user_launcher_machine", { name: u.launcher_name || u.launcher || "", machine: machineName(u.machine) })
         : t("settings-extensions.user_launcher", { name: u.launcher_name || u.launcher || "" })
       : `${u.extension_name || u.extension || ""} › ${u.secret_title || u.secret || ""}${u.entry_title ? ` (${u.entry_title})` : ""}`;
+  const usersRows = users?.map((u, i) => (
+    <Row key={`${u.kind}/${u.extension ?? u.launcher}/${u.secret ?? u.machine ?? ""}/${i}`} label={userLabel(u)} hint={u.entry_title ? `${u.entry_title} · ${u.reference}` : u.reference} wrapHint={!!u.entry_title} />
+  ));
+  const rulesRows = rules?.map((r) => (
+    <Row key={r.id} label={t("settings-extensions.rule_label", { launcher: r.launcher, machine: machineName(r.machine) })} hint={r.reference}>
+      {editable && (
+        <Button tone="quiet" disabled={busy} onClick={() => setRemoving(r)}>
+          {t("settings-extensions.rule_remove")}
+        </Button>
+      )}
+    </Row>
+  ));
+  const dialog = removing && (
+    <Dialog
+      open
+      title={t("settings-extensions.rule_remove_title")}
+      onClose={() => !busy && setRemoving(null)}
+      footer={
+        <>
+          <Button tone="quiet" disabled={busy} onClick={() => setRemoving(null)}>
+            {t("common.cancel")}
+          </Button>
+          <Button tone="danger" busy={busy} onClick={() => void remove(removing)}>
+            {t("settings-extensions.rule_remove")}
+          </Button>
+        </>
+      }
+    >
+      <p className="text-ink-2">{t("settings-extensions.rule_remove_body", { launcher: removing.launcher, machine: machineName(removing.machine) })}</p>
+    </Dialog>
+  );
+  if (embedded) {
+    return (
+      <div className="divide-y divide-line">
+        {!!users?.length && (
+          <div data-secret-users className="divide-y divide-line">
+            {usersRows}
+            <SettingsHint>{t("settings-extensions.users_footer")}</SettingsHint>
+          </div>
+        )}
+        {!!rules?.length && (
+          <div data-handoff-rules className="divide-y divide-line">
+            {rulesRows}
+            <SettingsHint>{t("settings-extensions.rules_footer")}</SettingsHint>
+          </div>
+        )}
+        {dialog}
+      </div>
+    );
+  }
   return (
     <>
       {!!users?.length && (
         <div data-secret-users>
           <Group title={t("settings-extensions.users_title")} footer={t("settings-extensions.users_footer")}>
-            {users.map((u, i) => (
-              <Row key={`${u.kind}/${u.extension ?? u.launcher}/${u.secret ?? u.machine ?? ""}/${i}`} label={userLabel(u)} hint={u.entry_title ? `${u.entry_title} · ${u.reference}` : u.reference} wrapHint={!!u.entry_title} />
-            ))}
+            {usersRows}
           </Group>
         </div>
       )}
       {!!rules?.length && (
         <div data-handoff-rules>
           <Group title={t("settings-extensions.rules_title")} footer={t("settings-extensions.rules_footer")}>
-            {rules.map((r) => (
-              <Row key={r.id} label={t("settings-extensions.rule_label", { launcher: r.launcher, machine: machineName(r.machine) })} hint={r.reference}>
-                {editable && (
-                  <Button tone="quiet" disabled={busy} onClick={() => setRemoving(r)}>
-                    {t("settings-extensions.rule_remove")}
-                  </Button>
-                )}
-              </Row>
-            ))}
+            {rulesRows}
           </Group>
         </div>
       )}
-      {removing && (
-        <Dialog
-          open
-          title={t("settings-extensions.rule_remove_title")}
-          onClose={() => !busy && setRemoving(null)}
-          footer={
-            <>
-              <Button tone="quiet" disabled={busy} onClick={() => setRemoving(null)}>
-                {t("common.cancel")}
-              </Button>
-              <Button tone="danger" busy={busy} onClick={() => void remove(removing)}>
-                {t("settings-extensions.rule_remove")}
-              </Button>
-            </>
-          }
-        >
-          <p className="text-ink-2">{t("settings-extensions.rule_remove_body", { launcher: removing.launcher, machine: machineName(removing.machine) })}</p>
-        </Dialog>
-      )}
+      {dialog}
     </>
   );
 }
