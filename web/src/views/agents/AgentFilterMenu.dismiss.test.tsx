@@ -55,13 +55,13 @@ it("moves pending Back handling with the viewport width", async () => {
   const expanded = () => button().getAttribute("aria-expanded");
 
   await act(async () => button().click());
-  setNarrow(true);
+  act(() => setNarrow(true));
   await act(async () => Promise.resolve());
   await act(async () => history.back());
   await vi.waitFor(() => expect(expanded()).toBe("false"));
 
   await act(async () => button().click());
-  setNarrow(false);
+  act(() => setNarrow(false));
   await act(async () => Promise.resolve());
   await act(async () => history.back());
   await act(async () => Promise.resolve());
@@ -71,7 +71,7 @@ it("moves pending Back handling with the viewport width", async () => {
     gate.release();
     await vi.dynamicImportSettled();
   });
-  expect(document.querySelector('[role="menu"]')).not.toBeNull();
+  await vi.waitFor(() => expect(document.querySelector('[role="menu"]')).not.toBeNull());
 });
 
 it("cancels Tab, outside-click, Back and plain Escape while the filter chunk is pending, but not IME Escape", async () => {
@@ -101,7 +101,7 @@ it("cancels Tab, outside-click, Back and plain Escape while the filter chunk is 
   act(() => window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
   await vi.waitFor(() => expect(expanded()).toBe("false"));
 
-  setNarrow(true);
+  act(() => setNarrow(true));
   await act(async () => root.unmount());
   root = createRoot(host);
   await act(async () => root.render(
@@ -113,7 +113,7 @@ it("cancels Tab, outside-click, Back and plain Escape while the filter chunk is 
     window.dispatchEvent(new PopStateEvent("popstate"));
   });
   await vi.waitFor(() => expect(expanded()).toBe("false"));
-  setNarrow(false);
+  act(() => setNarrow(false));
 
   await act(async () => button().click());
   const input = document.createElement("input");
@@ -132,7 +132,7 @@ it("cancels Tab, outside-click, Back and plain Escape while the filter chunk is 
 });
 
 it("hands narrow Back to the loaded menu without a duplicate history entry", async () => {
-  setNarrow(true);
+  act(() => setNarrow(true));
   await act(async () => root.render(
     <AgentFilterButton filters={DEFAULT_DIMENSION_FILTERS} onChange={() => {}} facets={NO_FACETS} chatList={false} onToggleChatList={() => {}} />,
   ));
@@ -142,7 +142,7 @@ it("hands narrow Back to the loaded menu without a duplicate history entry", asy
     gate.release();
     await vi.dynamicImportSettled();
   });
-  expect(document.querySelector('[role="menu"]')).not.toBeNull();
+  await vi.waitFor(() => expect(document.querySelector('[role="menu"]')).not.toBeNull());
   expect(overlayDepth(history.state)).toBe(1);
 
   act(() => document.dispatchEvent(new Event("pointerdown", { bubbles: true })));
