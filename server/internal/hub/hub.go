@@ -765,8 +765,8 @@ const phoneNotOnScreen = "Persona is not open on the user's phone, and the phone
 // phoneNotConnected is a phone call's answer when no phone is connected and none woke up in the background.
 const phoneNotConnected = "The user's iPhone is not connected and did not wake up in the background: ask them to open the Persona app, then retry."
 
-// connectedPhoneWithout is a connected phone that does not offer tool, by the name it gave (else "the iPhone"), and
-// whether there is one: real devices before simulators, as calls go.
+// connectedPhoneWithout is the connected phone a call would pick were it not for the tool (real devices before
+// simulators, then the one active last): its name ("" when it gave none), and whether it is connected without tool.
 func (h *Hub) connectedPhoneWithout(tool string) (string, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
