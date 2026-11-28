@@ -246,3 +246,153 @@ export function filterStarredSnapshots(
     return terms.every((term: string) => fields.some((field: string) => field.includes(term)));
   });
 }
+
+export interface StarredPreviewClip {
+  readonly preview: string;
+  readonly truncated: boolean;
+}
+
+function isMarkdownTableLine(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed) return false;
+  return trimmed.startsWith('|') && trimmed.indexOf('|', 1) >= 0;
+}
+
+function isMarkdownTableSeparator(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed || !trimmed.includes('-')) return false;
+  const body = trimmed.replace(/^\|/, '').replace(/\|$/, '');
+  const cells = body.split('|').map((c: string) => c.trim());
+  return cells.length >= 1 && cells.every((c: string) => /^:?-{1,}:?$/.test(c));
+}
+
+function findTableBlockAt(lines: readonly string[], index: number): { start: number; end: number } | undefined {
+  if (index < 0 || index >= lines.length || !isMarkdownTableLine(lines[index])) {
+    return undefined;
+  }
+  let start = index;
+  while (start > 0 && isMarkdownTableLine(lines[start - 1])) {
+    start--;
+  }
+  let end = index;
+  while (end + 1 < lines.length && isMarkdownTableLine(lines[end + 1])) {
+    end++;
+  }
+  if (end - start < 1 || !isMarkdownTableSeparator(lines[start + 1])) {
+    return undefined;
+  }
+  return { start, end };
+}
+
+function unclosedFenceMarker(lines: readonly string[]): string {
+  let openChar = '';
+  let openLen = 0;
+  for (const line of lines) {
+    const match = /^\s*(`{3,}|~{3,})(.*)$/.exec(line);
+    if (!match) continue;
+    const marker = match[1];
+    const ch = marker[0];
+    const rest = (match[2] || '').trim();
+    if (!openChar) {
+      if (ch === '`' && rest.includes('`')) continue;
+      openChar = ch;
+      openLen = marker.length;
+    } else if (ch === openChar && marker.length >= openLen && !rest) {
+      openChar = '';
+      openLen = 0;
+    }
+  }
+  return openChar ? openChar.repeat(openLen) : '';
+}
+
+/**
+ * Block-aware Markdown preview clipper for StarredMessagesSheet.
+ * Avoids splitting mid-Markdown-table (finishing short 1-3 row tails within budget or
+ * stopping cleanly before incomplete tables) and closes any unclosed triple-backtick fence.
+ */
+export function clipMarkdownPreview(
+  text: string,
+  maxLines: number = 6,
+  maxChars: number = 420
+): StarredPreviewClip {
+  if (!text) {
+    return { preview: '', truncated: false };
+  }
+  const normalized = text.replace(/\r\n?/g, '\n');
+  const lines = normalized.split('\n');
+  if (lines.length <= maxLines && normalized.length <= maxChars) {
+    return { preview: text, truncated: false };
+  }
+
+  let cutLine = 0;
+  let keptChars = 0;
+  while (cutLine < lines.length && cutLine < maxLines) {
+    const nextChars = keptChars + (cutLine > 0 ? 1 : 0) + lines[cutLine].length;
+    if (nextChars > maxChars) {
+      break;
+    }
+    keptChars = nextChars;
+    cutLine++;
+  }
+
+  if (cutLine === 0) {
+    const first = lines[0].slice(0, maxChars);
+    const fence = unclosedFenceMarker([first]);
+    return {
+      preview: fence ? first + '\n' + fence + '\n…' : first + '…',
+      truncated: true
+    };
+  }
+
+  // If the cut lands inside a Markdown table block, either finish the short tail (1-3 rows)
+  // within a reasonable budget or stop cleanly before an incomplete/header-only table.
+  if (cutLine < lines.length) {
+    const table = findTableBlockAt(lines, cutLine);
+    if (table && table.start < cutLine) {
+      const remainingRows = table.end - cutLine + 1;
+      const tailChars = lines.slice(cutLine, table.end + 1).reduce((sum: number, l: string) => sum + 1 + l.length, 0);
+      if (remainingRows <= 3 && keptChars + tailChars <= maxChars + 240) {
+        cutLine = table.end + 1;
+      } else if (cutLine - table.start <= 2 && table.start > 0) {
+        cutLine = table.start;
+      }
+    }
+  }
+
+  if (cutLine >= lines.length) {
+    return { preview: text, truncated: false };
+  }
+
+  let keptLines = lines.slice(0, cutLine);
+  while (keptLines.length > 1 && !keptLines[keptLines.length - 1].trim()) {
+    keptLines.pop();
+  }
+
+  // Avoid leaving a bare opening fence line with zero code content inside.
+  if (keptLines.length > 1 && unclosedFenceMarker(keptLines) && /^\s*(`{3,}|~{3,})/.test(keptLines[keptLines.length - 1])) {
+    keptLines.pop();
+    while (keptLines.length > 1 && !keptLines[keptLines.length - 1].trim()) {
+      keptLines.pop();
+    }
+  }
+
+  const fenceToClose = unclosedFenceMarker(keptLines);
+  const lastLine = keptLines[keptLines.length - 1] || '';
+  const body = keptLines.join('\n');
+  if (fenceToClose) {
+    return {
+      preview: body + '\n' + fenceToClose + '\n…',
+      truncated: true
+    };
+  }
+  if (isMarkdownTableLine(lastLine)) {
+    return {
+      preview: body + '\n…',
+      truncated: true
+    };
+  }
+  return {
+    preview: body + '…',
+    truncated: true
+  };
+}

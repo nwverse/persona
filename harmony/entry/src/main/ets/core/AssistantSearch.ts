@@ -229,12 +229,83 @@ export function assistantSearchLead(fontScale: number): number {
   return 2;
 }
 
+export interface FormattedSearchSnippet {
+  readonly text: string;
+  readonly ranges: number[][];
+}
+
+/**
+ * Strips Markdown formatting syntax (`**`, `__`, `*`, `` ` ``, leading `#+ `) character-by-character
+ * using a `rawIndex -> cleanIndex` index map so `[start, end)` highlight ranges align accurately
+ * with the clean plain text.
+ */
+export function formatSearchSnippet(
+  snippet: string,
+  ranges: readonly number[][]
+): FormattedSearchSnippet {
+  const raw = typeof snippet === 'string' ? snippet : '';
+  const n = raw.length;
+  const rawToClean: number[] = new Array<number>(n + 1);
+  let clean = '';
+  let i = 0;
+
+  while (i < n) {
+    rawToClean[i] = clean.length;
+    if (i === 0 || raw[i - 1] === '\n') {
+      const heading = /^#{1,6}[ \t]+/.exec(raw.slice(i));
+      if (heading) {
+        const len = heading[0].length;
+        for (let k = 0; k < len; k++) {
+          rawToClean[i + k] = clean.length;
+        }
+        i += len;
+        continue;
+      }
+    }
+    if ((raw[i] === '*' && i + 1 < n && raw[i + 1] === '*') || (raw[i] === '_' && i + 1 < n && raw[i + 1] === '_')) {
+      rawToClean[i] = clean.length;
+      rawToClean[i + 1] = clean.length;
+      i += 2;
+      continue;
+    }
+    if (raw[i] === '*' || raw[i] === '`') {
+      rawToClean[i] = clean.length;
+      i += 1;
+      continue;
+    }
+    clean += raw[i];
+    i += 1;
+  }
+  rawToClean[n] = clean.length;
+
+  const mapped: number[][] = [];
+  if (Array.isArray(ranges)) {
+    for (const pair of ranges) {
+      if (!Array.isArray(pair) || pair.length !== 2) continue;
+      const rawStart = pair[0];
+      const rawEnd = pair[1];
+      if (!Number.isSafeInteger(rawStart) || !Number.isSafeInteger(rawEnd)) continue;
+      const s = Math.max(0, Math.min(n, rawStart));
+      const e = Math.max(0, Math.min(n, rawEnd));
+      if (s >= e) continue;
+      const cleanStart = rawToClean[s];
+      const cleanEnd = rawToClean[e];
+      if (cleanStart < cleanEnd) {
+        mapped.push([cleanStart, cleanEnd]);
+      }
+    }
+  }
+
+  return { text: clean, ranges: mapped };
+}
+
 export function assistantSearchSnippetParts(
   snippet: string,
   ranges: readonly number[][],
   fontScale: number = 1
 ): SearchTextPart[] {
-  return phoneSearchExcerpt(snippet, ranges as number[][], fontScale);
+  const formatted = formatSearchSnippet(snippet, ranges);
+  return phoneSearchExcerpt(formatted.text, formatted.ranges, fontScale);
 }
 
 /**

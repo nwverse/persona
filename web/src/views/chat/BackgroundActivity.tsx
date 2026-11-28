@@ -48,7 +48,7 @@ function ActivityBody({ mid, sid, updatedAt, rev, live }: { mid: string; sid: st
       <HeldPushesEntry className="inline-flex h-8 shrink-0 items-center gap-2 self-start rounded-full bg-field px-3 text-label font-medium text-ink-2 transition-colors hover:bg-hover hover:text-ink" />
       {tr.loading && !tr.items.length && <div className="flex justify-center py-10"><Loading /></div>}
       {tr.error && !tr.items.length && <div className="flex flex-col items-center gap-3 py-8 text-center"><p className="text-meta text-ink-2">{tr.error}</p><Button icon="retry" onClick={tr.reload}>{t("chat-chatview.retry")}</Button></div>}
-      {!tr.loading && !activity.length && !tr.error && <p className="py-8 text-center text-meta text-ink-3">{t("chat-chatview.background_empty")}</p>}
+      {!tr.loading && !activity.length && !tr.error && <p className="py-8 text-center text-meta text-ink-3">{t("chat-background.background_empty")}</p>}
       <ChatContext.Provider value={ctx}>
         <CardConversation.Provider value={sid}>
           {activity.map(({ line, feed }) => (
@@ -59,7 +59,7 @@ function ActivityBody({ mid, sid, updatedAt, rev, live }: { mid: string; sid: st
           ))}
         </CardConversation.Provider>
       </ChatContext.Provider>
-      {tr.hasMore && <Button tone="quiet" disabled={tr.loadingEarlier} onClick={() => void tr.loadEarlier({ waitForRetry: true })}>{t(tr.loadingEarlier ? "chat-chatview.loading_earlier" : "chat-chatview.background_load_earlier")}</Button>}
+      {tr.hasMore && <Button tone="quiet" disabled={tr.loadingEarlier} onClick={() => void tr.loadEarlier({ waitForRetry: true })}>{t(tr.loadingEarlier ? "chat-chatview.loading_earlier" : "chat-background.background_load_earlier")}</Button>}
     </div>
   );
 }

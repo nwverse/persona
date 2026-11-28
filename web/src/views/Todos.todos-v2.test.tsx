@@ -2738,7 +2738,6 @@ describe("TodosView left-list density, direction header & readable shared blocke
       "slim_wait_prereq",
       "slim_wait_prereq_target",
       "slim_wait_target",
-      "slim_wait_external",
       "slim_wait_reply",
       "slim_wait_reply_target",
       "slim_wait_merge_review",

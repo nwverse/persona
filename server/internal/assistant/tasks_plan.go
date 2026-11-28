@@ -248,6 +248,9 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 			if s.autoTaskUsesAssistantWorkspace(ctx, t) {
 				return "", fmt.Errorf("task %d: %w", i+1, i18n.Err("rpc-errors.agent_assistant_workspace"))
 			}
+			if err := s.checkPlanDirectory(ctx, *t); err != nil {
+				return "", fmt.Errorf("task %d: %w", i+1, err)
+			}
 			if _, err := validateStartSpeed(map[string]any{"speed": t.Speed}); err != nil {
 				return "", fmt.Errorf("task %d: %w", i+1, err)
 			}
@@ -285,6 +288,9 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		t.Reroute = preview.Reroute
 		if m, ok := s.machineByName(ctx, t.Machine); ok && assistantWorkspace(m, t.Cwd) {
 			return "", fmt.Errorf("task %d: %w", i+1, i18n.Err("rpc-errors.agent_assistant_workspace"))
+		}
+		if err := s.checkPlanDirectory(ctx, *t); err != nil {
+			return "", fmt.Errorf("task %d: %w", i+1, err)
 		}
 		// What it runs on the computer it lands on (#2640): a default that computer lacks is swapped now, so the card
 		// names the launcher that will run and its why says so; a launcher this plan names that it lacks is refused.
