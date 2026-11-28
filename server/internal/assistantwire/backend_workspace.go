@@ -6,6 +6,8 @@ import (
 	"github.com/nwverse/persona/server/internal/repositorywire"
 )
 
+func init() { Routes = append(Routes, RouteBackendWorkspacePrepare) }
+
 // BackendWorkspaceRPCTimeout is the Manager's budget for a task.workspace RPC.
 const BackendWorkspaceRPCTimeout = 5 * time.Minute
 
