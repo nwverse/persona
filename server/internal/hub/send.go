@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -33,12 +34,12 @@ import (
 // "unknown": the retry is not typed, and the app asks the user to look before sending again (with a new id).
 
 const (
-	sendDelivered = "delivered"
-	sendUnknown   = "unknown"
-	sendSending   = "sending"
+	sendDelivered = db.SendStateDelivered
+	sendUnknown   = db.SendStateUnknown
+	sendSending   = db.SendStateSending
 	// sendLater: nothing was typed, and the conversation's manager keeps the message and sends it again by itself
 	// (#10194, keepUndelivered): a retry of the id is answered as kept, never sent from here.
-	sendLater = "later"
+	sendLater = db.SendStateLater
 )
 
 type sendLog struct {
@@ -809,7 +810,7 @@ func (h *Hub) keepUndelivered(ctx context.Context, m *Machine, sid string, msg m
 	}
 	res, err := callAssistant(kctx, h.asstOf(h.sessionOwner(m.cfg.ID, sid)), assistantwire.KeepUndeliveredMethod, assistantwire.KeepUndeliveredParams{
 		MachineID: m.cfg.ID, SessionID: sid, Params: msg, Human: personSent(ctx), Lang: string(h.contextLang(ctx)), Code: code, Error: why, TriedAt: tried,
-		CredentialID: credential,
+		CredentialID: credential, OriginDeviceID: wireids.DeviceID(originDeviceID(ctx)),
 	})
 	if err != nil || res.Undelivered == nil {
 		h.logf("send to %s/%s: not kept for later: %v", m.cfg.ID, sid, err)

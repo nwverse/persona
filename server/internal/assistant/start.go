@@ -26,6 +26,7 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // Starting the assistant's conversations (docs/assistant/assistant.md "Process", "New main chat"): its directory on the machine is
@@ -648,9 +649,9 @@ func (s *Service) startConversationOn(ctx context.Context, p StartParams, main b
 	if s.isWorkMachine(machine) {
 		return proto.Session{}, errWorkAssistant
 	}
-	// MCP discovery can arrive before assistant.send returns its session ID. Keep the
-	// manager's authorization until the resulting conversation's origin is recorded.
-	finishStart := s.beginAssistantStart(machine)
+	// MCP discovery and the first assistant.context can arrive before assistant.send returns its session ID.
+	// Keep the manager's authorization and in-flight start space until origin and space are recorded.
+	finishStart := s.beginAssistantStartSpace(machine, p.Space, p.NewSessionID)
 	defer finishStart()
 	guestID := ""
 	if p.GuestTools != nil {
@@ -664,6 +665,8 @@ func (s *Service) startConversationOn(ctx context.Context, p StartParams, main b
 		// restriction first, as roomCreate does, so that first discovery is the declared list rather than an empty one.
 		if p.GuestHandoff != "" {
 			err = s.guestSetHandoff(ctx, machine, guestID, p.GuestHandoff, p.GuestTools)
+		} else if p.GuestGroup != "" {
+			err = s.guestSetGroup(ctx, machine, guestID, p.GuestGroup, p.GuestTools)
 		} else {
 			err = s.guestSet(ctx, machine, guestID, p.GuestTools)
 		}
@@ -675,6 +678,14 @@ func (s *Service) startConversationOn(ctx context.Context, p StartParams, main b
 				if err := s.guestDrop(context.WithoutCancel(ctx), guestID); err != nil {
 					s.logf("assistant: forget an unstarted guest conversation %s: %v", short(guestID), err)
 				}
+			}
+		}()
+	}
+	if p.NewSessionID != "" {
+		s.setConversationOriginDevice(p.NewSessionID, string(p.OriginDeviceID))
+		defer func() {
+			if sess.SessionID != p.NewSessionID {
+				s.clearConversationOriginDevice(p.NewSessionID)
 			}
 		}()
 	}
@@ -692,6 +703,7 @@ func (s *Service) startConversationOn(ctx context.Context, p StartParams, main b
 	s.originSet(ctx, sess.MachineID, sess.SessionID, sess.Origin, sess.OriginRef, sess.OpenedBy)
 	// Its space, for when no computer lists it (conversation_space.go).
 	s.noteConversationSpaces(ctx, []db.ConversationSpace{{MachineID: sess.MachineID, SessionID: sess.SessionID, Space: p.Space}})
+	s.setConversationOriginDevice(sess.SessionID, string(p.OriginDeviceID))
 	return sess, nil
 }
 
@@ -1219,12 +1231,17 @@ func (s *Service) startRoutes() {
 		if in.Guest == nil && in.Via != "handoff" {
 			in.Prompt, own = s.fillWorkspaces(ctx, in.Prompt) // as SendParams does for the next messages
 		}
+		originDevice := ""
+		if in.Guest == nil && r.Header.Get(RoleHeader) != roleExtension {
+			originDevice = sanitizeOriginDeviceID(r.Header.Get(assistantwire.DeviceIDHeader))
+		}
 		// The main conversation is the assistant's, on its machine.
 		ctx, note := withLauncherNote(ctx)
 		sess, err := s.Start(ctx, StartParams{Text: in.Prompt, Images: in.Images, Launcher: in.Launcher, Model: in.Model, PermissionMode: in.PermissionMode,
 			Effort: in.Effort, ServiceTier: in.ServiceTier, Purpose: in.Purpose, MachineID: in.MachineID, Main: in.Main, Space: in.Space, Origin: origin, OriginRef: ref,
 			OpenedBy: requestOpener(r), GuestTools: guestTools,
-			Human: own && in.Via == "" && (assistantwire.HumanStartOf(r.Context()) || assistantwire.ReplyInputOf(r.Context()))})
+			Human:          own && in.Via == "" && (assistantwire.HumanStartOf(r.Context()) || assistantwire.ReplyInputOf(r.Context())),
+			OriginDeviceID: wireids.DeviceID(originDevice)})
 		var refused *pickError
 		switch {
 		case errors.As(err, &refused):
@@ -1413,6 +1430,9 @@ func (s *Service) messageParams(ctx context.Context, p SendParams, owner bool) (
 		if handled {
 			return map[string]any{ownerApprovalHandledParam: approvalTarget}, nil
 		}
+	}
+	if err == nil && said {
+		s.setConversationOriginDevice(p.SessionID, string(p.OriginDeviceID))
 	}
 	if err == nil && said && owner {
 		if err := s.releasePushes(ctx, p.SessionID); err != nil {
