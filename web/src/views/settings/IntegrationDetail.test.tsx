@@ -499,7 +499,7 @@ describe("Integrations server detail", () => {
       };
     };
     const render = (route: IntegrationsRoute) => root.render(
-      <Integrations route={route} twoCol onOpen={(next) => {
+      <Integrations route={route} twoCol onBack={() => {}} onOpen={(next) => {
         history.replaceState(null, "", integrationHref(next));
         render(next);
       }} />,
