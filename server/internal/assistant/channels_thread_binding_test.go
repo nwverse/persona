@@ -71,15 +71,17 @@ func assertChannelDualTopicContinuesFromLegacyKeyAfterReload(t *testing.T, s *Se
 }
 
 func TestChannelReceiveTopicBridgeRetriesUntilOldQueuesDrain(t *testing.T) {
-	s, f, _ := threadsChannelService(t, true)
+	_, f, _ := threadsChannelService(t, true)
+	store := &memStore{}
 	now := time.Now().UTC()
 	// Earlier managers could store the two aliases with different bindings.
-	if err := s.store().PutSetting(t.Context(), channelsKey, map[string]channelPrefs{"examplechat": {Threads: map[string]*channelThread{
+	if err := store.PutSetting(t.Context(), channelsKey, map[string]channelPrefs{"examplechat": {Threads: map[string]*channelThread{
 		testLegacyThreadKey: {MachineID: "server", SessionID: "legacy", At: now},
 		testTopicThreadKey:  {MachineID: "server", SessionID: "structured", At: now},
 	}}}); err != nil {
 		t.Fatal(err)
 	}
+	s := newServiceOn(t, f, store)
 	registerAssistantSession(f, "legacy")
 	registerAssistantSession(f, "structured")
 	dual := testDualThreadMessage()
@@ -164,9 +166,8 @@ func TestThreadBindingLookupPriorityAndExpiry(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
-			s, _, _ := threadsChannelService(t, true)
-			setIntegrationsV2(t, s, tc.v2)
-			s.setChannelTestClock(func() time.Time { return now })
+			_, f, _ := threadsChannelService(t, true)
+			store := &memStore{}
 			stored := map[string]*channelThread{}
 			if tc.legacyAge != missing {
 				stored[testLegacyThreadKey] = &channelThread{MachineID: "server", SessionID: "legacy", At: now.Add(-time.Duration(tc.legacyAge) * time.Hour)}
@@ -174,9 +175,12 @@ func TestThreadBindingLookupPriorityAndExpiry(t *testing.T) {
 			if tc.structuredAge != missing {
 				stored[testTopicThreadKey] = &channelThread{MachineID: "server", SessionID: "structured", At: now.Add(-time.Duration(tc.structuredAge) * time.Hour)}
 			}
-			if err := s.store().PutSetting(ctx, channelsKey, map[string]channelPrefs{"examplechat": {ThreadIdleHours: 2, Threads: stored}}); err != nil {
+			if err := store.PutSetting(ctx, channelsKey, map[string]channelPrefs{"examplechat": {ThreadIdleHours: 2, Threads: stored}}); err != nil {
 				t.Fatal(err)
 			}
+			s := newServiceOn(t, f, store)
+			setIntegrationsV2(t, s, tc.v2)
+			s.setChannelTestClock(func() time.Time { return now })
 			ref, _, err := s.threadBindingForTest(ctx, "examplechat", testDualThreadMessage())
 			if err != nil {
 				t.Fatal(err)
