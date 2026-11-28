@@ -2526,7 +2526,7 @@ The `-` endpoints below exist only when `features` in `/health` and hello includ
 | `GET /api/v1/extensions` | Any device | `{"extensions": [ExtensionView], "can_install"}`. `ExtensionView`: the old `id`, `name`, `kind` (the first extension point; voice extensions are still `voice`, connectors are `connectors`), `status`, `error`, plus `version`, `source`, `enabled`, `description`, `contributes` (extension point → id), `needs_setup` (what is still missing, human-readable), `warnings` |
 | `GET /api/v1/extensions/{id}/-/` | Full-access devices | Details: `ExtensionView` plus `publisher`, `homepage`, `origin`, `previous_version`, `read_only`, `form` (`{fields: [{name, type, title, description, section?, default, required, enum: [{value, title}], format, pattern, min_length, max_length, minimum, maximum, step, items, min_items, max_items, unique_items, fields, secret?, clears_secret?}]}`), `config`, `secrets: [{name, title, description, required, set, list?, entry_title?}]`, `permissions` (a few human-readable lines). `?entry_lists=1` retains entry-list form fields and dynamic secret rows; without it they are filtered while raw config remains (see [protocol.md](../protocol/protocol.md), "Extension entry-list settings"). Ones from manager.json do not return `config` or `secrets`. `data_dir` is the extension's data directory on the manager's machine (the one its program is given there; an attached package keeps it, none for one installed from `remote:`, one from hub.json or manager.json, or one with no program on the manager), returned to the master token over loopback and the admin UI only, never to a device |
 | `PUT /api/v1/extensions/{id}/-/enabled` `{enabled}` | Full-access devices | Returns the details; enabling an extension that uses the Inbox and has no fallback while **Message triage** cannot be called returns 409 `needs_triage_model` ("General Inbox rules" above); the same for install and upgrade |
-| `PUT /api/v1/extensions/{id}/-/config` `{config}` | Full-access devices | Replaces the whole thing; not matching the schema returns 400 `{code: "invalid_config", field, message}`. Capable entry editors add `entry_lists=1`; without it, current entry arrays are preserved server-side while ordinary fields save |
+| `PUT /api/v1/extensions/{id}/-/config` `{config, expected_revision?}` | Full-access devices | Replaces the configuration. A schema mismatch returns 400 `{code: "invalid_config", field, message}`. Capable entry editors add `entry_lists=1`. Without it, current entry arrays are preserved server-side while ordinary fields save. |
 | `PUT /api/v1/extensions/{id}/-/secrets/{name}` `{value}`, `DELETE …` | Full-access devices | At most 16 KB; the value is never echoed and never goes into logs or the audit log |
 | `GET /api/v1/extensions/-/audit?plugin=&limit=` | Full-access devices (never an extension's token) | `{audit: [{plugin, action, actor, detail, at}]}`, newest first: `plugin` is an extension's, a connector's or `feishu`, everyone's without it; `limit` defaults to 100, at most 1000 (400 below 1); 503 without a database |
 | `POST /api/v1/extensions/-/preview` `{source, upgrade?}` | Master token over loopback | Returns a preview; from anywhere else 403 `this_machine_only` |
@@ -2538,6 +2538,17 @@ The `-` endpoints below exist only when `features` in `/health` and hello includ
 | `DELETE /api/v1/extensions/{id}/-/` `?keep_data=1` | Same as above | |
 | `/api/v1/admin/extensions…` | Admin UI sessions | The same preview / install / upgrade / rollback / uninstall / switch, plus browser upload; see [admin.md](../operations/admin.md) ("API") |
 | Any `/api/v1/extensions/{id}/{path…}` | Full-access devices | HTTP forwarded to the extension (WebSocket too), with the app's `Authorization` and `token` removed and the caller's identity added (see below); on-demand extensions are started first |
+
+An editable extension's detail includes an opaque `revision` paired with the saved `config`. Send it as
+`expected_revision` when saving a draft from that detail. The manager checks it at the settings commit. A conflict
+returns HTTP 409 with `code: "settings_moved"` and `current: {config, revision}` for reconciliation. The response
+includes the config visible in the detail and no secret values. Older managers omit `revision`. Omitting
+`expected_revision` keeps the legacy save behavior, including preservation of entry arrays.
+
+The revision covers the registry's saved settings. For a versioned Volcengine update, the assistant's separate
+meeting transcription choice is applied after the registry accepts the configuration. A choice-only save leaves
+the registry revision in place. If the assistant becomes unavailable at that step, re-read the current detail before
+retrying the choice.
 
 ### The caller on forwarded requests (#3498)
 
