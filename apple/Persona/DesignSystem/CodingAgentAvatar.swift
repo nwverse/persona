@@ -423,7 +423,7 @@ struct HostingEngineBadge: View {
     }
 }
 
-private extension HostingEngine {
+private nonisolated extension HostingEngine {
     /// Engines whose vector logo paths are authored in the full 16x16 circular badge coordinate space.
     var usesFullBadgeArtwork: Bool {
         switch self {

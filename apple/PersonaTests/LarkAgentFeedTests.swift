@@ -111,14 +111,18 @@ import PersonaWire
 
     private func coding(_ id: String, _ h: Double?, state: String = "idle", pending: Int = 0, host: String = "orca",
                         title: String? = nil, lastText: String? = nil, archived: Bool = false,
-                        assistant: Bool = false, subagent: Bool = false) -> Session {
+                        assistant: Bool = false, subagent: Bool = false, foldedUnder: String? = nil,
+                        hiddenByDirectory: Bool = false) -> Session {
         let updated = h.map { ISO8601DateFormatter().string(from: at($0)) }
-        var fields = #""machine_id":"m1","session_id":"\#(id)","title":"\#(title ?? id)","cwd":"/work/\#(id)","status":"\#(state)","state":"\#(state)","pending_interactions":\#(pending),"host":"\#(host)""#
+        let status = state == "needs_you" ? "blocked" : state == "unread" ? "done" : state
+        var fields = #""machine_id":"m1","session_id":"\#(id)","title":"\#(title ?? id)","cwd":"/work/\#(id)","status":"\#(status)","state":"\#(state)","pending_interactions":\#(pending),"host":"\#(host)""#
         if let updated { fields += #","updated_at":"\#(updated)""# }
         if let lastText { fields += #","last_text":"\#(lastText)""# }
         if archived { fields += #","archived":true"# }
         if assistant { fields += #","assistant":true"# }
         if subagent { fields += #","is_subagent":true"# }
+        if let foldedUnder { fields += #","folded_under":"\#(foldedUnder)""# }
+        if hiddenByDirectory { fields += #","hidden_by_directory":true"# }
         return try! JSON.decoder.decode(Session.self, from: Data("{\(fields)}".utf8))
     }
 
@@ -127,7 +131,9 @@ import PersonaWire
         let archived = coding("s2", 9, archived: true)
         let assistant = coding("s3", 10, assistant: true)
         let subagent = coding("s4", 11, subagent: true)
-        #expect(LarkAgentFeed.eligibleCoding([active, archived, assistant, subagent]).map(\.sessionID) == ["s1"])
+        let folded = coding("s5", 12, foldedUnder: "s1")
+        let hidden = coding("s6", 13, hiddenByDirectory: true)
+        #expect(LarkAgentFeed.eligibleCoding([active, archived, assistant, subagent, folded, hidden]).map(\.sessionID) == ["s1"])
     }
 
     @Test func codingAgentsInterleaveRespectPagingSearchFilterAndPins() {
@@ -149,7 +155,10 @@ import PersonaWire
                                           coding: [sOrca, sHerdr], query: "herdr", scope: .all, unreadOnly: false)
         #expect(ids(searched) == ["coding:m1/s2"])
 
-        let unreadUnmuted = LarkAgentFeed.rows(chats: loaded, loaded: loaded, more: false, agents: [],
+        // `chats` is the caller's already-filtered unread Feishu list (`LarkConversationsModel.listed`), while `loaded`
+        // keeps the loaded pages; `unreadOnly` filters personal and coding Agents (excluding muted coding Agents).
+        let unreadChats = loaded.filter { $0.badge > 0 }
+        let unreadUnmuted = LarkAgentFeed.rows(chats: unreadChats, loaded: loaded, more: false, agents: [],
                                                coding: [sOrca, sHerdr], mutedCoding: [sHerdr.key],
                                                query: "", scope: .all, unreadOnly: true)
         #expect(ids(unreadUnmuted) == ["c9", "coding:m1/s7"])
@@ -161,7 +170,13 @@ import PersonaWire
     }
 
     @Test func codingAgentsPreferenceDefaultsToOff() {
-        UserDefaults.standard.removeObject(forKey: LarkHomePreference.codingAgentsKey)
-        #expect(UserDefaults.standard.bool(forKey: LarkHomePreference.codingAgentsKey) == false)
+        let key = LarkHomePreference.codingAgentsKey
+        let previous = UserDefaults.standard.object(forKey: key)
+        defer {
+            if let previous { UserDefaults.standard.set(previous, forKey: key) }
+            else { UserDefaults.standard.removeObject(forKey: key) }
+        }
+        UserDefaults.standard.removeObject(forKey: key)
+        #expect(UserDefaults.standard.bool(forKey: key) == false)
     }
 }

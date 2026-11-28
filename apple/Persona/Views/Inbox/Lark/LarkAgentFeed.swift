@@ -153,6 +153,9 @@ nonisolated enum LarkAgentFeed {
     }
 
     /// Backwards-compatible list helper for personal Agents only.
+    /// `chats` is the caller's already-filtered Feishu list (`LarkConversationsModel.listed`, which already reflects
+    /// Feishu's unread filter/gateway page); `loaded` holds the loaded pages for the paging boundary; `unreadOnly`
+    /// filters the personal Agents.
     static func rows(chats: [LarkConversation], loaded: [LarkConversation], more: Bool, agents: [PersonalAgentSession],
                      query: String, agentsOnly: Bool, unreadOnly: Bool) -> [LarkFeedRow] {
         rows(chats: chats, loaded: loaded, more: more, agents: agents, coding: [],
@@ -160,6 +163,9 @@ nonisolated enum LarkAgentFeed {
     }
 
     /// The page's list combining Feishu chats, personal Agents, and active coding Agents.
+    /// `chats` is the caller's already-filtered Feishu list (`LarkConversationsModel.listed`, already filtered by
+    /// `LarkConversationsModel` when `filter == .unread` so gateway unread semantics stay intact); `loaded` is the
+    /// loaded Feishu pages used for the paging boundary; `unreadOnly` filters the personal and coding Agents.
     static func rows(chats: [LarkConversation], loaded: [LarkConversation], more: Bool,
                      agents: [PersonalAgentSession], coding: [Session], mutedCoding: Set<SessionKey> = [],
                      query: String, scope: LarkFeedScope, unreadOnly: Bool) -> [LarkFeedRow] {
