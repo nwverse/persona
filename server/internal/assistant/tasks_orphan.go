@@ -105,10 +105,10 @@ func taskOrphan(t Todo, agents []orphanAgent, now time.Time) (TodoOrphan, bool) 
 	if t.DoneAt != nil || len(agents) == 0 {
 		return TodoOrphan{}, false
 	}
-	staleOwnerCheck := t.Supervision.state(t) == reviewUserCheck && t.hasStaleInvestigationReport()
-	if orphanWaitsOnDecision(t) && !staleOwnerCheck {
+	if orphanWaitsOnDecision(t) {
 		return TodoOrphan{}, false // a parked or timed-out task waits on purpose: nobody is meant to work on it
 	}
+	staleOwnerCheck := staleInvestigationOwnerCheck(t)
 	rank := map[string]int{orphanError: 3, orphanOffline: 2, orphanClosed: 1}
 	var o TodoOrphan
 	var ids []string
@@ -294,7 +294,7 @@ func (s *Service) orphanWatch(ctx context.Context, now time.Time) {
 		listed[t.ID] = agents
 		o, orphaned := taskOrphan(t, agents, now)
 		if q, ok := queued[t.ID]; ok && len(agents) == 0 &&
-			!orphanWaitsOnDecision(t) && !s.taskStartOnWay(t.ID) {
+			!queuedStartWaits(t) && !s.taskStartOnWay(t.ID) {
 			found[t.ID] = q
 		} else if orphaned {
 			if group := workers[t.ID]; !group.incomplete && len(group.accepted) > 0 && slices.ContainsFunc(t.Agents, func(a TodoAgent) bool {
@@ -387,12 +387,22 @@ func (s *Service) orphanWatch(ctx context.Context, now time.Time) {
 	}
 }
 
+// orphanWaitsOnDecision says whether supervised task t waits on purpose, for its review or for the owner, so that
+// nobody is meant to work on it and an agent it no longer has is no orphan. The owner's check is not such a wait for
+// its agents: a worker gone during it is still an orphan, so the supervisor hears of it and can review findings that
+// went stale meanwhile (#15578).
 func orphanWaitsOnDecision(t Todo) bool {
 	switch t.Supervision.state(t) {
-	case reviewPending, reviewNeedsUser, reviewParked, reviewTimedOut, reviewClosing, reviewUserCheck:
+	case reviewPending, reviewNeedsUser, reviewParked, reviewTimedOut, reviewClosing:
 		return true
 	}
 	return false
+}
+
+// queuedStartWaits says whether a start still queued for t waits on purpose: as orphanWaitsOnDecision, and also while
+// the owner checks the result, when no start is due (#17090).
+func queuedStartWaits(t Todo) bool {
+	return orphanWaitsOnDecision(t) || t.Supervision.state(t) == reviewUserCheck
 }
 
 func queuedTaskOrphan(planID string, t PlanTask, now time.Time) (TodoOrphan, bool) {
@@ -412,11 +422,14 @@ func (s *Service) orphanSignal(t Todo) (superviseSignal, bool) {
 	if !ok || t.Supervision == nil || t.DoneAt != nil {
 		return superviseSignal{}, false
 	}
-	// A stale investigation may need confirmed worker absence to unblock review.
-	// Its owner check still stays quiet while the owner decides.
-	if st := t.Supervision.state(t); st == reviewTimedOut || st == reviewClosing || st == reviewUserCheck {
+	// A stale investigation keeps its pending owner check quiet while findings are reconciled.
+	if st := t.Supervision.state(t); st == reviewTimedOut || st == reviewClosing || staleInvestigationOwnerCheck(t) {
 		return superviseSignal{}, false
 	}
 	return superviseSignal{Todo: t.ID, Kind: sigOrphaned, Key: o.key, Machine: o.machine, Session: o.session,
 		Detail: o.detail, Orphan: o.Reason, WorkerSet: o.workerSet}, true
+}
+
+func staleInvestigationOwnerCheck(t Todo) bool {
+	return t.Supervision.state(t) == reviewUserCheck && t.hasStaleInvestigationReport()
 }

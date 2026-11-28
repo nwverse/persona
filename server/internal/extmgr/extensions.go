@@ -362,7 +362,7 @@ func (ps *extensions) list() []ExtensionView {
 	return out
 }
 
-func (ps *extensions) view(ctx context.Context, p *extension.Extension) ExtensionView {
+func (ps *extensions) summaryView(ctx context.Context, p *extension.Extension) ExtensionView {
 	m := p.Full
 	l := ps.h.contextLang(ctx)
 	v := ExtensionView{ID: p.Record.ID, Name: p.L10n.Name(l, m.Name), Kind: m.Kind(), Version: p.Record.Version, Source: p.Record.Source,
@@ -424,12 +424,6 @@ func (ps *extensions) view(ctx context.Context, p *extension.Extension) Extensio
 		ps.volcView(ctx, p, &v)     // runs, but nothing transcribes or reads aloud without a key (volc_extension.go)
 		ps.imessageView(ctx, p, &v) // no connector until its one Mac is picked (imessage_extension.go)
 	}
-	if ps.h != nil {
-		ps.h.extensionUpgrades().decorate(ctx, &v, p)
-		ps.h.decorateMarketMetadata(ctx, &v, p)
-		v.MarketSignature = ps.h.marketSignatureOf(ctx, p)
-		ps.h.decorateInstalledLogo(&v, p)
-	}
 	if m.NodeProgram() != nil {
 		v.Nodes = ps.nodes.views(p.Record.ID)
 		// A plugin whose work happens on computers: while the hub runs no process of its own for it (it has none, or
@@ -446,7 +440,18 @@ func (ps *extensions) view(ctx context.Context, p *extension.Extension) Extensio
 			}
 		}
 	}
-	if v.Auth = ps.authView(p, l); v.Auth != nil && ps.h != nil {
+	return v
+}
+
+func (ps *extensions) view(ctx context.Context, p *extension.Extension) ExtensionView {
+	v := ps.summaryView(ctx, p)
+	if ps.h != nil {
+		ps.h.extensionUpgrades().decorate(ctx, &v, p)
+		ps.h.decorateMarketMetadata(ctx, &v, p)
+		v.MarketSignature = ps.h.marketSignatureOf(ctx, p)
+		ps.h.decorateInstalledLogo(&v, p)
+	}
+	if v.Auth = ps.authView(p, ps.h.contextLang(ctx)); v.Auth != nil && ps.h != nil {
 		if line := authWarning(ps.h.contextLang(ctx), v.Auth); line != "" {
 			v.Warnings = append(slices.Clone(v.Warnings), line)
 		}
@@ -629,9 +634,11 @@ func (ps *extensions) changed(c extension.Change) {
 			}
 		}
 	}
-	ps.forgetAuth(c.ID)          // another version, removed, switched, set up again: ask again
-	ps.forgetSecretWords(c.ID)   // a provider's references may name other things now
-	ps.kept.forgetProvider(c.ID) // and give other values, or none
+	ps.forgetAuth(c.ID) // another version, removed, switched, set up again: ask again
+	// The kept values and words go only with the provider, or with its claim on their scheme: an upgrade or a restart
+	// keeps them (secret_kept.go, secret_words.go).
+	ps.keptProviderChanged(ctx, c)
+	ps.wordsProviderChanged(ctx, c)
 	// A removed provider's Always rules for hand-offs go with it (secret_handoff_rules.go).
 	if c.Kind == "removed" {
 		if c.Old != nil && c.Old.Full != nil && ps.h.avatars != nil {

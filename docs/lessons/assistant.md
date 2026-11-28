@@ -1,5 +1,15 @@
 # Lessons: assistant (headless Claude / Codex)
 
+- A channel topic may have two routing keys during a Labs rollback (#17664). Reserve both keys at admission, use the active
+  binding under the other key on a lookup miss, and refresh both known bindings after delivery. A `/new` can supply only one
+  key. Clear the other bindings for the same conversation so the next message starts fresh.
+  Keep the accepted routing reference through queued commands and delivery (#17762). Recomputing it after a Labs switch can
+  make a queued topic reset change the channel's default target. Use a synchronized clock in rollback tests because
+  background snapshots also read the clock, including from managers that have been reloaded.
+
+- A start failure awaiting retry is open for supervision handover even though the stored row has `done_at`
+  (#17273). Use `closedForGood` to distinguish it from completed or cancelled work.
+
 - Node preparation can call back into the hub for settings (#16065). Release the database connection before the RPC
   and use the existing durable start claim and candidate receipt to reconcile it. Recheck the epoch when mapping the
   receipt and keep late candidate identities for cleanup. A batch larger than the pool should exercise a real
@@ -598,6 +608,12 @@ For an Agent's permission without an open to-do (#16093), use the active relay q
 in the app once its hold ends. Tie the queued message to the card's current route. A queued wake can outlive its card
 or the manager that routed it, so check the route before sending and drop stale wakes even if their target stays offline.
 
+For an internal question that outlives its manager (#17823), restore the task and its worker link before publishing
+the question in the restart fixture. The real store already has that assignment. Capture the relay while its send is
+blocked and again after the queue removal is durable. A pending card gets a fresh wake in both cases. Check the queued
+wake against the current route before looking for an earlier send in the transcript, so the previous route's retry
+timer cannot delay the fresh wake.
+
 ## One `todos` event per write, and nothing that copies every finished task on a timer (#5995)
 
 Every `{"type":"todos"}` makes every app read the whole `GET /api/v1/todos` (about 1 MB at ~500 to-dos), and one step of
@@ -972,6 +988,14 @@ snapshot. Fixed delays hide this ordering and grow the sleep ratchet; keep bound
   the shell it left. Exercise the setting on and off, including input arriving during terminal inspection.
 
 - A terminal task review must commit its closure before publishing review effects (#6819). Activity can arrive after the initial guard, while another writer holds the ledger or task lock, or during a database write. Validate on a private ledger, save the ledger and closure in one transaction, and recheck activity immediately before commit so a refusal rolls both back. Only then record the brief result, review feed, decision changes and supervision signals; apply the same boundary to a task leader's review and tasks without a ledger.
+
+## To-do topology writes share the review lock order (#17693)
+
+Reopen, terminal review, guarded park and topology writes take the to-do writer before the supervision writer.
+An idle-close fence waits with both writers free. Reorganize, split and merge validate the graph before any
+side effects, commit the rows and their related records in PostgreSQL, then publish one in-memory batch.
+A split retry uses the existing child identities, and a merge's source closes only after its target's changes.
+Auto-seen checks both the completion and reopen timestamps. A reopen clears the previous round's seen and Undo marks.
 
 ## Reserve a conversation for replacement in the same step as the check that nothing goes in (#7315)
 
