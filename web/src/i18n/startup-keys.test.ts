@@ -19,6 +19,8 @@ import workgroupDetailMessages from "./locales/en/chat-workgroup-details.json";
 import apiErrorDetailMessages from "./locales/en/chat-api-error-details.json";
 import agentQuotaMessages from "./locales/en/lib-agent-quota.json";
 import newAgentMessages from "./locales/en/lib-new-agent.json";
+import shortcutMessages from "./locales/en/lib-shortcuts.json";
+import nodeActionMessages from "./locales/en/lib-node-actions.json";
 
 describe("startupMatcher", () => {
   const inStartup = startupMatcher(["common", "settings.avatar", "todos.stage_"]);
@@ -131,6 +133,8 @@ describe("startupMatcher", () => {
       "chat-workgroup-details": workgroupDetailMessages,
       "chat-api-error-details": apiErrorDetailMessages,
       "lib-agent-quota": agentQuotaMessages,
+      "lib-shortcuts": shortcutMessages,
+      "lib-node-actions": nodeActionMessages,
     };
     for (const [namespace, messages] of Object.entries(deferredCatalogs)) {
       for (const name of Object.keys(messages)) {
@@ -140,5 +144,6 @@ describe("startupMatcher", () => {
     }
     expect(typeof newAgentMessages.start_refused).toBe("string");
     expect(configured("lib-new-agent.start_refused")).toBe(false);
+    expect(configured("terminal-full.cmd_terminal_mode")).toBe(false);
   });
 });

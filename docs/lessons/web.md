@@ -1475,6 +1475,12 @@ from the lazy menu (#3223).
 Check the real production bundle against the fixed main baseline and retain the
 same owner, manager, host and workspace safety checks.
 
+The same boundary applies to keyboard shortcuts and node menus: the eager dispatcher and tree need only structural
+ids, chords and node shapes, while localized names and action builders belong to the lazy palette/settings/menu. The
+startup guard scans every locale-looking literal, not only `t(...)` calls, so merely renaming a label to a key in cold
+data saves nothing. Controlled menu variants should use the same lazy view with injected actions/dependencies rather
+than importing the action builder back into the opener; this also keeps default hub dependencies untouched in tests.
+
 ## Preserve workspace controls when adopting shared fold motion
 
 A workspace row has separate disclosure, selection and action controls. When merging shared sidebar fold timing, keep that structure and apply `sidebarFoldMotion` to its disclosure chevron and `sidebarFold` to the matching `Collapse`. Choosing either side wholesale drops either workspace controls or the shared timing; child-workspace folds need the same motion contract.
