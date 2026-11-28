@@ -82,9 +82,11 @@ final class MessagingMultiSourceModel {
         ) { group in
             for source in snapshotSources {
                 let caps = MessagingCapabilities(source: source)
-                let api = APIClient(config: baseConfig).lark(caps.hasAccounts ? reqAccount : nil).messaging(source.id)
-                let stampAccount = caps.hasAccounts ? reqAccount : nil
-                let stampAccountName = caps.hasAccounts ? reqAccountName : nil
+                // Only the Lark source uses numeric Lark gateway accounts (`choice`); generic sources use opaque account IDs.
+                let useLarkAccount = source.id == "lark" && caps.hasAccounts
+                let api = APIClient(config: baseConfig).lark(useLarkAccount ? reqAccount : nil).messaging(source.id)
+                let stampAccount = useLarkAccount ? reqAccount : nil
+                let stampAccountName = useLarkAccount ? reqAccountName : nil
                 group.addTask {
                     do {
                         let page = try await api.messagingConversations(source.id, cursor: nil, pinned: false)
@@ -156,9 +158,10 @@ final class MessagingMultiSourceModel {
             for source in targets {
                 guard let cursor = buckets[source.id]?.nextCursor else { continue }
                 let caps = MessagingCapabilities(source: source)
-                let api = APIClient(config: baseConfig).lark(caps.hasAccounts ? reqAccount : nil).messaging(source.id)
-                let stampAccount = caps.hasAccounts ? reqAccount : nil
-                let stampAccountName = caps.hasAccounts ? reqAccountName : nil
+                let useLarkAccount = source.id == "lark" && caps.hasAccounts
+                let api = APIClient(config: baseConfig).lark(useLarkAccount ? reqAccount : nil).messaging(source.id)
+                let stampAccount = useLarkAccount ? reqAccount : nil
+                let stampAccountName = useLarkAccount ? reqAccountName : nil
                 group.addTask {
                     do {
                         let page = try await api.messagingConversations(source.id, cursor: cursor, pinned: false)
@@ -335,10 +338,14 @@ private struct LarkConversationsPage: View {
     }
     private var usesMultiSource: Bool { !discoveredSources.isEmpty }
     private var usesLegacyLark: Bool { !usesMultiSource && model.larkFeatures.chats }
+    private var isSingleLarkMessagingSource: Bool {
+        enabledSources.count == 1
+            && enabledSources[0].id == "lark"
+            && MessagingCapabilities(source: enabledSources[0]).hasAccounts
+    }
     private var supportsAccountChips: Bool {
         if usesLegacyLark { return choice.accounts.count > 1 }
-        guard enabledSources.count == 1 else { return false }
-        return MessagingCapabilities(source: enabledSources[0]).hasAccounts && choice.accounts.count > 1
+        return isSingleLarkMessagingSource && choice.accounts.count > 1
     }
     private var activeFilter: LarkConversationsModel.Filter { usesMultiSource ? multiStore.filter : store.filter }
     private var activeLoaded: [LarkConversation] {
@@ -624,8 +631,9 @@ private struct LarkConversationsPage: View {
             if usesMultiSource {
                 let changes = LarkSync.shared.listChanges()
                 await multiStore.configure(config: config, sources: enabledSources,
-                                           account: choice.requestAccount, accountName: choice.selectedName)
-                if enabledSources.count == 1, MessagingCapabilities(source: enabledSources[0]).hasAccounts {
+                                           account: isSingleLarkMessagingSource ? choice.requestAccount : nil,
+                                           accountName: isSingleLarkMessagingSource ? choice.selectedName : nil)
+                if isSingleLarkMessagingSource {
                     await choice.load()
                 }
                 for await _ in changes {

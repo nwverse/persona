@@ -253,4 +253,27 @@ struct MessagesDecoupleTests {
         model.selectedTab = .messages
         #expect(pad.request?.page == .messages)
     }
+
+    @Test("LarkChatView.client preserves non-primary messaging source for outbox sends and chat-scoped actions")
+    func chatClientPreservesExplicitNonPrimarySource() throws {
+        let hubURL = URL(string: "https://multisource-send-\(UUID().uuidString.lowercased()).example.test")!
+        let base = APIClient(config: ServerConfig(url: hubURL, token: "test-token"))
+        let primary = try JSON.decoder.decode(
+            ExtensionMessagingSource.self,
+            from: Data("""
+            {"extension":"ext-primary","id":"primary_chat","name":"Primary Chat","capabilities":["send","read"]}
+            """.utf8)
+        )
+        let secondary = try JSON.decoder.decode(
+            ExtensionMessagingSource.self,
+            from: Data("""
+            {"extension":"ext-work","id":"work_chat","name":"Work Chat","capabilities":["send","read"]}
+            """.utf8)
+        )
+        MessagingSources.setSources([primary, secondary], for: hubURL)
+        defer { MessagingSources.setSources([], for: hubURL) }
+
+        let client = LarkChatView.client(base, manager: nil, account: nil, source: "work_chat")
+        #expect(client?.messagingSource == "work_chat")
+    }
 }

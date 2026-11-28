@@ -33,15 +33,18 @@ extension EnvironmentValues {
     /// The group of paired hubs the chat a view is in talks to (its page's link, docs/protocol/multi-hub.md): the requests it
     /// makes go there. nil: the hub-level one's.
     @Entry var larkGroup: String? = nil
+    /// The explicit `contributes.messaging` source id of the opened chat (`LarkConversation.sourceID`), so nested views
+    /// (mentions, profiles, reactions, threads, card actions, media) route to the conversation's own source.
+    @Entry var messagingSource: String? = nil
 }
 
 extension AppModel {
-    /// The client of a view inside a Lark chat (a thread, the composer, a profile, a card): group `group`'s (`larkGroup`;
-    /// nil: the hub-level one's), naming the chat's manager and account as the page does (`LarkChatView.client`). nil
-    /// once that group is gone.
-    func larkAPI(group: String?, manager: String? = nil, account: Int? = nil) -> APIClient? {
+    /// The client of a view inside a chat (a thread, the composer, a profile, a card): group `group`'s (`larkGroup`;
+    /// nil: the hub-level one's), naming the chat's manager, account, and explicit messaging source (`LarkChatView.client`).
+    /// nil once that group is gone.
+    func larkAPI(group: String?, manager: String? = nil, account: Int? = nil, source: String? = nil) -> APIClient? {
         let base: APIClient? = if let group { api(group) } else { api }
-        return LarkChatView.client(base, manager: manager, account: account)
+        return LarkChatView.client(base, manager: manager, account: account, source: source)
     }
 
     /// Reads which messaging source manager `manager`'s Feishu requests go to on group `group`'s hub, the first time this
@@ -201,7 +204,7 @@ struct LarkChatView: View {
     /// is known at once), and draws its own emoji.
     private func readManagersOwn() async {
         await model.readMessagingSource(group: chatLink?.group, manager: manager)
-        LarkMedia.shared.loadEmojiCatalog(manager: manager, using: model.larkAPI(group: chatLink?.group))
+        LarkMedia.shared.loadEmojiCatalog(manager: manager, using: model.larkAPI(group: chatLink?.group, source: conversation.sourceID))
     }
 
     /// How the topic cards read a topic's newest replies (`LarkTopicReplies`), on the chat's account. `chatAPI` spelled
@@ -371,6 +374,7 @@ struct LarkChatView: View {
         .onChange(of: copies) { _, now in adopted = LarkChatRows.adopting(now, into: adopted) }
         // Outermost, so the sheets above (a thread, a profile, a reaction picker) are about the same account and manager.
         .environment(\.larkAccount, conversation.account)
+        .environment(\.messagingSource, conversation.sourceID)
         .environment(\.larkManager, manager)
         .environment(\.larkGroup, chatGroup)
         .environment(\.larkChatOutbox, outbox)
@@ -1502,9 +1506,10 @@ struct LarkChatView: View {
 
     private func deliver(_ id: UUID, using api: APIClient, queue: LarkChatOutbox) {
         let link = chatLink
+        let source = conversation.sourceID
         queue.deliver(id, client: {
             guard let link, model.link(link.group) === link else { return nil }
-            return Self.client(model.api(link.group), manager: manager, account: conversation.account)
+            return Self.client(model.api(link.group), manager: manager, account: conversation.account, source: source)
         }, feed: conversation.id) {
             guard let link, model.link(link.group) === link, outbox === queue else { return }
             await refreshLatest()
