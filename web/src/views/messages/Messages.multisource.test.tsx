@@ -267,7 +267,7 @@ describe("multi-source Messages without Lark", () => {
     expect(host.querySelector("textarea")).toBeNull();
     expect(calls.some((c) => c.url.includes("/community_dm/conversations/d8/read"))).toBe(false);
 
-    const loadEarlierBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes(m.i18n.t("lark-messages.load_earlier")))!;
+    const loadEarlierBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes(m.i18n.t("messages.load_earlier")))!;
     expect(loadEarlierBtn).toBeDefined();
     await act(async () => loadEarlierBtn.click());
     await flush();
@@ -291,7 +291,7 @@ describe("multi-source Messages without Lark", () => {
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(textarea, "Ship it!");
       textarea.dispatchEvent(new Event("input", { bubbles: true }));
     });
-    const sendBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes(m.i18n.t("lark-messages.send")))!;
+    const sendBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes(m.i18n.t("messages.send")))!;
     await act(async () => sendBtn.click());
     await flush();
 
@@ -309,7 +309,7 @@ describe("multi-source Messages without Lark", () => {
     await act(async () => root.render(<m.Messages onToggleSidebar={() => {}} />));
     await flush();
 
-    expect(host.textContent).toContain(m.i18n.t("lark-messages.empty_no_sources_title"));
-    expect(host.textContent).toContain(m.i18n.t("lark-messages.goto_messages_settings"));
+    expect(host.textContent).toContain(m.i18n.t("messages.empty_no_sources_title"));
+    expect(host.textContent).toContain(m.i18n.t("messages.goto_messages_settings"));
   });
 });

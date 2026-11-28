@@ -1010,9 +1010,10 @@ use it only on the intranet / VPN, and put an HTTPS reverse proxy in front befor
     With anti-recall on and the original retained by the Lark gateway (`retained`), recalled messages, quotes and pin summaries show the original marked **Withdrawn**; system messages and ones not retained still just say recalled. The hover bar still offers no reply / pin (the recalled mark still governs write actions).
     With edit history on and `edit_history` present, **Edited** is clickable and a dialog lists old versions; encrypted old versions show only `olk.publicParts` (the web app does not decrypt). Topic cards in topic groups also show retained originals under anti-recall, but **Edited** on cards cannot open the history yet. Both switches are in **Settings › Connectors › Lark › Message display**; writes carry the account and old value, and conflicts / unknown results are not retried: the settings are cleared until the user clicks **Reload**.
     The section title describes its purpose first: **消息显示（风灵月影）** in Chinese, retaining the original name in parentheses; **Message display** in English; **メッセージ表示** in Japanese. Inbox hints use the same settings title as the current UI language (#3595).
-- **Messages** (`/messages`, `/messages/<chat>`, the lark module `src/modules/lark/` (`Messages.tsx`, `lark-chats.ts`; docs/web/web.md "Modules"), `docs/extensions/lark-migration.md` ("Entry point")): the narrow exception from #392.
-  The sidebar shows **Messages** only when this browser has turned on **Settings › Connectors › Lark › Show Messages on Home** (off by default, stored in `localStorage` `lark.homeMessages`, local like on iOS, not synced to the hub); the hub's features must also include `lark` (#1530).
-  Browse all DMs and group chats: `GET /lark/conversations?scope=chats&account_bound=1` (60 per page, more loaded when scrolling to the bottom) and `GET /lark/pinned?account_bound=1` (a row of pinned avatars, with order and unread counts from the server);
+- **Messages** (`/messages`, `/messages/source/<source>/<chat>`, `/messages/agent/<id>`, `/messages/coding/<mid>/<sid>`, `/messages/<chat>`, `src/views/messages/` (`Messages.tsx`, `MessagingThread.tsx`, `mixed-feed.ts`, `legacy-lark-chats.ts`), `docs/extensions/extension-messaging.md`, `docs/extensions/lark-migration.md` ("Entry point")): a first-class surface alongside Assistant and Inbox, independent of any single connector or optional module.
+  The sidebar (right after Inbox), collapsed icon rail, phone bottom tab bar, and narrow top switch show **Messages** when this browser has turned on **Settings › Messages › Show Messages** (off by default, stored in `localStorage` `messages.home`, migrating legacy `lark.homeMessages`, local like on iOS, not synced to the hub).
+  Discovers every enabled `contributes.messaging` extension via `GET /api/v1/messaging` and interleaves their conversations with personal AI assistants (on by default) and opt-in coding Agents (off by default); falls back to legacy `/api/v1/lark` only on older hubs without `/api/v1/messaging` when `module.lark` is available.
+  For legacy Lark chats, `GET /lark/conversations?scope=chats&account_bound=1` (60 per page, more loaded when scrolling to the bottom) and `GET /lark/pinned?account_bound=1` (a row of pinned avatars, with order and unread counts from the server);
   opening one reuses the Inbox's Lark chat page (`LarkThread`: message flow, replies, read when visible, pins). Search only covers loaded chats.
   Where a chat opens (`entryOf` in `lib/lark-history.ts`, as Feishu, iOS `LarkChatView.load` and Android `larkListTarget` do): an unread chat around its first unread message, the one after the row's `read_position`, under the **New messages** line; a chat with nothing unread, a topic group or a row with no read position at the newest.
   The position is taken from the row once as the chat opens (reading moves it); a chat the loaded pages do not hold (a link, a reload) is looked for in up to 20 more pages first (`LarkChatsStore.find`). An unread @me past the read position (`mention_position`) is kept for **You were mentioned**. After a `lark` push, the loaded page window is re-read and replaced only if the whole batch succeeds (chats you left disappear at this point); on failure the old list stays;
@@ -2686,17 +2687,14 @@ flag is `module.screen-share`; off, the machine page has no **View screen** and 
 address. Its Labs name and line are `sidebar.json`'s. `lib/computer.ts` (whether a Mac offers its screen, the page's
 address) stays in core with the machine page.
 
-**The lark module** (#13404, web half). The Messages page (`web/src/modules/lark/`,
-`docs/extensions/lark-migration.md` "Entry point"): every Lark chat in one list (`Messages.tsx`, `lark-chats.ts`), its
-sidebar entry right after Inbox and the "Show messages on home" row of Settings › Connectors › Lark (`LarkHomeSwitch.tsx`,
-the `connectors.lark` place), with their strings (`lark-messages.json`, `lark-chats.json`, `lark-homeswitch.json`). The
-entry keeps its old condition through `shown` (`home.ts`: this browser's switch, and a hub that reads Lark); the page
-opens from its address whatever the switch says, as before. Its code entry (`lark-code.ts`) holds the row and the page as a
-chunk of its own, so the Connectors page draws the row without loading the page. Its hub flag is `module.lark`; off,
-there is no entry and no row, `/messages` is an unknown address, and the chunk and strings are never requested. The
-Inbox's Lark chat view (`views/inbox/LarkThread.tsx`), its parts (`Chip`, `Count`, `LarkAvatar`), `lib/lark-history.ts`
-(with the chat type), `lib/lark-accounts.ts` and the account its writes carry (`lib/lark-account.ts`, which the
-module's lists keep current) stay in core.
+**The lark module** (#13404, web half). Owns the optional Lark connector shortcut row in Settings › Connectors › Lark
+(`web/src/modules/lark/`, `LarkHomeSwitch.tsx`, `lark-code.ts`, `lark-homeswitch.json`, the `connectors.lark` place),
+pointing to the independent **Settings › Messages** page. Its hub flag is `module.lark`; off, that connector row is
+omitted and its chunk and strings are never requested. The first-class **Messages** surface itself (`/messages`,
+`web/src/views/messages/`) lives in the default panel beside Assistant and Inbox and stays available regardless of
+`module.lark`. The Inbox's Lark chat view (`views/inbox/LarkThread.tsx`), its parts (`Chip`, `Count`, `LarkAvatar`),
+`lib/lark-history.ts` (with the chat type), `lib/lark-accounts.ts` and the account its writes carry (`lib/lark-account.ts`)
+stay in core/panel.
 
 **The recording module** (#13407, web half). A recording's parts of its knowledge page
 (`web/src/modules/recording/`, `docs/assistant/meeting-minutes.md`, `docs/assistant/day-recap.md`): Rename and Hand to

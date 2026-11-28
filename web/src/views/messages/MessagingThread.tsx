@@ -141,7 +141,7 @@ export function MessagingThread({ provider, conversationId, account }: Messaging
   };
 
   if (loading && !messages.length) {
-    return <div className="p-5"><Loading label={t("lark-messages.loading_source", { name: source.name })} /></div>;
+    return <div className="p-5"><Loading label={t("messages.loading_source", { name: source.name })} /></div>;
   }
 
   if (error && !messages.length) {
@@ -150,7 +150,7 @@ export function MessagingThread({ provider, conversationId, account }: Messaging
         <Icon name="alertCircle" size={20} className="text-orange" />
         <p className="max-w-[340px] text-tree-row text-ink-2">{error}</p>
         <Button tone="secondary" icon="retry" onClick={() => void loadLatest(false)}>
-          {t("lark-messages.retry")}
+          {t("messages.retry")}
         </Button>
       </div>
     );
@@ -163,13 +163,13 @@ export function MessagingThread({ provider, conversationId, account }: Messaging
           {hasOlder && (
             <div className="flex justify-center pb-1">
               <Button tone="secondary" busy={loadingOlder} onClick={() => void loadOlder()}>
-                {t("lark-messages.load_earlier")}
+                {t("messages.load_earlier")}
               </Button>
             </div>
           )}
           {messages.length === 0 ? (
             <div className="py-12 text-center text-tree-row text-ink-3">
-              {t("lark-messages.empty_conversation")}
+              {t("messages.empty_conversation")}
             </div>
           ) : (
             messages.map((m) => (
@@ -200,8 +200,8 @@ export function MessagingThread({ provider, conversationId, account }: Messaging
                 }
               }}
               rows={1}
-              placeholder={t("lark-messages.composer_placeholder", { name: source.name })}
-              aria-label={t("lark-messages.composer_placeholder", { name: source.name })}
+              placeholder={t("messages.composer_placeholder", { name: source.name })}
+              aria-label={t("messages.composer_placeholder", { name: source.name })}
               className="max-h-32 min-h-[38px] flex-1 resize-none rounded-control bg-field px-3 py-2 text-tree-row text-ink outline-none placeholder:text-ink-3 focus:shadow-[inset_0_0_0_1px_var(--accent)]"
             />
             <Button
@@ -211,7 +211,7 @@ export function MessagingThread({ provider, conversationId, account }: Messaging
               disabled={!draft.trim() || sending}
               onClick={() => void handleSend()}
             >
-              {t("lark-messages.send")}
+              {t("messages.send")}
             </Button>
           </div>
         </div>
@@ -221,7 +221,7 @@ export function MessagingThread({ provider, conversationId, account }: Messaging
           className="flex shrink-0 items-center justify-center gap-1.5 border-t border-line bg-inset px-4 py-2.5 text-submeta text-ink-3"
         >
           <Icon name="lock" size={12} className="shrink-0" />
-          <span>{t("lark-messages.read_only_notice", { name: source.name })}</span>
+          <span>{t("messages.read_only_notice", { name: source.name })}</span>
         </div>
       )}
     </div>
@@ -262,7 +262,7 @@ function MessageRow({
         <div className="flex items-center gap-2 text-submeta text-ink-3">
           <span className="font-medium text-ink-2">{senderName}</span>
           {timeText && <span className="tabular-nums">{timeText}</span>}
-          {m.edited && <span>{t("lark-messages.edited")}</span>}
+          {m.edited && <span>{t("messages.edited")}</span>}
           {m.state === "pending" && <Spinner />}
         </div>
         {m.reply_to && (
@@ -277,7 +277,7 @@ function MessageRow({
           )}
         >
           {m.recalled && (!m.parts || !m.parts.length) ? (
-            <span className="italic text-ink-3">{t("lark-messages.recalled")}</span>
+            <span className="italic text-ink-3">{t("messages.recalled")}</span>
           ) : m.parts?.length ? (
             <div className="flex flex-col gap-1.5">
               {m.parts.map((part, idx) => (
@@ -305,7 +305,7 @@ function MessageRow({
         )}
         {showThreads && m.thread && m.thread.count > 0 && (
           <span className="text-submeta text-ink-3">
-            {t("lark-messages.thread_replies", { count: m.thread.count })}
+            {t("messages.thread_replies", { count: m.thread.count })}
           </span>
         )}
       </div>

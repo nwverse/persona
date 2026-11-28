@@ -113,7 +113,7 @@ enum SettingsCatalog {
                   aliases: String(localized: "settings.search.appearance")),
             .init(id: "language", title: String(localized: "Language & Dictation"), symbol: Theme.Icon.language, group: .device, page: .language,
                   aliases: String(localized: "settings.search.language")),
-            .init(id: "messages", title: String(localized: "Messages [Settings Entry]", defaultValue: "Messages", comment: "Settings › Messages category"), symbol: Theme.Icon.conversation, group: .device, page: .messages,
+            .init(id: "messages", title: String(localized: "Messages [Settings Entry]", defaultValue: "Messages", comment: "Settings › Messages category"), symbol: Theme.Icon.messages, group: .device, page: .messages,
                   aliases: String(localized: "settings.search.messages", defaultValue: "messages tab sources ai assistants coding agents", comment: "Settings search aliases for Messages")),
             .init(id: "notifications", title: String(localized: "Notifications"), symbol: Theme.Icon.notifications, group: .device, page: .notifications,
                   aliases: String(localized: "settings.search.notifications")),

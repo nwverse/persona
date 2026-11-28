@@ -616,7 +616,7 @@ private struct LarkConversationsPage: View {
         }
         .onDisappear { pins.cancelDrag(); store.holdScrolling(false); store.willChange = {} }
         .onChange(of: path.isEmpty, initial: true) { _, root in
-            shell?.feishuAtRoot = root
+            shell?.messagesAtRoot = root
             if root { resumePaging() }
         }
         .tabActiveTask(id: multiTaskKey) {
@@ -917,3 +917,6 @@ private struct LarkConversationsPage: View {
         .modifier(ShellBarAtRest(page: 2)) // ShellMovingBar stands in while the strip slides
     }
 }
+
+/// Vendor-neutral alias for the first-class Messages surface.
+typealias MessagesView = LarkConversationsView

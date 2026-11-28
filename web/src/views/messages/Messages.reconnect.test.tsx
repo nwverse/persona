@@ -20,7 +20,7 @@ vi.mock("../../lib/store", async (original) => {
     },
   };
 });
-import { setLarkHome } from "./home";
+import { setMessagesHome } from "../../lib/messages-home";
 import { Messages } from "./Messages";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -103,7 +103,7 @@ const wait = async (ms: number) => {
 describe("飞书的列表在重连后", () => {
   it("hub 没能续传时会话列表、账号未读和消息显示设置重读，续传时不读", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-    setLarkHome(true); // the "Messages" page is on in this browser; a hub that names no features has Feishu
+    setMessagesHome(true); // the "Messages" page is on in this browser; a hub that names no features has Feishu
     await act(async () => root.render(<Messages onToggleSidebar={() => {}} />));
     await flush();
     const chats = count("/lark/conversations?");

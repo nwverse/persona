@@ -34,39 +34,41 @@ import { isMuted } from "../../lib/session-actions";
 import { onHubEvent, refresh as refreshHub, rememberSessionRow, useLarkOn, useStore } from "../../lib/store";
 import { rowCards } from "../../lib/supervisor-held";
 import type { Machine, Session } from "../../lib/types";
-import type { ModulePageProps } from "../../core/module-host";
+import { hubServes, moduleFeature } from "../../core/module-host";
+import { moduleSwitchedOff } from "../../core/module-switch";
 import { t } from "../../i18n";
 import { Button, cx, IconButton, Loading, Spinner } from "../../ui/atoms";
 import { CodingAgentAvatar } from "../../ui/CodingAgentAvatar";
 import { Icon } from "../../ui/icons";
-import { Chip, Count, LarkAvatar } from "../../views/inbox/InboxParts";
-import { LarkThread } from "../../views/inbox/LarkThread";
-import { AgentAvatar } from "../../views/agents/AgentAvatar";
-import { QuotaBattery, QuotaRing } from "../../views/agents/AgentQuota";
-import { AgentConversation } from "../../views/agents/AgentsView";
-import { ChatView } from "../../views/chat/ChatView";
-import { useMessagesHome } from "./home";
+import { ShellSwitch } from "../ShellSwitch";
+import { Chip, Count, LarkAvatar } from "../inbox/InboxParts";
+import { LarkThread } from "../inbox/LarkThread";
+import { AgentAvatar } from "../agents/AgentAvatar";
+import { QuotaBattery, QuotaRing } from "../agents/AgentQuota";
+import { AgentConversation } from "../agents/AgentsView";
+import { ChatView } from "../chat/ChatView";
+import { useMessagesHome } from "../../lib/messages-home";
 import {
   arrangeConversations, conversationPreview, larkChatsFor, unreadBadge, useLarkChats, type LarkChatsStore, type LarkConversation,
-} from "./lark-chats";
+} from "./legacy-lark-chats";
 import {
   agentKey, agentPreview, arrangeFeed, codingKey, codingSessionKey, eligibleCodingSessions, messagesTarget,
   messagingKey, sourceFilter, sourceFilterId, type FeedFilter, type FeedItem, type MessagingSourceSlice,
 } from "./mixed-feed";
-import { useDisabledMessagingSources, useMessagesCodingMix, useMessagesMix } from "./mix";
+import { useDisabledMessagingSources, useMessagesCodingMix, useMessagesMix } from "../../lib/messages-prefs";
 
 const SETTINGS = "/settings?tab=messaging";
 
 const MessagingThread = lazyPage(() => import("./MessagingThread").then((m) => m.MessagingThread), { listed: false });
 
 /** The page's address in the app: the list, or a legacy Lark chat. */
-export const messagesRoute = (id?: string): Route => ({ name: "module", module: "lark", base: "messages", path: id ? [id] : [] });
+export const messagesRoute = (id?: string): Route => ({ name: "messages", path: id ? [id] : [] });
 /** A generic `contributes.messaging` conversation opened in-tab: `/messages/source/<sourceId>/<conversationId>`. */
-export const sourceMessagesRoute = (sourceId: string, id: string): Route => ({ name: "module", module: "lark", base: "messages", path: ["source", sourceId, id] });
+export const sourceMessagesRoute = (sourceId: string, id: string): Route => ({ name: "messages", path: ["source", sourceId, id] });
 /** A personal Agent opened on the page: `/messages/agent/<sessionId>`. */
-export const agentMessagesRoute = (id: string): Route => ({ name: "module", module: "lark", base: "messages", path: ["agent", id] });
+export const agentMessagesRoute = (id: string): Route => ({ name: "messages", path: ["agent", id] });
 /** A coding Agent opened on the page: `/messages/coding/<mid>/<sid>`. */
-export const codingMessagesRoute = (mid: string, sid: string): Route => ({ name: "module", module: "lark", base: "messages", path: ["coding", mid, sid] });
+export const codingMessagesRoute = (mid: string, sid: string): Route => ({ name: "messages", path: ["coding", mid, sid] });
 
 const itemRoute = (x: FeedItem): Route => (
   x.kind === "messaging" ? sourceMessagesRoute(x.source.id, x.conversation.id)
@@ -75,8 +77,8 @@ const itemRoute = (x: FeedItem): Route => (
         : messagesRoute(x.chat.id)
 );
 
-/** The module's page: `/messages`, `/messages/<chatId>`, `/messages/source/<sourceId>/<id>`, `/messages/agent/<id>`, `/messages/coding/<mid>/<sid>`. */
-export function MessagesPage({ path, onToggleSidebar }: ModulePageProps) {
+/** First-class Messages page: `/messages`, `/messages/<chatId>`, `/messages/source/<sourceId>/<id>`, `/messages/agent/<id>`, `/messages/coding/<mid>/<sid>`. */
+export function MessagesPage({ path, onToggleSidebar }: { path: readonly string[]; onToggleSidebar?: () => void }) {
   const target = messagesTarget(path);
   return (
     <Messages
@@ -122,9 +124,9 @@ function useMultiSourceStates(stores: readonly SourceConversationsStore[]): Sour
 function messagingPreview(c: Pick<MessagingConversation, "preview" | "preview_sender" | "preview_mine" | "kind">): string {
   const text = c.preview?.trim() ?? "";
   if (!text) return "";
-  if (c.preview_mine) return t("lark-chats.preview_mine", { text });
+  if (c.preview_mine) return t("messages-chats.preview_mine", { text });
   if ((c.kind === "group" || c.kind === "topic_group") && c.preview_sender) {
-    return t("lark-chats.preview_sender", { sender: c.preview_sender, text });
+    return t("messages-chats.preview_sender", { sender: c.preview_sender, text });
   }
   return text;
 }
@@ -161,8 +163,9 @@ export function Messages({ id: larkId, sourceTarget, agent, coding, onToggleSide
   );
   const sourceStates = useMultiSourceStates(sourceStores);
 
-  // Legacy `/api/v1/lark` fallback when the hub exposes no `/api/v1/messaging` sources and has `lark`.
-  const useLegacyLark = discovered.sources.length === 0 && lark;
+  // Legacy `/api/v1/lark` fallback when the hub exposes no `/api/v1/messaging` sources and the optional Lark module is available.
+  const larkModuleAvailable = hubServes(moduleFeature("lark")) && !moduleSwitchedOff("lark");
+  const useLegacyLark = discovered.sources.length === 0 && lark && larkModuleAvailable;
 
   const accounts = useLarkAccounts();
   const larkChats = larkChatsFor(accounts.request);
@@ -290,12 +293,12 @@ export function Messages({ id: larkId, sourceTarget, agent, coding, onToggleSide
   }, [accounts.request, accounts.accounts.length, id]);
 
   const title = coding
-    ? (codingSession ? sessionTitle(codingSession) : t("lark-messages.kind_coding"))
+    ? (codingSession ? sessionTitle(codingSession) : t("messages.kind_coding"))
     : agent
       ? agentSession?.title || t("lib-format.untitled_session")
       : sourceTarget
-        ? openedSourceConv?.name || openedSourceStore?.state.source.name || t("lark-messages.title")
-        : chat?.name || t("lark-messages.lark_chat");
+        ? openedSourceConv?.name || openedSourceStore?.state.source.name || t("messages.title")
+        : chat?.name || t("messages.lark_chat");
   const selectedKey = coding
     ? codingKey(coding.mid, coding.sid)
     : agent
@@ -311,14 +314,14 @@ export function Messages({ id: larkId, sourceTarget, agent, coding, onToggleSide
     return (
       <div className="flex h-full flex-col">
         <header className="flex h-14 shrink-0 items-center gap-2 border-b border-line px-3 sm:px-4">
-          <IconButton icon="sidebar" label={t("lark-messages.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />
-          <h1 className="min-w-0 flex-1 truncate text-[14px] font-semibold text-ink">{t("lark-messages.title")}</h1>
+          <IconButton icon="sidebar" label={t("messages.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />
+          <h1 className="min-w-0 flex-1 truncate text-card-title font-semibold text-ink">{t("messages.title")}</h1>
         </header>
         <div className="flex flex-1 flex-col items-center justify-center gap-2 p-6 text-center">
           <span className="flex size-10 items-center justify-center rounded-full bg-field text-ink-3"><Icon name="chat" size={18} /></span>
-          <p className="text-[13.5px] font-medium text-ink">{t("lark-messages.off_title")}</p>
-          <p className="max-w-[340px] text-tree-row text-ink-3">{t("lark-messages.off_hint")}</p>
-          <Button tone="secondary" icon="gear" className="mt-2" onClick={() => navigate(SETTINGS)}>{t("lark-messages.goto_messages_settings")}</Button>
+          <p className="text-meta font-medium text-ink">{t("messages.off_title")}</p>
+          <p className="max-w-[340px] text-tree-row text-ink-3">{t("messages.off_hint")}</p>
+          <Button tone="secondary" icon="gear" className="mt-2" onClick={() => navigate(SETTINGS)}>{t("messages.goto_messages_settings")}</Button>
         </div>
       </div>
     );
@@ -327,28 +330,33 @@ export function Messages({ id: larkId, sourceTarget, agent, coding, onToggleSide
   return (
     <div className="@container flex h-full flex-col">
       <header className="flex h-14 shrink-0 items-center gap-2 border-b border-line px-3 sm:px-4">
-        <IconButton icon="sidebar" label={t("lark-messages.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />
-        {open && <IconButton icon="chevronLeft" label={t("lark-messages.back")} onClick={() => navigate(messagesRoute())} className="@4xl:hidden" />}
-        <h1 className="min-w-0 flex-1 truncate text-[14px] font-semibold text-ink">
-          {open ? <><span className="@4xl:hidden">{title}</span><span className="hidden @4xl:inline">{t("lark-messages.title")}</span></> : t("lark-messages.title")}
+        <IconButton icon="sidebar" label={t("messages.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />
+        {open && <IconButton icon="chevronLeft" label={t("messages.back")} onClick={() => navigate(messagesRoute())} className="@4xl:hidden" />}
+        {!open && (
+          <div className="flex min-w-0 flex-1 justify-center lg:hidden">
+            <ShellSwitch page="messages" />
+          </div>
+        )}
+        <h1 className={cx("min-w-0 flex-1 truncate text-card-title font-semibold text-ink", !open && "hidden lg:block")}>
+          {open ? <><span className="@4xl:hidden">{title}</span><span className="hidden @4xl:inline">{t("messages.title")}</span></> : t("messages.title")}
         </h1>
         {anyLoading && <Spinner />}
-        {id && <IconButton icon="pin" label={t("lark-messages.pin_messages")} onClick={() => setPins(true)} />}
+        {id && <IconButton icon="pin" label={t("messages.pin_messages")} onClick={() => setPins(true)} />}
         {agent && (
-          <IconButton icon="pin" label={agentPinned ? t("lark-messages.unpin_agent") : t("lark-messages.pin_agent")} onClick={() => updateAgentPrefs((x) => togglePin(x, agent))}
+          <IconButton icon="pin" label={agentPinned ? t("messages.unpin_agent") : t("messages.pin_agent")} onClick={() => updateAgentPrefs((x) => togglePin(x, agent))}
             className={agentPinned ? "text-accent" : undefined} />
         )}
         {coding && codingSession && (
           <IconButton
             icon="pin"
-            label={codingPinned ? t("lark-messages.unpin_agent") : t("lark-messages.pin_agent")}
+            label={codingPinned ? t("messages.unpin_agent") : t("messages.pin_agent")}
             onClick={() => void flipPin(codingSession)}
             className={codingPinned ? "text-accent" : undefined}
           />
         )}
         <IconButton
           icon="retry"
-          label={t("lark-messages.refresh")}
+          label={t("messages.refresh")}
           onClick={() => {
             if (useLegacyLark) void larkChats.refresh();
             sourceStores.forEach((st) => void st.refresh());
@@ -357,10 +365,10 @@ export function Messages({ id: larkId, sourceTarget, agent, coding, onToggleSide
           }}
           disabled={useLegacyLark ? s.loading : sourceStates.some((st) => st.loading)}
         />
-        <IconButton icon="gear" label={t("lark-messages.messages_settings")} onClick={() => navigate(SETTINGS)} />
+        <IconButton icon="gear" label={t("messages.messages_settings")} onClick={() => navigate(SETTINGS)} />
       </header>
       <div className="flex min-h-0 flex-1">
-        <section aria-label={t("lark-messages.chat_list")} className={cx("min-h-0 w-full flex-col @4xl:flex @4xl:w-[380px] @4xl:shrink-0 @4xl:border-r @4xl:border-line", open ? "hidden" : "flex")}>
+        <section aria-label={t("messages.chat_list")} className={cx("min-h-0 w-full flex-col @4xl:flex @4xl:w-[380px] @4xl:shrink-0 @4xl:border-r @4xl:border-line", open ? "hidden" : "flex")}>
           <ChatList
             selected={selectedKey}
             useLegacyLark={useLegacyLark}
@@ -378,7 +386,7 @@ export function Messages({ id: larkId, sourceTarget, agent, coding, onToggleSide
             machines={storeMachines}
           />
         </section>
-        <section aria-label={t("lark-messages.chat")} className={cx("min-h-0 min-w-0 flex-1 flex-col @4xl:flex", open ? "flex" : "hidden")}>
+        <section aria-label={t("messages.chat")} className={cx("min-h-0 min-w-0 flex-1 flex-col @4xl:flex", open ? "flex" : "hidden")}>
           {coding ? (
             <div className="flex h-full min-h-0 flex-col">
               <CodingAgentHeader session={codingSession} machines={storeMachines} />
@@ -401,7 +409,7 @@ export function Messages({ id: larkId, sourceTarget, agent, coding, onToggleSide
                 account={openedSourceStore.state.account}
               />
               <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-                <Suspense fallback={<div className="p-5"><Loading label={t("lark-messages.loading_source", { name: openedSourceStore.state.source.name })} /></div>}>
+                <Suspense fallback={<div className="p-5"><Loading label={t("messages.loading_source", { name: openedSourceStore.state.source.name })} /></div>}>
                   <MessagingThread
                     key={`${sourceTarget.sourceId}:${sourceTarget.id}:${openedSourceStore.state.account ?? ""}`}
                     provider={openedSourceStore.sourceProvider}
@@ -416,7 +424,7 @@ export function Messages({ id: larkId, sourceTarget, agent, coding, onToggleSide
               <ChatHeader chat={chat} accountName={accounts.selectedName} account={accounts.selected} />
               <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
                 {landing ? (
-                  <LarkThread key={entryKey} chat={{ feed: id, title: chat?.name || t("lark-messages.lark_chat"), topic: chat?.is_topic, account: accounts.request,
+                  <LarkThread key={entryKey} chat={{ feed: id, title: chat?.name || t("messages.lark_chat"), topic: chat?.is_topic, account: accounts.request,
                     group: chat?.is_group, ...landing }} pinsOpen={pins} onPinsOpen={setPins} />
                 ) : <div className="p-5"><Loading label={t("inbox-larkthread.loading")} /></div>}
               </div>
@@ -424,8 +432,8 @@ export function Messages({ id: larkId, sourceTarget, agent, coding, onToggleSide
           ) : (
             <div className="flex h-full flex-col items-center justify-center gap-2 p-6 text-center">
               <span className="flex size-10 items-center justify-center rounded-full bg-field text-ink-3"><Icon name="chat" size={18} /></span>
-              <p className="text-[13.5px] font-medium text-ink">{t("lark-messages.pick_title")}</p>
-              <p className="text-tree-row text-ink-3">{t("lark-messages.pick_hint")}</p>
+              <p className="text-meta font-medium text-ink">{t("messages.pick_title")}</p>
+              <p className="text-tree-row text-ink-3">{t("messages.pick_hint")}</p>
             </div>
           )}
         </section>
@@ -462,13 +470,13 @@ function SourceChatHeader({ source, conversation, account }: {
 }) {
   const caps = resolveMessagingCapabilities(source);
   const kindLabel = conversation?.kind === "topic_group"
-    ? t("lark-messages.kind_topic")
+    ? t("messages.kind_topic")
     : conversation?.kind === "group"
-      ? t("lark-messages.kind_group")
+      ? t("messages.kind_group")
       : conversation?.kind === "bot"
-        ? t("lark-messages.kind_bot")
-        : t("lark-messages.kind_dm");
-  const subtitle = [source.name, conversation ? kindLabel : undefined, caps.isReadOnly ? t("lark-messages.read_only_badge") : undefined]
+        ? t("messages.kind_bot")
+        : t("messages.kind_dm");
+  const subtitle = [source.name, conversation ? kindLabel : undefined, caps.isReadOnly ? t("messages.read_only_badge") : undefined]
     .filter(Boolean)
     .join(" · ");
   return (
@@ -488,8 +496,8 @@ function ChatHeader({ chat, accountName, account }: { chat?: LarkConversation; a
     <div className="hidden shrink-0 items-center gap-3 border-b border-line px-4 py-2.5 @4xl:flex sm:px-6">
       <LarkAvatar name={chat.name} size={28} avatarURL={chat.avatar_url} avatar={chat.avatar} account={account} />
       <div className="min-w-0 flex-1">
-        <p className="truncate text-[13.5px] font-semibold text-ink">{chat.name}</p>
-        <p className="truncate text-submeta text-ink-3">{[chat.is_topic ? t("lark-messages.kind_topic") : chat.is_group ? t("lark-messages.kind_group") : t("lark-messages.kind_dm"), accountName].filter(Boolean).join(" · ")}</p>
+        <p className="truncate text-meta font-semibold text-ink">{chat.name}</p>
+        <p className="truncate text-submeta text-ink-3">{[chat.is_topic ? t("messages.kind_topic") : chat.is_group ? t("messages.kind_group") : t("messages.kind_dm"), accountName].filter(Boolean).join(" · ")}</p>
       </div>
     </div>
   );
@@ -501,8 +509,8 @@ function AgentHeader({ session }: { session?: AgentSession }) {
     <div className="hidden shrink-0 items-center gap-3 border-b border-line px-4 py-2.5 @4xl:flex sm:px-6">
       <QuotaRing quota={session.quota} size={28}><AgentAvatar s={session} size={28} /></QuotaRing>
       <div className="min-w-0 flex-1">
-        <p className="flex min-w-0 items-center gap-2"><span className="truncate text-[13.5px] font-semibold text-ink">{session.title || t("lib-format.untitled_session")}</span><QuotaBattery quota={session.quota} /></p>
-        <p className="truncate text-submeta text-ink-3">{[t("lark-messages.kind_agent"), providerLabel(session.provider)].join(" · ")}</p>
+        <p className="flex min-w-0 items-center gap-2"><span className="truncate text-meta font-semibold text-ink">{session.title || t("lib-format.untitled_session")}</span><QuotaBattery quota={session.quota} /></p>
+        <p className="truncate text-submeta text-ink-3">{[t("messages.kind_agent"), providerLabel(session.provider)].join(" · ")}</p>
       </div>
     </div>
   );
@@ -517,8 +525,8 @@ function CodingAgentHeader({ session, machines }: { session?: Session; machines:
     <div className="hidden shrink-0 items-center gap-3 border-b border-line px-4 py-2.5 @4xl:flex sm:px-6">
       <CodingAgentAvatar session={session} size={28} ring="page" machine={machine} />
       <div className="min-w-0 flex-1">
-        <p className="truncate text-[13.5px] font-semibold text-ink">{sessionTitle(session)}</p>
-        <p className="truncate text-submeta text-ink-3">{[t("lark-messages.kind_coding"), engine?.name, machineLabel].filter(Boolean).join(" · ")}</p>
+        <p className="truncate text-meta font-semibold text-ink">{sessionTitle(session)}</p>
+        <p className="truncate text-submeta text-ink-3">{[t("messages.kind_coding"), engine?.name, machineLabel].filter(Boolean).join(" · ")}</p>
       </div>
     </div>
   );
@@ -586,10 +594,10 @@ function ChatList({
   const filterLabel = (f: FeedFilter) => {
     const sid = sourceFilterId(f);
     if (sid) return sourceNames.get(sid) ?? sid;
-    if (f === "lark") return t("lark-messages.filter_lark");
-    if (f === "agents") return t("lark-messages.filter_agents");
-    if (f === "coding") return t("lark-messages.filter_coding");
-    return t("lark-messages.filter_all");
+    if (f === "lark") return t("messages.filter_lark");
+    if (f === "agents") return t("messages.filter_agents");
+    if (f === "coding") return t("messages.filter_coding");
+    return t("messages.filter_all");
   };
 
   const { pinned: larkPinned, rest } = useLegacyLark ? arrangeConversations(s.pinned, s.rows) : { pinned: [], rest: [] };
@@ -674,23 +682,23 @@ function ChatList({
       <div className="mx-auto max-w-[760px] px-3 pt-3 pb-16 sm:px-4">
         <label className="flex h-8 items-center gap-2 rounded-control bg-surface px-2.5 shadow-btn focus-within:shadow-[inset_0_0_0_1px_var(--accent)]">
           <Icon name="search" size={13} stroke={2} className="shrink-0 text-ink-3" />
-          <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder={t("lark-messages.search_placeholder")} aria-label={t("lark-messages.search_label")} className="min-w-0 flex-1 bg-transparent text-tree-row text-ink outline-none placeholder:text-ink-3" />
-          {query && <IconButton icon="x" label={t("lark-messages.clear")} size={20} iconSize={11} onClick={() => setQuery("")} />}
+          <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder={t("messages.search_placeholder")} aria-label={t("messages.search_label")} className="min-w-0 flex-1 bg-transparent text-tree-row text-ink outline-none placeholder:text-ink-3" />
+          {query && <IconButton icon="x" label={t("messages.clear")} size={20} iconSize={11} onClick={() => setQuery("")} />}
         </label>
 
         {filters.length > 0 && (
-          <div role="group" aria-label={t("lark-messages.filter_label")} className="mt-2.5 flex flex-wrap gap-1.5 pb-0.5">
+          <div role="group" aria-label={t("messages.filter_label")} className="mt-2.5 flex flex-wrap gap-1.5 pb-0.5">
             {filters.map((f) => <Chip key={f} on={f === filter} onClick={() => setFilter(f)}>{filterLabel(f)}</Chip>)}
           </div>
         )}
 
         {showLark && accounts.accounts.length > 1 && (
-          <div role="group" aria-label={t("lark-messages.accounts")} className="mt-2.5 flex gap-1.5 overflow-x-auto pb-0.5">
+          <div role="group" aria-label={t("messages.accounts")} className="mt-2.5 flex gap-1.5 overflow-x-auto pb-0.5">
             {accounts.accounts.map((a) => (
               <Chip key={a.id} on={a.id === accounts.selected} onClick={() => larkAccounts.select(a.id)} title={a.tenant}>
                 <span className="inline-flex items-center gap-1.5">
                   {accountTitle(a)}
-                  {a.unread > 0 && <span className="text-[11px] tabular-nums opacity-70">{a.unread > 99 ? "99+" : a.unread}</span>}
+                  {a.unread > 0 && <span className="text-submeta tabular-nums opacity-70">{a.unread > 99 ? "99+" : a.unread}</span>}
                 </span>
               </Chip>
             ))}
@@ -715,9 +723,9 @@ function ChatList({
             <Icon name="info" size={14} className="mt-0.5 shrink-0 text-orange" />
             <p className="min-w-0 flex-1 text-tree-row leading-relaxed text-ink-2">{s.problem.text}</p>
             {s.problem.kind === "other" ? (
-              <Button tone="secondary" icon="retry" busy={s.loading} onClick={() => void larkChats.refresh()}>{t("lark-messages.retry")}</Button>
+              <Button tone="secondary" icon="retry" busy={s.loading} onClick={() => void larkChats.refresh()}>{t("messages.retry")}</Button>
             ) : (
-              <Button tone="secondary" icon="gear" onClick={() => navigate(SETTINGS)}>{t("lark-messages.messages_settings")}</Button>
+              <Button tone="secondary" icon="gear" onClick={() => navigate(SETTINGS)}>{t("messages.messages_settings")}</Button>
             )}
           </div>
         )}
@@ -733,7 +741,7 @@ function ChatList({
               </p>
               {store && (
                 <Button tone="secondary" icon="retry" busy={st.loading} onClick={() => void store.refresh()}>
-                  {t("lark-messages.retry")}
+                  {t("messages.retry")}
                 </Button>
               )}
             </div>
@@ -741,7 +749,7 @@ function ChatList({
         })}
 
         {((showLark && !s.loaded && !s.rows.length) || anySourceInitialLoading) && (
-          <div className="mt-6 px-1"><Loading label={t("lark-messages.loading")} /></div>
+          <div className="mt-6 px-1"><Loading label={t("messages.loading")} /></div>
         )}
 
         {!query && feed.pinned.length > 0 && (
@@ -751,15 +759,15 @@ function ChatList({
         {allLoaded && !shown.length && !(showLark && s.problem) && anySourceProblem.length === 0 && (
           <div className="mt-10 flex flex-col items-center gap-2 text-center">
             <span className="flex size-10 items-center justify-center rounded-full bg-field text-ink-3"><Icon name={query ? "search" : "chat"} size={17} /></span>
-            <p className="text-[13.5px] font-medium text-ink">
-              {query ? t("lark-messages.empty_no_match") : hasAnyStream ? t("lark-messages.empty_none") : t("lark-messages.empty_no_sources_title")}
+            <p className="text-meta font-medium text-ink">
+              {query ? t("messages.empty_no_match") : hasAnyStream ? t("messages.empty_none") : t("messages.empty_no_sources_title")}
             </p>
             <p className="max-w-[320px] text-tree-row text-ink-3">
-              {query ? t("lark-messages.empty_no_match_hint") : hasAnyStream ? t("lark-messages.empty_none_hint") : t("lark-messages.empty_no_sources_hint")}
+              {query ? t("messages.empty_no_match_hint") : hasAnyStream ? t("messages.empty_none_hint") : t("messages.empty_no_sources_hint")}
             </p>
             {!query && !hasAnyStream && (
               <Button tone="secondary" icon="gear" className="mt-2" onClick={() => navigate(SETTINGS)}>
-                {t("lark-messages.goto_messages_settings")}
+                {t("messages.goto_messages_settings")}
               </Button>
             )}
           </div>
@@ -799,7 +807,7 @@ function ChatList({
         {!query && showLark && s.moreProblem && (
           <div className="mt-3 flex items-center gap-3 px-1">
             <p className="min-w-0 flex-1 truncate text-label text-red">{s.moreProblem}</p>
-            <Button tone="secondary" icon="retry" onClick={() => void larkChats.more()}>{t("lark-messages.retry")}</Button>
+            <Button tone="secondary" icon="retry" onClick={() => void larkChats.more()}>{t("messages.retry")}</Button>
           </div>
         )}
         {!query && anySourceMoreProblem && (
@@ -810,7 +818,7 @@ function ChatList({
               icon="retry"
               onClick={() => void sourceStores.find((x) => x.state.source.id === anySourceMoreProblem.source.id)?.more()}
             >
-              {t("lark-messages.retry")}
+              {t("messages.retry")}
             </Button>
           </div>
         )}
@@ -831,8 +839,8 @@ function PinnedShelf({ items, selected, account, mutes, machineMap }: {
   machineMap: ReadonlyMap<string, Machine>;
 }) {
   return (
-    <section aria-label={t("lark-messages.pinned_label")} className="mt-3">
-      <p className="px-1 pb-1.5 text-label font-medium text-ink-3">{t("lark-messages.pinned")} <span className="text-submeta tabular-nums">{items.length}</span></p>
+    <section aria-label={t("messages.pinned_label")} className="mt-3">
+      <p className="px-1 pb-1.5 text-label font-medium text-ink-3">{t("messages.pinned")} <span className="text-submeta tabular-nums">{items.length}</span></p>
       <div className="flex gap-1 overflow-x-auto pb-1">
         {items.map((x) => {
           const to = itemRoute(x);
@@ -953,7 +961,7 @@ const MessagingRow = memo(function MessagingRow({
         </span>
         <span className="mt-0.5 flex items-center gap-2">
           <span className="min-w-0 flex-1 truncate text-tree-row text-ink-2">
-            {c.mentioned && <span className="mr-1 font-medium text-attention">{t("lark-messages.at_me")}</span>}
+            {c.mentioned && <span className="mr-1 font-medium text-attention">{t("messages.at_me")}</span>}
             {preview}
           </span>
           {b.count ? <Count n={b.count} accent={!b.muted} /> : b.dot ? <span className={cx("size-2 shrink-0 rounded-full", b.muted ? "bg-ink-3" : "bg-accent")} /> : null}
@@ -1007,7 +1015,7 @@ const CodingAgentRow = memo(function CodingAgentRow({ s, selected, time, mutes, 
       />
       <span className="min-w-0 flex-1">
         <span className="flex min-w-0 items-center gap-1.5">
-          <span className={cx("truncate text-[13.5px]", (pending > 0 || act === "unread" || act === "needs_you") && !muted ? "font-semibold text-ink" : "font-medium text-ink")}>{title}</span>
+          <span className={cx("truncate text-meta", (pending > 0 || act === "unread" || act === "needs_you") && !muted ? "font-semibold text-ink" : "font-medium text-ink")}>{title}</span>
           {badgeText && (
             <span className="shrink-0 rounded-full bg-field px-1.5 text-submeta leading-[16px] font-medium whitespace-nowrap text-ink-3">{badgeText}</span>
           )}
@@ -1022,7 +1030,7 @@ const CodingAgentRow = memo(function CodingAgentRow({ s, selected, time, mutes, 
                 {line.lead}
               </span>
             )}
-            {preview || t("lark-messages.kind_coding")}
+            {preview || t("messages.kind_coding")}
           </span>
           {pending > 0 ? <Count n={pending} accent={!muted} /> : unreadDot ? <span className="size-2 shrink-0 rounded-full bg-accent" /> : null}
         </span>
@@ -1033,7 +1041,7 @@ const CodingAgentRow = memo(function CodingAgentRow({ s, selected, time, mutes, 
 
 const AgentRow = memo(function AgentRow({ s, selected, time }: { s: AgentSession; selected: boolean; time: string }) {
   const to = agentMessagesRoute(s.id);
-  const preview = agentPreview(s, (text) => t("lark-chats.preview_mine", { text }));
+  const preview = agentPreview(s, (text) => t("messages-chats.preview_mine", { text }));
   const unread = s.unreadCount > 0;
   return (
     <a
@@ -1046,14 +1054,14 @@ const AgentRow = memo(function AgentRow({ s, selected, time }: { s: AgentSession
       <QuotaRing quota={s.quota} size={40}><AgentAvatar s={s} size={40} /></QuotaRing>
       <span className="min-w-0 flex-1">
         <span className="flex min-w-0 items-center gap-1.5">
-          <span className={cx("truncate text-[13.5px]", unread ? "font-semibold text-ink" : "font-medium text-ink")}>{s.title || t("lib-format.untitled_session")}</span>
+          <span className={cx("truncate text-meta", unread ? "font-semibold text-ink" : "font-medium text-ink")}>{s.title || t("lib-format.untitled_session")}</span>
           <span className="shrink-0 rounded-full bg-field px-1.5 text-submeta leading-[16px] font-medium whitespace-nowrap text-ink-3">{providerLabel(s.provider)}</span>
           <QuotaBattery quota={s.quota} />
           <span className="flex-1" />
           <span className="shrink-0 text-submeta text-ink-3 tabular-nums">{time}</span>
         </span>
         <span className="mt-0.5 flex items-center gap-2">
-          <span className="min-w-0 flex-1 truncate text-tree-row text-ink-2">{preview || t("lark-messages.kind_agent")}</span>
+          <span className="min-w-0 flex-1 truncate text-tree-row text-ink-2">{preview || t("messages.kind_agent")}</span>
           {unread && <Count n={s.unreadCount} accent />}
         </span>
       </span>
@@ -1084,7 +1092,7 @@ const ChatRow = memo(function ChatRow({ c, selected, time, account }: { c: LarkC
         </span>
         <span className="mt-0.5 flex items-center gap-2">
           <span className="min-w-0 flex-1 truncate text-tree-row text-ink-2">
-            {c.at_me && <span className="mr-1 font-medium text-attention">{c.at_all ? t("lark-messages.at_all") : t("lark-messages.at_me")}</span>}
+            {c.at_me && <span className="mr-1 font-medium text-attention">{c.at_all ? t("messages.at_all") : t("messages.at_me")}</span>}
             {preview}
           </span>
           {b.count ? <Count n={b.count} accent={!b.muted} /> : b.dot ? <span className={cx("size-2 shrink-0 rounded-full", b.muted ? "bg-ink-3" : "bg-accent")} /> : null}

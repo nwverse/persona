@@ -135,8 +135,8 @@ struct ShellSwitch<ChatMenu: View, WorkMenu: View>: View {
                 // the chosen Agents' name.
                 if !tabBar { WaitingBadge() }
             }
-            if LarkHomePreference.shared.shows {
-                button(String(localized: "Messages [Quote Views 4da199]"), .feishu, id: "shell-feishu")
+            if MessagesPreference.shared.shows {
+                button(String(localized: "Messages [Quote Views 4da199]"), .messages, id: "shell-feishu")
             }
         }
         .background(alignment: .leading) {
@@ -198,7 +198,7 @@ struct ShellSwitch<ChatMenu: View, WorkMenu: View>: View {
 
     /// The page's symbol on the rail, matching its shared tab.
     private static func symbol(_ value: AppTab) -> String {
-        if value == .feishu { return Theme.Icon.feishuChats }
+        if value == .messages { return Theme.Icon.messages }
         return value == .chats ? Theme.Icon.agents : Theme.Icon.ai
     }
 
@@ -409,7 +409,7 @@ private struct PagerPill: View {
 private struct WaitingBadge: View {
     @Environment(AppModel.self) private var model
     private var offset: CGSize {
-        if LarkHomePreference.shared.shows { return CGSize(width: -Theme.Space.s, height: -Theme.Space.l) }
+        if MessagesPreference.shared.shows { return CGSize(width: -Theme.Space.s, height: -Theme.Space.l) }
         return CGSize(width: Theme.Space.s, height: -Theme.Space.sm)
     }
 

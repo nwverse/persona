@@ -230,4 +230,27 @@ struct MessagesDecoupleTests {
         let teamUser = try await apiTeam.messagingUser("team_chat")
         #expect(teamUser == "user-team")
     }
+
+    @Test("AppTab.messages acts as first-class tab while preserving legacy .feishu alias and persisted rawValue")
+    func firstClassMessagesTabAndShellRouting() {
+        #expect(AppTab.messages == .feishu)
+        #expect(AppTab(rawValue: "feishu") == .messages)
+
+        let model = AppModel()
+        model.selectedTab = .messages
+        let shell = ShellState(page: ShellState.index(for: .messages), pageCount: 3)
+        shell.attach(to: model)
+        defer { shell.detach(from: model) }
+        #expect(shell.page == 2)
+        #expect(shell.messagesBuilt)
+        shell.messagesAtRoot = false
+        #expect(!shell.atRoot)
+        #expect(ShellState.tab(for: 2) == .messages)
+
+        let pad = PadRouter(unified: true)
+        pad.attach(to: model)
+        defer { pad.detach(from: model) }
+        model.selectedTab = .messages
+        #expect(pad.request?.page == .messages)
+    }
 }

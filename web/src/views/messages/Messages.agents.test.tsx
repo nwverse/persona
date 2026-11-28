@@ -7,7 +7,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentSession } from "../../lib/agents";
 import type { Session } from "../../lib/types";
-import type { LarkConversation } from "./lark-chats";
+import type { LarkConversation } from "./legacy-lark-chats";
 
 vi.mock("../../lib/store", async (original) => ({ ...(await original<typeof import("../../lib/store")>()), useLarkOn: () => true }));
 vi.mock("../../views/chat/ChatView", () => ({
@@ -43,11 +43,11 @@ const reads: string[] = [];
 /** A fresh module graph per test: the chat list and the Agents' list are the tab's own stores. */
 const load = async () => {
   vi.resetModules();
-  (await import("./home")).setLarkHome(true);
+  (await import("../../lib/messages-home")).setMessagesHome(true);
   return {
     ...(await import("./Messages")),
-    ...(await import("./LarkHomeSwitch")),
-    ...(await import("./mix")),
+    ...(await import("../../modules/lark/LarkHomeSwitch")),
+    ...(await import("../../lib/messages-prefs")),
     ...(await import("../../views/settings/MessagesSettings")),
     ...(await import("../../lib/agents")),
     ...(await import("../../ui/CodingAgentAvatar")),
@@ -115,7 +115,7 @@ describe("personal Agents on the Messages page", () => {
     expect(a7.textContent).toContain("3");
     expect(a7.querySelector("img")?.getAttribute("src")).toContain("/agents/sessions/example%3Aa7/avatar?v=v1");
     expect(a7.getAttribute("href")).toBe("/messages/agent/example%3Aa7");
-    expect(host.querySelector('[data-chat="agent:example:a3"]')!.textContent).toContain(m.i18n.t("lark-chats.preview_mine", { text: "Thanks" }));
+    expect(host.querySelector('[data-chat="agent:example:a3"]')!.textContent).toContain(m.i18n.t("messages-chats.preview_mine", { text: "Thanks" }));
     expect(host.querySelector('[data-chat="agent:example:a8"]')!.textContent).toContain("Muse");
   });
 
@@ -161,13 +161,13 @@ describe("personal Agents on the Messages page", () => {
     await act(async () => { await m.avatarParts.load(); });
     await flush();
     const chip = (label: string) => [...host.querySelectorAll("button")].find((b) => b.textContent === label)!;
-    await act(async () => chip(m.i18n.t("lark-messages.filter_agents")).click());
+    await act(async () => chip(m.i18n.t("messages.filter_agents")).click());
     expect(rowKeys()).toEqual(["agent:example:a8", "agent:example:a7", "agent:example:a3"]);
     expect(shelfKeys()).toEqual([]);
-    await act(async () => chip(m.i18n.t("lark-messages.filter_lark")).click());
+    await act(async () => chip(m.i18n.t("messages.filter_lark")).click());
     expect(rowKeys()).toEqual(["c9", "c5"]);
     expect(shelfKeys()).toEqual(["p1"]);
-    await act(async () => chip(m.i18n.t("lark-messages.filter_all")).click());
+    await act(async () => chip(m.i18n.t("messages.filter_all")).click());
     const input = host.querySelector("input")!;
     await act(async () => {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "draft");
@@ -183,7 +183,7 @@ describe("personal Agents on the Messages page", () => {
     await act(async () => { await m.avatarParts.load(); });
     await flush();
     expect(rowKeys()).toEqual(["c9", "c5"]);
-    expect(host.textContent).not.toContain(m.i18n.t("lark-messages.filter_agents"));
+    expect(host.textContent).not.toContain(m.i18n.t("messages.filter_agents"));
   });
 
   it("open on the page's right-hand side, marked in the list, with a pin in the title row", async () => {
@@ -198,7 +198,7 @@ describe("personal Agents on the Messages page", () => {
     // one title row: the page's own, none of the Agents page's
     expect(host.querySelectorAll("header")).toHaveLength(1);
     expect(host.querySelector("textarea")).not.toBeNull();
-    const pin = host.querySelector<HTMLButtonElement>(`button[aria-label="${m.i18n.t("lark-messages.pin_agent")}"]`)!;
+    const pin = host.querySelector<HTMLButtonElement>(`button[aria-label="${m.i18n.t("messages.pin_agent")}"]`)!;
     await act(async () => pin.click());
     await flush();
     expect(reads.filter((u) => u.includes("/agents/prefs")).length).toBeGreaterThan(0); // saved on the hub, shared with the other apps
@@ -242,7 +242,7 @@ describe("coding Agents on the Messages page (opt-in)", () => {
     await act(async () => { await m.avatarParts.load(); });
     await flush();
     expect(rowKeys()).not.toContain("coding:m1/s6");
-    expect(host.textContent).not.toContain(m.i18n.t("lark-messages.filter_coding"));
+    expect(host.textContent).not.toContain(m.i18n.t("messages.filter_coding"));
   });
 
   it("mixes active coding Agents with CodingAgentAvatar, filter chip, pins, search, and opens them in-tab", async () => {
@@ -281,7 +281,7 @@ describe("coding Agents on the Messages page (opt-in)", () => {
 
     // Top filter chip filters down to coding Agents alone.
     const chip = (label: string) => [...host.querySelectorAll("button")].find((b) => b.textContent === label)!;
-    await act(async () => chip(m.i18n.t("lark-messages.filter_coding")).click());
+    await act(async () => chip(m.i18n.t("messages.filter_coding")).click());
     expect(rowKeys()).toEqual(["coding:m1/s6", "coding:m1/s4"]);
     expect(shelfKeys()).toEqual(["coding:m1/s-pin"]);
 

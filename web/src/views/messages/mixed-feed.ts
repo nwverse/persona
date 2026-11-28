@@ -11,7 +11,7 @@ import { sessionPreview, sessionTitle } from "../../lib/format";
 import type { MessagingConversation, MessagingSource } from "../../lib/messaging-sources";
 import { agentKey as codingPinKey } from "../../lib/pins";
 import type { Session } from "../../lib/types";
-import { filterConversations, type LarkConversation } from "./lark-chats";
+import { filterConversations, type LarkConversation } from "./legacy-lark-chats";
 
 /** Which conversations the page lists: all, one messaging source (`source:<id>`), legacy lark, AI assistants, or coding Agents. */
 export type FeedFilter = "all" | "lark" | "agents" | "coding" | `source:${string}`;

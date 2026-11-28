@@ -627,11 +627,11 @@ struct LarkChatView: View {
             }
             if !messageComposer, encryptionDraft != nil {
                 #if os(iOS) || os(visionOS)
-                Button("Go to Messages to Edit Encrypted Draft") { model.selectedTab = .feishu }
+                Button("Go to Messages to Edit Encrypted Draft") { model.selectedTab = .messages }
                     .font(Theme.Font.label).lineLimit(1)
                     .padding(.horizontal, Theme.Space.page)
                 #else
-                if LarkHomePreference.shared.shows {
+                if MessagesPreference.shared.shows {
                     Button("Go to Messages to Edit Encrypted Draft") { MacShellState.shared.go(.messages, model) }
                         .font(Theme.Font.label).lineLimit(1)
                         .padding(.horizontal, Theme.Space.page)

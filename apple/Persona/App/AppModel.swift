@@ -6041,7 +6041,10 @@ final class AppModel {
 
 enum AppTab: String, Hashable {
     case assistant, chats, mail, settings
-    case feishu
+    /// First-class Messages surface; keeps persisted raw value `"feishu"` so existing devices restore seamlessly.
+    case messages = "feishu"
+    /// Backward-compatible alias for older callers and tests.
+    static let feishu: AppTab = .messages
 }
 
 struct Toast: Identifiable, Equatable {

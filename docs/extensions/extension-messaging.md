@@ -1,14 +1,20 @@
 # Extension point `messaging`: message sources (#2138)
 
-The App's **Messages** entry (conversation list, chat, sending, pinning, threads, reactions, read state…) is provided by extensions: the App has just one set of **generic native messaging components**,
-and the **data and actions** come from an extension that contributes `messaging`. The first source is Lark (the extension that connects to Lark); other IMs later (Telegram…) use the same protocol.
+**Messages** is a **first-class surface** in Persona alongside **Assistant** and **Inbox**. Enabled per device/browser from the independent **Settings › Messages** page (off by default to keep fresh installs uncluttered), it appears at peer navigation level alongside Assistant and Inbox on both Web (sidebar, collapsed rail, phone tab bar, narrow shell switch, ⌘K, Start page) and Apple clients (home switch / tab bar / Merged sidebar right beside Inbox), independent of any single connector or optional feature module.
+
+Messages aggregates three kinds of conversations in one chronological stream:
+1. Any enabled third-party or built-in extension that contributes `messaging` (`GET /api/v1/messaging`).
+2. Personal AI assistants (`/api/v1/agents/sessions`, on by default).
+3. Active coding Agents (opt-in, off by default).
+
+The App has one set of **generic native messaging components**, and the **data and actions** for each external messaging source come from extensions that contribute `messaging`.
 
 Why not a web page / shipped code: iOS enforces code signing at runtime (App Store, TestFlight and ad-hoc alike), so native code cannot be downloaded from an extension and run. Web / JavaScript can be shipped,
 but a heavily interactive UI like chat feels bad that way, and the extension code would run on the phone with access to the App's credentials, which conflicts with "extensions don't run code in the App" (`docs/extensions/extensions.md` ("Declarative UI")).
 So this follows the same idea as declarative UI: **the extension supplies only data and actions, and the App draws them with its own design system**; the "components" here are just message-level (conversations, messages, segments, composer modes).
 
 This document is the protocol spec; the data format is defined by `schema/extension/messaging.schema.json` (the types for all four clients are generated from it, see `schema/extension/README.md`). Type names here leave out the `Messaging` prefix that the schema and the generated types carry: `Outgoing` is `MessagingOutgoing`.
-The plan and phases are in #2138; the Lark implementation of this protocol lives in the repository of the extension that connects to Lark.
+The plan and phases are in #2138.
 
 ## 1. Overview
 
@@ -16,7 +22,7 @@ The plan and phases are in #2138; the Lark implementation of this protocol lives
 | --- | --- |
 | Extension | Contributes `messaging` in its manifest (one entry per source); implements the endpoints below on its HTTP side; sends `messaging.changed` when data changes; all vendor-specific handling (decoding, encryption / decryption, card conversion, display settings) stays in the extension |
 | hub | Lists sources; authenticates `/api/v1/messaging/{source}/…` and forwards it to the extension; checks the extension's answers against the schema and withholds non-conforming ones from the App; wraps writes in send receipts; pushes events to online Apps |
-| App | Shows the **Messages** entry when there is a source (name and icon come from the source); conversation list, chat, composer, outbox, drafts, cache, offline and notifications are all generic; the source's `capabilities` decide which actions are shown |
+| App | Renders **Messages** as a first-class surface alongside Assistant and Inbox when turned on in **Settings › Messages**, independent of any single connector; discovers all enabled sources from `GET /api/v1/messaging`, interleaves them with personal AI assistants and optional coding Agents, and gates write/read/pin/thread actions on each source's `capabilities` |
 
 **Not in this protocol**: settings pages use the existing declarative UI (`ui`'s `extension_page`, pointed to by the source's `settings_ui`); Inbox items stay with connectors (an item carries the conversation's location, see "9");
 assistant tools and knowledge-base archiving stay with connectors / `assistant`.
