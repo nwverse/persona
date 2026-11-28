@@ -2348,8 +2348,8 @@ clients' fallbacks are in [counts.md](counts.md); the hub's part is its "The hub
 | DELETE | `/api/v1/assistant/conversations/{id}/always/{hash}` | Full-access clients only: remove one grant, then reset the running assistant's permissions (stops its current response). Idempotent, including retrying the reset. `{"ok":true,"restart_required":false}`; `restart_required: true` means storage was revoked but the conversation must restart before cached rules are gone (old/offline node or unsupported runtime). Other conversations and grants remain unchanged |
 | GET | `/api/v1/assistant/conversations/{id}/categories` | Full-access clients only: `{"categories":[…],"floor":[…],"removed":[…]}`, the information categories the conversation carries, its track's (`floor`, never taken away) among them, and those the user took away. See `docs/assistant/health.md` ("Using information by scene") |
 | PUT | `/api/v1/assistant/conversations/{id}/categories` | Full-access clients only (403 for an extension's token or a scoped device): `{"add":[…],"remove":[…]}`; answers as GET. Unknown category 400; taking away one of the track's own 409 |
-| GET | `/api/v1/assistant/extension-trust` | Full-access clients only. Returns `items` with `extension`, `trust`, `categories`, and an opaque `revision` for each stored extension. `default_revision` is the baseline for any unlisted extension, whose effective trust is `third_party` with no grants. |
-| PUT | `/api/v1/assistant/extension-trust/{id}` | Full-access clients only. Replaces trust (`owner` or `third_party`) and `categories` as a whole and returns the saved item. Optional `expected_revision` checks the item or default revision from the same assistant. A mismatch returns 409 with `code: "extension_trust_moved"` and the latest item in `current`, including its revision. Presence of `default_revision` advertises support. Omitting `expected_revision` keeps the legacy unconditional replacement. |
+| GET | `/api/v1/assistant/extension-trust` | Full-access clients only: `{"items":[{"extension","trust","categories"}]}`, the extensions the user marked as their own (`owner`) or granted sensitive categories (`third_party`); an extension not listed is a third party's with no grant |
+| PUT | `/api/v1/assistant/extension-trust/{id}` | Full-access clients only (403 otherwise): `{"trust","categories":[…]}` (`trust` is `owner` or `third_party`), the granted categories replaced as a whole; answers the kept item |
 | GET | `/api/v1/assistant/tracks` | Full-access clients only: `{"tracks":[{"slug","kind","title","icon","description","default_categories","template","config","builtin","archived","revision"}]}`, every track the manager can use, the built-in health space and archived ones included; `config` is the track's effective kind config. See `docs/assistant/health.md` ("Tracks and kinds") |
 | POST | `/api/v1/assistant/tracks` | Full-access clients only (403 otherwise): `{"slug","kind","title","icon"?,"description"?,"default_categories"?,"template"?,"config_override"?}`; template and categories default to the kind's. 201 with the track; a bad slug, an unknown or disabled kind or an override a track may not set 400; a taken slug 409 |
 | PUT | `/api/v1/assistant/tracks/{slug}` | Full-access clients only: `{"revision", "title"?, "icon"?, "description"?, "default_categories"?, "template"?, "config_override"?, "archived"?}`, the fields given replaced; answers the track. A built-in track 403, unknown 404, a stale revision 409; `config_override.rhythms` cannot change after creation (400) |
@@ -2709,7 +2709,7 @@ exist on the selected manager. Use the IDs from its direction and to-do APIs.
 | PUT | `/api/v1/assistant/external-source-bindings/{id}` | Replaces the binding using the same body and returns it with the same ID. |
 | DELETE | `/api/v1/assistant/external-source-bindings/{id}` | Deletes the explicit binding and returns 204. |
 | GET | `/api/v1/assistant/external-source-bindings/lookup` | Takes `external_ref` and returns `{path,matches}`. Matches include all ancestors in most-specific-first order. |
-| GET | `/api/v1/assistant/external-source-bindings/summary` | Returns the read-only `{"bindings":[…]}` data-flow list with explicit connections and repository projections. Filter by `provider` and optionally by its `channel`. An empty `channel` selects that provider's default channel. Set `include_done=true` to include closed to-dos or `done_only=true` to fetch them independently. |
+| GET | `/api/v1/assistant/external-source-bindings/summary` | Returns the read-only `{"bindings":[…]}` data-flow list with explicit connections and repository projections. Filter by `provider` and optionally by its `channel`. An empty `channel` selects that provider's default channel. Set `include_done=true` or `1` to include completed and cancelled to-dos. |
 | GET | `/api/v1/assistant/external-source-policies` | Takes `external_ref` and returns `{external_ref,policy}` with saved overrides for that exact node. An unset node returns an empty policy. |
 | PUT | `/api/v1/assistant/external-source-policies` | Takes `external_ref` and replaces that node's policy with the JSON body. Send `{}` to restore inheritance. Returns the saved scope and policy. |
 | GET | `/api/v1/assistant/external-source-policies/effective` | Takes `external_ref` and optional `binding_id` and returns `{external_ref,policy,provenance}`. The binding must be on that reference path. |
@@ -2741,25 +2741,17 @@ The lookup lists explicit entries first at the same node and returns empty array
 
 The summary shows directions first, followed by open to-dos and then any closed to-dos. Each to-do group is
 ordered by most recently updated first, with deterministic ties. Explicit bindings and repository projections use
-the Hub's `closedForGood` rule. A live to-do has `target_status` of `open`, `completed`, or `cancelled`.
-Older to-dos with cancellation recorded by review are `cancelled`. To-dos whose Agent failed to start stay open
-until they are completed or cancelled. Both closed statuses still carry `target_done: true`. Open rows omit
-`target_done`. To-do rows include the current `target_title` when nonempty. Repository
+the Hub's `closedForGood` rule. Completed and cancelled to-dos have `target_done: true`, including older to-dos
+with a cancellation recorded by review. To-dos whose Agent failed to start stay open until they are completed or
+cancelled. Open rows omit `target_done`. To-do rows include the current `target_title` when nonempty. Repository
 projections require an existing to-do and appear once per exact reference and to-do, with `delivery` taking precedence
 over `reference`. Explicit rows and distinct to-dos on the same reference are separate connections.
 
-The standard list hides closed rows when `include_done` is absent, `false`, or `0`. Set `include_done=true` or
-`1` for the combined view. `done_only=true` or `1` takes precedence and
-returns only completed and cancelled to-do rows. Omitting `done_only` or setting it to `false` or `0` leaves
-`include_done` in charge. Each parameter accepts one value. Invalid values return 400 with `invalid_include_done`
-or `invalid_done_only` respectively. A malformed query string returns 400 `invalid_external_query`.
-
-After provider and channel filtering and repository role deduplication, `total_count` is the number of rows in
-`bindings`. `omitted_done_count` counts closed rows excluded from the default view. Zero counts are omitted.
-An empty result still has a `bindings` array. `done_only_supported: true` advertises the independent list even
-on empty results. Older managers omit it and `target_status`, and clients can continue to use the combined
-`include_done` view and the legacy `target_done` indication. Directions and bindings without a live to-do omit
-`target_status`, as does the routing lookup.
+An omitted `include_done`, `include_done=false`, or `include_done=0` hides closed to-do rows. Supply the parameter
+at most once. An invalid value returns 400 `invalid_include_done`. A malformed query string returns 400
+`invalid_external_query`. After provider and channel filtering and repository role deduplication, `total_count`
+is the number of rows in `bindings` and `omitted_done_count` is the number of rows hidden because the to-do is
+closed. Zero counts are omitted. The summary returns an empty `bindings` array when no rows are visible.
 
 A duplicate explicit reference and target pair returns 409 `external_binding_exists`. Missing or unrelated
 bindings and missing targets return 404 with `external_binding_not_found` or `external_target_not_found`.
