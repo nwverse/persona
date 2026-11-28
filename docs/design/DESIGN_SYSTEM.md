@@ -2576,6 +2576,11 @@ implementation and checks are in [User-input rail](../web/web.md#user-input-rail
 
 ### 4.8 Pending requests
 
+Manager-created Agent question cards keep their identity and the current form when answer delivery fails. A
+selected or typed answer is resolved only after delivery and its outcome are confirmed; a held or uncertain send
+returns the existing delivery error and informs the supervising conversation. It must not silently replace the card
+or automatically resend an uncertain answer. This reuses the pending-card and send-error patterns (#18151).
+
 Task decisions on the web reuse the task-routing chip for **Answer in chat** (#5929). It identifies the task and
 states visibly that the next message is saved as the answer; its existing cancel action switches back to ordinary
 discussion. The original decision round travels with the answer. Only a delivered and recorded answer removes the
