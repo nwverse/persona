@@ -4,9 +4,9 @@
 import { OwnerMark } from "./OwnerMark";
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { currentListViewKey, listViewCache, useListViewKey } from "../../lib/list-view-cache";
-import { enc, errorText, isAbort } from "../../lib/api";
+import { errorText, isAbort } from "../../lib/api";
 import { OfflineState, useShownOffline } from "../ManagerParts";
-import { defaultManager, otherManager, pinManagerAt, useChosenManager } from "../../lib/manager-choice";
+import { defaultManager, otherManager, useChosenManager } from "../../lib/manager-choice";
 import { useRoster } from "../../lib/managers";
 import { isResumed } from "../../lib/reconnect";
 import { onHubEvent, useStore } from "../../lib/store";
@@ -139,13 +139,13 @@ function OwnedExtension({ id: _id, manager, children }: { id: string; manager?: 
 /** A page an extension draws (placement plugin_page), under the extension's name. `onBack`: none where the page's top
  *  bar has the way back (a phone), or while that page has pushed one of its own: its Back returns to the page below. */
 function ExtensionPage({ id, ui, manager, onBack, onWide }: { id: string; ui: string; manager?: string; onBack?: () => void; onWide?: (wide: boolean) => void }) {
-  usePinnedExtension(id, manager);
+  const { client } = useExtensionBinding(id, manager);
   const [d, setD] = useState<HubExtensionDetail | null>(null);
   const [n, setN] = useState(0);
   const [depth, setDepth] = useState(1);
   useEffect(() => {
-    extensionDetail(id).then(setD, () => {});
-  }, [id]);
+    extensionDetail(id, undefined, client).then(setD, () => {});
+  }, [id, client]);
   useEffect(() => () => onWide?.(false), [onWide]);
   const title = d?.ui?.find((u) => u.id === ui)?.title;
   return (
@@ -161,7 +161,7 @@ function ExtensionPage({ id, ui, manager, onBack, onWide }: { id: string; ui: st
       </div>
       {/* its extension id scopes what a graph's `key` keeps (lib/extension-owner.tsx) */}
       <ExtensionOwnerScope owner={id}>
-        <ExtensionUI key={n} extension={id} ui={ui} title={title} manager={manager} onWide={onWide} onDepth={setDepth} />
+        <ExtensionUI key={n} extension={id} ui={ui} title={title} manager={client.managerId} client={client} onWide={onWide} onDepth={setDepth} />
       </ExtensionOwnerScope>
     </>
   );
@@ -388,9 +388,6 @@ function ScopedExtensionList({ viewKey, onOpen, onMarket, onMarkets, openBeside,
 /** A number field as typed, by dotted path, until it reads as one. */
 /** Requests about extension id (its details, settings, models, pages) go to manager while the view is open: the same
  *  id may be installed under several managers (each one's built-ins), and the default's own keep going to it elsewhere. */
-function usePinnedExtension(id: string, manager: string | undefined) {
-  useLayoutEffect(() => pinManagerAt([`/extensions/${enc(id)}`, `/plugins/${enc(id)}`], manager), [id, manager]);
-}
 
 type ExtensionDetailProps = {
   id: string;
@@ -527,8 +524,10 @@ function ExtensionResourceDetail({ binding, id, manager, onBack: back, headerBac
           onChecked={reload}
           configurationTitle={noConfiguration}
           configuration={<>
-          {p.auth && <AuthGroup id={p.id} auth={p.auth} enabled={p.enabled ?? true} start={startSignIn} onChange={authChanged} />}
-          {onChannel && channelOf(p) && <ChannelLink id={channelOf(p)!} manager={manager} onOpen={onChannel} />}
+          {p.auth && <AuthGroup id={p.id} client={binding.client} auth={p.auth} enabled={p.enabled ?? true} start={startSignIn} onChange={authChanged} />}
+          {onChannel && [...new Set(p.contributes?.channel?.filter(Boolean))].map((channelId) => (
+            <ChannelLink key={channelId} id={channelId} manager={manager} onOpen={onChannel} />
+          ))}
           {!editable && <Group><Row label={t(p.read_only || p.source === "hub.json" ? "settings-extensions.read_only" : "settings-extensions.externally_managed")} wrapHint /></Group>}
           {noConfiguration && <Group><Row label={t("settings-extensions.no_configuration")} /></Group>}
 

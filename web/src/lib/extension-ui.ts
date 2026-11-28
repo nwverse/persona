@@ -9,6 +9,7 @@ import { parse as parseRoute, type Route } from "./router";
 // inbox_item (docs/extensions/extensions.md "Inbox items") draws the body of an inbox item from the extension's own connector.
 import { api, ApiError, enc } from "./api";
 import { itemHeaders } from "./manager-choice";
+import type { ScopedAssistantClient } from "./scoped-assistant-api";
 import { extRoot } from "./extension-api";
 import { areaBands, colorOf, hue, imageLoadable, readV6 } from "./extension-ui-v6";
 import { isHttps, isObject, readAction, readPush } from "./extension-ui-read";
@@ -559,18 +560,22 @@ export const ASSISTANT_PAGES_FEATURE = "assistant_pages";
 export const uiPath = (extension: string, ui: string) =>
   (isReservedUI(extension) ? RESERVED_UI_PATHS[extension] : undefined) ?? `${extRoot()}/${enc(extension)}/-/ui/${enc(ui)}`;
 
-/** Draws the view (no action). A view that does not read at all is an error; unknown items are left out. `manager`:
- *  whose extension it is (another manager's inbox item, or computer); none: the default's. */
-export const renderUI = (extension: string, ui: string, context?: UIContext, state?: string, manager?: string) =>
-  api<{ view: unknown }>(uiPath(extension, ui), { method: "POST", json: { context: uiContext(context), ...(state ? { state } : {}) }, headers: itemHeaders(manager) }).then((r) => readView(r.view));
+/** Draws the view (no action). A view that does not read at all is an error; unknown items are left out. */
+function requestUI<T>(path: string, json: unknown, manager?: string, client?: ScopedAssistantClient) {
+  const mutation = { method: "POST", json } as const;
+  return client ? client.request<T>(path, mutation) : api<T>(path, { ...mutation, headers: itemHeaders(manager) });
+}
+
+export const renderUI = (extension: string, ui: string, context?: UIContext, state?: string, manager?: string, client?: ScopedAssistantClient) =>
+  requestUI<{ view: unknown }>(uiPath(extension, ui), { context: uiContext(context), ...(state ? { state } : {}) }, manager, client).then((r) => readView(r.view));
 
 /** A press of a button (or a row): the action's id, the view's state, and the fields' values when it submits. */
-export const actUI = (extension: string, ui: string, action: string, opts: { context?: UIContext; state?: string; values?: Record<string, string>; manager?: string } = {}) =>
-  api<UIActionResult>(uiPath(extension, ui), {
-    method: "POST",
-    json: { context: uiContext(opts.context), ...(opts.state ? { state: opts.state } : {}), action, ...(opts.values ? { values: opts.values } : {}) },
-    headers: itemHeaders(opts.manager),
-  }).then((r) => ({
+export const actUI = (extension: string, ui: string, action: string, opts: {
+  context?: UIContext; state?: string; values?: Record<string, string>; manager?: string; client?: ScopedAssistantClient;
+} = {}) =>
+  requestUI<UIActionResult>(uiPath(extension, ui), {
+    context: uiContext(opts.context), ...(opts.state ? { state: opts.state } : {}), action, ...(opts.values ? { values: opts.values } : {}),
+  }, opts.manager, opts.client).then((r) => ({
     ...r,
     view: r.view ? readView(r.view) : undefined,
     // UI version 5: components in place, read as a view's are

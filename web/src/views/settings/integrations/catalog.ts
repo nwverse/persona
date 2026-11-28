@@ -247,6 +247,7 @@ export function buildIntegrationCatalog(input: IntegrationCatalogInput): Integra
     const primaryChannel = matchedChannels[0];
     const primaryConnector = matchedConnectors[0];
     const channelId = primaryChannel?.id ?? channelOf(ext) ?? undefined;
+    const channelIds = [...new Set([...contribChannels, ...matchedChannels.map((ch) => ch.id)])];
     const connectorId = primaryConnector?.id ?? contribConnectors[0] ?? undefined;
 
     const capabilities = classifyExtensionCapabilities(ext, primaryChannel, matchedConnectors);
@@ -289,6 +290,7 @@ export function buildIntegrationCatalog(input: IntegrationCatalogInput): Integra
           id: ext.id,
           name: ext.name,
           ...(channelId ? { channelId } : {}),
+          ...(channelIds.length > 0 && { channelIds }),
           ...(connectorId ? { connectorId } : {}),
           ...(extManager ? { manager: extManager } : {}),
         },
@@ -597,8 +599,8 @@ export function resolveIntegrationTarget(
   }
 
   if (view.kind === "channel") {
-    const matched = items.find((it) => it.channel?.id === view.id && sameManager(it.manager, targetManager));
-    if (matched?.target) return matched.target;
+    const matched = items.find((it) => includesChannel(it, view.id) && sameManager(it.manager, targetManager));
+    if (matched?.target) return { ...matched.target, channelId: view.id };
     return {
       kind: "builtin",
       id: view.id,
@@ -646,6 +648,11 @@ function matchesSourceState(item: IntegrationItem, rawState: string): boolean {
   }
 }
 
+function includesChannel(item: IntegrationItem, id: string): boolean {
+  return item.channel?.id === id || item.target?.channelId === id ||
+    (item.target?.kind === "extension" && !!item.target.channelIds?.includes(id));
+}
+
 /** Finds the standalone push source for this view, if the directory has it. */
 export function resolveSourceItem(
   route: IntegrationsRoute,
@@ -672,7 +679,7 @@ export function isIntegrationRowSelected(
     case "extension":
       return item.kind === view.kind && item.id === view.id;
     case "channel":
-      return item.channel?.id === view.id;
+      return includesChannel(item, view.id);
     case "connector":
       return view.id !== "larkcli" &&
         (item.connector?.id === view.id || !!item.extension?.contributes?.connectors?.includes(view.id));
