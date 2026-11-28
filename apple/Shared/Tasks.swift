@@ -22,6 +22,12 @@ nonisolated struct PlanTask: Codable, Hashable, Sendable {
     /// Set once started: the todo the task is, and why its agent did not start.
     var todoID: String?
     var error: String?
+    nonisolated struct Queue: Decodable, Hashable, Sendable {
+        var key: String?
+        var reason: String
+    }
+    /// Hub-owned start queue. It is read on the card and omitted from plan edits.
+    var queue: Queue?
     /// The coded start failure, its startup-question arguments, and the first launcher the hub suggests instead.
     /// Read-only like `brief`: plan edits never send these back.
     var errorCode: String?
@@ -40,7 +46,7 @@ nonisolated struct PlanTask: Codable, Hashable, Sendable {
     var tier: String?
 
     enum CodingKeys: String, CodingKey {
-        case title, prompt, machine, cwd, launcher, model, permission, ultracode, readonly, why, error, brief, schedule
+        case title, prompt, machine, cwd, launcher, model, permission, ultracode, readonly, why, error, queue, brief, schedule
         case todoID = "todo_id", scheduleTitle = "schedule_title", tier, continues, errorCode = "error_code", errorArgs = "error_args", retryWith = "retry_with"
     }
 
@@ -83,6 +89,7 @@ nonisolated struct PlanTask: Codable, Hashable, Sendable {
         why = try c.decodeIfPresent(String.self, forKey: .why)
         todoID = try c.decodeIfPresent(String.self, forKey: .todoID)
         error = try c.decodeIfPresent(String.self, forKey: .error)
+        queue = (try? c.decodeIfPresent(Queue.self, forKey: .queue)) ?? nil
         errorCode = (try? c.decodeIfPresent(String.self, forKey: .errorCode)) ?? nil
         errorArgs = (try? c.decodeIfPresent([String: String].self, forKey: .errorArgs)) ?? nil
         retryWith = (try? c.decodeIfPresent([String].self, forKey: .retryWith)) ?? nil
@@ -110,6 +117,7 @@ nonisolated struct PlanTask: Codable, Hashable, Sendable {
         try c.encodeIfPresent(tier, forKey: .tier)
     }
 
+    var placementWait: String? { queue?.key == "pending_placement" ? queue?.reason : nil }
     var isReadOnly: Bool { readonly ?? false }
     /// The directory's last part, which is how the user names a project.
     var project: String { (cwd as NSString).lastPathComponent }

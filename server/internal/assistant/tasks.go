@@ -998,7 +998,7 @@ func (c *taskMetaCache[T]) getOrFetch(
 
 type taskDirRPCCache struct {
 	now       func() time.Time // tests override to advance cache expiry deterministically
-	dirExists taskMetaCache[bool]
+	dirStatus taskMetaCache[string]
 	worktree  taskMetaCache[proto.WorktreeStatus]
 	workspace taskMetaCache[proto.Workspace]
 }

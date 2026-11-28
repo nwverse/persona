@@ -663,7 +663,7 @@ func TestTaskDirectoryAndWorkspaceRPCSingleflightAndCancelSafety(t *testing.T) {
 			}()
 		}
 		<-statEntered
-		waitForWaiters(t, &s.tasks.dirMeta.dirExists, key, workers)
+		waitForWaiters(t, &s.tasks.dirMeta.dirStatus, key, workers)
 		close(release)
 		wg.Wait()
 		for i, ok := range results {
@@ -743,7 +743,7 @@ func TestTaskDirectoryAndWorkspaceRPCSingleflightAndCancelSafety(t *testing.T) {
 
 		res2 := make(chan bool, 1)
 		go func() { res2 <- s.taskDirectoryExists(context.Background(), "box", "/code/shared") }()
-		waitForWaiters(t, &s.tasks.dirMeta.dirExists, key, 2)
+		waitForWaiters(t, &s.tasks.dirMeta.dirStatus, key, 2)
 
 		cancel1()
 		if got := <-res1; got {
