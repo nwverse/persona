@@ -2,7 +2,7 @@
 import { Component, createContext, Fragment, Suspense, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ErrorInfo, type ReactNode, type RefObject } from "react";
 import { api, ApiError, enc } from "../../lib/api";
 import { answerCard, usePendingLine, type AnswerFrom } from "../../lib/card-answer";
-import { isCommandPrompt } from "../../lib/command-ask";
+import { isCommandPrompt } from "../../lib/command-prompt";
 import { cardKeyAction, focusComposer } from "../../lib/card-keys";
 import { composing } from "../../lib/send-history";
 import { EDITABLE } from "../../lib/shortcuts";
