@@ -144,10 +144,7 @@ The existing **Assistant / Agents** home tabs do not change. Above the Assistant
 strip becomes three single-line actions, ordered **Pending**, **Progress**, **Agents**. Tapping opens a bounded, scrollable
 tray upward and selects its entry; opening another closes the first. The bar is absent on the Agents page.
 
-The entries are the same short filter chips as the old All / task chips (#2956): `AssistantTrayEntry` draws a `JChip`, so
-height (36 dp), the style's chip radius, 12 dp side padding, `labelSmall` text, the `micro` count and the selected fill
-all come from `JChipTokens` and `JChip` rather than a second copy. They sit content-width at the leading edge and scroll
-sideways when a large font no longer fits them. The open tray is the chip's selected state; there is no arrow.
+The entries sit in `AssistantTrayBar` (`AssistantTray.kt`, #15052): Glass renders iOS's compact `DockCapsule`, Brief renders frameless editorial controls at rest (highlighter capsule for active Needs you, action fill while expanded), and Board renders compact borderless `sunken` tags at rest (`accentSoft` with accent border while expanded, amber tint for active Needs you) so the tray bar stays visually subordinate to the composer field. All three styles keep Android's 48 dp touch floor, sit content-width at the leading edge, and scroll sideways with soft edge fades (`agentFilterEdgeFade`) when four entries or large system text overflow the viewport.
 
 - **Pending:** orange dot/count; one row per decision, with Approve or Review and an Approve all header. Bulk approval
   takes only explicitly approvable permissions/plans, respects the session's approval capability and never chooses an
@@ -1127,6 +1124,16 @@ shrinking stays off (below), and debug builds are not shrunk.
   line to get a release through; split the method, unless it is a library's. It currently holds only zxing's
   `PDF417Common.<clinit>` (11,178, generated data).
 
+- **On every change, from the source**: this check needs a release build, which nothing runs on a PR, so two of its
+  failures used to reach `main` and stop the next release (#17578). Two count ratchets look for their causes in the
+  Kotlin sources in about a second each, in the Android lane, the scripts lane and check-fast (#17580):
+  `scripts/app/android_compose_budget.py` holds each `@Composable` function to 400 code lines, 30 `remember*` calls and
+  12 effects, and the larger ones listed in `scripts/app/android_compose_budget_baseline.json` to their counts, which
+  may only go down; `scripts/app/android_nested_throwables.py` fails when an exception nested in another class has an
+  outer class no `-keepnames` rule keeps (the ones still missing a rule are in its baseline). Split a page that fails
+  the first: state into a holder, effects into a side-effect composable, sheets and dialogs into their own composable.
+  The dex check stays the authority; a hosted release build is not run on PRs (it needs NDK 29 and the Rust core for
+  two ABIs, and hosted CI runs only on dispatch).
 - **Rollback**: `-dontoptimize` in `proguard-rules.pro` goes back to shrinking only (a 33 MB APK; the name rules can
   stay). `isMinifyEnabled = false` in `android/app/build.gradle.kts` turns R8 off. Either way, change the assertion that
   pins it in `scripts/release/test_check_android_shrink.py` in the same commit. The test runs in the scripts CI shard and in the

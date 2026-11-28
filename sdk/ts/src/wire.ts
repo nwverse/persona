@@ -4782,8 +4782,27 @@ export interface ConnectorInboxReply {
   item_id?: string;
   last?: string;
   text?: string;
+  mentions?: ConnectorInboxMention[];
   client_id?: string;
   changes?: ConnectorStatusChange[];
+}
+
+/**
+ * Binds an exact @name in the reply's text to a verified external user id, for connectors that support real @
+ * mentions.
+ */
+export interface ConnectorInboxMention {
+  id: ConnectorMentionUserID;
+  name: string;
+}
+
+/**
+ * A person's user ID on the connector's own service, as verified for a real @ mention.
+ */
+export type ConnectorMentionUserID = string & { readonly __brand: "ConnectorMentionUserID" };
+/** A ConnectorMentionUserID from its raw string. */
+export function connectorMentionUserID(raw: string): ConnectorMentionUserID {
+  return raw as ConnectorMentionUserID;
 }
 
 export interface ConnectorStatusChange {
@@ -7930,8 +7949,10 @@ export interface MemoryEntriesResult {
   after?: string;
   /**
    * The bytes of standing entries' text the program wants a standing channel to carry (its own setting, say). The hub
-   * keeps this budget apart from its own memory ledger's, caps it at 8192 and takes the largest any page states; left
-   * out or 0: 4096. Entries past it are left out, the most important kept.
+   * keeps this budget apart from its own memory ledger's and takes the largest any page states; it caps it at 8192,
+   * or at the owner's choice of 8192 or 16384 bytes when larger (assistant.memory_extension_standing_bytes: 4096 by
+   * default, 8192 or 16384); left out or 0: that choice, 4096 by default. Entries past it are left out, the most
+   * important kept.
    */
   standing_bytes?: number;
 }

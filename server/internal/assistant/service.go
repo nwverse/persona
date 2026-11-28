@@ -360,6 +360,8 @@ type Service struct {
 	prFeedback     prFeedbackBook         // pr_feedback.go: per-PR feedback cursors and routing serialization
 	parkReplies    parkReplyBook          // park_reply.go: bounded source reads for explicitly bound person replies
 
+	topicFollowups topicFollowupBook // topic_followup.go: activity in already linked task topics
+
 	reviewDismissals  taskReviewDismissalBook // task_review_dismissals.go
 	supervisorSettles supervisorSettleBook    // decision_supervisor_reply.go: exact choices waiting for their send (#13041)
 	repoRootsMu       sync.Mutex              // pr_number_ref.go: one write of the repository roots at a time
@@ -453,6 +455,9 @@ type Service struct {
 	// sendsSettleHook, when set, runs in sendsSettle once the task is opened again, before the turn held for it is
 	// taken up (tests).
 	sendsSettleHook func()
+	// digestTakenHook, when set, runs as a digest has taken its batch out of the gather and before it marks the batch
+	// sent (sendDigestLocked; tests: the same signal raised again in between).
+	digestTakenHook func()
 	// askRetryHook, when set, runs as the asks route's Retry has found the failed start its ask names, before the start
 	// reads the to-do again (tests: the to-do reopens or fails anew in between).
 	askRetryHook func(id string)
@@ -1400,6 +1405,7 @@ func (s *Service) SessionsChanged(ctx context.Context, d DeviceSessions) {
 	if f := s.sessionsSeen; f != nil {
 		f(d)
 	}
+	s.todos.observeResumedSessions(d)
 	s.noteNodeOnline(d.MachineID, time.Now())
 	s.toolLoopsChanged(d)
 	s.progressSessions(d, time.Now()) // what the working agents do, for no_progress (supervise_progress.go)
