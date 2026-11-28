@@ -198,5 +198,8 @@
   "standing_memory_8kb": "8 KB",
   "standing_memory_16kb": "16 KB",
   "standing_memory_footer": "按记忆文字计算：4 KB 即 4096 字节，8 KB 即 8192 字节，16 KB 即 16384 字节，约合 1300、2700、5400 个汉字。超出时保留最重要的部分，其余不带。容量越大，每条消息占用越多。从下一条消息起生效。",
-  "standing_memory_unconfirmed": "Hub 没有确认新的容量。"
+  "standing_memory_unconfirmed": "中枢未确认新的容量，请重新加载后再试。",
+  "supervision_triage": "在早晚报里查看例行跟进",
+  "supervision_triage_hint": "信息筛选模型只在例行动态需要尽快处理时唤醒督办者。其余动态会列入早晚报。",
+  "supervision_triage_unconfirmed": "中枢未确认这项设置，请重新加载后再试。"
 }
