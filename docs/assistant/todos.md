@@ -22,6 +22,8 @@ the existing active `todo`. The Web chat menu labels it Completed and opens the 
 Active task routing, supervision, counts and the existing quiet grace period still read only their original active
 links/quiet report. Unknown optional fields are ignored by older clients; native menus are not changed by this fix.
 
+A task that uses its working directory directly (#18034) is rejected before the plan is saved when the named computer, or the only reachable computer matching the placement constraints, confirms that the directory is missing. Capacity and connection failures can still wait for automatic placement. To wait for a particular offline computer, make it the only automatic placement candidate. Older nodes may return an unconfirmed directory result, which remains retryable for automatic placement. Use the existing managed scratch workspace when Persona should prepare a directory.
+
 ## Reuse hints in plan receipts
 
 The `task_plan` receipt can suggest an idle Agent in the chosen directory or worktree even after its previous to-do
@@ -1032,9 +1034,11 @@ current report adds no findings. Earlier findings stay on the task until they ar
 
 The supervisor reads the list using `task_review` with `verdict: "findings"`. Submit the displayed version in
 `findings_review` and record dispositions by ID. This confirms the current report without moving the task. A follow-up
-must be an independent, open supervised to-do with the finding's exact `next` action in its `done_when`. A single finding
+must be an independent supervised to-do with the finding's exact `next` action in its `done_when`—either still open or
+already completed with that criterion met by a supervisor. A single finding
 may remain on the parked task when its `wait_target` matches the validated external park evidence. Resolved findings carry
-`done_evidence` backed by a supervisor check for that exact next action in the current `done_when`. Submit the same evidence in `checks` with the findings review if the check is new. For an owner decision, add a child to-do with `part_of` set to the investigation, then use `task_review needs_user` on that child with the exact `next` action as its reason. Record the child ID as `needs_user_todo_id`. Its card stays answerable when the investigation is accepted. An owner's explicit drop can be recorded in the to-do's decision history as question
+`done_evidence` backed by a supervisor check for that exact next action in the current `done_when` or in a completed
+independent supervised follow-up to-do. Submit the same evidence in `checks` with the findings review if the check is new. For an owner decision, add a child to-do with `part_of` set to the investigation, then use `task_review needs_user` on that child with the exact `next` action as its reason. Record the child ID as `needs_user_todo_id`. Its card stays answerable when the investigation is accepted. An owner's explicit drop can be recorded in the to-do's decision history as question
 `Drop investigation finding <id>?`, choice `Drop`, and a reason, then referenced by `owner_drop_decision_id`.
 
 Manual and automatic parking, acceptance (including `user_check`), owner Pass and other completion paths check the current report. A
@@ -2057,13 +2061,26 @@ If a mirror times out, preparation can still fetch directly from the remote.
 The Hub gives manual mirror sync and workspace prepare requests time to finish
 those operations.
 
+Each Node lets two network Git commands run at a time across direct workspace
+preparation and managed mirror sync. Commands for the same normalized clone
+URL take turns, even if they target separate bare stores. The key ignores
+userinfo, scheme and host casing, and trailing `.git` and slashes. Git uses
+the stored clone URL for authentication and transport. Local mirror copies,
+ref reads, and worktree creation can proceed while both network slots are busy.
+
+The preparation deadline and the mirror flight's ten-minute deadline include
+queue time. The Git command gets its own budget after admission, capped by the
+remaining outer budget. A deadline while waiting for or running a workspace
+source lookup or fetch is recorded as `source_fetch_timeout` in its receipt.
+
 - **Node RPCs (`server/internal/node/repo_mirror.go`, registered via `nodeRPC`)**:
   - `repo.mirror.ensure`: initializes `~/.persona/repos/<repo_id>.git` as a bare
     mirror if missing, or refreshes it with `git fetch --prune --tags` when
     older than the requested TTL (default 5 minutes, overridable with
-    `ttl_seconds` or `force: true`). A cold build gets up to 10 minutes and
-    an incremental refresh gets up to 2 minutes. The Manager gives the RPC
-    11 minutes, including time to return the result. Per-repository single-flight
+    `ttl_seconds` or `force: true`). A cold network Git command gets up to
+    10 minutes and an incremental one gets up to 2 minutes within the shared
+    flight deadline. The Manager gives the RPC 11 minutes, including time to
+    return the result. Per-repository single-flight
     locking coalesces concurrent calls. Git runs with empty hooks
     (`core.hooksPath`) and symlink/path guards (`~/.persona/repos` is also
     protected from remote file-browsing APIs in `server/internal/node/pathguard.go`).

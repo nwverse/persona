@@ -7,6 +7,10 @@ import org.junit.runner.RunWith
 import org.robolectric.annotation.Config
 import persona.core.contracts.Session
 import persona.core.contracts.SessionCapabilities
+import persona.core.contracts.generated.AgentPhase
+import persona.core.contracts.generated.AgentView
+import persona.core.contracts.generated.ReasonBackground
+import persona.core.contracts.generated.ReasonTurn
 import persona.core.contracts.api.ConnectionState
 import org.junit.Assert.*
 import org.junit.Test
@@ -119,5 +123,18 @@ class ChatChromeTest {
         assertEquals(listOf(peer), spaceCompanions(current, listOf(current, peer, worker)))
         assertEquals("配对已失效", connectionTitle(res, ConnectionState.Revoked))
         assertNull(connectionTitle(res, ConnectionState.Online))
+    }
+
+    @Test fun interruptMenuActionHidesOnlyDuringBackgroundOnlyState() {
+        val foreground = Session("m", "s", status = "working", state = "working",
+            view = AgentView(AgentPhase.Working, ReasonTurn(), rank = 10))
+        assertTrue(showChatInterruptAction(foreground))
+        assertFalse(showChatInterruptAction(foreground.copy(backgroundWorking = true)))
+        assertFalse(showChatInterruptAction(foreground.copy(backgroundWaiting = true)))
+        assertFalse(showChatInterruptAction(foreground.copy(
+            view = AgentView(AgentPhase.Working, ReasonBackground(), rank = 20))))
+        // Recovers once background finishes or a foreground turn resumes.
+        assertTrue(showChatInterruptAction(foreground.copy(status = "done", state = "idle", backgroundWorking = false)))
+        assertTrue(showChatInterruptAction(null))
     }
 }

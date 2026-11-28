@@ -315,4 +315,10 @@
     <string name="assistant_starred_unstarred">已取消收藏</string>
     <string name="assistant_starred_undo">撤销</string>
     <string name="assistant_starred_action_failed">收藏状态更新失败</string>
+    <plurals name="assistant_undelivered_waiting">
+        <item quantity="other">%1$d 条消息等待送达</item>
+    </plurals>
+    <plurals name="assistant_undelivered_expired">
+        <item quantity="other">%1$d 条消息未送达，需要你处理</item>
+    </plurals>
 </resources>

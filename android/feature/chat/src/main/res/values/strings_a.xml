@@ -148,6 +148,7 @@
     <string name="chat_refusal_draft_terminal">There\'s an unsent draft on the computer. Deal with it in the terminal first. What you typed on the phone is kept.</string>
     <string name="chat_refusal_draft_clearable">There\'s an unsent draft on the computer. You can confirm to clear it and send.</string>
     <string name="chat_refusal_dialog_open">A dialog on the computer is blocking input. Deal with the panel below or open the terminal first.</string>
+    <string name="chat_refusal_dialog_open_named">A dialog on the computer is blocking input: “%1$s”. Deal with the panel below or open the terminal first.</string>
     <string name="chat_refusal_clear_and_send">Clear and send</string>
     <string name="chat_refusal_open_terminal">Open terminal</string>
     <string name="chat_refusal_edit">Edit</string>

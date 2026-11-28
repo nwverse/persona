@@ -51,6 +51,9 @@ func (s *Service) todoTimelineRoutes() {
 	s.handle("GET /api/v1/todos/{id}/timeline", func(w http.ResponseWriter, r *http.Request) {
 		ctx, id, q := r.Context(), r.PathValue("id"), r.URL.Query()
 		ext := r.Header.Get(RoleHeader) == roleExtension
+		if f := s.todoItemCopyHook; f != nil {
+			f(id)
+		}
 		list, err := s.listedTodosOf(ctx, false, map[string]bool{id: true}) // loads the to-dos first
 		if err != nil {
 			apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)
@@ -71,6 +74,9 @@ func (s *Service) todoTimelineRoutes() {
 		if err != nil {
 			s.logf("todo %s: timeline: %v", id, err)
 			apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)
+			return
+		}
+		if ext && !s.extensionTodoAllowed(ctx, w, id, &list[0].Todo, sessionsReadMap(sessions)) {
 			return
 		}
 		limit, _ := strconv.Atoi(q.Get("limit"))

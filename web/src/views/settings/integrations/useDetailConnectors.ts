@@ -2,6 +2,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { errorText, invalidateInFlightGets } from "../../../lib/api";
 import { isStarting, listConnectors, type HubConnector } from "../../../lib/connectors";
+import { projectedConnectorsResource, readProjectedConnectors } from "../../../lib/integrations-projection";
 import { sameManager } from "../../../lib/manager-choice";
 import { currentAssistant, ownedAssistant } from "../../../lib/scoped-assistant-api";
 import { useScopedAssistant } from "./useScopedAssistant";
@@ -15,7 +16,7 @@ export function useDetailConnectors(ids: readonly string[], manager?: string, pr
   const sequence = useRef(0);
   const pending = useRef(false);
   const key = JSON.stringify(ids);
-  const { client } = useScopedAssistant(manager ? ownedAssistant(manager) : currentAssistant, "integration-connectors", key);
+  const { client } = useScopedAssistant(manager ? ownedAssistant(manager) : currentAssistant, projectedConnectorsResource, "");
   const scoped = projected ? client : undefined;
 
   const load = useCallback(async (options?: { fresh?: boolean }) => {
@@ -25,9 +26,8 @@ export function useDetailConnectors(ids: readonly string[], manager?: string, pr
     pending.current = true;
     setLoading(true);
     try {
-      if (options?.fresh) invalidateInFlightGets("/connectors");
-      const list = scoped ? (await scoped.request<{ connectors?: HubConnector[] }>("/connectors?all=1")).connectors ?? []
-        : await listConnectors();
+      if (!scoped && options?.fresh) invalidateInFlightGets("/connectors");
+      const list = scoped ? await readProjectedConnectors(scoped, options?.fresh) : await listConnectors();
       if (sequence.current !== read) return;
       const found = wanted.flatMap((id) => list.find((c) => c.id === id &&
         (scoped ? (!c.manager || c.manager === scoped.managerId) : sameManager(c.manager, manager))) ?? []);

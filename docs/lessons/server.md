@@ -466,6 +466,14 @@ gate and checks the following reply is dispatched while the gate is still held
 (`server/internal/devices/stateput_readloop_test.go`); the old synchronous code fails that assertion deterministically
 at the reply deadline, not by a wall-clock margin.
 
+Moving the write off the read loop also took away a guarantee readers relied on (#17974): a `state.load` sent after a
+`state.put` on the same connection used to read it. The node checks a stop cause that way before it closes anything
+(`saveStopCause`, `stop_provenance.go`: a miss refuses the stop with `stop_not_saved`), and the share creation receipt
+must be in the Store once a later request is answered. Before taking a write off a path, list who reads what it wrote
+next and keep that order. Here `state.load`, a request rpc already serves on its own goroutine, waits for the writer
+(`flushed`) for at most one Store call budget, so the read loop still never waits on the Store
+(`server/internal/devices/stateload_fence_test.go`).
+
 ## App connection bookkeeping uses ordered background snapshots (2026-11-15, #6889)
 
 `client_hello` and `register_phone` also waited in the app connection's read loop: `hub.client_apps` did a settings
@@ -1682,6 +1690,9 @@ back) and only keeps the entry. Tell them apart by git's `CONFLICT` lines plus `
 - **`sync.Once` lazy state**: tests changing fields before first read have them overwritten by subsequent `Once` initialization. Initialize once before modifying.
 - **Private addresses in tests**: `privacy_check.py` rejects private IPv4 literals (except documentation ranges like 192.0.2.0/24). Construct numbers for private-address tests
   (`netip.AddrFrom4`, `ip4` in `ingress_test.go` / `admin_test.go`); don't write literals in comments either.
+- **Explicit Admin extension targets** (#17994). `Header.Get` returns an empty value for both empty and absent
+  selectors, and `URL.Query` drops malformed pairs. Use header values and check query parsing errors before consulting
+  the default assistant. Put the same extension ID on two test assistants so a routing mistake is visible.
 - **`curl … | sh` can ask questions**: stdin contains the script; read `/dev/tty` (`(: </dev/tty) 2>/dev/null` checks terminal availability, absent in CI / cron).
   Test interactive branches locally with `script -q /dev/null <command>` for a pty, feeding answers through stdin.
 

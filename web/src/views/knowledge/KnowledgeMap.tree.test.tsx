@@ -101,11 +101,13 @@ describe("the project tree view", () => {
     expect(document.body.textContent).toContain("Couldn’t move it");
   });
 
-  it("opens a project's home with its parent, sub-projects, milestones and a Report placeholder", async () => {
+  it("opens a project's home with its parent, sub-projects and milestones, without a placeholder tab", async () => {
     await openTree();
     await act(async () => node("garden-app").dispatchEvent(new MouseEvent("click", { bubbles: true })));
     await answer(get("/kb/projects/garden-app"), { detail: { kind: "projects", id: "garden-app", path: "", log: [] }, tree: { ancestors: [], children: [], milestones: [], depth: 1 } });
     const home = host.querySelector('aside [data-project-home="garden-app"]')!;
+    expect(home.querySelector('[role="tablist"]')).toBeNull();
+    expect(home.textContent).not.toContain("Report");
     expect(home.textContent).toContain("Top level (no parent)");
     expect(home.textContent).toContain("Seeds");
     expect(home.textContent).toContain("No notes on this project from yesterday.");
@@ -120,9 +122,6 @@ describe("the project tree view", () => {
     });
     await act(async () => form.requestSubmit());
     expect(body(requests.find(put("/kb/projects/garden-app"))!)).toEqual({ milestone: { title: "Launch", target: "", state: "open" } });
-    const report = [...home.querySelectorAll('[role="tab"]')].find((b) => b.textContent === "Report")!;
-    await act(async () => (report as HTMLElement).click());
-    expect(home.querySelector("[data-report-placeholder]")).toBeTruthy();
   });
 
   it("drags a project onto another: invalid targets dim with the reason, the drop moves it", async () => {

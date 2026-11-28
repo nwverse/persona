@@ -127,6 +127,7 @@
     <string name="app_assist_screen_disabled_by_settings">系统截屏未开启</string>
     <string name="app_assist_screen_open_settings">去开启</string>
     <string name="app_assist_screen_only_prompt">请帮我看看这张截图。</string>
+    <string name="app_assist_event_view_details">查看事件详情</string>
     <string name="app_assist_replying">Persona 正在回复…</string>
     <string name="app_assist_connecting">连接中…</string>
     <string name="app_assist_hub_unpaired_title">请先连接 Persona</string>

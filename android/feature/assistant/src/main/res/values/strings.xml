@@ -322,4 +322,12 @@
     <string name="assistant_starred_unstarred">Message unstarred</string>
     <string name="assistant_starred_undo">Undo</string>
     <string name="assistant_starred_action_failed">Couldn\'t update starred message</string>
+    <plurals name="assistant_undelivered_waiting">
+        <item quantity="one">%1$d message not delivered yet</item>
+        <item quantity="other">%1$d messages not delivered yet</item>
+    </plurals>
+    <plurals name="assistant_undelivered_expired">
+        <item quantity="one">%1$d message not delivered: needs you</item>
+        <item quantity="other">%1$d messages not delivered: needs you</item>
+    </plurals>
 </resources>

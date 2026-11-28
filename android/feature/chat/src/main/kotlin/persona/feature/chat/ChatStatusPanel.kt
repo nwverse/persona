@@ -22,10 +22,8 @@ internal fun OutboxStatus(
     var retryConfirmation by remember(message.clientMessageId) { mutableStateOf(false) }
     Column(verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
         val pending = message.state.pendingStatus
-        if (receipt?.processing == true) Text(stringResource(persona.core.designsystem.R.string.designsystem_message_processing),
-            style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink2)
+        if (pending != null) PendingBadge(pending, reason = message.refusalReason())
         else if (receipt?.state == "sending") PendingBadge(PendingStatus.Sending)
-        else if (pending != null) PendingBadge(pending, reason = message.refusalReason())
         else Text(stringResource(R.string.chat_delivery_delivered_waiting), style = PersonaTheme.type.caption,
             color = PersonaTheme.palette.ink2)
         if (onAction != null) Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),

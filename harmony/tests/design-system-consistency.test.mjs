@@ -117,7 +117,11 @@ test('normalized surfaces and PhoneStyle contain zero hardcoded hex color litera
     'components/SettingsPage.ets',
     'components/TodoStageBar.ets',
     'components/TodoDecisionsSection.ets',
-    'components/RuleSuggestionBar.ets'
+    'components/RuleSuggestionBar.ets',
+    'components/PhonePairingForm.ets',
+    'components/PhoneFirstRun.ets',
+    'components/PhoneMessageLift.ets',
+    'models/KnowledgeListPresentation.ets'
   ];
 
   for (const file of guardedFiles) {
@@ -236,4 +240,147 @@ test('Wave 5 visual polish fixes: ellipsis dots, Starred MarkdownText, wrapping 
   assert.match(slimHeader, /Colors\.elevatedGlass/);
   assert.match(slimHeader, /Colors\.hairlineGlass/);
   assert.match(slimHeader, /ButtonStyles\.touchRegion/);
+});
+
+test('all 4 locale string.json files (base, en_US, zh_CN, ja_JP) have identical unique key sets', () => {
+  const locales = ['base', 'en_US', 'zh_CN', 'ja_JP'];
+  const keySets = new Map();
+  for (const loc of locales) {
+    const parsed = JSON.parse(readFileSync(new URL(`${loc}/element/string.json`, resRoot), 'utf8'));
+    assert.ok(Array.isArray(parsed.string), `${loc} string.json missing string array`);
+    const seen = new Set();
+    for (const entry of parsed.string) {
+      assert.equal(typeof entry.name, 'string');
+      assert.equal(seen.has(entry.name), false, `${loc}/element/string.json has duplicate key: ${entry.name}`);
+      seen.add(entry.name);
+    }
+    keySets.set(loc, seen);
+  }
+  const baseKeys = keySets.get('base');
+  for (const loc of ['en_US', 'zh_CN', 'ja_JP']) {
+    const locKeys = keySets.get(loc);
+    const missing = [...baseKeys].filter((k) => !locKeys.has(k));
+    const extra = [...locKeys].filter((k) => !baseKeys.has(k));
+    assert.deepEqual(missing, [], `${loc} missing keys vs base`);
+    assert.deepEqual(extra, [], `${loc} extra keys vs base`);
+  }
+});
+
+test('Wave 9: clipMarkdownPreview preserves tables & closes fences, formatSearchSnippet strips Markdown with remapped highlights', async () => {
+  const { clipMarkdownPreview } = await import('../entry/src/main/ets/core/StarredMessages.ts');
+  const { formatSearchSnippet, assistantSearchSnippetParts } = await import('../entry/src/main/ets/core/AssistantSearch.ts');
+
+  // 3-row Markdown table from DemoRepository (7 lines total, 255 chars) stays intact without dangling '| Diff review |'
+  const threeRowTable = 'Start with the release checks, then confirm the changelog and open issues.\n\n| Area | Status | Notes |\n| --- | --- | --- |\n| Host tests | Pass | 42/42 suites green |\n| Diff review | Needs You | Awaiting plan sign-off |\n| Docs | Working | Changelog draft in progress |';
+  const clippedShortTable = clipMarkdownPreview(threeRowTable);
+  assert.equal(clippedShortTable.truncated, false);
+  assert.equal(clippedShortTable.preview, threeRowTable);
+
+  // Table followed by extra prose stays complete while trailing prose is clipped cleanly
+  const tablePlusTrailing = threeRowTable + '\n\nFollow up after the final tag.\nAnother line.\nOne more line.';
+  const clippedWithTail = clipMarkdownPreview(tablePlusTrailing);
+  assert.equal(clippedWithTail.truncated, true);
+  assert.ok(clippedWithTail.preview.includes('| Docs | Working | Changelog draft in progress |'));
+  assert.ok(!clippedWithTail.preview.includes('|…'));
+
+  // Large table (>3 remaining rows) never slices mid-row
+  const longTable = [
+    '| Col A | Col B |',
+    '| --- | --- |',
+    '| R1 | V1 |',
+    '| R2 | V2 |',
+    '| R3 | V3 |',
+    '| R4 | V4 |',
+    '| R5 | V5 |',
+    '| R6 | V6 |',
+    '| R7 | V7 |',
+    '| R8 | V8 |',
+    '| R9 | V9 |',
+    '| R10 | V10 |'
+  ].join('\n');
+  const clippedLongTable = clipMarkdownPreview(longTable);
+  assert.equal(clippedLongTable.truncated, true);
+  assert.ok(clippedLongTable.preview.endsWith('|\n…'));
+
+  // Header-only table cut after intro stops cleanly BEFORE the incomplete table
+  const introPlusTable = [
+    'Line 1',
+    'Line 2',
+    'Line 3',
+    'Line 4',
+    '| Col A | Col B |',
+    '| --- | --- |',
+    '| R1 | V1 |',
+    '| R2 | V2 |',
+    '| R3 | V3 |',
+    '| R4 | V4 |'
+  ].join('\n');
+  const clippedBeforeTable = clipMarkdownPreview(introPlusTable);
+  assert.equal(clippedBeforeTable.truncated, true);
+  assert.equal(clippedBeforeTable.preview.includes('| Col A |'), false);
+
+  // Unclosed triple-backtick code fence gets closed cleanly
+  const fencedCode = [
+    'Here is the script:',
+    '```ts',
+    'const a = 1;',
+    'const b = 2;',
+    'const c = 3;',
+    'const d = 4;',
+    'const e = 5;'
+  ].join('\n');
+  const clippedFence = clipMarkdownPreview(fencedCode);
+  assert.equal(clippedFence.truncated, true);
+  assert.ok(clippedFence.preview.includes('\n```\n…'));
+
+  // formatSearchSnippet strips **, __, *, `, and leading #+ while remapping highlight ranges accurately
+  const rawSnippet = '### *Review release checks* - **Machines** & `quota_limit` __done__';
+  const reviewStart = rawSnippet.indexOf('Review');
+  const machinesStart = rawSnippet.indexOf('Machines');
+  const quotaStart = rawSnippet.indexOf('quota_limit');
+  const doneStart = rawSnippet.indexOf('done');
+  const formatted = formatSearchSnippet(rawSnippet, [
+    [reviewStart, reviewStart + 'Review'.length],
+    [machinesStart, machinesStart + 'Machines'.length],
+    [quotaStart, quotaStart + 'quota_limit'.length],
+    [doneStart, doneStart + 'done'.length]
+  ]);
+  assert.equal(formatted.text, 'Review release checks - Machines & quota_limit done');
+  assert.deepEqual(
+    formatted.ranges.map(([s, e]) => formatted.text.slice(s, e)),
+    ['Review', 'Machines', 'quota_limit', 'done']
+  );
+
+  const parts = assistantSearchSnippetParts('*Review release checks* - **Machines**', [[1, 7], [28, 36]], 1);
+  assert.ok(parts.some((p) => p.matched && p.text === 'Review'));
+  assert.ok(parts.some((p) => p.matched && p.text === 'Machines'));
+  assert.equal(parts.some((p) => p.text.includes('*')), false);
+});
+
+test('Wave 9: Phone recording detail, Todo detail footer fog, Assistant tray edge fade, and search snippet wiring', () => {
+  const kb = readEts('components/KnowledgeWorkspacePage.ets');
+  const recScroll = kb.slice(kb.indexOf('@Builder recordingDetailScroll('), kb.indexOf('@Builder detailContent('));
+  assert.match(recScroll, /if \(this\.phoneRecordingDetail\)[\s\S]*this\.recordingSection\(/);
+  assert.match(kb, /\.id\('knowledge\.recording\.minutes'\)/);
+  assert.match(kb, /\.id\('knowledge\.recording\.review_toggle'\)/);
+
+  const todo = readEts('components/TodoWorkspacePage.ets');
+  assert.match(todo, /detailBottomReserve\(\)/);
+  assert.match(todo, /this\.detailFooterHeight\(\) \* 2 \+ 32/);
+  assert.match(todo, /Colors\.canvasFogStart/);
+  assert.match(todo, /Colors\.canvasFogEnd/);
+  assert.match(todo, /\.id\('todo\.detail\.footer_fog'\)/);
+
+  const cards = readEts('components/AssistantCards.ets');
+  assert.match(cards, /GradientDirection\.Right/);
+  assert.match(cards, /Colors\.canvasFogStart/);
+  assert.match(cards, /Colors\.canvas/);
+  assert.match(cards, /\.id\('chat\.tasks\.edge_fade'\)/);
+
+  const starred = readEts('components/StarredMessagesSheet.ets');
+  assert.match(starred, /clipMarkdownPreview\(/);
+
+  const search = readEts('components/AssistantSearchSheet.ets');
+  assert.match(search, /formatSearchSnippet\(/);
+  assert.match(search, /searchHitRanges\(/);
 });

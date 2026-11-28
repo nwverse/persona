@@ -5,7 +5,7 @@ import { PLAN_PERMISSIONS, planEditsChanged, planEditsOf, planEditsToSend, type 
 import { getState, hubHas, useStore } from "../../lib/store";
 import { machineStartBlocked, ULTRACODE_FEATURE } from "../../lib/ultracode";
 import { Button, Dialog } from "../../ui/atoms";
-import { UltracodeStartRow } from "../chat/Ultracode";
+import { UltracodeStartRow } from "../chat/UltracodeControls";
 import { t } from "../../i18n";
 import { TaskWorkspaceEditor } from "./TaskWorkspace";
 

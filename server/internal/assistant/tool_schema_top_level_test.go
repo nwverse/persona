@@ -2,6 +2,7 @@ package assistant
 
 import (
 	"encoding/json"
+	"slices"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -15,7 +16,7 @@ func TestToolSchemasHaveNoTopLevelCombinators(t *testing.T) {
 		t.Fatal("no tools to check")
 	}
 	seen := map[string]bool{}
-	for _, name := range append(append([]string{}, toolNames...), agentToolNames...) {
+	for _, name := range slices.Concat(toolNames, agentToolNames, agentKnowledgeToolNames) {
 		if seen[name] {
 			continue
 		}

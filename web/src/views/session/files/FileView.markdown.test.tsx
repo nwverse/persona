@@ -9,16 +9,15 @@ vi.hoisted(() => {
 });
 
 const requested: string[] = [];
-let referencedFile: FileContent;
+let markdownFile: FileContent;
+let referencedFile: FileContent | undefined;
 vi.mock("../../../lib/api", async (original) => ({
   ...(await original<typeof import("../../../lib/api")>()),
   api: async (route: string) => {
     requested.push(route);
     const path = new URL(route, "https://hub.invalid").searchParams.get("path");
-    if (path === "/w/README.md") {
-      return { path, name: "README.md", size: 24, mime: "text/markdown", text: `![asset](${referencedFile.name})`, next: 0, revision: "doc-r1", truncated: false, is_dir: false };
-    }
-    if (path === referencedFile.path) return referencedFile;
+    if (path === markdownFile.path) return markdownFile;
+    if (path === referencedFile?.path) return referencedFile;
     throw new Error(`unexpected request: ${route}`);
   },
 }));
@@ -46,6 +45,7 @@ let root: Root;
 
 beforeEach(() => {
   requested.length = 0;
+  referencedFile = undefined;
   vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
   host = document.createElement("div");
   document.body.append(host);
@@ -59,10 +59,17 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+async function renderMarkdown(text: string, { mid = "machine", path = "/w/guide/README.md", cwd = "/w" } = {}) {
+  markdownFile = file({ path, name: "README.md", size: text.length, mime: "text/markdown", text, next: 0, revision: "doc-r1" });
+  const onOpenPath = vi.fn();
+  await act(async () => root.render(<FileView mid={mid} path={path} cwd={cwd} onClose={() => {}} onOpenPath={onOpenPath} />));
+  await flush();
+  return onOpenPath;
+}
+
 async function open(mid: string, reply: FileContent) {
   referencedFile = reply;
-  await act(async () => root.render(<FileView mid={mid} path="/w/README.md" cwd="/w" onClose={() => {}} onOpenPath={() => {}} />));
-  await flush();
+  await renderMarkdown(`![asset](${reply.name})`, { mid, path: "/w/README.md" });
   const img = host.querySelector<HTMLImageElement>('[data-testid="file-markdown"] img');
   expect(img).not.toBeNull();
   expect(img!.dataset.machine).toBe(reply.path);
@@ -84,5 +91,82 @@ describe("FileView Markdown machine images", () => {
   it("does not turn a referenced non-image into an image source", async () => {
     const img = await open("text-machine", file({ path: "/w/notes.txt", name: "notes.txt", size: 10, mime: "text/plain", data: "bm90ZXMgYm9keQ==" }));
     expect(img.getAttribute("src")).toBeNull();
+  });
+});
+
+function markdownLink() {
+  const link = host.querySelector<HTMLAnchorElement>('[data-testid="file-markdown"] a');
+  expect(link).not.toBeNull();
+  return link!;
+}
+
+describe("FileView Markdown links", () => {
+  it.each([
+    ["../x.md", "/w/x.md"],
+    ["x.md", "/w/guide/x.md"],
+    ["docs/x.md", "/w/guide/docs/x.md"],
+    ["./x.md", "/w/guide/x.md"],
+  ])("opens %s relative to the displayed file", async (ref, path) => {
+    const onOpenPath = await renderMarkdown(`[Open](${ref})`);
+    const link = markdownLink();
+    await act(async () => link.click());
+    expect(onOpenPath).toHaveBeenCalledExactlyOnceWith(path);
+    expect(link.hasAttribute("href")).toBe(false);
+  });
+
+  it("opens a Windows relative link written with a backslash", async () => {
+    const onOpenPath = await renderMarkdown(String.raw`[Open](..\x.md)`, { path: String.raw`C:\work\guide\README.md`, cwd: String.raw`C:\work` });
+    await act(async () => markdownLink().click());
+    expect(onOpenPath).toHaveBeenCalledExactlyOnceWith(String.raw`C:\work\x.md`);
+  });
+
+  it("exposes a focusable link that opens with Enter", async () => {
+    const onOpenPath = await renderMarkdown("[Open](../x.md)");
+    const link = markdownLink();
+    expect(link.getAttribute("role")).toBe("link");
+    expect(link.tabIndex).toBe(0);
+    link.focus();
+    expect(document.activeElement).toBe(link);
+    await act(async () => {
+      document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    });
+    expect(onOpenPath).toHaveBeenCalledExactlyOnceWith("/w/x.md");
+  });
+
+  it("opens modified primary clicks in the viewer and ignores middle clicks", async () => {
+    const onOpenPath = await renderMarkdown("[Open](./x.md)");
+    const link = markdownLink();
+    await act(async () => {
+      link.dispatchEvent(new MouseEvent("auxclick", { button: 1, bubbles: true, cancelable: true }));
+    });
+    expect(onOpenPath).not.toHaveBeenCalled();
+    expect(link.hasAttribute("href")).toBe(false);
+    for (const modifier of [{ metaKey: true }, { ctrlKey: true }]) {
+      await act(async () => {
+        link.dispatchEvent(new MouseEvent("click", { ...modifier, bubbles: true, cancelable: true }));
+      });
+    }
+    expect(onOpenPath.mock.calls).toEqual([["/w/guide/x.md"], ["/w/guide/x.md"]]);
+  });
+
+  it("keeps a fragment link in the current preview", async () => {
+    const onOpenPath = await renderMarkdown("[Jump](#heading)\n\n## Heading");
+    const link = markdownLink();
+    const event = new MouseEvent("click", { bubbles: true, cancelable: true });
+    await act(async () => { link.dispatchEvent(event); });
+    expect(link.getAttribute("href")).toBe("#heading");
+    expect(event.defaultPrevented).toBe(true);
+    expect(onOpenPath).not.toHaveBeenCalled();
+  });
+
+  it("leaves an external HTTPS link to the browser", async () => {
+    const onOpenPath = await renderMarkdown("[Open](https://example.com/x.md)");
+    const link = markdownLink();
+    const event = new MouseEvent("click", { bubbles: true, cancelable: true });
+    await act(async () => { link.dispatchEvent(event); });
+    expect(link.getAttribute("href")).toBe("https://example.com/x.md");
+    expect(link.target).toBe("_blank");
+    expect(event.defaultPrevented).toBe(false);
+    expect(onOpenPath).not.toHaveBeenCalled();
   });
 });

@@ -6,9 +6,10 @@
   "x-out": {
     "go": "server/internal/assistantwire/inbox_sources_gen.go",
     "ts": "web/src/lib/inbox-sources-wire.ts",
+    "swift": "apple/Packages/PersonaWire/Sources/PersonaWire/InboxSourcesWire.swift",
     "kotlin": "android/core/contracts/src/main/kotlin/persona/core/contracts/generated/InboxSourcesWire.kt"
   },
-  "x-guard": ["swift", "arkts", "rust"],
+  "x-guard": ["arkts", "rust"],
   "$defs": {
     "InboxStoredSources": {
       "description": "Core-computed source presence. Lark covers both lark and larkcli items. These are facts about retained data, independent of whether the corresponding module or extension is offered.",

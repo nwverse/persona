@@ -47,6 +47,7 @@
   "advanced_other_app": "高级：使用其他飞书应用",
   "read_needs_app": "请先在上方扫码创建应用，完成后即可在此授权 Persona 读取你的飞书消息。",
   "credentials_from_config": "当前正在使用 manager.json 中的凭证，在此保存后将切换为此处填写的凭证。",
+  "credentials_managed": "这些凭证由中枢配置管理。",
   "credentials_secret_note": "App Secret 会加密保存在 hub 上，保存后不再显示原文。",
   "required": "必填",
   "secret_saved": "已保存，留空则保持不变",

@@ -49,7 +49,7 @@ import { Button, cx, Dialog, IconButton, Menu, Spinner, Switch, toast, useMenu }
 import { SegmentedTrack } from "../ui/Segmented";
 import { Pill } from "./settings/SettingsParts";
 import { startBlocked, ultracodeStartOffered } from "../lib/ultracode";
-import { UltracodeStartRow } from "./chat/Ultracode";
+import { UltracodeStartRow } from "./chat/UltracodeControls";
 import { Icon } from "../ui/icons";
 import { ProviderName } from "../ui/ProviderName";
 import { t } from "../i18n";
