@@ -47,6 +47,33 @@ afterEach(async () => {
   host.remove();
 });
 
+it("moves pending Back handling with the viewport width", async () => {
+  await act(async () => root.render(
+    <AgentFilterButton filters={DEFAULT_DIMENSION_FILTERS} onChange={() => {}} facets={NO_FACETS} chatList={false} onToggleChatList={() => {}} />,
+  ));
+  const button = () => host.querySelector<HTMLButtonElement>('[data-testid="agent-filter-button"]')!;
+  const expanded = () => button().getAttribute("aria-expanded");
+
+  await act(async () => button().click());
+  setNarrow(true);
+  await act(async () => Promise.resolve());
+  await act(async () => history.back());
+  await vi.waitFor(() => expect(expanded()).toBe("false"));
+
+  await act(async () => button().click());
+  setNarrow(false);
+  await act(async () => Promise.resolve());
+  await act(async () => history.back());
+  await act(async () => Promise.resolve());
+  expect(expanded()).toBe("true");
+
+  await act(async () => {
+    gate.release();
+    await vi.dynamicImportSettled();
+  });
+  expect(document.querySelector('[role="menu"]')).not.toBeNull();
+});
+
 it("cancels Tab, outside-click, Back and plain Escape while the filter chunk is pending, but not IME Escape", async () => {
   await act(async () => root.render(
     <AgentFilterButton filters={DEFAULT_DIMENSION_FILTERS} onChange={() => {}} facets={NO_FACETS} chatList={false} onToggleChatList={() => {}} />,
@@ -122,31 +149,4 @@ it("hands narrow Back to the loaded menu without a duplicate history entry", asy
   await vi.waitFor(() => expect(button().getAttribute("aria-expanded")).toBe("false"));
   await act(async () => history.back());
   await vi.waitFor(() => expect(overlayDepth(history.state)).toBe(0));
-});
-
-it("moves pending Back handling with the viewport width", async () => {
-  await act(async () => root.render(
-    <AgentFilterButton filters={DEFAULT_DIMENSION_FILTERS} onChange={() => {}} facets={NO_FACETS} chatList={false} onToggleChatList={() => {}} />,
-  ));
-  const button = () => host.querySelector<HTMLButtonElement>('[data-testid="agent-filter-button"]')!;
-  const expanded = () => button().getAttribute("aria-expanded");
-
-  await act(async () => button().click());
-  setNarrow(true);
-  await act(async () => Promise.resolve());
-  await act(async () => history.back());
-  await vi.waitFor(() => expect(expanded()).toBe("false"));
-
-  await act(async () => button().click());
-  setNarrow(false);
-  await act(async () => Promise.resolve());
-  await act(async () => history.back());
-  await act(async () => Promise.resolve());
-  expect(expanded()).toBe("true");
-
-  await act(async () => {
-    gate.release();
-    await vi.dynamicImportSettled();
-  });
-  expect(document.querySelector('[role="menu"]')).not.toBeNull();
 });
