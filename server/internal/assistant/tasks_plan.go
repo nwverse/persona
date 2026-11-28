@@ -513,9 +513,12 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		return "", err
 	}
 	// The plan goes in the item's body too: a client that missed the task_plan event (or raced it) still draws the
-	// card from the conversation itself.
+	// card from the conversation itself. Keep its read-time Start presentation out of storage; presentPlanFeed adds it back.
 	if scope == nil {
-		if _, err := s.appendFeed(ctx, sessionID, feedPlan, p.ID, map[string]any{"plan": s.planWithSpace(ctx, p)}); err != nil {
+		presented := s.planWithSpace(ctx, p)
+		stored := *presented
+		stored.Start = nil
+		if _, err := s.appendFeed(ctx, sessionID, feedPlan, p.ID, map[string]any{"plan": &stored}); err != nil {
 			s.logf("task plan %s: feed: %v", p.ID, err)
 		}
 	}

@@ -144,7 +144,14 @@ nonisolated struct TaskPlan: Codable, Hashable, Identifiable, Sendable {
     }
 
     /// Compatibility baseline: the existing card keeps offering the rule until it reads the server's start projection.
-    var startRememberOffered: Bool { true }
+    /// A current hub offers it only for ordinary start authorization with at least one uncovered writable task.
+    var startRememberOffered: Bool {
+        guard let start else { return true }
+        return start.reason == .startAuthorization && start.remember?.isEmpty == false
+    }
+
+    /// A refreshed plan's withdrawn offer also withdraws an older local tick before Start sends it.
+    func rememberStart(_ selected: Bool) -> Bool { selected && startRememberOffered }
 
     /// The plan with no rule suggested on it: once the suggestion was answered or is gone.
     var withoutSuggestion: TaskPlan {

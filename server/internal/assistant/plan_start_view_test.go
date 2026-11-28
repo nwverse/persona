@@ -3,8 +3,10 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -36,6 +38,31 @@ func TestPlanStartPresentation(t *testing.T) {
 		}
 		if p.Start != nil {
 			t.Fatal("presentation mutated or was stored on the source plan")
+		}
+	})
+
+	t.Run("direct GET returns the read-time projection", func(t *testing.T) {
+		s, _, st := roleContractStoredService(t)
+		raw, err := json.Marshal([]PlanTask{uncovered})
+		if err != nil {
+			t.Fatal(err)
+		}
+		now := time.Now().UTC()
+		if err := st.CreateTaskPlan(ctx, db.TaskPlanRow{ID: "plan_get", Conversation: "side", State: planOpen, Tasks: raw, CreatedAt: now, UpdatedAt: now}); err != nil {
+			t.Fatal(err)
+		}
+		w := request(s, http.MethodGet, "/api/v1/task-plans/plan_get", "")
+		if w.Code != http.StatusOK {
+			t.Fatalf("GET plan: %d %s", w.Code, w.Body.String())
+		}
+		var body struct {
+			Plan *TaskPlan `json:"plan"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		if body.Plan == nil || body.Plan.Start == nil || body.Plan.Start.Reason != assistantwire.PlanStartReasonStartAuthorization || !reflect.DeepEqual(body.Plan.Start.Remember, []int{0}) {
+			t.Fatalf("GET plan start = %+v, want ordinary authorization for task 0", body.Plan)
 		}
 	})
 
@@ -75,6 +102,28 @@ func TestPlanStartPresentation(t *testing.T) {
 		got := s.planWithSpace(ctx, &TaskPlan{ID: "plan_lead", Conversation: "lead", State: planOpen, Tasks: []PlanTask{task}})
 		if got.Start == nil || got.Start.Reason != assistantwire.PlanStartReasonStartAuthorization || !reflect.DeepEqual(got.Start.Remember, []int{0}) {
 			t.Fatalf("authorized continuation start = %+v", got.Start)
+		}
+	})
+
+	t.Run("feed presentation is recomputed without changing stored bytes", func(t *testing.T) {
+		s, _ := trustFixture(t)
+		raw, err := json.Marshal(map[string]any{"plan": &TaskPlan{ID: "plan_feed", Conversation: "side", State: planOpen, Tasks: []PlanTask{uncovered}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		stored := FeedItem{Kind: feedPlan, Body: raw}
+		presented := s.presentPlanFeed(ctx, stored)
+		if string(stored.Body) != string(raw) {
+			t.Fatal("presenting a feed item mutated its stored body")
+		}
+		var body struct {
+			Plan *TaskPlan `json:"plan"`
+		}
+		if err := json.Unmarshal(presented.Body, &body); err != nil {
+			t.Fatal(err)
+		}
+		if body.Plan == nil || body.Plan.Start == nil || body.Plan.Start.Reason != assistantwire.PlanStartReasonStartAuthorization || !reflect.DeepEqual(body.Plan.Start.Remember, []int{0}) {
+			t.Fatalf("feed plan start = %+v, want ordinary authorization for task 0", body.Plan)
 		}
 	})
 

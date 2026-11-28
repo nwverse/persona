@@ -41,7 +41,7 @@ import PersonaWire
 
     private func plan(start: String?) throws -> TaskPlan {
         let extra = start.map { ",\"start\":\($0)" } ?? ""
-        let raw = #"{"id":"p1","conversation":"c1","state":"open","tasks":[{"title":"Edit","prompt":"Edit","machine":"m1","cwd":"/code/app"}]}"#
+        let raw = #"{"id":"p1","conversation":"c1","state":"open","tasks":[{"title":"Edit","prompt":"Edit","machine":"m1","cwd":"/code/app"}]"#
             + extra + "}"
         return try JSONDecoder().decode(TaskPlan.self, from: Data(raw.utf8))
     }
@@ -49,17 +49,22 @@ import PersonaWire
     @Test func currentHubOffersMemoryOnlyForOrdinaryUncoveredWork() throws {
         let offered = try plan(start: #"{"reason":"start_authorization","remember":[0]}"#)
         #expect(offered.startRememberOffered)
+        #expect(offered.rememberStart(true))
         let covered = try plan(start: #"{"reason":"start_authorization"}"#)
         #expect(!covered.startRememberOffered)
+        #expect(!covered.rememberStart(true))
         let owner = try plan(start: #"{"reason":"owner_step","remember":[0]}"#)
         #expect(!owner.startRememberOffered)
+        #expect(!owner.rememberStart(true))
         let unknown = try plan(start: #"{"reason":"future_gate","remember":[0]}"#)
         #expect(!unknown.startRememberOffered)
+        #expect(!unknown.rememberStart(true))
     }
 
     @Test func olderHubWithoutStartKeepsTheLegacyOffer() throws {
         let legacy = try plan(start: nil)
         #expect(legacy.start == nil)
         #expect(legacy.startRememberOffered)
+        #expect(legacy.rememberStart(true))
     }
 }
