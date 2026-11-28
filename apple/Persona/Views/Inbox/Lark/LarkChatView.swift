@@ -949,13 +949,13 @@ struct LarkChatView: View {
     }
 
     private func requestHistory(retry: Bool = false, why: String = "retry") {
-        let resolvedAccount = outbox.identity?.account ?? (isReadOnlySource ? (conversation.sourceID ?? "") : nil)
+        let readOnly = isReadOnlySource
+        let account = readOnly ? nil : outbox.identity?.account
         guard historyVisible, scenePhase == .active, landed, pager.hasOlder,
               retry || ((historyHold.nearTop ?? nearHistory) && !isTopic && !historyHold.settling), !outbox.invalidated,
-              let account = resolvedAccount, let link = chatLink, let api = chatAPI,
+              (readOnly || account != nil), let link = chatLink, let api = chatAPI,
               let request = history.begin(cursor: pager.olderRequest, retry: retry) else { return }
         Self.historyLog.notice("older page before \(request.cursor, privacy: .public) on \(why, privacy: .public): \(historyHold.describe, privacy: .public)")
-        let readOnly = isReadOnlySource
         historyTask = Task {
             do {
                 let page = try await api.larkOlderMessages(conversation.id, before: request.cursor, account: account, topic: isTopic)

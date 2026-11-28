@@ -191,17 +191,20 @@ extension APIClient {
         return q
     }
 
-    /// By hub, account and manager: two managers may be signed in as two users. The default's names none.
-    private var userKey: String { config.url.absoluteString + "#" + (larkAccount.map(String.init) ?? "") + (managerID.map { "@" + $0 } ?? "") }
+    /// By hub, source, account and manager: two messaging sources or managers on the same hub may sign in as different users.
+    private func userKey(for source: String) -> String {
+        config.url.absoluteString + "#" + source + "#" + (larkAccount.map(String.init) ?? "") + (managerID.map { "@" + $0 } ?? "")
+    }
 
     /// The account's user (`GET me`), kept for the run (or read again once older than `maxAge`): the old screens'
     /// `account_id`.
     func messagingUser(_ source: String, refresh: Bool = false, maxAge: TimeInterval = .infinity) async throws -> String {
-        if !refresh, let u = MessagingSources.user(userKey, maxAge: maxAge) { return u }
+        let key = userKey(for: source)
+        if !refresh, let u = MessagingSources.user(key, maxAge: maxAge) { return u }
         let raw = try await request("GET", messagingPath(source, "me"), query: messagingQuery())
         guard let me = try JSONSerialization.jsonObject(with: raw) as? [String: Any], let user = me["user_id"] as? String, !user.isEmpty
         else { throw LarkOutboxIdentity.Failure.unavailable }
-        MessagingSources.remember(user, userKey)
+        MessagingSources.remember(user, key)
         return user
     }
 

@@ -152,7 +152,16 @@ beforeEach(() => {
     } else if (url.includes("/api/v1/messaging/work_chat/status")) {
       body = { configured: true, connected: true, signed_in: true };
     } else if (url.includes("/api/v1/messaging/community_dm/conversations/d8/messages")) {
-      body = { messages: dmMessages, has_older: false };
+      if (url.includes("before=5")) {
+        body = {
+          messages: [
+            { id: "dm0", position: "4", sender: { name: "Alex" }, mine: false, parts: [{ kind: "text", text: "Earlier read-only note" }], text: "Earlier read-only note" },
+          ],
+          has_older: false,
+        };
+      } else {
+        body = { messages: dmMessages, has_older: true, older_cursor: "5" };
+      }
     } else if (url.includes("/api/v1/messaging/community_dm/conversations")) {
       body = { conversations: dmRows };
     } else if (url.includes("/api/v1/messaging/community_dm/status")) {
@@ -247,7 +256,8 @@ describe("multi-source Messages without Lark", () => {
   it("opens a read-only minimal source in-tab without composer or read POSTs, and sends on an interactive source", async () => {
     const m = await load();
 
-    // 1. Open read-only minimal source: shows messages + read-only notice, no composer, no POST /read.
+    // 1. Open read-only minimal source: shows messages + read-only notice, no composer, no POST /read,
+    //    and loads earlier history without sending source id as account or calling GET /me.
     await act(async () => root.render(
       <m.Messages sourceTarget={{ sourceId: "community_dm", id: "d8" }} onToggleSidebar={() => {}} />,
     ));
@@ -256,6 +266,16 @@ describe("multi-source Messages without Lark", () => {
     expect(host.querySelector('[data-testid="messaging-readonly-notice"]')).not.toBeNull();
     expect(host.querySelector("textarea")).toBeNull();
     expect(calls.some((c) => c.url.includes("/community_dm/conversations/d8/read"))).toBe(false);
+
+    const loadEarlierBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes(m.i18n.t("lark-messages.load_earlier")))!;
+    expect(loadEarlierBtn).toBeDefined();
+    await act(async () => loadEarlierBtn.click());
+    await flush();
+    await vi.waitFor(() => expect(host.textContent).toContain("Earlier read-only note"));
+    const olderCall = calls.find((c) => c.url.includes("/community_dm/conversations/d8/messages") && c.url.includes("before=5"));
+    expect(olderCall).toBeDefined();
+    expect(olderCall!.url).not.toContain("account=");
+    expect(calls.some((c) => c.url.includes("/community_dm/me"))).toBe(false);
 
     // 2. Open interactive source: reports read (POST /read) and sends a message (POST /messages).
     await act(async () => root.render(

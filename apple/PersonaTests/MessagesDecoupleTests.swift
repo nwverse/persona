@@ -3,6 +3,21 @@ import Testing
 import PersonaWire
 @testable import Persona
 
+private nonisolated final class RecordedRequests: @unchecked Sendable {
+    private let lock = NSLock()
+    private var list: [(path: String, query: [String: String])] = []
+
+    func record(_ path: String, _ query: [String: String]) {
+        lock.lock(); defer { lock.unlock() }
+        list.append((path, query))
+    }
+
+    var items: [(path: String, query: [String: String])] {
+        lock.lock(); defer { lock.unlock() }
+        return list
+    }
+}
+
 /// Unit tests for vendor-neutral Messages settings, legacy preference migration, capability resolution,
 /// and multi-source conversation merging/filtering.
 @Suite("Messages decoupling and multi-source provider")
@@ -116,5 +131,103 @@ struct MessagesDecoupleTests {
         let workOnly = LarkAgentFeed.rows(chats: merged, loaded: merged, more: false,
                                           agents: [], coding: [], query: "", scope: .source("work_chat"), unreadOnly: false)
         #expect(workOnly.map(\.id) == [work.key])
+    }
+
+    @Test("Read-only messaging source loads older history without GET /me or passing source ID as account")
+    func readOnlySourceOlderHistoryPagingSkipsMeAndAccountParam() async throws {
+        let hubURL = URL(string: "https://readonly-history-\(UUID().uuidString.lowercased()).example.test")!
+        let config = ServerConfig(url: hubURL, token: "test-token")
+        let readOnlySource = try JSON.decoder.decode(
+            ExtensionMessagingSource.self,
+            from: Data("""
+            {"extension":"dm-ext","id":"community_dm","name":"Community DM","capabilities":["read_only"]}
+            """.utf8)
+        )
+        MessagingSources.setSources([readOnlySource], for: hubURL)
+        defer { MessagingSources.setSources([], for: hubURL) }
+
+        let recorder = RecordedRequests()
+
+        let api = APIClient(config: config, transport: { request in
+            recorder.record(request.path, request.query)
+            if request.path.hasSuffix("/me") {
+                throw APIError(status: 501, message: "unsupported", fields: ["code": "unsupported"])
+            }
+            return Data("""
+            {
+              "messages": [
+                {"id":"dm-old","position":"4","sender":{"name":"Alex"},"mine":false,"text":"Earlier update","parts":[{"kind":"text","text":"Earlier update"}]}
+              ],
+              "has_older": false
+            }
+            """.utf8)
+        }).messaging("community_dm")
+
+        let page = try await api.larkOlderMessages("d8", before: "5", account: nil, topic: false)
+        #expect(page.messages.map(\.id) == ["dm-old"])
+        #expect(page.hasOlder == false)
+
+        let requests = recorder.items
+        #expect(requests.count == 1)
+        #expect(requests[0].path == "/api/v1/messaging/community_dm/conversations/d8/messages")
+        #expect(requests[0].query["before"] == "5")
+        #expect(requests[0].query["account"] == nil)
+        #expect(requests[0].query["account_id"] == nil)
+        #expect(!requests.contains(where: { $0.path.hasSuffix("/me") }))
+    }
+
+    @Test("Interactive messaging source still verifies GET /me ownership during older history paging")
+    func interactiveSourceOlderHistoryVerifiesAccountAndIsolatesUserCacheBySource() async throws {
+        let hubURL = URL(string: "https://interactive-history-\(UUID().uuidString.lowercased()).example.test")!
+        let config = ServerConfig(url: hubURL, token: "test-token")
+        let workSource = try JSON.decoder.decode(
+            ExtensionMessagingSource.self,
+            from: Data("""
+            {"extension":"work-ext","id":"work_chat","name":"Work Chat","capabilities":["send","read"]}
+            """.utf8)
+        )
+        let teamSource = try JSON.decoder.decode(
+            ExtensionMessagingSource.self,
+            from: Data("""
+            {"extension":"team-ext","id":"team_chat","name":"Team Chat","capabilities":["send","read"]}
+            """.utf8)
+        )
+        MessagingSources.setSources([workSource, teamSource], for: hubURL)
+        defer { MessagingSources.setSources([], for: hubURL) }
+
+        let apiWork = APIClient(config: config, transport: { request in
+            if request.path == "/api/v1/messaging/work_chat/me" {
+                return Data("{\"user_id\":\"user-work\"}".utf8)
+            }
+            if request.path == "/api/v1/messaging/team_chat/me" {
+                return Data("{\"user_id\":\"user-team\"}".utf8)
+            }
+            #expect(request.query["before"] == "40")
+            #expect(request.query["account"] == nil)
+            return Data("""
+            {
+              "messages": [
+                {"id":"w-old","position":"39","sender":{"name":"Taylor"},"mine":false,"text":"Older note","parts":[{"kind":"text","text":"Older note"}]}
+              ],
+              "has_older": false
+            }
+            """.utf8)
+        }).messaging("work_chat")
+
+        let okPage = try await apiWork.larkOlderMessages("w10", before: "40", account: "user-work", topic: false)
+        #expect(okPage.messages.map(\.id) == ["w-old"])
+
+        // Mismatched account (e.g., source id passed by mistake or switched account) must still fail with lark_account_changed.
+        do {
+            _ = try await apiWork.larkOlderMessages("w10", before: "40", account: "work_chat", topic: false)
+            Issue.record("Expected lark_account_changed when account does not match GET /me user_id")
+        } catch let error as APIError {
+            #expect(error.code == "lark_account_changed")
+        }
+
+        // Cached user_id for work_chat must not leak into team_chat on the same hub.
+        let apiTeam = apiWork.messaging("team_chat")
+        let teamUser = try await apiTeam.messagingUser("team_chat")
+        #expect(teamUser == "user-team")
     }
 }
