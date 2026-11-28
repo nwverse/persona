@@ -45,6 +45,33 @@ func TestMCPLegacyBytes(t *testing.T) {
 	}
 }
 
+func TestMCPAgentKnowledgeGoldens(t *testing.T) {
+	path := "testdata/mcp_agent_knowledge.json"
+	got := make(map[string]MCPTool)
+	for _, name := range []string{"kb_agent_search", "kb_agent_read"} {
+		for _, lang := range []string{"en", "zh-Hans", "ja"} {
+			got[name+"/"+lang] = Tool(name, lang)
+		}
+	}
+	raw, err := json.MarshalIndent(got, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw = append(raw, '\n')
+	if os.Getenv("UPDATE_GOLDEN") == "1" {
+		if err := os.WriteFile(path, raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(raw) != string(want) {
+		t.Fatal("Agent knowledge tool catalog changed; rerun with UPDATE_GOLDEN=1 and review the diff")
+	}
+}
+
 func withoutDescriptions(v any) any {
 	switch x := v.(type) {
 	case map[string]any:
