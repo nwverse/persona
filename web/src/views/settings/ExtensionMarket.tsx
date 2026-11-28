@@ -173,8 +173,8 @@ export function MarketCatalog({
                 aria-checked={on}
                 onClick={() => setMarket(m.id)}
                 className={cx(
-                  "flex h-7 items-center whitespace-nowrap rounded-full px-3 text-[12px] transition-[background-color,box-shadow,color] duration-150",
-                  on ? "bg-accent-tint font-medium text-accent-ink shadow-[inset_0_0_0_1px_var(--accent)]" : "text-ink-2 shadow-hairline hover:bg-hover",
+                  "inline-flex h-7 shrink-0 items-center whitespace-nowrap rounded-full px-3 text-label transition-colors duration-150",
+                  on ? "bg-ink font-medium text-surface" : "bg-surface text-ink-2 shadow-hairline hover:bg-hover hover:text-ink",
                 )}
               >
                 {m.name}
@@ -311,7 +311,22 @@ export function MarketCatalog({
 /** `manager`: whose copy it is for (an upgrade from another manager's extension page, docs/assistant/managers.md "Clients"): its
  *  catalog, preview, consent and operation are that manager's, named on each request, and the page says so; none: the
  *  default's. */
-export function MarketItem({ market, id, manager, onBack, onInstalled }: { market: string; id: string; manager?: string; onBack?: () => void; onInstalled: (id: string) => void }) {
+export function MarketItem({
+  market,
+  id,
+  manager,
+  onBack,
+  onInstalled,
+  onOpenSettings,
+}: {
+  market: string;
+  id: string;
+  manager?: string;
+  onBack?: () => void;
+  onInstalled: (id: string) => void;
+  /** Optional shortcut to jump directly to the installed extension's Settings detail (used by integrations_v2). */
+  onOpenSettings?: (id: string) => void;
+}) {
   const managerName = useRoster()?.managers.find((m) => m.id === manager)?.name ?? manager;
   const [it, setIt] = useState<CatalogItem | null>(null);
   const client = useMarketScope(manager, id);
@@ -433,19 +448,31 @@ export function MarketItem({ market, id, manager, onBack, onInstalled }: { marke
           </div>
         )}
         {it && packageDownloads(it.downloads) !== null && <Row label={t("settings-extensions.package_downloads_label")} hint={t("settings-extensions.package_downloads_definition")} wrapHint><span data-extension-downloads>{formatNumber(it.downloads!)}</span></Row>}
-        {it && st && (st.kind === "install" || st.kind === "upgrade" || canUninstall(it)) && (
+        {it && st && (st.kind === "install" || st.kind === "upgrade" || canUninstall(it) || Boolean(it.installed && onOpenSettings)) && (
           <div className="flex flex-wrap items-center gap-2 border-t border-line bg-inset px-4 py-2.5">
             {canUninstall(it) && (
-              <Button tone="quiet" icon="trash" onClick={() => setRemoving(true)} className="text-red enabled:hover:text-red">
+              <Button tone="quiet" icon="trash" onClick={() => setRemoving(true)} className="whitespace-nowrap text-red enabled:hover:text-red">
                 {t("settings-extensionmarket.uninstall")}
               </Button>
             )}
-            <span className="flex-1" />
-            {(st.kind === "install" || st.kind === "upgrade") && (
-              <Button tone="primary" icon={st.kind === "upgrade" ? "up" : "download"} busy={previewing || (stepped && isActive(op))} onClick={() => void look()}>
-                {st.kind === "upgrade" ? t("settings-extensionmarket.upgrade_to", { version: it.version }) : t("settings-extensionmarket.install")}
-              </Button>
-            )}
+            <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
+              {it.installed && onOpenSettings && (
+                <Button
+                  tone={st.kind === "upgrade" ? "secondary" : "primary"}
+                  icon="gear"
+                  testId="market-item-open-settings"
+                  onClick={() => onOpenSettings(it.rename_from || it.id)}
+                  className="whitespace-nowrap"
+                >
+                  {t("settings-extensionmarket.open_settings")}
+                </Button>
+              )}
+              {(st.kind === "install" || st.kind === "upgrade") && (
+                <Button tone="primary" icon={st.kind === "upgrade" ? "up" : "download"} busy={previewing || (stepped && isActive(op))} onClick={() => void look()} className="whitespace-nowrap">
+                  {st.kind === "upgrade" ? t("settings-extensionmarket.upgrade_to", { version: it.version }) : t("settings-extensionmarket.install")}
+                </Button>
+              )}
+            </div>
           </div>
         )}
         {stepped && op && op.state !== "succeeded" && op.state !== "canceled" && (

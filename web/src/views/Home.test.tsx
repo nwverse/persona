@@ -1,9 +1,10 @@
 // The overview ("Overview") rendered statically (#2320): a waiting card is something to do, and "Mark all as seen" is there whenever
 // an agent is unread, though its tab is filed under "Stuck, take a look" or "Working".
-import { describe, expect, it, vi } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { Interaction, Machine, Session } from "../lib/types";
 import type { Todo } from "../lib/todos";
+import { approvalRules } from "../lib/approval-impact-load";
 
 vi.hoisted(() => {
   const g = globalThis as Record<string, unknown>;
@@ -70,6 +71,10 @@ const markAll = (html: string) => html.match(/<button [^>]*title="将 (\d+) 个�
 // where a group's heading is in the page (-1: not there)
 const heading = (html: string, title: string) => html.indexOf(`>${title}</h2>`);
 const buttonLabels = (html: string) => (html.match(/<button\b[^>]*>[\s\S]*?<\/button>/g) ?? []).map((button) => button.replace(/<[^>]*>/g, ""));
+
+
+// the approval rules a permission row reads come in a chunk of their own (lib/approval-impact-load.ts, #18057)
+beforeAll(() => approvalRules.load());
 
 describe("the overview", () => {
   it("restores green unread success badges without tinting Needs you rows", () => {

@@ -394,7 +394,6 @@
   "slim_wait_prereq": "等前置",
   "slim_wait_prereq_target": "等前置：{target}",
   "slim_wait_target": "等：{target}",
-  "slim_wait_external": "等外部",
   "slim_wait_reply": "等回复",
   "slim_wait_reply_target": "等回复：{target}",
   "slim_wait_merge_review": "待审阅",

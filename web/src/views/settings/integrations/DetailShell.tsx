@@ -13,15 +13,15 @@ import { ownerHeaders, sameManager, useShownManager } from "../../../lib/manager
 import { managerOf, useRoster } from "../../../lib/managers";
 import { navigate } from "../../../lib/router";
 import { subscriptionsHref, type SubscriptionCounts, type SubscriptionsScope } from "../../../lib/subscriptions";
-import { Button, cx, IconButton, Spinner } from "../../../ui/atoms";
+import { Button, cx, IconButton } from "../../../ui/atoms";
 import { BrandMark } from "../../../ui/BrandMark";
 import { ChannelMark } from "../../../ui/ChannelMark";
 import { Icon } from "../../../ui/icons";
 import { countsText } from "../../subscriptions/SubscriptionsEntry";
 import { settingsHref } from "../href";
-import { OwnerMark } from "../OwnerMark";
-import { Group, Pill, Row, SettingsHint } from "../SettingsParts";
+import { Group, Row, SettingsHint } from "../SettingsParts";
 import type { IntegrationSectionId } from "./model";
+import { CrossAssistantBanner, IntegrationHero, ReadOnlyBanner, SectionHeading } from "./primitives";
 import { projectionStatus } from "./projectedCatalog";
 import { ProjectionDetailIssues, type ProjectedDetail } from "./projectedDetail";
 
@@ -40,6 +40,7 @@ export interface IntegrationDetailSlots {
   extensionSettings?: ReactNode;
   informationAccess?: ReactNode;
   lifecycle?: ReactNode;
+  danger?: ReactNode;
 }
 
 export interface IntegrationDetailShellProps {
@@ -58,6 +59,11 @@ export interface IntegrationDetailShellProps {
   status?: ReactNode;
   headerLoading?: boolean;
   headerBody?: ReactNode;
+  heroControl?: ReactNode;
+  heroActionStrip?: ReactNode;
+  heroActionTone?: "neutral" | "caution" | "danger";
+  readOnlyNotice?: ReactNode;
+  readOnlyAction?: ReactNode;
   hideHeaderCard?: boolean;
   projection?: ProjectedDetail;
   banner?: ReactNode;
@@ -112,7 +118,7 @@ function SectionBlock({
 }) {
   return (
     <section data-integration-section={id} data-integration-slot={slot} aria-label={title} className="mb-6">
-      <h2 className="mb-2 px-1 text-label font-semibold text-ink-3">{title}</h2>
+      <SectionHeading title={title} />
       {children}
     </section>
   );
@@ -120,14 +126,15 @@ function SectionBlock({
 
 /**
  * Capability-composed detail container shell.
- * Enforces one consistent header, owning-assistant bar, and canonical capability slot order:
+ * Enforces L1-L4 attention hierarchy, one consistent header, cross-assistant/read-only framing,
+ * and canonical capability slot order:
  *   1. connection
  *   2. conversation_and_push (channel)
  *   3. inbox_and_sync (inbox)
  *   4. external_sources (ConnectorExternalSourceSettings — always after Inbox & Sync)
  *   5. extension_configuration (extension-settings)
- *   6. information_access (ExtensionInfoAccess)
- *   7. lifecycle (management)
+ *   6. information_access (ExtensionInfoAccess — folded into L4 maintenance card)
+ *   7. lifecycle & danger (L4 maintenance card + bottom DangerZone)
  */
 export function IntegrationDetailShell({
   id,
@@ -145,6 +152,11 @@ export function IntegrationDetailShell({
   status,
   headerLoading = false,
   headerBody,
+  heroControl,
+  heroActionStrip,
+  heroActionTone,
+  readOnlyNotice,
+  readOnlyAction,
   hideHeaderCard = false,
   projection,
   banner,
@@ -156,6 +168,8 @@ export function IntegrationDetailShell({
   const shown = useShownManager();
   const crossAssistant = Boolean(manager && !sameManager(manager, shown));
   const ownerName = manager ? managerOf(roster, manager)?.name ?? manager : "";
+  const showTopBar = Boolean(onBack || onRefresh);
+  const hasManagement = Boolean(slots.informationAccess || slots.lifecycle || slots.danger);
 
   return (
     <div
@@ -163,59 +177,48 @@ export function IntegrationDetailShell({
       data-integration-kind={kind}
       data-integration-resource={resourceKey}
     >
-      <div data-integration-detail-bar className="mb-3 flex flex-wrap items-center gap-2">
-        {onBack && (
-          <Button tone="quiet" icon="chevronLeft" onClick={onBack} className="touch-hit -ml-2">
-            {backLabel ?? t("settings-integrations.back")}
-          </Button>
-        )}
-        <OwnerMark manager={manager} />
-        {crossAssistant && onSwitchAssistant && ownerName && (
-          <Button
-            tone="secondary"
-            size="sm"
-            className="touch-hit"
-            testId="integration-detail-switch-assistant"
-            onClick={onSwitchAssistant}
-          >
-            {t("settings-integrations.switch_assistant_integrations", { name: ownerName })}
-          </Button>
-        )}
-        <span className="flex-1" />
-        {onRefresh && (
-          <IconButton
-            icon="retry"
-            label={t("settings-integrations.refresh")}
-            onClick={onRefresh}
-            disabled={refreshDisabled}
-          />
-        )}
-      </div>
+      {showTopBar && (
+        <div data-integration-detail-bar className="mb-3 flex flex-wrap items-center gap-2">
+          {onBack && (
+            <Button tone="quiet" icon="chevronLeft" onClick={onBack} className="touch-hit -ml-2">
+              {backLabel ?? t("settings-integrations.back")}
+            </Button>
+          )}
+          <span className="flex-1" />
+          {onRefresh && (
+            <IconButton
+              icon="retry"
+              label={t("settings-integrations.refresh")}
+              onClick={onRefresh}
+              disabled={refreshDisabled}
+            />
+          )}
+        </div>
+      )}
+
+      {crossAssistant && manager && (
+        <CrossAssistantBanner
+          manager={manager}
+          ownerName={ownerName}
+          onSwitchAssistant={onSwitchAssistant}
+        />
+      )}
 
       {!hideHeaderCard && (
-        <section className="mb-6 overflow-hidden rounded-card bg-surface shadow-card">
-          <div className="flex items-center gap-3 px-4 py-3.5">
-            {mark}
-            <div className="min-w-0 flex-1">
-              <div className="flex min-w-0 items-center gap-2">
-                {title && <h1 className="truncate text-card-title font-semibold text-ink">{title}</h1>}
-                {badge && <Pill>{badge}</Pill>}
-              </div>
-              {status && (
-                <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-label text-ink-3">
-                  {status}
-                </div>
-              )}
-            </div>
-            {headerLoading && <Spinner />}
-          </div>
-          {headerBody && (
-            <div className="flex flex-col gap-1.5 border-t border-line px-4 py-3">
-              {headerBody}
-            </div>
-          )}
-        </section>
+        <IntegrationHero
+          mark={mark}
+          title={title}
+          badge={badge}
+          status={status}
+          loading={headerLoading}
+          control={heroControl}
+          body={headerBody}
+          actionStrip={heroActionStrip}
+          actionTone={heroActionTone}
+        />
       )}
+
+      {readOnlyNotice && <ReadOnlyBanner reason={readOnlyNotice} action={readOnlyAction} />}
 
       <ProjectionDetailIssues projection={projection} />
       {banner}
@@ -254,16 +257,32 @@ export function IntegrationDetailShell({
         </SectionBlock>
       )}
 
-      {slots.informationAccess && (
-        <div data-integration-slot="information_access">
-          {slots.informationAccess}
-        </div>
-      )}
-
-      {slots.lifecycle && (
-        <SectionBlock id="management" slot="lifecycle" title={t("settings-integrations.section_management")}>
-          {slots.lifecycle}
-        </SectionBlock>
+      {hasManagement && (
+        <section
+          data-integration-section="management"
+          aria-label={t("settings-integrations.section_management")}
+          className="mb-6"
+        >
+          <SectionHeading title={t("settings-integrations.section_management")} />
+          {(slots.informationAccess || slots.lifecycle) && (
+            <div
+              data-integration-maintenance
+              className="mb-6 divide-y divide-line overflow-hidden rounded-card bg-surface shadow-card"
+            >
+              {slots.informationAccess && (
+                <div data-integration-slot="information_access" className="divide-y divide-line empty:hidden">
+                  {slots.informationAccess}
+                </div>
+              )}
+              {slots.lifecycle && (
+                <div data-integration-slot="lifecycle" className="divide-y divide-line empty:hidden">
+                  {slots.lifecycle}
+                </div>
+              )}
+            </div>
+          )}
+          {slots.danger}
+        </section>
       )}
 
       {footer}

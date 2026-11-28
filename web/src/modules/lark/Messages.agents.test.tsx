@@ -50,6 +50,7 @@ const load = async () => {
     ...(await import("./mix")),
     ...(await import("../../views/settings/MessagesSettings")),
     ...(await import("../../lib/agents")),
+    ...(await import("../../ui/CodingAgentAvatar")),
     store: await import("../../lib/store"),
     i18n: await import("../../i18n"),
   };
@@ -105,6 +106,7 @@ describe("personal Agents on the Messages page", () => {
   it("are mixed with the chats by their latest message, each with its service and last line", async () => {
     const m = await load();
     await act(async () => root.render(<m.Messages onToggleSidebar={() => {}} />));
+    await act(async () => { await m.avatarParts.load(); });
     await flush();
     expect(rowKeys()).toEqual(["c9", "agent:example:a8", "agent:example:a7", "c5", "agent:example:a3"]);
     const a7 = host.querySelector<HTMLAnchorElement>('[data-chat="agent:example:a7"]')!;
@@ -120,6 +122,7 @@ describe("personal Agents on the Messages page", () => {
   it("show what is left of their allowance as a ring and a battery, and nothing without a figure", async () => {
     const m = await load();
     await act(async () => root.render(<m.Messages onToggleSidebar={() => {}} />));
+    await act(async () => { await m.avatarParts.load(); });
     await flush();
     const row = (key: string) => host.querySelector<HTMLElement>(`[data-chat="${key}"]`)!;
     // show: false is an older account's default, not "don't draw"
@@ -135,6 +138,7 @@ describe("personal Agents on the Messages page", () => {
     conversations = { conversations: [chat("c9", 9), chat("c5", 5)], next_cursor: "2" };
     const m = await load();
     await act(async () => root.render(<m.Messages onToggleSidebar={() => {}} />));
+    await act(async () => { await m.avatarParts.load(); });
     await flush();
     expect(rowKeys()).toEqual(["c9", "agent:example:a8", "agent:example:a7", "c5"]);
   });
@@ -143,6 +147,7 @@ describe("personal Agents on the Messages page", () => {
     const m = await load();
     m.updateAgentPrefs((p) => m.togglePin(p, "example:a7"));
     await act(async () => root.render(<m.Messages onToggleSidebar={() => {}} />));
+    await act(async () => { await m.avatarParts.load(); });
     await flush();
     expect(shelfKeys()).toEqual(["agent:example:a7", "p1"]);
     expect(rowKeys()).not.toContain("agent:example:a7");
@@ -153,6 +158,7 @@ describe("personal Agents on the Messages page", () => {
   it("can be filtered to, or away, and searched with the chats", async () => {
     const m = await load();
     await act(async () => root.render(<m.Messages onToggleSidebar={() => {}} />));
+    await act(async () => { await m.avatarParts.load(); });
     await flush();
     const chip = (label: string) => [...host.querySelectorAll("button")].find((b) => b.textContent === label)!;
     await act(async () => chip(m.i18n.t("lark-messages.filter_agents")).click());
@@ -174,6 +180,7 @@ describe("personal Agents on the Messages page", () => {
     const m = await load();
     m.setMessagesMix(false);
     await act(async () => root.render(<m.Messages onToggleSidebar={() => {}} />));
+    await act(async () => { await m.avatarParts.load(); });
     await flush();
     expect(rowKeys()).toEqual(["c9", "c5"]);
     expect(host.textContent).not.toContain(m.i18n.t("lark-messages.filter_agents"));
@@ -232,6 +239,7 @@ describe("coding Agents on the Messages page (opt-in)", () => {
     expect(codingSwitch.getAttribute("aria-checked")).toBe("false");
 
     await act(async () => root.render(<m.Messages onToggleSidebar={() => {}} />));
+    await act(async () => { await m.avatarParts.load(); });
     await flush();
     expect(rowKeys()).not.toContain("coding:m1/s6");
     expect(host.textContent).not.toContain(m.i18n.t("lark-messages.filter_coding"));
@@ -256,6 +264,7 @@ describe("coding Agents on the Messages page (opt-in)", () => {
     });
 
     await act(async () => root.render(<m.Messages onToggleSidebar={() => {}} />));
+    await act(async () => { await m.avatarParts.load(); });
     await flush();
 
     // Pinned coding Agent sits on the shelf and leaves the list; archived and assistant rows stay excluded.

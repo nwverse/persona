@@ -2,7 +2,7 @@ import { mailReading } from "../../lib/mail";
 import { getState } from "../../lib/store";
 import { INBOX_SOURCES_FEATURE } from "../../lib/subscriptions";
 import { t } from "../../i18n";
-import { LOCAL_SHORTCUTS, SHORTCUTS } from "../../lib/shortcuts";
+import { LOCAL_SHORTCUTS, SHORTCUTS } from "../../lib/shortcut-catalog";
 import { registeredModules } from "../../core/module-host";
 import { enabledSettingsTabs } from "../../core/module-settings";
 import { MODULE_FEATURES_ID } from "../../core/module-features";

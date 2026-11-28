@@ -1,9 +1,14 @@
-import { describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
+import { approvalRules } from "./approval-impact-load";
 import { quickAnswers, withHeld, type HeldRow } from "./quick-answers";
 import type { Interaction } from "./types";
 
 const ix = (o: Partial<Interaction>): Interaction => ({ id: "i", machine_id: "m", session_id: "s", kind: "permission", ...o }) as Interaction;
 const opts = (n: number) => Array.from({ length: n }, (_, i) => ({ label: `选项 ${i + 1}` }));
+
+
+// the approval rules a permission row reads come in a chunk of their own (lib/approval-impact-load.ts, #18057)
+beforeAll(() => approvalRules.load());
 
 describe("quickAnswers (#4090, as iOS's 需要你 cards)", () => {
   it("allows or denies a permission with the chat card's bodies", () => {

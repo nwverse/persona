@@ -3,7 +3,7 @@
 // other modules add commands through (`registerContextCommands`). Pure apart from the small store.
 import { t } from "../i18n";
 import { useSyncExternalStore } from "react";
-import { chordParts, SCOPE_LABEL, SHORTCUTS, DIGITS, type Bindings, type Platform } from "./shortcuts";
+import { chordParts, DIGITS, type Bindings, type LabeledShortcutDef, type Platform, type ShortcutScope } from "./shortcuts";
 import type { Route } from "./router";
 import type { PaneState, TermSpace } from "./terminals";
 import type { AgentSurface } from "./agent-kind";
@@ -130,6 +130,9 @@ export interface AppCommandInput {
   run: (id: string, digit?: number) => void;
   /** The machines, in the order ⌘1–9 counts them. */
   machines: { id: string; name: string }[];
+  /** Localized commands and scope headings, supplied by the lazy palette's shortcut-labels.ts. */
+  shortcuts: readonly LabeledShortcutDef[];
+  scopeLabels: Readonly<Record<ShortcutScope, string>>;
   /** Commands that have no shortcut ("New agent…"). */
   extra?: PaletteCommand[];
   platform?: Platform;
@@ -138,10 +141,10 @@ export interface AppCommandInput {
 /** The registered commands with their chords, grouped by where they work; the machine command becomes one per machine. */
 export function appCommands(input: AppCommandInput): PaletteCommand[] {
   const out: PaletteCommand[] = [];
-  for (const def of SHORTCUTS) {
+  for (const def of input.shortcuts) {
     if (!input.available(def.id)) continue;
     const chord = input.bindings[def.id] ?? def.chord;
-    const section = SCOPE_LABEL[def.scope];
+    const section = input.scopeLabels[def.scope];
     if (chord.endsWith(`+${DIGITS}`)) {
       input.machines.slice(0, 9).forEach((m, i) => {
         out.push({ id: `app:${def.id}:${i + 1}`, title: t("lib-palette.switch_machine", { name: m.name }), section, icon: def.icon, chord: chord.replace(DIGITS, String(i + 1)), keywords: t("lib-palette.machine_keywords"), run: () => input.run(def.id, i + 1) });
