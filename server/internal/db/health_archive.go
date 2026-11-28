@@ -4,11 +4,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -459,23 +457,6 @@ func (d *DB) HealthArchiveChanges(ctx context.Context, after assistantwire.Healt
 	return out, err
 }
 
-func healthArchiveCursor(at time.Time, id assistantwire.HealthArchiveSampleUUID) string {
-	return base64.RawURLEncoding.EncodeToString([]byte(at.UTC().Format(time.RFC3339Nano) + "|" + string(id)))
-}
-
-func parseHealthArchiveCursor(c string) (time.Time, string, error) {
-	b, err := base64.RawURLEncoding.DecodeString(c)
-	if err != nil {
-		return time.Time{}, "", ErrHealthArchiveCursor
-	}
-	at, id, ok := strings.Cut(string(b), "|")
-	t, err := time.Parse(time.RFC3339Nano, at)
-	if !ok || err != nil || id == "" {
-		return time.Time{}, "", ErrHealthArchiveCursor
-	}
-	return t, id, nil
-}
-
 // HealthArchiveSamples is a page of one type's stored samples by start, then uuid (keyset), live ones only unless
 // q.IncludeDeleted; a tombstone of a sample never stored has no start and is only in the change feed. A cursor it did
 // not write is ErrHealthArchiveCursor.
@@ -483,10 +464,11 @@ func (d *DB) HealthArchiveSamples(ctx context.Context, q assistantwire.HealthArc
 	out := assistantwire.HealthArchiveSamplePage{Samples: []assistantwire.HealthArchiveSample{}}
 	afterAt, afterID := time.Time{}, ""
 	if q.Cursor != "" {
-		var err error
-		if afterAt, afterID, err = parseHealthArchiveCursor(q.Cursor); err != nil {
-			return out, err
+		at, id, ok := assistantwire.ParseHealthArchiveCursor(q.Cursor)
+		if !ok {
+			return out, ErrHealthArchiveCursor
 		}
+		afterAt, afterID = at, string(id)
 	}
 	err := d.readArchive(ctx, func(tx pgx.Tx, high int64) error {
 		rows, err := tx.Query(ctx, `SELECT `+healthArchiveColumns+` WHERE s.type = $1 AND s.start_at IS NOT NULL
@@ -504,7 +486,7 @@ func (d *DB) HealthArchiveSamples(ctx context.Context, q assistantwire.HealthArc
 		if len(page) > q.Limit {
 			page, out.HasMore = page[:q.Limit], true
 			last := page[q.Limit-1]
-			out.NextCursor = healthArchiveCursor(last.Start.Time(), last.UUID)
+			out.NextCursor = assistantwire.HealthArchiveCursorAt(last.Start.Time(), last.UUID)
 		}
 		out.Samples, out.HighWater = page, strconv.FormatInt(high, 10)
 		return nil

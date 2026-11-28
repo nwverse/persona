@@ -474,6 +474,13 @@ func TestEveryExtensionRouteIsBounded(t *testing.T) {
 		"GET /api/v1/assistant":                            "manager",
 		"GET /api/v1/assistant/capabilities":               "manager",
 		"GET /api/v1/assistant/entries":                    "manager", // TestAssistantEntriesStayOnTokenManager
+		// The Health archive's reads (health.archive.read): the token manager's own archive, relayed like every
+		// assistant route; no selector reaches another manager's.
+		"GET /api/v1/assistant/health/archive/changes":      "manager",
+		"GET /api/v1/assistant/health/archive/samples":      "manager",
+		"GET /api/v1/assistant/health/archive/status":       "manager",
+		"GET /api/v1/assistant/health/archive/settings":     "manager",
+		"GET /api/v1/assistant/health/archive/batches/{id}": "manager",
 		"POST /api/v1/assistant/conversations":             "manager",
 		"GET /api/v1/assistant/conversations/{id}/feed":    "path",
 		"POST /api/v1/assistant/conversations/{id}/stop":   "path",
