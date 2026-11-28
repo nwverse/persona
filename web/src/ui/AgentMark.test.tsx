@@ -4,7 +4,7 @@ import { MARKED_AGENTS } from "../lib/agent-kind";
 import { AgentMark, SessionMark } from "./AgentMark";
 
 const draw = (agent: string | undefined, props: Partial<Parameters<typeof AgentMark>[0]> = {}) => renderToStaticMarkup(<AgentMark agent={agent} size={14} {...props} />);
-// the image's address: an <img src> or a mask's url() (Vite inlines files this small as data URIs, so it is the whole file)
+// the image's address: an <img src> or a mask's url() (each mark is a file of its own, `?no-inline`)
 const src = (html: string) => /(?:src="|url\(&quot;)(.+?)(?:"|&quot;)/.exec(html)?.[1];
 
 describe("AgentMark", () => {
