@@ -60,7 +60,10 @@ func (s *Service) setChannelTestClock(now func() time.Time) {
 
 func (s *Service) threadBindingForTest(ctx context.Context, id string, m channel.Message) (threadBindingRef, channel.View, error) {
 	v, _ := s.pluginChannel(ctx, id)
-	v2 := s.integrationsV2On(ctx)
+	v2, err := s.integrationsV2On(ctx)
+	if err != nil {
+		return threadBindingRef{}, v, err
+	}
 	s.chans.mu.Lock()
 	defer s.chans.mu.Unlock()
 	binding, err := s.resolveThreadBindingLocked(ctx, id, m, v, v2)

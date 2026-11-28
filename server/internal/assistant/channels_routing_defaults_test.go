@@ -10,7 +10,53 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/channel"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
+
+func TestChannelReceiveColdSettingsReadFailureCanRetry(t *testing.T) {
+	_, f, _ := threadsChannelService(t, true)
+	st := &memStore{}
+	st.setRawSetting(settingsKey, []byte(`{"main":"m1","machine_id":"server","integrations_v2":false}`))
+	st.setRawSetting(channelsKey, []byte(`{"examplechat":{"thread_mode":"channel_default"}}`))
+	st.failKey(settingsKey, errors.New("temporarily unavailable"))
+	s := New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t)})
+	receive := func() error {
+		return s.ChannelReceive(t.Context(), ChannelReceive{
+			Channel: "examplechat",
+			Message: json.RawMessage(`{"id":"retry","text":"continue the group","chat_id":"group","chat_kind":"group","thread":"old-thread"}`),
+		})
+	}
+	err := receive()
+	var retry *rpc.Error
+	if !errors.As(err, &retry) || retry.Code != CodeTryAgain {
+		t.Fatalf("cold receipt = %v, want try_again", err)
+	}
+	if _, found := st.rawSetting(channelsStateKey); found {
+		t.Fatal("unreadable settings consumed the message ID")
+	}
+	for _, path := range []string{"/api/v1/assistant", "/api/v1/channels", "/api/v1/channels/examplechat"} {
+		if w := channelAPIRequest(t, s, http.MethodGet, path, "full", ""); w.Code != http.StatusServiceUnavailable {
+			t.Errorf("GET %s with unreadable settings = %d, want 503", path, w.Code)
+		}
+	}
+	st.failKey(settingsKey, nil)
+	if err := receive(); err != nil {
+		t.Fatal(err)
+	}
+	waitAdmissionDrained(t, s)
+	if f.sent() != 1 || boundThread(s, "old-thread") == "" || lastSendOnceSession(f) != "" {
+		t.Fatalf("retry bypassed the saved opt-out: starts=%d route=%q", f.sent(), lastSendOnceSession(f))
+	}
+	assertIntegrationsV2Flag(t, s, false)
+	s.prefs.mu.Lock()
+	s.prefs.at = time.Time{}
+	s.prefs.mu.Unlock()
+	st.failKey(settingsKey, errors.New("temporarily unavailable again"))
+	assertIntegrationsV2Flag(t, s, false)
+	if on, err := s.integrationsV2On(t.Context()); err != nil || on {
+		t.Fatalf("warm read failure lost the last good opt-out: on=%v err=%v", on, err)
+	}
+}
 
 func TestChannelRouteKeyPartialClassification(t *testing.T) {
 	var bindings threadBindingIndex

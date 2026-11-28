@@ -16,10 +16,12 @@ type channelAdmission struct {
 // No node or channel RPC runs under the book lock. Reserve before persisting the claim so a later command cannot
 // overtake a durable receipt. A failed write rolls both changes back for redelivery.
 func (s *Service) admitChannelMessage(ctx context.Context, id string, m channel.Message) (*channelAdmission, error) {
-	v2 := s.integrationsV2On(ctx)
+	v2, err := s.integrationsV2On(ctx)
+	if err != nil {
+		return nil, err
+	}
 	var v channel.View
 	if v2 {
-		var err error
 		v, _, err = s.pluginChannelNow(ctx, id)
 		if err != nil {
 			return nil, err

@@ -491,7 +491,10 @@ func (s *Service) textChannels(ctx context.Context) []channel.View {
 		return nil
 	}
 	var out []channel.View
-	v2 := s.integrationsV2On(ctx)
+	v2, err := s.integrationsV2On(ctx)
+	if err != nil {
+		return nil
+	}
 	for _, v := range list {
 		if v.Source == channel.SourcePlugin && v.Kind == channel.KindIM && v.State == channel.StateConnected {
 			out = append(out, s.filledChannel(ctx, v, v2))

@@ -163,7 +163,10 @@ func (s *Service) channelView(ctx context.Context, id string, v2 bool) (channel.
 }
 
 func (s *Service) channelDetail(ctx context.Context, id string) (channel.Detail, bool, error) {
-	v2 := s.integrationsV2On(ctx)
+	v2, err := s.integrationsV2On(ctx)
+	if err != nil {
+		return channel.Detail{}, false, err
+	}
 	v, ok, err := s.channelView(ctx, id, v2)
 	if err != nil || !ok {
 		return channel.Detail{}, ok, err
