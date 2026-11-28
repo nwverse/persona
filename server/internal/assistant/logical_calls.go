@@ -370,7 +370,7 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 	}
 	epoch := c.Epoch
 	err = withEpoch(ctx, machine, id, epoch, deliver)
-	if logicalSendMethod(method) && errors.Is(err, db.ErrConversationEpoch) {
+	if logicalSendMethod(method) && !dispatched && errors.Is(err, db.ErrConversationEpoch) {
 		// A switch activated between the read above and the lock: the message is not refused for that. It goes once more
 		// at the conversation's new epoch, where the queue or the new segment takes it (the 409s a switch used to cause).
 		if next, rerr := st.LogicalConversation(ctx, machine, id); rerr == nil && next != nil && !next.Deleted && next.Epoch != epoch {
