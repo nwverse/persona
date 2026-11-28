@@ -727,18 +727,19 @@ describe("Built-in services", () => {
     expect(onSettings).toHaveBeenCalledWith("settings/knowledge#knowledge-items");
   });
 
-  it("renders built-in GitHub connector with Saved repositories shortcut and tolerates repository API failure", async () => {
+  it("renders built-in GitHub connector with Saved repositories shortcut adjacent to muted repos and tolerates repository API failure", async () => {
     const onSettings = vi.fn();
     act(() => {
       root.render(<IntegrationDetail target={{ kind: "builtin", id: "github" }} onSettings={onSettings} />);
     });
     await flush();
 
-    expect(sectionIds()).toEqual(["connection", "inbox"]);
-    expect(section("connection")!.textContent).toContain("octocat");
+    // Connected GitHub elevates Inbox & event rules (L2) ahead of Account auth & connected work (L3) and DangerZone (L4).
+    expect(sectionIds()).toEqual(["inbox", "connection", "management"]);
+    expect(host.querySelector("[data-integration-hero]")!.textContent).toContain("octocat");
     expect(section("inbox")!.textContent).toContain("org/noisy");
     expect(section("inbox")!.querySelector('[data-settings-row="knowledge-scope-shortcut"]')).toBeNull();
-    const repoBtn = section("connection")!.querySelector<HTMLButtonElement>('[data-settings-row="saved-repositories-shortcut"]');
+    const repoBtn = section("inbox")!.querySelector<HTMLButtonElement>('[data-settings-row="saved-repositories-shortcut"]');
     expect(repoBtn).not.toBeNull();
     expect(repoBtn!.textContent).toContain(t("settings-integrations.saved_repositories_title"));
     expect(repoBtn!.textContent).toContain(t("settings-integrations.saved_repositories_count", { count: 2 }));
@@ -754,7 +755,7 @@ describe("Built-in services", () => {
       root.render(<IntegrationDetail target={{ kind: "builtin", id: "github" }} onSettings={onSettings} />);
     });
     await flush();
-    const fallbackBtn = section("connection")!.querySelector<HTMLButtonElement>('[data-settings-row="saved-repositories-shortcut"]');
+    const fallbackBtn = section("inbox")!.querySelector<HTMLButtonElement>('[data-settings-row="saved-repositories-shortcut"]');
     expect(fallbackBtn).not.toBeNull();
     act(() => fallbackBtn!.click());
     expect(onSettings).toHaveBeenCalledWith("settings/persona#repositories");
@@ -1764,9 +1765,14 @@ describe("integration detail parity", () => {
     currentChannels[id] = { ...COMPOSITE_CHANNEL, id, source: "builtin", kind: id === "apps" ? "app" : "mention", read_only: true };
     await act(async () => root.render(<IntegrationDetail target={{ kind: "builtin", id, channelId: id, connectorId: null }} />));
     await act(async () => vi.dynamicImportSettled());
-    expect(section("channel")).not.toBeNull();
+    if (id === "apps") {
+      expect(section("channel")).toBeNull();
+      expect(host.querySelector("[data-persona-related-settings]")).not.toBeNull();
+      expect(requests.some((r) => r.url.includes("provider=apps"))).toBe(false);
+    } else {
+      expect(section("channel")).not.toBeNull();
+    }
     expect(section("connection")).toBeNull();
-    if (id === "apps") expect(requests.some((r) => r.url.includes("provider=apps"))).toBe(false);
   });
 
   it.each(["builtin", "extension"] as const)("omits the inbox heading for a %s connector with no feeds or subscriptions", async (kind) => {
