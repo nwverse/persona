@@ -293,7 +293,7 @@ describe("ExtensionMarket latest_incompatible_version hints (#17698)", () => {
     expect(upgradeBtn!.disabled).toBe(false);
     act(() => upgradeBtn!.click());
     await flush();
-    expect(catalog.preview).toHaveBeenCalledWith("official", "example-notes", undefined);
+    expect(catalog.preview).toHaveBeenCalledWith("official", "example-notes", "assistant");
   });
 
   it("shows the hint for an uninstalled compatible release without blocking installation", async () => {
@@ -325,7 +325,7 @@ describe("ExtensionMarket latest_incompatible_version hints (#17698)", () => {
     expect(installBtn!.disabled).toBe(false);
     act(() => installBtn!.click());
     await flush();
-    expect(catalog.preview).toHaveBeenCalledWith("official", "example-cal", undefined);
+    expect(catalog.preview).toHaveBeenCalledWith("official", "example-cal", "assistant");
   });
 
   it("omits the incompatible-version notice when item.problem already blocks the extension", async () => {
