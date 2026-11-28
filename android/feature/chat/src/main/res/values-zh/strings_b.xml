@@ -287,6 +287,7 @@
     <string name="chat_source_patrol">例行巡检</string>
     <string name="chat_source_followup">跟进</string>
     <string name="chat_source_scheduled_task">由已安排任务发送</string>
+    <string name="chat_source_extension">扩展</string>
     <string name="chat_source_supervision">督办</string>
     <string name="chat_source_unknown">来源</string>
     <string name="chat_source_expand">展开</string>
@@ -298,6 +299,8 @@
     <string name="chat_card_height_taller">调高卡片</string>
     <string name="chat_card_height_shorter">调低卡片</string>
     <string name="chat_injected_open_task">打开任务</string>
+    <string name="chat_extension_event_view_details">查看事件详情</string>
+    <string name="chat_extension_event_fallback">扩展事件</string>
     <string name="chat_injected_view_request">看任务的要求</string>
     <string name="chat_read_only_history">历史会话只读，请先继续这个会话</string>
     <string name="chat_modes_default">默认权限</string>

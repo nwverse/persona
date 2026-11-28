@@ -287,6 +287,7 @@
     <string name="chat_source_patrol">定期チェック</string>
     <string name="chat_source_followup">フォローアップ</string>
     <string name="chat_source_scheduled_task">定期タスクから送信</string>
+    <string name="chat_source_extension">拡張機能</string>
     <string name="chat_source_supervision">進捗確認</string>
     <string name="chat_source_unknown">送信元</string>
     <string name="chat_source_expand">もっと見る</string>
@@ -298,6 +299,8 @@
     <string name="chat_card_height_taller">カードを高くする</string>
     <string name="chat_card_height_shorter">カードを低くする</string>
     <string name="chat_injected_open_task">タスクを開く</string>
+    <string name="chat_extension_event_view_details">イベントの詳細を見る</string>
+    <string name="chat_extension_event_fallback">拡張機能イベント</string>
     <string name="chat_injected_view_request">タスクの依頼内容を見る</string>
     <string name="chat_read_only_history">過去のセッションは閲覧のみです。先にこのセッションを再開してください</string>
     <string name="chat_modes_default">デフォルト権限</string>

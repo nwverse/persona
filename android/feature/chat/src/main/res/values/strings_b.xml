@@ -294,6 +294,7 @@
     <string name="chat_source_patrol">Routine check</string>
     <string name="chat_source_followup">Follow-up</string>
     <string name="chat_source_scheduled_task">Sent by a scheduled task</string>
+    <string name="chat_source_extension">Extension</string>
     <string name="chat_source_supervision">Supervision</string>
     <string name="chat_source_unknown">Source</string>
     <string name="chat_source_expand">Show more</string>
@@ -305,6 +306,8 @@
     <string name="chat_card_height_taller">Make card taller</string>
     <string name="chat_card_height_shorter">Make card shorter</string>
     <string name="chat_injected_open_task">Open task</string>
+    <string name="chat_extension_event_view_details">View event details</string>
+    <string name="chat_extension_event_fallback">Extension event</string>
     <string name="chat_injected_view_request">View the task\'s request</string>
     <string name="chat_read_only_history">This past session is read-only. Continue it first</string>
     <string name="chat_modes_default">Default permissions</string>

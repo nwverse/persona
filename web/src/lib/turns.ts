@@ -1131,7 +1131,7 @@ export function chatLines(items: Item[], opts: ChatLinesOptions = {}): ChatLine[
     if (line.kind === "supervision") {
       groupSourceLabels(line.lines.filter((child): child is Extract<ChatLine, { kind: "segment" }> => child.kind === "segment").map((child) => child.seg));
     }
-    if (line.kind !== "segment" || !line.seg.user?.source) { previous = undefined; continue; }
+    if (line.kind !== "segment" || !line.seg.user?.source || line.seg.user.injected?.kind === "extension_event") { previous = undefined; continue; }
     const key = sourceKey(line.seg.user.source);
     line.seg.user.continuedSource = previous === key;
     previous = line.seg.steps.length || line.seg.answer ? undefined : key;

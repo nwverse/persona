@@ -797,6 +797,51 @@ class AssistOverlaySheetUiTest {
         rule.onNodeWithTag("assist-reply-target-label").assertExists()
     }
 
+    @Test
+    fun assistOverlaySheetRendersExtensionEventAsSingleLineStripWithExpandableDetail() {
+        val uiState = AssistOverlayUiState(
+            hubStatus = AssistHubStatus.Ready,
+            turns = listOf(
+                AssistOverlayTurn(id = "u-1", fromUser = true, text = "Help me switch apps"),
+                AssistOverlayTurn(
+                    id = "ext-1",
+                    fromUser = false,
+                    text = "Phone Control · Control returned",
+                    eventKind = "extension_event",
+                    eventState = "info",
+                    eventDetail = "User handed control back.",
+                ),
+                AssistOverlayTurn(id = "a-1", fromUser = false, text = "Continuing from where you left off."),
+            ),
+        )
+
+        rule.setContent {
+            PersonaTheme {
+                AssistOverlaySheet(
+                    ui = uiState,
+                    onDraftChange = {},
+                    onDictationHeard = {},
+                    onNotice = {},
+                    onAttachScreen = {},
+                    onRemoveScreen = {},
+                    onSend = {},
+                    onOpenInPersona = {},
+                    onDismiss = {},
+                    dictationOverride = FakeDictationController(),
+                )
+            }
+        }
+
+        rule.onNodeWithTag("assist-event-strip-ext-1").assertExists()
+        rule.onNodeWithText("Phone Control · Control returned").assertExists()
+        rule.onNodeWithTag("assist-event-detail-ext-1").assertDoesNotExist()
+
+        rule.onNodeWithText("Phone Control · Control returned").performClick()
+        rule.waitForIdle()
+        rule.onNodeWithTag("assist-event-detail-ext-1").assertExists()
+        rule.onNodeWithText("User handed control back.").assertExists()
+    }
+
     private class FakeDictationController : AssistDictationController {
         override var listening by mutableStateOf(false)
             private set

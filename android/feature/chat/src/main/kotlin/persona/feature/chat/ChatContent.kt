@@ -461,11 +461,13 @@ internal fun ChatLineContent(
     val content: @Composable () -> Unit = { when (line) {
         is ChatLine.Row -> when (line.row.type) {
             "user" -> line.row.item?.item?.let { item ->
+                val injected = line.row.item?.injected
                 val source = persona.core.domain.sourceOf(item)
                 when {
+                    injected?.kind == "extension_event" -> ExtensionEventStrip(line.row.id, injected, showDetail = !hideTaskPrompts)
                     source != null -> SourceMessage(item, source, showSourceLabel, textUpdates[item.id],
                         images = userPictures(userImages, session, loader), hidePrompt = hideTaskPrompts)
-                    line.row.item?.injected != null -> InjectedLine(line.row.id, line.row.item!!.injected!!, showDetail = !hideTaskPrompts)
+                    injected != null -> InjectedLine(line.row.id, injected, showDetail = !hideTaskPrompts)
                     // A BotMux message: as written in Lark while the chat decodes (BotmuxMessages.kt)
                     item.botmux != null -> BotmuxUserMessage(item, userImages.isNotEmpty()) { shown ->
                         MergedUserBubble(listOf(shown), if (shown === item) textUpdates else emptyMap(), onLastLine.takeIf { line.row.id == lastUserId },
