@@ -81,10 +81,21 @@ func failingStartTodo(t *testing.T, s *Service) (Todo, superviseSignal) {
 	return todo, superviseSignal{Todo: todo.ID, Kind: sigFailed, Key: "x", Detail: "box 离线"}
 }
 
+// reviewWaitingTodo is a to-do the main conversation (conv1) supervises that waits for its review, with its review
+// signal. Reviews have no handling of their own between gathering and delivery (failed starts do: start_remedy.go).
+func reviewWaitingTodo(t *testing.T, s *Service) (Todo, superviseSignal) {
+	t.Helper()
+	todo, _ := failingStartTodo(t, s)
+	if _, _, err := s.updateSupervision(context.Background(), todo.ID, func(v *Supervision) bool { v.State = reviewPending; return true }); err != nil {
+		t.Fatal(err)
+	}
+	return todo, superviseSignal{Todo: todo.ID, Kind: sigReview, Key: "r1", Detail: "做完了"}
+}
+
 // A signal its digest has taken is told once, even when the same signal is raised again before that digest marked it
 // sent (#17838): what a later digest would find again must not reach the conversation a second time.
 func TestDigestTellsATakenSignalOnce(t *testing.T) {
-	retold := func(g superviseSignal) superviseSignal { g.Detail = "box 还是离线"; return g }
+	retold := func(g superviseSignal) superviseSignal { g.Detail = "做完了，PR 也更新了"; return g }
 	for _, c := range []struct {
 		name   string
 		again  func(g superviseSignal) superviseSignal
@@ -96,7 +107,7 @@ func TestDigestTellsATakenSignalOnce(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			s, f := newQuietServiceOn(t, &memStore{})
-			_, g := failingStartTodo(t, s)
+			_, g := reviewWaitingTodo(t, s)
 			let := heldDigest(t, s, func() { s.signal(g) })
 			b := &s.supervise
 			b.mu.Lock()
@@ -130,13 +141,13 @@ func TestDigestTakenKeyIsToldAfterARestartOrAPutBack(t *testing.T) {
 	t.Run("restart while taken", func(t *testing.T) {
 		st := &memStore{}
 		first, _ := newQuietServiceOn(t, st)
-		todo, g := failingStartTodo(t, first)
+		todo, g := reviewWaitingTodo(t, first)
 		heldDigest(t, first, func() { first.signal(g) })
 		// The first manager never gets past the hold; a new one comes up over the same database. Its digest is held
 		// until it has the task, which this fixture keeps in memory only (a real one loads it from the database).
 		next, f := newQuietServiceTimed(t, st, heldSuperviseTimings())
 		putTodo(next, todoNow(first, todo.ID))
-		g.Detail = "box 还是离线"
+		g.Detail = "做完了，PR 也更新了"
 		next.signal(g)
 		nb := &next.supervise
 		nb.mu.Lock()
@@ -148,14 +159,14 @@ func TestDigestTakenKeyIsToldAfterARestartOrAPutBack(t *testing.T) {
 		}
 		flushSuperviseDigest(context.Background(), next)
 		settledDigests(t, next)
-		if n := f.notices(); len(n) != 1 || !strings.Contains(n[0], "box 还是离线") {
+		if n := f.notices(); len(n) != 1 || !strings.Contains(n[0], "PR 也更新了") {
 			t.Fatalf("after the restart told %d times:\n%q", len(n), n)
 		}
 	})
 	t.Run("put back while taken", func(t *testing.T) {
 		st := &memStore{}
 		s, f := newQuietServiceOn(t, st)
-		_, g := failingStartTodo(t, s)
+		_, g := reviewWaitingTodo(t, s)
 		let := heldDigest(t, s, func() { s.signal(g) })
 		st.failKey(superviseDedupKey, errors.New("database away"))
 		let()
@@ -169,13 +180,13 @@ func TestDigestTakenKeyIsToldAfterARestartOrAPutBack(t *testing.T) {
 		// The same key, raised again once it was put back, replaces what waits. digestMu is held so that no retrying
 		// digest has it taken just then.
 		b.digestMu.Lock()
-		g.Detail = "box 还是离线"
+		g.Detail = "做完了，PR 也更新了"
 		s.signal(g)
 		st.failKey(superviseDedupKey, nil)
 		b.digestMu.Unlock()
 		waitFor(t, "the message", func() bool { return len(f.notices()) >= 1 })
 		settledDigests(t, s)
-		if n := f.notices(); len(n) != 1 || !strings.Contains(n[0], "box 还是离线") {
+		if n := f.notices(); len(n) != 1 || !strings.Contains(n[0], "PR 也更新了") {
 			t.Fatalf("after the put-back told %d times:\n%q", len(n), n)
 		}
 	})
@@ -203,11 +214,7 @@ func TestDigestTakenKeyIsToldAfterARestartOrAPutBack(t *testing.T) {
 	})
 	t.Run("handover while taken", func(t *testing.T) {
 		s, _ := newQuietServiceOn(t, &memStore{})
-		todo, _ := failingStartTodo(t, s)
-		if _, _, err := s.updateSupervision(context.Background(), todo.ID, func(v *Supervision) bool { v.State = reviewPending; return true }); err != nil {
-			t.Fatal(err)
-		}
-		review := superviseSignal{Todo: todo.ID, Kind: sigReview, Key: "r1", Detail: "做完了"}
+		todo, review := reviewWaitingTodo(t, s)
 		heldDigest(t, s, func() { s.signal(review) })
 		// A handover tells the same review key to its new supervisor on purpose (signalHandedOverReview).
 		s.signalHandedOverReview(todo.ID, "conv2", review.Key, "主对话换了")
