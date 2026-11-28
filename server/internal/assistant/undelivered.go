@@ -208,6 +208,10 @@ func (s *Service) KeepUndelivered(ctx context.Context, p assistantwire.KeepUndel
 	k := keptMessage{ID: id, Machine: p.MachineID, Session: p.SessionID, Params: params, Human: p.Human, Lang: string(lang), CredentialID: p.CredentialID, OriginDeviceID: p.OriginDeviceID,
 		At: now, State: proto.UndeliveredWaiting, Attempts: 1, NextAt: now.Add(undeliveredBackoff[0]),
 		Error: undeliveredReason(lang, p.Code), WaitIdle: p.Code == assistantwire.CodeConversationBusy}
+	if p.Code == assistantwire.CodeConversationBusy && s.logicalSwitchUnderWay(ctx, p.MachineID, p.SessionID) {
+		// refused because its conversation is moving to another launcher (logicalSwitchingRefusal): the bubble says so
+		k.Error = i18n.T(lang, "assistant-undelivered.switch_pending")
+	}
 	if p.Code == assistantwire.CodeUndeliveredAhead {
 		// never tried: it goes right after the ones ahead of it, and says so
 		k.Attempts, k.NextAt, k.Error = 0, now, i18n.T(lang, "assistant-undelivered.behind")
