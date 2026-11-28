@@ -16,6 +16,7 @@ import { awaitsReply, justFinished, sessionSource, sourceName, type AgentMutes }
 import { openOverlay } from "../../lib/back-close";
 import { activityOf, backgroundWaiting, sessionPreview, sessionTitle, stateOf, tabLabel } from "../../lib/format";
 import { rowCards } from "../../lib/supervisor-held";
+import { ownRow } from "../../lib/folded-rows";
 import { machineWithHub } from "../../lib/mesh";
 import { plainMarkdown } from "../../lib/plain-markdown";
 import { openPaletteWith } from "../../lib/palette";
@@ -26,7 +27,7 @@ import { rememberSessionRow, useStore } from "../../lib/store";
 import { composing } from "../../lib/send-history";
 import type { Session } from "../../lib/types";
 import { ultracodeMarkShown } from "../../lib/ultracode";
-import { SessionMark } from "../../ui/AgentMark";
+import { CodingAgentAvatar } from "../../ui/CodingAgentAvatar";
 import { BackgroundStallHint } from "../../ui/BackgroundStallHint";
 import { cx, useMenu } from "../../ui/atoms";
 import { contextMenuProps } from "../../ui/context-menu";
@@ -34,7 +35,7 @@ import { Icon } from "../../ui/icons";
 import { NARROW_QUERY, useMedia } from "../../ui/overlay";
 import { StatusMark } from "../../ui/StatusMark";
 import { UltraMark } from "../chat/Ultracode";
-import { CURRENT_ROW, type GoFn, type RegFn, type RowMenuFn } from "../SidebarParts";
+import { CURRENT_ROW, type GoFn, type RegFn, type RowMenuFn, useRowMenuSource } from "../SidebarParts";
 import { sidebarRowHover } from "../SidebarRowHover";
 import { lazyOverlay } from "../LazyOverlay";
 import { FACET_PAGES, resetOf } from "./agent-filter-shared";
@@ -369,6 +370,7 @@ export const AgentChatListRow = memo(function AgentChatListRow({
   const modelLabel = sessionModelId(s);
   const source = sessionSource(s);
   const regRow = useMemo(() => reg(k), [reg, k]);
+  const readSource = useRowMenuSource(ownRow(s));
 
   return (
     <div
@@ -387,7 +389,7 @@ export const AgentChatListRow = memo(function AgentChatListRow({
           rememberSessionRow(s);
           go(to)(e);
         }}
-        {...(onMenu ? contextMenuProps((at, el) => onMenu(s, el, at)) : {})}
+        {...(onMenu ? contextMenuProps((at, el) => onMenu(s, el, at, readSource)) : {})}
         {...sidebarRowHover(() => ({ title, session: row, draft, tab: associatedTab }))}
         onMouseEnter={() => hover(k)}
         onFocus={() => hover(k)}
@@ -398,13 +400,14 @@ export const AgentChatListRow = memo(function AgentChatListRow({
           active ? CURRENT_ROW : "hover:bg-hover",
         )}
       >
-        {/* Left: Harness Avatar + corner live StatusMark badge */}
-        <span className="relative mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-full bg-inset shadow-hairline">
-          <SessionMark s={s} size={17} />
-          <span className="absolute -right-0.5 -bottom-0.5 flex size-3.5 items-center justify-center rounded-full bg-canvas ring-1 ring-canvas">
-            <StatusMark state={stateOf(row)} size="sm" awaiting={awaiting} finished={finished} waiting={backgroundWaiting(row)} />
-          </span>
-        </span>
+        {/* Left: Contact-style model/vendor avatar + top-right live status + bottom-right hosting engine badge */}
+        <CodingAgentAvatar
+          session={row}
+          size={40}
+          ring="canvas"
+          status={{ state: stateOf(row), awaiting, finished, waiting: backgroundWaiting(row) }}
+          className="mt-0.5"
+        />
 
         {/* Center column: Title, evidence snippet or latest message, and metadata chips */}
         <span className="flex min-w-0 flex-1 flex-col gap-0.5">
@@ -526,7 +529,7 @@ export const AgentChatListRow = memo(function AgentChatListRow({
             onClick={(e) => {
               e.preventDefault();
               e.stopPropagation();
-              onMenu(s, e.currentTarget.parentElement ?? e.currentTarget);
+              onMenu(s, e.currentTarget.parentElement ?? e.currentTarget, undefined, readSource);
             }}
             className="flex size-6 items-center justify-center rounded-[6px] bg-hover text-ink-3 hover:bg-hover-2 hover:text-ink"
           >
