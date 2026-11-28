@@ -18,7 +18,7 @@ import (
 // "Never shown to extensions"): a space's conversations (the health space's and any other) are not listed (the legacy list, the paged
 // list, its totals and counts) and their items, images, info and screen are not read. A conversation the hub does not
 // know is not read either: its space cannot be told. The extensions' agent.needs_you and agent.finished are not sent
-// of a card or a session they are not shown (notifyws.go).
+// of a card or a session they are not shown (notifyws.go), nor is agent.changed (agent_changed.go).
 
 // spaceSession: s runs in a space, by its own Space or its directory (identity.InSpace counts a folder inside one,
 // which only hides more). The hub cannot see the manager's registry of spaces, so any space hides.

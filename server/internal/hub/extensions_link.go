@@ -403,7 +403,7 @@ func callExtensionManager(ctx context.Context, c buswire.Caller, method string, 
 }
 
 // emitToExtensions tells manager owner's extensions something the hub saw about one of its sessions (agent.finished,
-// agent.needs_you): only the session's manager's, never another's (ownership.go).
+// agent.needs_you, agent.changed): only the session's manager's, never another's (ownership.go).
 func (h *Hub) emitToExtensions(owner, event string, params any) {
 	raw, err := json.Marshal(params)
 	if err != nil {
