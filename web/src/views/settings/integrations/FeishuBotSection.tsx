@@ -155,8 +155,7 @@ export function FeishuBotConnectionPanel({
   const [advanced, setAdvanced] = useState(false);
   const tone = botTone(status);
   const pairing = livePairing(status, now);
-  const fileCredentials = credentialsReadOnly || status?.from_config === true;
-  const noApp = !!status && !status.has_secret && !fileCredentials;
+  const noApp = !!status && !status.has_secret && !status.from_config && !credentialsReadOnly;
 
   return (
     <>
@@ -274,7 +273,8 @@ export function FeishuBotConnectionPanel({
             title={larkcli ? t("settings-feishubot.credentials") : undefined}
             footer={
               <>
-                {fileCredentials ? t("settings-feishubot.credentials_from_config") : t("settings-feishubot.credentials_secret_note")}
+                {t(credentialsReadOnly ? "settings-feishubot.credentials_managed" : status?.from_config
+                  ? "settings-feishubot.credentials_from_config" : "settings-feishubot.credentials_secret_note")}
                 {larkcli && <><br />{t("settings-feishubot.credentials_shared_note")}</>}
               </>
             }
@@ -282,7 +282,7 @@ export function FeishuBotConnectionPanel({
             <Row label="App ID">
               <input
                 value={form.appID}
-                disabled={fileCredentials}
+                disabled={credentialsReadOnly}
                 onChange={(e) => edit({ ...form, appID: e.target.value })}
                 placeholder={t("settings-feishubot.required")}
                 aria-label="App ID"
@@ -295,7 +295,7 @@ export function FeishuBotConnectionPanel({
               <input
                 type="password"
                 value={form.appSecret}
-                disabled={fileCredentials}
+                disabled={credentialsReadOnly}
                 onChange={(e) => edit({ ...form, appSecret: e.target.value })}
                 placeholder={status?.has_secret ? t("settings-feishubot.secret_saved") : t("settings-feishubot.required")}
                 aria-label="App Secret"
@@ -306,7 +306,7 @@ export function FeishuBotConnectionPanel({
             <Row label={t("settings-feishubot.platform")}>
               <select
                 value={form.domain}
-                disabled={fileCredentials}
+                disabled={credentialsReadOnly}
                 onChange={(e) => edit({ ...form, domain: e.target.value })}
                 aria-label={t("settings-feishubot.platform")}
                 className={cx(settingsInputClass, "max-w-[240px]")}
@@ -320,7 +320,7 @@ export function FeishuBotConnectionPanel({
               <Button
                 tone="accent"
                 busy={saving && changed}
-                disabled={fileCredentials || !changed || !form.appID.trim() || saving}
+                disabled={credentialsReadOnly || !changed || !form.appID.trim() || saving}
                 onClick={() => void run(t("settings-feishubot.save_failed"), () => updateBot(credentialsUpdate(form), client), t("settings-feishubot.credentials_saved"), true)}
               >
                 {t("settings-feishubot.verify_save")}

@@ -1279,6 +1279,17 @@ describe("manager-owned integration links", () => {
     expect(requests.some(({ url }) => url.endsWith("/bots/feishu"))).toBe(false);
   });
 
+  it("keeps credential overrides on a hub that has not locked the connection", async () => {
+    currentFeishuBot = { ...currentFeishuBot, from_config: true };
+    await act(async () => root.render(<IntegrationDetail integrationsV2
+      target={{ kind: "builtin", id: "feishu-bot", manager: "work" }} />));
+    const connection = section("connection")!;
+    const advanced = [...connection.querySelectorAll("button")].find((b) => b.textContent === t("settings-feishubot.advanced_other_app"))!;
+    await act(async () => advanced.click());
+    expect(connection.querySelector<HTMLInputElement>('[aria-label="App ID"]')!.disabled).toBe(false);
+    expect(connection.textContent).toContain(t("settings-feishubot.credentials_from_config"));
+  });
+
   it.each([
     ["work", null],
     ["assistant", "work"],
