@@ -5,7 +5,7 @@ import { act, useLayoutEffect } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { connectModuleHub } from "../../core/module-host";
-import { t } from "../../i18n";
+import { initI18n, t } from "../../i18n";
 import { setPairedToken } from "../../lib/api";
 import { ago } from "../../lib/format";
 import { channelStateText, type ChannelDetail } from "../../lib/channels";
@@ -187,6 +187,7 @@ const FEISHU_CHANNEL: ChannelDetail = {
 let host: HTMLDivElement;
 let root: Root;
 let requests: RecordedRequest[];
+let projectionRead: ((request: RecordedRequest) => unknown | Promise<unknown>) | undefined;
 let currentExt: HubExtensionDetail;
 let currentChannels: Record<string, ChannelDetail>;
 let currentConnectors: HubConnector[];
@@ -239,6 +240,7 @@ function setInputValue(input: HTMLInputElement | HTMLTextAreaElement, value: str
 
 beforeEach(() => {
   requests = [];
+  projectionRead = undefined;
   currentExt = structuredClone(COMPOSITE_EXTENSION);
   grants = {};
   currentChannels = {
@@ -279,8 +281,13 @@ beforeEach(() => {
       try { body = JSON.parse(init.body); } catch { body = init.body; }
     }
     const manager = new Headers(init?.headers).get("X-Persona-Manager");
-    requests.push({ url, method, body, manager });
+    const request = { url, method, body, manager };
+    requests.push(request);
 
+    if (url.includes("/assistant/integrations") && projectionRead) {
+      const result = await projectionRead(request);
+      return result instanceof Response ? result : ok(result);
+    }
     if (url.endsWith("/managers")) return ok(servedRoster);
     if (url.endsWith("/assistant/extension-trust")) {
       const grant = grants[manager ?? "assistant"];
@@ -446,6 +453,154 @@ describe("integrations_v2 gating & legacy isolation", () => {
 
     expect(host.innerHTML).toBe("");
     expect(requests).toHaveLength(0);
+  });
+});
+
+describe("Integrations server detail", () => {
+  const endpoint = "/api/v1/assistant/integrations";
+  const available = { state: "available" };
+  const readFailed = { state: "unavailable", reason: "read_failed" };
+  const extensionRef = (manager: string) => ({ manager, kind: "extension", id: "larkx" });
+  const row = (manager: string, name = "Server integration") => ({
+    ref: extensionRef(manager), name, capabilities: ["channels", "tools", "future_capability"],
+    origin: "installed_extension", availability: available,
+  });
+
+  async function open(sub: string, manager = "assistant") {
+    const route = decodeIntegrationsRoute("integrations", sub, new URLSearchParams({ manager }));
+    await act(async () => root.render(<Integrations route={route} onOpen={() => {}} onBack={() => {}} twoCol />));
+    await act(async () => vi.dynamicImportSettled());
+    await flush();
+  }
+
+  function announceProjection(work = true) {
+    servedRoster = { ...ROSTER, managers: ROSTER.managers.map((manager) => ({
+      ...manager, ...(manager.id === "assistant" || work ? { integrations_projection_v1: true } : {}),
+    })) };
+    setRoster(servedRoster);
+  }
+
+  function catalog(item: ReturnType<typeof row>) {
+    return { items: [item], counts: { all: 1, channels: 1, data: 0, tools: 1 }, availability: [] };
+  }
+
+  it("opens the server-owned channel while a failed configuration section can be retried", async () => {
+    announceProjection();
+    chooseManager("work");
+    currentChannels.projected_chat = { ...COMPOSITE_CHANNEL, id: "projected_chat" };
+    let failed = true;
+    projectionRead = ({ url }) => {
+      const item = row("assistant");
+      if (url === endpoint) return catalog(item);
+      return {
+        item, availability: [], sections: [
+          { kind: "conversation_and_push", ref: { manager: "assistant", kind: "channel", id: "projected_chat" }, availability: available, edit: "settings" },
+          { kind: "extension_configuration", ref: item.ref, configuration_groups: ["general"],
+            availability: failed ? readFailed : available, edit: failed ? "read_only" : "settings" },
+          { kind: "future_action", ref: { manager: "assistant", kind: "channel", id: "unknown_chat" }, availability: available, edit: "settings" },
+        ],
+      };
+    };
+
+    await open("ext:larkx");
+    expect(host.querySelector('[data-integration-detail] h1')?.textContent).toBe("Server integration");
+    expect(section("channel")?.querySelector("[data-channel-routing]")).not.toBeNull();
+    expect(section("extension-settings")?.textContent).not.toContain("Display Alias");
+    expect(requests.some((r) => r.url.endsWith("/channels/projected_chat") && r.manager === "assistant")).toBe(true);
+    expect(requests.some((r) => /channels\/(larkx_chat|unknown_chat)|\/api\/v1\/connectors(\?|$)/.test(r.url))).toBe(false);
+    expect(requests.filter((r) => r.url.startsWith(endpoint)).map((r) => r.manager)).toEqual(["assistant", "assistant"]);
+    const alert = host.querySelector('[data-integration-detail] [role="alert"]')!;
+    expect(alert.textContent).toBe(t("settings-integrations.projection_section_error"));
+
+    failed = false;
+    await act(async () => alert.parentElement?.querySelector("button")?.click());
+    await flush();
+    expect(host.querySelector('[data-integration-detail] [role="alert"]')).toBeNull();
+    expect(section("extension-settings")?.textContent).toContain("Display Alias");
+    expect(section("channel")?.querySelector("[data-channel-routing]")).not.toBeNull();
+  });
+
+  it("keeps a late response from an assistant with the same id out of the newly opened detail", async () => {
+    announceProjection();
+    let finish!: (answer: unknown) => void;
+    projectionRead = ({ url, manager }) => {
+      const item = row(manager!, manager === "work" ? "Work settings" : "Home settings");
+      if (url === endpoint) return catalog(item);
+      const answer = { item, sections: [], availability: [] };
+      return manager === "work" ? answer : new Promise<unknown>((resolve) => { finish = resolve; });
+    };
+    await open("ext:larkx");
+    expect(finish).toBeTypeOf("function");
+    await open("ext:larkx", "work");
+    expect(host.querySelector('[data-integration-detail] h1')?.textContent).toBe("Work settings");
+    await act(async () => finish({ item: row("assistant", "Late home settings"), sections: [], availability: [] }));
+    expect(host.querySelector('[data-integration-detail] h1')?.textContent).toBe("Work settings");
+    expect(host.textContent).not.toContain("Late home settings");
+    expect(requests.filter((r) => r.url.endsWith("/extension/larkx")).map((r) => r.manager)).toEqual(["assistant", "work"]);
+  });
+
+  it("uses legacy detail for the assistant that does not advertise projection", async () => {
+    announceProjection(false);
+    await open("ext:larkx", "work");
+    expect(host.querySelector('[data-integration-detail] h1')?.textContent).toBe(COMPOSITE_EXTENSION.name);
+    expect(requests.some((r) => r.url.startsWith(endpoint))).toBe(false);
+    expect(requests.some((r) => /\/(extensions|plugins)\/larkx\//.test(r.url) && r.manager === "work")).toBe(true);
+  });
+
+  it("shows the named assistant's confirmed information access as read only when the section says so", async () => {
+    announceProjection();
+    servedRoster = { ...servedRoster, managers: servedRoster.managers.map((m) => ({ ...m, extension_info_access_scoped: true })) };
+    setRoster(servedRoster);
+    grants.work = { extension: currentExt.id, trust: "owner", categories: [] };
+    projectionRead = ({ url }) => {
+      const item = row("work");
+      return url === endpoint ? catalog(item) : {
+        item, availability: [], sections: [
+          { kind: "information_access", ref: item.ref, availability: { state: "read_only" }, edit: "read_only" },
+        ],
+      };
+    };
+    await open("ext:larkx", "work");
+    const grant = host.querySelector<HTMLButtonElement>("[data-extension-info-access] [role=switch]")!;
+    expect(grant?.getAttribute("aria-checked")).toBe("true");
+    expect(grant.disabled).toBe(true);
+    expect(requests.filter((r) => r.url.endsWith("/assistant/extension-trust")).map((r) => r.manager)).toEqual(["work"]);
+  });
+
+  it("renders the server's module-off detail without calling the bot settings", async () => {
+    announceProjection();
+    const item = {
+      ref: { manager: "assistant", kind: "service", id: "feishu-bot" }, name: "Lark Bot",
+      capabilities: ["channels"], origin: "builtin_service", availability: { state: "module_off" },
+    };
+    const availability = [{ source: "service", ref: item.ref, module_feature: "module.lark", availability: item.availability }];
+    projectionRead = ({ url }) => url === endpoint
+      ? { items: [], counts: { all: 0, channels: 0, data: 0, tools: 0 }, availability }
+      : { item, sections: [], availability };
+    await open("builtin:feishu-bot");
+    expect(host.textContent).toContain(t("settings-integrations.feishu_module_off"));
+    expect(sectionIds()).toEqual([]);
+    expect(requests.some((r) => r.url.includes("/bots/feishu") || r.url.includes("/channels/feishu"))).toBe(false);
+  });
+
+  it("recovers from an advertised detail failure without opening the legacy editor", async () => {
+    announceProjection();
+    let failed = true;
+    projectionRead = ({ url }) => {
+      const item = row("assistant");
+      if (url === endpoint) return catalog(item);
+      return failed ? Response.json({ error: "Temporarily unavailable", code: "unavailable" }, { status: 503 })
+        : { item, sections: [], availability: [] };
+    };
+    await open("ext:larkx");
+    const alert = host.querySelector('[role="alert"]')!;
+    expect(alert?.textContent).toContain("Temporarily unavailable");
+    expect(requests.some((r) => /\/(extensions|plugins)\/larkx\//.test(r.url))).toBe(false);
+    failed = false;
+    await act(async () => alert.parentElement?.querySelector("button")?.click());
+    await flush();
+    expect(host.querySelector('[data-integration-detail] h1')?.textContent).toBe("Server integration");
+    expect(host.querySelector('[role="alert"]')).toBeNull();
   });
 });
 
@@ -1111,6 +1266,78 @@ describe("integration detail parity", () => {
   const unloadWarns = () => !window.dispatchEvent(new Event("beforeunload", { cancelable: true }));
   const input = (name: string) => host.querySelector<HTMLInputElement>(`#extension-field-${name}`)!;
 
+  it.each(["classic", "unified"])("counts fields that need Save in the %s editor", async (editor) => {
+    currentExt.form!.fields!.push(
+      { name: "computers", type: "array", items: { name: "", type: "string", format: "machine" } },
+      { name: "minutes", type: "integer" },
+    );
+    currentExt.config = { ...currentExt.config, computers: ["demo"], minutes: 5 };
+    await act(async () => root.render(editor === "classic"
+      ? <Extensions open={extension.id} onOpen={() => {}} />
+      : <IntegrationDetail target={extension} />));
+    const save = () => [...host.querySelectorAll("button")].find((b) => b.textContent === t("common.save")
+      && b.parentElement?.textContent?.includes(t("settings-extensions.revert")));
+    const editField = (name: string, value: string) => act(() => setInputValue(input(name), value));
+
+    await act(async () => host.querySelector<HTMLButtonElement>('#extension-field-computers [role="switch"][aria-label="demo"]')!.click());
+    expect(requests.some((r) => r.method === "PUT" && r.url.includes("/-/config"))).toBe(true);
+    expect(save()).toBeUndefined();
+
+    editField("display_alias", "First edit");
+    editField("display_alias", "Second edit");
+    editField("minutes", "10");
+    expect(host.textContent).toContain("还有 2 项待保存");
+    editField("minutes", "5");
+    expect(host.textContent).toContain("还有 1 项待保存");
+
+    editField("minutes", "invalid");
+    expect(host.textContent).toContain(t("settings-extensions.not_a_number"));
+    expect(save()?.disabled).toBe(true);
+    editField("minutes", "5");
+    editField("display_alias", "Team Lark");
+    expect(save()).toBeUndefined();
+
+    editField("display_alias", "Final edit");
+    await act(async () => save()!.click());
+    expect(currentExt.config?.display_alias).toBe("Final edit");
+    expect(save()).toBeUndefined();
+  });
+
+  it("excludes an in-flight machine switch while other fields are edited", async () => {
+    currentExt.form!.fields!.push({ name: "computers", type: "array", items: { name: "", type: "string", format: "machine" } });
+    currentExt.config = { ...currentExt.config, computers: ["demo"] };
+    const fetchNow = fetch;
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+      if (init?.method === "PUT" && url.includes("/-/config")) await pending;
+      return fetchNow(url, init);
+    });
+    await act(async () => root.render(<IntegrationDetail target={extension} />));
+    const bar = () => host.querySelector('[data-settings-group="integration-save-bar"]');
+    await act(async () => host.querySelector<HTMLButtonElement>('#extension-field-computers [role="switch"][aria-label="demo"]')!.click());
+    expect(bar()).toBeNull();
+    act(() => setInputValue(input("display_alias"), "Edited while saving"));
+    expect(bar()?.textContent).toContain("还有 1 项待保存");
+    await act(async () => release());
+    expect(bar()?.textContent).toContain("还有 1 项待保存");
+    expect(currentExt.config?.computers).toBeUndefined();
+  });
+
+  it.each([
+    ["en", "1 field to save", "2 fields to save"],
+    ["zh-Hans", "还有 1 项待保存", "还有 2 项待保存"],
+    ["ja", "未保存の項目：1 件", "未保存の項目：2 件"],
+  ])("names one and two pending fields in %s", async (language, one, two) => {
+    await initI18n(language);
+    try {
+      expect(t("settings-extensions.fields_to_save", { count: 1 })).toBe(one);
+      expect(t("settings-extensions.fields_to_save", { count: 2 })).toBe(two);
+    } finally {
+      await initI18n("zh-Hans");
+    }
+  });
+
   it("keeps a draft after settings_moved and retries on the refreshed configuration", async () => {
     const fetchNow = fetch;
     let fail!: (answer: ReturnType<typeof ok>) => void;
@@ -1138,6 +1365,7 @@ describe("integration detail parity", () => {
       ...ok({ code: "settings_moved", error: "Settings moved. Try again." }), ok: false, status: 409,
     }));
     expect(host.textContent).toContain("Settings moved. Try again.");
+    expect(host.textContent).toContain("还有 1 项待保存");
     expect(input("endpoint").value).toBe("https://newer.example.com");
     expect(input("display_alias").value).toBe("Changed elsewhere");
     await act(async () => save.click());
