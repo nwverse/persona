@@ -4933,6 +4933,9 @@ The manager ↔ node protocol (the `node.*`, `sessions.*`, `session.*`… RPC ov
   their existing bounded budget. A failed control exchange closes its physical peer, so a late announcement cannot leave a live manager suspended; an already
   published reply wins over a later connection closure. `node-update-check` adds optional `resident_handover: true`; resident uploads and ordinary reloads
   require it before installing or draining a replacement. Startup rollback to a legacy image releases, rather than inherits, the listener/run lock.
+  It may also add `socket_handover: true`: such an image also takes `node.sock`'s and `runtime.sock`'s listeners through the exec, so hooks,
+  MCP calls and runtimes see no gap; an image without it is handed only the listener and run lock and binds both paths itself
+  ([node-update.md](../operations/node-update.md) "Socket handover").
   This resident reload path retains the existing five-second reconnect grace; it is separate from slot blue-green promotion.
 - **Node update preflight failures (#10919).** The optional node-to-manager `node.update.preflight_failed` event
   carries `{id, error}` after a committed upload fails the installed executable's resident reload check. The manager
