@@ -12,7 +12,7 @@ import { itemHeaders } from "./manager-choice";
 import type { ScopedAssistantClient } from "./scoped-assistant-api";
 import { extRoot } from "./extension-api";
 import { colorOf } from "./extension-ui-colors";
-import { areaBands, imageLoadable } from "./extension-ui-v6";
+import { imageLoadable } from "./extension-ui-v6";
 import { readV6 } from "./extension-ui-v6-read";
 import { isHttps, isObject, readAction, readPush } from "./extension-ui-read";
 import { decodeSettingsPrefill } from "./settings-prefill";

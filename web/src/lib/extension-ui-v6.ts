@@ -4,10 +4,11 @@
 // (area, candlestick, donut, pie, sparks). The renderer helpers are here and the decoding is in extension-ui-v6-read.
 import { withToken } from "./inbox";
 import { isHttps } from "./extension-ui-read";
-import type { ChartSeries, UIAction, UITone } from "./extension-ui";
+import type { UIAction, UITone } from "./extension-ui";
 import { colorOf, hue, type UIColor } from "./extension-ui-colors";
 
 export { COLORS, colorOf, hue, hueTint, type UIColor } from "./extension-ui-colors";
+export { areaBands } from "./extension-ui-presentation";
 
 // ── pictures ────────────────────────────────────────────
 
@@ -189,21 +190,6 @@ export function sparkColor(s: UISpark): string {
   if (s.tone === "caution") return "var(--orange)";
   if (s.tone === "danger") return "var(--red)";
   return "var(--ink-3)";
-}
-
-/** Each label's stacked bounds of an area chart (each series on the ones before it); not stacked, from zero. */
-export function areaBands(series: readonly ChartSeries[], stacked: boolean): { from: number; to: number }[][] {
-  const n = series[0]?.points.length ?? 0;
-  const acc = new Array<number>(n).fill(0);
-  return series.map((s) =>
-    Array.from({ length: n }, (_, i) => {
-      const v = s.points[i]?.value ?? 0;
-      if (!stacked) return { from: 0, to: v };
-      const from = acc[i];
-      acc[i] += v;
-      return { from, to: acc[i] };
-    }),
-  );
 }
 
 /** A candle's four numbers (value is the close when close is missing); null when it is not a candle. */

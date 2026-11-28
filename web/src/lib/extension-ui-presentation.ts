@@ -59,6 +59,21 @@ export function tableRows(item: UIItem): string[][] {
 
 // ── charts ──────────────────────────────────────────────
 
+/** Each label's stacked bounds of an area chart (each series on the ones before it); not stacked, from zero. */
+export function areaBands(series: readonly ChartSeries[], stacked: boolean): { from: number; to: number }[][] {
+  const n = series[0]?.points.length ?? 0;
+  const acc = new Array<number>(n).fill(0);
+  return series.map((s) =>
+    Array.from({ length: n }, (_, i) => {
+      const v = s.points[i]?.value ?? 0;
+      if (!stacked) return { from: 0, to: v };
+      const from = acc[i];
+      acc[i] += v;
+      return { from, to: acc[i] };
+    }),
+  );
+}
+
 /** A number written short: 950, 1.2K, 3.4M, 2B; small ones with at most two decimals. */
 export function compactNumber(v: number): string {
   if (!Number.isFinite(v)) return "—";
