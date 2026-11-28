@@ -238047,6 +238047,30 @@
       },
       "extractionState": "manual"
     },
+    "lark.coding.kind": {
+      "comment": "A coding Agent's row in the Messages list without a latest message",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Coding Agent"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "コーディング Agent"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "编码 Agent"
+          }
+        }
+      }
+    },
     "lark.filter.agents": {
       "comment": "Messages filter: only the personal AI assistants",
       "localizations": {
@@ -238090,6 +238114,30 @@
           "stringUnit": {
             "state": "translated",
             "value": "消息"
+          }
+        }
+      }
+    },
+    "lark.filter.coding": {
+      "comment": "Messages filter: only active coding Agents",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Coding Agents"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "コーディング Agent"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "编码 Agent"
           }
         }
       }
@@ -238186,6 +238234,30 @@
         }
       },
       "extractionState": "manual"
+    },
+    "lark.messages.codingAgentsToggle": {
+      "comment": "Settings switch: list active coding Agents with the Lark chats on the Messages page",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Coding Agents in Messages"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メッセージにコーディング Agent を表示"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在消息中显示编码 Agent"
+          }
+        }
+      }
     },
     "lark.searchChats": {
       "comment": "Search field over the Lark chats list",

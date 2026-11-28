@@ -60,6 +60,7 @@ import persona.core.domain.sort.canChangeModes
 import persona.core.domain.sort.canContinueCodex
 import persona.core.domain.sort.canSwitchListedModes
 import persona.core.domain.sort.canInterrupt
+import persona.core.domain.sort.isForegroundWorking
 import persona.core.domain.sort.canSend
 import persona.core.domain.sort.isStoppedAgent
 import persona.core.domain.sort.TerminalResume
@@ -600,7 +601,7 @@ private fun ChatPage(
     val subagentFolds = pageSubagents.subagentFolds
     val workflowCards = pageSubagents.workflowCards
     val messageActions = rememberChatRowActionPreparation(key, repository, chrome, scope, renderStyle, session,
-        projection, readOnly, canSend, session?.status == "working" || messages.isNotEmpty(), currentItems, messageMenuState) { send(it) }
+        projection, readOnly, canSend, session?.isForegroundWorking == true || messages.isNotEmpty(), currentItems, messageMenuState) { send(it) }
     val messageMenu = messageMenuState
     val viewerState = messageActions.viewer
     var viewer by viewerState
@@ -1070,7 +1071,7 @@ private fun ChatPage(
                                         onRestoreContexts = { restored -> linkContexts = restored.fold(linkContexts, ::withQuote) })
                                 if (embedded && assistantChat) LocalMainChatGuidance.current?.invoke()
                                 val offlineHint = if (agentChat) offlineAgentPlaceholder(session, machine, heldActions != null) else null
-                                LargeWindowComposer(key, composer, session?.status == "working" && !(agentChat && machine?.online == false),
+                                LargeWindowComposer(key, composer, session?.isForegroundWorking == true && !(agentChat && machine?.online == false),
                                     sending || submittedDraft != null,
                                     // /clear and /model type into Claude's pane: Claude in a terminal engine only (positive check).
                                     canClear = clearingPane == null && session?.canTypeClaudeCommands == true,

@@ -35,8 +35,10 @@
   "pin_agent": "置顶",
   "unpin_agent": "取消置顶",
   "kind_agent": "AI 助手",
+  "kind_coding": "编码 Agent",
   "filter_label": "显示",
   "filter_all": "全部",
   "filter_lark": "飞书",
-  "filter_agents": "AI 助手"
+  "filter_agents": "AI 助手",
+  "filter_coding": "编码 Agent"
 }
