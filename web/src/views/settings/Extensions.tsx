@@ -4,9 +4,9 @@
 import { OwnerMark } from "./OwnerMark";
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { currentListViewKey, listViewCache, useListViewKey } from "../../lib/list-view-cache";
-import { enc, errorText, isAbort } from "../../lib/api";
+import { errorText, isAbort } from "../../lib/api";
 import { OfflineState, useShownOffline } from "../ManagerParts";
-import { defaultManager, otherManager, pinManagerAt, useChosenManager } from "../../lib/manager-choice";
+import { defaultManager, otherManager, useChosenManager } from "../../lib/manager-choice";
 import { useRoster } from "../../lib/managers";
 import { isResumed } from "../../lib/reconnect";
 import { onHubEvent, useStore } from "../../lib/store";
@@ -139,13 +139,13 @@ function OwnedExtension({ id: _id, manager, children }: { id: string; manager?: 
 /** A page an extension draws (placement plugin_page), under the extension's name. `onBack`: none where the page's top
  *  bar has the way back (a phone), or while that page has pushed one of its own: its Back returns to the page below. */
 function ExtensionPage({ id, ui, manager, onBack, onWide }: { id: string; ui: string; manager?: string; onBack?: () => void; onWide?: (wide: boolean) => void }) {
-  usePinnedExtension(id, manager);
+  const { client } = useExtensionBinding(id, manager);
   const [d, setD] = useState<HubExtensionDetail | null>(null);
   const [n, setN] = useState(0);
   const [depth, setDepth] = useState(1);
   useEffect(() => {
-    extensionDetail(id).then(setD, () => {});
-  }, [id]);
+    extensionDetail(id, undefined, client).then(setD, () => {});
+  }, [id, client]);
   useEffect(() => () => onWide?.(false), [onWide]);
   const title = d?.ui?.find((u) => u.id === ui)?.title;
   return (
@@ -161,7 +161,7 @@ function ExtensionPage({ id, ui, manager, onBack, onWide }: { id: string; ui: st
       </div>
       {/* its extension id scopes what a graph's `key` keeps (lib/extension-owner.tsx) */}
       <ExtensionOwnerScope owner={id}>
-        <ExtensionUI key={n} extension={id} ui={ui} title={title} manager={manager} onWide={onWide} onDepth={setDepth} />
+        <ExtensionUI key={n} extension={id} ui={ui} title={title} manager={client.managerId} client={client} onWide={onWide} onDepth={setDepth} />
       </ExtensionOwnerScope>
     </>
   );
@@ -388,9 +388,6 @@ function ScopedExtensionList({ viewKey, onOpen, onMarket, onMarkets, openBeside,
 /** A number field as typed, by dotted path, until it reads as one. */
 /** Requests about extension id (its details, settings, models, pages) go to manager while the view is open: the same
  *  id may be installed under several managers (each one's built-ins), and the default's own keep going to it elsewhere. */
-function usePinnedExtension(id: string, manager: string | undefined) {
-  useLayoutEffect(() => pinManagerAt([`/extensions/${enc(id)}`, `/plugins/${enc(id)}`], manager), [id, manager]);
-}
 
 type ExtensionDetailProps = {
   id: string;
@@ -527,8 +524,10 @@ function ExtensionResourceDetail({ binding, id, manager, onBack: back, headerBac
           onChecked={reload}
           configurationTitle={noConfiguration}
           configuration={<>
-          {p.auth && <AuthGroup id={p.id} auth={p.auth} enabled={p.enabled ?? true} start={startSignIn} onChange={authChanged} />}
-          {onChannel && channelOf(p) && <ChannelLink id={channelOf(p)!} manager={manager} onOpen={onChannel} />}
+          {p.auth && <AuthGroup id={p.id} client={binding.client} auth={p.auth} enabled={p.enabled ?? true} start={startSignIn} onChange={authChanged} />}
+          {onChannel && [...new Set(p.contributes?.channel?.filter(Boolean))].map((channelId) => (
+            <ChannelLink key={channelId} id={channelId} manager={manager} onOpen={onChannel} />
+          ))}
           {!editable && <Group><Row label={t(p.read_only || p.source === "hub.json" ? "settings-extensions.read_only" : "settings-extensions.externally_managed")} wrapHint /></Group>}
           {noConfiguration && <Group><Row label={t("settings-extensions.no_configuration")} /></Group>}
 
@@ -549,7 +548,7 @@ function ExtensionResourceDetail({ binding, id, manager, onBack: back, headerBac
             </Group>
           )}
 
-          {(p.enabled ?? true) && !!p.contributes?.connectors?.length && <ExtensionConnectorInbox ids={p.contributes.connectors} manager={manager} onOpen={onConnector} refreshKey={connectorRefreshKey} />}
+          {(p.enabled ?? true) && !!p.contributes?.connectors?.length && <ExtensionConnectorInbox ids={p.contributes.connectors} client={binding.client} onOpen={onConnector} refreshKey={connectorRefreshKey} />}
           <ConnectorExternalSourceSettings
             ids={[...(p.contributes?.connectors ?? []), ...(p.contributes?.channel ?? [])]}
             manager={manager}
@@ -645,7 +644,7 @@ function ExtensionResourceDetail({ binding, id, manager, onBack: back, headerBac
             </Group>
           )}
 
-          {p.sandbox && <SandboxGroup s={p.sandbox} id={p.id} name={p.name} />}
+          {p.sandbox && <SandboxGroup s={p.sandbox} id={p.id} name={p.name} assistantId={binding.roster || manager ? binding.client.managerId : undefined} />}
 
           {!!p.permissions?.length && (
             <Permissions permissions={p.permissions} />
@@ -684,7 +683,7 @@ function ExtensionResourceDetail({ binding, id, manager, onBack: back, headerBac
 /** "Isolation" (Android ExtensionModelParts sandbox()): whether the sandbox is in effect and why, what went through the
  *  egress proxy, and the last address it blocked said in words, with the way to the admin page where the owner allows it
  *  or switches the sandbox (#5696). Only looked at here: widening what an extension may reach is the owner's, in /admin. */
-export function SandboxGroup({ s, id, name }: { s: ExtensionSandbox; id: string; name: string }) {
+export function SandboxGroup({ s, id, name, assistantId }: { s: ExtensionSandbox; id: string; name: string; assistantId?: string }) {
   const e = s.egress;
   const blocked = e?.denied ?? 0;
   return (
@@ -715,7 +714,7 @@ export function SandboxGroup({ s, id, name }: { s: ExtensionSandbox; id: string;
                 {tRich("settings-extensions.sandbox_blocked_sentence", { name, host: <span className="font-mono text-[12px] select-text">{e.last_denied}</span> })}
               </p>
               {e.denied_at && <p className="mt-0.5 text-[11.5px] text-ink-3">{ago(e.denied_at)}</p>}
-              <Button tone="secondary" icon="external" className="mt-2" onClick={() => window.open(adminNetworkURL(id), "_blank", "noopener")}>
+              <Button tone="secondary" icon="external" className="mt-2" onClick={() => window.open(adminNetworkURL(id, assistantId), "_blank", "noopener")}>
                 {t("settings-extensions.sandbox_go_admin")}
               </Button>
             </div>
@@ -742,8 +741,9 @@ export function Permissions({ permissions }: { permissions: ExtensionPermission[
 }
 
 /** Where the admin page shows an extension's network and isolation (its row opened at that block, #5696). */
-export function adminNetworkURL(id: string): string {
-  return `/admin/extensions?extension=${encodeURIComponent(id)}#network`;
+export function adminNetworkURL(id: string, assistantId?: string): string {
+  const target = assistantId === undefined ? "" : `&assistant=${encodeURIComponent(assistantId)}`;
+  return `/admin/extensions?extension=${encodeURIComponent(id)}${target}#network`;
 }
 
 // ── the form ────────────────────────────────────────────

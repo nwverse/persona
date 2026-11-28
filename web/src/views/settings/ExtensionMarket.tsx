@@ -2,10 +2,9 @@
 // time), one extension of it (what it may do; preview → install / upgrade; uninstall when this market installed it), and
 // the markets themselves (add with an optional write-only token, remove, read again, change the token). Logic in
 // lib/extension-market.ts.
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { formatNumber, t } from "../../i18n";
-import { enc, errorText } from "../../lib/api";
-import { defaultManager, pinManagerAt } from "../../lib/manager-choice";
+import { errorText } from "../../lib/api";
 import { useRoster } from "../../lib/managers";
 import { ago, safeWebURL } from "../../lib/format";
 import {
@@ -13,8 +12,10 @@ import {
   previewVersion, renameConsent, refreshMarket, removeMarket, setMarketToken, specLabel, uninstallExtension, upgradePreview, upgradingFrom, wantsGitHubToken,
   GITHUB_TOKEN_URL, isGitHubMarket, type Catalog, type CatalogItem, type Market, type MarketPreview,
 } from "../../lib/extension-market";
-import { extensionDetail, extensionUpgrades, listExtensions, pointText, setExtensionUpgrades, type ExtensionPermission } from "../../lib/extensions";
-import type { ScopedAssistantClient } from "../../lib/scoped-assistant-api";
+import { extensionDetail, listExtensions, pointText, type ExtensionPermission } from "../../lib/extensions";
+import { currentAssistant, ownedAssistant, type ScopedAssistantClient } from "../../lib/scoped-assistant-api";
+import { extRoot } from "../../lib/extension-api";
+import { useScopedAssistant } from "./integrations/useScopedAssistant";
 import { Button, cx, Dialog, EASE, IconButton, Loading, Spinner, toast, useNow } from "../../ui/atoms";
 import { ExtensionLogo } from "../../ui/ExtensionLogo";
 import { ExtensionDownloads, packageDownloads } from "../../ui/ExtensionDownloads";
@@ -72,7 +73,9 @@ function TokenHint({ onFix }: { onFix: () => void }) {
 // ── the catalog ─────────────────────────────────────────
 
 const askKey = (q: string, market: string) => `${market}\n${q}`;
-const MARKET_SETTINGS = ["/extensions/-/markets", "/plugins/-/markets", "/extensions/-/upgrades", "/plugins/-/upgrades"];
+function useMarketScope(manager?: string, id = "") {
+  return useScopedAssistant(manager ? ownedAssistant(manager) : currentAssistant, "extension-market", id).client;
+}
 
 export function MarketCatalog({
   manager,
@@ -92,7 +95,7 @@ export function MarketCatalog({
   /** Optional callback to open the Markets management page from the catalog header's top-right action. */
   onManageMarkets?: () => void;
 }) {
-  useLayoutEffect(() => pinManagerAt(MARKET_SETTINGS, manager), [manager]);
+  const client = useMarketScope(manager);
   const manageMarkets = onManageMarkets ?? onMarkets;
   const [q, setQ] = useState("");
   const [market, setMarket] = useState("");
@@ -108,7 +111,7 @@ export function MarketCatalog({
     const n = ++seq.current;
     const asked = askKey(q, market);
     setLoading(true);
-    getCatalog(q, market, refresh, manager)
+    getCatalog(q, market, refresh, manager, client)
       .then((c) => n === seq.current && (setData(c), setAnswered(asked), setError("")))
       .catch((e) => n === seq.current && setError(errorText(e)))
       .finally(() => n === seq.current && setLoading(false));
@@ -118,7 +121,7 @@ export function MarketCatalog({
     const timer = setTimeout(() => load(), q ? 250 : 0);
     return () => clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [q, market, manager]);
+  }, [q, market, manager, client]);
 
   const markets = data?.markets ?? [];
   const updating = !error && (loading || (data !== null && answered !== askKey(q, market)));
@@ -290,6 +293,7 @@ export function MarketCatalog({
       </Group>
       {tokenFor && (
         <TokenDialog
+          client={client}
           market={tokenFor}
           onClose={() => setTokenFor(null)}
           onDone={() => {
@@ -308,11 +312,9 @@ export function MarketCatalog({
  *  catalog, preview, consent and operation are that manager's, named on each request, and the page says so; none: the
  *  default's. */
 export function MarketItem({ market, id, manager, onBack, onInstalled }: { market: string; id: string; manager?: string; onBack?: () => void; onInstalled: (id: string) => void }) {
-  // what goes to the extension itself (its details, its upgrade, uninstalling it) names the manager while this is open
   const managerName = useRoster()?.managers.find((m) => m.id === manager)?.name ?? manager;
   const [it, setIt] = useState<CatalogItem | null>(null);
-  useLayoutEffect(() => pinManagerAt([id, it?.id, it?.rename_from].filter((key): key is string => !!key)
-    .flatMap((key) => [`/extensions/${enc(key)}`, `/plugins/${enc(key)}`]), manager), [id, it?.id, it?.rename_from, manager]);
+  const client = useMarketScope(manager, id);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
   const [preview, setPreview] = useState<MarketPreview | null>(null);
@@ -320,12 +322,12 @@ export function MarketItem({ market, id, manager, onBack, onInstalled }: { marke
   const [removing, setRemoving] = useState(false);
   // A hub with extension_operations installs in steps the page draws (and finds again when opened later, #3277).
   const stepped = useStore((s) => operationsOn(s.features));
-  const op = useOperation(it?.id || id, market, manager);
+  const op = useOperation(it?.id || id, market, client.managerId);
   const [previewOf, setPreviewOf] = useState(""); // the operation whose preview is open
   const seen = useRef<string>("");
   const load = () => {
     setLoading(true);
-    getCatalog("", market, false, manager)
+    getCatalog("", market, false, manager, client)
       .then((c) => {
         const found = c.extensions.find((x) => x.id === id) ?? c.extensions.find((x) => x.replaces === id) ?? null;
         setIt(found);
@@ -334,7 +336,7 @@ export function MarketItem({ market, id, manager, onBack, onInstalled }: { marke
       .catch((e) => setError(errorText(e)))
       .finally(() => setLoading(false));
   };
-  useEffect(load, [market, id, manager]);
+  useEffect(load, [market, id, manager, client]);
 
   // An operation of this page's extension: when it waits for the user, its preview opens; when it is done, the page
   // moves on as after a synchronous install.
@@ -344,7 +346,7 @@ export function MarketItem({ market, id, manager, onBack, onInstalled }: { marke
     const was = seen.current;
     seen.current = key;
     if (op.state === "needs_consent" && previewOf !== op.id && was !== key) {
-      getOperation(op.id, manager)
+      getOperation(op.id, client.managerId)
         .then((full) => {
           if (full.preview) {
             setPreview(full.preview);
@@ -368,10 +370,10 @@ export function MarketItem({ market, id, manager, onBack, onInstalled }: { marke
     setPreviewing(true);
     try {
       if (stepped) {
-        await startFromMarket(market, it?.id || id, manager); // the steps show below; its preview opens when it is ready
+        await startFromMarket(market, it?.id || id, client.managerId); // the steps show below; its preview opens when it is ready
         return;
       }
-      setPreview(await previewFromMarket(market, it?.id || id, manager));
+      setPreview(await previewFromMarket(market, it?.id || id, client.managerId));
     } catch (e) {
       toast(t("settings-extensionmarket.preview_failed", { error: errorText(e) }), "error");
     } finally {
@@ -451,17 +453,17 @@ export function MarketItem({ market, id, manager, onBack, onInstalled }: { marke
             op={op}
             onRetry={async () => {
               try {
-                await retryOperation(op.id, manager);
+                await retryOperation(op.id, client.managerId);
               } catch (e) {
                 opFailed(e);
               }
             }}
             // a manager that no longer has it (it restarted): it is over, which is what Cancel asked for
-            onCancel={op.state === "running" && op.steps.some((s) => s.id === "consent" && s.state === "pending") ? () => cancelOperation(op.id, manager).then(() => undefined, (e) => void (opGone(e) || toast(errorText(e), "error"))) : undefined}
+            onCancel={op.state === "running" && op.steps.some((s) => s.id === "consent" && s.state === "pending") ? () => cancelOperation(op.id, client.managerId).then(() => undefined, (e) => void (opGone(e) || toast(errorText(e), "error"))) : undefined}
             onReview={() => {
               seen.current = "";
               setPreviewOf("");
-              getOperation(op.id, manager).then((full) => {
+              getOperation(op.id, client.managerId).then((full) => {
                 if (full.preview) {
                   setPreview(full.preview);
                   setPreviewOf(op.id);
@@ -522,17 +524,17 @@ export function MarketItem({ market, id, manager, onBack, onInstalled }: { marke
           managerName={managerName}
           onClose={() => {
             setPreview(null);
-            if (previewOf) void cancelOperation(previewOf, manager).catch(() => undefined); // turned down: the hub drops the preview
+            if (previewOf) void cancelOperation(previewOf, client.managerId).catch(() => undefined); // turned down: the hub drops the preview
             setPreviewOf("");
           }}
           onAgree={async () => {
             if (previewOf) {
-              await agreeTo(preview, preview.upgrade ? it.id : undefined, manager); // installs in the background, in steps
+              await agreeTo(preview, preview.upgrade ? it.id : undefined, client.managerId); // installs in the background, in steps
               setPreview(null);
               setPreviewOf("");
               return;
             }
-            const d = preview.upgrade ? await upgradePreview(it.id, preview, manager) : await installPreview(preview, manager);
+            const d = preview.upgrade ? await upgradePreview(it.id, preview, client.managerId) : await installPreview(preview, client.managerId);
             toast(preview.upgrade ? t("settings-extensionmarket.upgraded", { name: d.name, version: d.version ?? "" }) : t("settings-extensionmarket.installed", { name: d.name }), "ok");
             setPreview(null);
             onInstalled(d.id);
@@ -543,6 +545,7 @@ export function MarketItem({ market, id, manager, onBack, onInstalled }: { marke
         <UninstallDialog
           name={it.name}
           id={it.rename_from || it.id}
+          client={client}
           onClose={() => setRemoving(false)}
           onDone={() => {
             setRemoving(false);
@@ -815,7 +818,7 @@ function RemovalNote({ count }: { count: number | null }) {
 }
 
 export function Markets({ onBack, manager }: { onBack?: () => void; manager?: string }) {
-  useLayoutEffect(() => pinManagerAt(MARKET_SETTINGS, manager), [manager]);
+  const client = useMarketScope(manager);
   const [list, setList] = useState<Market[] | null>(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
@@ -832,18 +835,23 @@ export function Markets({ onBack, manager }: { onBack?: () => void; manager?: st
     setConfirm(m.id);
     setAffected(null);
     const settle = (count: number | null) => asking.current === m.id && setAffected({ market: m.id, count });
-    listExtensions().then((l) => settle(upgradingFrom(m.id, l, manager ?? defaultManager())), () => settle(null));
+    listExtensions().then((l) => settle(upgradingFrom(m.id, l, client.managerId)), () => settle(null));
   };
   const stopAsking = () => ((asking.current = ""), setConfirm(""));
   const affectedBy = (id: string) => (affected?.market === id ? affected.count : null);
   // The switch for all market extensions (docs/extensions/extensions.md "Auto-upgrade"); null: a hub without it.
   const [auto, setAuto] = useState<boolean | null>(null);
   const [savingAuto, setSavingAuto] = useState(false);
-  useEffect(() => void extensionUpgrades().then(setAuto), []);
+  const upgradesPath = `${extRoot()}/-/upgrades`;
+  useEffect(() => {
+    let live = true;
+    client.request<{ auto: boolean }>(upgradesPath).then(({ auto }) => live && setAuto(auto), () => {});
+    return () => { live = false; };
+  }, [client, upgradesPath]);
   const flipAuto = async (on: boolean) => {
     setSavingAuto(true);
     try {
-      setAuto(await setExtensionUpgrades(on));
+      setAuto((await client.request<{ auto: boolean }>(upgradesPath, { method: "PUT", json: { auto: on } })).auto);
       toast(on ? t("settings-extensionmarket.auto_on") : t("settings-extensionmarket.auto_off"), "ok");
     } catch (e) {
       toast(t("settings-extensionmarket.auto_failed", { error: errorText(e) }), "error");
@@ -853,21 +861,21 @@ export function Markets({ onBack, manager }: { onBack?: () => void; manager?: st
   };
   const load = () => {
     setLoading(true);
-    listMarkets()
+    listMarkets(client)
       .then((l) => (setList(l), setError("")))
       .catch((e) => setError(errorText(e)))
       .finally(() => setLoading(false));
   };
-  useEffect(load, []);
+  useEffect(load, [client]);
   const put = (m: Market) => setList((l) => (l ?? []).map((x) => (x.id === m.id ? m : x)));
   const work = async (m: Market, kind: "refresh" | "remove") => {
     setBusy((b) => ({ ...b, [m.id]: kind }));
     try {
       if (kind === "refresh") {
-        put(await refreshMarket(m.id));
+        put(await refreshMarket(m.id, client));
         toast(t("settings-extensionmarket.reloaded", { name: m.name }), "ok");
       } else {
-        await removeMarket(m.id);
+        await removeMarket(m.id, client);
         setList((l) => (l ?? []).filter((x) => x.id !== m.id));
         toast(t(affectedBy(m.id) === 0 ? "settings-extensionmarket.market_removed_unused" : "settings-extensionmarket.market_removed", { name: m.name }), "ok");
       }
@@ -985,6 +993,7 @@ export function Markets({ onBack, manager }: { onBack?: () => void; manager?: st
       </Group>
       {adding && (
         <AddMarketDialog
+          client={client}
           onClose={() => setAdding(false)}
           onAdded={(m) => {
             setList((l) => [...(l ?? []).filter((x) => x.id !== m.id), m]);
@@ -995,6 +1004,7 @@ export function Markets({ onBack, manager }: { onBack?: () => void; manager?: st
       )}
       {tokenFor && (
         <TokenDialog
+          client={client}
           market={tokenFor}
           onClose={() => setTokenFor(null)}
           onDone={(m) => {
@@ -1008,7 +1018,7 @@ export function Markets({ onBack, manager }: { onBack?: () => void; manager?: st
   );
 }
 
-function AddMarketDialog({ onClose, onAdded }: { onClose: () => void; onAdded: (m: Market) => void }) {
+function AddMarketDialog({ client, onClose, onAdded }: { client: ScopedAssistantClient; onClose: () => void; onAdded: (m: Market) => void }) {
   const [spec, setSpec] = useState("");
   const [token, setToken] = useState("");
   const [busy, setBusy] = useState(false);
@@ -1019,7 +1029,7 @@ function AddMarketDialog({ onClose, onAdded }: { onClose: () => void; onAdded: (
     setBusy(true);
     setError("");
     try {
-      onAdded(await addMarket(spec.trim(), git ? undefined : token.trim() || undefined));
+      onAdded(await addMarket(spec.trim(), git ? undefined : token.trim() || undefined, client));
     } catch (e) {
       setError(errorText(e));
     } finally {
@@ -1089,7 +1099,7 @@ function AddMarketDialog({ onClose, onAdded }: { onClose: () => void; onAdded: (
   );
 }
 
-function TokenDialog({ market, onClose, onDone }: { market: Market; onClose: () => void; onDone: (m: Market) => void }) {
+function TokenDialog({ client, market, onClose, onDone }: { client: ScopedAssistantClient; market: Market; onClose: () => void; onDone: (m: Market) => void }) {
   const [token, setToken] = useState("");
   const [busy, setBusy] = useState<"" | "save" | "clear">("");
   const [error, setError] = useState("");
@@ -1098,7 +1108,7 @@ function TokenDialog({ market, onClose, onDone }: { market: Market; onClose: () 
     setBusy(kind);
     setError("");
     try {
-      const m = await setMarketToken(market.id, kind === "save" ? token.trim() : "");
+      const m = await setMarketToken(market.id, kind === "save" ? token.trim() : "", client);
       toast(kind === "save" ? t("settings-extensionmarket.token_replaced", { name: m.name }) : t("settings-extensionmarket.token_removed", { name: m.name }), "ok");
       onDone(m);
     } catch (e) {

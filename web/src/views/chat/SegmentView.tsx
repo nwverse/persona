@@ -8,7 +8,7 @@ import { BOTMUX_SENTINEL, useBotmuxMode } from "../../lib/botmux-mode";
 import { withChildSessions } from "../../lib/child-cards";
 import { agentStatus, isNestedSubagentStep, nestedSubagentStatus, nestingKey, subagentFor, withNestedSubagents } from "../../lib/tasks";
 import { turnImages } from "../../lib/turn-images";
-import { turnToolViews } from "../../lib/turn-tool-views";
+import { estimateTurnToolViews } from "../../lib/turn-tool-view-estimate";
 import { exchangeSteps, segmentIdentity, isLoopTick, isOwnMessage, toolChip, type Context, type Segment, type UserMessage } from "../../lib/turns";
 import { usageKey } from "../../lib/turn-usage";
 import type { Item } from "../../lib/types";
@@ -60,7 +60,7 @@ const TurnSources = lazy(() => import("./TurnSources").then((m) => ({ default: m
 // botmux sessions as in Lark: only a botmux session's chat needs them
 const BotmuxPart = lazy(() => import("./BotmuxMessages"));
 // Out-of-band tool views (UI v12 route maps, etc.): lazy-loaded only when a turn carries Fold.tool_views or tool_result.tool_views
-const ToolViews = lazy(() => import("./ToolViews").then((m) => ({ default: m.ToolViews })));
+const ToolViews = lazy(() => import("./ToolViews").then((m) => ({ default: m.TurnToolViews })));
 const InlineUserBubble = lazy(() => import("./InlineUserBubble").catch(() => ({ default: ({ render }: { render: () => ReactNode }) => render() })));
 
 /** A message longer than this many lines folds to ten of them (FOLDED), with "Expand" under it (the reference client's UserMessage). */
@@ -459,9 +459,9 @@ export const SegmentView = memo(function SegmentView({
   const usage = !live && !trace ? usageKey(seg.usage) : undefined;
   const groups = usage ? nodes.filter((n) => n.kind === "group") : [];
   const usageMs = groups.length === 1 ? groups[0].durationMs : undefined;
-  const toolViews = useMemo(() => (trace ? [] : turnToolViews(own, mid, sid)), [trace, own, mid, sid]);
+  const toolViewCount = useMemo(() => trace ? 0 : estimateTurnToolViews(own), [trace, own]);
   const switched = Boolean(seg.engineSwitch);
-  const guess = useMemo(() => (offscreen ? ({ "--seg-est": `${segmentHeight(seg.user, nodes, divided, switched, toolViews.length) + (changes ? 12 + turnChangesHeight(changes) : 0) + (sourced ? 14 + SOURCES_HEIGHT : 0)}px` } as CSSProperties) : undefined), [offscreen, seg.user, nodes, divided, switched, toolViews.length, changes, sourced]);
+  const guess = useMemo(() => (offscreen ? ({ "--seg-est": `${segmentHeight(seg.user, nodes, divided, switched, toolViewCount) + (changes ? 12 + turnChangesHeight(changes) : 0) + (sourced ? 14 + SOURCES_HEIGHT : 0)}px` } as CSSProperties) : undefined), [offscreen, seg.user, nodes, divided, switched, toolViewCount, changes, sourced]);
   // Native browser find can still land on the raw words (content-visibility keeps them searchable); the observer then
   // mounts their rich representation. In-chat search uses `revealed` above and goes straight to the exact item instead.
   // The placeholder holds the section's estimate too: otherwise Chrome caches its shorter raw-text height in
@@ -484,7 +484,7 @@ export const SegmentView = memo(function SegmentView({
       <WorkNodes nodes={nodes.slice(0, cut)} p={p} live={live} fade />
       {liveRow}
       {imageStrip}
-      {!trace && toolViews.length > 0 && <Suspense key="tool-views" fallback={null}><ToolViews views={toolViews} /></Suspense>}
+      {toolViewCount > 0 && <Suspense key="tool-views" fallback={null}><ToolViews steps={own} mid={mid} sid={sid} /></Suspense>}
       {!live && <Fragment key="before-words">{beforeWords}</Fragment>}
       {(latestItem || streaming !== undefined) && <Suspense key="latest-text" fallback={null}><LatestAnswer item={streaming === undefined ? latestItem : undefined} streaming={streaming} mid={mid} sid={sid} noCloseout={noCloseout || undefined} done={(!live && !busy) || undefined} cut={(!live && seg.cut) || undefined} usage={usage} usageMs={usageMs} ttftMs={!live && !trace ? seg.ttftMs : undefined} /></Suspense>}
       {own.some(botmuxStep) && <Suspense key="botmux-replies" fallback={null}><BotmuxPart steps={own} mid={mid} /></Suspense>}

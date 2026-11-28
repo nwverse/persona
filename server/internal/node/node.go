@@ -43,11 +43,12 @@ import (
 )
 
 type Node struct {
-	cacheWarm     *assistantCachePool
-	agyModelPool  *agyModelRunPool
-	segmentStarts segmentStarts
-	segmentInputs segmentInputs
-	runtimeUsage  runtimeUsageReports
+	cacheWarm           *assistantCachePool
+	agyModelPool        *agyModelRunPool
+	segmentStarts       segmentStarts
+	segmentInputs       segmentInputs
+	runtimeUsage        runtimeUsageReports
+	runtimeItemsFlights runtimeItemsFlightGroup
 	// usageDirs resolves the directories the usage names, while this connection's manager keeps them (usage_dirs.go).
 	usageDirs usageDirsOn
 

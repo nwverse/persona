@@ -4,10 +4,10 @@
 // inline IntegrationDetail (#14868) mounting, and a lazy-loaded Data Flow view (#15423).
 import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { hubServes, moduleFeature } from "../../core/module-host";
-import { loadMailAccounts, useMailboxEnabled } from "../../lib/mail";
+import { useMailboxEnabled } from "../../lib/mail";
 import { t } from "../../i18n";
 import type { MailAccount } from "../../lib/agent-settings";
-import { api, credentialOwner, enc, errorText, subscribeCredentialOwner } from "../../lib/api";
+import { credentialOwner, errorText, subscribeCredentialOwner } from "../../lib/api";
 import { listChannels, type Channel } from "../../lib/channels";
 import { connectorBrand, listConnectors, type HubConnector } from "../../lib/connectors";
 import { scoped, useScope } from "../../lib/current-assistant";
@@ -19,7 +19,7 @@ import { extensionDetail, extensionTone, listExtensionsInfo, type HubExtension, 
 import { ExtensionOwnerScope } from "../../lib/extension-owner";
 import { botStatus, type FeishuBotStatus } from "../../lib/feishu-bot";
 import { lazyPage } from "../../lib/lazy-page";
-import { chooseManager, defaultManager, otherManager, pinManagerAt, useShownManager } from "../../lib/manager-choice";
+import { chooseManager, defaultManager, otherManager, useShownManager } from "../../lib/manager-choice";
 import { managerOf, useRoster } from "../../lib/managers";
 import { isResumed } from "../../lib/reconnect";
 import { onHubEvent, useLarkOn, useStore } from "../../lib/store";
@@ -58,6 +58,9 @@ import {
   type LarkGatewaySummary,
   type SubscriptionAlertSummary,
 } from "./integrations/catalog";
+import { ownedAssistant } from "../../lib/scoped-assistant-api";
+import { useScopedAssistant } from "./integrations/useScopedAssistant";
+import { useExtensionBinding } from "./integrations/extensionDrafts";
 import { capabilityLabel, projectedCatalogItem, projectedResource, projectionSourceErrors } from "./integrations/projectedCatalog";
 import { editableSection, IntegrationReadProblem, projectedIntegrationTarget, projectedSections, type ProjectedDetail } from "./integrations/projectedDetail";
 import { IntegrationDetailShell, originBadgeLabel } from "./integrations/DetailShell";
@@ -298,12 +301,12 @@ function IntegrationExtensionPage({
   onBack?: () => void;
   onWide?: (wide: boolean) => void;
 }) {
-  useLayoutEffect(() => pinManagerAt([`/extensions/${enc(id)}`, `/plugins/${enc(id)}`], manager), [id, manager]);
+  const { client } = useExtensionBinding(id, manager);
   const [detail, setDetail] = useState<HubExtensionDetail | null>(null);
   const [reloadCount, setReloadCount] = useState(0);
   useEffect(() => {
-    extensionDetail(id).then(setDetail, () => {});
-  }, [id]);
+    extensionDetail(id, undefined, client).then(setDetail, () => {});
+  }, [id, client]);
   useEffect(() => () => onWide?.(false), [onWide]);
   const title = detail?.ui?.find((u) => u.id === ui)?.title;
   return (
@@ -319,7 +322,7 @@ function IntegrationExtensionPage({
       </div>
       <ExtensionOwnerScope owner={id}>
         <Suspense fallback={<Loading />}>
-          <ExtensionUI key={reloadCount} extension={id} ui={ui} title={title} manager={manager} onWide={onWide} />
+          <ExtensionUI key={reloadCount} extension={id} ui={ui} title={title} manager={client.managerId} client={client} onWide={onWide} />
         </Suspense>
       </ExtensionOwnerScope>
     </>
@@ -351,7 +354,7 @@ function IntegrationsForManager({
   const scope = useScope();
   const shownOffline = useShownOffline();
   const offline = shownOffline?.manager.id === (owner ?? current) ? shownOffline : null;
-  const resourceOwner = owner ?? (scope.several ? current : undefined);
+  const resourceOwner = owner ?? (roster ? current : undefined);
   const go = (view: IntegrationView, manager = resourceOwner, action?: "push" | "replace" | "root") =>
     onOpen({ scope: integrationScope(manager), view, filter }, action);
 
@@ -369,6 +372,7 @@ function IntegrationsForManager({
   const showDetail = isIntegrationDetailRoute(view);
   const projectCatalog = mode.mode === "projection" && (view.kind === "list" || showDetail);
   const managerId = owner ?? current;
+  const { client } = useScopedAssistant(ownedAssistant(managerId), "integrations", "catalog");
   const catalog = useIntegrationCatalogProjection(managerId, projectCatalog);
   const { value: projectedMarkets, refresh: refreshMarkets } = useProjectedMarkets(managerId, projectCatalog && hasExtensions);
   const requested = projectedResource(view, catalog.value?.items);
@@ -408,14 +412,14 @@ function IntegrationsForManager({
       return;
     }
     try {
-      const list = await listSubscriptions(owner);
+      const list = await listSubscriptions(owner, client);
       if (mine !== subscriptionSeq.current) return;
       setSubscriptions(list);
       setSubscriptionError("");
     } catch (error) {
       if (mine === subscriptionSeq.current) setSubscriptionError(errorText(error));
     }
-  }, [hasSubscriptions, hasInboxSources, owner]);
+  }, [client, hasSubscriptions, hasInboxSources, owner]);
 
   const loadAll = useCallback(async () => {
     const mine = ++seq.current;
@@ -437,22 +441,22 @@ function IntegrationsForManager({
         : applyExtensions([], false),
       hasChannels ? listChannels(owner).then(publish(setChannels), report) : setChannels([]),
       hasConnectors ? listConnectors().then(publish(setConnectors), report) : setConnectors([]),
-      hasMail ? loadMailAccounts(owner).then(publish(setMailAccounts), (error) => {
+      hasMail ? client.request<{ accounts?: MailAccount[] }>("/mail/accounts").then(publish((result) => setMailAccounts(result.accounts ?? [])), (error) => {
         report(error);
         publish(setMailAccounts)(null);
       }) : setMailAccounts(undefined),
-      hasLark ? api<LarkGatewaySummary>("/lark/status").then(publish(setLarkStatus), (error) => {
+      hasLark ? client.request<LarkGatewaySummary>("/lark/status").then(publish(setLarkStatus), (error) => {
         report(error);
         publish(setLarkStatus)(null);
       }) : setLarkStatus(undefined),
-      larkModule ? botStatus().then(publish(setFeishuBotStatus), report) : setFeishuBotStatus(null),
+      larkModule ? botStatus(client).then(publish(setFeishuBotStatus), report) : setFeishuBotStatus(null),
       loadSubscriptionsOnly(),
     ]);
 
     if (mine !== seq.current) return;
     setLoaded(true);
     setLoading(false);
-  }, [hasExtensions, hasChannels, hasConnectors, hasMail, hasLark, larkModule, loadSubscriptionsOnly, owner]);
+  }, [client, hasExtensions, hasChannels, hasConnectors, hasMail, hasLark, larkModule, loadSubscriptionsOnly, owner]);
 
   useEffect(() => {
     if (!legacy) return;
@@ -568,7 +572,7 @@ function IntegrationsForManager({
   const compactList = showDetail && twoCol;
   const listScrollRef = useRef<HTMLDivElement>(null);
   const detailScrollRef = useRef<HTMLDivElement>(null);
-  const viewKey = view.kind === "source" ? view.state : "id" in view ? view.id : view.kind;
+  const viewKey = view.kind === "source" ? view.state : "id" in view ? `${view.kind}:${view.id}` : view.kind;
 
   useLayoutEffect(() => {
     if (compactList && detailScrollRef.current) {
@@ -620,7 +624,7 @@ function IntegrationsForManager({
         key={`${view.id}/${view.ui}`}
         id={view.id}
         ui={view.ui}
-        manager={owner}
+        manager={managerId}
         onBack={headerBack ? undefined : onBack}
         onWide={onPageWide}
       />
@@ -640,14 +644,17 @@ function IntegrationsForManager({
     );
   }
 
-  const resolvedTarget = projection ? projectedIntegrationTarget(projection)
+  const projectedTarget = projection ? projectedIntegrationTarget(projection) : null;
+  const resolvedTarget = projectedTarget && view.kind === "channel" ? { ...projectedTarget, channelId: view.id }
+    : projection ? projectedTarget
     : legacy && showDetail && !sourceDetailState ? resolveIntegrationTarget(route, items, current) : null;
   const projectedSource = sourceDetailState && projection && projection.detail.item.ref.id === requested?.id &&
     projection.detail.item.ref.kind === requested.kind ? projectedCatalogItem(projection.detail.item) : null;
   const resolvedSourceItem = legacy ? resolveSourceItem(route, items, current) : projectedSource;
 
   const renderRow = (item: IntegrationItem) => {
-    const selected = item.ref && projection ? item.ref.kind === projection.detail.item.ref.kind && item.ref.id === projection.detail.item.ref.id
+    const selected = item.ref && projection ? item.ref.manager === projection.detail.item.ref.manager &&
+      item.ref.kind === projection.detail.item.ref.kind && item.ref.id === projection.detail.item.ref.id
       : item.ref && "id" in view ? view.kind === item.view.kind && view.id === item.id
       : isIntegrationRowSelected(route, item, current);
     const status = (
@@ -798,7 +805,7 @@ function IntegrationsForManager({
             viewSwitch
           ))}
         <SourcesFlowPane
-          manager={owner}
+          manager={managerId}
           reloadKey={sourcesReload}
           onOpenSource={(state) => go({ kind: "source", state })}
         />
@@ -1031,6 +1038,7 @@ function IntegrationsForManager({
         onUpgrade={(market, id, manager) => go({ kind: "item", market, id }, manager)}
         onSettings={onSettings}
         onOpenConnector={(id, manager) => go({ kind: "connector", id }, manager)}
+        onOpenChannel={(id, manager) => go({ kind: "channel", id }, manager)}
         onOpenSources={(state, manager) => go(state ? { kind: "source", state } : { kind: "data-flow" }, manager)}
       />
     </Suspense>

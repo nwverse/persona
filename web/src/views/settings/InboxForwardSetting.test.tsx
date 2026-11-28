@@ -70,7 +70,7 @@ it("defaults to off and toggles inbox_todo_forward via PUT /assistant", async ()
   await act(async () => { toggle()!.click(); });
   await flush();
   expect(writes).toEqual([{ inbox_todo_forward: true }]);
-  expect(targets.every((target) => target === null)).toBe(true);
+  expect(new Set(targets)).toEqual(new Set(["assistant"]));
   expect(toggle()?.getAttribute("aria-checked")).toBe("true");
   expect(toast).not.toHaveBeenCalled();
 });

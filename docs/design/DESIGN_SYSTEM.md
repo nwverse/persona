@@ -5031,6 +5031,8 @@ and Back placement without losing drafts. Capability sections mount in one canon
 Account & connection, Chat & delivery, Inbox & sync, External sources, Extension settings,
 Information access, and Extension management. Single-pane standalone source details provide a
 same-assistant **Data flow** row when the split-pane view switcher is not visible.
+An extension with several channels uses the existing channel links in **Chat & delivery**. Opening a linked channel
+keeps the extension row selected and gives that channel its own address.
 
 ## Searchable single-select for long extension enums (web, #17982)
 

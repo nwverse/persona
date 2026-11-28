@@ -162,7 +162,7 @@ vi.mock("./SentSettings", () => ({
 
 const extViewMock = vi.hoisted(() => ({ onWide: undefined as ((wide: boolean) => void) | undefined }));
 vi.mock("./ExtensionView", async (original) => {
-  const { ExtensionUI } = await original<typeof import("./ExtensionView")>();
+  const { ExtensionUI, askAssistant } = await original<typeof import("./ExtensionView")>();
   return {
     ExtensionUI: (props: Parameters<typeof ExtensionUI>[0]) => {
       const { extension, ui, state: uiState, onWide } = props;
@@ -173,7 +173,7 @@ vi.mock("./ExtensionView", async (original) => {
         </div>
       );
     },
-    askAssistant: vi.fn(),
+    askAssistant,
     LauncherExtensionSections: () => null,
   };
 });
@@ -684,6 +684,7 @@ describe("buildIntegrationCatalog deduplication and capability classification", 
       id: "larkx",
       name: "LarkX Suite",
       channelId: "larkx-bot",
+      channelIds: ["larkx-bot"],
       connectorId: "larkx",
     });
 
@@ -1222,6 +1223,23 @@ describe("Integrations unified list view", () => {
 });
 
 describe("Settings navigation collapse and bidirectional redirects under integrations_v2", () => {
+  it("retains the second channel's bookmark and selects its single extension row", async () => {
+    vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(960);
+    const second = { ...SAMPLE_CHANNELS.find((c) => c.id === "larkx-bot")!, id: "larkx-alerts", name: "Lark alerts" };
+    stubFullHubFetch({ channels: [...SAMPLE_CHANNELS, second] });
+    history.replaceState(null, "", "/settings/channels/larkx-alerts");
+    const render = () => act(async () => root.render(<Settings onToggleSidebar={() => {}} />));
+    await render();
+    await flush();
+    expect(new URLSearchParams(location.search).get("integration")).toBe("channel:larkx-alerts");
+    const detail = host.querySelector<HTMLElement>("[data-mock-integration-detail]")!;
+    expect(detail.dataset).toMatchObject({ id: "larkx", channelId: "larkx-alerts", kind: "extension" });
+    expect(host.querySelector('[data-integration-id="larkx"]')?.getAttribute("aria-current")).toBe("true");
+    await act(async () => root.render(null));
+    await render();
+    expect(host.querySelector<HTMLElement>("[data-mock-integration-detail]")?.dataset.channelId).toBe("larkx-alerts");
+  });
+
   it("passes the extension prefill through the legacy URL redirect to Integrations", async () => {
     stubFullHubFetch();
     const proposal = JSON.stringify({ display_alias: "From a link" });
@@ -1846,6 +1864,46 @@ describe("assistant isolation across integration routes", () => {
     stubFullHubFetch();
   });
 
+  it.each(["graph", "source"])("sends Set Up from the owned %s to its assistant's main conversation", async (view) => {
+    vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(960);
+    const prompt = "Set up this source";
+    const ask = `persona://ask?text=${encodeURIComponent(prompt)}`;
+    const graph = { ...SAMPLE_GRAPH, sources: SAMPLE_GRAPH.sources.map((s) => ({ ...s, ask })) };
+    stubFullHubFetch({ graph });
+    const hub = fetch;
+    vi.stubGlobal("fetch", vi.fn(async (input: string, init?: RequestInit) => {
+      const path = new URL(input, location.origin).pathname;
+      if (path === "/api/v1/assistant/conversations") {
+        return json({ session: { machine_id: "work-computer", session_id: "work-main" } });
+      }
+      if (path === "/api/v1/subscriptions/-/ui") {
+        if (JSON.parse(String(init?.body)).action === "setup") return json({ open_url: ask });
+        return json({ view: { sections: [{ items: [{ type: "button", title: "Set up source", action: { id: "setup" } }] }] } });
+      }
+      return hub(input, init);
+    }));
+    await act(async () => loadRoster());
+    const sub = view === "graph" ? "-sources@work" : "-sources@work/source";
+    await act(async () => root.render(show(sub)));
+    await act(async () => vi.dynamicImportSettled());
+    await flush();
+    let label = "Set up source";
+    if (view === "graph") {
+      await act(async () => [...host.querySelectorAll("button")].find((b) => b.textContent?.includes("Team Wiki Updates"))!.click());
+      label = t("subscriptions.graph_ask", { name: "Work" });
+      expect(headersFor("/subscriptions/-/graph", "GET")).toEqual(["work"]);
+    }
+    expect(chosenManager()).toBeNull();
+    const setup = [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === label)!;
+    await act(async () => setup.click());
+    await act(async () => vi.dynamicImportSettled());
+    await flush();
+    expect(headersFor("/assistant/conversations", "POST")).toEqual(["work"]);
+    const start = vi.mocked(fetch).mock.calls.find(([url]) => String(url).endsWith("/assistant/conversations"))!;
+    expect(JSON.parse(String(start[1]?.body))).toEqual({ main: true, prompt });
+    expect(chosenManager()).toBeNull();
+  });
+
   it("retains the chosen assistant when switching list → data flow → list", async () => {
     chooseManager("work");
     state.assistant = "work";
@@ -1903,7 +1961,7 @@ describe("assistant isolation across integration routes", () => {
     const onOpen = vi.fn();
     await act(async () => root.render(show("-sources@work/source", { onOpen })));
     await act(async () => root.render(show("-sources/source", { onOpen })));
-    expect(headersFor("/subscriptions/-/ui", "POST")).toEqual(["work", null]);
+    expect(headersFor("/subscriptions/-/ui", "POST")).toEqual(["work", "assistant"]);
   });
 
   it("hides the ambiguous view switcher on cross-assistant -sources@other deep links and never silently switches the global assistant", async () => {
