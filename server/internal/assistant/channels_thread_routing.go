@@ -25,6 +25,7 @@ func threadRouting(v channel.View, configured channel.ThreadMode, integrationsV2
 
 type threadRouteKeys struct {
 	primary, alias string
+	topic          string
 }
 
 func (r channelThreadRouting) keys(m channel.Message) threadRouteKeys {
@@ -65,6 +66,9 @@ func (r channelThreadRouting) keys(m channel.Message) threadRouteKeys {
 		case topic:
 			keys.alias = legacy
 		}
+	}
+	if keys.primary == topic || keys.alias == topic {
+		keys.topic = topic
 	}
 	return keys
 }

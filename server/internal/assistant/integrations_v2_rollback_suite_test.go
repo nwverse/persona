@@ -73,7 +73,7 @@ func boundThreadFor(s *Service, channelID, key string) string {
 	if err != nil {
 		return ""
 	}
-	if t := s.lookupThreadBinding(ctx, s.storedThreadBindingForTest(channelID, key, v2)); t != nil {
+	if t := s.lookupThreadBinding(s.storedThreadBindingForTest(channelID, key, v2)); t != nil {
 		return t.SessionID
 	}
 	return ""

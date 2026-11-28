@@ -1,52 +1,48 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
-	"maps"
-	"slices"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/channel"
 )
 
-// threadBindingIndex owns a channel's binding generations and admission order. The bindings themselves stay in
-// the assistant's existing channel preferences. The channels book lock protects both.
-type threadBindingIndex struct {
-	generations map[string]uint64
-	pending     map[threadBindingQueueKey]chan struct{}
-}
-
-// threadBindingRef captures the routing keys and Labs mode at admission. Keys stay inside the index so receipt
-// ordering, commands and delivery all refer to the same thread when settings change while a message waits.
+// threadBindingRef carries the route selected at admission and the version used for delivery. The channel
+// generation fences unbinds. The topic generation fences resets of that topic and survives a manager restart.
 type threadBindingRef struct {
-	channel    string
-	generation uint64
-	v2         bool
-	primary    string
-	alias      string
+	channel           string
+	topic             channelTopicID
+	channelGeneration uint64
+	generation        uint64
+	idleTTL           time.Duration
 }
 
-func (r threadBindingRef) isThread(v channel.View) bool {
-	return r.primary != "" && v.ID != ""
-}
+func (r threadBindingRef) isThread() bool { return r.topic.present() }
 
-func (i *threadBindingIndex) generation(id string) uint64 { return i.generations[id] }
-
-func (i *threadBindingIndex) isCurrent(r threadBindingRef) bool {
-	return i.generation(r.channel) == r.generation
-}
-
-func (i *threadBindingIndex) invalidate(id string) {
-	if i.generations == nil {
-		i.generations = make(map[string]uint64)
+func (c *channelsBook) threadTopic(r threadBindingRef) (channelTopic, bool) {
+	if p := c.prefs[r.channel]; p != nil && p.ThreadTopics != nil {
+		topic, ok := p.ThreadTopics.Entities[r.topic]
+		return topic, ok
 	}
-	i.generations[id]++
+	return channelTopic{}, false
+}
+
+func (c *channelsBook) bindingCurrent(r threadBindingRef) bool {
+	if c.bindings.generation(r.channel) != r.channelGeneration {
+		return false
+	}
+	if !r.isThread() {
+		return true
+	}
+	topic, ok := c.threadTopic(r)
+	return ok && topic.Generation == r.generation
 }
 
 func (s *Service) threadBindingCurrent(r threadBindingRef) bool {
 	s.chans.mu.Lock()
 	defer s.chans.mu.Unlock()
-	return s.chans.bindings.isCurrent(r)
+	return s.chans.bindingCurrent(r)
 }
 
 func (s *Service) resolveThreadBindingLocked(ctx context.Context, id string, m channel.Message, v channel.View, v2 bool) (threadBindingRef, error) {
@@ -55,187 +51,135 @@ func (s *Service) resolveThreadBindingLocked(ctx context.Context, id string, m c
 	if !c.loaded {
 		return threadBindingRef{}, errChannelsUnread
 	}
-	return c.bindings.resolve(id, m, threadRouting(v, c.prefsForUpdate(id).ThreadMode, v2)), nil
+	p := c.prefsForUpdate(id)
+	ref := threadBindingRef{channel: id, channelGeneration: c.bindings.generation(id), idleTTL: channelThreadIdleTTL(v2, &p)}
+	keys := threadRouting(v, p.ThreadMode, v2).keys(m)
+	if keys.primary == "" {
+		return ref, nil
+	}
+	return s.resolveThreadTopicLocked(ref, p, keys)
 }
 
-func (i *threadBindingIndex) resolve(id string, m channel.Message, routing channelThreadRouting) threadBindingRef {
-	keys := routing.keys(m)
-	return threadBindingRef{channel: id, generation: i.generation(id), v2: routing.structured, primary: keys.primary, alias: keys.alias}
-}
+// resolveThreadTopicLocked commits newly observed aliases before acknowledging the message. Single-key messages
+// can then reserve the same queue even while the first delivery is waiting for the node.
+func (s *Service) resolveThreadTopicLocked(ref threadBindingRef, p channelPrefs, keys threadRouteKeys) (threadBindingRef, error) {
+	c := &s.chans
+	keys = p.ThreadTopics.matchingKeys(keys)
+	var primary, alias channelTopicID
+	if p.ThreadTopics != nil {
+		primary, alias = p.ThreadTopics.Aliases[keys.primary], p.ThreadTopics.Aliases[keys.alias]
+	}
+	ref.topic = cmp.Or(primary, alias)
+	if topic, ok := c.threadTopic(ref); ok && primary.present() && (keys.alias == "" || alias == primary) &&
+		(keys.topic == "" || keys.topic == topic.StructuredKey) {
+		ref.generation = topic.Generation
+		return ref, nil
+	}
+	joining := primary.present() && alias.present() && primary != alias
+	if joining && (c.topicQueued(ref.channel, primary) || c.topicQueued(ref.channel, alias)) {
+		// Old bindings can already have independent deliveries. Let them settle before folding their identities.
+		return threadBindingRef{}, errChannelTopicsBusy
+	}
 
-// channelThread is the existing stored binding and the time of its last delivery.
-type channelThread struct {
-	MachineID string    `json:"machine_id"`
-	SessionID string    `json:"session_id"`
-	At        time.Time `json:"at"`
+	now := c.clock().UTC()
+	p.ThreadTopics = p.ThreadTopics.clone()
+	if !ref.topic.present() {
+		ref.topic = newChannelTopicID()
+		p.ThreadTopics.Entities[ref.topic] = channelTopic{Generation: 1, Binding: channelThread{At: now}}
+	}
+	if joining {
+		p.ThreadTopics.join(primary, alias, now, ref.idleTTL)
+	}
+	topic := p.ThreadTopics.Entities[ref.topic]
+	if keys.topic != "" {
+		topic.StructuredKey = keys.topic
+	}
+	p.ThreadTopics.Entities[ref.topic] = topic
+	p.ThreadTopics.Aliases[keys.primary] = ref.topic
+	if keys.alias != "" {
+		p.ThreadTopics.Aliases[keys.alias] = ref.topic
+	}
+	c.pruneThreadTopics(ref, p, now)
+	if len(p.ThreadTopics.Aliases) > channelThreadsKeep {
+		return threadBindingRef{}, errChannelTopicsBusy
+	}
+	if err := s.saveThreadTopicsLocked(ref.channel, p); err != nil {
+		return threadBindingRef{}, err
+	}
+	ref.generation = topic.Generation
+	return ref, nil
 }
-
-func (t *channelThread) isSameConversation(other *channelThread) bool {
-	return t != nil && other != nil && t.SessionID != "" &&
-		t.MachineID == other.MachineID && t.SessionID == other.SessionID
-}
-
-const (
-	channelThreadsKeep    = 500
-	channelThreadsKeepFor = 30 * 24 * time.Hour
-)
 
 func channelThreadIdleTTL(v2 bool, p *channelPrefs) time.Duration {
-	if v2 && p != nil && p.ThreadIdleHours > 0 {
+	if v2 && p.ThreadIdleHours > 0 {
 		return time.Duration(min(p.ThreadIdleHours, channel.MaxThreadIdleHours)) * time.Hour
 	}
 	return channelThreadsKeepFor
 }
 
-// lookupThreadBinding tries the alias only when there is no live binding under the primary key.
-func (s *Service) lookupThreadBinding(ctx context.Context, r threadBindingRef) *channelThread {
+func (s *Service) lookupThreadBinding(r threadBindingRef) *channelThread {
 	c := &s.chans
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.bindings.isCurrent(r) {
+	if !c.bindingCurrent(r) {
 		return nil
 	}
-	s.loadChannelsLocked(ctx)
-	p := s.channelPrefLocked(r.channel)
-	now, ttl := c.clock(), channelThreadIdleTTL(r.v2, p)
-	for _, key := range [...]string{r.primary, r.alias} {
-		if t := p.Threads[key]; key != "" && t != nil && now.Sub(t.At) <= ttl {
-			cp := *t
-			return &cp
-		}
+	if topic, ok := c.threadTopic(r); ok && topic.Binding.active(c.clock(), r.idleTTL) {
+		return &topic.Binding
 	}
 	return nil
 }
 
-// refreshThreadBinding records a delivery while its binding generation is current. A settings write failure is
-// logged and rolled back by saveChannelsLocked. The caller still follows the delivered message.
+// refreshThreadBinding records a completed delivery only against the generation that sent it. A storage failure
+// leaves the prior binding available, and the caller still follows the turn that was delivered.
 func (s *Service) refreshThreadBinding(r threadBindingRef, machine, session string) bool {
 	c := &s.chans
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.bindings.isCurrent(r) {
+	topic, ok := c.threadTopic(r)
+	if !ok || !c.bindingCurrent(r) {
 		return false
 	}
-	s.loadChannelsLocked(context.Background())
 	p := c.prefsForUpdate(r.channel)
-	p.Threads = maps.Clone(p.Threads)
-	if p.Threads == nil {
-		p.Threads = make(map[string]*channelThread)
-	}
+	p.ThreadTopics = p.ThreadTopics.clone()
 	now := c.clock().UTC()
-	binding := &channelThread{MachineID: machine, SessionID: session, At: now}
-	p.Threads[r.primary] = binding
-	// Once both keys have been written, they share the conversation and its idle clock.
-	if r.alias != "" && p.Threads[r.alias] != nil {
-		p.Threads[r.alias] = binding
-	}
-	// Storage keeps both modes' idle windows so either mode can resume its active conversations after a switch.
-	keepFor := max(channelThreadsKeepFor, channelThreadIdleTTL(true, &p))
-	pruneThreadBindings(p.Threads, now, keepFor)
-	_ = s.saveChannelsLocked(r.channel, p)
+	topic.Binding = channelThread{MachineID: machine, SessionID: session, At: now}
+	p.ThreadTopics.Entities[r.topic] = topic
+	c.pruneThreadTopics(r, p, now)
+	_ = s.saveThreadTopicsLocked(r.channel, p)
 	return true
 }
 
-// resetThreadBinding forgets the topic's bindings so /new starts fresh in either mode.
-func (s *Service) resetThreadBinding(r threadBindingRef) error {
+// resetThreadBinding advances the topic's generation and clears its conversation in one write. It hands the
+// updated reference back to /new so any trailing text starts the new generation.
+func (s *Service) resetThreadBinding(r *threadBindingRef) error {
 	c := &s.chans
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.bindings.isCurrent(r) {
+	topic, ok := c.threadTopic(*r)
+	if !ok || !c.bindingCurrent(*r) {
 		return nil
-	}
-	s.loadChannelsLocked(context.Background())
-	if !c.loaded {
-		return errChannelsUnread
 	}
 	p := c.prefsForUpdate(r.channel)
-	primary, alias := p.Threads[r.primary], p.Threads[r.alias]
-	if primary == nil && alias == nil {
-		return nil
+	p.ThreadTopics = p.ThreadTopics.clone()
+	topic.Generation++
+	topic.Binding = channelThread{At: c.clock().UTC()}
+	p.ThreadTopics.Entities[r.topic] = topic
+	if err := s.saveThreadTopicsLocked(r.channel, p); err != nil {
+		return err
 	}
-	p.Threads = maps.Clone(p.Threads)
-	// A command carrying a single key also clears the other bindings for its conversation.
-	maps.DeleteFunc(p.Threads, func(key string, binding *channelThread) bool {
-		return key == r.primary || (r.alias != "" && key == r.alias) ||
-			binding.isSameConversation(primary) || binding.isSameConversation(alias)
+	r.generation = topic.Generation
+	return nil
+}
+
+func (s *Service) saveThreadTopicsLocked(id string, p channelPrefs) error {
+	p.Threads = p.ThreadTopics.legacyBindings()
+	return s.saveChannelsLocked(id, p)
+}
+
+func (c *channelsBook) pruneThreadTopics(r threadBindingRef, p channelPrefs, now time.Time) {
+	keepFor := max(channelThreadsKeepFor, channelThreadIdleTTL(true, &p))
+	p.ThreadTopics.prune(now, keepFor, func(id channelTopicID) bool {
+		return id == r.topic || c.topicQueued(r.channel, id)
 	})
-	return s.saveChannelsLocked(r.channel, p)
-}
-
-func pruneThreadBindings(threads map[string]*channelThread, now time.Time, keepFor time.Duration) {
-	for key, t := range threads {
-		if t == nil || now.Sub(t.At) > keepFor {
-			delete(threads, key)
-		}
-	}
-	if len(threads) <= channelThreadsKeep {
-		return
-	}
-	keys := slices.Collect(maps.Keys(threads))
-	slices.SortFunc(keys, func(a, b string) int { return threads[a].At.Compare(threads[b].At) })
-	for _, key := range keys[:len(keys)-channelThreadsKeep] {
-		delete(threads, key)
-	}
-}
-
-type threadBindingQueueKey struct {
-	channel, thread string
-	generation      uint64
-}
-
-type threadBindingSlot struct {
-	key  threadBindingQueueKey
-	prev chan struct{}
-}
-
-type threadBindingReservation struct {
-	slots [2]threadBindingSlot
-	count int
-	done  chan struct{}
-}
-
-// reserve orders a dual-format topic behind either predecessor. The empty primary key is the ordinary route.
-func (i *threadBindingIndex) reserve(r threadBindingRef) threadBindingReservation {
-	if i.pending == nil {
-		i.pending = make(map[threadBindingQueueKey]chan struct{})
-	}
-	q := threadBindingReservation{done: make(chan struct{})}
-	for slot, thread := range [...]string{r.primary, r.alias} {
-		if slot == 1 && thread == "" {
-			break
-		}
-		key := threadBindingQueueKey{channel: r.channel, thread: thread, generation: r.generation}
-		q.slots[slot] = threadBindingSlot{key: key, prev: i.pending[key]}
-		q.count++
-		i.pending[key] = q.done
-	}
-	return q
-}
-
-// rollback is called before the book lock is released, so no later reservation can have joined this one.
-func (i *threadBindingIndex) rollback(q threadBindingReservation) {
-	for _, slot := range q.slots[:q.count] {
-		if slot.prev == nil {
-			delete(i.pending, slot.key)
-		} else {
-			i.pending[slot.key] = slot.prev
-		}
-	}
-}
-
-func (q threadBindingReservation) wait() {
-	for _, slot := range q.slots[:q.count] {
-		if slot.prev != nil {
-			<-slot.prev
-		}
-	}
-}
-
-func (i *threadBindingIndex) release(q threadBindingReservation) {
-	for _, slot := range q.slots[:q.count] {
-		if i.pending[slot.key] == q.done {
-			delete(i.pending, slot.key)
-		}
-	}
-	close(q.done)
 }

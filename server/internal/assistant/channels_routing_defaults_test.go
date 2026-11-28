@@ -156,9 +156,9 @@ func TestChannelRoutingDefaultsAcrossManagers(t *testing.T) {
 			t.Fatalf("%s: target override %+v, want %q", s.id, d.TargetOverride, override)
 		}
 		msg := channel.Message{Thread: "legacy", ChatID: "chat", TopicID: "topic"}
-		binding, v, err := s.threadBindingForTest(context.Background(), "examplechat", msg)
-		if err != nil || binding.primary != key || binding.isThread(v) != (key != "") {
-			t.Fatalf("%s: route %q, want %q, err=%v", s.id, binding.primary, key, err)
+		binding, _, err := s.threadBindingForTest(context.Background(), "examplechat", msg)
+		if err != nil || binding.isThread() != (key != "") || binding.topic != s.storedThreadBindingForTest("examplechat", key, on).topic {
+			t.Fatalf("%s: route %q, want identity for %q, err=%v", s.id, binding.topic, key, err)
 		}
 	}
 	topic := channelTopicRouteKey("chat", "topic")
