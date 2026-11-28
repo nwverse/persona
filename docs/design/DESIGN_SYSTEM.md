@@ -2268,6 +2268,11 @@ the turn works shows its state and local photo previews in its queue row as soon
 update confirms that row in place. The full wire and reconnect rules
 are in `docs/protocol/protocol.md` ("Message feedback (#5258)"). Apply the same definition in Assistant and Agent chats.
 
+Web quietly checks uncertain sends after the connection recovers or the tab comes back into view (#18011).
+The existing message status stays visible while the browser reads the original receipt and refreshes the open
+transcript. A definite refusal restores Retry. An inconclusive read makes Check available for another lookup.
+Automatic reconciliation reads status only and never resends a message.
+
 | Message state | en | zh-Hans | ja |
 | --- | --- | --- | --- |
 | Local input pending | Sending | 发送中 | 送信中 |
@@ -3468,6 +3473,11 @@ Work uses settings groups for explicit connections and the existing repository g
 Disconnect asks for confirmation because the association and its overrides are removed together. Settings reuses
 the policy fields at channel scope and lists destinations as links. A rejected save leaves the draft in place.
 See [External sources in the web app](../web/web.md#external-sources-15518).
+
+Web Inbox shows a compact caution row at the top of its list when an active source needs attention (#18011).
+The row uses the caution fill, a status message and the shared Reconnect and close controls. Reconnect opens the
+source's owning settings in one step and lets the person choose the repair. Dismissal lasts for the current visit
+and for the current outages. A recovered source clears its warning, and a later outage can surface again.
 
 ## Extension entry lists
 
