@@ -36,9 +36,11 @@ let root: Root;
 let newWindow: MockInstance<typeof window.open>;
 const settle = () => act(async () => { await new Promise((r) => setTimeout(r, 0)); });
 
-// SidePanel loads the task and Agent panels on first use: loaded here once, so each test's lazy panel resolves at once
+// SidePanel loads the task and Agent panels on first use, and a single Agent's ⋯ its layout (views/AgentMenus.tsx
+// agentMenuLayout, #18057): loaded here once, so each test's lazy panel and menu resolve at once
 beforeAll(async () => {
   await import("./TaskPanel");
+  await (await import("../AgentMenus")).agentMenuLayout.load();
 }, 60_000);
 
 beforeEach(() => {
