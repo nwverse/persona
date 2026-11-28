@@ -9,7 +9,8 @@ the same anchor for what changed, and uploads the result in batches. The manager
 by its HealthKit UUID in Postgres and hands consumers an ordered change feed. Nothing is converted on the way: the hub keeps
 what HealthKit gave the phone, and every consumer decides its own units, day boundaries and source preference.
 
-Status: this page is the contract (#18135). Storage is #18136 and the HTTP API is #18137; the iPhone side follows them.
+Status: the contract (#18135) and its storage (#18136: `server/internal/db/health_archive.go`, the manager migration
+`*_health_archive.sql`) are in; the HTTP API is #18137; the iPhone side follows them.
 
 ## The rules the contract keeps
 
@@ -52,8 +53,8 @@ Every record a consumer reads (`changes`, `samples`) has this shape. Unknown fie
 | `metadata` | object | The metadata dictionary, raw (`{}` when the sample has none). |
 | `extra` | object | The class's own properties as the phone read them, raw: a workout's activity type, duration, totals, activities, events and statistics; an ECG's classification, average heart rate and voltage measurements; a quantity's `count` and series statistics. Absent when there are none. |
 | `associations` | array | `[{uuid, type}]`: the samples a workout is associated with or a correlation contains, by reference. Each is stored as a sample of its own. |
-| `stream` | string | The phone install that last uploaded the sample. |
-| `generation` | number | The read round of that install that last saw the sample (see "Reconcile"). |
+| `stream` | string | The phone install that last saw the sample (an unchanged re-upload moves it without a new `seq`). |
+| `generation` | number | That install's read round that last saw the sample (see "Reconcile"). |
 | `received_at` | string | When the hub last stored a change to it. |
 | `deleted_at`, `reason` | string | On a tombstone: when, and why: `healthkit` (the phone saw HealthKit delete it) or `reconcile` (a full re-read no longer found it). |
 
@@ -106,7 +107,11 @@ per period. Summing raw samples across sources double counts; pick a source per 
 - A deleted uuid stays deleted: HealthKit never reuses one. A deletion of an unknown uuid stores a tombstone, so a sample that
   arrives after its deletion is not revived. Tombstones are never removed: reading from `after=0` always yields the final state.
 - Every writer takes one transaction-scoped advisory lock before it takes sequence numbers, so `seq` order is commit order and a
-  cursor reader never skips a row that commits late.
+  cursor reader never skips a row that commits late. A read runs in one repeatable-read snapshot and reports its `high_water`:
+  every `seq` up to it has committed.
+- A batch is one transaction: a batch the database refuses leaves no sample, receipt or sequence number behind. Its answer is
+  kept 30 days for retries; a later retry is still harmless, since samples dedupe by uuid.
+- A tombstone whose sample was never stored has no `start` and appears only in the change feed, not in the samples of a type.
 - **Reconcile.** A reinstall or a lost anchor makes the phone re-read a type from scratch with `generation + 1`. When that
   round's last batch says `complete`, live rows of the type the round did not see are tombstoned with reason `reconcile`, which
   catches deletions HealthKit no longer reports. It is held, sweeping nothing, when the round saw no rows or fewer than half of

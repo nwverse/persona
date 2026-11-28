@@ -90,6 +90,11 @@ func (h healthHost) ImportStore() healthhost.ImportStore {
 	return st
 }
 
+func (h healthHost) ArchiveStore() healthhost.ArchiveStore {
+	st, _ := h.s.store().(healthhost.ArchiveStore)
+	return st
+}
+
 func (h healthHost) WaterExtensions() healthhost.WaterExtensions {
 	e, _ := h.s.hub.(waterExtensions)
 	return e
