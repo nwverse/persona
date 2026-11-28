@@ -3,6 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { DEFAULT_DIMENSION_FILTERS, NO_FACETS } from "../../lib/agent-chatlist-filter";
+import { overlayDepth } from "../../lib/back-close";
 import { NARROW_QUERY } from "../../ui/overlay";
 import { AgentFilterButton } from "./AgentChatListControls";
 
@@ -48,6 +49,10 @@ it("cancels Tab, outside-click, Back and plain Escape while the filter chunk is 
 
   await act(async () => button().click());
   expect(expanded()).toBe("true");
+  act(() => window.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true, ctrlKey: true })));
+  expect(expanded()).toBe("true");
+  act(() => window.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true, isComposing: true })));
+  expect(expanded()).toBe("true");
   act(() => window.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true })));
   await vi.waitFor(() => expect(expanded()).toBe("false"));
 
@@ -90,4 +95,24 @@ it("cancels Tab, outside-click, Back and plain Escape while the filter chunk is 
     await vi.dynamicImportSettled();
   });
   expect(document.querySelector('[role="menu"]')).toBeNull();
+});
+
+it("hands narrow Back to the loaded menu without a duplicate history entry", async () => {
+  narrow = true;
+  await act(async () => root.render(
+    <AgentFilterButton filters={DEFAULT_DIMENSION_FILTERS} onChange={() => {}} facets={NO_FACETS} chatList={false} onToggleChatList={() => {}} />,
+  ));
+  const button = () => host.querySelector<HTMLButtonElement>('[data-testid="agent-filter-button"]')!;
+  await act(async () => button().click());
+  await act(async () => {
+    gate.release();
+    await vi.dynamicImportSettled();
+  });
+  expect(document.querySelector('[role="menu"]')).not.toBeNull();
+  expect(overlayDepth(history.state)).toBe(1);
+
+  act(() => document.dispatchEvent(new Event("pointerdown", { bubbles: true })));
+  await vi.waitFor(() => expect(button().getAttribute("aria-expanded")).toBe("false"));
+  await act(async () => history.back());
+  await vi.waitFor(() => expect(overlayDepth(history.state)).toBe(0));
 });

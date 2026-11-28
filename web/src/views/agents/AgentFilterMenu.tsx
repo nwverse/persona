@@ -11,7 +11,7 @@ import {
 import { Menu, type MenuItem } from "../../ui/atoms";
 import { FACET_PAGES, resetOf, type FilterPage } from "./agent-filter-shared";
 
-export function AgentFilterMenu({ anchor, filters, onChange, facets, count, chatList, onToggleChatList, onClose }: {
+export function AgentFilterMenu({ anchor, filters, onChange, facets, count, chatList, onToggleChatList, beforeBackClose, onClose }: {
   anchor: HTMLElement;
   filters: AgentDimensionFilters;
   onChange: (next: AgentDimensionFilters) => void;
@@ -19,6 +19,7 @@ export function AgentFilterMenu({ anchor, filters, onChange, facets, count, chat
   count: number;
   chatList: boolean;
   onToggleChatList: () => void;
+  beforeBackClose?: () => void;
   onClose: () => void;
 }) {
   const [page, setPage] = useState<FilterPage>("root");
@@ -90,5 +91,5 @@ export function AgentFilterMenu({ anchor, filters, onChange, facets, count, chat
     ];
   };
 
-  return <Menu anchor={anchor} onClose={onClose} align="right" width={220} header={t("lib-agent-filter.filter")} items={menuItems()} />;
+  return <Menu anchor={anchor} onClose={onClose} beforeBackClose={beforeBackClose} align="right" width={220} header={t("lib-agent-filter.filter")} items={menuItems()} />;
 }

@@ -70,6 +70,7 @@ export function AgentFilterButton({
   const count = activeFilterCount(filters);
 
   const dismissCleanup = useRef<(() => void) | null>(null);
+  const backClose = useRef<(() => void) | undefined>(undefined);
   const close = () => {
     dismissCleanup.current?.();
     dismissCleanup.current = null;
@@ -94,6 +95,7 @@ export function AgentFilterButton({
       close();
     };
     const onKey = (e: KeyboardEvent) => {
+      if (composing(e) || e.ctrlKey || e.metaKey || e.altKey) return;
       if (e.key === "Tab") {
         handBack();
         close();
@@ -107,11 +109,12 @@ export function AgentFilterButton({
     };
     document.addEventListener("pointerdown", onDown, true);
     window.addEventListener("keydown", onKey, true);
-    const backClose = narrow ? openOverlay(close) : undefined;
+    backClose.current = narrow ? openOverlay(close) : undefined;
     dismissCleanup.current = () => {
       document.removeEventListener("pointerdown", onDown, true);
       window.removeEventListener("keydown", onKey, true);
-      backClose?.();
+      backClose.current?.();
+      backClose.current = undefined;
     };
   };
   useEffect(() => () => dismissCleanup.current?.(), []);
@@ -154,6 +157,7 @@ export function AgentFilterButton({
           count={count}
           chatList={chatList}
           onToggleChatList={onToggleChatList}
+          beforeBackClose={backClose.current}
           onClose={close}
         />
       )}

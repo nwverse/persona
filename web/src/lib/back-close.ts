@@ -147,8 +147,14 @@ export async function settleOverlayEntry(ms = BACK_MS): Promise<void> {
 /** While `open` (and `enabled`, e.g. only on a narrow screen), Back closes it through `onClose`. A navigation away while
  *  it is open leaves its entry under the new page; closing then does not go back (that would undo the navigation).
  *  Bump `step` when Back popped an inner level while the overlay stays open so another Back entry is armed. */
-export function useCloseOnBack(open: boolean, onClose: () => void, enabled = true, step = 0): void {
+export function useCloseOnBack(open: boolean, onClose: () => void, enabled = true, step = 0, before?: () => void): void {
   const close = useRef(onClose);
   close.current = onClose;
-  useEffect(() => (open && enabled ? openOverlay(() => close.current()) : undefined), [open, enabled, step]);
+  const takeover = useRef(before);
+  takeover.current = before;
+  useEffect(() => {
+    if (!open || !enabled) return;
+    takeover.current?.();
+    return openOverlay(() => close.current());
+  }, [open, enabled, step]);
 }

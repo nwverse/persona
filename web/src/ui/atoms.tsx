@@ -424,6 +424,7 @@ export function Menu({
   headerAsWritten = false,
   focusScoped = false,
   container,
+  beforeBackClose,
 }: {
   items: MenuItem[];
   anchor: HTMLElement | null;
@@ -442,6 +443,8 @@ export function Menu({
   /** Where the menu is put instead of the page's body: a full-screen layer above the menus' own (the image editor),
    *  whose look (its `dark`) the menu then takes. */
   container?: Element | null;
+  /** A pending overlay's Back entry to release before this menu registers its own (lazy takeover). */
+  beforeBackClose?: () => void;
 }) {
   const id = useId();
   const [subs, setSubs] = useState<Sub[]>([]); // the open submenus: depth d (d ≥ 1) is subs[d - 1]
@@ -463,7 +466,7 @@ export function Menu({
   });
   // On a narrow screen Back closes the menu first, like the drawer and the sheets, instead of leaving the page (#5132).
   // A row that opens a sheet or a panel takes the menu's entry over (back-close reuses an entry closed a tick before).
-  useCloseOnBack(true, onClose, useMedia(NARROW_QUERY));
+  useCloseOnBack(true, onClose, useMedia(NARROW_QUERY), 0, beforeBackClose);
 
   const levels = [items, ...subs.map((s) => s.items)];
   // the key handler is registered once and reads this: what the menu is now
