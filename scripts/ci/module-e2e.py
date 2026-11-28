@@ -95,7 +95,9 @@ SERVER = {
     # way. Its absence is TestKnowledgeUIFollowsItsModule's; here, its flag and the manager's line.
     "knowledge-ui": {},
     "recording": {
-        "routes": ["/api/v1/recordings"],
+        "features": ["meeting_speakers"],
+        "routes": ["/api/v1/recordings",
+                   ["POST", f"/api/v1/recordings/{smoke.KEPT_SPEAKERS}/speakers", {"rev": 999, "ops": []}]],
         "kept": "recordings",
         # started an hour ago: an upload older than recording_days (14) is refused as expired
         "seed": [["PUT", f"/api/v1/recordings/{RECORDING_ID}", {
@@ -140,7 +142,7 @@ WEB = {
     "voice": {
         "entries": [
             {"name": "Settings › Extensions row", "hubs": ["test"], "page": "/settings?tab=extensions",
-             "ready": {"selector": "[data-extension-row]"}, "selector": "[data-extension-row='voice']",
+             "ready": {"text": r"Integrations & Extensions|^Extensions$"}, "selector": "[data-extension-row='voice']",
              "opens": {"url": r"voice"}},
             {"name": "composer voice button", "hubs": ["mock"], "page": "/", "ready": {"selector": "textarea"},
              "selector": "[data-testid='composer-voice']"},
@@ -167,14 +169,14 @@ WEB = {
     "github": {
         "entries": [
             {"name": "Settings › Connectors row", "hubs": ["test"], "page": "/settings?tab=connectors",
-             "ready": {"text": r"^Connectors$"}, "selector": "[data-connector-row='github']", "opens": {"url": r"github"}},
+             "ready": {"text": r"Integrations & Extensions|^Connectors$"}, "selector": "[data-connector-row='github']", "opens": {"url": r"github"}},
         ],
         "chunks": [],
     },
     "imessage": {
         "entries": [
             {"name": "Settings › Extensions row", "hubs": ["test"], "page": "/settings?tab=extensions",
-             "ready": {"selector": "[data-extension-row]"}, "selector": "[data-extension-row='imessage']",
+             "ready": {"text": r"Integrations & Extensions|^Extensions$"}, "selector": "[data-extension-row='imessage']",
              "opens": {"url": r"imessage"}},
         ],
         "chunks": [],
@@ -182,7 +184,7 @@ WEB = {
     "mail": {
         "entries": [
             {"name": "Settings › Connectors Mail group", "hubs": ["test"], "page": "/settings?tab=connectors",
-             "ready": {"text": r"^Connectors$"}, "selector": "[data-settings-group='mail']"},
+             "ready": {"text": r"Integrations & Extensions|^Connectors$"}, "selector": "[data-settings-group='mail']"},
             # A mail the hub already delivered (the mock hub's inbox). On, it opens the whole message with its replies.
             # Off, it stays (#13430, #15995): the Inbox's own route still answers with the text the hub stored, so the
             # page shows that and one line saying mail is off, and none of the controls that need the mail routes

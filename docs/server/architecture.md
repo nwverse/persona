@@ -612,7 +612,13 @@ Contexts meet in the application.
 
 Where application modules meet, the seam is an `application seam` package: it exports no field or variable and takes
 no `any`, `interface{}` or map of them, so a wrong port is a compile error, never a nil branch at run time. Hooks
-receive domain values. The registration rules for the central lists are in "Registering a domain's entries" below.
+receive domain values. An exported method on an exported seam struct keeps its receiver's fields private.
+For example, a loop name can answer whether it matches a name, and a registry can run its loops. Returning
+the name's text or the registry's loop list lets another module read that state directly.
+The check follows local type definitions and receiver aliases. When build variants declare the same type,
+it uses the declaration in the method's file if present. Otherwise it reports a field only when the declarations
+agree that the selector names a field.
+The registration rules for the central lists are in "Registering a domain's entries" below.
 
 ```go
 // TurnSettled calls fn whenever an agent's turn settles: hooks receive the session as a domain value.
@@ -735,11 +741,11 @@ stated above; #15088 lists the ones known.
 | `core-alias` | no exported alias | the package |
 | `core-field-name` | a one-field struct's field is named for its type | the package |
 | `core-distinct-shape` | no two exported structs of a package share a field list | the package |
-| `core-primitive-field` | a struct with more than one field holds no primitive, a kit type's argument and a name of the package's own included | the package |
-| `core-primitive-signature` | primitives, a kit type's argument and a name of the package's own included, only as `ParseX` parameters, `bool` results and `Wire`'s result | the package |
-| `core-collection` | slices and maps in exported signatures, a kit type's argument and a name of the package's own included, only as `NewX` and `RestoreX` parameters | the package |
+| `core-primitive-field` | a struct with more than one field holds no primitive, a kit type's argument, a name of the package's own and a computing standard-library named primitive type (`sort.StringSlice`, `strings.Builder`, `bytes.Buffer`, …) included | the package |
+| `core-primitive-signature` | primitives, a kit type's argument, a name of the package's own and a computing standard-library named primitive type included, only as `ParseX` parameters, `bool` results and `Wire`'s result | the package |
+| `core-collection` | slices and maps in exported signatures, a kit type's argument, a name of the package's own and a computing standard-library named slice type (`sort.StringSlice`, `bytes.Buffer`, …) included, only as `NewX` and `RestoreX` parameters | the package |
 | `core-interface-param` | no func or interface parameter, a func type of the package's own included, but the package's own visitors and sealed interfaces | the package |
-| `core-accessor` | every exported method returns nothing, a bool, its receiver's type or an outcome of it, and no exported function or method but `ID` and `Wire` has a body that is one `return` of its inputs' fields | the package |
+| `core-accessor` | in a core, every exported method returns nothing, a bool, its receiver's type or an outcome of it, and no exported function or method but `ID` and `Wire` has a body that is one `return` of its inputs' fields. On an exported seam struct, an exported method whose body is one `return` cannot return a field declared on its receiver directly | the package |
 | `core-pointer-receiver` | no pointer receivers | the package |
 | `core-receiver-write` | no write through a receiver's slice or map | the package |
 | `core-codec-method` | no codec method | the package |
@@ -765,7 +771,7 @@ stated above; #15088 lists the ones known.
 | `out-conversion` | no conversion to a core's or the kit's type outside it | the core |
 | `out-wire-ref` | no `.Wire` outside adapters and testkit, called or not | the package it is in |
 | `out-parse-call` | a core's `Parse` and `Restore` only from it, its tests, adapters and testkit | the core |
-| `out-visitor-impl` | a `Visit` method that takes a core's or the kit's type, or any `Visit` method of a generic type in a package that imports a core or the kit, only in adapters, testkit and the core's own tests | the core |
+| `out-visitor-impl` | a `Visit` method that takes a core's or the kit's type, a parameterless `Visit` method matching an imported core's or the kit's visitor interface, or any `Visit` method of a generic type in a package that imports a core or the kit, only in adapters, testkit and the core's own tests | the core |
 | `out-clock-read` | `instant.ReadClock` only in `domainkit/clock` and its testkit | `domainkit/instant` |
 | `out-slot-mint` | `slot.NewSlot` only in adapters and testkit | `domainkit/slot` |
 | `out-code-mint` | `fail.NewCode` and `fail.NewPart` only in cores, the kit and testkit | `domainkit/fail` |
@@ -776,7 +782,7 @@ stated above; #15088 lists the ones known.
 | `catch-site` | every production `.go` file under `server/` that refers to `defect.Catch` has a line with its reason in `server/internal/archguard/testdata/catch_sites.txt`, and every line's file still does; archguard's `TestCatchOnlyAtListedSites` checks it ("Validated and sealed") | fails at once |
 | `typed-visitor-impl` | a type that implements a core's `*Visitor` interface, whatever its methods' parameters are spelled, only in adapters, testkit and cores: read where it is declared in a package that reaches the core (imported, or through an adapter that hands out the core's values), and where such a package uses a type declared elsewhere, a generic one instantiated included | fails at once |
 | `typed-discard` | no `outcome.Of` or failure dropped, by a call written as a statement or an assignment to `_`, outside cores | fails at once |
-| `typed-codec` | no core value, nor a value that holds one, passed to `fmt`, `log`, `slog`, `json.Marshal`, `MarshalIndent` or `Encode`, or a template's `Execute` | fails at once |
+| `typed-codec` | no core value, nor a value that holds one, passed to `fmt`, `log`, `slog`, `json.Marshal`, `MarshalIndent` or `Encode`, or a template's `Execute`, or passed to an `any` / `...any` parameter (such as a custom `logf func(string, ...any)`) or converted, assigned, returned, sent or placed into `any` (`context.WithValue`'s value argument aside) | fails at once |
 | `typed-map-range` | no range over a value whose type is a map in a core, a field or a named map type included | fails at once |
 | `typed-fail-compare` | no `==` or `!=` between two failures (a failure's code cannot be compared, so it panics); comparing with `nil` is fine | fails at once |
 | `typed-seam-contract` | every type argument of an exported generic function or type declared in an `application seam` package (such as `seam.NewBusMethod` and `seam.NewTypedBusMethod`, explicit or inferred) is an exported named type declared in a package listed in `contracts.txt` (recursively for generic contract types); forwarding a type parameter is allowed only from an exported generic declaration in the same seam package | fails at once |

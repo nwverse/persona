@@ -626,7 +626,8 @@ func TestWorkspacesUseVerifiedSessionDirectory(t *testing.T) {
 	if len(list.Workspaces) != 1 || list.Workspaces[0].Cwd != "/work/weather" {
 		t.Fatalf("symlink produced duplicate directories: %s", w.Body)
 	}
-	candidate := workspaceForSession("laptop", sessions[0])
+	dirs, _ := s.boardSessions("laptop")
+	candidate := dirs[0].workspace("laptop")
 	if candidate.Cwd != "/work/weather" || candidate.SourceID != "/work/weather" {
 		t.Fatalf("session fallback ignored verified path: %+v", candidate)
 	}
@@ -767,4 +768,96 @@ func TestWorkspacesHiddenByDirectoryFlagPreservesBoardCardsAndAvoidsStaleSnapsho
 	if got["p-hide"].HiddenByDirectory || got["p-home"].HiddenByDirectory || got["w-block"].HiddenByDirectory {
 		t.Fatalf("disabling/removing rules left stale hidden flags while offline: %+v", got)
 	}
+}
+
+func TestWorkspaceSuggestionsExcludeMissingAndTestDirectories(t *testing.T) {
+	const valid = "/tmp/my-project"
+	const deleted = "/work/old-project"
+	const staleHost = "/work/deleted-terminal (deleted)"
+	const scratch = "/tmp/persona-example-suite.sample/TestStart/002"
+	store := newMemoryBoardStore()
+	d := newBoardDevs()
+	s, _ := newBoardService(t, store, d)
+	d.add("laptop", func(_ context.Context, method string, raw json.RawMessage) (any, error) {
+		switch method {
+		case "workspaces.list":
+			return proto.WorkspacesResponse{Workspaces: []proto.Workspace{
+				{ID: "stale", Source: "herdr", Cwd: staleHost, Available: true},
+			}}, nil
+		case "fs.stat":
+			var req struct{ Paths []string }
+			if err := json.Unmarshal(raw, &req); err != nil {
+				return nil, err
+			}
+			stats := make([]map[string]string, 0, len(req.Paths))
+			for _, path := range req.Paths {
+				kind := "missing"
+				if path == valid || path == scratch {
+					kind = "dir"
+				}
+				stats = append(stats, map[string]string{"path": path, "kind": kind})
+			}
+			return map[string]any{"stats": stats}, nil
+		default:
+			return nil, errors.New("unexpected method: " + method)
+		}
+	})
+	d.setSessions("laptop", []proto.Session{
+		{SessionID: "good", Cwd: valid},
+		{SessionID: "old", Cwd: deleted},
+		{SessionID: "test", Cwd: scratch, SpaceName: "Codex conversation"},
+	})
+	read := func() map[string]proto.Workspace {
+		t.Helper()
+		w := boardCall(s, "GET", "/api/v1/workspaces", "", roleFull)
+		var resp proto.WorkspacesResponse
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &resp) != nil {
+			t.Fatalf("workspaces HTTP %d: %s", w.Code, w.Body)
+		}
+		rows := map[string]proto.Workspace{}
+		for _, row := range resp.Workspaces {
+			rows[row.Cwd] = row
+		}
+		return rows
+	}
+
+	rows := read()
+	t.Run("deleted", func(t *testing.T) {
+		for _, dir := range []string{deleted, staleHost} {
+			if rows[dir].Available {
+				t.Errorf("deleted directory is selectable: %q", dir)
+			}
+		}
+		if !rows[valid].Available {
+			t.Error("ordinary directory is missing from suggestions")
+		}
+	})
+	t.Run("scratch", func(t *testing.T) {
+		if _, ok := rows[scratch]; ok {
+			t.Error("test directory entered the workspace catalog")
+		}
+		if strings.Contains(string(store.snapshots["laptop"].Data), scratch) {
+			t.Error("test directory entered the workspace snapshot")
+		}
+	})
+	t.Run("legacy snapshot", func(t *testing.T) {
+		raw, err := json.Marshal([]proto.Workspace{
+			sessionDirectory{cwd: valid}.workspace("laptop"),
+			sessionDirectory{cwd: scratch}.workspace("laptop"),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.SaveWorkspaceSnapshot(t.Context(), "laptop", raw); err != nil {
+			t.Fatal(err)
+		}
+		d.setOnline("laptop", false)
+		rows := read()
+		if _, ok := rows[scratch]; ok {
+			t.Error("test directory leaked from an old snapshot")
+		}
+		if row, ok := rows[valid]; !ok || row.Available {
+			t.Errorf("ordinary offline snapshot not retained correctly: %+v", row)
+		}
+	})
 }

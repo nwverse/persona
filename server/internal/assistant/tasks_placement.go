@@ -203,6 +203,16 @@ func (s *Service) readonlyLaunchersOn(ctx context.Context, m Device) []string {
 // identical checks coalesce in-flight, and positive confirmations are reused within the same logical placement
 // decision (placementOf(ctx)); separate requests always re-check live so deleted directories are rejected immediately.
 func (s *Service) taskDirectoryExists(ctx context.Context, machine, dir string) bool {
+	status := s.taskDirectoryStatus(ctx, machine, dir)
+	if status == "" {
+		return true
+	}
+	placementOf(ctx).hit(machine, status, nil)
+	return false
+}
+
+// taskDirectoryStatus returns an empty key for an existing directory, or the placement diagnostic for the probe.
+func (s *Service) taskDirectoryStatus(ctx context.Context, machine, dir string) string {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	flightKey := taskDirCacheKey(machine, dir)
@@ -210,35 +220,41 @@ func (s *Service) taskDirectoryExists(ctx context.Context, machine, dir string) 
 	if pl := placementOf(ctx); pl != nil && pl.ID != "" {
 		cacheKey = pl.ID + "\x00" + flightKey
 	}
-	exists, err := s.tasks.dirMeta.dirExists.getOrFetch(
+	status, err := s.tasks.dirMeta.dirStatus.getOrFetch(
 		ctx,
 		s.taskMetaNow,
 		flightKey,
 		cacheKey,
 		5*time.Second,
-		func(ok bool) bool { return ok },
+		func(status string) bool { return status == "" },
 		nil,
-		func(callCtx context.Context) (bool, error) {
+		func(callCtx context.Context) (string, error) {
 			var res struct {
 				Stats []struct {
-					Path string `json:"path"`
-					Kind string `json:"kind"`
+					Path             string `json:"path"`
+					Kind             string `json:"kind"`
+					MissingConfirmed bool   `json:"missing_confirmed"`
 				} `json:"stats"`
 			}
 			if err := s.call(callCtx, machine, "fs.stat", map[string]any{"paths": []string{dir}}, &res); err != nil {
-				return false, err
+				return "", err
 			}
-			return len(res.Stats) == 1 && res.Stats[0].Path == dir && res.Stats[0].Kind == "dir", nil
+			if len(res.Stats) == 1 && res.Stats[0].Path == dir {
+				stat := res.Stats[0]
+				switch {
+				case stat.Kind == "dir":
+					return "", nil
+				case stat.Kind == "file", stat.Kind == "missing" && stat.MissingConfirmed:
+					return "directory_missing", nil
+				}
+			}
+			return "directory_unknown", nil
 		},
 	)
 	if err != nil {
-		placementOf(ctx).hit(machine, "directory_unknown", nil)
-		return false
+		return "directory_unknown"
 	}
-	if !exists {
-		placementOf(ctx).hit(machine, "directory_missing", nil)
-	}
-	return exists
+	return status
 }
 
 // deferredTaskStart is the first input of a Companion session that answered Starting after defer_mcp. It is activated
@@ -296,6 +312,9 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		return "", "", err
 	}
 	if err := s.checkRequestStart(ctx, *t); err != nil {
+		return "", "", err
+	}
+	if err := s.checkTodoStartReadiness(ctx, *t); err != nil {
 		return "", "", err
 	}
 	if (t.HandoffID != "" || t.HandoffOperationID != "") && (t.Permission != "" || t.Readonly) {
@@ -418,6 +437,9 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	}()
 	if err != nil {
 		return "", "", err
+	}
+	if t.Parent != "" && params["host"] == nil && s.taskWorktreeKind(ctx, t) == proto.EngineOrca {
+		params["host"] = proto.EngineOrca
 	}
 	// On the computer it landed on (a flexible task may have moved): a default it lacks gives way to one it has, a
 	// launcher the plan named that it lacks is refused before any tab opens (#2640). Before the health check below,
@@ -738,6 +760,9 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		if err := s.checkClaimedGatewayStart(ctx, *t); err != nil {
 			return err
 		}
+		if err := s.checkTodoStartReadiness(ctx, *t); err != nil {
+			return err
+		}
 		bindCtx := context.WithValue(ctx, placementBindKey{}, p)
 		if !t.usesPreparedWorkspace() {
 			return s.call(bindCtx, m.ID, DeviceSessionStart, params, &res)
@@ -788,7 +813,8 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	}
 	if err != nil {
 		var stateErr *gatewayQueueStateError
-		if err == errGatewayTaskHandled || errors.As(err, &stateErr) {
+		var blocked *todoStartBlocked
+		if err == errGatewayTaskHandled || errors.As(err, &stateErr) || errors.As(err, &blocked) {
 			return "", "", err
 		}
 		s.recordStartFailure(ctx, m.ID, s.startLauncher(ctx, picked), err)

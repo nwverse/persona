@@ -339,6 +339,110 @@
     {
       "name": "persona_hero_shadow",
       "value": "#14000000"
+    },
+    {
+      "name": "persona_health_rose",
+      "value": "#D62E5C"
+    },
+    {
+      "name": "persona_health_rose_wash",
+      "value": "#1AD62E5C"
+    },
+    {
+      "name": "persona_health_water",
+      "value": "#2457D6"
+    },
+    {
+      "name": "persona_health_water_wash",
+      "value": "#242457D6"
+    },
+    {
+      "name": "persona_health_protein",
+      "value": "#9A5900"
+    },
+    {
+      "name": "persona_health_protein_wash",
+      "value": "#249A5900"
+    },
+    {
+      "name": "persona_health_action_surface",
+      "value": "#FAFAFA"
+    },
+    {
+      "name": "persona_chart_blue",
+      "value": "#2E6FD0"
+    },
+    {
+      "name": "persona_indigo",
+      "value": "#5856D6"
+    },
+    {
+      "name": "persona_on_action_wash",
+      "value": "#26FFFFFF"
+    },
+    {
+      "name": "persona_muted_ink",
+      "value": "#6675757C"
+    },
+    {
+      "name": "persona_secondary_glass_ink",
+      "value": "#80000000"
+    },
+    {
+      "name": "persona_surface_transparent",
+      "value": "#00FFFFFF"
+    },
+    {
+      "name": "persona_grouped_transparent",
+      "value": "#00F2F2F7"
+    },
+    {
+      "name": "persona_canvas_fog_start",
+      "value": "#00FFFFFF"
+    },
+    {
+      "name": "persona_canvas_fog_end",
+      "value": "#E6FFFFFF"
+    },
+    {
+      "name": "persona_pair_control_rim",
+      "value": "#D4D4D7"
+    },
+    {
+      "name": "persona_pair_segment_active",
+      "value": "#FFFFFF"
+    },
+    {
+      "name": "persona_pair_segment_track",
+      "value": "#EEEEEF"
+    },
+    {
+      "name": "persona_lift_scrim",
+      "value": "#14000000"
+    },
+    {
+      "name": "persona_lift_shadow",
+      "value": "#26000000"
+    },
+    {
+      "name": "persona_knowledge_neutral",
+      "value": "#7C7C80"
+    },
+    {
+      "name": "persona_knowledge_attention_wash",
+      "value": "#21007AFF"
+    },
+    {
+      "name": "persona_knowledge_working_wash",
+      "value": "#21E8890C"
+    },
+    {
+      "name": "persona_knowledge_blue_wash",
+      "value": "#212E6FD0"
+    },
+    {
+      "name": "persona_knowledge_neutral_wash",
+      "value": "#0F000000"
     }
   ]
 }

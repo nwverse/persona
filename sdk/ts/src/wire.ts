@@ -839,6 +839,9 @@ export interface UsageItem {
   id: string;
   name: string;
   hosts?: string[];
+  direct?: boolean;
+  remote_address?: string;
+  remote_key?: string;
 }
 
 export interface ProviderItem {
@@ -1699,6 +1702,11 @@ export interface SecretsResolveParams {
   contribution: string;
   reference: string;
   purpose: SecretPurpose;
+  /**
+   * The manager still holds an earlier value of the reference and uses it if this fails: the provider must not ask
+   * the user (no authorization prompt), and answers not_signed_in at once when it cannot answer without them.
+   */
+  quiet?: boolean;
 }
 
 /**
@@ -4330,6 +4338,12 @@ export interface ConnectorCallParams {
    * confirms a write stays the hub's decision.
    */
   categories?: string[];
+  /**
+   * The hub-authenticated paired device ID (for example dev_...) that originated the current user turn; absent when
+   * the turn did not come from a paired user device (scheduled task, channel, extension, or older hub). Set
+   * exclusively by the hub from verified credentials.
+   */
+  origin_device_id?: ConnectorOriginDeviceID;
 }
 
 /**
@@ -4427,6 +4441,12 @@ export interface ConnectorDoParams {
    * confirms a write stays the hub's decision.
    */
   categories?: string[];
+  /**
+   * The hub-authenticated paired device ID (for example dev_...) that originated the current user turn; absent when
+   * the turn did not come from a paired user device (scheduled task, channel, extension, or older hub). Set
+   * exclusively by the hub from verified credentials.
+   */
+  origin_device_id?: ConnectorOriginDeviceID;
 }
 
 /**
@@ -4720,6 +4740,56 @@ export interface ConnectorInboxThing {
   /** An event's own state, kept and handed back by the hub as it is. */
   meta?: unknown;
   parent?: ConnectorThingParent;
+  owner_promise?: ConnectorOwnerPromise;
+}
+
+/**
+ * A follow-up the owner promised in a reply in a selected Lark group's topic, on a thing of kind owner_promise
+ * (docs/assistant/inbox.md "Owner promise reminders in selected Lark groups"). Only the built-in lark-cli source
+ * sends it: the hub ignores it from an extension, and reminds the owner privately when no to-do covers the promise.
+ */
+export interface ConnectorOwnerPromise {
+  /** The group chat the reply is in. */
+  chat_id: ConnectorLarkChatID;
+  /** The topic the reply is in. */
+  topic_id: ConnectorLarkTopicID;
+  /**
+   * The request the reply answers, when the connector could verify it: a to-do made from that request covers the
+   * promise.
+   */
+  request_id?: ConnectorLarkMessageID;
+  /**
+   * The reply is not an explicit promise: the Inbox triage model decides, from the request (needs request_id and the
+   * thing's context), whether it is one.
+   */
+  model?: boolean;
+}
+
+/**
+ * A Lark group chat's ID.
+ */
+export type ConnectorLarkChatID = string & { readonly __brand: "ConnectorLarkChatID" };
+/** A ConnectorLarkChatID from its raw string. */
+export function connectorLarkChatID(raw: string): ConnectorLarkChatID {
+  return raw as ConnectorLarkChatID;
+}
+
+/**
+ * A topic's ID within a Lark group chat.
+ */
+export type ConnectorLarkTopicID = string & { readonly __brand: "ConnectorLarkTopicID" };
+/** A ConnectorLarkTopicID from its raw string. */
+export function connectorLarkTopicID(raw: string): ConnectorLarkTopicID {
+  return raw as ConnectorLarkTopicID;
+}
+
+/**
+ * A Lark message's ID.
+ */
+export type ConnectorLarkMessageID = string & { readonly __brand: "ConnectorLarkMessageID" };
+/** A ConnectorLarkMessageID from its raw string. */
+export function connectorLarkMessageID(raw: string): ConnectorLarkMessageID {
+  return raw as ConnectorLarkMessageID;
 }
 
 export interface ConnectorTag {
@@ -4774,8 +4844,36 @@ export interface ConnectorInboxReply {
   item_id?: string;
   last?: string;
   text?: string;
+  mentions?: ConnectorInboxMention[];
   client_id?: string;
   changes?: ConnectorStatusChange[];
+}
+
+/**
+ * Binds an exact @name in the reply's text to a verified external user id, for connectors that support real @
+ * mentions.
+ */
+export interface ConnectorInboxMention {
+  id: ConnectorMentionUserID;
+  name: string;
+}
+
+/**
+ * A person's user ID on the connector's own service, as verified for a real @ mention.
+ */
+export type ConnectorMentionUserID = string & { readonly __brand: "ConnectorMentionUserID" };
+/** A ConnectorMentionUserID from its raw string. */
+export function connectorMentionUserID(raw: string): ConnectorMentionUserID {
+  return raw as ConnectorMentionUserID;
+}
+
+/**
+ * Hub-authenticated paired device ID (for example dev_...) that originated the current user turn.
+ */
+export type ConnectorOriginDeviceID = string & { readonly __brand: "ConnectorOriginDeviceID" };
+/** A ConnectorOriginDeviceID from its raw string. */
+export function connectorOriginDeviceID(raw: string): ConnectorOriginDeviceID {
+  return raw as ConnectorOriginDeviceID;
 }
 
 export interface ConnectorStatusChange {
@@ -5855,6 +5953,11 @@ export interface KBDetail {
   minutes?: unknown;
   /** An all-day recording's day recap, once written (docs/assistant/day-recap.md); kept as the hub sends them. */
   recap?: unknown;
+  /**
+   * A hub-transcribed meeting's speaker list and timeline (docs/assistant/meeting-minutes.md "Speakers (#17674)");
+   * absent when the meeting has no speaker timeline.
+   */
+  speakers?: KBDetailSpeakers;
   /** A topic's knowledge points (docs/assistant/knowledge.md "Topics"). */
   points?: KBTopicPoint[];
   /**
@@ -5871,6 +5974,75 @@ export interface KBDetail {
   project_mode?: string;
   freshness?: KBProjectFreshness;
   sources?: KBProjectSource[];
+}
+
+/**
+ * Speaker separation state of a hub-transcribed meeting.
+ */
+export type KBSpeakerState = "waiting" | "ready" | "failed" | "cleared";
+export const KBSPEAKER_STATES: readonly KBSpeakerState[] = ["waiting", "ready", "failed", "cleared"];
+
+/** A KBSpeakerState this app does not know, kept as it came. */
+export interface UnknownKBSpeakerState {
+  unknown: string;
+}
+
+/** A raw KBSpeakerState: one this app knows, or UnknownKBSpeakerState with the raw value. */
+export function parseKBSpeakerState(raw: string): KBSpeakerState | UnknownKBSpeakerState {
+  const known = KBSPEAKER_STATES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownKBSpeakerState = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * Hub-assigned speaker identifier within a meeting (s1, s2, ...).
+ */
+export type KBSpeakerID = string & { readonly __brand: "KBSpeakerID" };
+/** A KBSpeakerID from its raw string. */
+export function kBSpeakerID(raw: string): KBSpeakerID {
+  return raw as KBSpeakerID;
+}
+
+/**
+ * One speaking interval encoded as a 3-element JSON tuple [start, end, speaker_id]. Opaque JSON: Heterogeneous JSON
+ * tuple [start, end, speaker_id].
+ */
+export type KBSpeakerTurn = unknown;
+
+/**
+ * A hub-transcribed meeting's speaker list and timeline on detail.speakers (docs/assistant/meeting-minutes.md
+ * "Speakers (#17674)").
+ */
+export interface KBDetailSpeakers {
+  rev: number;
+  state: KBSpeakerState;
+  reason: string;
+  quality: string;
+  source: string;
+  done?: number;
+  end?: number;
+  people: KBDetailSpeakerPerson[];
+  candidates: string[];
+  spans: KBSpeakerTurn[];
+  covered: (number[])[];
+  trimmed: boolean;
+}
+
+/**
+ * One speaker entry in detail.speakers.people.
+ */
+export interface KBDetailSpeakerPerson {
+  id: KBSpeakerID;
+  name?: string;
+  me?: boolean;
+  merged_into?: KBSpeakerID;
+  minor?: boolean;
+  seconds?: number;
+  lines?: number;
+  samples?: number[];
 }
 
 export interface KBProjectSource {
@@ -6031,6 +6203,16 @@ export interface KBRecordingSegment {
    * meeting's words; absent (false) on every other line.
    */
   echo?: boolean;
+  /**
+   * Canonical speaker id ("s1", "s2", ...) assigned by the hub on read when a speaker timeline exists
+   * (docs/assistant/meeting-minutes.md "Speakers (#17674)"); absent otherwise.
+   */
+  speaker?: string;
+  /**
+   * True when the speaker label is uncertain or the meeting's separation quality is low
+   * (docs/assistant/meeting-minutes.md "Speakers (#17674)"); absent (false) otherwise.
+   */
+  speaker_unsure?: boolean;
 }
 
 /**
@@ -6237,8 +6419,8 @@ export interface KBPutRecordingParams {
   language?: string;
   minutes?: KBRecordingMinutes;
   /**
-   * Optional; n, source and echo are the hub's and are dropped. Without minutes, the hub makes minutes of it when the
-   * recording module is on.
+   * Optional; n, source, echo, speaker and speaker_unsure are the hub's and are dropped. Without minutes, the hub
+   * makes minutes of it when the recording module is on.
    */
   transcript?: KBRecordingSegment[];
   /** Slugs of existing projects to link it to; a later write never removes a link. */
@@ -7838,8 +8020,10 @@ export interface MemoryEntriesResult {
   after?: string;
   /**
    * The bytes of standing entries' text the program wants a standing channel to carry (its own setting, say). The hub
-   * keeps this budget apart from its own memory ledger's, caps it at 8192 and takes the largest any page states; left
-   * out or 0: 4096. Entries past it are left out, the most important kept.
+   * keeps this budget apart from its own memory ledger's and takes the largest any page states; it caps it at 8192,
+   * or at the owner's choice of 8192 or 16384 bytes when larger (assistant.memory_extension_standing_bytes: 4096 by
+   * default, 8192 or 16384); left out or 0: that choice, 4096 by default. Entries past it are left out, the most
+   * important kept.
    */
   standing_bytes?: number;
 }

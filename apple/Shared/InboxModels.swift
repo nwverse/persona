@@ -503,6 +503,10 @@ nonisolated struct InboxTriageStatus: Codable, Hashable, Sendable {
 nonisolated struct InboxListing: Decodable, Sendable {
     var items: [InboxItem]
     var triage: InboxTriageStatus?
+    /// Retained Lark/mail facts, including history outside the bounded list (#17399; the type schema/wire generates);
+    /// nil from an old or mixed-version hub, which is unknown, never an empty archive, and keeps the previous source
+    /// entries and wording.
+    var storedSources: InboxStoredSources? = nil
     /// Asked with `since` (docs/protocol/protocol.md "Inbox delta", #4740): what names this list for the next one; nil
     /// from a hub without deltas.
     var cursor: String?
@@ -517,6 +521,11 @@ nonisolated struct InboxListing: Decodable, Sendable {
         var id: String
         var manager: String?
         var key: String { InboxItem.key(id: id, manager: manager) }
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case items, triage, cursor, delta, removed
+        case storedSources = "stored_sources"
     }
 
     /// `held` with this delta applied: changed items in place, new ones in, removed ones out, then in the hub's order

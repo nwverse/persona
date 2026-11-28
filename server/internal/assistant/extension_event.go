@@ -55,12 +55,10 @@ func (s *Service) extensionEventRequest(ctx context.Context, method string, para
 	if method != assistantwire.MethodExtensionEvent {
 		return nil, false, nil
 	}
-	var req assistantwire.ExtensionEvent
-	if err := strictParams(method, params, &req); err != nil {
-		return nil, true, err
+	decode := func(out any) error {
+		return strictParams(method, params, out)
 	}
-	out, err := s.extensionEvent(ctx, req)
-	return out, true, err
+	return handleAssistantRequest(ctx, assistantwire.ExtensionEventMethod, decode, s.extensionEvent)
 }
 
 // checkedEvent is an event whose fields are within their limits, trimmed, with its severity and replace filled in.
@@ -225,11 +223,14 @@ func (s *Service) queueExtensionEvent(machine, to string, msg relayMsg, replace,
 				wait = relayLookGap
 				delete(b.stuck, to)
 				delete(b.failedAt, to)
+				delete(b.msgFailedAt, to)
 				delete(b.roleChange, to)
 			} else {
+				now := time.Now()
 				if b.failedAt != nil {
-					b.failedAt[to] = time.Now()
+					b.failedAt[to] = now
 				}
+				b.recordMsgFailedLocked(to, queuedCopy, now)
 				if b.stuck != nil {
 					b.stuck[to] = queuedCopy
 				}

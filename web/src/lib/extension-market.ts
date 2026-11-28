@@ -4,10 +4,11 @@
 // permissions digest). The admin UI has the same routes under /api/v1/admin/extensions/-/ (its api.ts), the same words
 // (here).
 import { api, enc, pastHub } from "./api";
-import { itemHeaders } from "./manager-choice";
+import { stampedHeaders } from "./manager-choice";
 import { extRoot, listOf } from "./extension-api";
 import { changed, type HubExtension, type HubExtensionDetail, type ExtensionPermission } from "./extensions";
 import { previewConsent, type DependencyState, type PackMember } from "./extension-model";
+import type { ScopedAssistantClient } from "./scoped-assistant-api";
 import { t } from "../i18n";
 
 /** One market the hub reads (its token, if any, is never sent back). */
@@ -105,6 +106,10 @@ export interface CatalogItem {
   permissions?: ExtensionPermission[];
   /** Why this hub cannot install it (no package for its platform, needs a newer hub). */
   problem?: string;
+  /** A newer release in this market that requires a newer Persona hub build. */
+  latest_incompatible_version?: string;
+  /** Localized reason why `latest_incompatible_version` cannot run on this hub. */
+  latest_incompatible_reason?: string;
   /** The installed version, if any. */
   installed?: string;
   installed_source?: string;
@@ -156,12 +161,12 @@ export const marketView = (m: Market & { plugins?: number }): Market => {
 /** The official market is Official extensions in the page's language (#5017), whatever its index (or an older hub) calls it. */
 export const officialMarketName = () => t("lib-extension-market.official_name");
 
-export const listMarkets = () => api<{ markets?: Market[] }>(`${M()}/markets`).then((r) => (r.markets ?? []).map(marketView));
-export const addMarket = (spec: string, token?: string) => api<Market>(`${M()}/markets`, { method: "POST", json: token ? { spec, token } : { spec } }).then(marketView);
-export const removeMarket = (id: string) => api<{ ok: boolean }>(`${M()}/markets/${enc(id)}`, { method: "DELETE" });
-export const refreshMarket = (id: string) => api<Market>(`${M()}/markets/${enc(id)}/refresh`, { method: "POST" }).then(marketView);
+export const listMarkets = (client?: ScopedAssistantClient) => (client?.request ?? api)<{ markets?: Market[] }>(`${M()}/markets`).then((r) => (r.markets ?? []).map(marketView));
+export const addMarket = (spec: string, token?: string, client?: ScopedAssistantClient) => (client?.request ?? api)<Market>(`${M()}/markets`, { method: "POST", json: token ? { spec, token } : { spec } }).then(marketView);
+export const removeMarket = (id: string, client?: ScopedAssistantClient) => (client?.request ?? api)<{ ok: boolean }>(`${M()}/markets/${enc(id)}`, { method: "DELETE" });
+export const refreshMarket = (id: string, client?: ScopedAssistantClient) => (client?.request ?? api)<Market>(`${M()}/markets/${enc(id)}/refresh`, { method: "POST" }).then(marketView);
 /** A new token ("" takes it away); the hub reads the index again with it. */
-export const setMarketToken = (id: string, token: string) => api<Market>(`${M()}/markets/${enc(id)}/token`, { method: "PUT", json: { token } }).then(marketView);
+export const setMarketToken = (id: string, token: string, client?: ScopedAssistantClient) => (client?.request ?? api)<Market>(`${M()}/markets/${enc(id)}/token`, { method: "PUT", json: { token } }).then(marketView);
 
 export function catalogQuery(q?: string, market?: string, refresh?: boolean): string {
   const p = new URLSearchParams();
@@ -174,8 +179,12 @@ export function catalogQuery(q?: string, market?: string, refresh?: boolean): st
 
 // A refresh waits for every market to be read again, a git market's fetch up to 3 minutes (extension/market_git.go).
 // `manager` (here and below): whose extensions (another manager's upgrade, docs/assistant/managers.md "Clients"); none: the default's.
-export const getCatalog = (q?: string, market?: string, refresh?: boolean, manager?: string) =>
-  api<Catalog & { plugins?: CatalogItem[] }>(`${M()}/catalog${catalogQuery(q, market, refresh)}`, { ...(refresh ? { timeout: pastHub(180_000) } : {}), headers: itemHeaders(manager) }).then(catalogOf);
+export function getCatalog(q?: string, market?: string, refresh?: boolean, manager?: string, client?: ScopedAssistantClient) {
+  const path = `${M()}/catalog${catalogQuery(q, market, refresh)}`;
+  const timeout = refresh ? pastHub(180_000) : undefined;
+  return (client ? client.request<Catalog>(path, undefined, undefined, timeout)
+    : api<Catalog>(path, { timeout, headers: stampedHeaders(manager) })).then(catalogOf);
+}
 /** A catalog as either kind of hub sends it (the list under `extensions`, or `plugins`). */
 export const catalogOf = (c: Catalog & { plugins?: CatalogItem[] }): Catalog => {
   const markets = (c.markets ?? []).map(marketView);
@@ -185,23 +194,24 @@ export const catalogOf = (c: Catalog & { plugins?: CatalogItem[] }): Catalog => 
 };
 /** Both keys: a hub from before #1844 reads `plugin`, a newer one `extension` (or `plugin`). */
 export const previewFromMarket = (market: string, extension: string, manager?: string) =>
-  api<MarketPreview>(`${M()}/catalog/preview`, { method: "POST", json: { market, extension, plugin: extension }, headers: itemHeaders(manager) });
+  api<MarketPreview>(`${M()}/catalog/preview`, { method: "POST", json: { market, extension, plugin: extension }, headers: stampedHeaders(manager) });
 export const installPreview = (pv: MarketPreview, manager?: string) =>
-  api<HubExtensionDetail>(`${M()}/install`, { method: "POST", json: previewConsent(pv), headers: itemHeaders(manager) }).then(changed);
+  api<HubExtensionDetail>(`${M()}/install`, { method: "POST", json: previewConsent(pv), headers: stampedHeaders(manager) }).then(changed);
 export const upgradePreview = (id: string, pv: MarketPreview, manager?: string) =>
-  api<HubExtensionDetail>(`${extRoot()}/${enc(pv.rename_from || id)}/-/upgrade`, { method: "POST", json: previewConsent(pv), headers: itemHeaders(manager) }).then(changed);
+  api<HubExtensionDetail>(`${extRoot()}/${enc(pv.rename_from || id)}/-/upgrade`, { method: "POST", json: previewConsent(pv), headers: stampedHeaders(manager) }).then(changed);
 export interface ExtensionRemovalResult {
   ok: boolean;
   /** The extension is gone, but these files need manual cleanup. Older hubs omit this. */
   warnings?: string[] | null;
 }
 /** Only one installed from a market (`origin` market:…); keepData leaves ~/.persona/extensions/data/<id>/. */
-export const uninstallExtension = (id: string, keepData = false, cascade = false, members = false) => {
+export const uninstallExtension = (id: string, keepData = false, cascade = false, members = false, client?: ScopedAssistantClient) => {
   const q = new URLSearchParams();
   if (keepData) q.set("keep_data", "1");
   if (cascade) q.set("cascade", "1");
   if (members) q.set("members", "1");
-  return api<ExtensionRemovalResult>(`${extRoot()}/${enc(id)}/-/${q.size ? `?${q}` : ""}`, { method: "DELETE" }).then(changed);
+  const remove = client?.request ?? api;
+  return remove<ExtensionRemovalResult>(`${extRoot()}/${enc(id)}/-/${q.size ? `?${q}` : ""}`, { method: "DELETE" }).then(changed);
 };
 
 // ── words and rules ─────────────────────────────────────
@@ -279,6 +289,16 @@ export function itemState(it: CatalogItem): ItemState {
 
 /** Uninstalling from here: only an extension this market installed. */
 export const canUninstall = (it: CatalogItem) => Boolean(it.installed && it.from_this_market);
+
+/** Newer release blocked by the hub build, surfaced only when the active release is not already blocked by `problem`. */
+export function newerIncompatibleHint(
+  it: Pick<CatalogItem, "problem" | "latest_incompatible_version" | "latest_incompatible_reason">,
+): { version: string; reason: string } | null {
+  if (it.problem?.trim()) return null;
+  const version = it.latest_incompatible_version?.trim() ?? "";
+  if (!version) return null;
+  return { version, reason: it.latest_incompatible_reason?.trim() ?? "" };
+}
 
 /** A market's line under its name: how many extensions, when it was read, whether it has a token. */
 export function marketLine(m: Market, ago: (iso?: string) => string): string {

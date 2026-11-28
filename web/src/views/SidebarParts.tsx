@@ -1,7 +1,7 @@
 // What the sidebar's files share: the row and menu types, a row's key, the section heading and count (SidebarSection,
 // passed on from here), the badge and dot colors, the pages hook and navigation. It imports none of them (Sidebar,
 // SidebarRows, SidebarTree, SidebarRail).
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createRef, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { t } from "../i18n";
 import { foldRows } from "../lib/folded-rows";
 import { resolveTab } from "../lib/herdr-tree";
@@ -14,14 +14,16 @@ import { handoffFrom, sidebarPageOf } from "../lib/handoff";
 import { arrangeSections, useSidebarPrefs } from "../lib/sidebar-pages";
 import { useStartPageCheck } from "../lib/start-page";
 import { useExtensionSlot } from "../lib/extension-slots";
-import { toneOf } from "../lib/extension-ui";
-import { colorOf, hue, type UIColor } from "../lib/extension-ui-v6";
+import { toneOf } from "../lib/extension-ui-presentation";
+import { colorOf, hue, type UIColor } from "../lib/extension-ui-colors";
 import { BUILTIN_PAGE_COLORS, useSidebarIconMode } from "../lib/sidebar-icons";
 import { BADGE_TONE, navIcon, pageRoute } from "./extensions/ExtensionSlots";
+import { NavPageIcon } from "./extensions/NavPageIcon";
 import { href, inWorkView, navigate, parse, type Route } from "../lib/router";
 import { scoped, useScope, useScopedCounts } from "../lib/current-assistant";
-import { useOwnerNeeds } from "../lib/todo-owner-needs";
-import { useStore, type State } from "../lib/store";
+import { useOwnerNeeds, useTodoBoard } from "../lib/todo-owner-needs";
+import { runtimeIdentity } from "../lib/runtime-list";
+import { mountAgentRowSource, useStore, type State } from "../lib/store";
 import { connPhase } from "../lib/connection";
 import { useStarredCount } from "../lib/starred-summary";
 import { useWorkspaceBoardSetting } from "../lib/workspace-board-setting";
@@ -89,8 +91,9 @@ export function useGo(onNavigate?: () => void): GoFn {
 
 /** One entry of the pages under Persona ("Overview", "Inbox" … "Settings", and the extensions' pages). `badgeLabel`:
  *  what a screen reader hears for the badge in place of its digits, when the number alone does not say what it counts.
- *  `color`: its icon's, only with Settings › Appearance › Sidebar icons on Colored (#10822, lib/sidebar-icons.ts). */
-export type NavPage = { k: string; to: Route; icon: IconName; label: string; short?: string; badge?: number | string; badgeTone?: keyof typeof BADGE_CLASS; badgeLabel?: string; notice?: string; hint?: string; title?: string; group?: { id: string; title: string }; color?: UIColor };
+ *  `color`: its icon's, only with Settings › Appearance › Sidebar icons on Colored (#10822, lib/sidebar-icons.ts).
+ *  `iconUrl`: optional versioned brand icon URL for an extension nav_page (#17983). */
+export type NavPage = { k: string; to: Route; icon: IconName; iconUrl?: string; label: string; short?: string; badge?: number | string; badgeTone?: keyof typeof BADGE_CLASS; badgeLabel?: string; notice?: string; hint?: string; title?: string; group?: { id: string; title: string }; color?: UIColor };
 
 /** A page's icon in its color (#10822), unless it is the open page, whose icon keeps the open row's ink; none without a
  *  color, so Monochrome draws what it always drew. */
@@ -119,10 +122,10 @@ export function useNavPages() {
   const total = useStore((s) => scoped(s.machines, scope).length);
   const assistant = useStore((s) => s.assistant);
   const todosSupported = useStore((s) => s.todosSupported);
-  // The open to-dos that need the owner, not those Agents are on (#11085, lib/todo-triage ownerNeeds); quiet tasks
-  // (#1731) are told about in the main conversation, not counted here. The To-dos page's "Not done" counts every open one,
-  // and the page marks the rows counted here from the same hook (#11838), so the number and the marks agree.
-  const todosBadge = useOwnerNeeds().size;
+  // Use the hub's deduplicated total under the Lab. Standard and older hubs keep the badge's owner marks (#11085, #11838).
+  const todoBoard = useTodoBoard(scope);
+  const legacyNeeds = useOwnerNeeds(!todoBoard);
+  const todosBadge = todoBoard?.counts.needs_you ?? legacyNeeds.size;
   const todosBadgeLabel = todosBadge ? t("sidebar.todos_badge_title", { count: todosBadge }) : undefined;
   const counts = useScopedCounts();
   const inbox = useInboxBadge();
@@ -160,7 +163,7 @@ export function useNavPages() {
     ...(k === "settings"
       ? extensionPages.map((u) => {
           const key = extensionNavKey(u.extension, u.id);
-          return tint({ k: key, to: pageRoute(u.extension, u.id), icon: navIcon(u.icon), label: u.title, badge: u.badge?.text || undefined, badgeTone: BADGE_TONE[toneOf(u.badge?.tone)], title: u.extension_name ? `${u.title} · ${u.extension_name}` : u.title, group: u.group }, colorOf(u.icon_color));
+          return tint({ k: key, to: pageRoute(u.extension, u.id), icon: navIcon(u.icon), ...(u.icon_url ? { iconUrl: u.icon_url } : {}), label: u.title, badge: u.badge?.text || undefined, badgeTone: BADGE_TONE[toneOf(u.badge?.tone)], title: u.extension_name ? `${u.title} · ${u.extension_name}` : u.title, group: u.group }, colorOf(u.icon_color));
         })
       : []),
     ...(page[k] ? [tint(page[k], k === "terminal" || k === "starred" ? undefined : BUILTIN_PAGE_COLORS[k])] : []),
@@ -186,10 +189,32 @@ export function morePagesMenu(more: NavPage[], activeKey: string, onNavigate?: (
     onNavigate?.();
   };
   return [
-    ...more.map((p): MenuItem => ({ key: p.k, label: p.label, icon: p.icon, hint: p.badge !== undefined ? String(p.badge) : p.hint, checked: p.k === activeKey || undefined, onSelect: open(p.to) })),
+    ...more.map((p): MenuItem => ({
+      key: p.k,
+      label: p.label,
+      ...(p.iconUrl
+        ? {
+            lead: (
+              <NavPageIcon
+                icon={p.icon}
+                iconUrl={p.iconUrl}
+                size={14}
+                logoClassName="size-4 rounded-[4px]"
+                fallbackClassName="text-ink-3"
+                fallbackStyle={pageIconStyle(p.color, p.k === activeKey)}
+              />
+            ),
+          }
+        : { icon: p.icon }),
+      hint: p.badge !== undefined ? String(p.badge) : p.hint,
+      checked: p.k === activeKey || undefined,
+      onSelect: open(p.to),
+    })),
     { key: "-arrange", label: t("sidebar.arrange_pages"), icon: "gear", divider: true, onSelect: open({ name: "settings" }) },
   ];
 }
+
+export { NavPageIcon } from "./extensions/NavPageIcon";
 
 export { GroupCount, Section, SidebarGroup } from "./SidebarSection";
 
@@ -238,7 +263,22 @@ export type GoFn = (to: Route, open?: () => boolean) => (e: React.MouseEvent) =>
  *  A row's ⋯ lies beside its link, not in it, and gives as `anchor` its parent, the box holding both: the menu
  *  closes on a pointerdown outside its anchor, and a press on the ⋯ has to stay inside it for the click that
  *  follows to toggle. */
-export type RowMenuFn = (s: Session, anchor: HTMLElement, at?: MenuAt) => void;
+export type RowMenuFn = (s: Session, anchor: HTMLElement, at?: MenuAt, readSource?: () => Session | undefined) => void;
+
+/** A filtered list can refresh independently while a menu anchored to its row is open. Each
+ *  mounted identity owns its source so a removed or recycled row cannot run an old command. */
+export function useRowMenuSource(s: Session) {
+  const id = runtimeIdentity(s);
+  const current = useMemo(() => createRef<Session>(), [id]);
+  const read = useCallback(() => current.current ?? undefined, [current]);
+  useLayoutEffect(() => {
+    current.current = s;
+    return () => { current.current = null; };
+  }, [current, s]);
+  useLayoutEffect(() => mountAgentRowSource(id, read), [id, read]);
+  return read;
+}
+
 /** A machine's, a workspace's or a tab's menu (src/lib/node-actions.ts); `toggle`: from its ⋯, which closes it again
  *  (a row's ⋯ anchors it on the box holding the row and the ⋯, as in RowMenuFn). */
 export type NodeMenuFn = (node: MenuNode, at: MenuAt, header?: string, toggle?: boolean) => void;

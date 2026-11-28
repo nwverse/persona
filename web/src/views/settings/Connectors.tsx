@@ -1,10 +1,12 @@
 import type { ModuleMailboxInboxSwitchProps, ModuleMailboxSettingsProps } from "../../core/module-host";
 import { useMailbox, useMailboxEnabled } from "../../lib/mail";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { otherManager, ownedSub, parseOwnedSub, pinManagerAt, useChosenManager } from "../../lib/manager-choice";
+import { currentAssistant, ownedAssistant, type ScopedAssistantClient } from "../../lib/scoped-assistant-api";
+import { useScopedAssistant } from "./integrations/useScopedAssistant";
+import { useEffect, useRef, useState } from "react";
+import { otherManager, ownedSub, parseOwnedSub, useChosenManager } from "../../lib/manager-choice";
 import { t } from "../../i18n";
 import { ExternalSourceSettingsEntry } from "../../features/external-sources/ExternalSourceSettingsEntry";
-import { api, ApiError, errorText } from "../../lib/api";
+import { ApiError, errorText } from "../../lib/api";
 import type { HubConnector } from "../../lib/connectors";
 import { ago } from "../../lib/format";
 import { accountTitle, type LarkAccount, type LarkAccountList } from "../../lib/lark-accounts";
@@ -30,7 +32,7 @@ interface LarkStatus {
 
 /** `headerBack`: the page's top bar has the way back (a phone), so an item's page draws no Back of its own. `openBeside`:
  *  the item open beside this list (Settings' two columns), whose row the list marks. */
-export function Connectors({ open, onOpen, onChannel, headerBack, openBeside }: { open: string | null; onOpen: (id: string | null) => void; onChannel?: (id: string, manager?: string) => void; headerBack?: boolean; openBeside?: string | null }) {
+export function Connectors({ open, onOpen, onChannel, headerBack, openBeside, manager: scope }: { open: string | null; onOpen: (id: string | null) => void; onChannel?: (id: string, manager?: string) => void; headerBack?: boolean; openBeside?: string | null; manager?: string }) {
   // An older hub has no connectors API (feature "connectors"): only mail and Feishu, as before.
   const hasConnectors = useStore((s) => s.features.includes("connectors"));
   // Mail only on a hub that has the mail module (its flag module.mail; an older hub without module flags has it).
@@ -40,13 +42,7 @@ export function Connectors({ open, onOpen, onChannel, headerBack, openBeside }: 
   const picked = useChosenManager();
   const [larkcli, setLarkcli] = useState<HubConnector | null | undefined>();
   const { id, manager } = parseOwnedSub(open ?? "");
-  const owner = manager ?? otherManager(picked ?? undefined);
-  useLayoutEffect(() => {
-    if (!manager) return;
-    if (id === "feishu-bot") return pinManagerAt(["/bots/feishu", "/channels/feishu", "/connectors/larkcli"], manager);
-    if (id === "mail") return pinManagerAt(["/mail", "/connectors/mail"], manager);
-    if (id === "lark") return pinManagerAt(["/lark"], manager);
-  }, [id, manager]);
+  const owner = manager ?? scope ?? otherManager(picked ?? undefined);
   if (open === SENT_SUB || id === "mail" || id === "lark") return (
     <>
       {!headerBack && <Button tone="quiet" icon="chevronLeft" onClick={() => onOpen(null)} className="-ml-2 mb-3">{t("settings-hubconnector.back")}</Button>}
@@ -71,10 +67,10 @@ export function Connectors({ open, onOpen, onChannel, headerBack, openBeside }: 
       <p className="mb-5 px-1 text-[12.5px] leading-relaxed text-ink-3">
         {t("settings-connectors.intro")}
       </p>
-      {mail && beside !== "mail" && <Mail />}
-      {lark && beside !== "lark" && <Feishu />}
+      {mail && beside !== "mail" && <Mail manager={scope} />}
+      {lark && beside !== "lark" && <Feishu manager={scope} />}
       {beside !== "feishu-bot" && bot}
-      {hasConnectors && <ConnectorList onOpen={onOpen} onLarkCli={setLarkcli} openBeside={openBeside} />}
+      {hasConnectors && <ConnectorList manager={scope} onOpen={onOpen} onLarkCli={setLarkcli} openBeside={openBeside} />}
       <Group anchor="sent">
         <Row icon="send" label={t("settings-sent.entry_label")} hint={t("settings-sent.hint")} onClick={() => onOpen(SENT_SUB)} />
       </Group>
@@ -117,6 +113,11 @@ function LarkAccountRow({ a, isDefault }: { a: LarkAccount; isDefault: boolean }
 }
 
 export function Feishu({ manager, reloadKey }: { manager?: string; reloadKey?: number } = {}) {
+  const { client } = useScopedAssistant(manager ? ownedAssistant(manager) : currentAssistant, "service", "lark");
+  return <LarkGateway key={client.key} manager={manager} reloadKey={reloadKey} client={client} />;
+}
+
+function LarkGateway({ manager, reloadKey, client }: { manager?: string; reloadKey?: number; client: ScopedAssistantClient }) {
   const [st, setSt] = useState<LarkStatus | null>(null);
   const [accounts, setAccounts] = useState<LarkAccountList | null>(null);
   const [error, setError] = useState("");
@@ -127,14 +128,17 @@ export function Feishu({ manager, reloadKey }: { manager?: string; reloadKey?: n
     const n = ++read.current;
     setLoading(true);
     // the Feishu accounts on the hub's Lark gateway (docs/extensions/feishu.md "Multiple accounts"); a hub from before them has none to list
-    api<LarkAccountList>("/lark/accounts").then((r) => n === read.current && setAccounts(r)).catch(() => n === read.current && setAccounts(null));
-    api<LarkStatus>("/lark/status")
+    client.request<LarkAccountList>("/lark/accounts").then((r) => n === read.current && setAccounts(r)).catch(() => n === read.current && setAccounts(null));
+    client.request<LarkStatus>("/lark/status")
       .then((r) => n === read.current && (setSt(r), setAbsent(false), setError("")))
       // the current assistant has no such connector (its manager has no route for it): the group shows "not set up"
       .catch((e) => n === read.current && (e instanceof ApiError && e.status === 404 ? (setSt({ configured: false, connected: false }), setAbsent(true), setError("")) : (setAbsent(false), setError(errorText(e)))))
       .finally(() => n === read.current && setLoading(false));
   };
-  useEffect(load, [reloadKey]);
+  useEffect(() => {
+    load();
+    return () => { read.current++; };
+  }, [client, reloadKey]);
 
   const state = !st ? (loading ? t("settings-connectors.checking") : t("settings-connectors.status_unknown")) : !st.configured ? t("settings-connectors.not_configured") : st.connected ? t("settings-connectors.connected") : t("settings-connectors.unreachable");
   const dot = !st ? "bg-line-strong" : st.connected ? "bg-green" : st.configured ? "bg-red" : "bg-line-strong";

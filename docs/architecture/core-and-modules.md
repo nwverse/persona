@@ -519,8 +519,8 @@ then the built-in module's flag stands as before.
 An installed extension may supply a module's flag (#16254), so a module can move out of the binary into an
 extension package without its clients noticing. Only the host decides which: `modapi.ExtensionModules`
 (`server/internal/modapi/modapi.go`) lists the module ids an extension may supply and the contributions
-(`<point>/<id>`) each needs; today it is `volc` (`transcription/volc`, `speech/volc`). A package never names the
-module it claims.
+(`<point>/<id>`) each needs; today it is `volc` (`transcription/volc`, `speech/volc`) and `voice` (`voice/voice`
+only, #16264: switching its meeting transcription off keeps the calls). A package never names the module it claims.
 
 - **Who is a provider** (`server/internal/extmgr/module_providers.go`): the registry's record of the listed id, a
   package installed on the hub's machine (`source: installed`, not a remote plugin installed from `remote:` without a
@@ -542,6 +542,38 @@ module it claims.
 - **Reserved features**: the marker `modules` and any `module.<id>` are never an extension's own feature. The manifest
   schema cannot declare `module.<id>`, the manager drops both from the `api.features` it reports (logged once), and the
   hub drops them from every report's features.
+- **Rows nothing may serve** (#16263, `server/internal/extension/dormant.go`): before it loads the registry the manager
+  names every listed id with whether the `modules` row switched it off (`Registry.HoldModule`). Load then sets aside,
+  in a private dormant table, the rows of a listed id that nothing may serve: a built-in's row on a build without that
+  built-in (an orphan, such as `volc` on a `persona_without_volc` or core-only build), and any row of a module the
+  `modules` row switched off, installed packages included. A dormant row is not listed, nothing runs it, it supplies no
+  flag, and nothing in it changes: its settings, switches, sealed secrets and files stay as they were. Load never fails
+  because of one. Switching the module back on and restarting reads the row again as it was.
+- **Adopting an orphan**: the catalog offers the official package of an orphan's id as an install. The registry's
+  commit (`validatePlan`, which every install entry point goes through: the catalog, a bundle, an upload, the command
+  line) takes the orphan's row over in place only for a package from the official market verified with its current
+  signing key that provides every contribution the built-in's stored manifest names, and only while the module is on.
+  The installed row keeps the owner's settings, switch, switched-off contributions and installation time, and is the
+  built-in's verified successor (`BuiltinPredecessor`, `PreviousOrigin: builtin:<id>`), so its storage key, sealed
+  secrets, data and the transcription pinned to the built-in stay; the write is pinned to the row as Load read it, so a
+  row that changed meanwhile is refused. Anything else over an orphan (a local upload, a private market, a missing
+  contribution, a module switched off) is refused with the identity error and writes nothing. Once adopted it is an
+  ordinary installed package: it can be upgraded, rolled back to the built-in on a build that has it, or uninstalled.
+- **Handing a built-in off** (`server/internal/extmgr/builtin_market_upgrade.go`): the catalog offers the official
+  package as the built-in's upgrade only when the built-in registered for it (`Registry.AllowBuiltinHandoff`) and the
+  package provides every contribution the built-in's own manifest names, under the same ids; a point the package adds
+  (voice's `events` subscription) is its own and shown in the preview to agree to. The built-in `voice` registers only
+  in its form's shape (hub.json's takeover keeps its id and upstreams), and is not offered while it has what the
+  package cannot take: a quota gateway's upstream, or a computer to archive calls on (`archive_machine`; the package's
+  first version writes no archive, so such a hub keeps the built-in).
+- **Rollback across builds**: a package rolled back to its first version on a build without the built-in has no
+  built-in to name as its previous version. On a build with the built-in again, rollback still returns to it
+  (`Registry.Rollback`), with the owner's settings, switches and secrets. On a build without it, rolling back to the
+  built-in is refused and nothing changes.
+- **The stream contract in the SDK**: the transcription point's job wire (`TranscriptionInfo`, `TranscriptionFrame`,
+  the frame and code names, `F`) and the `X-Persona-Role` and `X-Persona-Lang` header names are in the Go SDK
+  (`sdk/go/wire/transcription.go`, hand-written, not generated from the schemas) so a package outside personad speaks
+  them; `server/internal/extwire` keeps its names as aliases of these.
 
 ### Voice
 
@@ -554,7 +586,10 @@ chosen extension or on the phone. The apps' composer dictation is core; the exte
 (docs/assistant/voice.md 4.18) goes with the module, and apps use it only while the extension advertises its
 `dictation` feature. Still in the core and named by string, to move as the host serves their slots: the channel kind
 (`channel.KindVoice`), `assistantwire.PluginsVoice`, the `voice` and `speech` extension points, the extension host's
-glue (`internal/extmgr/voice_extension.go`) and the `hub-voice_extension.*` strings. The developer tool
+glue (`internal/extmgr/voice_extension.go`) and the `hub-voice_extension.*` strings. The official `voice` package
+(#16264) takes the built-in's row over as volc's does ("Modules from extensions"); the host keeps two guarantees for
+it on any build: its key follows its address (`isVoiceProvider`), and the default meeting transcription (`""`) follows
+the built-in's verified successor, never a package installed fresh. A gateway change restarts only the built-in. The developer tool
 `server/scripts/transcribelive` measures live transcription and reads the knowledge base.
 
 ### Recording

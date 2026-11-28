@@ -22,6 +22,7 @@ import persona.core.contracts.api.*
 import persona.core.designsystem.*
 import persona.core.designsystem.icons.PersonaIcons
 import persona.core.designsystem.icons.PhIcons
+import persona.core.domain.engines.Engines
 import persona.core.domain.lines.isLiveStatus
 import persona.core.domain.sort.AgentSession
 import persona.core.domain.sort.ChildRollupKind
@@ -31,6 +32,7 @@ import persona.core.domain.sort.childRollup
 import persona.core.domain.sort.canAttach
 import persona.core.domain.sort.canClose
 import persona.core.domain.sort.canInterrupt
+import persona.core.domain.sort.isBackgroundOnly
 import persona.core.domain.sort.canRename
 import persona.core.domain.sort.canTerminal
 import persona.core.domain.sort.closeConfirmation
@@ -302,9 +304,11 @@ internal fun ChatHeader(
             ))
         }
         if (linkTitle != null) add(JAction(linkTitle) { dialog = "connection" })
-        add(JAction(stringResource(R.string.chat_chrome_interrupt), enabled = canAct && session?.status in listOf("working", "blocked") && session?.canInterrupt != false) {
-            state.run(session!!, ChatAction.Interrupt)
-        })
+        if (showChatInterruptAction(session)) {
+            add(JAction(stringResource(R.string.chat_chrome_interrupt), enabled = canAct && session?.status in listOf("working", "blocked") && session?.canInterrupt != false) {
+                state.run(session!!, ChatAction.Interrupt)
+            })
+        }
         add(JAction(stringResource(R.string.chat_chrome_rename), PhIcons.NotePencil, enabled = canRename) {
             title = session!!.title; tabName = session.slotName.orEmpty(); dialog = "rename"
         })
@@ -342,8 +346,10 @@ internal fun ChatHeader(
     when (dialog) {
         "rename" -> {
             val unified = session?.usesUnifiedHerdrRename(preferHerdrTabName) == true
+            val engineName = session?.let(Engines::sessionEngineName) ?: Engines.DEFAULT
             JDialog(onDismiss = { dialog = null }, title = stringResource(R.string.chat_chrome_rename),
-                text = chatRenameNote(session, unified = unified)?.let { stringResource(it) },
+                // the engine the tab is in, by name (#17054): herdr, Orca, Herdr App
+                text = chatRenameNote(session, unified = unified)?.let { stringResource(it, engineName) },
                 confirm = stringResource(R.string.chat_chrome_save) to {
                     dialog = null
                     if (unified) state.renameUnified(session!!, tabName) else state.rename(session!!, title, tabName)
@@ -361,7 +367,7 @@ internal fun ChatHeader(
                                     session?.isTern == true -> R.string.chat_chrome_tab_name_tern
                                     session?.isRex == true -> R.string.chat_chrome_tab_name_rex
                                     else -> R.string.chat_chrome_tab_name
-                                }))
+                                }, engineName))
                             JTextField(title, { title = it }, label = stringResource(R.string.chat_chrome_session_name), singleLine = true)
                         }
                     }
@@ -559,3 +565,6 @@ internal fun workedSince(agent: AgentSession?, turnStart: java.time.Instant?): j
 /** Whole minutes from [since] to [now], null under one minute or without a start. */
 internal fun workedMinutes(since: java.time.Instant?, now: java.time.Instant): Long? =
     since?.let { java.time.Duration.between(it, now).toMinutes() }?.takeIf { it >= 1 }
+
+/** Background-only sessions have no foreground turn to interrupt (aligned with Web #17647 / #17656). */
+internal fun showChatInterruptAction(session: Session?): Boolean = session?.isBackgroundOnly() != true

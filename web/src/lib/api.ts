@@ -172,7 +172,7 @@ export class HubTimeoutError extends Error {
   }
 }
 
-type ApiOptions = RequestInit & { json?: unknown; query?: Record<string, string>; token?: string; tokenOwner?: string; isAuthContextCurrent?: () => boolean; onResponse?: (headers: Headers, status: number) => void; readBlob?: (response: Response, signal?: AbortSignal | null) => Promise<Blob>; allowHtmlResponse?: boolean; dedupe?: boolean };
+type ApiOptions = RequestInit & { json?: unknown; query?: Record<string, string>; token?: string; tokenOwner?: string; isAuthContextCurrent?: () => boolean; onResponse?: (headers: Headers, status: number) => void; readBlob?: (response: Response, signal?: AbortSignal | null) => Promise<Blob>; allowHtmlResponse?: boolean; dedupe?: boolean; skipManagerSelection?: boolean };
 
 /** Detach in-flight GET entries so subsequent reads issue a fresh request (writes, store mutations, resets). */
 export function invalidateInFlightGets(prefix?: string): void {
@@ -202,8 +202,10 @@ function buildHeaders(path: string, init: ApiOptions): Headers {
   const op = OP_HEADERS.map(name => headers.get(name)).find(Boolean);
   if (op) OP_HEADERS.forEach(name => headers.set(name, op));
   // the manager the assistant page shows, on the assistant's requests (lib/manager-choice.ts); none for the default
-  const manager = managerHeaderFor(path);
-  if (manager && !headers.has(MANAGER_HEADER)) headers.set(MANAGER_HEADER, manager);
+  if (!init.skipManagerSelection && !headers.has(MANAGER_HEADER)) {
+    const manager = managerHeaderFor(path);
+    if (manager) headers.set(MANAGER_HEADER, manager);
+  }
   return headers;
 }
 
@@ -219,6 +221,7 @@ function withQuery(path: string, query?: Record<string, string>): string {
 
 /** `tokenOwner`: explicit credentials opt into 401 recovery only while both the token and credential generation are current.
  *  `isAuthContextCurrent`: an optional additional lifetime fence for a request scoped to a view or manager.
+ *  `skipManagerSelection`: omit the browser's implicit manager for an explicitly verified legacy request.
  *  `timeout`: ms before a read gives up with HubTimeoutError (default READ_TIMEOUT_MS for GET, none otherwise; 0: none).
  *  `dedupe`: coalesce identical in-flight GET requests (default true; pass false for reads that must bypass an older in-flight GET). */
 export function api<T>(path: string, init: ApiOptions & { timeout?: number } = {}): Promise<T> {
@@ -353,7 +356,7 @@ function pause(ms: number, signal: AbortSignal): Promise<void> {
 }
 
 async function runSharedGet(key: string, entry: InFlightGet, path: string, init: ApiOptions, owner: string | undefined, headers: Headers): Promise<SharedGetResult> {
-  const { onResponse: _onResponse, isAuthContextCurrent: _fence, readBlob: _readBlob, allowHtmlResponse, dedupe: _dedupe, ...fetchOptions } = init;
+  const { onResponse: _onResponse, isAuthContextCurrent: _fence, readBlob: _readBlob, allowHtmlResponse, dedupe: _dedupe, skipManagerSelection: _skipManagerSelection, ...fetchOptions } = init;
   const method = init.method ?? "GET";
   try {
     for (let tries = 0; ; tries++) {
@@ -404,7 +407,7 @@ async function runSharedGet(key: string, entry: InFlightGet, path: string, init:
 }
 
 async function request<T>(path: string, init: ApiOptions, binary = false): Promise<T> {
-  const { onResponse, isAuthContextCurrent, readBlob, allowHtmlResponse, dedupe: _dedupe, ...fetchOptions } = init;
+  const { onResponse, isAuthContextCurrent, readBlob, allowHtmlResponse, dedupe: _dedupe, skipManagerSelection: _skipManagerSelection, ...fetchOptions } = init;
   const owner = init.token === undefined ? credentialOwner() : init.tokenOwner;
   const headers = buildHeaders(path, init);
   let body = init.body;
@@ -553,6 +556,13 @@ async function bodyText(res: Response): Promise<string> {
   }
 }
 
+/** The hub itself answered with a sentence for the reader: a to-do write's refusal (it says what reached the Agent,
+ *  `delivered`) with its own error and a business code. Other coded 5xx bodies keep the generic line. */
+function hubWorded(e: ApiError): boolean {
+  return e.isJson && typeof e.body.error === "string" && e.body.error.trim() !== "" && !!e.code && e.code !== "internal"
+    && typeof e.body.delivered === "string";
+}
+
 export function errorText(e: unknown): string {
   if (e instanceof ApiError) {
     const business = businessFailureText(e);
@@ -564,7 +574,12 @@ export function errorText(e: unknown): string {
     if (e.status === 404 || e.code === "not_found" || /^not[ _]found$/i.test(e.message.trim())) {
       return t("lib-api.not_found", { detail });
     }
-    if (e.status === 502 || e.status === 503 || e.status === 504) return t("lib-api.hub_unavailable", { detail });
+    // The hub's own answer says why in the reader's language (an accept its Agent did not take, #17431): that, not
+    // "the service couldn't complete this request". The generic line is for what stands in front of the hub (an empty
+    // or non-JSON gateway page) and for an internal error, whose words are not for the reader.
+    if (e.status === 502 || e.status === 503 || e.status === 504) {
+      return hubWorded(e) ? e.message : t("lib-api.hub_unavailable", { detail });
+    }
     if (e.status >= 500 && e.status < 600) return t("lib-api.server_error", { detail });
     return e.message;
   }

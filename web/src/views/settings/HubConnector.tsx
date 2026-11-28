@@ -5,14 +5,16 @@
 // at a time (fields the hub asks for, GitHub's device code, or a QR code to scan), "Add to knowledge base" / "Add to Inbox", sign-out and delete. GitHub adds
 // where its token comes from (a computer's gh, or the device flow), the scopes it lacks, and its inbox options.
 // Messages (iMessage) adds "Hand to Persona" and deleting what the hub kept (iOS MessagesConnectorView, /api/v1/imessage…).
+import { currentAssistant, ownedAssistant, type ScopedAssistantClient } from "../../lib/scoped-assistant-api";
+import { useScopedAssistant } from "./integrations/useScopedAssistant";
 import { OwnerMark } from "./OwnerMark";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { errorText } from "../../lib/api";
 import { safeLink } from "../../lib/extension-auth";
-import { otherManager, ownedSub, pinManagerAt, sameManager, useChosenManager, useShownManager } from "../../lib/manager-choice";
+import { ownedSub, sameManager, useChosenManager, useShownManager } from "../../lib/manager-choice";
 import { isOpenBeside } from "./open-beside";
 import {
-  canSendStep, CI_MODES, deleteIMessageData, imessageAIFooter, imessageStatus, setIMessageAI, connectorBrand, connectorLogin, connectorLogout, connectorState, connectorSummary, connectorTone, deleteConnectorArchive,
+  canSendStep, CI_MODES, deleteIMessageData, imessageAIFooter, imessageStatus, setIMessageAI, connectorBrand, connectorLogin, connectorLogout, connectorOf, connectorState, connectorSummary, connectorTone, deleteConnectorArchive,
   deleteConnectorData, deletedLine, feedsFooter, fieldInput, githubAuth, githubInboxFooter, githubMachineLine, githubMachineWarns, githubOptions, larkcliOptions,
   githubScopeAdvice, isEnabled, isPolledStep, isSignedIn, isStarting, listConnectors, logoutMessage, mutableRepo, otherConnectors, setConnector, setGitHubAuth,
   signInFooter, signsInHere, stepView, storesData, switchFooter, switchLabel, undescribed,
@@ -57,11 +59,12 @@ function Mark({ id, size }: { id: string; size: number }) {
 
 /** `openBeside`: the connector open beside the list (Settings' two columns): its row is marked current, and every row
  *  puts its state under its name, so the narrow column shows the name whole. */
-export function ConnectorList({ onOpen, onLarkCli, openBeside }: { onOpen: (id: string) => void; onLarkCli?: (connector: HubConnector | null) => void; openBeside?: string | null }) {
+export function ConnectorList({ onOpen, onLarkCli, openBeside, manager }: { onOpen: (id: string) => void; onLarkCli?: (connector: HubConnector | null) => void; openBeside?: string | null; manager?: string }) {
   const [all, setAll] = useState<HubConnector[] | null>(null);
   const [error, setError] = useState("");
   const lark = useLarkOn();
-  const picked = useChosenManager();
+  const chosen = useChosenManager();
+  const picked = manager ?? chosen;
   useEffect(() => {
     listConnectors()
       .then((l) => {
@@ -73,13 +76,15 @@ export function ConnectorList({ onOpen, onLarkCli, openBeside }: { onOpen: (id: 
   // the current assistant's connectors only (each assistant has its own built-ins, docs/assistant/managers.md "The current
   // assistant"); a row opens that assistant's copy. With one assistant, the list as it is.
   const scope = useScope();
-  const list = useMemo(() => all && scoped(otherConnectors(all, lark), scope), [all, lark, scope]);
+  const own = useMemo(() => all && (manager ? all.filter((c) => sameManager(c.manager, manager)) : scoped(all, scope)), [all, manager, scope]);
+  const list = useMemo(() => own && otherConnectors(own, lark), [own, lark]);
   // the chat connector's command-line sign-in the Feishu bot's dialog offers is the current assistant's copy
   useEffect(() => {
-    if (all) onLarkCli?.(scoped(all, scope).find((c) => c.id === "larkcli") ?? null);
-  }, [all, scope, onLarkCli]);
+    if (own) onLarkCli?.(own.find((c) => c.id === "larkcli") ?? null);
+  }, [own, onLarkCli]);
   // an offline current assistant: the hub's merged list leaves it out, so an empty list says it is offline (as the inbox does)
-  const offline = useShownOffline();
+  const shownOffline = useShownOffline();
+  const offline = manager && shownOffline?.manager.id !== manager ? null : shownOffline;
   if (list?.length === 0) {
     return offline ? (
       <Group title={t("settings-hubconnector.more_title")}>
@@ -129,8 +134,15 @@ export function ConnectorList({ onOpen, onLarkCli, openBeside }: { onOpen: (id: 
 /** `manager`: whose connector (another manager's, opened from its extension's page, docs/assistant/managers.md "Clients"): the
  *  merged list's copy of that manager, and every request of the page names it while it is open; none: the current assistant's (Connectors fills it in). */
 /** `onBack`: none where the page's top bar has the way back (a phone). */
-export function ConnectorDetail({ id, manager, onBack, onChannel }: { id: string; manager?: string; onBack?: () => void; onChannel?: (id: string, manager?: string) => void }) {
-  useLayoutEffect(() => pinManagerAt(id === "imessage" ? [`/connectors/${encodeURIComponent(id)}`, "/imessage"] : [`/connectors/${encodeURIComponent(id)}`], otherManager(manager)), [id, manager]);
+type ConnectorDetailProps = { id: string; manager?: string; onBack?: () => void; onChannel?: (id: string, manager?: string) => void };
+
+export function ConnectorDetail(props: ConnectorDetailProps) {
+  const { id, manager } = props;
+  const { client } = useScopedAssistant(manager ? ownedAssistant(manager) : currentAssistant, "connector", id);
+  return <ConnectorResource key={client.key} {...props} client={client} />;
+}
+
+function ConnectorResource({ id, manager, onBack, onChannel, client }: ConnectorDetailProps & { client: ScopedAssistantClient }) {
   const [c, setC] = useState<HubConnector | null>(null);
   const [failure, setFailure] = useState("");
   const [loading, setLoading] = useState(true);
@@ -144,15 +156,15 @@ export function ConnectorDetail({ id, manager, onBack, onChannel }: { id: string
     if (!quietly) setLoading(true);
     r.pending++;
     try {
-      await r.request.run(listConnectors);
+      await r.request.run(() => listConnectors(false, client));
     } finally {
       r.pending--;
     }
-  }, []);
+  }, [client]);
   useEffect(() => {
     const request = latestRequest<HubConnector[]>(
       (list) => {
-        const found = list.find((x) => x.id === id && sameManager(x.manager, manager)) ?? null;
+        const found = connectorOf(list, id, client.managerId) ?? null;
         setC(found);
         setFailure(found ? "" : t("settings-hubconnector.not_on_hub"));
         setLoading(false);
@@ -169,7 +181,7 @@ export function ConnectorDetail({ id, manager, onBack, onChannel }: { id: string
       request.dispose();
       if (reads.current === r) reads.current = null;
     };
-  }, [id, manager, load]);
+  }, [id, client, load]);
 
   // Switched on, its program takes a moment to start and say it signs in: asked again every second (15 s at most),
   // a tick skipped while the last read hasn't answered.
@@ -221,10 +233,10 @@ export function ConnectorDetail({ id, manager, onBack, onChannel }: { id: string
       {c && id !== "imessage" && !signsInHere(c) && !undescribed(c) && (
         <p className="-mt-4 mb-6 px-1 text-[11.5px] leading-relaxed text-ink-3">{t("settings-hubconnector.hub_side_note")}</p>
       )}
-      {c && id === "imessage" && <IMessageSections />}
+      {c && id === "imessage" && <IMessageSections client={client} />}
 
-      {c && id === "github" && signsInHere(c) && <GitHubSections c={c} reload={reload} />}
-      {c && id !== "github" && (signsInHere(c) || undescribed(c)) && <SignInSections c={c} reload={reload} />}
+      {c && id === "github" && signsInHere(c) && <GitHubSections c={c} client={client} reload={reload} />}
+      {c && id !== "github" && (signsInHere(c) || undescribed(c)) && <SignInSections c={c} client={client} reload={reload} />}
 
       {c && c.status !== "ok" && !!c.guide?.length && (
         <Group title={t("settings-hubconnector.fix_title")}>
@@ -240,9 +252,9 @@ export function ConnectorDetail({ id, manager, onBack, onChannel }: { id: string
         </Group>
       )}
 
-      {c && id === "github" && githubOptions(c.options) && <GitHubInbox key={JSON.stringify(c.options)} options={githubOptions(c.options)!} onSaved={setC} />}
-      {c && id === "larkcli" && larkcliOptions(c.options) && <LarkCLITriage key={`t:${JSON.stringify(c.options)}`} options={larkcliOptions(c.options)!} onSaved={setC} />}
-      {c && id === "larkcli" && larkcliOptions(c.options) && <LarkCLIDocuments key={JSON.stringify(c.options)} options={larkcliOptions(c.options)!} onSaved={setC} />}
+      {c && id === "github" && githubOptions(c.options) && <GitHubInbox key={JSON.stringify(c.options)} options={githubOptions(c.options)!} onSaved={setC} client={client} />}
+      {c && id === "larkcli" && larkcliOptions(c.options) && <LarkCLITriage key={`t:${JSON.stringify(c.options)}`} options={larkcliOptions(c.options)!} onSaved={setC} client={client} />}
+      {c && id === "larkcli" && larkcliOptions(c.options) && <LarkCLIDocuments key={JSON.stringify(c.options)} options={larkcliOptions(c.options)!} onSaved={setC} client={client} />}
     </div>
   );
 }
@@ -259,7 +271,7 @@ function InfoRow({ k, v }: { k: string; v: string }) {
 // ── switch, feeds, sign-out and delete ───────────────────
 
 /** What a page's actions share: busy while one runs, the hub's errors as toasts. */
-export function useActions(id: string, reload: () => Promise<void>) {
+export function useActions(id: string, reload: () => Promise<void>, client?: ScopedAssistantClient) {
   const [busy, setBusy] = useState("");
   const run = async (what: string, fn: () => Promise<unknown>, done?: (r: unknown) => void) => {
     setBusy(what);
@@ -273,7 +285,7 @@ export function useActions(id: string, reload: () => Promise<void>) {
       setBusy("");
     }
   };
-  return { busy, run, id };
+  return { busy, run, id, client };
 }
 type Actions = ReturnType<typeof useActions>;
 
@@ -283,7 +295,7 @@ export function SwitchGroup({ c, a }: { c: HubConnector; a: Actions }) {
       <div className="flex items-center gap-3 px-4 py-2.5">
         <span className="min-w-0 flex-1 truncate text-[13px] text-ink">{switchLabel(c)}</span>
         {a.busy === "enabled" && <Spinner />}
-        <Switch on={isEnabled(c)} disabled={!!a.busy} label={switchLabel(c)} onChange={(on) => void a.run("enabled", () => setConnector(c.id, { enabled: on }))} />
+        <Switch on={isEnabled(c)} disabled={!!a.busy} label={switchLabel(c)} onChange={(on) => void a.run("enabled", () => setConnector(c.id, { enabled: on }, c.manager, a.client))} />
       </div>
     </Group>
   );
@@ -297,7 +309,7 @@ export function FeedsGroup({ c, a }: { c: HubConnector; a: Actions }) {
     <div className="flex items-center gap-3 px-4 py-2.5">
       <span className="min-w-0 flex-1 truncate text-[13px] text-ink">{title}</span>
       {a.busy === feed && <Spinner />}
-      <Switch on={on} disabled={!!a.busy} label={title} onChange={(v) => void a.run(feed, () => setConnector(c.id, { [feed]: v }))} />
+      <Switch on={on} disabled={!!a.busy} label={title} onChange={(v) => void a.run(feed, () => setConnector(c.id, { [feed]: v }, c.manager, a.client))} />
     </div>
   );
   return (
@@ -316,7 +328,7 @@ export function FeedsGroup({ c, a }: { c: HubConnector; a: Actions }) {
         action={t("settings-hubconnector.delete")}
         busy={a.busy === "deleteArchive"}
         onClose={() => setConfirm(false)}
-        onConfirm={() => void a.run("deleteArchive", () => deleteConnectorArchive(c.id), (r) => (setDeleted(deletedLine(r as object, false)), setConfirm(false)))}
+        onConfirm={() => void a.run("deleteArchive", () => deleteConnectorArchive(c.id, a.client), (r) => (setDeleted(deletedLine(r as object, false)), setConfirm(false)))}
       />
     </Group>
   );
@@ -324,40 +336,50 @@ export function FeedsGroup({ c, a }: { c: HubConnector; a: Actions }) {
 
 /**
  * An extension's page (Settings › Extensions › …) for the connectors it contributes: each one's "Add to Inbox" switch, the hub's own
- * (the same as on the connector's page), and the way to the connector's page for the rest (persona#3178). `manager`: whose
- * extension it is (each manager has its own connectors, docs/assistant/managers.md "Clients"); none: the default's.
+ * (the same as on the connector's page), and the way to the connector's page for the rest (persona#3178).
  */
-export function ExtensionConnectorInbox({ ids, manager, onOpen }: { ids: string[]; manager?: string; onOpen?: (id: string, manager?: string) => void }) {
+export function ExtensionConnectorInbox({ ids, client, onOpen, refreshKey = 0 }: {
+  ids: string[]; client: ScopedAssistantClient; onOpen?: (id: string, manager?: string) => void; refreshKey?: number;
+}) {
   const [list, setList] = useState<HubConnector[]>([]);
+  const sequence = useRef(0);
   const key = ids.join(",");
-  const load = useCallback(async () => {
+  const load = useCallback(async (fresh = false) => {
+    const read = ++sequence.current;
     try {
-      const all = await listConnectors();
-      // the merged list has each manager's copy: this extension's manager's
-      setList(key.split(",").flatMap((id) => all.find((c) => c.id === id && sameManager(c.manager, manager)) ?? []));
+      const all = await listConnectors(false, client);
+      if (sequence.current !== read) return;
+      setList(key.split(",").flatMap((id) => connectorOf(all, id, client.managerId) ?? []));
     } catch {
-      setList([]); // the connector page says what is wrong; this group just stays away
+      if (sequence.current === read && !fresh) setList([]); // the connector page says what is wrong; this group just stays away
     }
-  }, [key, manager]);
-  useEffect(() => void load(), [load]);
+  }, [key, client]);
+  useEffect(() => {
+    void load(refreshKey > 0);
+    return () => {
+      sequence.current++;
+    };
+  }, [load, refreshKey]);
   return (
     <>
-      {list.map((c) => (c.inbox === undefined ? null : <ExtensionConnectorGroup key={`${c.manager ?? ""}:${c.id}`} c={c} reload={load} onOpen={onOpen} />))}
+      {list.map((c) => (c.inbox === undefined ? null : <ExtensionConnectorGroup key={`${c.manager ?? ""}:${c.id}`} c={c} client={client} reload={() => load(true)} onOpen={onOpen} />))}
     </>
   );
 }
 
-export function ExtensionConnectorGroup({ c, reload, onOpen }: { c: HubConnector; reload: () => Promise<void>; onOpen?: (id: string, manager?: string) => void }) {
-  const a = useActions(c.id, reload);
+export function ExtensionConnectorGroup({ c, client, reload, onOpen }: {
+  c: HubConnector; client: ScopedAssistantClient; reload: () => Promise<void>; onOpen?: (id: string, manager?: string) => void;
+}) {
+  const a = useActions(c.id, reload, client);
   const label = t("settings-hubconnector.to_inbox");
   return (
     <Group title={t("settings-hubconnector.extension_title", { name: c.name })} footer={c.inbox ? t("settings-hubconnector.extension_inbox_on", { name: c.name }) : t("lib-connectors.feeds_inbox_off")}>
       <div className="flex items-center gap-3 px-4 py-2.5">
         <span className="min-w-0 flex-1 truncate text-[13px] text-ink">{label}</span>
         {a.busy === "inbox" && <Spinner />}
-        <Switch on={!!c.inbox} disabled={!!a.busy} label={label} onChange={(v) => void a.run("inbox", () => setConnector(c.id, { inbox: v }, c.manager))} />
+        <Switch on={!!c.inbox} disabled={!!a.busy} label={label} onChange={(v) => void a.run("inbox", () => setConnector(c.id, { inbox: v }, c.manager, a.client))} />
       </div>
-      {onOpen && <Row label={t("settings-hubconnector.extension_open")} hint={t("settings-hubconnector.extension_open_hint")} onClick={() => (otherManager(c.manager) ? onOpen(c.id, otherManager(c.manager)) : onOpen(c.id))} />}
+      {onOpen && <Row label={t("settings-hubconnector.extension_open")} hint={t("settings-hubconnector.extension_open_hint")} onClick={() => onOpen(c.id, client.managerId)} />}
     </Group>
   );
 }
@@ -387,7 +409,7 @@ export function DataGroup({ c, a, logout }: { c: HubConnector; a: Actions; logou
         action={t("settings-hubconnector.sign_out")}
         busy={a.busy === "logout"}
         onClose={() => setConfirm("")}
-        onConfirm={() => void a.run("logout", () => connectorLogout(c.id), () => setConfirm(""))}
+        onConfirm={() => void a.run("logout", () => connectorLogout(c.id, a.client), () => setConfirm(""))}
       />
       <Confirm
         open={confirm === "delete"}
@@ -396,7 +418,7 @@ export function DataGroup({ c, a, logout }: { c: HubConnector; a: Actions; logou
         action={t("settings-hubconnector.delete")}
         busy={a.busy === "delete"}
         onClose={() => setConfirm("")}
-        onConfirm={() => void a.run("delete", () => deleteConnectorData(c.id), (r) => (setDeleted(deletedLine(r as object)), setConfirm("")))}
+        onConfirm={() => void a.run("delete", () => deleteConnectorData(c.id, a.client), (r) => (setDeleted(deletedLine(r as object)), setConfirm("")))}
       />
     </Group>
   );
@@ -433,20 +455,20 @@ function Confirm({ open, title, message, action, busy, onClose, onConfirm }: {
 
 /** Messages' "Hand to Persona" switch and deleting what the hub kept (iOS MessagesConnectorView); a hub without the switch
  *  (no `ai` in GET /imessage, or no Mac chosen yet) shows only the read-only line. */
-export function IMessageSections() {
+export function IMessageSections({ client }: { client?: ScopedAssistantClient } = {}) {
   const [st, setSt] = useState<IMessageStatus | null>(null);
   const [busy, setBusy] = useState<"" | "ai" | "delete">("");
   const [confirm, setConfirm] = useState(false);
   const [deleted, setDeleted] = useState("");
   const [error, setError] = useState("");
   useEffect(() => {
-    imessageStatus().then(setSt, () => setSt(null));
-  }, []);
+    imessageStatus(client).then(setSt, () => setSt(null));
+  }, [client]);
 
   const setAI = async (on: boolean) => {
     setBusy("ai");
     try {
-      setSt(await setIMessageAI(on));
+      setSt(await setIMessageAI(on, client));
       setDeleted("");
       setError("");
     } catch (e) {
@@ -458,7 +480,7 @@ export function IMessageSections() {
   const remove = async () => {
     setBusy("delete");
     try {
-      setDeleted(deletedLine(await deleteIMessageData()));
+      setDeleted(deletedLine(await deleteIMessageData(client)));
       setError("");
       setConfirm(false);
     } catch (e) {
@@ -538,13 +560,13 @@ export function IMessageGroups({ ai, busy, deleted, error, confirm, onAI, onDele
 // ── signing in, a step at a time ─────────────────────────
 
 /** A connector the user signs in to here (Telegram, an extension's): switch, sign-in, feeds, sign-out and delete. */
-function SignInSections({ c, reload }: { c: HubConnector; reload: () => Promise<void> }) {
-  const a = useActions(c.id, reload);
+function SignInSections({ c, reload, client }: { c: HubConnector; reload: () => Promise<void>; client: ScopedAssistantClient }) {
+  const a = useActions(c.id, reload, client);
   return (
     <>
       <SwitchGroup c={c} a={a} />
       {isEnabled(c) && !isSignedIn(c) && (signsInHere(c) ? (
-        <SignInSteps c={c} reload={reload} footer={signInFooter(c)} />
+        <SignInSteps c={c} reload={reload} footer={signInFooter(c)} client={client} />
       ) : (
         // Just switched on: its program has not started yet (the page asks again every second).
         <Group><p className="px-4 py-3 text-[12.5px] text-ink-3">{t("settings-hubconnector.starting", { name: c.name })}</p></Group>
@@ -555,8 +577,9 @@ function SignInSections({ c, reload }: { c: HubConnector; reload: () => Promise<
   );
 }
 
-export function SignInSteps({ c, reload, footer, startLabel, startTone = "accent", bare, autoStart }: {
+export function SignInSteps({ c, reload, footer, startLabel, startTone = "accent", bare, autoStart, client }: {
   c: HubConnector;
+  client?: ScopedAssistantClient;
   reload: () => Promise<void>;
   footer?: string;
   startLabel?: string;
@@ -584,7 +607,7 @@ export function SignInSteps({ c, reload, footer, startLabel, startTone = "accent
   const send = useCallback(async (step: string, vals: Record<string, string>, quiet = false): Promise<boolean> => {
     if (!quiet) setBusy(true);
     try {
-      const p = await connectorLogin(c.id, step, vals);
+      const p = await connectorLogin(c.id, step, vals, client);
       if (!live.current) return false;
       if (p.done) {
         setPrompt(null);
@@ -604,7 +627,7 @@ export function SignInSteps({ c, reload, footer, startLabel, startTone = "accent
       if (!quiet && live.current) setBusy(false);
     }
     return false;
-  }, [c.id, c.name, reload]);
+  }, [c.id, c.name, client, reload]);
   const started = useRef(false);
   useEffect(() => {
     if (!autoStart || started.current) return;
@@ -738,22 +761,22 @@ export function SignInStep({ name, prompt, values, busy, isChannel, integrations
 
 // ── GitHub ───────────────────────────────────────────────
 
-export function GitHubSections({ c, reload, hideFeeds = false }: { c: HubConnector; reload: () => Promise<void>; hideFeeds?: boolean }) {
-  const a = useActions(c.id, reload);
+export function GitHubSections({ c, reload, hideFeeds = false, client }: { c: HubConnector; reload: () => Promise<void>; hideFeeds?: boolean; client?: ScopedAssistantClient }) {
+  const a = useActions(c.id, reload, client);
   const [auth, setAuth] = useState<GitHubAuth | null>(null);
   const [authError, setAuthError] = useState("");
   const [choosing, setChoosing] = useState<string | null>(null);
   const [signIn, setSignIn] = useState(0); // remounts the sign-in when the source changes
 
   const loadAuth = useCallback(() => {
-    githubAuth().then((x) => (setAuth(x), setAuthError("")), (e) => setAuthError(errorText(e)));
-  }, []);
+    githubAuth(client).then((x) => (setAuth(x), setAuthError("")), (e) => setAuthError(errorText(e)));
+  }, [client]);
   useEffect(loadAuth, [loadAuth]);
 
   const choose = async (machine: string | null) => {
     setChoosing(machine ?? "device");
     try {
-      setAuth(await setGitHubAuth(machine));
+      setAuth(await setGitHubAuth(machine, client));
       setSignIn((n) => n + 1);
       await reload();
     } catch (e) {
@@ -795,7 +818,7 @@ export function GitHubSections({ c, reload, hideFeeds = false }: { c: HubConnect
         </div>
       </Group>
       {auth?.source === "device" && isEnabled(c) && !isSignedIn(c) && (
-        <SignInSteps key={signIn} c={c} reload={async () => (await reload(), loadAuth())} footer={t("settings-hubconnector.device_flow_footer")} />
+        <SignInSteps key={signIn} c={c} client={client} reload={async () => (await reload(), loadAuth())} footer={t("settings-hubconnector.device_flow_footer")} />
       )}
       {auth && missing.length > 0 && isSignedIn(c) && (
         <Group title={t("settings-hubconnector.missing_scopes")}>
@@ -813,7 +836,7 @@ export function GitHubSections({ c, reload, hideFeeds = false }: { c: HubConnect
 }
 
 /** GitHub's "Inbox": which CI failures come in, and repositories that bring nothing in (PUT …/github/settings {options}). */
-export function GitHubInbox({ options, onSaved }: { options: GitHubInboxOptions; onSaved: (c: HubConnector) => void }) {
+export function GitHubInbox({ options, onSaved, client }: { client?: ScopedAssistantClient; options: GitHubInboxOptions; onSaved: (c: HubConnector) => void }) {
   const [o, setO] = useState(options);
   const [repo, setRepo] = useState("");
   const [error, setError] = useState("");
@@ -823,7 +846,7 @@ export function GitHubInbox({ options, onSaved }: { options: GitHubInboxOptions;
     setO(next);
     setSaving(true);
     try {
-      onSaved(await setConnector("github", { options: next }));
+      onSaved(await setConnector("github", { options: next }, undefined, client));
       setError("");
     } catch (e) {
       setO(before);
@@ -870,7 +893,7 @@ export function GitHubInbox({ options, onSaved }: { options: GitHubInboxOptions;
 
 /** lark-cli's watched documents (PUT …/larkcli/settings {options}, sent whole so the chat options stay): links and Wiki
  * spaces whose comments that mention you come in, and whether every comment on a document you own does. */
-export function LarkCLIDocuments({ options, onSaved }: { options: LarkCLIInboxOptions; onSaved: (c: HubConnector) => void }) {
+export function LarkCLIDocuments({ options, onSaved, client }: { client?: ScopedAssistantClient; options: LarkCLIInboxOptions; onSaved: (c: HubConnector) => void }) {
   const [o, setO] = useState(options);
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
@@ -879,7 +902,7 @@ export function LarkCLIDocuments({ options, onSaved }: { options: LarkCLIInboxOp
     setO(next);
     setSaving(true);
     try {
-      onSaved(await setConnector("larkcli", { options: next }));
+      onSaved(await setConnector("larkcli", { options: next }, undefined, client));
       setError("");
     } catch (e) {
       setO(before);
@@ -928,7 +951,7 @@ function LinkList({ label, placeholder, values, disabled, onChange }: { label: s
 }
 
 /** lark-cli's triage rules: what counts as Needs you for its items, in the user's words (sent with the other options). */
-export function LarkCLITriage({ options, onSaved }: { options: LarkCLIInboxOptions; onSaved: (c: HubConnector) => void }) {
+export function LarkCLITriage({ options, onSaved, client }: { client?: ScopedAssistantClient; options: LarkCLIInboxOptions; onSaved: (c: HubConnector) => void }) {
   const [text, setText] = useState(options.triage_rules);
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
@@ -936,7 +959,7 @@ export function LarkCLITriage({ options, onSaved }: { options: LarkCLIInboxOptio
   const save = async () => {
     setSaving(true);
     try {
-      onSaved(await setConnector("larkcli", { options: { ...options, triage_rules: text } }));
+      onSaved(await setConnector("larkcli", { options: { ...options, triage_rules: text } }, undefined, client));
       setError("");
     } catch (e) {
       setError(t("settings-hubconnector.save_failed", { error: errorText(e) }));
