@@ -22,6 +22,7 @@ type PreparedSave<Remote, Draft> = {
   send: () => Promise<Remote | void>;
   matches?: (remote: Remote) => boolean;
   acknowledge?: (draft: Draft, remote: Remote) => Draft | undefined;
+  conflictRemote?: (error: unknown, previous: Remote) => Remote | undefined;
 };
 
 type ResourceSave<Remote, Draft> = {
@@ -252,7 +253,15 @@ export class ResourceConfiguration<Remote extends { id: string }, Draft = never>
         const fresh = await this.read(seq).catch(() => undefined);
         if (fresh && prepared.matches(fresh)) return fresh;
       } else if (conflict(error)) {
-        await this.read(seq).catch(() => {});
+        const previous = this.state.remote;
+        const remote = previous && prepared.conflictRemote?.(error, previous);
+        if (remote) {
+          this.validate(remote);
+          this.accept(remote);
+        } else {
+          this.set({ unconfirmed: true });
+          await this.read(seq).catch(() => {});
+        }
       }
       throw error;
     }
