@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"slices"
 	"sync"
 
 	"github.com/nwverse/persona/server/internal/proto"
@@ -11,8 +12,12 @@ import (
 // the session again through the routes its scopes open. The hub sends it from what it is told anyway (the manager's
 // session list, its cards, a node's Stop hook): it starts no watch on the computer and reads no transcript.
 //
-// Whether the extensions are shown the session, and whose it is, are settled where the change is noted, in the
-// caller's own turn; the goroutine that sends reads only the backlog, never a computer's sessions.
+// Whether the extensions are shown the session, and whose it is, are checked twice. Where the change is noted, in the
+// caller's own turn, with the hub's own rules (extension_private.go). And again as it is sent, since a change may wait
+// behind a slow manager: an event waiting is withdrawn when its session leaves the list or becomes a space's
+// (agentChanges.rows) or its computer goes to another manager (machineHandedOver), and the one being sent is checked
+// against the list the apps got last and the computer's manager now (agentStillTold). The goroutine that sends reads
+// the backlog's own record of that list, never a computer's sessions, which the session list's writers hold.
 
 // eventAgentChanged is the topic (extension.EventTopics; it needs agents.read, extension.EventScopes).
 const eventAgentChanged = "agent.changed"
@@ -75,8 +80,8 @@ func agentSubagents(list []proto.Subagent) uint64 {
 // its ended or-ed. So it holds at most one event a session, however fast the session moves.
 type agentChanges struct {
 	mu sync.Mutex
-	// seen: machine → session → its state in the list the apps got last. A machine with no entry has had no list yet:
-	// its first one is where the hub starts from, and tells of nothing.
+	// seen: machine → session → its state, and where it runs, in the list the apps got last. A machine with no entry
+	// has had no list yet: its first one is where the hub starts from, and tells of nothing.
 	seen    map[string]map[string]agentSeen
 	pass    uint64 // the list being compared (rows)
 	pending map[agentKey]bool
@@ -87,12 +92,17 @@ type agentChanges struct {
 type agentSeen struct {
 	state agentState
 	pass  uint64
+	// space and cwd are the row's, what tells a space's conversation (spaceRow): kept so that an event waiting is
+	// checked against them as it is sent, without reading the computer's list.
+	space, cwd string
 }
 
 // rows compares machine's list, as the apps get it, with the one before and returns the sessions whose state changed
 // (ended: its status left working), a session new to the list among them. Never a space's conversation
-// (spaceSession, as sessionHiddenFromExtensions has it): its state is kept, and nothing is told of it. A session gone
-// from the list is forgotten and not told of: the hub can no longer say whether the extensions are shown it.
+// (spaceSession, as sessionHiddenFromExtensions has it): nothing is told of it, and one that leaves its space is told
+// of as a session new to the list, never as a turn that ended while it was hidden. A session gone
+// from the list is forgotten and not told of: the hub can no longer say whether the extensions are shown it. An event
+// still waiting for a session that is gone from the list, or is a space's now, is withdrawn.
 func (q *agentChanges) rows(machine string, list []proto.Session) (changed []agentChanged) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -109,7 +119,10 @@ func (q *agentChanges) rows(machine string, list []proto.Session) (changed []age
 		s := &list[i]
 		now := agentStateOf(s)
 		old, had := prev[s.SessionID]
-		prev[s.SessionID] = agentSeen{state: now, pass: q.pass}
+		if had && (old.space != s.Space || old.cwd != s.Cwd) && spaceRow(old.space, old.cwd) {
+			had = false // it was a space's conversation: out of the space, it is new to what the extensions are shown
+		}
+		prev[s.SessionID] = agentSeen{state: now, pass: q.pass, space: s.Space, cwd: s.Cwd}
 		if !known || had && old.state == now || spaceSession(s) {
 			continue
 		}
@@ -123,7 +136,47 @@ func (q *agentChanges) rows(machine string, list []proto.Session) (changed []age
 			}
 		}
 	}
+	if len(q.pending) > 0 {
+		q.withdrawLocked(func(k agentKey) bool {
+			if k.machine != machine {
+				return false
+			}
+			row, listed := prev[k.session]
+			return !listed || spaceRow(row.space, row.cwd)
+		})
+	}
 	return changed
+}
+
+// withdrawLocked takes the events waiting that gone names out of the backlog: they are not sent. q.mu is held.
+func (q *agentChanges) withdrawLocked(gone func(agentKey) bool) {
+	n := len(q.pending)
+	for k := range q.pending {
+		if gone(k) {
+			delete(q.pending, k)
+		}
+	}
+	if len(q.pending) != n {
+		q.order = slices.DeleteFunc(q.order, func(k agentKey) bool { _, waiting := q.pending[k]; return !waiting })
+	}
+}
+
+// handedOver withdraws the events of computer machine waiting for another manager's extensions than owner's: the
+// computer is owner's now, and its sessions are no longer theirs to hear of.
+func (q *agentChanges) handedOver(machine, owner string) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.withdrawLocked(func(k agentKey) bool { return k.machine == machine && k.owner != owner })
+}
+
+// shown says whether session sid of computer machine is in the list the apps got last and is not a space's
+// conversation there: what an event is checked against as it is sent. Stricter than sessionHiddenFromExtensions (a
+// row left out of the apps' list is not shown either), and read from the backlog's own record.
+func (q *agentChanges) shown(machine, sid string) bool {
+	q.mu.Lock()
+	row, listed := q.seen[machine][sid]
+	q.mu.Unlock()
+	return listed && !spaceRow(row.space, row.cwd)
 }
 
 // mark puts a change of k in the backlog, folded into the one waiting if there is one; start: nothing drains it yet,
@@ -148,8 +201,8 @@ func (q *agentChanges) mark(k agentKey, ended bool) (start bool) {
 }
 
 // drain sends the backlog, the session that changed first first, until it is empty. A change marked while one is
-// being sent is sent after it. It reads nothing of the hub but the backlog: whether the extensions are shown the
-// session, and whose it is, were settled when the change was marked.
+// being sent is sent after it. send is called with no lock held: it checks once more that the event is still its
+// receiver's to hear (sendAgentChanged) and may wait on the bus.
 func (q *agentChanges) drain(send func(k agentKey, ended bool)) {
 	for {
 		q.mu.Lock()
@@ -160,10 +213,12 @@ func (q *agentChanges) drain(send func(k agentKey, ended bool)) {
 		}
 		k := q.order[0]
 		q.order = q.order[1:]
-		ended := q.pending[k]
+		ended, waiting := q.pending[k]
 		delete(q.pending, k)
 		q.mu.Unlock()
-		send(k, ended)
+		if waiting {
+			send(k, ended)
+		}
 	}
 }
 
@@ -207,8 +262,18 @@ func (h *Hub) agentCardChanged(ix proto.Interaction) {
 	h.agentChanged(h.machineOwner(ix.MachineID), ix.MachineID, ix.SessionID, false)
 }
 
-// sendAgentChanged sends one event to the extensions of the manager the session's computer belonged to when it
-// changed, and only that manager's (emitToExtensions).
+// sendAgentChanged sends one event to the extensions of the manager it was noted for, and only that manager's
+// (emitToExtensions), unless it is no longer theirs to hear (agentStillTold): it may have waited.
 func (h *Hub) sendAgentChanged(k agentKey, ended bool) {
+	if !h.agentStillTold(k) {
+		return
+	}
 	h.emitToExtensions(k.owner, eventAgentChanged, agentChanged{MachineID: k.machine, SessionID: k.session, Ended: ended})
+}
+
+// agentStillTold checks an event as it is sent: its session is still one the extensions are shown (agentChanges.shown)
+// and its computer is still the manager's the event was noted for. Called by the sender with no lock held; each read
+// takes its own lock (the backlog's, the devices'), never a computer's or the session list's.
+func (h *Hub) agentStillTold(k agentKey) bool {
+	return h.agentChanges.shown(k.machine, k.session) && h.machineOwner(k.machine) == k.owner
 }

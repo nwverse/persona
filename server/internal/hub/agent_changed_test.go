@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"context"
 	"encoding/json"
 	"slices"
 	"strconv"
@@ -378,6 +379,134 @@ func TestAgentChangedGoesToTheSessionsManagerOnly(t *testing.T) {
 		t.Fatalf("B's extensions were sent %q", got)
 	}
 	earA.want(t, "A's extensions, of B's session")
+}
+
+// holdAgentChanges keeps the backlog from draining, as while a send to a slow manager is under way; the returned
+// func says what waits, in order.
+func holdAgentChanges(h *Hub) (waiting func() []agentKey) {
+	q := &h.agentChanges
+	q.mu.Lock()
+	q.running = true
+	q.mu.Unlock()
+	return func() []agentKey {
+		q.mu.Lock()
+		defer q.mu.Unlock()
+		if len(q.pending) != len(q.order) {
+			panic("the backlog's order and its entries differ")
+		}
+		return slices.Clone(q.order)
+	}
+}
+
+// An event that waited is not sent once its session is no longer one the extensions are shown: a session that
+// became a space's conversation, or left the list, while its event waited behind a slow manager. The event waiting
+// is withdrawn as the list changes, and the one already taken out to be sent is checked again before it goes.
+func TestAgentChangedWaitingIsNotSentOnceTheSessionIsHidden(t *testing.T) {
+	h, a, _ := pathsHub(t, quiet, quiet)
+	ear := agentEarOf(h, a)
+	idle := func(id string) proto.Session { return proto.Session{SessionID: id, Status: proto.StatusIdle} }
+	working := func(id string) proto.Session { return proto.Session{SessionID: id, Status: proto.StatusWorking} }
+	maSessions(h, idle("s3"), idle("s4"), idle("s5"))
+	ear.next(t)
+	owner := assistantwire.AssistantID
+	s3, s4, s5 := agentKey{owner, "ma", "s3"}, agentKey{owner, "ma", "s4"}, agentKey{owner, "ma", "s5"}
+
+	waiting := holdAgentChanges(h)
+	maSessions(h, working("s3"), working("s4"), working("s5"))
+	stopHook(h, "ma", "s3")
+	tellCard(t, h, a, proto.Interaction{ID: "ix_4", MachineID: "ma", SessionID: "s4", Cwd: "/work", Kind: proto.IxPermission})
+	if got := waiting(); !slices.Equal(got, []agentKey{s3, s4, s5}) {
+		t.Fatalf("waiting: %v", got)
+	}
+	// s3 becomes a space's conversation by its own Space, s4 by its directory, and s5 stays.
+	hidden3, hidden4 := working("s3"), working("s4")
+	hidden3.Space, hidden4.Cwd = "health", identity.HealthDir("/home/me")
+	maSessions(h, hidden3, hidden4, working("s5"))
+	if !h.sessionHiddenFromExtensions("ma", "s3") || !h.sessionHiddenFromExtensions("ma", "s4") {
+		t.Fatal("the sessions are not hidden")
+	}
+	if got := waiting(); !slices.Equal(got, []agentKey{s5}) {
+		t.Fatalf("the events of the sessions that became a space's still wait: %v", got)
+	}
+	// One taken out to be sent just before its session was hidden: checked as it is sent.
+	h.sendAgentChanged(s3, true)
+	h.sendAgentChanged(s4, false)
+	go h.agentChanges.drain(h.sendAgentChanged)
+	ear.want(t, "after two sessions became a space's", `{"machine_id":"ma","session_id":"s5"}`)
+
+	// The same for a session that leaves the list (deleted, archived) while its event waits.
+	waiting = holdAgentChanges(h)
+	maSessions(h, hidden3, hidden4, idle("s5"))
+	if got := waiting(); !slices.Equal(got, []agentKey{s5}) {
+		t.Fatalf("waiting: %v", got)
+	}
+	maSessions(h, hidden3, hidden4)
+	if got := waiting(); len(got) != 0 {
+		t.Fatalf("the event of a session gone from the list still waits: %v", got)
+	}
+	h.sendAgentChanged(s5, true)
+	h.sendAgentChanged(agentKey{owner, "ma", "never-listed"}, false)
+	h.sendAgentChanged(agentKey{owner, "never-a-computer", "s3"}, false)
+	go h.agentChanges.drain(h.sendAgentChanged)
+	ear.want(t, "after the session left the list")
+
+	// Out of the space again, it is a session new to what the extensions are shown, whatever happened in between:
+	// with the state it had there, and with a turn that ended there, it is told of once, and not as a turn's end.
+	maSessions(h, working("s3"), hidden4)
+	ear.want(t, "s3 out of the space, its state as it was there", s3Changed)
+	hidden3.Status = proto.StatusWorking
+	maSessions(h, hidden3, hidden4)
+	ear.want(t, "s3 in the space again")
+	maSessions(h, idle("s3"), hidden4)
+	ear.want(t, "s3 out of the space, its turn ended there", s3Changed)
+}
+
+// An event that waited is not sent to a manager whose computer it no longer is: the computer went to another manager
+// while the event waited. The event waiting is withdrawn as the computer is handed over, and the one already taken
+// out to be sent is checked again before it goes. What changes afterwards is the new manager's extensions' to hear.
+func TestAgentChangedWaitingIsNotSentToAFormerManager(t *testing.T) {
+	h, a, b := pathsHub(t, quiet, quiet)
+	earA, earB := agentEarOf(h, a), agentEarOf(h, b)
+	earA.next(t)
+	earB.next(t)
+	was := agentKey{a.id, "ma", "s3"}
+
+	waiting := holdAgentChanges(h)
+	maSessions(h, proto.Session{SessionID: "s3", Status: proto.StatusWorking})
+	h.takeFleetSessions(assistantwire.FleetSessions{MachineID: "mb", Sessions: []proto.Session{{MachineID: "mb", SessionID: "b1", Status: proto.StatusWorking}}})
+	if got := waiting(); !slices.Equal(got, []agentKey{was, {b.id, "mb", "b1"}}) {
+		t.Fatalf("waiting: %v", got)
+	}
+	if _, err := h.moveMachine(context.Background(), "ma", b.id); err != nil {
+		t.Fatal(err)
+	}
+	if h.machineOwner("ma") != b.id {
+		t.Fatal("the computer did not move")
+	}
+	for _, k := range waiting() {
+		if k.owner == a.id {
+			t.Fatalf("an event still waits for the manager the computer left: %v", waiting())
+		}
+	}
+	// One taken out to be sent just before the computer moved: checked as it is sent.
+	h.sendAgentChanged(was, true)
+	go h.agentChanges.drain(h.sendAgentChanged)
+	earA.want(t, "the former manager's extensions")
+	// B hears of its own b1, and of ma's s3 as its own from the hand-over on (the hub lists a computer handed over
+	// offline until its new manager reports it, so s3 left working), never the event noted for A.
+	if got := earB.next(t); !slices.Contains(got, `{"machine_id":"mb","session_id":"b1"}`) || slices.ContainsFunc(got, func(p string) bool {
+		return p != `{"machine_id":"mb","session_id":"b1"}` && p != s3Ended
+	}) {
+		t.Fatalf("the manager the computer went to was sent %q", got)
+	}
+
+	// From now on ma's sessions are B's extensions' to hear of, never A's.
+	h.takeFleetSessions(assistantwire.FleetSessions{MachineID: "ma", Sessions: []proto.Session{{MachineID: "ma", SessionID: "s3", Status: proto.StatusIdle, State: proto.StateUnread}}})
+	stopHook(h, "ma", "s3")
+	if got := earB.next(t); len(got) == 0 || slices.ContainsFunc(got, func(p string) bool { return !strings.Contains(p, `"machine_id":"ma","session_id":"s3"`) }) {
+		t.Fatalf("the manager the computer went to was sent %q", got)
+	}
+	earA.want(t, "the former manager's extensions, of what changed after the move")
 }
 
 // The backlog holds one event a session: changes of a session that is waiting to be sent are folded into the one

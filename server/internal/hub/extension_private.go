@@ -22,8 +22,11 @@ import (
 
 // spaceSession: s runs in a space, by its own Space or its directory (identity.InSpace counts a folder inside one,
 // which only hides more). The hub cannot see the manager's registry of spaces, so any space hides.
-func spaceSession(s *proto.Session) bool {
-	return s.Space != "" || identity.InSpace(s.Cwd)
+func spaceSession(s *proto.Session) bool { return spaceRow(s.Space, s.Cwd) }
+
+// spaceRow is spaceSession of a row's own Space and its directory.
+func spaceRow(space, cwd string) bool {
+	return space != "" || identity.InSpace(cwd)
 }
 
 // extensionToken: r carries an extension's token.
