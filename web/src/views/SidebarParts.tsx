@@ -18,6 +18,7 @@ import { toneOf } from "../lib/extension-ui";
 import { colorOf, hue, type UIColor } from "../lib/extension-ui-v6";
 import { BUILTIN_PAGE_COLORS, useSidebarIconMode } from "../lib/sidebar-icons";
 import { BADGE_TONE, navIcon, pageRoute } from "./extensions/ExtensionSlots";
+import { NavPageIcon } from "./extensions/NavPageIcon";
 import { href, inWorkView, navigate, parse, type Route } from "../lib/router";
 import { scoped, useScope, useScopedCounts } from "../lib/current-assistant";
 import { useOwnerNeeds, useTodoBoard } from "../lib/todo-owner-needs";
@@ -188,10 +189,32 @@ export function morePagesMenu(more: NavPage[], activeKey: string, onNavigate?: (
     onNavigate?.();
   };
   return [
-    ...more.map((p): MenuItem => ({ key: p.k, label: p.label, icon: p.icon, hint: p.badge !== undefined ? String(p.badge) : p.hint, checked: p.k === activeKey || undefined, onSelect: open(p.to) })),
+    ...more.map((p): MenuItem => ({
+      key: p.k,
+      label: p.label,
+      ...(p.iconUrl
+        ? {
+            lead: (
+              <NavPageIcon
+                icon={p.icon}
+                iconUrl={p.iconUrl}
+                size={14}
+                logoClassName="size-4 rounded-[4px]"
+                fallbackClassName="text-ink-3"
+                fallbackStyle={pageIconStyle(p.color, p.k === activeKey)}
+              />
+            ),
+          }
+        : { icon: p.icon }),
+      hint: p.badge !== undefined ? String(p.badge) : p.hint,
+      checked: p.k === activeKey || undefined,
+      onSelect: open(p.to),
+    })),
     { key: "-arrange", label: t("sidebar.arrange_pages"), icon: "gear", divider: true, onSelect: open({ name: "settings" }) },
   ];
 }
+
+export { NavPageIcon } from "./extensions/NavPageIcon";
 
 export { GroupCount, Section, SidebarGroup } from "./SidebarSection";
 
