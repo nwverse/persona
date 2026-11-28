@@ -116,7 +116,8 @@ internal data class TrayProgress(val id: String, val title: String, val todo: To
     val orphaned: persona.core.contracts.CoreText? = null,
     /** Open, waiting on nobody, and none of its agents works (unread or seen, #3576): the row says Stopped, not In progress,
      *  and draws only a counted bar. Back to In progress once one of them works again. */
-    val stopped: Boolean = false)
+    val stopped: Boolean = false,
+    val placementWait: String? = null)
 
 /** Prefer an explicit supervisor report, then the agent's counted plan; do not estimate progress from status. */
 internal fun trayProgress(todos: List<Todo>, plans: List<TaskPlan>, host: AssistantTaskHost,
@@ -129,6 +130,13 @@ internal fun trayProgress(todos: List<Todo>, plans: List<TaskPlan>, host: Assist
         task.todoId?.takeIf { id -> todosById[id]?.planId?.let { it == plan.id } != false }
             ?.let { it to "plan:${plan.id}:$index" }
     } }.toMap()
+    val placementWaits = plans.filter { it.state == "started" }.flatMap { plan ->
+        plan.tasks.mapNotNull { task ->
+            val todo = todosById[task.todoId] ?: return@mapNotNull null
+            val reason = task.placementWait ?: return@mapNotNull null
+            if (todo.isDone || todo.planId?.let { it != plan.id } == true) null else todo.id to reason
+        }
+    }.toMap()
     val ownTodos = todos.filter(own)
     val rows = ownTodos.map { todo ->
         val agents = host.tasks.agentsOf(todo, sessionsByKey)
@@ -149,7 +157,7 @@ internal fun trayProgress(todos: List<Todo>, plans: List<TaskPlan>, host: Assist
         val whyNotDone = todo.notDoneReason.takeUnless { done || cancelled || todo.ask != null || state == TaskState.Working || state == TaskState.NeedsYou }
         val blocked = !cancelled && (todo.ask != null || state in setOf(TaskState.NeedsYou, TaskState.Interrupted, TaskState.Failed) || todo.supervision?.state == "needs_user")
         TrayProgress(bound[todo.id] ?: "todo:${todo.id}", todo.title, todo = todo,
-            done = done, cancelled = cancelled, blocked = blocked,
+            done = done, cancelled = cancelled, blocked = blocked, placementWait = placementWaits[todo.id],
             stopped = !done && !cancelled && !blocked && (state == TaskState.Unread || state == TaskState.Followup),
             text = if (done || cancelled) completedText else todo.ask?.verdict ?: report?.takeIf { reportIsCurrent }?.rowText?.takeIf(String::isNotBlank) ?: plan?.current?.takeIf(String::isNotBlank)
                 ?: todo.startError?.takeIf(String::isNotBlank) ?: lead?.attentionReason?.takeIf(String::isNotBlank)
@@ -548,7 +556,7 @@ internal fun AssistantTrays(host: AssistantTaskHost, state: AssistantTrayState,
                                             val row = if (entry.hasAgentsElsewhere) projected.copy(blocked = false,
                                                 stopped = entry.status == TriageStatus.Unread || entry.status == TriageStatus.FollowUp)
                                             else projected
-                                            TrayProgressRow(row, activity = entry.activity, waiting = entry.waiting,
+                                            TrayProgressRow(row, activity = entry.activity, agentWaiting = entry.waiting,
                                                 working = entry.status == TriageStatus.Working, supervisorReview = entry.supervisorReview,
                                                 onClick = { openTask(host, entry.todo) })
                                         }
@@ -1027,8 +1035,9 @@ internal fun formatTrayScheduleTime(raw: String, locale: Locale, zone: ZoneId = 
 }
 
 @Composable
-private fun TrayProgressRow(row: TrayProgress, activity: BackgroundWork? = null, waiting: Boolean = false,
+private fun TrayProgressRow(row: TrayProgress, activity: BackgroundWork? = null, agentWaiting: Boolean = false,
     working: Boolean = false, supervisorReview: Boolean = false, onClick: () -> Unit) {
+    val waiting = agentWaiting || row.placementWait != null
     val live = !row.done && !row.cancelled
     val work = activity.takeIf { live }
     val detail = trayBackgroundLine(work) ?: row.text
@@ -1057,7 +1066,7 @@ private fun TrayProgressRow(row: TrayProgress, activity: BackgroundWork? = null,
             val orphaned = row.orphaned?.takeIf { work == null && !waiting }
             if (orphaned != null) Text(orphaned.text(), Modifier.testTag("assistant-orphaned-${row.id}"), style = PersonaTheme.type.caption,
                 color = palette.cautionText, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            else TrayBackgroundSubtitle(work, if (work != null) detail else if (waiting) row.text else text)
+            else TrayBackgroundSubtitle(work, if (work != null) detail else if (waiting) row.placementWait ?: row.text else text)
             row.pr?.let { reference ->
                 val number = trayPullRequestNumber(reference)
                 Text(if (number == null) reference else stringResource(R.string.chat_tray_pr_number, number),

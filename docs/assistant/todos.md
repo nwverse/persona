@@ -22,6 +22,8 @@ the existing active `todo`. The Web chat menu labels it Completed and opens the 
 Active task routing, supervision, counts and the existing quiet grace period still read only their original active
 links/quiet report. Unknown optional fields are ignored by older clients; native menus are not changed by this fix.
 
+A task that uses its working directory directly (#18034) is rejected before the plan is saved when the named computer, or the only reachable computer matching the placement constraints, confirms that the directory is missing. Capacity and connection failures can still wait for automatic placement. To wait for a particular offline computer, make it the only automatic placement candidate. Older nodes may return an unconfirmed directory result, which remains retryable for automatic placement. Use the existing managed scratch workspace when Persona should prepare a directory.
+
 ## Reuse hints in plan receipts
 
 The `task_plan` receipt can suggest an idle Agent in the chosen directory or worktree even after its previous to-do

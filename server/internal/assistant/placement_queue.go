@@ -315,7 +315,7 @@ func (s *Service) devicePassesPlacementHardConstraints(ctx context.Context, pt P
 		}
 	} else {
 		if strings.HasPrefix(pt.Cwd, "~") && d.Home == "" {
-			pl.hit(d.ID, "directory_missing", nil)
+			pl.hit(d.ID, "directory_unknown", nil)
 			return false, false
 		}
 		dir = proto.ExpandHome(pt.Cwd, d.Home)
@@ -489,9 +489,7 @@ func (s *Service) placementNoMatchReason(ctx context.Context, pl *placement) str
 	if len(parts) == 0 {
 		return i18n.T(lang, "assistant-tasks.placement_no_match")
 	}
-	return clip(oneLine(i18n.T(lang, "assistant-tasks.placement_no_match_detail", i18n.Args{
-		"details": strings.Join(parts, "; "),
-	})), placementMaxReasonRunes)
+	return clip(oneLine(strings.Join(parts, "; ")), placementMaxReasonRunes)
 }
 
 func placementDiagnosticLog(pl *placement) string {
@@ -553,6 +551,18 @@ func (s *Service) pendingPlacementQueueEntry(ctx context.Context, planID string,
 			Notified:   true,
 		},
 	}
+}
+
+// placementWaitReason is the latest persisted diagnosis, or the initial scheduling
+// message before the first placement attempt.
+func (s *Service) placementWaitReason(ctx context.Context, task *PlanTask) string {
+	if task == nil || task.Queue == nil || task.Queue.Key != pendingPlacementQueueKey {
+		return ""
+	}
+	if reason := task.queueReason(); reason != "" {
+		return reason
+	}
+	return i18n.T(s.lang(ctx), "assistant-tasks.placement_waiting")
 }
 
 func (s *Service) pendingPlacementPending(ctx context.Context, t Todo) bool {
@@ -950,7 +960,7 @@ func (s *Service) assignPendingPlacementWith(
 		}
 	} else {
 		if strings.HasPrefix(candidate.Cwd, "~") && m.Home == "" {
-			return nil, &placementHTTPError{status: http.StatusUnprocessableEntity, code: "directory_missing",
+			return nil, &placementHTTPError{status: http.StatusUnprocessableEntity, code: "directory_unknown",
 				err: fmt.Errorf("computer %q has not reported a home directory to expand %q", firstNonEmpty(m.Name, m.ID), candidate.Cwd)}
 		}
 		candidate.Cwd = proto.ExpandHome(candidate.Cwd, m.Home)
@@ -958,9 +968,13 @@ func (s *Service) assignPendingPlacementWith(
 			return nil, &placementHTTPError{status: http.StatusUnprocessableEntity, code: "agent_assistant_workspace",
 				err: i18n.Err("rpc-errors.agent_assistant_workspace")}
 		}
-		if candidate.Cwd != "" && !candidate.backendWorkspace() && !s.taskDirectoryExists(ctx, m.ID, candidate.Cwd) {
-			return nil, &placementHTTPError{status: http.StatusUnprocessableEntity, code: "directory_missing",
-				err: fmt.Errorf("directory %q does not exist on %s", candidate.Cwd, firstNonEmpty(m.Name, m.ID))}
+		if candidate.Cwd != "" && !candidate.backendWorkspace() {
+			if status := s.taskDirectoryStatus(ctx, m.ID, candidate.Cwd); status != "" {
+				return nil, &placementHTTPError{status: http.StatusUnprocessableEntity, code: status,
+					err: i18n.Err("assistant-tasks.placement_"+status, i18n.Args{
+						"directory": candidate.Cwd, "machine": firstNonEmpty(m.Name, m.ID),
+					})}
+			}
 		}
 	}
 
