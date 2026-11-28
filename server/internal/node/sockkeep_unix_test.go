@@ -176,7 +176,7 @@ func TestClosingAViewEndsItsAccept(t *testing.T) {
 	v := bindKept(t, path)
 	done := make(chan error, 1)
 	go func() { _, err := v.Accept(); done <- err }()
-	time.Sleep(50 * time.Millisecond)
+	waitAccepting(t, v)
 	v.Close()
 	select {
 	case err := <-done:
@@ -189,6 +189,19 @@ func TestClosingAViewEndsItsAccept(t *testing.T) {
 	if _, _, ok := keptView(path); !ok {
 		t.Fatal("closing a view closed the socket")
 	}
+}
+
+// waitAccepting waits until v is in the socket's Accept.
+func waitAccepting(t *testing.T, v net.Listener) {
+	t.Helper()
+	k := v.(*keptListenerView).k
+	waitFor(t, "a view accepting", func() bool {
+		if k.accept.TryLock() {
+			k.accept.Unlock()
+			return false
+		}
+		return true
+	})
 }
 
 // dupForExec duplicates f's descriptor as exec would hand it on (the old os.File must not own the new number).
@@ -380,7 +393,7 @@ func TestNodeAndStandbyShareTheKeptHookSocket(t *testing.T) {
 		t.Fatalf("the Node thinks its socket %s", why)
 	}
 	cancel()
-	time.Sleep(20 * time.Millisecond)
+	ln.Close()                                // as the ctx's goroutine does; something it accepts from now on is left for the next owner
 	c := sendLine(t, path, `{"kind":"ping"}`) // between the Node and standby
 	defer c.Close()
 	sb.want()
@@ -414,7 +427,7 @@ func TestFailedExecGivesTheKeptSocketsBack(t *testing.T) {
 	}
 	closed := make(chan error, 1)
 	go func() { _, err := v.Accept(); closed <- err }()
-	time.Sleep(50 * time.Millisecond)
+	waitAccepting(t, v)
 	v.Close()
 	select {
 	case <-closed:
