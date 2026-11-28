@@ -14,16 +14,23 @@ const state = vi.hoisted(() => ({
 
 vi.mock("../../../lib/store", async (original) => {
   const real = await original<typeof import("../../../lib/store")>();
+  const { useRef } = await import("react");
   return {
     ...real,
-    useStore: <T,>(select: (s: ReturnType<typeof real.getState>) => T): T =>
-      select({
+    useStore: <T,>(select: (s: ReturnType<typeof real.getState>) => T): T => {
+      // Register a real React hook slot so conditional useStore / feature-hook calls violate Rules of Hooks in tests.
+      useRef(null);
+      return select({
         ...real.getState(),
         features: state.features,
         todos: [],
         assistant: { manager: "assistant", machine_id: "", conversations: [], integrations_v2: true },
-      }),
-    useLarkOn: () => state.features.includes("lark"),
+      });
+    },
+    useLarkOn: () => {
+      useRef(null);
+      return state.features.includes("lark");
+    },
     onHubEvent: () => () => {},
   };
 });
@@ -471,5 +478,39 @@ describe("IntegrationsFlow secondary tabs, graph filters, explicit assistant sco
       const legacyRadios = [...host.querySelectorAll<HTMLButtonElement>('[role="radiogroup"] [role="radio"]')];
       expect(legacyRadios.map((r) => r.textContent?.trim())).toEqual(["List", "Relationships"]);
     });
+  });
+
+  it("re-renders cleanly when SourcesUI toggles listOnly on the same mounted instance", async () => {
+    vi.stubGlobal("fetch", async () => ok({}));
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      // Mount with listOnly=false: inner List | Relationships Segmented is rendered.
+      await render(<SourcesUI title="Inbox Sources" manager="work-assistant" listOnly={false} />);
+      await wait(() => {
+        const legacyRadios = [...host.querySelectorAll<HTMLButtonElement>('[role="radiogroup"] [role="radio"]')];
+        expect(legacyRadios.map((r) => r.textContent?.trim())).toEqual(["List", "Relationships"]);
+      });
+
+      // Toggle listOnly -> true on the same mounted instance: no Rules of Hooks error, inner Segmented hidden.
+      await render(<SourcesUI title="Inbox Sources" manager="work-assistant" listOnly />);
+      await wait(() => {
+        expect(host.querySelector('[data-mock-sources-list]')).not.toBeNull();
+        expect(host.querySelector('[role="radiogroup"]')).toBeNull();
+      });
+
+      // Toggle listOnly -> false on the same mounted instance: inner Segmented returns cleanly.
+      await render(<SourcesUI title="Inbox Sources" manager="work-assistant" listOnly={false} />);
+      await wait(() => {
+        const legacyRadios = [...host.querySelectorAll<HTMLButtonElement>('[role="radiogroup"] [role="radio"]')];
+        expect(legacyRadios.map((r) => r.textContent?.trim())).toEqual(["List", "Relationships"]);
+      });
+
+      const hookErrors = consoleError.mock.calls.filter((args) =>
+        args.some((arg) => typeof arg === "string" && /hook/i.test(arg)),
+      );
+      expect(hookErrors).toEqual([]);
+    } finally {
+      consoleError.mockRestore();
+    }
   });
 });

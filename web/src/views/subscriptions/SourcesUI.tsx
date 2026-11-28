@@ -60,7 +60,8 @@ function ScopedSourcesUI({
   const manager = client.managerId;
   const context = useMemo(() => ({ assistant: name }), [name]);
   // A page opened on one source or extension keeps to it: no switch there.
-  const offered = !listOnly && useInboxSourcesGraphShown() && !state;
+  const graphShown = useInboxSourcesGraphShown();
+  const offered = !listOnly && graphShown && !state;
   const [graph, setGraph] = useState(initialView === "graph");
   const [opened, setOpened] = useState<string | null>(null);
   const [depth, setDepth] = useState(1);
