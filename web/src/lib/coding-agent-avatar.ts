@@ -1,8 +1,10 @@
 // Contact-style identity and hosting-engine badge resolution for coding Agents (Web).
-// Pure data helpers: reusable from Agents list rows, session headers, and future mixed contact feeds.
+// Pure data helpers: reusable from Agents list rows, session headers, and future mixed contact feeds. Loaded with the
+// first avatar (ui/coding-agent-avatar-parts.tsx), not on every first screen (#18057).
 import { t } from "../i18n";
-import { agentId, agentLetter, agentName, isMarked, markId, sessionAgent, type MarkedAgent } from "./agent-kind";
+import { agentLetter, agentName, isMarked, markId, sessionAgent, type MarkedAgent } from "./agent-kind";
 import { paneHost } from "./agent-groups";
+import { codingAgentLetter } from "./coding-agent-letter";
 import { ENGINE_NAMES, engineName } from "./engine-names";
 import type { Machine, Session } from "./types";
 
@@ -72,8 +74,7 @@ export function resolveCodingAgentAvatar(s: CodingAgentAvatarSession): CodingAge
   if (marked && (rawAgent !== "paseo" || isMarked(markId(s.launcher, label)))) {
     return { mark: id, letter: agentLetter(explicit), label: explicit, model };
   }
-  const src = label?.trim() || (rawAgent && rawAgent !== "paseo" ? agentId(rawAgent) : "") || s.launcher?.trim() || model || explicit;
-  return { mark: null, letter: agentLetter(src), label: label?.trim() || explicit, model };
+  return codingAgentLetter(s);
 }
 
 export function resolveHostingEngine(
