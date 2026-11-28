@@ -131,6 +131,9 @@ Clients talking to older managers must fail closed for lifecycle actions whose c
 
 Offline managers retain their last-known information. Show the offline explanation and disable lifecycle writes and connection-dependent checks, not the entire page. Do not wipe or present an empty settings form as authoritative if settings could not be read. Retry uses the same manager-bound read operation.
 
+The Web catalog waits for the owning assistant's projection capability before choosing its read path. A confirmed
+older assistant uses legacy reads. A temporary outage uses the existing Settings alert and Retry for that assistant.
+
 ### Configuration revision
 
 `GET /api/v1/extensions/{id}/-/` pairs an editable extension's saved `config` with an opaque `revision`.
@@ -139,6 +142,9 @@ that read. The registry verifies the revision at commit. A mismatch returns HTTP
 and the latest `current: {config, revision}`. That response includes the configuration visible in the detail
 and excludes secret values. Older managers omit `revision`. Omitting `expected_revision` keeps the legacy save
 behavior, including entry-list preservation for clients that do not opt in to editing lists.
+
+The Web editor keeps its draft on a conflict, rebases it on the returned configuration and asks the user to
+review and save again. It refreshes the extension detail when the conflict response lacks the current configuration.
 
 The revision covers the registry's saved settings. For a versioned Volcengine update, the Assistant's separate
 meeting transcription choice is applied after the registry accepts the configuration. A choice-only save leaves
@@ -156,6 +162,9 @@ Send the item or default revision from the same Assistant as `expected_revision`
 before replacing the trust and grants. It returns the saved item on success. HTTP 409 with
 `code: "extension_trust_moved"` includes the latest item in `current`, with its revision. Omitting the
 expectation keeps the legacy unconditional replacement.
+
+The Web information-access card draws the current grants after a conflict and waits for a new choice. Each choice
+starts from the grants on screen, so a rejected change cannot restore a grant that another device revoked.
 
 ### Connected work summary
 
@@ -175,6 +184,11 @@ provider and channel filtering, deduplication, and the closed rows' order. Omitt
 view. Zero counts are omitted and an empty result still has a `bindings` array. Every summary advertises the
 independent list with `done_only_supported: true`. Older managers omit this capability and `target_status`.
 Their clients can keep using the `include_done` view and the legacy `target_done` indication.
+
+In Web Settings, **Show finished work** fetches the independent summary on supported managers and keeps the active
+rows and controls available during loading and retry. Finished work has its own first five visible rows so active
+work cannot exhaust their space. The existing expansion control reveals more rows in either part. Completed and
+cancelled use separate labels when the manager reports their status.
 
 ## Inventory before the web unification
 

@@ -150,6 +150,7 @@ func TestHerdrStartInTheProjectsWorkspace(t *testing.T) {
 		call("session.snapshot", nil),
 		call("tab.create", map[string]any{"workspace_id": "w1", "cwd": cwd, "label": "agent-2", "focus": false, "env": agentEnvParam}),
 		markTab("w1:p2", startID),
+		call("pane.process_info", map[string]any{"pane_id": "w1:p2"}),
 		call("pane.send_input", map[string]any{"pane_id": "w1:p2", "keys": []string{"Enter"},
 			"text": startCmd("claude", "--session-id "+startID+" --permission-mode plan --effort high", personaDir(home))}),
 		readVisible("w1:p2"), // the trust dialog, cursor on "No, exit"
@@ -201,6 +202,7 @@ func TestHerdrStartCreatesTheWorkspaceAndResumes(t *testing.T) {
 		call("workspace.create", map[string]any{"cwd": cwd, "label": "fresh", "focus": false, "env": agentEnvParam}),
 		call("tab.rename", map[string]any{"tab_id": "w7:t1", "label": "fix the build"}),
 		markTab("w7:p1", startID),
+		call("pane.process_info", map[string]any{"pane_id": "w7:p1"}),
 		call("pane.send_input", map[string]any{"pane_id": "w7:p1", "keys": []string{"Enter"},
 			"text": startCmd("work_claude", "--resume "+startID, personaDir(home))}),
 		readVisible("w7:p1"), agentGet("w7:p1"),
@@ -627,6 +629,7 @@ func TestHerdrStartIntoAGivenWorkspaceReturnsOnABlockedClaude(t *testing.T) {
 		call("session.snapshot", nil),
 		call("tab.create", map[string]any{"workspace_id": "w2", "cwd": home, "label": "a very long tab name that goes p", "focus": false, "env": agentEnvParam}),
 		markTab("w2:p5", startID),
+		call("pane.process_info", map[string]any{"pane_id": "w2:p5"}),
 		call("pane.send_input", map[string]any{"pane_id": "w2:p5", "keys": []string{"Enter"},
 			"text": inAgentEnv(personaDir(home), "HERDR_AGENT=claude /tmp/persona-test/personad launch work_gw --session-id "+startID+" --settings "+
 				shellQuote(settings[0])+
@@ -676,6 +679,7 @@ func TestHerdrStartNamesTheTabOnceItExists(t *testing.T) {
 		call("tab.create", map[string]any{"workspace_id": "w2", "cwd": home, "label": "agent-1", "focus": false, "env": agentEnvParam}),
 		markTab("w2:p6", startID),
 		call("tab.rename", map[string]any{"tab_id": "w2:t6", "label": "named early"}),
+		call("pane.process_info", map[string]any{"pane_id": "w2:p6"}),
 		call("pane.send_input", map[string]any{"pane_id": "w2:p6", "keys": []string{"Enter"},
 			"text": startCmd("claude", "--session-id "+startID, personaDir(home))}),
 		readVisible("w2:p6"), agentGet("w2:p6"),
@@ -1035,6 +1039,7 @@ func TestHerdrSendResumesAnOfflineSession(t *testing.T) {
 		call("workspace.create", map[string]any{"cwd": cwd, "label": "proj", "focus": false, "env": agentEnvParam}),
 		call("tab.rename", map[string]any{"tab_id": "w7:t1", "label": "agent-1"}),
 		markTab("w7:p1", sidA),
+		call("pane.process_info", map[string]any{"pane_id": "w7:p1"}),
 		call("pane.send_input", map[string]any{"pane_id": "w7:p1", "keys": []string{"Enter"},
 			"text": startCmd("claude", "--resume "+sidA, personaDir(home))}),
 		readVisible("w7:p1"), agentGet("w7:p1"),
