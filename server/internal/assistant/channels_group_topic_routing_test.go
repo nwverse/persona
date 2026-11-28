@@ -168,6 +168,7 @@ func TestChannelThreadModeAndIdleHoursAPIRoundTripAndValidation(t *testing.T) {
 
 func TestChannelRoutingGatedByIntegrationsV2AndLosslessRollback(t *testing.T) {
 	s, f, _ := threadsChannelService(t, true)
+	setIntegrationsV2(t, s, false)
 	ctx := context.Background()
 	clock := &fakeClock{now: time.Date(2026, 11, 24, 12, 0, 0, 0, time.UTC)}
 	s.setChannelTestClock(clock.Now)
