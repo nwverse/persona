@@ -1,44 +1,24 @@
-// Localized shortcut names and validation messages for the lazy palette, help and settings surfaces. The eager
-// dispatcher in shortcuts.ts keeps only ids, chords and flags, so these words load when one of those surfaces opens.
+// The settings' chord checks for the lazy Settings › Shortcuts page, with the localized names it shares with the palette
+// and help (lib/shortcut-labels.ts, re-exported here). The eager dispatcher in shortcuts.ts keeps only ids, chords and
+// flags, so these words load when one of those surfaces opens.
 import { t } from "../i18n";
+import { commandLabel, shortcutDef } from "./shortcut-labels";
 import {
   chordText,
   conflictOf,
   currentPlatform,
   DIGITS,
   formatChord,
-  LOCAL_SHORTCUTS as STRUCTURAL_LOCAL_SHORTCUTS,
   modName,
   parseChord,
   reservedWhy,
-  SHORTCUTS as STRUCTURAL_SHORTCUTS,
   type Bindings,
   type Check,
   type Chord,
-  type LabeledLocalShortcut,
-  type LabeledShortcutDef,
   type Platform,
-  type ShortcutScope,
 } from "./shortcuts";
 
-function commandLabel(id: string): string {
-  return id === "terminal-mode" ? t("terminal-full.cmd_terminal_mode") : t(`lib-shortcuts.cmd_${id.replaceAll("-", "_")}`);
-}
-
-export const SCOPE_LABEL: Record<ShortcutScope, string> = {
-  global: t("lib-shortcuts.scope_global"),
-  session: t("lib-shortcuts.scope_session"),
-  sidebar: t("lib-shortcuts.scope_sidebar"),
-};
-
-export const SHORTCUTS: readonly LabeledShortcutDef[] = STRUCTURAL_SHORTCUTS.map((def) => ({ ...def, label: commandLabel(def.id) }));
-export const shortcutDef = (id: string) => SHORTCUTS.find((s) => s.id === id);
-
-export const LOCAL_SHORTCUTS: readonly LabeledLocalShortcut[] = STRUCTURAL_LOCAL_SHORTCUTS.map((shortcut) => ({
-  ...shortcut,
-  label: t(`lib-shortcuts.local_${shortcut.id.replaceAll("-", "_")}`),
-  ...(shortcut.id === "terminal-find" ? { note: t("lib-shortcuts.local_terminal_find_note") } : {}),
-}));
+export { LOCAL_SHORTCUTS, SCOPE_LABEL, SHORTCUTS, shortcutDef } from "./shortcut-labels";
 
 /**
  * Whether `pressed` can be the chord of command `id`. `pressed` is what the user pressed (a Chord with `mod`); the
