@@ -29,13 +29,18 @@ final class PlanStartUITests: XCTestCase {
         return false
     }
 
-    @MainActor private func revealBelow(_ element: XCUIElement) -> Bool {
-        for _ in 0..<6 where !element.isHittable {
-            let from = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.75))
-            let to = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.55))
+    @MainActor private func reveal(_ element: XCUIElement) -> Bool {
+        for _ in 0..<16 {
+            let frame = element.frame
+            let y = frame.midY
+            if element.isHittable && y > app.frame.height * 0.25 && y < app.frame.height * 0.65 { return true }
+            let below = frame == .zero || y > app.frame.midY
+            let from = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: below ? 0.70 : 0.30))
+            let to = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: below ? 0.65 : 0.35))
             from.press(forDuration: 0.1, thenDragTo: to)
         }
-        return element.isHittable
+        let y = element.frame.midY
+        return element.isHittable && y > app.frame.height * 0.25 && y < app.frame.height * 0.65
     }
 
     @MainActor private func shot(_ name: String) {
@@ -86,20 +91,14 @@ final class PlanStartUITests: XCTestCase {
             XCTAssertTrue(startButton.waitForExistence(timeout: 20), "withholding trust must not withhold Start")
             if offered {
                 XCTAssertTrue(trust.waitForExistence(timeout: 10), "the server's uncovered task index was not offered")
-                XCTAssertTrue(revealBelow(trust), "the offered trust control never entered the viewport")
+                XCTAssertTrue(reveal(trust), "the offered trust control never entered the viewport")
             } else {
                 XCTAssertFalse(trust.waitForExistence(timeout: 2), "a hard gate still offered an ineffective trust rule")
             }
             if look == "dark" && size == "largest" && offered {
                 trust.tap() // select it before bringing Start into view; both need not fit at the largest text size
             }
-            XCTAssertTrue(revealBelow(startButton), "the plan's Start must be reachable before capture")
-            if size == "largest" {
-                let from = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.65))
-                let to = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.62))
-                from.press(forDuration: 0.1, thenDragTo: to) // keep the floating jump button away from the plan's actions
-                XCTAssertTrue(startButton.isHittable)
-            }
+            XCTAssertTrue(reveal(startButton), "the plan's Start must be reachable before capture")
             RunLoop.current.run(until: Date().addingTimeInterval(0.8)) // capture the settled scroll position, not an animation frame
             shot((offered ? "plan-start-offered-" : "plan-start-withheld-") + look + "-" + size)
 
