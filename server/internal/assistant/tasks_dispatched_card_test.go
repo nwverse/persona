@@ -161,12 +161,13 @@ func TestAutomaticReleaseUpdatesMatchingPendingCard(t *testing.T) {
 				}
 				return
 			}
-			items, _, err := s.feed(t.Context(), "conv1", time.Time{})
-			if err != nil {
-				t.Fatal(err)
+			feed := request(s, http.MethodGet, "/api/v1/assistant/conversations/conv1/feed", "")
+			var response struct{ Items []FeedItem }
+			if feed.Code != http.StatusOK || json.Unmarshal(feed.Body.Bytes(), &response) != nil {
+				t.Fatalf("read conversation feed: %d %s", feed.Code, feed.Body)
 			}
 			cards := 0
-			for _, item := range items {
+			for _, item := range response.Items {
 				if item.Kind != feedPlan {
 					continue
 				}

@@ -688,8 +688,10 @@ func (s *Service) presentPlanFeed(ctx context.Context, it FeedItem, current *Tas
 	}
 	if current != nil && current.Conversation == it.Conversation {
 		body.Plan = current
+	} else {
+		body.Plan = s.planWithSpace(ctx, body.Plan)
 	}
-	raw, err := json.Marshal(map[string]any{"plan": s.planWithSpace(ctx, body.Plan)})
+	raw, err := json.Marshal(body)
 	if err != nil {
 		return it
 	}
@@ -704,17 +706,12 @@ func (s *Service) feedItems(ctx context.Context, conversation string, since time
 	if err != nil {
 		return nil, err
 	}
-	s.presentFeedItems(ctx, items)
+	for i, item := range items {
+		items[i] = s.presentPlanFeed(ctx, readTaskNotice(item), nil)
+	}
 	s.settleCards(ctx, items)
 	s.fileCards(ctx, items)
 	return s.resolveInterruptions(ctx, conversation, items), nil
-}
-
-func (s *Service) presentFeedItems(ctx context.Context, items []FeedItem) {
-	plans := s.feedPlans(ctx, items)
-	for i, item := range items {
-		items[i] = s.presentPlanFeed(ctx, readTaskNotice(item), plans[item.Ref])
-	}
 }
 
 // rawFeed is feedItems as stored, with nothing worked out on reading.
@@ -1398,6 +1395,13 @@ func (s *Service) taskRoutes() {
 		}
 		for id, p := range plans {
 			plans[id] = s.planWithSpace(r.Context(), s.planWithSuggestion(r.Context(), p, s.requestLang(r)))
+		}
+		// Extension visibility checks both the stored snapshot and the current plan.
+		// Replace the embedded snapshot only once the item has passed that check.
+		for i, item := range items {
+			if item.Kind == feedPlan && plans[item.Ref] != nil {
+				items[i] = s.presentPlanFeed(r.Context(), item, plans[item.Ref])
+			}
 		}
 		if items == nil {
 			items = []FeedItem{}
