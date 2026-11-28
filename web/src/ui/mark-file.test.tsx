@@ -6,6 +6,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AgentMark } from "./AgentMark";
 import { BrandMark } from "./BrandMark";
+import { avatarParts, CodingAgentAvatar } from "./CodingAgentAvatar";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -49,6 +50,21 @@ describe("mark files", () => {
     expect(mark().dataset.agentMark).toBe("letter");
     expect(mark().style.width).toBe("18px");
     expect(mark().textContent).toBe("C");
+  });
+
+  it("draws an avatar's letter, and its engine badge's, when their files cannot load", async () => {
+    await avatarParts.load();
+    act(() => root.render(<CodingAgentAvatar session={{ agent: "claude", model: "claude-opus-5-5", host: "herdr" }} size={24} markSize={14} />));
+    const avatar = () => host.querySelector<HTMLElement>("[data-coding-agent-avatar]")!;
+    const badge = () => host.querySelector<HTMLElement>("[data-engine-badge]")!;
+    expect(avatar().dataset.codingAgentAvatar).toBe("claude");
+    expect(badge().querySelector("img")).not.toBeNull();
+    fail("claude.svg");
+    fail("herdr.svg");
+    expect(avatar().dataset.codingAgentAvatar).toBe("letter");
+    expect(avatar().style.width).toBe("24px");
+    expect(badge().querySelector("img")).toBeNull();
+    expect(badge().textContent).toBe("H");
   });
 
   it("draws a connector's mark, and the generic link icon in the same box when the file cannot load", () => {

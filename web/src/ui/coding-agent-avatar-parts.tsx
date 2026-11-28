@@ -3,6 +3,7 @@
 import type { HostingEngineBadgeInfo, KnownHostingEngine } from "../lib/coding-agent-avatar";
 import { AVATAR_RING, type CodingAgentAvatarRing } from "./CodingAgentAvatar";
 import { cx } from "./atoms";
+import { useMarkFailed } from "./mark-file";
 import orcaBadge from "./engines/orca.svg?no-inline";
 import herdrBadge from "./engines/herdr.svg?no-inline";
 import herdrCoreBadge from "./engines/herdr-core.svg?no-inline";
@@ -41,7 +42,9 @@ export function HostingEngineBadge({
   decorative?: boolean;
   className?: string;
 }) {
-  const src = engine.kind === "custom" ? undefined : BADGES[engine.kind];
+  // a badge whose file cannot load draws the engine's letter, as a custom engine's does (ui/mark-file.ts)
+  const file = engine.kind === "custom" ? undefined : BADGES[engine.kind];
+  const src = useMarkFailed(file) ? undefined : file;
   const a11y = decorative ? { "aria-hidden": true as const } : { role: "img" as const, "aria-label": engine.name, title: engine.name };
 
   return (

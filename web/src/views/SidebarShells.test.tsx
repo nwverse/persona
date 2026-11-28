@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../i18n";
 import { seedAgentsDisplay } from "../lib/agents-display";
 import { resetAgentListFilters } from "../lib/agent-list-filters";
@@ -141,6 +141,11 @@ async function mountSidebar(route: Parameters<typeof Sidebar>[0]["route"] = { na
   act(() => root.render(<Sidebar route={route} onSearch={() => {}} onNewAgent={() => {}} />));
   await flush();
 }
+
+// an Agent row's avatar draws its letter until its tables are in (ui/CodingAgentAvatar.tsx, #18057): in before the rows
+beforeAll(async () => {
+  await (await import("../ui/CodingAgentAvatar")).avatarParts.load();
+});
 
 describe("Sidebar unified active shell tabs", () => {
   it("surfaces active shell tabs inside their owning workspace group and aligns leading columns with Agent rows", async () => {

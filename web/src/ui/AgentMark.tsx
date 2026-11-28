@@ -53,6 +53,9 @@ const MARKS: Record<MarkedAgent, { src: string; template?: boolean; fit: number 
   copilot: { src: copilotMark, template: true, fit: 1 },
 };
 
+/** The file an agent's mark is drawn from (ui/mark-file.ts watches it load). */
+export const agentMarkFile = (id: MarkedAgent): string => MARKS[id].src;
+
 /**
  * `agent` is what the node reports ("" is Claude Code); `label` the runtime's own name for an agent the app does not
  * know, whose mark is drawn when it names an agent that has one (a Paseo provider named "Cursor", markId); `surface`

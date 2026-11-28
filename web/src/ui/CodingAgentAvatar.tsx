@@ -5,9 +5,10 @@ import type { Machine, StatusMarkState } from "../lib/types";
 import type { CodingAgentAvatarSession } from "../lib/coding-agent-avatar";
 import { codingAgentLetter } from "../lib/coding-agent-letter";
 import { onDemand } from "../lib/on-demand";
-import { AgentMark, RemoteSignal } from "./AgentMark";
+import { AgentMark, agentMarkFile, RemoteSignal } from "./AgentMark";
 import { StatusMark } from "./StatusMark";
 import { cx } from "./atoms";
+import { useMarkFailed } from "./mark-file";
 
 /** The vendor and engine tables and the engine badge (ui/coding-agent-avatar-parts.tsx): loaded with the first avatar.
  *  Until they are in, an avatar draws its letter, then its mark and badge (#18057). */
@@ -57,6 +58,8 @@ export function CodingAgentAvatar({
   const avatar = parts ? parts.resolveCodingAgentAvatar(session) : codingAgentLetter(session);
   const engine = parts && showEngineBadge ? parts.resolveHostingEngine(session, machine) : null;
   const label = parts ? parts.codingAgentAvatarLabel(avatar, engine) : avatar.label;
+  // a mark whose file cannot load draws the avatar's letter, as before the tables are in (ui/mark-file.ts)
+  const mark = useMarkFailed(avatar.mark ? agentMarkFile(avatar.mark) : undefined) ? null : avatar.mark;
   const inner = markSize ?? Math.max(12, Math.round(size * 0.56));
   const badge = Math.max(11, Math.min(20, Math.round(size * 0.42)));
   const stBox = size >= 36 ? 14 : 12;
@@ -66,7 +69,7 @@ export function CodingAgentAvatar({
   return (
     <span
       title={decorative ? undefined : label}
-      data-coding-agent-avatar={avatar.mark ?? "letter"}
+      data-coding-agent-avatar={mark ?? "letter"}
       data-hosting-engine={engine?.id}
       className={cx("relative inline-flex shrink-0 items-center justify-center select-none text-ink-3", className)}
       style={{ width: size, height: size }}
@@ -75,8 +78,8 @@ export function CodingAgentAvatar({
         {...a11y}
         className="flex size-full items-center justify-center overflow-hidden rounded-full bg-surface text-ink shadow-hairline ring-1 ring-line"
       >
-        {avatar.mark ? (
-          <AgentMark agent={avatar.mark} size={inner} decorative className="text-ink" />
+        {mark ? (
+          <AgentMark agent={mark} size={inner} decorative className="text-ink" />
         ) : (
           <span aria-hidden data-agent-mark="letter" className="font-semibold leading-none text-ink-2" style={{ fontSize: Math.max(9, Math.round(inner * 0.68)) }}>
             {avatar.letter}
