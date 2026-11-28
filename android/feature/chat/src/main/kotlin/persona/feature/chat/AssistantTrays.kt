@@ -91,7 +91,31 @@ internal enum class AssistantTray { NeedsYou, Running, Finished, HeldPushes }
 @Stable
 internal class AssistantTrayState {
     var expanded by mutableStateOf<AssistantTray?>(null)
+    internal var entryAutoOpenHandled by mutableStateOf(false)
     fun toggle(tray: AssistantTray) { expanded = tray.takeUnless { expanded == tray } }
+}
+
+/** Whether entering Main chat should auto-open the Needs you tray (#17100): off by default, once per entry. */
+internal fun shouldAutoOpenNeedsYou(
+    isMain: Boolean,
+    autoOpenEnabled: Boolean,
+    handled: Boolean,
+    expanded: AssistantTray?,
+    needsCount: Int,
+): Boolean = isMain && autoOpenEnabled && !handled && expanded == null && needsCount > 0
+
+@Composable
+private fun NeedsYouAutoOpenEffect(isMain: Boolean, state: AssistantTrayState, needsCount: Int) {
+    val autoOpen = LocalAppStyleStore.current?.needsYouAutoOpen?.collectAsStateWithLifecycle()?.value ?: false
+    val latestAutoOpen by rememberUpdatedState(autoOpen)
+    val latestNeedsCount by rememberUpdatedState(needsCount)
+    LaunchedEffect(isMain) {
+        if (!isMain || state.entryAutoOpenHandled) return@LaunchedEffect
+        if (shouldAutoOpenNeedsYou(true, latestAutoOpen, false, state.expanded, latestNeedsCount)) {
+            state.expanded = AssistantTray.NeedsYou
+        }
+        state.entryAutoOpenHandled = true
+    }
 }
 
 /** Only policy-valid one-shot approvals are eligible; drafts and field-bearing permissions never are. */
@@ -363,6 +387,7 @@ internal fun AssistantTrays(host: AssistantTaskHost, state: AssistantTrayState,
     }
     // Glass folds the shelved tasks into one line under In progress, as iOS (#4339 C18); Brief and Board keep the tray as it was.
     val shelvedLine = PersonaTheme.style == AppStyle.Glass
+    NeedsYouAutoOpenEffect(everyTodo, state, needsCount)
     // the tray closes once its last thing is handled; tapped while empty it still opens "All caught up"
     LaunchedEffect(needsCount) { if (needsCount == 0 && state.expanded == AssistantTray.NeedsYou) state.expanded = null }
     BackHandler(state.expanded != null) { state.expanded = null }

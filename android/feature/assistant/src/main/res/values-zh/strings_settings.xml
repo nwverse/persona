@@ -186,4 +186,17 @@
     <string name="assistant_settings_owner_approval_phrases_placeholder">每行一个精确短语</string>
     <string name="assistant_settings_owner_approval_phrases_caption">整条回复必须匹配一个短语。留空会关闭回复批准，普通允许和拒绝仍可使用。</string>
     <string name="assistant_settings_owner_approval_save_phrases">保存短语</string>
+    <string name="assistant_settings_auto_supervision_mode">自动督办消息</string>
+    <string name="assistant_settings_auto_supervision_mode_caption">控制 Persona 主动发送哪些任务跟进消息。选择「仅发送结果与待决定」将跳过任务执行期间的例行检查，但在任务完成、中止、失败或需要你决策时仍会跟进。你的任务、主动提问和审批均不受影响。修改仅对后续新事件生效。</string>
+    <string name="assistant_settings_auto_supervision_mode_all">全部（默认）</string>
+    <string name="assistant_settings_auto_supervision_mode_outcomes">仅发送结果与待决定</string>
+    <string name="assistant_settings_auto_supervision_mode_off">关闭</string>
+    <string name="assistant_settings_auto_supervision_mode_unconfirmed">助手未能确认自动督办消息设置，请重新加载后再试。</string>
+    <string name="assistant_settings_standing_memory">每个对话都带上的记忆</string>
+    <string name="assistant_settings_standing_memory_hint">Persona 在每个对话里带上多少记忆扩展的常驻记忆。</string>
+    <string name="assistant_settings_standing_memory_4kb">4 KB（默认）</string>
+    <string name="assistant_settings_standing_memory_8kb">8 KB</string>
+    <string name="assistant_settings_standing_memory_16kb">16 KB</string>
+    <string name="assistant_settings_standing_memory_footer">按记忆文字计算：4 KB 即 4096 字节，8 KB 即 8192 字节，16 KB 即 16384 字节，约合 1300、2700、5400 个汉字。超出时保留最重要的部分，其余不带。容量越大，每条消息占用越多。从下一条消息起生效。</string>
+    <string name="assistant_settings_standing_memory_unconfirmed">中枢未确认新的容量，请重新加载后再试。</string>
 </resources>
