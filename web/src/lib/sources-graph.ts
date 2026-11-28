@@ -147,8 +147,10 @@ export const COLUMNS_MIN = 168 + 140 + 272 + 172 + 3 * MIN_GAP;
  *  extension with the middle of its reads, the destinations spread down the side. The server's order already keeps
  *  links from crossing (docs/extensions/subscriptions.md "Pages"). */
 export function layoutColumns(g: SourcesGraph, width: number): GraphLayout {
-  const widths = [168, 140, 272, 172];
-  const gap = Math.max(MIN_GAP, Math.min(72, (width - widths.reduce((a, b) => a + b, 0)) / 3));
+  const compact = width < COLUMNS_MIN;
+  const widths = compact ? [156, 132, 248, 160] : [168, 140, 272, 172];
+  const minGap = compact ? 18 : MIN_GAP;
+  const gap = Math.max(minGap, Math.min(72, (width - widths.reduce((a, b) => a + b, 0)) / 3));
   const columns = [0, widths[0] + gap, widths[0] + widths[1] + 2 * gap, widths[0] + widths[1] + widths[2] + 3 * gap];
   const top: Record<string, number> = {};
   const readOf = new Map(g.reads.map((r) => [r.id, r]));

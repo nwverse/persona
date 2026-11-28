@@ -78,7 +78,7 @@ export function SourcesGraphView({ assistant, onOpen, onAsk, client, v2 = false 
       />
     ) : null;
 
-  const canvasInnerWidth = v2 ? Math.max(COLUMNS_MIN, width - 40) : Math.max(COLUMNS_MIN, width - 8);
+  const canvasInnerWidth = v2 ? Math.max(750, width - 32) : Math.max(COLUMNS_MIN, width - 8);
 
   return (
     <div ref={box} className="relative" data-sources-graph>
@@ -92,7 +92,7 @@ export function SourcesGraphView({ assistant, onOpen, onAsk, client, v2 = false 
         </div>
       ) : width < COLUMNS_MIN ? (
         <>
-          {v2 && <Legend picked={!!pick} compact />}
+          {v2 && <div className="mb-2.5"><Legend picked={!!pick} compact /></div>}
           <GraphFilterBar graph={graph} filter={filter} onChange={setFilter} v2={v2} />
           {shownGraph.sources.length === 0 ? (
             <EmptyFilterCard onReset={() => setFilter("all")} />
@@ -126,7 +126,7 @@ export function SourcesGraphView({ assistant, onOpen, onAsk, client, v2 = false 
             /* an inset, so the rings of the nodes at the edges aren't cut by the scroller */
             <div
               data-sources-graph-canvas
-              className={cx(v2 && "rounded-card bg-surface p-4 shadow-card")}
+              className={cx(v2 && "rounded-card bg-surface p-3 shadow-card")}
             >
               <div className="overflow-x-auto p-1">
                 <Columns graph={shownGraph} width={canvasInnerWidth} pick={pick} onPick={toggle} />
