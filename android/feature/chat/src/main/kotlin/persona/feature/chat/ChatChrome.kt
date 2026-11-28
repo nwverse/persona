@@ -32,6 +32,7 @@ import persona.core.domain.sort.childRollup
 import persona.core.domain.sort.canAttach
 import persona.core.domain.sort.canClose
 import persona.core.domain.sort.canInterrupt
+import persona.core.domain.sort.isBackgroundOnly
 import persona.core.domain.sort.canRename
 import persona.core.domain.sort.canTerminal
 import persona.core.domain.sort.closeConfirmation
@@ -303,9 +304,11 @@ internal fun ChatHeader(
             ))
         }
         if (linkTitle != null) add(JAction(linkTitle) { dialog = "connection" })
-        add(JAction(stringResource(R.string.chat_chrome_interrupt), enabled = canAct && session?.status in listOf("working", "blocked") && session?.canInterrupt != false) {
-            state.run(session!!, ChatAction.Interrupt)
-        })
+        if (showChatInterruptAction(session)) {
+            add(JAction(stringResource(R.string.chat_chrome_interrupt), enabled = canAct && session?.status in listOf("working", "blocked") && session?.canInterrupt != false) {
+                state.run(session!!, ChatAction.Interrupt)
+            })
+        }
         add(JAction(stringResource(R.string.chat_chrome_rename), PhIcons.NotePencil, enabled = canRename) {
             title = session!!.title; tabName = session.slotName.orEmpty(); dialog = "rename"
         })
@@ -562,3 +565,6 @@ internal fun workedSince(agent: AgentSession?, turnStart: java.time.Instant?): j
 /** Whole minutes from [since] to [now], null under one minute or without a start. */
 internal fun workedMinutes(since: java.time.Instant?, now: java.time.Instant): Long? =
     since?.let { java.time.Duration.between(it, now).toMinutes() }?.takeIf { it >= 1 }
+
+/** Background-only sessions have no foreground turn to interrupt (aligned with Web #17647 / #17656). */
+internal fun showChatInterruptAction(session: Session?): Boolean = session?.isBackgroundOnly() != true
