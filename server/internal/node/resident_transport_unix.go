@@ -188,11 +188,19 @@ func (f *ResidentFiles) handoverEnv(env []string) []string {
 }
 
 func (f *ResidentFiles) Exec(path string, args, env []string) error {
-	clean := f.handoverEnv(env)
 	// Nothing in this process accepts on the kept sockets any more: what arrives waits in their backlogs for the
-	// next image (an exec that fails gives them back).
+	// next image (an exec that fails gives them back). First, before any Fd below: Fd puts the socket (every copy of
+	// it) in blocking mode, and an Accept still waiting on it then would never see its deadline (osproc/accept_darwin.go).
 	release := quiesceKept()
-	defer release()
+	defer func() {
+		for _, s := range f.sockets { // only reached when the exec failed: the views accept again, non-blocking
+			if s != nil {
+				_ = syscall.SetNonblock(int(s.Fd()), true)
+			}
+		}
+		release()
+	}()
+	clean := f.handoverEnv(env)
 	// No other child may inherit the listener or lock between clearing close-on-exec and exec.
 	syscall.ForkLock.RLock()
 	defer syscall.ForkLock.RUnlock()

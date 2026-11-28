@@ -391,3 +391,43 @@ func TestNodeAndStandbyShareTheKeptHookSocket(t *testing.T) {
 		t.Fatalf("hook queued between owners got %q, %v", line, err)
 	}
 }
+
+// An exec that fails gives the sockets back: views accept again, and their Accept still ends at its deadline (the
+// handover's Fd calls left the sockets non-blocking again).
+func TestFailedExecGivesTheKeptSocketsBack(t *testing.T) {
+	shortHome(t)
+	isolateKept(t, true)
+	transport, err := OpenResidentTransport()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer transport.Close()
+	path := nodeclient.SocketPath()
+	v := bindKept(t, path)
+	files, err := transport.PrepareExec(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer files.Close()
+	if err := files.Exec(filepath.Join(t.TempDir(), "missing"), []string{"missing"}, nil); err == nil {
+		t.Fatal("exec of a missing file succeeded")
+	}
+	closed := make(chan error, 1)
+	go func() { _, err := v.Accept(); closed <- err }()
+	time.Sleep(50 * time.Millisecond)
+	v.Close()
+	select {
+	case <-closed:
+	case <-time.After(3 * keptPoll):
+		t.Fatal("an Accept after the failed exec never looked at its deadline (blocking socket)")
+	}
+	next, _, ok := keptView(path)
+	if !ok {
+		t.Fatal("the socket was lost with the failed exec")
+	}
+	c := sendLine(t, path, "after")
+	defer c.Close()
+	if got := acceptLine(t, next); got != "after\n" {
+		t.Fatalf("read %q", got)
+	}
+}
