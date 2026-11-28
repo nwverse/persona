@@ -5,11 +5,6 @@ import { itemHeaders } from "./manager-choice";
 
 export type UITone = "neutral" | "positive" | "caution" | "danger";
 
-export const TONES: readonly string[] = ["neutral", "positive", "caution", "danger"];
-
-/** A tone the web knows, else neutral. */
-export const toneOf = (t?: string): UITone => (t && TONES.includes(t) ? (t as UITone) : "neutral");
-
 /** Where an extension draws (GET /api/v1/extensions/-/ui, and an extension detail's `ui`). */
 export interface UIPlace {
   extension: string;

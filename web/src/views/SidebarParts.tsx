@@ -14,7 +14,7 @@ import { handoffFrom, sidebarPageOf } from "../lib/handoff";
 import { arrangeSections, useSidebarPrefs } from "../lib/sidebar-pages";
 import { useStartPageCheck } from "../lib/start-page";
 import { useExtensionSlot } from "../lib/extension-slots";
-import { toneOf } from "../lib/extension-ui-slots";
+import { toneOf } from "../lib/extension-ui-presentation";
 import { colorOf, hue, type UIColor } from "../lib/extension-ui-colors";
 import { BUILTIN_PAGE_COLORS, useSidebarIconMode } from "../lib/sidebar-icons";
 import { BADGE_TONE, navIcon, pageRoute } from "./extensions/ExtensionSlots";
