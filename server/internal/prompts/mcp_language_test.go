@@ -24,9 +24,8 @@ func TestMCPLegacyBytes(t *testing.T) {
 	if err := json.Unmarshal(raw, &expected); err != nil {
 		t.Fatal(err)
 	}
-	// Unified-ledger tools, origin-scoped withdrawal, health_strength (#14713), file_transfer, a2a_read (#13831), page (Dashboards, #15017) and
-	// model_profile_capture (#15288) and bot_group_reply (#16096) were introduced after the frozen legacy inventory.
-	newTools := []string{"decision_record", "decisions_query", "space_state_update", "lark_image", "ask_user_withdraw", "conversations_switch", "health_strength", "file_transfer", "a2a_read", "page", "model_profile_capture", "model_probe", "launcher_import", "external_sources_read", "external_sources_write", "bot_group_reply", "todo_split", "todo_merge"}
+	// These tools were introduced after the legacy inventory was frozen.
+	newTools := []string{"decision_record", "decisions_query", "space_state_update", "lark_image", "ask_user_withdraw", "conversations_switch", "health_strength", "file_transfer", "a2a_read", "page", "model_profile_capture", "model_profile_deactivate", "model_profile_clear", "model_probe", "launcher_import", "external_sources_read", "external_sources_write", "bot_group_reply", "todo_split", "todo_merge", "browser_fetch_download", "mail_move", "orca_bot_list", "orca_bot_read", "orca_bot_send", "agent_modes"}
 	for _, name := range newTools {
 		if _, exists := expected[name]; exists {
 			t.Fatalf("%s is not a legacy tool", name)
@@ -40,7 +39,7 @@ func TestMCPLegacyBytes(t *testing.T) {
 			tool := Tool(name, lang)
 			digest := sha256.Sum256([]byte(tool.Description + "\x00" + string(tool.InputSchema)))
 			if got := hex.EncodeToString(digest[:]); got != want {
-				t.Errorf("%s/%s: legacy bytes changed", name, lang)
+				t.Errorf("%s/%s: legacy digest = %s, want %s", name, lang, got, want)
 			}
 		}
 	}

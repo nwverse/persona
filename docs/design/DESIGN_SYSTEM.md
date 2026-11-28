@@ -346,7 +346,7 @@ The built-in Mochi face on Android uses `Tokens.Mochi.DarkOffline` for the body 
 | `Theme.Motion.recordingLevelFrame` | a 1/30 s clock | the live recording's level meter only (`RecordingLevelMeter`); fixed-height bars scaled vertically, one still frame with Reduce Motion or Low Power Mode. Reason: the level changes many times a second, and a 30 fps clock read inside the meter redraws only the meter (#4240) |
 | Built-in Mochi motion | `personaFrameInterval` (15 fps requested) | On iOS and visionOS, thinking, working and needs-you retain static SwiftUI pieces in `PersonaFaceMotion` and animate only transforms and opacities in the render server. Keyframes come from the shared drawing's actual motion functions, use wall-clock phase and do not restart for equivalent updates. `VisibleWork` remains the visibility owner; ineligible, Reduce Motion, Low Power Mode and held cases use `PersonaFace(moving: false)`, and idle keeps its separate infrequent blink. Mac, widgets and the Live Activity keep their existing renderers |
 
-The composer and attach panel own about 20 more one-off tokens (Telegram-derived; the attach panel itself is a system sheet since #4312). Web: 150 ms state, 220 ms glide, 300 ms collapse, `--ease-out-strong` and `--ease-spring` (used by `.seg-thumb`, switches, menus, and dialogs), plus `.card-interactive` grounded hover tonal lift in dark mode, whisper hairline sharpening, and press compression (`150 ms`); the reply bar (#5314, cindy's) stays 250 ms after the pointer leaves and fades over 250 ms (`REPLY_BAR_LINGER_MS`, `REPLY_BAR_FADE_MS` in `web/src/ui/motion.ts`). Web sidebar group folds use `--sidebar-fold-open` / `--sidebar-fold-close` (250 / 200 ms) and `--sidebar-fold-open-ease` / `--sidebar-fold-close-ease`, shared by the clipped, fully visible content and its chevron. `spec/tokens/motion.json` carries this shared set (state, layout, expand, reveal, conceal, drawer, springBack, keyboard, the needs-you breath, and the composer's send swap and press, `composerSwap` and `composerPress`: its curve, durations, scales and blur, section 3.1), checked against `Theme.Motion` by `scripts/assets/test_gen_tokens.py`. Android Glass moves with the `state` and `layout` springs (`IosSpring` in `PersonaTheme.kt`: damping ratio `1 - bounce`, stiffness `(2π / duration)²`) and swaps and presses the composer's send as iOS does (`ComposerActionSlot`, `SendButton(pressScales)`); Brief and Board keep their tweens for those style-local springs (DS-11). Every shared entry in `spec/tokens/motion.json` is on generated `Tokens.Motion`. `SharedMotion` exposes the shared call-site specs `expand`, `reveal`, `conceal`, `drawer`, `springBack` and `keyboard` (via `IosMassSpring`); `state` / `layout` live on Glass's `PersonaMotion` / `IosSpring` (Brief and Board keep style tweens); composer send uses `ComposerMotion` / `Tokens.Motion.Composer*`; Needs You breath uses `Tokens.Motion.NeedsYouBreath`. Chat unfolding and the closeout card fold use `reveal` (`CloseoutCard.swift:48`, #9897). Literal `tween` / `spring` / default `AnimatedVisibility` / `Crossfade` counts are ratcheted per file by `scripts/app/android_motion_baseline.py`. Android page stacks share `rememberPageTransitions()` (`PageTransitions.kt`). Glass push and a tapped pop run 350 ms on cubic-bezier(0.28, 1.02, 0.48, 0.96); the page behind travels round(0.3 × width), a black dim of 0.10 × coverage darkens it, and the front card's shadow is black at opacity 0.04, radius 12, offset (0, −3), only while that transition runs. A predictive pop uses the same 350 ms and travel with a linear ease, so the gesture tracks the finger. Those values were measured on the iPhone simulator (Xcode 27.2): a CADisplayLink read the navigation coordinator's 0.35 s transition, `_UIParallaxTransitionCardView`'s shadow and `_UIParallaxDimmingView`, and the cubic was fit to presentation-layer x at the vsync marks. The procedure, including which private views were read, is in `docs/android/android-design.md` (Design system). Brief and Board keep the previous opaque trailing-edge push/pop (300/260 ms, quarter-width parallax, RTL mirrored), their predictive pop uses that same easing, and all three are instant when system animations are off. Beside the sidebar column that page slot is clipped to its inset, so the slide stays in the detail column (`SplitNavigation.swift:140-143`). An upright overlaid Agents list replaces its detail instantly and only the list slides away with Glass's `layout` spring (Brief/Board keep their tweens), copying `SplitNavigation.swift:125-208`. A swiped message springs back with `springBack` in every style (`swipeToReply`, `MessageMenu.swift:470`).
+The composer and attach panel own about 20 more one-off tokens (Telegram-derived; the attach panel itself is a system sheet since #4312). Web: 150 ms state, 220 ms glide, 300 ms collapse, `--ease-out-strong` and `--ease-spring` (used by `.seg-thumb`, switches, menus, and dialogs), plus `.card-interactive` grounded hover tonal lift in dark mode, whisper hairline sharpening, and press compression (`150 ms`); the reply bar (#5314, cindy's) stays 250 ms after the pointer leaves and fades over 250 ms (`REPLY_BAR_LINGER_MS`, `REPLY_BAR_FADE_MS` in `web/src/ui/motion.ts`). Web sidebar group folds use `--sidebar-fold-open` / `--sidebar-fold-close` (250 / 200 ms) and `--sidebar-fold-open-ease` / `--sidebar-fold-close-ease`, shared by the clipped, fully visible content and its chevron. Wide-screen sidebar expand/collapse transitions (`web/src/lib/sidebar-transition.ts`, `280 ms` expand / `240 ms` collapse on `cubic-bezier(0.22, 1, 0.36, 1)`) cross-morph locked-width full/rail layers in lockstep with the column width and macOS G2 contour while remaining instant under Reduce Motion and disabled during drag resizing. `spec/tokens/motion.json` carries this shared set (state, layout, expand, reveal, conceal, drawer, springBack, keyboard, the needs-you breath, and the composer's send swap and press, `composerSwap` and `composerPress`: its curve, durations, scales and blur, section 3.1), checked against `Theme.Motion` by `scripts/assets/test_gen_tokens.py`. Android Glass moves with the `state` and `layout` springs (`IosSpring` in `PersonaTheme.kt`: damping ratio `1 - bounce`, stiffness `(2π / duration)²`) and swaps and presses the composer's send as iOS does (`ComposerActionSlot`, `SendButton(pressScales)`); Brief and Board keep their tweens for those style-local springs (DS-11). Every shared entry in `spec/tokens/motion.json` is on generated `Tokens.Motion`. `SharedMotion` exposes the shared call-site specs `expand`, `reveal`, `conceal`, `drawer`, `springBack` and `keyboard` (via `IosMassSpring`); `state` / `layout` live on Glass's `PersonaMotion` / `IosSpring` (Brief and Board keep style tweens); composer send uses `ComposerMotion` / `Tokens.Motion.Composer*`; Needs You breath uses `Tokens.Motion.NeedsYouBreath`. Chat unfolding and the closeout card fold use `reveal` (`CloseoutCard.swift:48`, #9897). Literal `tween` / `spring` / default `AnimatedVisibility` / `Crossfade` counts are ratcheted per file by `scripts/app/android_motion_baseline.py`. Android page stacks share `rememberPageTransitions()` (`PageTransitions.kt`). Glass push and a tapped pop run 350 ms on cubic-bezier(0.28, 1.02, 0.48, 0.96); the page behind travels round(0.3 × width), a black dim of 0.10 × coverage darkens it, and the front card's shadow is black at opacity 0.04, radius 12, offset (0, −3), only while that transition runs. A predictive pop uses the same 350 ms and travel with a linear ease, so the gesture tracks the finger. Those values were measured on the iPhone simulator (Xcode 27.2): a CADisplayLink read the navigation coordinator's 0.35 s transition, `_UIParallaxTransitionCardView`'s shadow and `_UIParallaxDimmingView`, and the cubic was fit to presentation-layer x at the vsync marks. The procedure, including which private views were read, is in `docs/android/android-design.md` (Design system). Brief and Board keep the previous opaque trailing-edge push/pop (300/260 ms, quarter-width parallax, RTL mirrored), their predictive pop uses that same easing, and all three are instant when system animations are off. Beside the sidebar column that page slot is clipped to its inset, so the slide stays in the detail column (`SplitNavigation.swift:140-143`). An upright overlaid Agents list replaces its detail instantly and only the list slides away with Glass's `layout` spring (Brief/Board keep their tweens), copying `SplitNavigation.swift:125-208`. A swiped message springs back with `springBack` in every style (`swipeToReply`, `MessageMenu.swift:470`).
 
 Agents and Inbox rows move only for the tap that changed them (#9600), the same `withAnimation` the iPhone, the open iPhone Duo and iPad already use. On Glass that is the state spring (`Tokens.Motion.State`, `Theme.Motion.standard`) for a section fold (`ChatsView.swift:1168`, a tab at `:2080`), a quiet space (`:2595`, `:3114`, `:3214`, `:3237`), Show all and idle rows (`:3010`, `:3048`, `:3074`), Codex subtasks (`:3289`), Collapse All and Expand All (`AgentsMenus.swift:125`, `:128`), the computer chip (`ChatsView.swift:1646`), pin, unpin, mute and a failed save put back (`PinsStore.swift:131`, `:139`, `:163`), and for Inbox a group's fold (`InboxView.swift:458`), Done's fold (`:1029`), a section fold (`:1127`, `:1130`), bulk Mark as Done (`:634`), Clean up all (`:703`), Clear all (`:1143`), the filter chips (`:1263`, `:1294`) and Clear Filters (`:768`). Changing how Agents are grouped uses the layout spring (`AgentsMenus.swift:405`, `Tokens.Motion.Layout`). Brief and Board use their existing tweens for both. The spec is null unless that tap is in flight. It stays on the rows whose place that tap changed, for the spring (state 250 ms, layout 300 ms): clearing it early draws those rows at their end on the next frame. A row the tap did not move, and a row that arrives afterwards, has no spec, so it jumps. Only a row that was on screen the frame before the tap moves; one that comes back, or that was off screen, fades in where it lands. A group title that is not stuck to the top moves with the rows (`InboxView.swift:456`); the one clamped there stays (`:827`). Inbox keeps an inline title (`InboxView.swift:152-153`); ending a selection inserts no title and does not shift the list (`:632`). Android's large title just appears. The shift it gives every row is not animated; only a row whose order the tap changed springs. The Agents page is throttled to 300 ms. A tap waits for the emission that carries that tap, and a page built before it is ignored. A single swipe (`InboxView.swift:1202`), a section switch (`:1292`), the chat list, the sidebar rows and the search swap are not animated, on either platform. Jump to scrolls (`:924`, `:1099`). `PersonaTheme.reduceMotion`, including the system's animations turned off, makes every one of these instant. iOS passes `nil` under Reduce Motion only for the grouping picker; the other listed `withAnimation(Theme.Motion.standard)` calls do not read it.
 
@@ -974,9 +974,11 @@ existing overview list style.
 - **A switch that mirrors another device** (#4741, the Recordings page's Today, `RecordingDayTodaySection`): the All-Day Recording switch is a `SettingsSwitchRow` whose value is the Apple Watch's reported state (on while it records or is paused, `RecordingDayWatchState.isOn`; off when it is off or stopped by itself, from low battery or storage, a failed write, an audio reset or the app ending, though a stopped day still continues with a tap on the watch and its line says "Stopped — tap Continue on your Apple Watch"), never the tap alone. Flipping it sends the watch a command. Until the watch's state answers it, for at most 2 minutes, the switch holds the asked value and its line says the command is on its way ("Tap Start on your Apple Watch to begin", "Stopping on your Apple Watch…"); after that the switch shows the watch's state again and the line says "Your Apple Watch hasn't answered. Open Persona on it." for 10 more minutes (`RecordingDayStatus.line`, `RecordingDaySwitch`). The line under the title always says where the action happens ("Paused — tap Continue on your Apple Watch"). Turning it on before the user agreed opens the consent sheet (3.6) instead, and the start goes once they agree. Why: the phone can't open the watch's microphone; a switch that flipped on the tap would claim a recording that hasn't started.
 - **Recap pages reuse the minutes' layout** (#4741, a recorded day's page, `RecordingDayView`): a compact header, then the recap drawn as a meeting's minutes are (`RecordingMinutesSections`, `docs/apple/recording.md` "Minutes"), then one last section: a **Transcript** link to the day's transcript on its own page (`RecordingDayTranscriptView`, by the hour), with the actions under it (**Erase Last 10 Minutes** on today's day while it is open, **Delete Recording**). A meeting's page instead shows its transcript inline, in a section of its own above its actions. The recap: summary with Copy and Share; the timeline as sections named for the time of day (Morning, Afternoon, Evening) with a meeting entry marked by `Theme.Icon.meetingMark` and its name; points and suggested to-dos as the minutes' items (a mark, the words, `RecordingMinutes.byline`, a time chip: `Chip` `.tint(Theme.accent)`, compact, with a 44 pt hit area, opening the transcript at that line and lighting it for 2 s). Before it exists the section says what it waits for, "Writing the recap…" with a spinner, or the failure with Retry, as minutes do. Suggested to-dos are read-only here, with a footer saying they are confirmed on the web.
 - Web rows: 32 px desktop, 44 px touch. Android rows: min 56 dp.
-- Web sidebar hierarchy (#7609): peer section titles such as **Persona chats** and **Agents** start at the same inset. **Agents → Bots** uses the existing personal-Agent directory and conversation components for explicitly registered bot endpoints; its title and navigation say **Bots**, not a runtime or provider engine. The Agents page's Bots control uses the existing quiet button, and bot rows retain the shared session row, unread, pin, draft, outbox and composer behavior. No provider-specific composer or message store is introduced. Peer section titles also stand evenly apart (#10637): each top-level heading's title row is one box, the `sidebar-heading` utility (`--sidebar-heading`, 2.5), with the controls beside its title centred in it and never setting its height, so Pages with only a count, Persona chats with New chat and Agents with its counts, fold all, Filter, ⋯ and + are equally tall, folded or not (`Section`'s `top`; the Agents list's title row, complete and paged). A group's heading inside a list keeps its own row. In a nested list, use the shared `sidebar-indent` utility (`--sidebar-indent`, 12 px) once at each parent boundary. In Persona chats, **Pinned**, **Recent**, and **All Persona chats** sit one step in. Conversation rows and Show more sit another step in under their subgroup. The same unit indents children in the sidebar's nested trees. Indent the content wrapper so the right edge stays available for counts and menus. A fold is a button with a chevron and `aria-expanded`. A destination uses a link with `aria-current` when selected. Keep help beside the control in an InfoTip when the scope or count needs explanation.
+- Web sidebar hierarchy (#7609): peer section titles such as **Persona chats** and **Agents** start at the same inset. **Agents → Bots** uses the existing personal-Agent directory and conversation components for explicitly registered bot endpoints; its title and navigation say **Bots**, not a runtime or provider engine. The Agents page's Bots control uses the existing quiet button, and bot rows retain the shared session row, unread, pin, draft, outbox and composer behavior. No provider-specific composer or message store is introduced. Peer section titles also stand evenly apart (#10637): each top-level heading's title row is one box, the `sidebar-heading` utility (`--sidebar-heading`, 2.5), with the controls beside its title centred in it and never setting its height, so Pages with only a count, Persona chats with New chat and Agents with its counts, fold all, Filter, ⋯ and + are equally tall, folded or not (`Section`'s `top`; the Agents list's title row, complete and paged). A group's heading inside a list keeps its own row. In a nested list, use the shared `sidebar-indent` utility (`--sidebar-indent`, 12 px) once at each parent boundary. In Persona chats, **Pinned**, **Recent**, and **All Persona chats** sit one step in. Conversation rows and Show more sit another step in under their subgroup. A conversation row there keeps its chat icon at rest and draws its state in that icon's slot: the working arc, or a reply nobody has opened (Unread's glowing dot with the unread title weight, Just finished's plain dot), opened away at once; folded, **Persona chats** and **Recent** count the Unread chats they hide with the Agents list's folded tally, spoken as chats (#13425). The same unit indents children in the sidebar's nested trees. Indent the content wrapper so the right edge stays available for counts and menus. A fold is a button with a chevron and `aria-expanded`. A destination uses a link with `aria-current` when selected. Keep help beside the control in an InfoTip when the scope or count needs explanation.
 - Web sidebar groups share visible disclosure chevrons and sticky, interactive headings in every grouping (to-do, computer, repository, project and state). Nested group headings stack below their parents and the measured Persona row; the next sibling replaces the current heading as it scrolls past. The Agents title, grouping segments and quick filters form one sticky toolbar below Persona (at the viewport top on the phone Agents page). One chevron button (`GroupFoldButton`, drawn by `FoldAllButton` in `web/src/ui/FoldAllButton.tsx`) is the list's only Collapse all / Expand all; the list menu does not repeat them, and the keyboard shortcut stays (#6447). Its icon shows the next action like its label: corners pointing in (`foldToggle`) for Collapse all, pointing out (`unfoldToggle`) for Expand all, so a folded list's button reads as "open". It acts on the list under the controls only: the Agents title, grouping segments, quick filters, search and Filter never fold with it. Its action follows what is on screen, so a click always changes something (`agentsFoldAction`): Collapse all while any visible group is open folds every group to its heading, and Expand all when they are all folded opens them; with the list folded under the Agents title (the title's own click), Expand all opens the list and every group in it. The chat-list view, and a list with no groups at all (a grouping still loading, nothing listed), have no headings to fold to, so the button is not shown: folding a flat list's rows would leave a blank under the search that reads as an empty list, and a flat list gets no invented heading (below). A first fix folded the whole block there, taking the controls with it; the owner rejected it. Its spoken label names the next action, and the same words show in a tooltip under it on hover after 300 ms and on keyboard focus (a dark tooltip in the `--tooltip-*` colors, no native `title`), with no second line explaining them: the owner found Collapse all / Expand all needs none. Why: before #6447 it acted on the groups alone, so in the chat-list view and under a folded block a click only flipped its own label. The toolbar stays above the section headings on an opaque theme background, with no fog over the first heading. A heading pinned over its group's rows, the innermost one only, draws the Persona row's divider under it (a 1 px `--line` hairline at the same inset), and no heading does at rest: a row half under a pinned heading on the same background, with no edge, read as text run into it (audit item 51 of the 2026-11-14 web usability audit). A hairline, not a fade, for the same reason the toolbar has no fog. Individual folds remain independently reversible; flat conversation lists have no invented group headings.
 - A grouping's top level is one kind of row (#6458): in the web's **By to-do** that is the to-do's row (chevron, mark, title, count, state word, each in the same place), and the groups beside the to-dos (Not on a to-do, Recent (not running)) are rows of that kind, never a heading of another look. Where an Agent came from is its row's source mark (Terminal, Lark, Desktop app), not a group of its own: the Agents opened by hand in a terminal are in Not on a to-do (#6591). A group's state is the most urgent of its sessions', after its count, as a to-do's is; a to-do's word is the one its own page uses (5.6). No grouping nests a location (repository, folder) under a grouping that is not by location. What a group holds, when its name does not say, is an ⓘ beside its title (3.8 "Info tips") and the group's empty state, never a line always shown under it. Rows that fold groups select no text (`select-none`): a drag over them painted the grey `::selection` behind each line.
+- **A location grouping on several computers** (#13522; the web's paged By project, as iOS's By Project has had it since #2108): when the list has Agents on more than one computer (the whole list's, so a quick filter moves no level), each computer is a group around its places, in the hub's computer order, its places a level in (`sidebar-indent`). The computer's heading is the complete list's By machine heading in the list's own tokens: a green dot online or a grey one, the name the rest of the app gives the computer, **Offline** or **Not connected yet** beside one that is away (which starts folded), then its needs-you count and its count, the sums of its places'. Its sessions in no place are its own last group, not one group of every computer's. A place under its computer's heading names no computer, and its Agent rows leave the computer out. Two of one computer's places with the same name (ignoring case) each add their parent folder after the name, in the heading's regular weight (`app · ~/Desktop`), as desktop coding-agent apps tell same-named folders apart; nothing is added where the folder is not known. With one computer the places stay the top level.
+- **A place heading's +** (#13523, web By project): a heading that stands for a folder on one computer may end with the section's **+** (`SectionAdd`, its label naming the place: "New agent in app · ~/Desktop") that opens the one New agent sheet there, never a second start flow. It is revealed as the heading's ⋯ is (on hover with a pointer and on keyboard focus, always on a touch screen), and the heading's numbers step aside for it instead of being covered (a touch screen keeps its room). No **+** where there is nowhere to start: a group of sessions in no place, a computer that is away, a place whose folder is not known.
 - A long list of records on a detail page (a to-do's Decisions, web and iOS, #6447): the first five show, with **Show all N** under them and **Show the first 5** to go back. The header carries the fold-all button with the Agents title row's meaning (the web's chevron icon, corners in to collapse and out to expand, and its name as the tooltip; iOS's Collapse All / Expand All symbols, `Theme.Icon.collapseAll` / `expandAll`): Collapse all while any record is shown folds the list away, Expand all shows it whole. The header's count is unchanged by what is shown. Nothing is stored: each to-do opens at the first five, and recording or revising one shows the whole list so the new one is in view. No button while the list is empty.
 - **A direction's page** (#11516, iOS and iPad, `apple/Persona/Views/Assistant/DirectionPage.swift`; while the hub lists `direction_sessions` and the app holds the default manager's tree): everything that belongs to one long-running matter the owner follows from one chat, for anyone who pinned one (a trip as much as a codebase). Its title is the direction's name; no ids, paths or model names (section 5). Two sections, each drawn only when it has rows. **In Progress**: the held tree's to-dos and their Agents, drawn with the sidebar's own rows (`DirectionTaskRow`, `DirectionAgentRow`), those needing you first, following the tree live; its header ends with the sidebar row's words (`DirectionCountsLine`, so "N need you" is the same number in both places). A to-do opens what the sidebar's to-do row opens, an Agent its session. **Added Here**: the sessions placed in it, from the single read (`GET /api/v1/assistant/directions/{id}`), what needs you first, then what works, then the rest, newest added first within each (the hub gives them by computer and session id; the app orders them once per read), each marked by who placed it (**Added by you** / **Opened from this chat**) and saying where it stands, the first five then **Show All N**, with Collapse All / Expand All in its header (the long-list rule above); each opens its session and has Move To… in its long press. A row's standing sits beside its title alone while the title keeps half the width or all it needs, the title cut on its one line, so a long title never wraps the row; a word that would leave the title less goes under it (`BesideOrUnder`, 6.2), so a word wider than half the row sits beside a short title and under a long one. Who placed it is a line of its own across the row, never cut to the title's width. The title is the session's own where the app holds its row, else the one it was filed with. Where a session stands: its own state word (`offline` is Not Running), **Offline** for a computer that is not connected (never Not Running), **Not known yet** while the computer has not given its list, the day it was added for one its computer does not list (never "Archived": archived, quiet and gone can't be told apart), **Computer removed**, and nothing for a value the app does not know. The page reads on open, on reconnect, after a move made on this device (also while a chat is pushed over it) and when the direction leaves or comes back to the held tree (unpinned or pinned again while open), never on another tree push; its reads are its own, not a view's task's, so a pushed chat does not cut one off, and only an answer newer than the last one taken is drawn; a cancelled read reads again, and four cancelled in a row count as a failed read. Its title is inline, as the other pushed pages'. While it can't read, the name and In Progress still come from the tree, rows read earlier in this run say **Offline · <time>**, rows never read say **Couldn't read** with **Retry** (so does 503 `direction_unavailable`), `sessions_unavailable` says the added sessions couldn't be read, and 404 `direction_not_found` says the page is no longer available: none of these is ever drawn as empty or as "no tasks". One that has ended (`ended_at`) says so and is read-only; unpinned while open with nothing added, it shows the read under way, then Couldn't read with Retry if that fails, never a blank page. A read with nothing under it at all says so with `EmptyStateView`, and how something gets there. Why a page and not more rows in the sidebar: the sidebar row lists what is live, which stays short; quiet and unreachable sessions, and later notes and ended tasks, need room and their own states. Reused: `Toast` with Undo, `DirectionCountsText` / `DirectionCountsLine`, the sidebar's to-do and Agent rows, `LoadableContent` / `EmptyStateView`, `StateName` (through `AgentState.label`), `SectionHeader`. New words never name the group (Pinned, #11395) and avoid "direction", "lead" and "project", which mean other things on screen.
 - **Inbox matter detail** (#6611; web `InboxDetail.tsx` and `InboxEvent.tsx`): the title's small line says where and who, then the current state, any suggestion, the background and the timeline. The state sentence keeps the processing-conversation link and offers **Say something** when no suggestion is waiting, or **Try again** after a failure; the instruction field reuses the suggestion editor's input and standard small buttons. The timeline starts with the three newest steps and expands on request. A `reported` step always uses the reported icon and is distinguished from program-confirmed steps by the existing neutral **Tag** ("Assistant says") and secondary text, not a new surface, tint or token. Source and Agent states reuse the existing brand marks and shared state words; missing fields keep the old presentation.
@@ -1334,6 +1336,14 @@ Android's `JMenu` takes a choice list in groups: an action can open a group with
 ### 3.5 Navigation
 
 - Shell (compact width): Assistant and Agents as pages on a strip, a drawer sidebar, no tab bar. Top bar: persona button, `ShellSwitch`, circle button (`apple/Persona/DesignSystem/ShellComponents.swift:24,739,775`). Both destinations of the switch across the top look tappable at rest (#13450): the chosen one sits on the pill, and each other one is outlined, a hairline capsule where it is (`Size.hairline`: Liquid Glass in `Theme.cardStroke`, as the app's other glass capsules are edged; BeautifulUI in `lineStrong`, lighter than the chosen capsule's ring), faded by how far the pill is from it, so the pill takes it in as it glides with the strip. While tapping the chosen one again opens its menu, its name is followed by the pull-down mark (`Theme.Icon.pullDown`, small, in the name's quieter color, not read by VoiceOver: the menu says what it is), and the name gives way to the mark within the segment's 72 pt; a segment with no menu has no mark, and the bar that stands in while the strip slides marks what the page's bar marks at rest. A finger on a segment fills it with `Theme.Fill.pressed`. Each segment is hit the capsule's whole height, 44 pt at the default text size: the capsule's padding above and below is inside the segment's button or menu, and the capsule is drawn as before; the Agents count hangs off the corner of that hit frame, clear of the mark. iPhone Duo's tab bar keeps its own look. Re-tapping Assistant opens its menu. Explicitly selecting Agents opens its list, clearing any retained detail navigation; re-tapping Agents from a detail returns to the list. Re-tapping Agents while already at the list opens the existing list-options menu. A card, notification or session link remains a targeted open and goes directly to that Agent, not through the list. This list-first rule serves people moving between their everyday Assistant conversation and Agent work, without a setting or a new visual style.
+- **Phone tab bar (web, opt-in, #16761)**: Settings › Advanced › Appearance › **Phone navigation** › **Tab bar** puts four
+  places along the bottom of a narrow web page: the main chat, Agents, **External** (the chats Lark /agent and other
+  extensions opened, `/history/external`) and Settings (`web/src/views/PhoneTabBar.tsx`, `web/src/lib/phone-nav.ts`).
+  **Top switch** stays the default and pixel-identical. The bar shows only on those four places; every other page keeps
+  its own header and way back. Under it the top bar names the page where the switch was, the Agents tab carries the
+  waiting count the switch carries, labels use `--text-submeta` on one line, glyphs are the sidebar's (`home`, `agent`,
+  `at`, `gear`), and the bar gives its room to the composer while the keyboard is up. Who it serves: people who use
+  Persona mainly as a console for their Agents and reach these four places with one thumb.
 - Sidebar places and tasks (#6599, one-button amendment #7799, `docs/design/sidebar-navigation.md`): a place chosen in the drawer (a conversation, Inbox, To-dos, Scheduled Tasks, Knowledge, Machines, Recordings, extension pages, Profile) switches the page under the open drawer without animation, then the drawer closes; each place keeps its stack while the user is elsewhere, and choosing the place in front returns it to its root. On iPhone a place's root shows ☰ (`ShellPlaceRoot`) in place of Back; its sub-pages show Back and no ☰. Return to the conversation by choosing one in the drawer, or with the root's system edge-swipe (Back is hidden but the existing pop-gesture delegate remains enabled). A sub-page's edge-swipe goes back to its root. The drawer's sideways pan still yields every pushed page to that system gesture, so the two never compete. A place has at most one top-trailing action on iPhone: Inbox's Select, Knowledge's filter and map, an Inbox item's Done, a Lark chat's Pins and summary, and Browser Sign-ins' Select join their existing ⋯ menus. The multi-hub Inbox's picker joins that menu, and only on iPhone does selection's Select All join the bottom action bar; outside the iPhone shell it remains at the original top leading, verified by `IPadInboxSelectionTests`. These consolidations do not change iPad or Mac layouts. A task (Settings, Archived, Auto conversations, Search) opens over the open drawer and returns to it; a conversation picked in one opens after its sheet has gone. The drawer's closing never runs with a push, a slide or a sheet.
 - **To-dos places** (#10465; iOS, hubs with `todo_view`, from #10465's switch-on;
   `docs/design/proposals/todos-redesign.md` 3.3; the V1 frames `iphone/list~drawer`, `~menu`, `~today`, `~kyoto`): the
@@ -1800,12 +1810,19 @@ chat (#5033), where the panel only offers models and says plainly which one the 
   Launcher summaries retain each provider's full name as their accessible name and tooltip; the former provider rail
   and its shortened captions are replaced by the shared column (#10249).
 - Model families (`web/src/lib/model-families.ts`, `docs/web/web.md` "Model pill and model panel"): inside a provider
-  group, each family's name is a 11.5 px `text-submeta` line in `ink-3` (12 px side padding, 6 px above, 2 px below)
-  over its rows; its right end holds the fold, a text button in the same size and colour ("Earlier versions · N" with
-  an 11 px chevron, "Hide earlier" with the chevron turned up), a `--hover-2` fill and `ink` on hover, one line, its
-  accessible name naming the family. The newest row says "Latest" after its name in `text-submeta` `ink-3`, no chip.
-  Rows outside any family (the Default entry, unknown models) have no header. Why: one family's versions read as one
-  choice and the newest is the one most people want, while older ones stay one tap (or a search) away (2026-11-17).
+  group, models are grouped by series (`Claude`, `Gemini`, `GPT`, `DeepSeek`, `GLM`, `MiniMax`, `Seed`, `Qwen`, `Kimi`,
+  `Grok`) once at least two series appear in the section or any versioned line has older versions; each series header
+  is a 11.5 px `text-submeta` line in `ink-3` (12 px side padding, 6 px above, 2 px below) over its rows. Version
+  comparison and folding stay per internal line (e.g. `Orchestrator` stays inside `Gemini`, `GPT-OSS` inside `GPT`, and
+  Claude tiers ordered `Fable → Opus → Sonnet → Haiku`), and any folded older versions combine into one right-aligned
+  text button in the series header ("Earlier versions · N" with an 11 px chevron, "Hide earlier" with the chevron
+  turned up, `--hover-2` fill and `ink` on hover, accessible label naming the series). The newest row of each
+  versioned line says "Latest" after its name in `text-submeta` `ink-3`, no chip. Leading entries outside any series
+  (`Default` and the running row pinned at the top of Recommended) have no header; trailing rows outside any series
+  (unrecognized models and custom typed IDs) sit under a localized **Other** header in the same `text-submeta` `ink-3`
+  style (no fold) so they never visually fall under the preceding series. Why: grouping at series level avoids noisy
+  per-tier header clutter while keeping each line's newest version visible and older ones one tap (or search) away
+  (2026-11-17, updated #16792).
 - Usage placement (#5056): the Agent's context meter is a separate, right-aligned row below the composer card, not part of
   the header or the model-pill container. The composer, Session Insights and enabled sidebar details use the same
   context share and progress bar. When only the current context size is available, the composer and Session Insights
@@ -1887,7 +1904,7 @@ the picker is hidden and an image-less create is never sent. All controls use th
 copy. The assistant manager owns persistence and handoff; the Web client does not invent a temporary upload or a local
 machine path.
 
-`EmptyStateView` (`apple/Persona/DesignSystem/Components.swift:385`): symbol, title, one-sentence message, optional prominent action. Where the page already has its prominent action (a foot toolbar's +) and the empty state's action only leads to another place that holds what this one lacks, the action takes the link look (`actionLook: .link`): the accent's words and ›, one line, a finger's height, never a second filled button (#10465, To-dos' Today: "3 coming up this week ›"; iOS, hubs with `todo_view`, from #10465's switch-on); BeautifulUI draws its own secondary button for either. 92 uses. System `ContentUnavailableView` is used in about 22 other places and looks different (DS-15). Search results may use `ContentUnavailableView.search`. Web has no shared empty state outside admin; Android has `JEmptyState`. An offline current assistant (several assistants) takes the place of a merged list's empty state with its own: the assistant avatar faded with its offline mark, "<name> is offline" and when it last synced (web `OfflineState` in `web/src/views/ManagerParts.tsx`; Android `JAssistantOffline`, a `JEmptyState` whose `leading` slot holds `JManagerAvatar`; `docs/assistant/managers.md` "Clients").
+`EmptyStateView` (`apple/Persona/DesignSystem/Components.swift:488`): symbol, title, one-sentence message, optional prominent action, and an optional `secondaryAction`. When both `action` and `secondaryAction` are given (for example **Retry** alongside **View through the computer** on a direct-preview failure), they are laid out in a `StackingButtonRow` with `.buttonLabelLine()` so labels stay on one line and stack vertically when they do not fit side by side. Where the page already has its prominent action (a foot toolbar's +) and the empty state's action only leads to another place that holds what this one lacks, the action takes the link look (`actionLook: .link`): the accent's words and ›, one line, a finger's height, never a second filled button (#10465, To-dos' Today: "3 coming up this week ›"; iOS, hubs with `todo_view`, from #10465's switch-on); BeautifulUI draws its own secondary button for either. 92 uses. System `ContentUnavailableView` is used in about 22 other places and looks different (DS-15). Search results may use `ContentUnavailableView.search`. Web has no shared empty state outside admin; Android has `JEmptyState`. An offline current assistant (several assistants) takes the place of a merged list's empty state with its own: the assistant avatar faded with its offline mark, "<name> is offline" and when it last synced (web `OfflineState` in `web/src/views/ManagerParts.tsx`; Android `JAssistantOffline`, a `JEmptyState` whose `leading` slot holds `JManagerAvatar`; `docs/assistant/managers.md` "Clients").
 
 ### 3.10 Loading and error states
 
@@ -1954,6 +1971,21 @@ browses folders to choose a file in the task's execution directory.
 shared document keeps the text, references and caret through local edits and the full-screen editor. Quotes, forwards,
 uploads, pasted blocks and selections brought in from a reader continue to use their existing space above the field.
 The wire format is in `docs/protocol/protocol.md` under "Tags in messages (parsed by clients)".
+
+#### Combination verdicts (#17524)
+
+`views/execution/VerdictNote.tsx` shows the hub's check of a runtime · channel · model · effort combination in three
+levels, built from `bg-inset`, `rounded-control`, `text-label`, `Pill` and `Button`:
+
+- **Allowed**: nothing.
+- **Notice**: `role="status"`, `text-ink-2`, one line per reason with a 12 px icon in `text-ink-3`; an experimental bridge
+  adds an orange small `Pill` ("Compatibility bridge (experimental)") above them.
+- **Blocked**: `role="alert"`, `text-red` with the alert-circle icon; the first reason only; then "Try instead:" and one
+  secondary small `Button` per alternative (model · effort · engine · channel). The form's confirm is disabled while any
+  of its parts is blocked.
+
+The words are always the hub's `reasons[].text`. The route fields next to it (`RouteFields`) are the same 36 px field as
+Settings' model pickers, one column on a phone and two from `sm`.
 
 ### 3.11 Code blocks, inline code and quotes in replies
 
@@ -2202,6 +2234,10 @@ rail's other metrics (`web/src/ui/nav-rail-metrics.ts`); details in `docs/web/we
 
 The web Changes panel's secondary file tree (#10477) reuses the existing `ResizeHandle` separator from the sidebar and side panel: pointer drag, arrow keys, Home/End, and double-click/Enter to reset. Column dimensions live in `web/src/lib/layout.ts` (`CHANGES_TREE_DEFAULT`, `CHANGES_TREE_MIN`, `CHANGES_TREE_MAX`, `CHANGES_DIFF_MIN`). Its default remains 192 px; the browser remembers a user resize and temporarily fits it to the panel while keeping space for the diff. At narrow widths the tree stays above the diff. File names and indentation may truncate, while each row's unchanged addition/deletion counts remain whole and the full path remains on hover.
 
+### 4.2.1 Click a word to look it up (web, #10977)
+
+A plain click on an English word in any text the page shows opens a small card on that word: the word, its pronunciation, its meanings, Save or Saved, and the dictionary's name. It is for everyday reading (Assistant first), so it stays off until the hub says a dictionary is available, and off adds nothing to the page. The card uses the existing surface (`bg-surface`, `border-line`, `shadow-overlay`), the text tokens (`text-card-title`, `text-meta`, `text-label`), `Button` / `IconButton` and the pop-in motion; it is a labelled non-modal dialog that takes focus and gives it back when it closes. Escape, a press outside it or scrolling closes it. Save / Saved is one toggle button (`aria-pressed`) that changes at once; a refused change puts it back and says so in a line under it. The same click does nothing on a link, a button, a row that opens something, a field, code, a terminal, a drag, or a double-click that selects the word; `data-no-lookup` opts a region out. Saved words are underlined only when the dictionary's own underline switch is on; the underline (`--accent`) is painted over the words and does not change them.
+
 ### 4.3 Feedback and haptics
 
 Settings › Hub shows a stage strip and an inset step list during updates (#15240). The
@@ -2381,7 +2417,9 @@ loading/retry states and timestamps as other secondary views, and adds no primar
 
 Links open inside the app in a card that fills the screen. Dragged down to 0.6 it stops blocking the chat. Further down it closes. Speed matters first. Implemented by `apple/Persona/Views/Link/LinkSheet.swift:111`. Header buttons need 44 pt frames (see the audit).
 
-A computer's dev server opened from a chat (a forwarded port, `docs/web/preview.md` "iPhone") keeps the same card and adds a bar under the page: back, forward, the page's address on that computer, a screenshot (Visible Area or Whole Page, into the message box) and Pick an Element. The bar's buttons are `ThemedIcon`s in 44 pt frames (`tapTargetFrame`), the address a `Fill.well` capsule. Why a bar and not header buttons: the header already holds ✕ (first, #9653), Refresh and ⋯, and these are the page's own controls, where Safari puts them. Picking is a mode, not a gesture: a capsule over the page says what a tap does and has Cancel; a tap picks without pressing, the element is outlined in the accent color, and the bar gives way to the line to write about it (Cancel, Add to Message), which becomes an element comment card over the composer. The servers list (`PreviewChooser`) is an inset grouped list in a sheet; Start… asks in a content-height confirmation sheet like Close Agent.
+A computer's dev server opened from a chat (a forwarded port, `docs/web/preview.md` "iPhone") keeps the same card and adds a bar under the page: back, forward, the page's address on that computer, a keyboard toggle when viewing through the computer, a screenshot (Visible Area or Whole Page, into the message box) and Pick an Element. The bar's buttons are `ThemedIcon`s in 44 pt frames (`tapTargetFrame`), the address a `Fill.well` capsule. Why a bar and not header buttons: the header already holds ✕ (first, #9653), Refresh and ⋯, and these are the page's own controls, where Safari puts them. Picking is a mode, not a gesture: a capsule over the page says what a tap does and has Cancel; a tap picks without pressing, the element is outlined in the accent color, and the bar gives way to the line to write about it (Cancel, Add to Message), which becomes an element comment card over the composer. The servers list (`PreviewChooser`) is an inset grouped list in a sheet; Start… asks in a content-height confirmation sheet like Close Agent.
+
+**iPhone "View through the computer" preview stream (#17913)**: when the user switches from the card header's `⋯` menu (or from the direct-mode error overlay's secondary button) or when direct loopback forwarding falls back automatically (declined self-signed certificate, untrusted TLS, load timeout, listener failure, or repeated recoverable errors), `PreviewStreamView` (`apple/Persona/Views/Link/PreviewStreamView.swift`) replaces `WKWebView` inside the same card and keeps the current mode for the lifetime of the card. Automatic fallback shows a dismissible neutral `NoticeBanner` (`Theme.Icon.screen`) above the canvas; JS dialogs use native `.alert` modifiers; and remote `<select>` popups (`select_open`) present `PreviewSelectSheet` — an inset-grouped `List` in a `.medium`/`.large` sheet with `SheetClose`, section headers for `<optgroup>`, disabled rows in secondary ink, and `Theme.Icon.done` in `Theme.accent` on the selected option. Reuses existing `Theme` tokens, `EmptyStateView`, `StackingButtonRow`, `NoticeBanner`, `ThemedIcon`, and `SheetClose` with no new tokens.
 
 ### 4.7 Tool execution collapsed (super rule 2)
 
@@ -2615,8 +2653,8 @@ Kinds: questions, plan approvals, tool approvals, secret entry, MCP forms, and w
   count three things and say so: "N pending" the conversation's own cards in the stack, "N more" the tasks' other
   questions, and Needs you its rows (one for each task or Agent that asks, plus the conversation's own cards, plans and
   drafts). An open plan is also a card among the conversation's lines (iOS `FeedLine`, web `FeedLineView` #8193, Android on Glass `GlassPlanCard`), at the
-  end of the exchange it happened in: its tasks, where each would run, "Start these directly", then Start, Edit and Don't start;
-  once started the hand-off cards take its place, and a dismissed one reads "Not started · N tasks". A task's or an Agent's row in the tray opens that task's or Agent's detail, as iOS's rows do, where its page
+  end of the exchange it happened in: its tasks, where each would run, then Start, Edit and Don't start. On iOS and web, "Start these directly" appears before those actions only when the hub's `start` presentation says at least one task has a useful uncovered trust rule to remember. A hard gate, an unknown future reason or existing trust coverage hides that checkbox; if a refreshed plan withdraws the offer, Start does not submit the stale local tick. A legacy plan whose original outbound decision was not recorded keeps the previous presentation rather than making the hub run a model while it is read. The plan still waits for Start; Start, Edit and Don't start keep their place.
+  Once started the hand-off cards take its place, and a dismissed one reads "Not started · N tasks". A task's or an Agent's row in the tray opens that task's or Agent's detail, as iOS's rows do, where its page
   and its cards are. In the former native layout the two places of cards shared the footer room above the composer.
   Each had half the room when both were open. A shorter card left its unused space to the other (#9392, #12306).
   **Card height by hand** (iOS and iPadOS, #12306): with the keyboard down, a lone question card over the composer (the
@@ -2668,6 +2706,7 @@ Kinds: questions, plan approvals, tool approvals, secret entry, MCP forms, and w
   screen never shows a request twice. The Needs you tray's decision rows hold an answer the same way while To-dos is
   V1, so the tray and the row answer one way on one device; before it, they answer at once as they always did.
 - **One count, per session**: the Agents list's Needs you section, its Needs you filter and the tab's badge count the sessions that wait for the user, each once, its requests in its row oldest first, the way `docs/assistant/managers.md` ("Counts") counts an assistant's waiting agents (principle 4). The Inbox's Agent section and the Assistant's composer entries open the same requests; the composer's entries count tasks (`docs/assistant/unified-entry.md`).
+- **One request, including its display copies** (#11310): an eligible Assistant permission can appear in its originating conversation and as a `mirror_of` display copy in the main conversation. Each conversation shows the same pending-request component with the originating title; no second visual treatment or request home is introduced. Aggregate lists, counts and notification transitions include only the authoritative interaction, never the copy. Answering or questioning either copy resolves the same request, and every copy leaves together. Private, health and ordinary Agent cards are never copied.
 - **Background rounds and supervisors** (#4314, `docs/assistant/assistant.md` "Background rounds"): in the main conversation a round another conversation, a scheduled task or a follow-up started reuses the quiet supervision record, one muted line `@<source> · Background round` that always opens, never a new component; a round that asked or told the user stays shown. A completed, non-live round with a successful silent finish and no promotion instead leaves no timeline row and adds no unread count or badge. **Background activity**, reachable from the conversation menu and Inbox, retains the full round, its inline tools and its `task` / `routed` / `answered` feed cards inside the same half-open interval; plans, message cards, notices and decisions stay in the main timeline. Opening the list marks nothing seen and full-history APIs stay complete. A successful internal `task_review accepted` receipt with hub-issued `background=true` follows this same split; the hub derives it only from the current plan's `user_requested` / `parent` and the supervision ledger's current completed `auto_review` / `round`, while `user_check`, `needs_user`, unmarked legacy reviews and unknown provenance stay visible. The main conversation's waiting count contains only current direct user questions, user-only authorizations and explicit user-acceptance deliveries: unstarted or failed-start tasks, agent permission requests, terminal dialogs and superseded questions stay out. Tapping it opens exactly the counted items on iPhone and the shared web/Mac UI, without changing the Agents list's separate count. While background folding is on, the composer's Needs you groups rows under the conversation supervising them, this one's first, with a plain caption header and no other change: the same rows, order within a group and count.
 - **Cut off** (web, 2026-11-14): the dock's cards over the composer keep to their usual cap (55% of the visible height, #5375) and
   scroll; a card whose answer row stands at the box's bottom edge while the end of its body is under that row or below
@@ -2719,6 +2758,7 @@ Kinds: questions, plan approvals, tool approvals, secret entry, MCP forms, and w
   card is the terminal's question as before); the rules in `apple/Shared/CommandAsk.swift`, `web/src/lib/command-ask.ts`
   and `web/src/lib/command-ask-lines.ts`.
 - **Buttons**: for a tool approval, in this order: Deny, Always Allow for This Session, Allow Once (primary). High-risk actions offer no "always" and ask twice.
+  On web tool permission cards (#8166), a line above the controls explains a code push, publication or message on the user's behalf. An unclear effect also asks twice. Terminal text reconstructed from screen rows and file edits with incomplete destinations cannot establish that an operation stays on this computer. Allow opens a separate Confirm approval choice with Cancel. Deny answers immediately. Overview and browser notifications open the request for review. Settings › Advanced › Approvals can turn this check off and back on for this browser.
 - **Password-card environment delivery (#11945)**: the default password card stays unchanged and delivers only to `sudo -S` stdin. An explicit `delivery: "env"` card adds the existing caution notice after its verbatim commands, saying every listed command receives the typed password as `PERSONA_SECRET` and encoded output may evade redaction. Apple uses `NoticeBanner`, Android `JNotice`, and the web the terminal command card's warning line; Watch and generic fallback views carry the same warning in the hub summary. The card's own Run declares `secret_run_env` on that request only. Older specialized clients that suppress the summary cannot show the warning and get 403 instead of running it; quick approvals and Watch never get the feature, so every env run needs a freshly typed password and Run on this card, and Watch still offers only Decline.
 - **Secret hand-off (#3962)**: the card that hands a provider's secret values to one Agent run is a permission card with the tool
   approval's title ("Waiting for your approval") and buttons (Deny, Always allow, Allow); its body names each variable with the
@@ -2728,6 +2768,16 @@ Kinds: questions, plan approvals, tool approvals, secret entry, MCP forms, and w
   `SecretHandoffSummary` and `SecretHandoffActions` inside the existing chat `DecisionDock` and Agents request sheet;
   only those card actions send the request-specific `secret_handoff` feature, while its notification and ongoing-status
   surfaces open the app without an approval action.
+- **A command waiting for input (#14527)**: a permission card with one secret field (`command_input`,
+  `docs/protocol/protocol.md` "Commands waiting for input"), so it is a request with one home that counts once in Needs you
+  and has no quick answer anywhere. Its title says what waits in plain words ("Waiting for your input"), never the engine or
+  the task's id; its body is the command on one line, the lines it printed before the prompt (a web address there is a link;
+  a long output scrolls in its box, its end in view) and the prompt as the field's label. The field follows the password card's input rules (no form, no name, one-time-code
+  autocomplete, Enter only puts the keyboard away) and is hidden while typed when the prompt reads as secret, with Show /
+  Hide beside it (an icon button, `eye` / `eyeOff`); the buttons are **Not now** (quiet) and **Send** (primary, off until
+  something is typed). Web `CommandInputCard` (drawn by `PermissionCard`, in its chunk); iOS and Android draw it with their
+  generic field forms (`PermissionInputForm`, `PermissionFieldsActions`) until their own card. The terminal's key bar has
+  the matching **hidden line** key (web `LineBox`): one line typed into the pane with Return, the same input rules.
 - **Task-review decisions (web, #4808)**: reuse the answerable decision row, its recommendation tag, the `Button` action group and the draft's Later / Don't handle labels. The two secondary actions stay on a separate footer so they never displace the recommended choice; the footer follows the tray's scrolling edge and uses the existing 44 px button minimum. Later defers only this browser session and this review round. Don't handle persists a dismissal of this exact review, offers receipt-scoped Undo, leaves the task open and takes no option; a dismissed review cannot take its timed default. A new review is visible again. The web hides the row and updates its count optimistically; a confirmed same-round dismissal stays hidden across reads and reloads, while a failed write restores the row with an error. An old Agent runtime error does not override dismissal or Later for that review; an actual Agent input request keeps its home visible. Old reviews without an acceptance ask initially show their original explanation and these same controls, never invented choices or an acceptance button with a made-up round. Once a stale decision goes back for rechecking, or an undecidable old review goes back for restatement, that round leaves Needs you and cannot be answered until a fresh supervisor review re-issues it; a fixed-response round keeps its existing visibility. This is a requested correction to the existing row, not a new style or setting.
 - **Independent session-review results (web, #1808)**: an advanced Agents action, explicit and progressive: ⋯ reads availability only when opened, and the existing screen is unchanged without the `session_review` feature. Starting gives immediate local feedback before the hub's result. The finished review reuses the pending-card area and question wire shape, with `tool_name: "persona_session_review"` so older clients need no new kind. Its kicker is the number of findings parsed from the reviewer (not the number of changed files); the full report uses the existing Markdown body and one bounded scroll, and the existing `Card` / `Button` patterns provide **Send to agent** (primary) and **Dismiss** (quiet). There is no Other field, notification quick answer, or hand-back action. Send resolves the source card and the manager forwards the persisted report; Dismiss resolves without a message. Failure leaves the same card answerable. The result alone does not disable a later review; another pending answer does.
 - **Questions**: one at a time, with single choice, multiple choice, Other and voice. An unsent answer is kept as a draft per request. On iOS, a long assistant `ask_user` or hook question form's choices (or its review) own one vertical scroll while Previous / Next / Submit stay outside it and visible in the actual pending-card area, in both interface styles. One such card never needs a second, outer scroll; that is reserved for moving between several cards. Dragging through choices only scrolls and never picks one. When the interaction advertises `can_cancel`, a visible **Skip** text action with at least a 44 pt target sits in the card's title row on iOS, beside View in Chat, ⋯ and the fold (#12306: on a row of its own under the options it took about 60 pt for one word; its target reaches over the row's margins, so the row is no taller than the fold); while the keyboard moves the title row aside, and in Beautiful UI and on other clients, it leads the action row, on the review too. It is not the card's fold mark. Skip sends only `{"cancel":true}`, is disabled while an answer or another Skip is in flight, and leaves the card and its picks in place with the error and Retry on failure. Success removes the card and gives the receipt **Question closed without an answer**. Persona's own main-conversation `ask_user` has no terminal handoff; an Agent's question keeps it. Cards without `can_cancel` have no Skip and keep their existing layout.
@@ -2909,6 +2959,20 @@ The page uses the existing search field, neutral cards, Markdown, and action but
 screens. One card contains a title, speaker, timestamp, saved text, and **Open original**, **Copy**, and **Unstar**
 actions. Long saved text folds in the card. The original uses the existing transcript jump. The saved text stays usable
 when the original cannot be opened.
+
+### 4.15 Following a name in code (web, UI version 13)
+
+When an extension sets `navigate` on a `code` component (`docs/extensions/extensions.md`, "UI version 13: go to
+definition"), a name in the code can be followed the way an IDE does it, with IntelliJ's keys
+(`web/src/views/extensions/CodeViews.tsx`, `web/src/lib/code-navigate.ts`):
+
+- **⌘-click or ⌘B** (Ctrl-click, Ctrl+B elsewhere) goes to the definition of the name under the pointer or the caret;
+  **⌥F7** (Alt+F7) asks for its usages; **⌘[** (Ctrl+Alt+← elsewhere) goes back. The extension answers with the page to
+  show, and the code shows the busy state as for any other action.
+- The keys work only inside the code area, never in a field or during an IME composition, and ⌘F there still finds in
+  the file.
+- There is no new visible control: a hover title on the code area names the keys. A code without `navigate`, and an
+  app below UI version 13, look and work as before (principle 2).
 
 ## 5. Content
 
@@ -3257,6 +3321,32 @@ promise that another message can be sent. There is no new setting, style, notifi
 The ownership notice and stopped/archived-session recovery controls load only when needed, keeping them out of the
 first-screen startup budget without changing their layout, text or actions. Session-detail load errors stay eager.
 
+## Word lookup
+
+The `text_lookup` extension point on Apple (#10977; behavior per surface in `docs/apple/ios.md` "Word lookup (text_lookup)").
+Who it serves: everyday readers of English text; nothing changes for anyone without an enabled lookup extension
+(principle 1, defaults first; principle 3, turning the extension off removes the behavior at once).
+
+- **Gesture**: a quick tap on a word of reading text (`TextLookupViews.swift`, `LookupTap`) opens the card; it never takes a
+  touch from a link, a long press (lift, selection), a button or a scroll, and never fires in inputs, code blocks, tool
+  output or terminals. Rows and buttons are never lookup surfaces. The plain alternative (VoiceOver selects rather than
+  taps) is **Look Up in <provider>** in a selection's edit menu (`Theme.Icon.lookUpWord`, an alias of `glossary`).
+- **The card** (`TextLookupCard`): a popover on the iPhone too (as `InfoTip`; a UIKit popover hosting the card, which
+  grows with it as the lookup loads), `Theme.Size.box300` wide in all (scaled) with `Theme.Space.m` padding: one width,
+  so its height is measured at the width it is drawn. The word in `Theme.Font.title` on one line (shrinking to
+  `Theme.TextLookup.minimumScale`), the pronunciation in `Theme.Font.secondary` secondary ink, senses as a part-of-speech
+  label in `Theme.Font.captionStrong` secondary and the sense in `Theme.Font.secondary` (at most
+  `Theme.TextLookup.senseLimit`), then a footer: the extension's name in `Theme.Font.caption` secondary and **Save** /
+  **Saved** (`themedButton`, prominent while unsaved; `Theme.Icon.saveWord` / `Theme.Icon.savedWord`, one line). Loading
+  shows the word at once with a small spinner and "Looking up…"; a failure says why in secondary ink with **Retry**
+  (section 3.10); a failed save says why in `Theme.danger` caption and goes back. No entry: "No entry for this word.",
+  no Save.
+- **Underline of saved words** (only with the extension's `underline_saved`, off by default): a `Theme.TextLookup.underline`
+  hairline `Theme.TextLookup.underlineInset` above the line's bottom in `Theme.TextLookup.underlineInk` (the accent at
+  55%, quieter than a link), drawn by one Canvas per block, hidden from VoiceOver.
+- **Tokens** (`apple/Shared/Design/TextLookupTokens.swift`): `Theme.TextLookup.tapLimit`, `senseLimit`, `minimumScale`,
+  `underline`, `underlineInset`, `underlineInk`.
+
 ## UI change self-check
 
 Run this before opening a PR that adds or changes UI or an interaction, and paste the list into the PR with each item marked
@@ -3587,7 +3677,7 @@ show it. The local speed choice and reasoning effort are independent (principle 
 launcher, model and effort. An untouched start preserves the native default (principle 1). The first request carries
 only an explicit choice, which must be natively acknowledged before the first turn; a refusal is recoverable and never
 silently means Standard (principles 3 and 7). A successful start, Follow default, a dropped pick or a manager change
-clears the one-off draft; a refused start retains it. New Agent has no start speed control.
+clears the one-off draft; a refused start retains it.
 
 ## Hub connection password (#4474)
 
@@ -3623,7 +3713,9 @@ recording.
     below another, so a breath doesn't flicker);
   - **You're speaking** instead when the microphone is a headset's, which hears little but its wearer;
   - **Quiet** otherwise, **Paused** while paused.
-  - No numbered speakers: the phone can't tell people apart.
+  - No numbered speakers on in-meeting screens: while a meeting runs the phone can't tell people apart (after a
+    hub-transcribed meeting ends, hub speaker separation may label lines and disagreements with numbered speakers until
+    the owner names them; see "Web: speakers in the transcript and the minutes (#17675)" below).
 - **Interaction:**
   - a tap brings the room back (`MeetingRecorder.openRecordings`);
   - dragged, it settles on the nearer side at that height, inside a band clear of the top bar and the bottom's composer
@@ -4107,6 +4199,10 @@ effort fields are gone. What the panel gained for it, each part optional and abs
   description as the second line, the launcher's tile and the `[engine] effort` setup on the right; no star, no Customize,
   never lit (a copy of a setup, like a favorite).
 - `state.starting`: no Recommended group, and the row lit shows the form's setup rather than a saved customization.
+- Speed for the selected Codex model (#15438): the composer’s Standard, Fast and Ultrafast segments appear in the
+  panel footer or the selected model’s flyout when the launcher and model support the choice. The marks are shared with
+  the composer. Choosing Standard keeps the launcher’s configured speed. The selection applies to this start.
+
 - Engine pills in the flyout (`engines`): when the model runs with more than one engine on this computer, Cindy's engine
   pills replace the static engine block: 26 px tall, no border, a 12 px `AgentMark` and the engine's name at 12 px, the
   row's own on `--hover-2` with a check; another is a quiet pill that picks that launcher's row of the model, at 50 % with
@@ -4179,10 +4275,28 @@ what was decided, and the transcript stays one tap away (principle 2) instead of
   off square by the row's edges. First a header card (the minutes' title
   when it differs from the recording's, in `Theme.Font.heading`; when · where and the attendees as secondary lines with
   `ThemedIcon`), then one card per group with something in it: Key Points (`Theme.Icon.keyPoint`), Decisions
-  (`Theme.Icon.decision`), Open Questions (`Theme.Icon.openQuestion`), Action Items (`Theme.Icon.todo`). A card's header
+  (`Theme.Icon.decision`), **Disagreements** when present (`MinutesDebatesSections`, #16728, after Decisions and before
+  Open Questions — omitted completely when there is no disagreement), Open Questions (`Theme.Icon.openQuestion`), Action
+  Items (`Theme.Icon.todo`). A card's header
   is its icon in the accent, its title in `Theme.Font.heading` and its count as a neutral `Chip`, read as one heading. Its
   items follow with a hairline between them: the words in `Theme.Font.body`, for an action "who · by" in
   `Theme.Font.caption`, secondary.
+- **Disagreements card** (#16728, `MinutesDebatesSections` / `MinutesDebateCard` in
+  `apple/Persona/Recording/RecordingMinutesSummary.swift`): shown only when cleaned `detail.minutes.debates` has at
+  least one disagreement; absent otherwise, so meetings without disagreements are unchanged. Why a dedicated card rather
+  than reusing the summary card's topic bullets: topic bullets are strictly the minutes' `points` and `decisions` (one
+  line each), whereas a disagreement groups a question, a status label, 2–4 opposing positions each with its own
+  citation and optional speaker, and an optional settled outcome linked to a kept decision. The section heading uses
+  `Theme.Icon.disagreement` (hidden from VoiceOver) in `Theme.accent` and "Disagreements" in `Theme.Font.heading`
+  without a count chip (principle 3). Each disagreement is one `.minutesCard()` (supporting both List sections and
+  `MeetingPage`'s boxed after-meeting mode `minutesBoxed`): its question in `Theme.Font.heading` as a VoiceOver heading,
+  its status as a compact `Chip` ("still disagreed" on `Theme.softTint(Theme.caution)` with `Theme.cautionText`;
+  "settled" on `Theme.positive`; omitted when unknown — never color alone, never reusing "Open Questions"), each
+  position rendered with `MinutesItemRow` (stance, optional speaker, time chip jumping to the transcript, inline
+  context disclosure) separated by hairlines, and for a settled disagreement with a valid `outcome`, an inset well
+  (`Theme.Fill.well`, `Theme.Radius.control`) headed by `Theme.Icon.decided` + "Outcome", with the outcome's
+  `MinutesItemRow` and a link to the kept decision shown only when the hub provides a valid `outcome.decision` index
+  (never matched by timestamp on the client).
 - **A cited photo** (#3862 phase 3): an item that cites a meeting photo shows it under its words as in the minutes'
   sections ("A cited photo in the minutes" above): the same `MinutesPhoto` thumbnail, a tap opens the viewer, **Photo
   removed** once the hub's list no longer has it. Copy and Share keep "(photo 3)".
@@ -4287,12 +4401,104 @@ the flat Key points / Decisions lists made them read every line (principle 2).
   `send`, performance `gauge`, metrics `chart`, tooling `tool`, quality `shield`, design `layers`, people `users`,
   customer `person`, budget `money`, risk `shieldAlert`, general `list`.
 - **Copy** sends the hub's `markdown`, as it always did.
+- **Disagreements (#16728)** (contract: `docs/assistant/meeting-minutes.md` "Disagreements (#16728)"):
+  `web/src/modules/recording/minutes-debates.ts` (`minutesDebates`) cleans `detail.minutes.debates` on its own, apart
+  from the rest of the minutes, and `MinutesDebatesSection` (`web/src/modules/recording/MinutesOverview.tsx`) renders it
+  in both layouts whenever at least one valid disagreement survives; minutes with no disagreement render unchanged.
+  - **Why not a summary-card bullet (principle 4):** the summary card's topic bullets must be a 1-to-1 mirror of the flat
+    `points` and `decisions` lists so older clients and meeting material carry the same items; a disagreement cannot live
+    inside them because it carries a disputed question, two to four attributed stances with transcript timestamps, an
+    explicit status word, and an optional settled outcome linked to a decision.
+  - **Placement and headings:** in the summary card, a `section` labelled by an `h4` (**Disagreements**) sits after Core
+    conclusions and before the topic cards; in the legacy layout, the same `h4` section sits inside the minutes `Card`
+    after Action items and before Open questions (under the `h3` title, with Key points, Decisions, Action items,
+    Disagreements and Open questions at `h4`). Each disagreement is an `article` labelled by its `h5` question heading.
+  - **Card and controls (reused):** each disagreement uses a neutral inset card (`rounded-card bg-inset shadow-hairline`),
+    reusing `TonePill` (`orange` for **still disagreed**, `neutral` for **settled**, omitted for an unknown status so
+    status is always text, never color alone, and never reuses the wording of **Open questions**), `Icon`
+    (`arrowLeftRight`, `flag`, `clock`), `TranscriptTime` (jumping to the cited transcript line), and `.minutes-words`,
+    `.minutes-mark` and `.minutes-glyph` from `web/src/modules/recording/minutes-overview.css` (plus
+    `.minutes-debate-outcome` for the outcome row's top spacing). No new color token or first-screen CSS is added.
+  - **Linked decision:** for a settled disagreement, the outcome row offers a single-line **Decision** jump button only
+    when the hub set an in-bounds `outcome.decision` index (scrolling to and highlighting that decision in either layout,
+    and unfolding its topic card in the summary card if folded); the web never matches timestamps itself.
 - Checks: `web/src/modules/recording/minutes-overview.test.ts` (the cleaning, `boldParts` and the shared
-  `spec/fixtures/minutes-overview/cases.json`), `RecordingMinutes.test.tsx` (order, heading levels, fallback, the fold,
-  to-dos, Copy, the trim), `RecordingPhotos.test.tsx` (a cited photo after the trim) and `web/e2e/recording-minutes.mjs`
-  (en, zh-Hans and ja at 1440 and 390, light and dark; the Large text size and a 1440 window at 200% zoom; a card
-  alone in its row and a long speaker name, with every topic card and line checked for running past its box; and the
-  legacy baseline).
+  `spec/fixtures/minutes-overview/cases.json`), `web/src/modules/recording/minutes-debates.test.ts` (the cleaning,
+  decision target mapping and the shared `spec/fixtures/minutes-debates/cases.json`), `RecordingMinutes.test.tsx` (order,
+  heading levels, fallback, disagreements in both layouts, the fold, to-dos, Copy, the trim), `RecordingPhotos.test.tsx`
+  (a cited photo after the trim), `TestMinutesHeadingsAreTheWebsSections` (`en`, `zh-Hans` and `ja` heading and status
+  parity with `kb-minutes.json`), and `web/e2e/recording-minutes.mjs` (en, zh-Hans and ja at 1440 and 390, light and dark;
+  the Large text size and a 1440 window at 200% zoom; both layouts with disagreements, a card alone in its row and a long
+  speaker name, with every topic card, disagreement card and line checked for running past its box; and the legacy
+  no-disagreement baseline).
+
+### Web: speakers in the transcript and the minutes (#17675)
+
+Who it serves: everyday people reading a hub-transcribed meeting in the browser and naming the speakers once
+(contract: `docs/assistant/meeting-minutes.md` "Speakers (#17674)"). A recording without a `speakers` block (or with
+`state: "cleared"`, or an unknown state or failure reason) looks pixel for pixel identical to before. Nothing about
+speakers appears while a meeting is live (`RecordingLiveView.tsx` and partial transcripts stay unchanged).
+
+- **No colour per speaker.** Every speaker avatar (`SpeakerAvatar`) is neutral (`bg-field text-ink-2`, circular,
+  showing the name's first character or the speaker number) and hidden from screen readers (`aria-hidden="true"`).
+  People are told apart by number and name, never by per-speaker hues; state and certainty never rest on colour alone.
+- **Where.**
+  - `web/src/lib/recording-speakers.ts` holds closed speaker types, defensive `decodeSpeakers`, `speakerLabel`,
+    `speakerAvatarGlyph`, `waitingSpeakerMinutes` and `groupLinesBySpeaker` — kept outside `web/src/lib/kb.ts` so
+    nothing enters the first screen (`FIRST_SCREEN_BUDGET`) and outside `web/src/modules/recording/` so
+    `web/src/views/knowledge/RecordingReadOnlyDetail.tsx` shares the exact decoding without importing the recording
+    module.
+  - `web/src/modules/recording/speakers.ts` implements the pure display-name and roster edit rules verified directly
+    against `spec/fixtures/speakers-names/cases.json` (`resolvePositionDisplays`, `applySpeakerEdit`,
+    `applyOptimisticSpeakerEdit`, candidate names, sample lines and attributed positions).
+  - `web/src/modules/recording/RecordingSpeakersDialog.tsx` owns `useRecordingSpeakers` (local-first optimistic edits
+    reconciled with `POST /api/v1/recordings/{id}/speakers`, `meeting_live` `"speakers"` reloads, 5 s visible polling
+    while `waiting`, rollback on failure and inline Undo), `RecordingSpeakersBar`, `RecordingSpeakersDialog` and
+    `DeleteSpeakersConfirmDialog`.
+  - Avatar sizing (`.speaker-avatar`, `.speaker-avatar-lg`, in `em` so they scale with `--text-scale`) lives in
+    `web/src/modules/recording/minutes-overview.css` alongside the lazy minutes tokens.
+- **Transcript groups.** In `RecordingTranscript.tsx`, consecutive spoken lines that share the same canonical speaker
+  and certainty state form one group headed by the neutral avatar and the display name (`Speaker N` / `发言人 N` /
+  `話者 N` until named). Every line keeps its own `<li id="recording-line-…">` anchor so minutes timestamps and sample
+  jumps land on the exact line. An unsure line — or every line when `quality` is `"low"` — shows `?` after the name
+  with `role="img"` and `aria-label` set to the localized word for "possibly" (`possibly` / `可能是` / `おそらく`).
+- **Speakers row and states.** Directly above the transcript inside the transcript `Card`, `RecordingSpeakersBar` shows
+  the current state in plain text (never a model or engine name, and no "try again" action):
+  - `waiting`: spinner and "Telling speakers apart…" (with minutes done/total when `done` is present).
+  - `ready` (`quality: "ok"`): single row ("Speakers", summary of named speakers or speaker count, chevron) opening the
+    naming dialog.
+  - `ready` (`quality: "low"`): the same row plus a calm neutral notice ("Speakers may not be reliable in this
+    meeting.") above the transcript and at the top of the naming dialog; every speaker carries `?` and disagreement
+    positions show no speaker attribution.
+  - `failed`: reason-specific plain message (`too_long`, `timeout`, `engine_unavailable`, `no_audio`, or general failure
+    for `gave_up` / `audio_gone` / `error`) with a single-line **Delete** button (no retry).
+  - `trimmed`: the naming row stays available after the transcript expires; the naming dialog shows names, speaking
+    statistics and attributed disagreement stances (without sample lines) and still allows naming, merging, unmerging
+    and deleting.
+- **Naming page.** One shared `Dialog` (`RecordingSpeakersDialog`) showing one inset card per unmerged main speaker:
+  neutral avatar, display name (plus `Me` pill when marked), speaking stats ("spoke 12 min · 34 lines"), single-line
+  text input (max 100 characters, Enter saves, Clear button when named), one-tap candidate chips (`Me` plus hub
+  `candidates` and other speakers' names for one-tap merge, single-line pill buttons on `bg-surface` with
+  `shadow-hairline`), two or three clickable sample lines that jump to the transcript and close the dialog, and the
+  disagreement stances attributed to that speaker.
+  - `minor` speakers are folded in a collapsed **Rarely spoke** section (`Collapse`, `aria-expanded`).
+  - Merged speakers appear at the bottom with a single-line **Unmerge** button (returning the speaker unnamed).
+  - Giving two speakers the same name automatically merges the shorter-speaking one into the longer-speaking one; every
+    name, merge or unmerge updates the transcript, minutes and dialog on the same frame before the hub responds, shows
+    an inline Undo bar backed by the hub's `undo` payload, and reverts with an alert if the hub rejects the write.
+  - The footer overflow menu (`IconButton` + `Menu`) holds **Delete this meeting’s speakers**, opening a single
+    confirmation `Dialog` (`DeleteSpeakersConfirmDialog`); confirming clears the timeline and returns the page to the
+    exact no-speakers state. All controls work by keyboard alone (Tab through every control, Enter to name, Esc to close).
+- **Disagreements attribution.** `MinutesDebatesSection` (`web/src/modules/recording/MinutesOverview.tsx`) resolves
+  each position's display name through `resolvePositionDisplays` (named sure speaker -> `Speaker N` -> transcript
+  `who` -> none, joining `also` supporters and suppressing speaker attribution on `quality: "low"`).
+- **Module off.** `RecordingReadOnlyDetail.tsx` displays the read-only speakers summary/status and grouped transcript
+  lines (neutral avatar, name, `?` with `aria-label`) using `knowledge-kbdetail` strings and zero edit controls.
+- Checks: `web/src/modules/recording/speakers.test.ts` (directly running every case of
+  `spec/fixtures/speakers-names/cases.json`), `web/src/modules/recording/RecordingSpeakers.test.tsx`,
+  `web/src/modules/recording/minutes-debates.test.ts`, `web/src/views/knowledge/RecordingReadOnlyDetail.test.tsx`, and
+  `web/e2e/recording-speakers.mjs` (en, zh-Hans and ja, 1440 and 390, light and dark, Large text, keyboard-only,
+  screen-reader labels, all states, trimmed, low quality, read-only detail, and pixel-identical no-speakers baseline).
 
 ### The summary card (#6563)
 
@@ -4302,7 +4508,9 @@ the four cards pixel for pixel. Which layout is settled in `RecordingMinutesCard
 while drawing. Who it serves: everyone who opens a meeting to see where it landed (principle 2): the headline and the
 conclusions first, the details by topic, the transcript one tap away.
 
-- **Order** (`RecordingMinutesOverview`, `apple/Persona/Recording/RecordingMinutesOverview.swift`): the summary card, the
+- **Order** (`RecordingMinutesOverview`, `apple/Persona/Recording/RecordingMinutesOverview.swift`): the summary card,
+  **Disagreements** (`MinutesDebatesSections`, #16728, only when present; see "Disagreements card" above — topic bullets
+  hold only `points` and `decisions` and cannot represent multi-side stances and outcomes), the
   topic cards under their group headings, Action Items, Open Questions, then the AI note. Points and decisions get no
   cards of their own. Every card is a section of the page's List as the four cards are (`minutesCard()`), never a
   `.surface`. One column on every iPhone; iPad and landscape grids come later.
@@ -4352,14 +4560,19 @@ conclusions first, the details by topic, the transcript one tap away.
   contract's sketch draws a bullet. The words are reading content and grow to AX5 while the interface stops at
   xxxLarge (#6813), so their room decides, with no accessibility-size branch. Conclusions, bullets, and the Action Items'
   and Open Questions' items in this layout all follow it; the four cards' items keep theirs. The headline and the
-  titles are interface text; group headings wrap. VoiceOver headings, in order: the headline, Core Conclusions, each
+  titles are interface text; group headings wrap. VoiceOver headings, in order: the headline, Core Conclusions,
+  Disagreements (section heading, then each disagreement's question heading in order, when present), each
   group, each topic, Action Items, Open Questions.
 - Identifiers: `minutes-card-summary`, `minutes-headline`, `minutes-conclusions`, `minutes-conclusion`,
+  `minutes-debates-heading`, `minutes-debate-<d>`, `minutes-debate-question`, `minutes-debate-status`,
+  `minutes-debate-position`, `minutes-debate-outcome`, `minutes-debate-decision`,
   `minutes-group-<g>`, `minutes-topic-<g>-<t>`, `minutes-point`, `minutes-decision`, `minutes-topic-more`,
   `minutes-topic-less`, `minutes-todo-open`, `minutes-todo-done`, `minutes-ai-note`; the items' own (`minutes-time`,
   `minutes-item-context`, `minutes-item-lines`, `minutes-photo`) and the Action Items' and Open Questions' cards
   (`minutes-card-actions`, `minutes-card-open`) keep their names. UI tests: `MinutesOverviewUITests` (the mock's
-  `shape: overview`, `malformed` and `legacy`; light and dark, the default and the largest text size) beside
+  `shape: overview`, `malformed` and `legacy`; light and dark, the default and the largest text size),
+  `MinutesDebatesUITests` (the mock's `recording_minutes_debates` `on` and `malformed` across overview, legacy and
+  after-meeting boxed mode), beside
   `MinutesCardsUITests` (the four cards' baseline under `legacy`).
 
 ## File page (#5827)
@@ -4450,6 +4663,31 @@ sidebar) the outline sits beside a detail column for the selected node, the web 
 Text follows Dynamic Type (the rows are reading content) and every row reads as one VoiceOver element.
 Android (#7678) draws the same outline with the same rules (`KnowledgeMapScreen`): rows of the design system's tokens, a dot and rails
 in the branch's tone, a 48 dp fold target with Expanded / Collapsed read out, in all three styles, with no detail column.
+
+## Project tree on the knowledge map (#12927)
+
+The web map's third view, **Project tree**, draws projects under the parents the user gave them (lib/kb-tree.ts,
+`knowledge/ProjectTree.tsx`). It reuses the map's canvas, layout, zoom, ribbons and side panel; the other two views are
+unchanged. New here, each with why the existing pattern did not fit:
+
+- **Drag to re-parent** (mouse and pen, past 6 px; a shorter press is still a click): every other node says at once
+  whether it takes the project. Those that can't are dimmed to 30% with the reason beside them ("Already here",
+  "It's under this project"); the one under the pointer gets an accent ring; past three levels the hint is in
+  `--attention`, never a refusal. Dropping on the center moves it to the top level. Esc or letting go elsewhere
+  cancels. The move shows at once and is saved after; a refusal puts it back with the hub's reason (principle 7).
+  Reordering lists elsewhere has no "drop onto" target, hence this pattern.
+- **Node menu** (right click, Shift+F10 or the menu key, a held finger on touch, the panel's ⋯): the design system's
+  `Menu` with **Move to…** (a submenu: the top level, then every project indented as it sits, the ones it can't take
+  disabled with the reason as their detail), **Rename** (the menu's rename row) and **Add a milestone**. It is the
+  keyboard, screen-reader and touch way to move, so drag is never the only way.
+- **Undo** follows section 4.4: a toast "Moved … under …" with Undo for every move and milestone change.
+- **Milestone flag**: a pill on the node in the flag's state color (open accent, accepted green, not accepted orange)
+  with the next open target date (or how they ended).
+- **By hierarchy | By tag**: the map header's segmented control (on a phone over the map's corner, where the header has
+  no room). By tag draws a project under each of its tags with where it sits in the tree under its name; no drag there.
+- **The panel is the project's home**: where it sits, sub-projects (Move out), milestones (edit in place: title,
+  target date, acceptance), its own yesterday notes (never its parent's), and a **Report** tab that says reports come
+  later. On a phone it rises as a sheet over the map.
 
 ## Repository link preview
 
@@ -4630,6 +4868,20 @@ through Configure runners, and saving an empty list disables polling.
 
 Center the Persona mark and title above the primary control. A phone opens its scanner. A browser takes a pairing link and submits it with the arrow inside the field group. Place the secondary actions in one centered row of icons with short labels. Keep the action and its label in a single tap target. Allow wrapping or stacking at larger text sizes. Help explains where to get a code or link. A warning about replacing an existing pairing stays beside the action.
 
+## Preview native `<select>` overlay (#17849)
+
+Audience: people previewing local dev servers inside an Agent session on the web (the Agents workspace). Because headless Chromium does not composite native `<select>` OS popups into the screencast canvas, `SelectListbox` (`web/src/ui/SelectListbox.tsx`, logic in `web/src/lib/preview.ts`) renders the bridged option list directly above the preview `<canvas>`.
+
+- **Reused tokens and grammar**: draws the same surface, elevation, corners, gliding active highlight, edge scroll fades (`data-menu-more`), motion (`EASE`, `pop-in`, reduced-motion aware), check icon (`Icon` `check` in `--accent-ink`), semantic colors (`bg-surface`, `bg-hover`, `text-ink`, `text-ink-3`, `border-line`), named type roles (`text-meta`, `text-label`, `text-submeta`), and 44 px coarse-pointer row target (`pointer-coarse:min-h-11`) as `Menu`. Adds no new color, font-size, radius, or motion tokens, and no settings.
+- **Why not `Menu` directly**: a bridged `<select>` popup requires `role="listbox"` / `role="option"` with `aria-selected`, `aria-disabled`, and `aria-activedescendant`; selection on `Space` as well as `Enter`; initial highlight and scroll to the selected option; as-written `optgroup` headings; canvas-scaled positioning with non-passthrough outside-click dismissal; and staying inside the lazy preview chunk off the first screen.
+
+## Direct dev server preview and mode fallback (#17899)
+
+Audience: people previewing local dev servers inside an Agent session on the web (the Agents workspace). When the hub advertises `preview_origin`, `PreviewPanel` (`web/src/views/session/PreviewPanel.tsx`) renders the dev server directly in an isolated-origin `<iframe>` by default without asking the user to pick a mode, and falls back automatically to the computer-browser stream when direct rendering fails or times out.
+
+- **Reused components and tokens**: reuses `IconButton` (`more`, `retry`, `monitor`, `phone`, `target`, `image`, `x`), `Menu`, `Spinner`, `PreviewBar` notice strip (`bg-surface`, `border-line`, `text-ink-2`, `text-ink-3`, `text-orange`, `line-clamp-2`), Phone frame styling (`rounded-[18px] shadow-overlay`), and named type role `text-label`. Adds no new tokens, settings, or first-screen bytes.
+- **Progressive disclosure & controls**: the manual switch (**View through the computer** / **View directly**) appears only when `preview_origin` is advertised, inside the preview toolbar's trailing `⋯` `Menu` rather than as a top-level button. Back and Forward buttons are omitted in direct mode because cross-origin iframe history cannot be observed or controlled safely. Triggering Pick an element or Screenshot in direct mode switches smoothly to viewing through the computer with a quiet info notice and completes the action once the stream is ready. Automatic fallback displays a dismissible notice strip and is remembered per `(machine, port)` within the panel session until the user chooses **View directly**.
+
 ## Removable chips (#13500)
 
 A chip the user may take away (a space conversation's categories on iOS) is a `Chip` with the close mark whose tap opens
@@ -4742,10 +4994,14 @@ VoiceOver drop hint on Apple).
 
 ## Integrations & Extensions in web Settings
 
-People connecting a service can find its account, delivery and sync settings under one name. With
-the selected assistant’s Integrations experiment on, each service appears once. The capability chips
+People connecting a service can find its account, delivery and sync settings under one name. The selected
+assistant shows each service once by default. Turning off **Unified Integrations & Extensions** in
+**Settings › Labs** brings back the separate Connectors, Channels, Inbox Sources and Extensions pages
+and the previous channel routing. Saved data and preferences carry over. The capability chips
 (All, Chat channels, Data sources, Tools & appearance) filter those rows. A service can match more
 than one chip. Each chip exposes its selection with `aria-pressed` and shows its matching count.
+When the assistant supplies the Integrations projection, the chips show its counts. A failed
+catalog or section read uses a `SettingsHint` alert and Retry in a `Group`. Sections that loaded remain usable.
 
 Opening a detail uses a single column on phones and narrow Settings hosts. On desktop the split
 starts at **740 CSS pixels of Settings content width**, measured after both sidebars. The
@@ -4758,3 +5014,18 @@ catalog or a full-width view of where data goes. A `SubscriptionAlertBadge` belo
 owns the subscription. A single alert names its state, multiple alerts show their count. The most
 severe state supplies the detail and tone (failure red, missing recipe, rate limit or disconnected
 source orange). Standalone push sources have their own rows. See [web Settings](../web/web.md#labs).
+
+Settings keeps the visited parent route, including its assistant and filter, for the phone header,
+narrow desktop Back, and split-pane drill-downs. Back from an upgrade returns to its extension.
+Back from a source returns to the list, detail, or Data Flow page that opened it. A bookmarked
+detail without a visited parent returns to the same assistant's directory. Conflicting assistant
+names in a link show an unavailable page with Back. Browsing a linked assistant keeps the sidebar
+selection. The explicit switch action changes it.
+
+All integration kinds — built-in services, standalone channels and connectors, extensions, and
+standalone push or subscription sources — share one capability-composed detail shell mounted by
+`(manager, kind, id)` so crossing the 740 px split breakpoint changes only layout, scroll container,
+and Back placement without losing drafts. Capability sections mount in one canonical order:
+Account & connection, Chat & delivery, Inbox & sync, External sources, Extension settings,
+Information access, and Extension management. Single-pane standalone source details provide a
+same-assistant **Data flow** row when the split-pane view switcher is not visible.

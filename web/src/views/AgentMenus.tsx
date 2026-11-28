@@ -1,25 +1,27 @@
 // The Agents list's menus (iOS AgentRowMenu / SpaceMenuItems): a row's ⋯ or right click, a space's ⋯ on its header,
 // and the confirmation of "Mark all as seen". What they do is in lib/agent-actions.ts.
-import { flipMute, flipPin, handToPersona } from "../lib/agent-actions";
+import { canMarkAgentSeen, flipMute, flipPin, handToPersona, interruptAgent } from "../lib/agent-actions";
 import { errorText } from "../lib/api";
+import { ownRow } from "../lib/folded-rows";
 import { resumeCommand, sessionCanRename, sessionMenuActions } from "../lib/format";
 import { appArchiveDeps, archiveAgent, archiveOffers, closeOffer, offerSessionDelete } from "../lib/agent-archives";
 import { closeAgentAction } from "../lib/close-agent";
 import { machineWithHub } from "../lib/mesh";
 import { isPinned } from "../lib/pins";
 import { isMuted } from "../lib/session-actions";
-import { getState, markSeen, refresh, refreshTodos, useStore } from "../lib/store";
+import { canInterruptAgentRow, getState, markRowSeen, refresh, refreshTodos, useStore } from "../lib/store";
 import { unlinkAgentFromTodo } from "../lib/todos";
 import type { Session } from "../lib/types";
 import { nodeActions, sessionNode, type NodeActionDeps } from "../lib/node-actions";
-import { Button, copyText, Dialog, Menu, toast, type MenuItem } from "../ui/atoms";
+import { copyText, Menu, toast, type MenuItem } from "../ui/atoms";
+import { groupAgentMenu } from "./agent-menu-layout";
 import type { MenuAt } from "../ui/menu-model";
 import type { NodeMenuProps } from "./NodeMenu";
 import { preloadSessionDialogs } from "./chat/SessionDialogs";
 import { t } from "../i18n";
-import { markAllSeenLabel } from "../lib/state-labels";
-import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, type ComponentType } from "react";
 import type { SpaceMenuProps } from "./SpaceMenu";
+import { lazyDialog } from "./LazyOverlay";
 
 export type NoticeTone = "ok" | "error" | "info";
 export interface ArchiveCloseActions {
@@ -28,6 +30,9 @@ export interface ArchiveCloseActions {
   onNotice?: (message: string, tone: NoticeTone) => void;
 }
 export interface AgentRowMenuActions extends ArchiveCloseActions {
+  readSource?: () => Session | undefined;
+  onInterrupt?: (s: Session) => void | Promise<void>;
+  onMarkSeen?: (s: Session) => void | Promise<void>;
   onAttach?: (s: Session) => void | Promise<void>;
   onTogglePin?: (s: Session) => void | Promise<void>;
   onToggleMute?: (s: Session) => void | Promise<void>;
@@ -50,6 +55,8 @@ export interface MarkSeenDialogProps {
 }
 
 const isPromiseLike = (v: unknown): v is PromiseLike<unknown> => Boolean(v) && typeof (v as PromiseLike<unknown>).then === "function";
+const LazyMarkSeenDialog = lazyDialog((): Promise<ComponentType<MarkSeenDialogProps & { open: boolean }>> => import("./MarkSeenDialog").then((m) => m.MarkSeenDialogBody));
+
 function runControlled(fn: () => void | Promise<void>, onNotice?: (message: string, tone: NoticeTone) => void) {
   try {
     const res = fn();
@@ -63,10 +70,32 @@ function runControlled(fn: () => void | Promise<void>, onNotice?: (message: stri
 export function agentRowMenuItems(s: Session, o: AgentRowMenuItemsOptions): MenuItem[] {
   const { onRename, onDelete, onLinkTodo } = o;
   // "Live link" shows when the chat's ⋯ shows it (sessionMenuActions), and does the same (#3405); so do Archive and Close…
-  const allowed = sessionMenuActions(s);
+  // A child can make its parent row look busy or unread. These actions target the Agent itself.
+  const own = ownRow(s);
+  const allowed = sessionMenuActions(own);
   const features = o.features ?? getState().features;
   const copy = (text: string) => (o.onCopy ? runControlled(() => o.onCopy!(text), o.onNotice) : void copyText(text));
   return [
+    ...(allowed.includes("stop") ? [{
+      key: "stop", label: t("chat-chatview.interrupt"), icon: "stop" as const,
+      onSelect: () => {
+        if (o.onInterrupt) return runControlled(() => o.onInterrupt!(own), o.onNotice);
+        const source = o.readSource ? o.readSource() : own;
+        if (!source || !canInterruptAgentRow(source)) return;
+        return interruptAgent(s.machine_id, s.session_id).then(
+          () => toast(t("chat-chatview.interrupted")),
+          (e) => toast(t("chat-chatview.interrupt_failed", { error: errorText(e) }), "error"),
+        );
+      },
+    }] : []),
+    ...(canMarkAgentSeen(own, o.muted) ? [{
+      key: "seen", label: t("agentmenus.mark_seen"), icon: "check" as const,
+      onSelect: () => {
+        if (o.onMarkSeen) return runControlled(() => o.onMarkSeen!(own), o.onNotice);
+        const source = o.readSource ? o.readSource() : own;
+        if (source && canMarkAgentSeen(source, o.muted)) markRowSeen(source);
+      },
+    }] : []),
     ...(allowed.includes("attach") ? [{ key: "attach", label: t("chat-chatview.attach"), icon: "link" as const, onSelect: () => (o.onAttach ? runControlled(() => o.onAttach!(s), o.onNotice) : void import("../lib/attach-live").then((m) => m.attachLive(s))) }] : []),
     { key: "pin", label: o.pinned ? t("agentmenus.unpin") : t("agentmenus.pin"), icon: "pin", accel: "p", onSelect: () => (o.onTogglePin ? runControlled(() => o.onTogglePin!(s), o.onNotice) : void flipPin(s)) },
     // as the chat's ⋯: by capabilities.rename where the node says so (a runtime's session, #6294)
@@ -152,7 +181,7 @@ function AgentRowMenuView({ s, anchor, at, onClose, pinned, muted, features, onl
   const menuKey = `${s.machine_id}/${s.session_id}`;
   if (nodeItems !== undefined || nodeDeps !== undefined) {
     const own = nodeItems ?? nodeActions(sessionNode(s, online), nodeDeps!, { omit: ["node-copy-path", "node-rename"] });
-    const items = before.length && own.length ? [...before, { ...own[0], divider: true }, ...own.slice(1)] : [...before, ...own];
+    const items = groupAgentMenu(before, own);
     return <Menu key={menuKey} anchor={place.anchor ?? null} point={place.point} onClose={onClose} align="right" width={224} headerAsWritten items={items} />;
   }
   return <NodeMenu key={menuKey} node={sessionNode(s, online)} at={place} onClose={onClose} before={before} omit={["node-copy-path", "node-rename"]} />;
@@ -171,89 +200,9 @@ export function SpaceMenu({ preloadDialogs = true, ...props }: SpaceMenuProps & 
   return <Suspense fallback={null}><LazySpaceMenu {...props} /></Suspense>;
 }
 
-const sessionScopeKey = (s: Session) => `${s.machine_id}/${s.session_id}`;
-
 /** "Mark all as seen", asked first: it changes what the other devices show too. `release`: every row in the scope
- *  whose held-seen place also leaves when confirmed (defaults to `list`). */
-export function MarkSeenDialog({ list, release, onClose, onDone, onMarkSeen, onNotice }: MarkSeenDialogProps) {
-  const n = list?.length ?? 0;
-  const scopeKey = list ? `${list.map(sessionScopeKey).join(",")}::${(release ?? list).map(sessionScopeKey).join(",")}` : "";
-  const [prevScope, setPrevScope] = useState(scopeKey);
-  const [pending, setPending] = useState(false);
-  const [error, setError] = useState("");
-  const opRef = useRef(0);
-  const aliveRef = useRef(true);
-  const inFlightRef = useRef(false);
-  const callbacksRef = useRef({ onClose, onDone, onNotice });
-  callbacksRef.current = { onClose, onDone, onNotice };
-  if (prevScope !== scopeKey) {
-    setPrevScope(scopeKey);
-    if (pending) setPending(false);
-    if (error) setError("");
-  }
-  useEffect(() => { aliveRef.current = true; return () => { aliveRef.current = false; inFlightRef.current = false; opRef.current++; }; }, []);
-  useEffect(() => () => { inFlightRef.current = false; opRef.current++; }, [scopeKey]);
-
-  const confirm = () => {
-    if (!list || pending || inFlightRef.current) return;
-    const target = release ?? list;
-    if (!onMarkSeen) { markSeen(target); onDone?.(); onClose(); return; }
-    setError("");
-    const token = ++opRef.current;
-    inFlightRef.current = true;
-    try {
-      const result = onMarkSeen(target);
-      if (isPromiseLike(result)) {
-        setPending(true);
-        void Promise.resolve(result).then(
-          () => {
-            if (!aliveRef.current || token !== opRef.current) return;
-            inFlightRef.current = false;
-            setPending(false);
-            callbacksRef.current.onDone?.();
-            callbacksRef.current.onClose();
-          },
-          (e) => {
-            if (!aliveRef.current || token !== opRef.current) return;
-            inFlightRef.current = false;
-            const msg = errorText(e);
-            setPending(false);
-            setError(msg);
-            callbacksRef.current.onNotice?.(msg, "error");
-          },
-        );
-        return;
-      }
-      inFlightRef.current = false;
-      onDone?.();
-      onClose();
-    } catch (e) {
-      inFlightRef.current = false;
-      const msg = errorText(e);
-      setError(msg);
-      onNotice?.(msg, "error");
-    }
-  };
-
-  return (
-    <Dialog
-      open={Boolean(list)}
-      onClose={onClose}
-      title={markAllSeenLabel()}
-      width={380}
-      footer={
-        <>
-          <Button tone="quiet" onClick={onClose}>
-            {t("common.cancel")}
-          </Button>
-          <Button tone="primary" icon="check" busy={pending} disabled={pending} onClick={confirm}>
-            {markAllSeenLabel(n)}
-          </Button>
-        </>
-      }
-    >
-      <p className="text-[13px] leading-relaxed text-ink-2">{t("agentmenus.mark_all_seen_body", { count: n })}</p>
-      {error && <p role="alert" className="mt-2 text-meta text-red">{error}</p>}
-    </Dialog>
-  );
+ *  whose held-seen place also leaves when confirmed (defaults to `list`). Nothing until its first open, then the dialog
+ *  from its own chunk (views/MarkSeenDialog.tsx), kept mounted for its exit. */
+export function MarkSeenDialog(props: MarkSeenDialogProps) {
+  return <LazyMarkSeenDialog {...props} open={Boolean(props.list)} />;
 }

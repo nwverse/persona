@@ -103,6 +103,15 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 	if p.DeferMCP {
 		params["defer_mcp"] = true
 	}
+	if h.agent() == agyAgent {
+		ch, err := n.agyChannelFor(ctx, p.Launcher)
+		if err != nil {
+			return nil, nil, err
+		}
+		if ch != nil {
+			params["channel"] = ch
+		}
+	}
 	var res struct {
 		Session json.RawMessage     `json:"session"`
 		Instead *proto.StartInstead `json:"instead"`
@@ -119,6 +128,22 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 		}
 		if err := b.beforeDispatch(p.SessionID); err != nil {
 			return nil, nil, err
+		}
+	}
+	// The ordinary runtime inventory is self-reported. Authorize protected
+	// input only for a fresh session ID chosen here or supplied by the manager.
+	var binding *runtimeInputBinding
+	inputSession := p.SessionID
+	if p.Resume == "" && h.reportsInput() {
+		if inputSession == "" {
+			inputSession = newUUID()
+		}
+		if runtimeIDRe.MatchString(inputSession) && !n.hasOwnSession(inputSession) && !n.isAssistantSession(inputSession) {
+			binding = n.runtimes.beginInputStart(h, inputSession)
+			if binding != nil {
+				params["session_id"], params["input_binding"] = inputSession, binding.proof
+				defer n.runtimes.finishInputStart(inputSession, binding)
+			}
 		}
 	}
 	sentAt := time.Now()
@@ -145,6 +170,11 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 	if err != nil {
 		return nil, nil, err
 	}
+	if binding != nil && started.SessionID == inputSession {
+		n.runtimes.mu.Lock()
+		binding.confirmed = true
+		n.runtimes.mu.Unlock()
+	}
 	if p.Prompt != "" && started.SessionID != "" && p.SessionID == "" {
 		n.ttft.armIfUnarmed(started.SessionID, sentAt, "")
 	}
@@ -160,21 +190,34 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 // node or machine restart falls back to local settings.json (losing bypassPermissions or escalating read-only plan).
 // Starts that left permission_mode empty stay unrecorded here so they continue to follow local settings.json.
 func (n *Node) recordAgyRuntimeStart(h *runtimeConn, s *proto.Session, p runtimeStartParams) {
-	if h == nil || h.agent() != agyAgent || s == nil || s.SessionID == "" || n.state == nil || p.PermissionMode == "" {
+	if h == nil || h.agent() != agyAgent || s == nil || s.SessionID == "" || n.state == nil {
 		return
 	}
-	mode := cmp.Or(s.PermissionMode, p.PermissionMode)
+	managedAgy := p.Launcher != "" && p.Launcher != agyAgent
+	if p.PermissionMode == "" && !managedAgy {
+		return
+	}
+	mode := ""
+	if p.PermissionMode != "" {
+		mode = cmp.Or(s.PermissionMode, p.PermissionMode)
+	}
+	launcher := cmp.Or(p.Launcher, s.Launcher, agyAgent)
 	if n.state.update(s.SessionID, func(st *sessionState) bool {
-		if st.AppMode == mode {
-			return false
+		changed := false
+		if mode != "" && st.AppMode != mode {
+			st.AppMode = mode
+			changed = true
 		}
-		st.AppMode = mode
-		return true
+		if managedAgy && st.Launcher != launcher {
+			st.Launcher = launcher
+			changed = true
+		}
+		return changed
 	}) {
 		return
 	}
 	n.state.put(s.SessionID, sessionState{
-		Launcher:    cmp.Or(s.Launcher, p.Launcher, agyAgent),
+		Launcher:    launcher,
 		Cwd:         cmp.Or(s.Cwd, p.Cwd),
 		Model:       cmp.Or(s.Model, p.Model),
 		ModelEffort: cmp.Or(s.Effort, p.Effort),

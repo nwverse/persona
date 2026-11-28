@@ -2,6 +2,7 @@
 // A message that did not go stays in the chat as a failed bubble with why, Retry and Delete, the box empty (#1122). A
 // refused send in a Persona conversation also gets a card above the composer (docs/assistant/onboarding.md 4.6); the next
 // send that goes through takes it away, so it does not linger over a later setup step.
+import { openAgentMore } from "../../test/agent-menu";
 import { act, useEffect, useReducer } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -163,6 +164,7 @@ describe("the deferred search dialog", () => {
     expect(document.querySelector("[data-chat-search]")).toBeNull();
     const more = host.querySelector<HTMLButtonElement>(`button[aria-label="${t("chat-chatview.more_actions")}"]`)!;
     expect(more).toBeTruthy(); act(() => more.click()); await flush();
+    if (!assistant) openAgentMore();
     const search = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(item => item.textContent === t("chat-chatview.search_menu"))!;
     expect(search).toBeTruthy();
     await act(async () => { search.click(); await import("./ChatSearch"); }); await flush();
@@ -179,6 +181,7 @@ describe("the deferred search dialog", () => {
       await act(async () => root.render(<ChatView mid="hub" sid="c1" />)); await flush();
       const more = host.querySelector<HTMLButtonElement>(`button[aria-label="${t("chat-chatview.more_actions")}"]`)!;
       await act(async () => more.click()); await flush();
+      openAgentMore();
       const search = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(item => item.textContent === t("chat-chatview.search_menu"))!;
       await act(async () => { search.click(); await import("./ChatSearch"); }); await flush();
       const input = document.querySelector<HTMLInputElement>("[data-chat-search] input")!;
@@ -600,7 +603,7 @@ describe("a message that did not go, in an agent's chat (#1122)", () => {
     await flush();
     expect(kept).toBe(true); // the composer does not put the words back
     expect(failed()?.textContent).toContain("你好");
-    expect(host.querySelector("[data-outbox] [role=alert]")?.textContent).toContain("没发出去：会话已结束");
+    expect(host.querySelector("[data-outbox] [role=alert]")?.textContent).toContain("发送失败：会话已结束");
     expect(button("重试")).toBeDefined();
     expect(button("删除")).toBeDefined();
     expect(localStorage.getItem("draft:hub/c1")).toBeNull();
@@ -910,7 +913,7 @@ describe("a message the node held back for an ultracode change (#3428)", () => {
     await act(async () => void (went = await captured.onSend!({ text: "再看看测试", images: [] })));
     await flush();
     expect(went).toBe(true); // the box is free: its stop button too, while the turn runs
-    expect(host.textContent).toContain("等 ultracode 的切换在这一轮结束后生效，再发这条");
+    expect(host.textContent).toContain("此消息将在本轮结束、ultracode 切换生效后自动发送");
     expect(host.textContent).toContain("再看看测试");
     expect(host.querySelector('[data-testid="readiness-failure"]')).toBeNull();
     reply = () => json({});
@@ -918,7 +921,7 @@ describe("a message the node held back for an ultracode change (#3428)", () => {
     await flush();
     expect(bodies.map((b) => b.text)).toEqual(["再看看测试", "再看看测试"]);
     expect(bodies[1].client_msg_id).not.toBe(bodies[0].client_msg_id);
-    expect(host.textContent).not.toContain("等 ultracode 的切换");
+    expect(host.textContent).not.toContain("ultracode 切换生效后自动发送");
   });
 
   it("not through in time: it stays as a failed bubble that says why, the box empty", async () => {

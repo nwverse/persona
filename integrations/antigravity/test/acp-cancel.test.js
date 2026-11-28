@@ -7,6 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
 import { startFakeNode, until } from '../../runtime-sdk/testing/fake-node.js'
+import { MCP_SERVER_NAMES } from '../../runtime-sdk/lib/compat.js'
 import { AgyAcpClient } from '../lib/acp.js'
 import { toPersonaId } from '../lib/map.js'
 import { createAgyRuntime } from '../lib/runtime.js'
@@ -425,6 +426,12 @@ test('permission cards normalize canonical tool names before display titles', as
     ['a distinct human title remains readable beside the command',
       { name: 'run_command', kind: 'execute', title: 'Run focused tests', rawInput: { command: 'npm test' } },
       'Bash', { command: 'npm test', description: 'Run focused tests' }, 'npm test'],
+    ['Run-prefixed Persona MCP title normalizes to mcp__persona__<tool>',
+      { kind: 'other', title: 'Run mcp_persona_19d68ad7_todo_decisions', rawInput: { todo_id: 'todo_1' } },
+      'mcp__persona__todo_decisions', { todo_id: 'todo_1' }, 'todo_id: todo_1'],
+    ['Run-prefixed proxied persona_call title unwraps target tool',
+      { kind: 'other', title: `Run mcp_${MCP_SERVER_NAMES[1]}_19d68ad7_persona_call`, rawInput: { name: 'todo_decisions', arguments: { todo_id: 'todo_2' } } },
+      'mcp__persona__todo_decisions', { todo_id: 'todo_2' }, 'todo_id: todo_2'],
   ]
   for (const [name, toolCall, toolName, toolInput, summary] of cases) {
     await t.test(name, async (t) => {
@@ -641,11 +648,31 @@ test('permission cards forward always_label, honor always responses, and never s
 
   await t.test('Assistant sessions omit always_label and never pass allow_always to ACP', async (t) => {
     const { n, record, start } = await agyRuntime(t)
+    assert.equal(n.hello.caps.keep_always, true)
     n.resolve = () => ({ allow: true, always: true })
     const pid = await start(`ask-options ${JSON.stringify(fullOptions)}`, { assistant: true })
     await until('assistant permission answered', () => permissionAnswers(record).length === 1, SLOW)
     assert.equal('always_label' in n.asked[0], false)
     assert.deepEqual(permissionAnswers(record)[0].result, { outcome: { outcome: 'selected', optionId: 'once' } })
+    await n.peer.call('session.interrupt', { session_id: pid })
+
+    // Remembered hub Always grant on a second matching call still selects allow_once, never allow_always.
+    n.resolve = () => ({ allow: true, always: true, remembered: true })
+    await n.peer.call('session.send', { session_id: pid, text: `ask-options ${JSON.stringify(fullOptions)}`, assistant: true })
+    await until('remembered assistant permission answered', () => permissionAnswers(record).length === 2, SLOW)
+    assert.equal('always_label' in n.asked[1], false)
+    assert.deepEqual(permissionAnswers(record)[1].result, { outcome: { outcome: 'selected', optionId: 'once' } })
+    await n.peer.call('session.interrupt', { session_id: pid })
+
+    // Assistant request lacking allow_once (allow_always-only) cancels without raising a card or selecting allow_always.
+    const alwaysOnly = [
+      { optionId: 'always', name: 'Always allow', kind: 'allow_always' },
+      { optionId: 'reject', name: 'Reject', kind: 'reject_once' },
+    ]
+    await n.peer.call('session.send', { session_id: pid, text: `ask-options ${JSON.stringify(alwaysOnly)}`, assistant: true })
+    await until('assistant allow_always-only cancelled without asking hub', () => permissionAnswers(record).length === 3, SLOW)
+    assert.equal(n.asked.length, 2)
+    assert.deepEqual(permissionAnswers(record)[2].result, cancelled)
     await n.peer.call('session.interrupt', { session_id: pid })
   })
 
@@ -964,4 +991,44 @@ test('permission cards forward always_label, honor always responses, and never s
     await until('clarification finished cleanly', () => row()?.last_text === 'Finished.', SLOW)
     assert.equal(prompts().length, 2, 'stale refusal note must never fire after pendingDetach')
   })
+})
+
+test('interrupt refuses with turn_over_background when only background work remains, and still cancels an active turn', async (t) => {
+  let agyDir = ''
+  const { n, record, start, refresh } = await agyRuntime(t, { beforeStart: (dir) => { agyDir = dir } })
+  const pid = await start('reply')
+  await n.peer.call('session.watch', { session_id: pid })
+  await until('initial reply finished', () => n.last('runtime.sessions')?.sessions.find((s) => s.session_id === pid)?.last_text === 'Finished.', SLOW)
+
+  const logsDir = join(agyDir, 'brain', SESSION, '.system_generated', 'logs')
+  mkdirSync(logsDir, { recursive: true })
+  const startedAt = new Date().toISOString()
+  writeFileSync(join(logsDir, 'transcript.jsonl'), [
+    JSON.stringify({ step_index: 0, type: 'USER_INPUT', created_at: startedAt, content: 'reply' }),
+    JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', created_at: startedAt, tool_calls: [{ name: 'run_command', args: { CommandLine: '"sleep 60"' } }] }),
+    JSON.stringify({ step_index: 2, type: 'GENERIC', status: 'RUNNING', created_at: startedAt,
+      content: `Created At: ${startedAt}\nTool is running as a background task with task id: ${SESSION}/task-1\nTask Description: Watch build` }),
+  ].join('\n') + '\n')
+  await refresh(pid)
+
+  await until('background task appears on runtime session row', () =>
+    n.last('runtime.sessions')?.sessions.find((s) => s.session_id === pid)?.background?.length === 1, SLOW)
+
+  await assert.rejects(
+    n.peer.call('session.interrupt', { session_id: pid }),
+    (err) => err?.code === 'turn_over_background' && err?.data?.delivered === 'none',
+  )
+
+  // Starting a real foreground turn again allows interrupt to cancel normally.
+  await n.peer.call('session.send', { session_id: pid, text: 'hold' })
+  await until('foreground prompt is active', () => received(record).filter((m) => m.method === 'session/prompt').length === 2, SLOW)
+  const res = await n.peer.call('session.interrupt', { session_id: pid })
+  assert.equal(res?.settled, true)
+
+  // A native foreground turn (outside Persona's activeTurns/queuedTurns/autonomousTurns) with
+  // background work still running is cancelled rather than refused as turn_over_background.
+  nativeSummary(agyDir, 'CASCADE_RUN_STATUS_RUNNING', 2)
+  assert.equal(await refresh(pid), 'working')
+  await n.peer.call('session.interrupt', { session_id: pid })
+  assert.ok(received(record).filter((m) => m.method === 'session/cancel').length >= 2)
 })

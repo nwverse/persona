@@ -17,6 +17,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
+	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/extwire"
@@ -56,6 +57,32 @@ func handleBus(method string, fn busCall) {
 	busMethods[method] = fn
 }
 
+// handleTypedBus binds a handler to the method's request and result types. The
+// decoder accepts unknown fields, and invalidPrefix keeps the method's error text.
+func handleTypedBus[P, R any](method buswire.Method[P, R], invalidPrefix string, fn func(*Hub, context.Context, *busConn, P) (R, error)) {
+	handleTypedBusWithDecoder(method, func(_ *busConn, params json.RawMessage) (P, error) {
+		var p P
+		if err := json.Unmarshal(params, &p); err != nil {
+			return p, &rpc.Error{Code: bus.CodeInvalidParams, Message: invalidPrefix + err.Error()}
+		}
+		return p, nil
+	}, fn)
+}
+
+func handleTypedBusWithDecoder[P, R any](method buswire.Method[P, R], decode func(*busConn, json.RawMessage) (P, error), fn func(*Hub, context.Context, *busConn, P) (R, error)) {
+	handleBus(method.Name, func(h *Hub, ctx context.Context, c *busConn, params json.RawMessage) (any, error) {
+		p, err := decode(c, params)
+		if err != nil {
+			return nil, err
+		}
+		out, err := fn(h, ctx, c, p)
+		if err != nil {
+			return nil, err
+		}
+		return out, nil
+	})
+}
+
 // handleBusEvent registers what takes event (a one-way message) once a connection said its handshake; unregistered
 // events are dropped.
 func handleBusEvent(event string, fn busEvent) {
@@ -90,6 +117,7 @@ type busState struct {
 	stopping bool
 	// Tests shorten these; zero is the protocol's (internal/bus).
 	pingEvery, pingTimeout, helloTimeout time.Duration
+	maxMessage                           int
 	// idents keeps the identities instead of h.store (tests without Postgres).
 	idents busStore
 	// storeErrLog throttles the line for a token lookup the store did not answer; storeDown is until when (UnixNano)
@@ -137,6 +165,9 @@ type busConn struct {
 	// (extwire.ProofKey of the token it connected with, extensions_proof.go): made from the token as it connects, kept
 	// here only, never stored.
 	proofKey string
+
+	// extensionOwnerProfile is the latest accepted profile on this connection for legacy extension authorization.
+	extensionOwnerProfile atomic.Pointer[assistantwire.Profile]
 
 	// guarded by busState.mu
 	presence busPresence
@@ -293,9 +324,15 @@ func (h *Hub) serveBus(w http.ResponseWriter, r *http.Request) {
 	// close frame.
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
+	limit := h.busMaxMessage()
 	conn := bus.NewConn(ctx, ws)
 	tok, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ") // the one busCaller took
 	c := &busConn{ident: ident, proofKey: extwire.ProofKey(tok), ws: ws, peer: rpc.New("h", conn), helloed: make(chan struct{})}
+	c.peer.ReadLimit = limit
+	c.peer.WriteLimit = limit
+	c.peer.OnWriteRejected = func(kind, op string, size, max int) {
+		h.logf("bus: [%s] rejected outgoing %s %s: %d bytes (limit %d)", ident.ID, kind, op, size, max)
+	}
 	// A card the hub's own feature asks (fleet.ask) is withdrawn when that feature stops waiting (a tool call whose
 	// caller went away, #2597). So is what the manager does for one of the hub's features (extensions.hub_call): a
 	// persona_settings change of one of its own settings is a card it holds and a change it makes, and untold it kept
@@ -339,6 +376,13 @@ func durationOr(d, def time.Duration) time.Duration {
 		return d
 	}
 	return def
+}
+
+func (h *Hub) busMaxMessage() int {
+	if h.bus.maxMessage > 0 {
+		return h.bus.maxMessage
+	}
+	return bus.MaxMessage
 }
 
 // busRequest is the connection's dispatcher: its handshake, then busMethods on the current connection only.
@@ -697,15 +741,20 @@ func (h *Hub) callBusAsIs(ctx context.Context, id, method string, params, out an
 	if c == nil {
 		return fmt.Errorf("%s: %w", id, errBusOffline)
 	}
+	return c.Call(ctx, method, params, out)
+}
+
+// Call uses this exact connection and the caller's deadline.
+func (c *busConn) Call(ctx context.Context, method string, params, out any) error {
 	if params == nil {
 		params = map[string]any{}
 	}
 	err := c.peer.Call(ctx, method, params, out)
 	switch {
 	case errors.Is(err, rpc.ErrDropped):
-		return fmt.Errorf("%s: %w", id, errBusDropped)
+		return fmt.Errorf("%s: %w", c.ident.ID, errBusDropped)
 	case errors.Is(err, rpc.ErrClosed):
-		return fmt.Errorf("%s: %w", id, errBusOffline)
+		return fmt.Errorf("%s: %w", c.ident.ID, errBusOffline)
 	}
 	return err
 }

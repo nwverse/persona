@@ -324,7 +324,7 @@ func TestDirectionTreeNestsSpawnedAndSubAgents(t *testing.T) {
 	for _, k := range kids {
 		ids = append(ids, k.SessionID)
 	}
-	if !slices.Equal(ids, []string{"s-c", "s-p@a1", "s-cx"}) {
+	if !slices.Equal(ids, []string{"s-c", "s-p@a1", "s-p@a3", "s-cx"}) {
 		t.Fatalf("children: %+v", kids)
 	}
 	if kids[0].Title != "Spawned" || kids[0].State != proto.StateIdle {
@@ -334,8 +334,69 @@ func TestDirectionTreeNestsSpawnedAndSubAgents(t *testing.T) {
 		sub.Children[0].SessionID != "s-p@a2" || sub.Children[0].Title != "Read one file" {
 		t.Fatalf("sub-agents: %+v", sub)
 	}
-	if cx := kids[2]; cx.Title != "Codex child" || cx.Agent != "codex" || cx.State != proto.StateWorking {
+	if done := kids[2]; done.Title != "Done already" || done.State != proto.StateIdle {
+		t.Fatalf("stopped sub-agent: %+v", done)
+	}
+	if cx := kids[3]; cx.Title != "Codex child" || cx.Agent != "codex" || cx.State != proto.StateWorking {
 		t.Fatalf("codex child: %+v", cx)
+	}
+}
+
+func TestDirectionTreeStoppedSubagentSnapshot(t *testing.T) {
+	e := treeEnv(t)
+	e.task("Review", func(t *Todo) {
+		t.Supervision = &Supervision{Supervisor: "conv_lead_a"}
+		t.Agents = []TodoAgent{{MachineID: "mac", SessionID: "root"}}
+	})
+	root := proto.Session{MachineID: "mac", SessionID: "root", State: proto.StateIdle}
+	read := func() treeDirection {
+		t.Helper()
+		e.f.setSessions("mac", root)
+		rec := httptest.NewRecorder()
+		e.s.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/assistant/directions/tree", nil))
+		var tree directionTree
+		if err := json.Unmarshal(rec.Body.Bytes(), &tree); err != nil || rec.Code != http.StatusOK || len(tree.Directions) == 0 {
+			t.Fatalf("direction tree: %d %s", rec.Code, rec.Body)
+		}
+		return tree.Directions[0]
+	}
+
+	// The child is reported before its stopped launcher.
+	for _, running := range []bool{true, false} {
+		root.Subagents = []proto.Subagent{
+			{ID: "child", ParentID: "parent", Running: running},
+			{ID: "parent"},
+		}
+		d := read()
+		if d.Running != running {
+			t.Fatalf("child running %v: direction running %v", running, d.Running)
+		}
+		kids := d.Tasks[0].Agents[0].Children
+		if len(kids) != 1 || kids[0].SessionID != "root@parent" || kids[0].State != proto.StateIdle {
+			t.Fatalf("expected the stopped parent under the root: %+v", kids)
+		}
+		wantState := proto.StateIdle
+		if running {
+			wantState = proto.StateWorking
+		}
+		if child := kids[0].Children; len(child) != 1 || child[0].SessionID != "root@child" || child[0].State != wantState {
+			t.Fatalf("expected %s child under the stopped parent: %+v", wantState, child)
+		}
+	}
+
+	// Two stopped launchers name each other. A repeated session still occupies one row.
+	root.Subagents = []proto.Subagent{
+		{ID: "a", ParentID: "b"}, {ID: "b", ParentID: "a"}, {ID: "a", ParentID: "b"},
+	}
+	kids := read().Tasks[0].Agents[0].Children
+	if len(kids) != 1 || kids[0].SessionID != "root@a" || len(kids[0].Children) != 1 ||
+		kids[0].Children[0].SessionID != "root@b" || len(kids[0].Children[0].Children) != 0 {
+		t.Fatalf("expected one row for each session in the cycle: %+v", kids)
+	}
+
+	root.Subagents = nil
+	if kids := read().Tasks[0].Agents[0].Children; len(kids) != 0 {
+		t.Fatalf("rows absent from the new snapshot: %+v", kids)
 	}
 }
 
@@ -1080,4 +1141,149 @@ func TestCardStateChangedRefreshesTodoViewsAndDirectionTree(t *testing.T) {
 	resetFlags()
 	e.s.finished(&pending{ix: ix})
 	checkArmed("finished(resolved)", true)
+}
+
+func TestDirectionTreeEffectiveDirectionsTodosV2(t *testing.T) {
+	e := treeEnv(t)
+	now := time.Now().UTC()
+
+	// 1. Undirected umbrella parent with unanimous children under conv_lead_a (plus an undirected sibling).
+	umbrellaA := e.task("Umbrella goal A", nil)
+	umbrellaAChild1 := e.task("Umbrella A child 1", func(td *Todo) {
+		td.PartOf = umbrellaA
+		td.DirectionID = "conv_lead_a"
+	})
+	umbrellaAChild2 := e.task("Umbrella A child 2 (undirected sibling)", func(td *Todo) {
+		td.PartOf = umbrellaA
+	})
+
+	// 2. Directed parent with undirected child (part_of ancestor inheritance).
+	directedParentB := e.task("Directed parent B", func(td *Todo) {
+		td.DirectionID = "conv_lead_b"
+	})
+	inheritedChildB := e.task("Undirected child of B", func(td *Todo) {
+		td.PartOf = directedParentB
+	})
+
+	// 3. Undirected umbrella parent with conflicting children (conv_lead_a vs conv_lead_b) -> stays in secretary.
+	conflictUmbrella := e.task("Conflicting umbrella", nil)
+	conflictChildA := e.task("Conflict child A", func(td *Todo) {
+		td.PartOf = conflictUmbrella
+		td.Supervision = &Supervision{Supervisor: "conv_lead_a"}
+	})
+	conflictChildB := e.task("Conflict child B", func(td *Todo) {
+		td.PartOf = conflictUmbrella
+		td.Supervision = &Supervision{Supervisor: "conv_lead_b"}
+	})
+
+	// 4. Explicit direction_id pointing to an ended/unknown (non-leader) direction stays in secretary even when
+	// supervisor, origin, and children belong to current leader conv_lead_a.
+	endedExplicit := e.task("Explicit ended direction", func(td *Todo) {
+		td.DirectionID = "conv_lead_ended"
+		td.Origin = "conv_lead_a"
+		td.Supervision = &Supervision{Supervisor: "conv_lead_a"}
+	})
+	endedExplicitChild := e.task("Child of ended explicit", func(td *Todo) {
+		td.PartOf = endedExplicit
+		td.Supervision = &Supervision{Supervisor: "conv_lead_a"}
+	})
+
+	// 5. Worker task under a closed task-leader agent keeps existing taskOwner behavior (resolving to conv_lead_b),
+	// and an undirected umbrella parent above that orphan worker inherits conv_lead_b.
+	closedLead := e.task("Closed leader task", func(td *Todo) {
+		td.Supervision = &Supervision{Supervisor: "conv_lead_b"}
+		td.DoneAt = &now
+		td.Agents = []TodoAgent{{MachineID: "mac", SessionID: "s-lead-old", Source: sourceLeader}}
+	})
+	workerUmbrella := e.task("Umbrella above orphan worker", nil)
+	orphanWorker := e.task("Orphan worker of closed leader", func(td *Todo) {
+		td.PartOf = workerUmbrella
+		td.Supervision = &Supervision{Supervisor: leaderRef("mac", "s-lead-old")}
+		td.Agents = []TodoAgent{{MachineID: "mac", SessionID: "s-w2", Source: sourceWorker, Via: closedLead}}
+	})
+
+	// 6. Cycle in part_of stays safe and lands in secretary.
+	cycleA := e.task("Cycle A", nil)
+	cycleB := e.task("Cycle B", func(td *Todo) { td.PartOf = cycleA })
+	e.s.todos.mu.Lock()
+	e.s.todos.todos[cycleA].PartOf = cycleB
+	e.s.todos.mu.Unlock()
+
+	byID := func(tr directionTree) map[string]string {
+		out := map[string]string{}
+		for _, d := range tr.Directions {
+			group := d.ID
+			if d.Secretary {
+				group = "secretary"
+			}
+			for _, tk := range d.Tasks {
+				out[tk.ID] = group
+			}
+		}
+		return out
+	}
+
+	// Legacy mode (todos_v2 = false): zero behavior change.
+	legacy := byID(e.tree())
+	wantLegacy := map[string]string{
+		umbrellaA:          "secretary",
+		umbrellaAChild1:    "secretary", // DirectionID ignored when todos_v2=false
+		umbrellaAChild2:    "secretary",
+		directedParentB:    "secretary", // DirectionID ignored when todos_v2=false
+		inheritedChildB:    "secretary",
+		conflictUmbrella:   "secretary",
+		conflictChildA:     "conv_lead_a",
+		conflictChildB:     "conv_lead_b",
+		endedExplicit:      "conv_lead_a", // legacy uses taskOwner (supervisor)
+		endedExplicitChild: "conv_lead_a",
+		workerUmbrella:     "secretary",
+		orphanWorker:       "conv_lead_b",
+		cycleA:             "secretary",
+		cycleB:             "secretary",
+	}
+	for id, want := range wantLegacy {
+		if got := legacy[id]; got != want {
+			t.Errorf("todos_v2=false task %s (%s): group = %q, want %q", id, e.s.todos.todos[id].Title, got, want)
+		}
+	}
+
+	// Enable todos_v2 = true: direction tree aligns with resolveEffectiveDirections.
+	on := true
+	setSettings(t, e.s, func(v *Settings) { v.TodosV2 = &on })
+
+	v2 := byID(e.tree())
+	wantV2 := map[string]string{
+		umbrellaA:          "conv_lead_a",
+		umbrellaAChild1:    "conv_lead_a",
+		umbrellaAChild2:    "conv_lead_a",
+		directedParentB:    "conv_lead_b",
+		inheritedChildB:    "conv_lead_b",
+		conflictUmbrella:   "secretary",
+		conflictChildA:     "conv_lead_a",
+		conflictChildB:     "conv_lead_b",
+		endedExplicit:      "secretary",
+		endedExplicitChild: "conv_lead_a",
+		workerUmbrella:     "conv_lead_b",
+		orphanWorker:       "conv_lead_b",
+		cycleA:             "secretary",
+		cycleB:             "secretary",
+	}
+	for id, want := range wantV2 {
+		if got := v2[id]; got != want {
+			t.Errorf("todos_v2=true task %s (%s): group = %q, want %q", id, e.s.todos.todos[id].Title, got, want)
+		}
+	}
+
+	boardResp := doTodoHTTP(e.s, http.MethodGet, "/api/v1/todos", "")
+	var list todosList
+	if boardResp.Code != http.StatusOK || json.Unmarshal(boardResp.Body.Bytes(), &list) != nil || list.Board == nil {
+		t.Fatalf("GET /api/v1/todos: %d %s", boardResp.Code, boardResp.Body.String())
+	}
+	for _, row := range list.Todos {
+		if row.ID == orphanWorker || row.ID == workerUmbrella {
+			if row.EffectiveDirectionID != v2[row.ID] {
+				t.Errorf("board row %s has direction %q, tree has %q", row.ID, row.EffectiveDirectionID, v2[row.ID])
+			}
+		}
+	}
 }

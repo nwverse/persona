@@ -241,7 +241,7 @@ func classifyLarkAt(cmd string, gates []proto.CommandGate, cwd string, risk lark
 			// Loop expansion proves reads only. Writes (including GET deletion
 			// routes) keep the whole-command approval and proxy restrictions.
 			for _, call := range child.calls {
-				v.unknown = v.unknown || !larkRead(call) || !larkBypassSafe(call)
+				v.unknown = v.unknown || !larkCallRead(gates, call) || !larkBypassSafe(call)
 			}
 		}
 		return v
@@ -378,7 +378,7 @@ func classifyLarkAt(cmd string, gates []proto.CommandGate, cwd string, risk lark
 				v.other = true
 			}
 			formatting := larkFilterSubstitution(nested) || resultAssignment && larkAssignmentFormattingSubstitution(nested)
-			readResult := resultAssignment && larkClassifiedReadSubstitution(child)
+			readResult := resultAssignment && larkClassifiedReadSubstitution(gates, child)
 			nestedUnsure = nestedUnsure || !formatting && !readResult || child.unknown || child.unparsed || child.unsure
 			fileReads = fileReads && (larkFilterSubstitution(nested) || larkFileReadSubstitution(nested)) &&
 				len(child.calls) == 0 && !child.unknown && !child.unparsed && !child.unsure
@@ -439,6 +439,10 @@ func classifyLarkAt(cmd string, gates []proto.CommandGate, cwd string, risk lark
 				executableEnv = executableEnv || larkExecutableAssignment(word, remote, extraPATH)
 			}
 		}
+		// zsh's `=cmd` expansion names the command it runs (`=sh` is `sh`, `=env` is `env`, `=ex` is the gate):
+		// unwrapCommand, shellScriptIndex, gateOf and isLarkCLI must all read the resolved name, not its `=` spelling,
+		// or a shell, wrapper or gate behind it stays ordinary and its carried write reaches the gate without a card.
+		words = append([]string{strings.TrimPrefix(words[0], "=")}, words[1:]...)
 		var parsed bool
 		words, parsed = unwrapCommand(words)
 		if !parsed {
@@ -470,6 +474,11 @@ func classifyLarkAt(cmd string, gates []proto.CommandGate, cwd string, risk lark
 			v.other = true
 			merge(classifyLarkDepth(strings.Join(words[1:], " "), gates, cwd, risk, extraPATH, depth+1, relax))
 		case codeBuiltinRuns(name, words) && (gateNamed(gates, s.Text) || gateNamedFields(gates, words)):
+			v.other, v.unknown = true, true
+		case name == "trap" && (gateNamed(gates, strings.Join(words[1:], " ")) || gateNamedFields(gates, words) || larkCLIRe.MatchString(strings.Join(words[1:], " "))):
+			// The action runs later, but it is code this command carries: its gated call must be confirmed now.
+			// gateNamedFields also sees a gate name packed inside a wrapper's quoted action (`sh -c "ex POST …"`),
+			// which gateNamed stops at the wrapper word.
 			v.other, v.unknown = true, true
 		case isLarkCLI(name):
 			// As for gated calls (parseGateCall): literal assignments earlier in the command resolve; what stays a
@@ -512,7 +521,7 @@ func classifyLarkAt(cmd string, gates []proto.CommandGate, cwd string, risk lark
 				v.unread = append(v.unread, gate)
 				continue
 			}
-			c, deny, ok := parseGateCall(g, words[1:], vars, cwd)
+			c, deny, ok := parseGateCall(g, words[1:], vars, env, cwd)
 			if deny != "" {
 				v.deny = deny
 				return v
@@ -596,8 +605,10 @@ func codeBuiltinRuns(name string, words []string) bool {
 		return false
 	}
 	for i := 1; i < len(words); i++ {
+		// A `--` only ends emulate's own options: the shell name and its -c still follow it (zsh's
+		// `emulate -- zsh -c CODE` runs CODE), so keep scanning rather than treating it as a stop.
 		if words[i] == "--" {
-			return false
+			continue
 		}
 		if words[i] == "-c" || strings.HasPrefix(words[i], "-") && !strings.HasPrefix(words[i], "--") &&
 			strings.Contains(words[i][1:], "c") {
@@ -611,9 +622,9 @@ func codeBuiltinRuns(name string, words []string) bool {
 // or prints data. Other programs keep the enclosing gated call conservative.
 // larkClassifiedReadSubstitution is a command substitution made solely of calls already proven to be reads. Its
 // output can be stored or formatted as data; the enclosing executable and any eval/shell use are checked separately.
-func larkClassifiedReadSubstitution(v larkVerdict) bool {
+func larkClassifiedReadSubstitution(gates []proto.CommandGate, v larkVerdict) bool {
 	return len(v.calls) > 0 && !v.other && !v.unknown && !v.unparsed && !v.unsure &&
-		!slices.ContainsFunc(v.calls, func(c larkCall) bool { return !larkRead(c) || !larkBypassSafe(c) })
+		!slices.ContainsFunc(v.calls, func(c larkCall) bool { return !larkCallRead(gates, c) || !larkBypassSafe(c) })
 }
 
 func larkFilterSubstitution(cmd string) bool {
@@ -763,6 +774,8 @@ func safeRedirect(r string) bool {
 
 // gateOf is the gate whose command or script name is, -1 for none.
 func gateOf(gates []proto.CommandGate, name string) int {
+	// zsh's `=cmd` runs the resolved command (`=ex …` is the gate); classify the word by what it names.
+	name = strings.TrimPrefix(name, "=")
 	for i, g := range gates {
 		if g.Command != "" && name == g.Command || g.Script != "" && (name == g.Script || strings.HasSuffix(name, "/"+g.Script)) {
 			return i
@@ -1308,7 +1321,7 @@ func expandKnownVars(s string, vars map[string]string) string {
 }
 
 // parseGateCall reads `METHOD PATH [BODY] [curl flags]` after a gated command.
-func parseGateCall(g proto.CommandGate, args []string, vars map[string]string, cwd string) (larkCall, string, bool) {
+func parseGateCall(g proto.CommandGate, args []string, vars map[string]string, env []string, cwd string) (larkCall, string, bool) {
 	expand := func(s string) (string, bool) {
 		if !strings.Contains(s, "$") {
 			return s, true
@@ -1330,6 +1343,9 @@ func parseGateCall(g proto.CommandGate, args []string, vars map[string]string, c
 	if strings.Contains(route, "$") || strings.Contains(path, "$(") || strings.Contains(path, "`") || !resolved && method != "GET" {
 		return larkCall{}, "", false
 	}
+	if _, err := validateGateProxyPath(strings.TrimPrefix(route, "/")); err != nil {
+		return larkCall{}, "", false
+	}
 	c := larkCall{Method: method}
 	if g.PathPrefix != "" {
 		path = strings.TrimPrefix(path, g.PathPrefix)
@@ -1339,6 +1355,8 @@ func parseGateCall(g proto.CommandGate, args []string, vars map[string]string, c
 	}
 	c.Path, c.Query, _ = strings.Cut(path, "?")
 	queryFlagSeen, queryFragment, get, hasData := false, false, false, false
+	accountHeader := gateAgentAccountHeader(g)
+	accountHeaderValue := ""
 	rest := args[2:]
 	if len(rest) > 0 && (strings.HasPrefix(rest[0], "{") || strings.HasPrefix(rest[0], "[")) {
 		c.Body, rest, hasData = rest[0], rest[1:], true
@@ -1373,8 +1391,13 @@ func parseGateCall(g proto.CommandGate, args []string, vars map[string]string, c
 		case "-G", "--get":
 			get = true
 		case "-H", "--header":
-			if h, _, _ := strings.Cut(val, ":"); !slices.Contains(g.Headers, strings.ToLower(strings.TrimSpace(h))) {
+			headerName, headerValue, _ := strings.Cut(val, ":")
+			headerName = strings.ToLower(strings.TrimSpace(headerName))
+			if !slices.Contains(g.Headers, headerName) {
 				return larkCall{}, "", false
+			}
+			if headerName == accountHeader {
+				accountHeaderValue = strings.TrimSpace(headerValue)
 			}
 		case "--upload":
 			c.Body = "上传文件 " + val
@@ -1457,6 +1480,27 @@ func parseGateCall(g proto.CommandGate, args []string, vars map[string]string, c
 		// go, while larkCheck refuses to create a confirmation grant for a different request.
 		c.queryUnknown = true
 		c.dataInQuery = true
+	}
+	if _, agent := gateAgentToken(g); agent {
+		account := ""
+		if name := gateAgentAccountEnv(g); name != "" {
+			account = g.Env[name]
+			if value, ok := vars[name]; ok {
+				account = value
+			}
+			for _, assignment := range env {
+				if key, value, ok := strings.Cut(assignment, "="); ok && key == name {
+					account = value
+				}
+			}
+		}
+		if account == "" {
+			account = gateAgentQueryAccount(c.Query)
+		}
+		if accountHeaderValue != "" {
+			account = accountHeaderValue
+		}
+		c.Account = normalizeAgentAccount(account)
 	}
 	return c, "", true
 }

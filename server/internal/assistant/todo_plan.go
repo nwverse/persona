@@ -313,31 +313,19 @@ func (s *Service) editTodoWithCloseActivity(ctx context.Context, id string, e db
 	} else if e.SetResponsible && e.Responsible != nil && e.Responsible.Kind == db.ResponsibleSession && e.Responsible.SessionID != "" {
 		fencedSessions = [][2]string{{e.Responsible.MachineID, e.Responsible.SessionID}}
 	}
-	for {
-		if reopening {
-			// Keep a concurrent ledger writer from publishing an older state over the reopened row.
-			s.supervise.writeMu.Lock()
-		}
-		s.todos.writing.Lock()
-		if ch := s.idleCloseFenceForSessions(fencedSessions); ch != nil {
-			s.todos.writing.Unlock()
-			if reopening {
-				s.supervise.writeMu.Unlock()
-			}
-			select {
-			case <-ch:
-				continue
-			case <-ctx.Done():
-				return Todo{}, ctx.Err()
-			}
-		}
-		break
+	// The idle-close fence is checked with the to-do writer held. Waiting releases it before taking the ledger
+	// writer, so terminal review and guarded park can still enter in to-do → ledger order.
+	if err := s.lockTodoWritingForSessions(ctx, fencedSessions); err != nil {
+		return Todo{}, err
+	}
+	if reopening {
+		s.supervise.writeMu.Lock()
 	}
 	unlock := func() {
-		s.todos.writing.Unlock()
 		if reopening {
 			s.supervise.writeMu.Unlock()
 		}
+		s.todos.writing.Unlock()
 	}
 	if e.Done != nil && *e.Done {
 		if current, ok := s.todoNow(id); ok && current.DoneAt == nil {
@@ -572,11 +560,9 @@ func (s *Service) remind(ctx context.Context, id string, at, now time.Time) {
 	// notice on every copy.
 	// Feishu's copy, which carries the notes and a link, also stays behind the notice when the origin cannot be told,
 	// with the notice it always had then.
-	lark := &todoReminderSend{private: private || !known, space: space}
-	if !private && !known {
-		lark.noticeTitle, lark.noticeBody = spaceNotice(s.botLang(ctx))
-	}
-	go s.feishuTodoReminderSend(set.MachineID, set.Main, larkTitle, larkBody, todo, lark)
+	to := assistantwire.SessionRef{MachineID: set.MachineID, SessionID: set.Main}
+	reminder := s.larkReminder(ctx, to, todo, larkTitle, larkBody, private, known, space)
+	go s.larkModule().TodoReminder(to, reminder)
 	go s.channelPush(set.MachineID, set.Main, channelTitle, channelBody)
 	s.logf("todo %s: reminded (due %s)", id, at.Format(time.RFC3339))
 }

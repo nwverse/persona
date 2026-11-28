@@ -114,7 +114,11 @@ func (s *Service) supervisedDecisionCandidates(supervisorID string) []Todo {
 	out := todos[:0]
 	for _, t := range todos {
 		a, ok := s.askCopy(t.ID)
-		if !ok || !decisionOpen(&a, t) || !a.RecheckAt.IsZero() || ownerDecisionReturned(t.Supervision) {
+		// A can_wait decision held for a briefing has no card yet and the owner has never seen
+		// this round: an ordinary supervisor-conversation message must neither release the hold
+		// nor settle it (heldForBriefing also clears once a briefing lists it).
+		if !ok || heldForBriefing(&a) || !decisionOpen(&a, t) || !a.RecheckAt.IsZero() ||
+			ownerDecisionReturned(t.Supervision) {
 			continue
 		}
 		out = append(out, t)
@@ -139,7 +143,7 @@ func supervisorOptionLabel(text string, options []DecisionOption) string {
 //
 // The card's action lock is held from the look at the round until the entry is gone, and the entry stays in the book,
 // marked settling, until then: the deadline default and the overdue reminder look for a waiting choice under the same
-// lock (acceptDefault, deadlineHandled), so while this waits for the lock they still find the choice, and once it
+// lock (handleTaskDeadline), so while this waits for the lock they still find the choice, and once it
 // lets go the round is answered.
 //
 // The entry ends here whatever chooseOptionLocked says, since nothing would settle it later (the delivered notice,
@@ -147,7 +151,9 @@ func supervisorOptionLabel(text string, options []DecisionOption) string {
 //   - recorded: the round is answered.
 //   - the round is over or replaced (a zero result), or the words name no option any more: the card was answered
 //     another way, or asks something else; the choice no longer applies.
-//   - the choice did not reach the Agent, or could not be saved: the card keeps waiting, as chooseOption leaves it for
+//   - no Agent can take it now (decisionWaitsForSupervisor, #17431): recorded and handed to the supervisor, the round
+//     answered.
+//   - the choice did not reach the Agent otherwise, or could not be saved: the card keeps waiting, as chooseOption leaves it for
 //     the card and task_decided. Their own option has marked the deadline answered before the send
 //     (deadlineAnswered), so no default follows; the recommended one failing leaves the default to take that same
 //     option at the deadline.
@@ -163,8 +169,14 @@ func (s *Service) settleSupervisorChoice(ctx context.Context, key [3]string, p s
 	if !ok || cur.DoneAt != nil || cur.Supervision == nil || cur.Supervision.State != reviewNeedsUser {
 		return
 	}
+	// An active "Don't handle" hides this round: an option-shaped message in the supervisor
+	// conversation must not reopen and execute it. Fail closed on a read error, like the
+	// deadline sweep, rather than settling against an unknown dismissal state.
+	if dismissed, err := s.decisionDismissed(ctx, cur); err != nil || dismissed {
+		return
+	}
 	a, ok := s.askCopy(id)
-	if !ok || !decisionOpen(&a, cur) || !a.RecheckAt.IsZero() || ownerDecisionReturned(cur.Supervision) ||
+	if !ok || heldForBriefing(&a) || !decisionOpen(&a, cur) || !a.RecheckAt.IsZero() || ownerDecisionReturned(cur.Supervision) ||
 		!p.at.After(a.AskedAt) || !a.AskedAt.Equal(p.asked) {
 		return
 	}
@@ -193,6 +205,10 @@ func (s *Service) handBackOneSupervisorReply(ctx context.Context, r SessionRef, 
 	if !ok || cur.DoneAt != nil || cur.Supervision == nil || cur.Supervision.State != reviewNeedsUser {
 		return
 	}
+	// A hidden ("Don't handle") round stays hidden: free text must not pause or hand it back.
+	if dismissed, err := s.decisionDismissed(ctx, cur); err != nil || dismissed {
+		return
+	}
 	b := &s.accept
 	b.mu.Lock()
 	if !s.loadAcceptLocked(ctx) {
@@ -200,7 +216,7 @@ func (s *Service) handBackOneSupervisorReply(ctx context.Context, r SessionRef, 
 		return
 	}
 	a := b.asks[id]
-	if a == nil || !decideAsk(a) || a.AskedAt.IsZero() || !a.AcceptedAt.IsZero() ||
+	if a == nil || heldForBriefing(a) || !decideAsk(a) || a.AskedAt.IsZero() || !a.AcceptedAt.IsZero() ||
 		!at.After(a.AskedAt) || acceptAskStale(a, cur) || acceptAskEnded(a, cur) || !a.RecheckAt.IsZero() ||
 		ownerDecisionReturned(cur.Supervision) {
 		b.mu.Unlock()
@@ -210,7 +226,8 @@ func (s *Service) handBackOneSupervisorReply(ctx context.Context, r SessionRef, 
 		b.mu.Unlock()
 		return
 	}
-	a.AgentReply = &decisionAgentReply{MachineID: r.MachineID, SessionID: r.SessionID, At: at.UTC(), Text: clip(text, 2000)}
+	a.AgentReply = &decisionAgentReply{MachineID: r.MachineID, SessionID: r.SessionID, At: at.UTC(),
+		Text: clip(text, 2000), FromSupervisor: true}
 	a.DueAt = at.UTC()
 	// Even a failed write must not let this process take the default; the in-memory pause stands and the sweep retries.
 	if err := s.saveAcceptErrLocked(ctx); err != nil {
@@ -251,7 +268,7 @@ func (s *Service) handBackOneSupervisorReply(ctx context.Context, r SessionRef, 
 // Locks, outermost first: the card's action lock (s.reviewDismissals.actions), then s.undelivered.mu, then the book's
 // own mutex. The accept ledger's mutex (s.accept.mu) may be taken under the action lock, and this file never holds
 // it together with the other two. A choice is registered under its card's action lock (holdSupervisorChoice), the
-// lock the deadline default holds while it checks the book once more and takes the recommendation (acceptDefault):
+// lock the deadline default holds while it checks the book once more and takes the recommendation (handleTaskDeadline):
 // a choice either is in the book before the default looks, or finds the round answered and is not registered.
 //
 // A choice whose message went in stays in the book until it is recorded. Whoever learns of the delivery claims the
@@ -341,7 +358,7 @@ func (b *supervisorSettleBook) pruneLocked(now time.Time, room int) {
 
 // holdSupervisorChoice registers the owner's exact choice of to-do id's decision, written in r as message
 // clientMsgID, to settle when that message is delivered. It runs under the card's action lock, which the deadline
-// default holds too (acceptDefault): once this returns the default finds the choice, and a default that got there
+// default holds too (handleTaskDeadline): once this returns the default finds the choice, and a default that got there
 // first has answered the round, so nothing is registered for it.
 func (s *Service) holdSupervisorChoice(ctx context.Context, r SessionRef, clientMsgID, id string, at time.Time, text string) {
 	s.reviewDismissals.actions.acquire(id)
@@ -350,8 +367,14 @@ func (s *Service) holdSupervisorChoice(ctx context.Context, r SessionRef, client
 	if !ok || cur.DoneAt != nil || cur.Supervision == nil || cur.Supervision.State != reviewNeedsUser {
 		return
 	}
+	// An active "Don't handle" hides this round: an option-shaped message in the supervisor
+	// conversation must not hold or settle it. Fail closed on a read error, like the
+	// deadline sweep, rather than acting against an unknown dismissal state.
+	if dismissed, err := s.decisionDismissed(ctx, cur); err != nil || dismissed {
+		return
+	}
 	a, ok := s.askCopy(id)
-	if !ok || !decisionOpen(&a, cur) || !a.RecheckAt.IsZero() || ownerDecisionReturned(cur.Supervision) ||
+	if !ok || heldForBriefing(&a) || !decisionOpen(&a, cur) || !a.RecheckAt.IsZero() || ownerDecisionReturned(cur.Supervision) ||
 		!at.After(a.AskedAt) || supervisorOptionLabel(text, a.Options) == "" {
 		return
 	}

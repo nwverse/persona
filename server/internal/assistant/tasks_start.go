@@ -12,10 +12,13 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/repositorywire"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
 )
@@ -75,6 +78,9 @@ func (s *Service) startPlan(ctx context.Context, id string, edits []PlanTask, re
 			return nil, planInvalid{errors.New("workspace.backend and workspace.container require an explicit machine")}
 		}
 		if err := checkModelID(p.Tasks[i].Model); err != nil { // typed on the card (#1644): refused before anything starts
+			return nil, planInvalid{err}
+		}
+		if err := p.Tasks[i].ModelAliases.Validate(); err != nil {
 			return nil, planInvalid{err}
 		}
 		params := map[string]any{"speed": p.Tasks[i].Speed}
@@ -140,6 +146,20 @@ func (s *Service) startPlan(ctx context.Context, id string, edits []PlanTask, re
 				return nil, planInvalid{err}
 			}
 		}
+		if task.scratchWorkspace() && task.Cwd != "" && (task.WorkspaceResolved == nil || (!task.WorkspaceResolved.Created && !task.WorkspaceResolved.Reused)) {
+			if identity.IsAssistantDir(task.Cwd) {
+				return nil, planInvalid{i18n.Err("rpc-errors.agent_assistant_workspace")}
+			}
+			if task.Machine != "" {
+				if m, ok := s.machineByName(ctx, task.Machine); ok && assistantWorkspace(m, proto.ExpandHome(task.Cwd, m.Home)) {
+					return nil, planInvalid{i18n.Err("rpc-errors.agent_assistant_workspace")}
+				}
+			}
+			return nil, planInvalid{fmt.Errorf("workspace %q cannot be combined with cwd; omit cwd to use a managed scratch directory", workspaceScratch)}
+		}
+		if strings.TrimSpace(task.Cwd) == "" && !task.backendWorkspace() && !s.canInferContainerWorkspace(ctx, *task) && !task.scratchWorkspace() {
+			return nil, planInvalid{errors.New("title, prompt and cwd are required")}
+		}
 		if p.Tasks[i].Machine != "" {
 			if err := s.resolveTaskWorkspace(ctx, &p.Tasks[i]); err != nil {
 				return nil, planInvalid{err}
@@ -160,6 +180,10 @@ func (s *Service) startPlan(ctx context.Context, id string, edits []PlanTask, re
 		if supervisors[i], err = s.planTaskSupervisor(ctx, p.Conversation, *task); err != nil {
 			return nil, err
 		}
+	}
+	// Waiting cards may have changed, or gained a conflicting association, since planning.
+	if err := s.checkPlanRepositoryDuplicates(ctx, p.Tasks); err != nil {
+		return nil, planInvalid{err}
 	}
 	p.State = planStarted
 	for i := range p.Tasks {
@@ -293,12 +317,8 @@ func (s *Service) startPlan(ctx context.Context, id string, edits []PlanTask, re
 			continue
 		}
 		t.TodoID = todo.ID
+		s.saveApprovedPRBlockers(ctx, todo.ID, t.BlockedByPR, true)
 		if s.settings(ctx).todosV2On() {
-			if len(t.BlockedByPR) > 0 {
-				if err := s.persistExternalPRBlockers(ctx, todo.ID, t.BlockedByPR); err != nil {
-					s.logf("task %s: persist external_pr blockers: %v", todo.ID, err)
-				}
-			}
 			afterIDs := cleanIDs(slices.Concat(t.After, todo.After))
 			if len(afterIDs) > 0 {
 				s.syncAfterBlockers(ctx, todo.ID, afterIDs, t.UnlockStage, t.UnlockContracts)
@@ -312,10 +332,6 @@ func (s *Service) startPlan(ctx context.Context, id string, edits []PlanTask, re
 			q := s.pendingPlacementQueueEntry(ctx, p.ID, pendingPlacementBatchSize, pendingPlacementBatchIdx, s.placementNow())
 			pendingPlacementBatchIdx++
 			t.Queue = &q
-		} else if s.settings(ctx).todosV2On() && len(t.BlockedByPR) > 0 {
-			if refs := s.activeTodoBlockerRefs(ctx, todo.ID); len(refs) > 0 {
-				t.Queue = s.blockerWaitQueue(refs)
-			}
 		}
 		if t.Queue == nil && t.Workspace != nil && t.Workspace.Mode == workspaceExisting && (!t.WorkspaceInferred || t.Workspace.Queue) && t.WorkspaceResolved != nil {
 			effMachine := s.effectiveBoardMachine(t.Machine)
@@ -334,6 +350,15 @@ func (s *Service) startPlan(ctx context.Context, id string, edits []PlanTask, re
 				planQueuedKeys[wsKey] = true
 			} else if owner == nil {
 				planOwners[wsKey] = Todo{ID: todo.ID, Title: todo.Title}
+			}
+		}
+		if t.Queue == nil {
+			readiness, err := s.taskTodoReadiness(ctx, todo, *t)
+			if err != nil {
+				s.logf("task %s: approved start: read prerequisites: %v", todo.ID, err)
+			}
+			if err != nil || !readiness.ready() {
+				t.Queue = s.blockerWaitQueue(ctx, readiness.refs())
 			}
 		}
 		if t.Queue != nil {
@@ -374,6 +399,8 @@ func (s *Service) startPlan(ctx context.Context, id string, edits []PlanTask, re
 			}
 			return nil, err
 		}
+	} else {
+		s.rememberPlannedWriteScopes(ctx, p)
 	}
 	s.event(ctx, map[string]any{"type": "task_plan", "plan": s.planWithSpace(ctx, p)})
 	// Pre-claim workspaces that have a later queued sibling in this same plan so deterministic FIFO order holds
@@ -617,11 +644,16 @@ func (s *Service) startRemedying(ctx context.Context, t Todo) bool {
 }
 
 // todoAgentStopped: nothing runs agent a now, so a new agent may take over its to-do: its session is listed stopped
-// (switchStopped) or archived, or its computer is gone from the hub. Not listed at all, or the computer not reached,
-// is not known to be stopped.
+// (switchStopped) or archived, its computer is gone from the hub, or its computer authoritatively confirms via
+// session.info that no such session exists there. An unlisted session whose existence cannot be ruled out (for
+// example, an aged-out Antigravity session still on disk beyond the recent list cap, an away runtime, a known
+// no_transcript session, or an unreachable computer) stays fail-closed as not stopped.
 func (s *Service) todoAgentStopped(ctx context.Context, a TodoAgent) bool {
-	stopped, _ := s.todoAgentStopPresence(ctx, a)
-	return stopped
+	_, stopped, listed, listErr := s.todoAgentStopPresenceRow(ctx, a)
+	if stopped || listed || listErr != nil {
+		return stopped
+	}
+	return s.todoAgentConfirmedMissing(ctx, a)
 }
 
 // todoAgentStopPresence is todoAgentStopped plus listed: listed says a session list answered and some row names
@@ -631,29 +663,47 @@ func (s *Service) todoAgentStopped(ctx context.Context, a TodoAgent) bool {
 // stop answer; an id no row or alias names can still be settled by the computer's authoritative "no such session"
 // stop answer.
 func (s *Service) todoAgentStopPresence(ctx context.Context, a TodoAgent) (stopped, listed bool) {
+	_, stopped, listed, _ = s.todoAgentStopPresenceRow(ctx, a)
+	return stopped, listed
+}
+
+// todoAgentStopPresenceRow checks a's computer session list once, matching by SessionID or Aliases so an Antigravity
+// conversation running in a terminal pane under a pane row is still seen as live. Any live matching row wins, and among
+// live matches a terminal-backed row takes precedence so continuation never routes a terminal pane to session.close.
+func (s *Service) todoAgentStopPresenceRow(ctx context.Context, a TodoAgent) (row proto.Session, stopped, listed bool, listErr error) {
 	list, err := s.sessions(ctx, a.MachineID)
 	if errors.Is(err, ErrNoDevice) {
-		return true, false
+		return proto.Session{}, true, false, nil
 	}
 	if err != nil {
-		return false, false
+		return proto.Session{}, false, false, err
 	}
 	// Every row naming the id counts: a stopped alias row can sort before the live exact row (runtime
 	// fork aliases), so one stopped match must not hide another live match. Any live match wins.
 	live := false
+	liveHasTerminal := false
 	for _, c := range list {
 		if !sessionNamesID(c, a.SessionID) {
 			continue
 		}
-		listed = true
-		if !(c.Archived || switchStopped(c)) {
+		cLive := !(c.Archived || switchStopped(c))
+		cTerm := c.PaneID != "" || (c.Capabilities != nil && c.Capabilities.Terminal)
+		if !listed {
+			row = c
+			listed = true
+		}
+		if cLive {
+			if !live || (cTerm && !liveHasTerminal) {
+				row = c
+				liveHasTerminal = cTerm
+			}
 			live = true
 		}
 	}
 	if !listed {
-		return false, false
+		return proto.Session{}, false, false, nil
 	}
-	return !live, true
+	return row, !live, true, nil
 }
 
 // sessionNamesID reports whether row is id or names id as another of its machine-known ids (proto.Session.Aliases).
@@ -691,6 +741,32 @@ func (s *Service) otherTodoOwnsNamedSession(ctx context.Context, a TodoAgent, to
 		}
 	}
 	return false
+}
+
+// todoAgentConfirmedMissing probes a's computer directly via session.info to confirm that no such session exists
+// there. Only an authoritative missing-session refusal (not_found with confirmed_missing=true or reason=unknown_session)
+// returns true; existing/aged-out sessions, no_transcript, away runtimes, older nodes, and transport errors stay false.
+func (s *Service) todoAgentConfirmedMissing(ctx context.Context, a TodoAgent) bool {
+	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	err := s.call(cctx, a.MachineID, "session.info", map[string]any{"session_id": a.SessionID}, nil)
+	return sessionConfirmedMissing(err)
+}
+
+// sessionConfirmedMissing reports whether err is a node's authoritative confirmation that a session does not exist.
+func sessionConfirmedMissing(err error) bool {
+	var re *rpc.Error
+	if !errors.As(err, &re) || re.Code != codeSessionNotFound || len(re.Data) == 0 {
+		return false
+	}
+	var data struct {
+		Reason           string `json:"reason"`
+		ConfirmedMissing bool   `json:"confirmed_missing"`
+	}
+	if json.Unmarshal(re.Data, &data) != nil {
+		return false
+	}
+	return data.ConfirmedMissing || data.Reason == proto.NotFoundUnknownSession
 }
 
 // agyCompanionIDRe is the Antigravity companion row id agy-<conversation-uuid> shape the node's
@@ -825,6 +901,77 @@ func (s *Service) takeTodoForTask(ctx context.Context, planID, conversation stri
 	return formatTodo(t), nil
 }
 
+// runtimeCanClose reports whether c is a non-terminal runtime session that explicitly advertises session.close.
+// Terminal-backed sessions (including pi/omp inside a terminal pane) and assistant conversations never match.
+func runtimeCanClose(c proto.Session) bool {
+	return c.SourceKind == proto.SourceRuntime &&
+		!c.Assistant &&
+		c.PaneID == "" &&
+		c.Capabilities != nil &&
+		!c.Capabilities.Terminal &&
+		c.Capabilities.Close != nil && *c.Capabilities.Close
+}
+
+// runtimeCanInterruptOnly reports whether c is a non-terminal runtime session without session.close
+// (such as Antigravity Desktop, DSH, Managed Agents, or opencode TUI) whose execution is controlled by session.interrupt.
+func runtimeCanInterruptOnly(c proto.Session) bool {
+	return c.SourceKind == proto.SourceRuntime &&
+		!c.Assistant &&
+		c.PaneID == "" &&
+		c.Capabilities != nil &&
+		!c.Capabilities.Terminal &&
+		(c.Capabilities.Close == nil || !*c.Capabilities.Close) &&
+		c.Capabilities.Interrupt
+}
+
+// runtimeSessionBusy reports whether a runtime session has active or queued work that must be interrupted before
+// releasing its to-do link.
+func runtimeSessionBusy(c proto.Session) bool {
+	return c.Status == proto.StatusWorking ||
+		c.Status == proto.StatusBlocked ||
+		c.Starting ||
+		c.State == proto.StateWorking ||
+		c.State == proto.StateNeedsYou ||
+		c.BackgroundWorking ||
+		len(c.Background) > 0 ||
+		len(c.Queued) > 0
+}
+
+// stopContinuedAgent stops one active predecessor Agent during a task_plan(continues=...) handoff (#16231).
+// Terminal-backed Agents always use session.stop so their terminal pane stays open (#4754).
+// Non-terminal runtime sessions use their declared lifecycle control: session.close when Capabilities.Close is true
+// (e.g. native Antigravity companion, Paseo, Opencode companion, Grok, Orca, T3Code, Cindy, Pi Web), or
+// session.interrupt when Close is unavailable and Interrupt is true while busy (e.g. Antigravity Desktop, DSH,
+// Managed Agents, Opencode TUI). When an unlisted non-terminal session answers no_terminal to session.stop,
+// session.close is attempted only if the live session list confirmed no terminal pane exists for it.
+func (s *Service) stopContinuedAgent(ctx context.Context, a TodoAgent, sess proto.Session, listed bool, listErr error) error {
+	targetID := a.SessionID
+	if listed && sess.SessionID != "" && (sess.PaneID != "" || runtimeCanClose(sess) || runtimeCanInterruptOnly(sess)) {
+		targetID = sess.SessionID
+	}
+	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	switch {
+	case listErr == nil && runtimeCanClose(sess):
+		return s.call(cctx, a.MachineID, "session.close", map[string]any{"session_id": targetID}, nil)
+	case listed && runtimeCanInterruptOnly(sess):
+		if !runtimeSessionBusy(sess) {
+			return nil
+		}
+		return s.call(cctx, a.MachineID, "session.interrupt", map[string]any{"session_id": targetID}, nil)
+	default:
+		err := s.call(cctx, a.MachineID, deviceSessionStop, map[string]any{"session_id": targetID}, nil)
+		canFallbackClose := listErr == nil &&
+			!sess.Assistant &&
+			sess.PaneID == "" &&
+			(sess.Capabilities == nil || (!sess.Capabilities.Terminal && (sess.Capabilities.Close == nil || *sess.Capabilities.Close)))
+		if canFallbackClose && isNoTerminalStopError(err) {
+			return s.call(cctx, a.MachineID, "session.close", map[string]any{"session_id": targetID}, nil)
+		}
+		return err
+	}
+}
+
 // stopContinuedTaskAgents is an explicit handoff, not the idle task-closure pass: stop the old process but keep its
 // terminal and history. A refusal leaves the handoff failed on this to-do, with no replacement Agent.
 func (s *Service) stopContinuedTaskAgents(ctx context.Context, todo Todo) ([]TodoAgent, error) {
@@ -860,8 +1007,13 @@ func (s *Service) stopContinuedTaskAgents(ctx context.Context, todo Todo) ([]Tod
 		} else if c, ok := s.session(ctx, a.MachineID, a.SessionID); ok {
 			sess, hasSess = c, true
 		}
+		liveRow, isStopped, listed, listErr := s.todoAgentStopPresenceRow(ctx, a)
 		if !hasSess {
-			sess = proto.Session{MachineID: a.MachineID, SessionID: a.SessionID}
+			if listed {
+				sess, hasSess = liveRow, true
+			} else {
+				sess = proto.Session{MachineID: a.MachineID, SessionID: a.SessionID}
+			}
 		}
 		if refused, why := sessionSafetyRefusal(sess); refused {
 			return nil, handoffBlockerError{
@@ -869,27 +1021,41 @@ func (s *Service) stopContinuedTaskAgents(ctx context.Context, todo Todo) ([]Tod
 				msg:  fmt.Sprintf("continues: agent %s/%s on to-do %s is blocked by a provider safety refusal (%s); safety refusals remain recorded blockers", a.MachineID, short(a.SessionID), todo.ID, why),
 			}
 		}
-		if s.sessionUnresolvedApproval(sess) {
+		if listed {
+			if refused, why := sessionSafetyRefusal(liveRow); refused {
+				return nil, handoffBlockerError{
+					code: "safety_refusal",
+					msg:  fmt.Sprintf("continues: agent %s/%s on to-do %s is blocked by a provider safety refusal (%s); safety refusals remain recorded blockers", a.MachineID, short(a.SessionID), todo.ID, why),
+				}
+			}
+		}
+		if s.sessionUnresolvedApproval(sess) || (listed && s.sessionUnresolvedApproval(liveRow)) {
 			return nil, handoffBlockerError{
 				code: "unresolved_approval",
 				msg:  fmt.Sprintf("continues: agent %s/%s on to-do %s has an unresolved approval or question; resolve it first", a.MachineID, short(a.SessionID), todo.ID),
 			}
 		}
-		isStopped, listed := s.todoAgentStopPresence(ctx, a)
+		// A list row that is live (listed and not stopped) contradicting the stop answer stays hard.
+		// "listed but stopped" only reaches stop for the companion-uuid verification call and may be
+		// reconciled by an authoritative not_found from the node.
+		liveListed := listed && !isStopped
+		confirmedMissing := false
+		if !isStopped && !listed && listErr == nil && s.todoAgentConfirmedMissing(ctx, a) {
+			s.logf("continues: agent %s/%s on to-do %s is confirmed missing on its computer; letting its stale link go", a.MachineID, a.SessionID, todo.ID)
+			s.endSessionCards(a.MachineID, a.SessionID)
+			isStopped = true
+			confirmedMissing = true
+		}
 		// For the companion agy-<uuid> form a stopped exact row can coexist with two live panes whose
 		// double attribution made the node omit the alias, so presence alone cannot certify it stopped:
-		// always ask the node's raw-pane authority for that form even when the list says stopped.
-		if !isStopped || agyCompanionIDRe.MatchString(a.SessionID) {
-			cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-			err := s.call(cctx, a.MachineID, deviceSessionStop, map[string]any{"session_id": a.SessionID}, nil)
-			if isNoTerminalStopError(err) {
-				err = s.call(cctx, a.MachineID, "session.close", map[string]any{"session_id": a.SessionID}, nil)
+		// always ask the node's raw-pane authority for that form even when the list says stopped, unless
+		// session.info already certified confirmed_missing (which vetoes on raw pane attribution and presence lock).
+		if (!isStopped || agyCompanionIDRe.MatchString(a.SessionID)) && !confirmedMissing {
+			target := sess
+			if listed {
+				target = liveRow
 			}
-			cancel()
-			// A list row that is live (listed and not stopped) contradicting the stop answer stays hard.
-			// "listed but stopped" only reaches here for the companion-uuid verification call and may be
-			// reconciled by an authoritative not_found from the node.
-			liveListed := listed && !isStopped
+			err := s.stopContinuedAgent(ctx, a, target, listed, listErr)
 			switch {
 			case err == nil:
 				s.endSessionCards(a.MachineID, a.SessionID)
@@ -982,6 +1148,26 @@ func (s *Service) releaseTakenTodo(id string) {
 // (node's claudeStartWait, #1396).
 var taskStartTimeout = 5 * time.Minute
 
+func (t *PlanTask) planStartTimeout() time.Duration {
+	repositories := 0
+	if w := t.WorkspaceResolved; w != nil {
+		repositories = len(w.Repositories)
+	}
+	if t.containerWorkspace() {
+		repositories = max(repositories, len(t.Workspace.Container.SelectedRepoIDs))
+	}
+	if repositories == 0 && t.WorkspaceResolved == nil && t.backendOperationID() != "" {
+		// Admission loads an unresolved operation's frozen repository set after the start deadline is set.
+		repositories = repositorywire.MaxTaskRepositories
+	}
+	if repositories == 0 {
+		return taskStartTimeout
+	}
+	// Leave room for an old workspace's cancellation and the new workspace's acquisition,
+	// in addition to mirror preparation, direct checkout, and launching the agent.
+	return taskStartTimeout + assistantwire.BackendWorkspacePrepareTimeout(repositories) + 2*assistantwire.BackendWorkspaceRPCTimeout
+}
+
 // taskFailTimeout bounds recording a failed start (the todo, the plan, the receipt), after the start's own time.
 const taskFailTimeout = 30 * time.Second
 
@@ -1044,53 +1230,34 @@ func (s *Service) closeDeferredTaskStart(ctx context.Context, t *PlanTask, mid, 
 	}
 }
 
-// parkActiveTodoBlockers checks whether t currently has active persistent blockers under todos_v2.
-// When blocked, it re-parks the plan task into blockerWaitQueueKey (clearing any prior Claimed/Gateway/Workspace
-// queue state while keeping t.Machine and t.Cwd intact) and returns true so runPlanTaskStart aborts launch cleanly
-// without marking the to-do failed. When todos_v2 is off, this is a zero-overhead no-op returning false.
-func (s *Service) parkActiveTodoBlockers(ctx context.Context, planID string, i int, t PlanTask, retry bool) bool {
-	if !s.settings(ctx).todosV2On() {
-		return false
+// deferBlockedTaskStart returns a known-unsent start to a retryable queue.
+func (s *Service) deferBlockedTaskStart(ctx context.Context, t PlanTask, blocked *todoStartBlocked, retry bool) {
+	if blocked.err != nil {
+		s.logf("task %s: defer start: read prerequisites: %v", t.TodoID, blocked.err)
 	}
-	refs := s.activeTodoBlockerRefs(ctx, t.TodoID)
-	if len(refs) == 0 {
-		return false
-	}
-	q := s.blockerWaitQueue(refs)
+	q := s.blockerWaitQueue(ctx, blocked.refs)
 	q.Retry = retry
-	pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), taskFailTimeout)
-	defer cancel()
+	policy := queueCAS
 	switch {
 	case t.RequestGate != "" && t.Queue != nil:
-		s.replaceTaskQueue(pctx, t, q, queueOwnerStart)
+		policy = queueOwnerStart
 	case t.claimedGatewayStart():
-		s.replaceTaskQueue(pctx, t, q, queueQuotaStart)
-	case t.Queue != nil && t.Queue.Claimed:
-		s.replaceTaskQueue(pctx, t, q, queueCAS)
-	default:
-		var savedPlacement *placement
-		if err := s.patchPlanTask(pctx, planID, i, func(pt *PlanTask) {
-			if pt.TodoID != t.TodoID {
-				return
-			}
-			pt.Queue = q
-			pt.Placement = queuedPlacement(*pt, q)
-			savedPlacement = pt.Placement
-			pt.Error, pt.ErrorCode, pt.ErrorArgs = "", "", nil
-		}); err != nil {
-			s.logf("task %s: park active todo blockers: %v", t.TodoID, err)
-		} else if savedPlacement != nil {
-			s.savePlacement(pctx, savedPlacement)
+		policy = queueQuotaStart
+	}
+	if t.Queue != nil && (blocked.err != nil || blocked.after && t.Queue.Workspace != nil) {
+		*q = *t.Queue
+		q.Claimed, q.NextAt = false, time.Now().UTC()
+		if ws := t.Queue.Workspace; ws != nil && len(blocked.refs) > 0 {
+			*q = s.workspaceAfterWaitEntry(ctx, ws.Machine, ws.Path, blocked.refs, t.Queue)
 		}
 	}
-	s.logf("task %s: deferred start until active todo blockers clear (%d active)", t.TodoID, len(refs))
-	return true
+	s.replaceTaskQueue(ctx, t, q, policy)
 }
 
 // runPlanTaskStart is the shared start body; its caller owns the idle reservation through every return path.
 func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTask, retry bool) {
 	t.planID, t.planIndex = planID, i
-	ctx, cancel := context.WithTimeout(context.Background(), taskStartTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), t.planStartTimeout())
 	defer cancel()
 	if t.RequestGate != "" {
 		queued := t.Queue
@@ -1115,9 +1282,6 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 			t.admissionRelease = nil
 		}
 	}()
-	if s.parkActiveTodoBlockers(ctx, planID, i, t, retry) {
-		return
-	}
 	placed, placedWhy, placedPermission := t.Machine, t.Why, t.Permission
 	if t.Role == roleLeader { // legacy one-shot tool discovery may wait for this link (task_leader.go)
 		s.leaderStarts.Add(1)
@@ -1125,6 +1289,7 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 	}
 	t.Permission = strings.TrimSpace(t.Permission)
 	mid, sid, err := s.startTaskAgent(ctx, &t, retry)
+	var blocked *todoStartBlocked
 	var lost startLinkLost
 	var quota *gatewayQuotaWaitError
 	var wsWait *workspaceBusyQueueError
@@ -1133,11 +1298,12 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 		// a whole start's time of its own (the first may have spent its own on the dead link). Not counted against
 		// the launcher (#7511).
 		s.logf("task %s: start: %v; the link to %s dropped and came back without the agent; starting once more", t.TodoID, err, t.Machine)
-		rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), taskStartTimeout)
+		rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), t.planStartTimeout())
 		defer rcancel()
 		ctx = rctx
 		mid, sid, err = s.startTaskAgent(ctx, &t, retry)
-	} else if !t.startWithoutReplay() && err != nil && ctx.Err() == nil && !startStalled(err) && !errors.As(err, &quota) && !errors.As(err, &wsWait) {
+	} else if !t.startWithoutReplay() && err != nil && ctx.Err() == nil && !startStalled(err) &&
+		!errors.As(err, &quota) && !errors.As(err, &wsWait) && !errors.As(err, &blocked) {
 		// The machine's link dropped (a node restarting, a tunnel blinking): try once more after a moment. Any other
 		// launcher failure may move a flexible task, after verifying its directory on the destination.
 		// An unknown result (the wait ran out or the link dropped while the answer was out) already went through
@@ -1171,6 +1337,10 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 			case <-ctx.Done():
 			}
 		}
+	}
+	if errors.As(err, &blocked) {
+		s.deferBlockedTaskStart(ctx, t, blocked, retry)
+		return
 	}
 	if errors.As(err, &quota) {
 		if saveErr := s.persistGatewayWait(ctx, t, quota.queue); saveErr != nil {
@@ -1622,8 +1792,20 @@ func (s *Service) retryTaskStart(ctx context.Context, todoID string, with retryW
 	}
 	t.Permission = strings.TrimSpace(t.Permission)
 	if t.Machine == "" {
-		if with.launcher != "" || with.answer != "" {
-			return nil, false, i18n.Err("assistant-tasks.no_machine", i18n.Args{"machine": strconv.Quote(t.Machine)})
+		if with.answer != "" {
+			return nil, false, errAnswerNotWaiting
+		}
+		if with.launcher == "" && with.model != "" {
+			return nil, false, planInvalid{i18n.Err("assistant-tasks.retry_model_without_launcher")}
+		}
+		if err := checkModelID(with.model); err != nil {
+			return nil, false, planInvalid{err}
+		}
+		from := s.ranLauncher(ctx, t)
+		if with.launcher != "" {
+			t.Launcher, t.Model, t.Tier = with.launcher, with.model, ""
+			t.LauncherDefaultModel = with.model == ""
+			t.RetryWith = nil
 		}
 		reopened, ok, err := s.reopenFailedTodo(ctx, todoID)
 		if err != nil {
@@ -1638,15 +1820,29 @@ func (s *Service) retryTaskStart(ctx context.Context, todoID string, with retryW
 		}
 		q := s.pendingPlacementQueueEntry(ctx, p.ID, 1, 0, s.placementNow())
 		q.Retry = true
+		var savedPlacement *placement
 		if err := s.patchPlanTask(ctx, p.ID, i, func(pt *PlanTask) {
 			*pt = t
 			pt.Queue = &q
+			pt.Placement = nil
 			pt.Placement = queuedPlacement(*pt, &q)
+			savedPlacement = pt.Placement
 			pt.WorkspaceError = nil
 			pt.Error, pt.ErrorCode, pt.ErrorArgs, pt.RetryWith = "", "", nil, nil
 		}); err != nil {
-			s.logf("plan %s: %v", p.ID, err)
+			s.logf("task %s: retry placement requeue failed (plan %s): %v", todoID, p.ID, err)
+			if ferr := s.failTodo(ctx, todoID, err.Error()); ferr != nil {
+				s.logf("task %s: retry placement rollback fail: %v", todoID, ferr)
+			}
+			return nil, false, err
 		}
+		if savedPlacement != nil {
+			s.savePlacement(ctx, savedPlacement)
+		}
+		if with.launcher != "" && with.launcher != from && with.by != "" {
+			s.remedyStep(ctx, p.Conversation, todoID, startRemedyBody{Action: "retry", By: with.by, LauncherFrom: from, LauncherTo: with.launcher})
+		}
+		s.logf("task %s: retrying its start via placement queue (plan %s)", todoID, p.ID)
 		started = true
 		s.endTaskStart(todoID, st, proto.Session{})
 		s.onPendingPlacementEnqueued(ctx, p.ID, todoID, 1)

@@ -199,23 +199,23 @@ export function PagedSessionList<T>({ root, path, identity, compare, removeIdent
   const sidebarList = Boolean(grouping);
   useLayoutEffect(() => { if (presentation || sidebarList) root.setPresentation(presentation); }, [root, presentation, sidebarList]);
   const page = useSyncExternalStore(list.subscribe, list.getSnapshot, list.getSnapshot);
-  const [facets, setFacets] = useState<ListCounts | null>(null);
-  const [facetError, setFacetError] = useState("");
-  // Retry on a failed scoped facets read: read it again now
-  const [facetAttempt, setFacetAttempt] = useState(0);
-  const [scopeCounts, setScopeCounts] = useState<ListCounts | null>(null);
-  const [scopeError, setScopeError] = useState("");
+  const rootPage = useSyncExternalStore(root.subscribe, root.getSnapshot, root.getSnapshot);
   const scopeQuery = useMemo(() => {
     const scope = { ...filters };
     for (const key of CHIP_KEYS) delete scope[key];
     return countsQuery(scope);
   }, [filters]);
-  const rootPage = useSyncExternalStore(root.subscribe, root.getSnapshot, root.getSnapshot);
   // Counts without state keep other state tabs reachable; machine scopes disambiguate computer-local groups.
   const facetFilters = useMemo(() => ({ ...(q ? { q } : {}), ...(provider ? { provider } : {}), ...(spaceMachine ? { machine_id: spaceMachine } : {}), ...narrowed, ...exclude }), [q, provider, spaceMachine, narrowed, exclude]);
   // Unscoped counts are the root's own: follow them. Scoped counts are read on their own, now and after hints (one read
   // per hint window, lib/hinted-read.ts); they do not follow the root's counts, which land for that same hint.
   const facetScoped = Object.keys(facetFilters).length > 0;
+  const [facets, setFacets] = useState<ListCounts | null>(() => (facetScoped ? null : rootPage.counts));
+  const [facetError, setFacetError] = useState("");
+  // Retry on a failed scoped facets read: read it again now
+  const [facetAttempt, setFacetAttempt] = useState(0);
+  const [scopeCounts, setScopeCounts] = useState<ListCounts | null>(() => (scopeQuery === "counts=1" ? rootPage.counts : null));
+  const [scopeError, setScopeError] = useState("");
   const facetQuery = useMemo(() => countsQuery(facetFilters), [facetFilters]);
   // With no state tab and no browsed value the filtered list's own per-hint counts read is the facet query: follow it.
   // Drawn as groups the filtered list is not read, so the facets are read on their own.
@@ -457,6 +457,10 @@ export function PagedSessionList<T>({ root, path, identity, compare, removeIdent
     return picked && !listed.some((g) => g.key === picked.key) ? [...listed, allGroups?.find((g) => g.key === picked.key) ?? { ...picked, count: 0, needs: 0 }] : listed;
   }, [allGroups, picked]);
   const machines = useMemo(() => Object.entries(rootPage.counts?.machine ?? {}).filter(([id]) => id).sort(([a], [b]) => a.localeCompare(b)), [rootPage.counts]);
+  // By space with sessions on more than one computer: each computer's spaces under its heading (#13522, as iOS's By
+  // Project). The whole list's computers decide it, so a chip that leaves one computer's sessions moves no level.
+  const computers = rootPage.counts ? machines.filter(([, n]) => n > 0).length : groupMachines(allGroups ?? []);
+  const byComputer = cataloged && dimension === "group" && computers > 1;
   const dimensions: { key: typeof dimension; label: string }[] = personal
     ? [{ key: "", label: t("paged-agents.recent") }, { key: "group", label: t("paged-agents.account") }]
     : [{ key: "", label: t("paged-agents.recent") }, { key: "machine", label: t("paged-agents.machine") }, { key: "project", label: t("paged-agents.project") }, { key: "group", label: t("paged-agents.group") }];
@@ -565,7 +569,7 @@ export function PagedSessionList<T>({ root, path, identity, compare, removeIdent
       {sections && <>
         {allGroups && (allGroups.length > 0 || (dimension === "state" && Boolean(heldSeen?.rows.length) && (chipless || chip.state === "unread"))) && <Suspense fallback={loadingLine}>
           <GroupedSessions groups={allGroups} dimension={dimension as GroupDimension} kind={personal ? "personal" : "runtime"} scope={groupScope} source={source}
-            renderRow={renderRow} groupName={groupName} groupLead={groupLead} groupTip={groupTip} machineName={machineName} open={openPlace} foldScope={grouping?.foldScope} heldSeen={heldSeen} placeOf={placeOf} justFinished={justFinished} chipless={chipless} />
+            renderRow={renderRow} groupName={groupName} groupLead={groupLead} groupTip={groupTip} machineName={machineName} open={openPlace} foldScope={grouping?.foldScope} heldSeen={heldSeen} placeOf={placeOf} justFinished={justFinished} chipless={chipless} byComputer={byComputer} machineOrder={machineOrder} />
         </Suspense>}
         {!allGroups && !grouped.error && loadingLine}
         {grouped.error && <ListError text={failureText(grouped.error)} onRetry={grouped.retry} />}

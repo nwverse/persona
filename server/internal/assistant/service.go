@@ -15,8 +15,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/moduleswitch"
-
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/kernel"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/seam"
@@ -30,6 +28,7 @@ import (
 	"github.com/nwverse/persona/server/internal/knowledgeuihost"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/modelhttp"
+	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/remoteimage"
@@ -55,6 +54,9 @@ type Options struct {
 	AgentDirs AgentDirs
 	// HerdrSessions keeps each computer's blocked named herdr sessions (herdr_sessions.go): the devices; nil: none.
 	HerdrSessions HerdrSessions
+	// OrcaChats says which computers start a person's New Agents as Orca chats (orca_chat_default.go): the devices;
+	// nil: none does.
+	OrcaChats OrcaChats
 	// SecretKey is the path of the key the model providers' keys are sealed with (the manager's own secret.key,
 	// models_launchers.go); "" makes one for this run only (tests).
 	SecretKey string
@@ -86,16 +88,23 @@ type Options struct {
 	// knob as RecordingTimings is. Unset, the module runs with its defaults.
 	LarkTimings     map[string]time.Duration
 	LarkTimingLists map[string][]time.Duration
+	// SpeakerTurnsImport enables the debug-only PUT /api/v1/recordings/{id}/speakers/turns route (#17674), matching
+	// manager.json's kb.speaker_turns_import. Read at start only; off by default.
+	SpeakerTurnsImport bool
 }
 
 // Service is the assistant. It implements Handler.
 type Service struct {
+	blockerReconcile todoBlockerReconciler
+	mergeTrain       mergeTrainCoordinator
 	// modules are the feature modules loaded (modules.go); nil, none.
 	modules *kernel.Kernel
 	// moduleSwitch is the same list as the provider seams read it (moduleswitch): recording's and Lark's layers.
 	moduleSwitch    moduleswitch.Set
 	modulesOff      []string // the ids the modules setting switched off at start (loadModules): built-in and client-only
 	compactRecovery compactRecoveryCache
+	agyNodePush     agyNodeConfigPush
+	botmuxOwnerPush botmuxOwnerPush // the BotMux Owner Union ID's pushes to the nodes (agents_botmux_owner.go)
 	// nodeRecovery tracks node online/boot timestamps to run recovery sweeps after outages or reboots (#14781).
 	nodeRecovery nodeRecoveryBook
 	// sendFanout: whom each conversation woke with conversation_send lately (conversation_fanout.go).
@@ -110,6 +119,8 @@ type Service struct {
 	projectReview *projectReview
 	// herdrSessions keeps each computer's blocked named herdr sessions (herdr_sessions.go); nil: none.
 	herdrSessions HerdrSessions
+	// orcaChats says which computers start a person's New Agents as Orca chats (orca_chat_default.go); nil: none.
+	orcaChats OrcaChats
 	// remoteImages fetches the pictures replies name by address for the apps (remote_image.go).
 	remoteImages *remoteimage.Fetcher
 	// channelPicture fetches an answer's pictures for a channel that sends them (channels_images.go): remoteImages.Get,
@@ -119,6 +130,8 @@ type Service struct {
 	inboxExt inboxExtensionCache
 	// extTr are the extensions' transcription jobs running now (extension_transcribe.go).
 	extTr extTranscriptions
+	// integrationReads is the owning extension manager's settings reader, installed before Run.
+	integrationReads integrationReads
 	// id is Options.ID: the manager this assistant is.
 	id               string
 	repositoriesMu   sync.Mutex
@@ -171,7 +184,10 @@ type Service struct {
 	// listen; nil: none.
 	heard ownerHeard
 	// humanSent: the messages a person's own app sent, as the hub vouched (secret_handoff.go).
-	humanSent      humanSends
+	humanSent humanSends
+	// originDevices tracks the hub-authenticated paired device ID of the latest user turn per conversation
+	// (connector_context.go).
+	originDevices  conversationOriginDevices
 	storeApprovals storeApprovals
 	ownerWaits     ownerActionWaits
 	routineChecks  routineCheckApprovalBook
@@ -212,6 +228,9 @@ type Service struct {
 	// todoAskAfter is how long a linked to-do goes without progress before its recurring check asks the owner (0:
 	// scheduleAskAfter's floor; tests shorten it, schedule_todo_evidence.go).
 	todoAskAfter time.Duration
+	// logicalInputClock is the clock a logical input's delivery deadline is checked against (logical_undelivered.go;
+	// nil: time.Now, tests set it).
+	logicalInputClock func() time.Time
 	// retryNow is the clock a due retry checks the task's time against (retryStillDue; nil: time.Now, tests set it).
 	retryNow func() time.Time
 	// machineNow is the clock collectMachineSnapshots checks sample freshness and silent-node age against (nil: time.Now, tests set it).
@@ -267,6 +286,7 @@ type Service struct {
 	agentNames       agentNamingBook        // agent_naming.go
 	taskActivity     taskActivityBook       // task_close_activity.go: owner input/view activity, not read receipts
 	taskCloseStops   taskCloseStopBook      // tasks_close_stops.go: stopped Agents of completed tasks
+	spawnedDone      spawnedDoneBook        // tasks_spawned_close.go: completed task_spawn sessions on open to-dos
 	prefs            settingsBook           // profile.go
 	guard            dispatchGuardBook      // dispatch_guard.go
 	main             mainBook               // start.go
@@ -305,6 +325,11 @@ type Service struct {
 	conversationWrites   sync.RWMutex
 
 	modelPicks modelPickBook // model_pick.go
+	// execChannels caches the managed channels for reads (execution_channels.go); lastGood is the conversations'
+	// last known good execution (execution_lastgood.go).
+	execChannels execChannelBook
+	// lastGood: see execChannels.
+	lastGood lastGoodBook
 	// noBackground: there is no background supervisor whatever the setting says, so the main conversation gets its
 	// own tasks' signals. Only the tests of what the main conversation's own supervision does set it; the hub never does.
 	noBackground bool
@@ -335,7 +360,10 @@ type Service struct {
 	attention      attentionClock         // attention.go: the attention mode as last read, and its end
 	deploy         deployProbe            // deploy_check.go: is the work in the running hub
 	prEventRoute   prEventRouteBook       // pr_status_route.go: opt-in direct PR-event routing dedupe
+	prFeedback     prFeedbackBook         // pr_feedback.go: per-PR feedback cursors and routing serialization
 	parkReplies    parkReplyBook          // park_reply.go: bounded source reads for explicitly bound person replies
+
+	topicFollowups topicFollowupBook // topic_followup.go: activity in already linked task topics
 
 	reviewDismissals  taskReviewDismissalBook // task_review_dismissals.go
 	supervisorSettles supervisorSettleBook    // decision_supervisor_reply.go: exact choices waiting for their send (#13041)
@@ -405,10 +433,13 @@ type Service struct {
 	fleetEnded func(ix proto.Interaction, r *proto.Resolution)
 	// ixResolved, when set, sees every answered card the assistant is told of (tests).
 	ixResolved func(InteractionResolved)
-	models     modelsState   // models.go: the model configuration
-	health     healthBook    // launcher_health.go: each machine's launchers
-	trust      trustBook     // machine_trust.go: the computers waiting to be confirmed
-	ready      readinessBook // readiness.go: the main conversation's readiness
+	// postCardHook runs after a Feishu post's first terminal/occurrence check and
+	// before it claims the ledger (tests: an older in-flight post racing a replacement).
+	postCardHook func(proto.Interaction)
+	models       modelsState   // models.go: the model configuration
+	health       healthBook    // launcher_health.go: each machine's launchers
+	trust        trustBook     // machine_trust.go: the computers waiting to be confirmed
+	ready        readinessBook // readiness.go: the main conversation's readiness
 
 	// pieceWriteHook, when set, runs as a write of part_of/after (editTodo, insertTodo) has passed its caller's check
 	// and is about to take todoBook.writing (tests: two writes held there both passed against the same graph).
@@ -427,6 +458,9 @@ type Service struct {
 	// sendsSettleHook, when set, runs in sendsSettle once the task is opened again, before the turn held for it is
 	// taken up (tests).
 	sendsSettleHook func()
+	// digestTakenHook, when set, runs as a digest has taken its batch out of the gather and before it marks the batch
+	// sent (sendDigestLocked; tests: the same signal raised again in between).
+	digestTakenHook func()
 	// askRetryHook, when set, runs as the asks route's Retry has found the failed start its ask names, before the start
 	// reads the to-do again (tests: the to-do reopens or fails anew in between).
 	askRetryHook func(id string)
@@ -440,6 +474,9 @@ type Service struct {
 	healthMod    healthhost.Layer      // the Health module, nil without it (health_layer.go)
 	recOpts      recordingOptions      // Options' recording knobs, for the module's Host
 	meetingModel kb.Model
+	// speakerTurnsImport is kb.speaker_turns_import read once at start (off by default); no app or PUT /api/v1/assistant
+	// can change it.
+	speakerTurnsImport atomic.Bool
 	// sockets makes socketMux, ServeSocket's (sockets.go).
 	sockets   sync.Once
 	socketMux *http.ServeMux
@@ -453,8 +490,17 @@ var _ Handler = (*Service)(nil)
 // New makes the assistant; nothing runs until the hub calls it.
 func New(o Options) *Service {
 	s := &Service{moduleSwitch: moduleswitch.Off(o.ModulesOff...), hub: o.Hub, logf: o.Logf, mux: http.NewServeMux(), epoch: randomHex(8), tasks: newTasksState(), born: time.Now(),
-		devs: o.Devices, trustSrc: o.Trust, agentDirs: o.AgentDirs, herdrSessions: o.HerdrSessions, id: o.ID, build: o.Build, repositoryConfig: o.RepositoryConfig, urgentWake: make(chan struct{}, 1),
+		devs: o.Devices, trustSrc: o.Trust, agentDirs: o.AgentDirs, herdrSessions: o.HerdrSessions, orcaChats: o.OrcaChats, id: o.ID, build: o.Build, repositoryConfig: o.RepositoryConfig, urgentWake: make(chan struct{}, 1),
 		a2aWake: make(chan struct{}, 1), a2aLogicalWrites: make(chan struct{}, 4)}
+	if o.SpeakerTurnsImport {
+		s.speakerTurnsImport.Store(true)
+	} else if b, ok := o.Hub.(*BusHub); ok && b.speakerTurnsImport {
+		s.speakerTurnsImport.Store(true)
+	} else if o.RepositoryConfig != "" {
+		if own, err := readOwnConfig(o.RepositoryConfig); err == nil && own.KB != nil && own.KB.SpeakerTurnsImport {
+			s.speakerTurnsImport.Store(true)
+		}
+	}
 	bootEpoch := "boot_" + randomHex(8)
 	s.todosV2BootEpoch.Store(&bootEpoch)
 	s.setStore(o.Store)
@@ -475,6 +521,8 @@ func New(o Options) *Service {
 	s.logicalSwitchRoutes()
 	s.conversationSwitchRoutes()
 	s.modelPickRoutes()
+	s.lastGoodRoutes()  // execution_lastgood.go
+	s.executionRoutes() // execution_routes.go
 	s.agentArchiveRoutes()
 	s.idleArchiveRoutes()
 	s.agentNamingRoutes()  // agent_naming_request.go
@@ -525,13 +573,14 @@ func New(o Options) *Service {
 	// saved's legacy untyped ports, until #15222 types them; a new module takes typed ports through its NewModule.
 	reg.Register(saved.NewModule(func() any { return s.store() }, s.event))
 	reg.Register(externalSourceRoutes{service: s})
+	reg.Register(integrationRoutes{s: s})
 	s.resourceRoutes()
 	s.repositoryRoutes()
 	s.repoMirrorRoutes()
 	s.taskRoutes()
 	s.viewActionRoutes()
 	s.todayRoutes()
-	s.briefRoutes()
+	s.todoAcceptRoute()
 	s.todoRoutes()
 	s.agentRoutes()
 	s.sessionReviewRoutes()
@@ -789,6 +838,11 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 		}
 	}
 	if p, ok := params.(map[string]any); ok && method == DeviceAssistantSend {
+		if id, _ := p["session_id"].(string); id != "" {
+			// Manager-initiated turns into an existing conversation (relays, scheduled runs, etc.) never originate
+			// from a user device; clear any prior human turn's origin device before dispatch.
+			s.clearConversationOriginDevice(id)
+		}
 		// The node reads a missing is_main as false, and is_main is part of what a process runs: a relay into the main
 		// conversation (deliverRelay) without it started that conversation, or restarted it when idle, on the ordinary
 		// compaction limits (#3028). Only this manager knows which conversation is main; what a sender set stands.
@@ -868,7 +922,8 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 		defer unlock()
 	}
 	assignmentAt := time.Now().UTC()
-	raw, err := json.Marshal(params)
+	ctx, wireParams := agyRelayWireParams(ctx, device, method, params)
+	raw, err := json.Marshal(wireParams)
 	if err != nil {
 		return beforeNodeWrite(method, err)
 	}
@@ -1168,6 +1223,12 @@ func (s *Service) snapshot(ctx context.Context) Snapshot {
 			v.Undelivered = append(v.Undelivered, k.wire()) // the owner's messages that could not go in (undelivered.go)
 		}
 	}
+	logicalKept, ok := s.logicalUndeliveredViews(ctx)
+	snap.Partial = snap.Partial || !ok
+	for key, q := range logicalKept {
+		v := view(key[1], key[0])
+		v.Undelivered = append(v.Undelivered, q...) // a logical conversation's input that has not gone in (logical_undelivered.go)
+	}
 	for _, id := range s.heldConversations() {
 		view(id, here).Supervising = true // a supervision message started its turn: not pushed (supervise_digest.go)
 	}
@@ -1209,6 +1270,7 @@ func (s *Service) userSpokeText(ctx context.Context, r SessionRef, text string) 
 func (s *Service) userSpokeMessage(ctx context.Context, r SessionRef, text, clientMsgID string) {
 	s.rememberTaskCloseExcerpt(r, text)
 	s.rememberSessionActivity(ctx, r.MachineID, r.SessionID)
+	s.clearSpawnedDone(r.MachineID, r.SessionID)
 	s.availOwnerSpoke(r, time.Now()) // before anything else: what the conversation is doing as the message comes (availability.go)
 	if exitText(text) {
 		s.retireTodoWork([2]string{r.MachineID, r.SessionID}) // /exit or /quit starts no turn that could cancel the wake
@@ -1241,10 +1303,10 @@ func (s *Service) userSpokeMessage(ctx context.Context, r SessionRef, text, clie
 
 // TurnStarted: one of a task's agents is working; what was going to be done about an agent's last turn is off.
 func (s *Service) TurnStarted(ctx context.Context, r SessionRef) {
-	s.approvalAnswerTurnStarted(r)
 	if s.meetingTurnStarted(r.MachineID, r.SessionID, true) {
 		return // a meeting's batch started it: a side exchange (meeting_turns.go)
 	}
+	s.approvalAnswerTurnStarted(r)
 	s.turnStartedObserved(ctx, r, true, startRow{})
 }
 
@@ -1261,7 +1323,9 @@ func (s *Service) turnStartedObserved(ctx context.Context, r SessionRef, newTurn
 // triaged; a new conversation is named after its first turn.
 func (s *Service) TurnEnded(ctx context.Context, r SessionRef) {
 	s.a2aRecipientIdle(ctx, a2aRef{r.MachineID, r.SessionID})
-	s.approvalAnswerTurnEnded(r)
+	if ctx.Value(approvalEndHandledKey{}) == nil {
+		s.approvalAnswerTurnEnded(r)
+	}
 	meeting := s.meetingTurnEnded(r.MachineID, r.SessionID)
 	if !meeting && ctx.Value(supervisionEndKey{}) == nil {
 		end := s.remedyTurnEnded(ctx, r.SessionID)
@@ -1291,6 +1355,8 @@ func (s *Service) turnEnded(ctx context.Context, r SessionRef, meeting bool) {
 	}
 	// A usage limit marks the launcher there until it resets (launcher_health.go).
 	s.afterSettle(context.WithoutCancel(ctx), s.launcherLimitTurnSettled, r.MachineID, r.SessionID)
+	// A turn that ended well keeps what it ran on as the conversation's last known good (execution_lastgood.go).
+	s.afterSettle(context.WithoutCancel(ctx), s.lastGoodTurnSettled, r.MachineID, r.SessionID)
 	if !meeting {
 		// An assistant turn that failed is logged; a conversation conversation_new opened tells its parent (spawned.go).
 		s.afterSettle(context.WithoutCancel(ctx), s.assistantTurnSettled, r.MachineID, r.SessionID)
@@ -1347,6 +1413,7 @@ func (s *Service) SessionsChanged(ctx context.Context, d DeviceSessions) {
 	if f := s.sessionsSeen; f != nil {
 		f(d)
 	}
+	s.todos.observeResumedSessions(d)
 	s.noteNodeOnline(d.MachineID, time.Now())
 	s.toolLoopsChanged(d)
 	s.progressSessions(d, time.Now()) // what the working agents do, for no_progress (supervise_progress.go)

@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -50,6 +51,14 @@ const (
 	// tray, the menu bar); the hub writes it to hub.json and hands the entries over again (EventConfig). Refused with
 	// an rpc.Error of a RenameCode*.
 	MethodRename = "devices.rename"
+)
+
+var (
+	RequestMethod         = buswire.Method[NodeCall, json.RawMessage]{Name: MethodRequest}
+	ConnectedMethod       = buswire.Method[Connected, ConnectedReply]{Name: MethodConnected}
+	ConnectorCredMethod   = buswire.Method[ConnectorCredRequest, ConnectorCred]{Name: MethodConnectorCred}
+	ConnectorPairedMethod = buswire.Method[ConnectorCred, buswire.None]{Name: MethodConnectorPaired}
+	RenameMethod          = buswire.Method[Rename, RenameReply]{Name: MethodRename}
 )
 
 // Rename is devices.rename's params: Name "" is the computer's id again.
@@ -117,6 +126,22 @@ const (
 	MethodEnginePut = "devices.engine.put"
 )
 
+var (
+	CallMethod                 = buswire.Method[NodeCall, json.RawMessage]{Name: MethodCall}
+	FileCallMethod             = buswire.Method[NodeCall, json.RawMessage]{Name: MethodFileCall}
+	RetireCallMethod           = buswire.Method[NodeCall, json.RawMessage]{Name: MethodRetireCall}
+	AcceptMethod               = buswire.Method[Accept, buswire.None]{Name: MethodAccept}
+	UpdateNodesMethod          = buswire.Method[buswire.None, buswire.None]{Name: MethodUpdateNodes}
+	PairConnectorMethod        = buswire.Method[PairConnector, PairConnectorReply]{Name: MethodPairConnector}
+	ReconnectMethod            = buswire.Method[ReconnectRequest, buswire.None]{Name: MethodReconnect}
+	UsageGatewayAccountsMethod = buswire.Method[buswire.None, proto.GatewayAccounts]{Name: MethodUsageGatewayAccounts}
+	MachinesPutMethod          = buswire.Method[MachinePut, buswire.None]{Name: MethodMachinesPut}
+	MachinesRemoveMethod       = buswire.Method[MachineRef, MachineRemoved]{Name: MethodMachinesRemove}
+	MachinesGetMethod          = buswire.Method[MachineRef, MachineEntry]{Name: MethodMachinesGet}
+	EngineGetMethod            = buswire.Method[MachineRef, MachineEngine]{Name: MethodEngineGet}
+	EnginePutMethod            = buswire.Method[MachineEngine, buswire.None]{Name: MethodEnginePut}
+)
+
 // MachineEngine is one machine's engine choice (devices.engine.get's answer, devices.engine.put's params).
 type MachineEngine struct {
 	MachineID string              `json:"machine_id"`
@@ -135,6 +160,17 @@ type MachinePut struct {
 // MachineRef names one machine.
 type MachineRef struct {
 	MachineID string `json:"machine_id"`
+}
+
+// ReconnectRequest names the machine whose node should reconnect.
+type ReconnectRequest MachineRef
+
+// UnmarshalJSON uses the manager's original anonymous struct to preserve invalid-parameter errors.
+func (r *ReconnectRequest) UnmarshalJSON(data []byte) error {
+	legacy := (*struct {
+		MachineID string `json:"machine_id"`
+	})(r)
+	return json.Unmarshal(data, legacy)
 }
 
 // MachineRemoved is devices.machines.remove's answer: whether the list had it.
@@ -388,6 +424,8 @@ const (
 	PortStreamHalfCloseV1 = 1
 )
 
+var PortDialMethod = buswire.Method[PortDial, PortDialReply]{Name: MethodPortDial}
+
 // PortDial opens a stream to a port on the node. The hub offers StreamVersion only for an endpoint with CloseWrite.
 type PortDial struct {
 	ID            string `json:"id"`
@@ -441,6 +479,20 @@ type ConnectedReply struct {
 	Calls []NodeCall `json:"calls,omitempty"`
 }
 
+// ConnectorCredRequest asks for the credential of one machine.
+type ConnectorCredRequest MachineRef
+
+// UnmarshalJSON keeps the hub's legacy decode through ConnectorCred. Only the
+// machine ID is used, but malformed fields must still produce the same error.
+func (r *ConnectorCredRequest) UnmarshalJSON(data []byte) error {
+	legacy := ConnectorCred{MachineID: r.MachineID}
+	if err := json.Unmarshal(data, &legacy); err != nil {
+		return err
+	}
+	r.MachineID = legacy.MachineID
+	return nil
+}
+
 // ConnectorCred is a computer of kind service's pin and credential (the token in the clear: the bus is the manager's).
 type ConnectorCred struct {
 	MachineID string `json:"machine_id"`
@@ -455,6 +507,12 @@ type PairConnector struct {
 	MachineID string `json:"machine_id"`
 	Address   string `json:"address,omitempty"`
 	Proxy     string `json:"proxy,omitempty"`
+}
+
+// PairConnectorReply is the paired connector's address and version.
+type PairConnectorReply struct {
+	Address string `json:"address"`
+	Version string `json:"version"`
 }
 
 // Routes are the apps' routes on machines the manager answers itself (the hub relays them as http.request, as the
@@ -481,6 +539,9 @@ var Routes = []string{
 	"PUT /api/v1/machines/{mid}/herdr/sessions/blocked",
 	"GET /api/v1/machines/{mid}/botmux",
 	"PUT /api/v1/machines/{mid}/botmux",
+	// "Start new Agents as Orca chats" (#17650, internal/devices orca_chat_starts.go).
+	"GET /api/v1/machines/{mid}/orca-chat-starts",
+	"PUT /api/v1/machines/{mid}/orca-chat-starts",
 	"GET /api/v1/machines/{mid}/health/reports",
 	"DELETE /api/v1/machines/{mid}/health/reports/{name}",
 	"POST /api/v1/machines/{mid}/deploy",

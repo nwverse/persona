@@ -21,6 +21,8 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+const projectReviewNoChange = "review_receipt_no_change"
+
 func TestProjectReviewAuthenticatedAppIngress(t *testing.T) {
 	h, server, store := newBusHub(t)
 	manager, _ := managerDBOf(t, h)
@@ -123,7 +125,7 @@ func TestProjectReviewAuthenticatedAppIngress(t *testing.T) {
 		strings.Contains(string(next.Event), "private words") {
 		t.Fatalf("wrong event: %s %v", next.Event, err)
 	}
-	if err := manager.SettleProjectReview(ctx, next.ID, "fixture"); err != nil {
+	if err := manager.SettleProjectReview(ctx, next.ID, projectReviewNoChange); err != nil {
 		t.Fatal(err)
 	}
 	unbound, ok, err := manager.NextProjectReview(ctx, target)
@@ -131,14 +133,14 @@ func TestProjectReviewAuthenticatedAppIngress(t *testing.T) {
 		!strings.Contains(string(unbound.Event), `"project": ""`) {
 		t.Fatalf("unbound input inferred a project: %s %v %v", unbound.Event, ok, err)
 	}
-	if err := manager.SettleProjectReview(ctx, unbound.ID, "fixture"); err != nil {
+	if err := manager.SettleProjectReview(ctx, unbound.ID, projectReviewNoChange); err != nil {
 		t.Fatal(err)
 	}
 	offline, ok, err := manager.NextProjectReview(ctx, target)
 	if err != nil || !ok || !strings.Contains(string(offline.Event), "owner-while-manager-offline") {
 		t.Fatalf("missing offline input %s: %v %v", offline.Event, ok, err)
 	}
-	if err := manager.SettleProjectReview(ctx, offline.ID, "fixture"); err != nil {
+	if err := manager.SettleProjectReview(ctx, offline.ID, projectReviewNoChange); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok, err := manager.NextProjectReview(ctx, target); err != nil || ok {
@@ -350,7 +352,7 @@ func TestProjectReviewMainAndFirstAppInput(t *testing.T) {
 			t.Fatalf("want one of %v: got %s (%v, %v)", want, event.Event, ok, err)
 		}
 		delete(want, captured.Reference)
-		if err := manager.SettleProjectReview(ctx, event.ID, "fixture"); err != nil {
+		if err := manager.SettleProjectReview(ctx, event.ID, projectReviewNoChange); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -469,7 +471,7 @@ func TestProjectReviewFirstInputBeforeListing(t *testing.T) {
 		// Before the computer lists a start with the metadata that says so, where it runs decides.
 		{"health folder", trusted, proto.Session{SessionID: "health-cwd", Cwd: "/home/u/.persona/health/reports"}, false, false},
 		{"meeting room", trusted, proto.Session{SessionID: "room", Cwd: "/home/u/.persona/guest-meeting/m1"}, false, false},
-		{"guest", trusted, proto.Session{SessionID: "guest", Cwd: "/home/u/.jarvis/guest"}, false, false},
+		{"guest", trusted, proto.Session{SessionID: "guest", Cwd: "/home/u/.persona/guest"}, false, false},
 		{"a project folder named guest", trusted, proto.Session{SessionID: "guest-project", Cwd: "/code/guest"}, false, true},
 		{"untrusted", r, proto.Session{SessionID: "untrusted", Cwd: "/code"}, false, false},
 		{"share sheet", trusted, proto.Session{SessionID: "shared", Cwd: "/code"}, true, false},
