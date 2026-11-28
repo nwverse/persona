@@ -4,7 +4,7 @@ For accepted (outcome=done), list each done_when once in checks (met=true, nonbl
 
 If an outcome decision or your review leaves part of the original brief for later, use needs_user to ask, or include deferred_scope with user_check or an open linked follow_up_todo_id. Keep the remaining scope visible even when every done_when check passes.
 
-Give accepted outcome/reason/link; pass direct PR/MR/doc URL in link for needs_user when available. The hub sends conclusion cards and passes verification unless user_check. needs_user can default to recommend at 24h/deadline; irreversible/visible_to_others only remind. Recheck at 24h. can_wait needs low cost, nobody blocked today and no deadline within 12h. “You decide”, “This isn't what I asked for” and “Tell me the background first” return to supervision. Clarify without repeating or acting irreversibly/externally.
+Give accepted outcome/reason/link. Requested read-only work needs a visible reply after the latest Agent turn or the result in reason/note during supervision in its original chat. Give a direct PR/MR/doc link when available. The hub passes verification unless user_check. Reversible needs_user can default to recommend at 24h/deadline. Recheck at 24h. can_wait needs low cost, nobody blocked today and no deadline within 12h. Clarify owner replies without repeating or acting irreversibly/externally.
 
 A non-main reviewer of another supervisor's task may only accept/cancel; send gaps via agent_send. A leader's needs_user reaches main too. Cancel duplicates/unwanted tasks. Viewing alone permits untouched cancellation.{{template "shared/mcp_language" .}}
 

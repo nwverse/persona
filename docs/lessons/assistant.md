@@ -1154,6 +1154,9 @@ turn's decision to the delayed push and channel mirror. Reading the conversation
 time can pick up the next round. A restart test for promotion must show the hold still exists before it checks
 that a silent finish is refused.
 
+A promoted turn can end without reply text. When an accepting review is also the result's first delivery,
+commit its visible conversation notice with the review and closure so a failed write leaves the task open.
+
 ## A wait the Agent names outranks the state the hub guessed (#14899)
 
 A supervised Agent reported `blocked` / `unblock: other` ("someone has to fill in the web form") while two of its old
