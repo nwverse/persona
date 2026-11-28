@@ -76,7 +76,8 @@ func (s *Service) checkPlanDirectory(ctx context.Context, t PlanTask) error {
 		return nil
 	}
 	dir := proto.ExpandHome(t.Cwd, target.Home)
-	if s.taskDirectoryStatus(ctx, target.ID, dir) == "directory_missing" {
+	// An inferred container uses its prepared directory instead of the submitted cwd.
+	if s.taskDirectoryStatus(ctx, target.ID, dir) == "directory_missing" && !s.canInferContainerWorkspace(ctx, t) {
 		return i18n.Err("assistant-tasks.placement_directory_missing", i18n.Args{
 			"directory": dir, "machine": firstNonEmpty(target.Name, target.ID),
 		})
