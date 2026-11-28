@@ -1504,7 +1504,7 @@ describe("Assistant Needs you / In progress trays", () => {
     expect(entry("needs").textContent).toBe(label.needs);
 
     // Escalated via ask_escalate (`!delegating`, `delegate` set, hub view `needs_you` / `agent_asks`):
-    // visible, counted, renders CommandScreenCard, and Allow resolves the exact screen card.
+    // visible, counted, renders CommandScreenCard, and confirmation resolves the exact screen card.
     moreInteractions = [{ ...baseScreen, delegating: false, delegate: { reason: "Deleting build output needs owner approval", recommend: "Allow" } }];
     await act(async () => {
       await refresh();
@@ -1533,6 +1533,9 @@ describe("Assistant Needs you / In progress trays", () => {
       await Promise.resolve();
       await Promise.resolve();
     });
+    expect(writes.slice(before)).toEqual([]);
+    const confirm = [...card.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.trim() === t("approval-impact.confirm"))!;
+    await act(async () => confirm.click());
     expect(writes.slice(before)).toEqual([`/api/v1/interactions/${screenID}/resolve`]);
     const call = vi.mocked(fetch).mock.calls.find(([url, init]) => String(url) === `/api/v1/interactions/${screenID}/resolve` && init?.method === "POST");
     expect(JSON.parse(String(call?.[1]?.body))).toEqual({ option: "1" });
@@ -1594,6 +1597,9 @@ describe("Assistant Needs you / In progress trays", () => {
       await Promise.resolve();
       await Promise.resolve();
     });
+    expect(writes.slice(before)).toEqual([]);
+    const confirm = [...card.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.trim() === t("approval-impact.confirm"))!;
+    await act(async () => confirm.click());
     expect(writes.slice(before)).toEqual([`/api/v1/interactions/${permID}/resolve`]);
     const call = vi.mocked(fetch).mock.calls.find(([url, init]) => String(url) === `/api/v1/interactions/${permID}/resolve` && init?.method === "POST");
     expect(JSON.parse(String(call?.[1]?.body))).toEqual({ allow: true });

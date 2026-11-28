@@ -61,7 +61,7 @@ const card = (id = bash.id) => host.querySelector(`[data-card="${id}"]`);
 const tray = () => host.querySelector("[data-assistant-actionbar]");
 const nextOwn = () => host.querySelector<HTMLButtonElement>("[data-next-own-ask]");
 const button = (label: string) => [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.trim() === label);
-const resolves = () => fetcher.mock.calls.filter(([url]) => String(url).endsWith(`/interactions/${bash.id}/resolve`));
+const resolves = (id = bash.id) => fetcher.mock.calls.filter(([url]) => String(url).endsWith(`/interactions/${id}/resolve`));
 const revealed: string[] = [];
 const originalScrollIntoView = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollIntoView");
 
@@ -422,7 +422,10 @@ describe("background supervisor interactions in main chat", () => {
     expect(button(t("chat-interactions.allow"))).toBeDefined();
     act(() => button(t("chat-interactions.allow"))!.click());
     await flush();
-    const resolveCalls = fetcher.mock.calls.filter(([url]) => String(url).endsWith(`/interactions/${bgBash.id}/resolve`));
+    expect(resolves(bgBash.id)).toHaveLength(0);
+    act(() => button(t("approval-impact.confirm"))!.click());
+    await flush();
+    const resolveCalls = resolves(bgBash.id);
     expect(resolveCalls).toHaveLength(1);
     expect(JSON.parse(String((resolveCalls[0][1] as RequestInit).body))).toMatchObject({ allow: true });
   });
