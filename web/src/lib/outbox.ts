@@ -13,7 +13,7 @@ import { removeStoredValue, storedValue, storeValue } from "./compatibility";
 import { uuid } from "./format";
 import { conversationPage } from "./conversation-page";
 import { navigate } from "./router";
-import { getState, refreshAssistant, setOutbox } from "./store";
+import { getState, onHubEvent, refreshAssistant, setOutbox, subscribe } from "./store";
 import { chosenManager, noteConversation, otherManager, ownerHeaders, stampedHeaders } from "./manager-choice";
 import { apiOp, isTransient, OP_OFFLINE_MS, OP_RETRY_MS } from "./ops";
 import { echoed, isEcho, type Seen, type Sent } from "./echo";
@@ -629,18 +629,60 @@ function readDelivery(mid: string, sid: string, id: string, refreshTranscript: b
   return run;
 }
 
-/** Check a conversation's receipts together and refresh its open transcript once. */
-export function recheckOutbox(key: string, includeChecked: boolean) {
-  const split = key.indexOf("/");
-  if (split <= 0) return;
-  const mid = key.slice(0, split), sid = key.slice(split + 1);
-  const owner = credentialOwner();
-  const jobs = list(key)
-    .filter((entry) => entry.state === "failed" && entry.inDoubt && (includeChecked || !entry.checkFailed) && !checks.has(entry))
-    .map((entry) => readDelivery(mid, sid, entry.id, false));
-  if (jobs.length) void Promise.all(jobs).then((results) => {
-    if (credentialOwner() === owner && results.some((result) => result !== "stale")) refreshOutboxTranscript(key);
+const RECHECK_DELAY_MS = 250;
+
+/** Coalesce recovery signals across conversations, including ones whose bubbles are off screen. */
+export function startOutboxRechecks(): () => void {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let scanAll = false;
+  let previous = getState().outbox;
+  const schedule = (all: boolean) => {
+    if (!Object.keys(previous).length) return;
+    scanAll ||= all;
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      const includeChecked = scanAll;
+      scanAll = false;
+      if (!getToken() || navigator.onLine === false) return;
+      const owner = credentialOwner();
+      for (const [key, entries] of Object.entries(getState().outbox)) {
+        const split = key.indexOf("/");
+        if (split <= 0) continue;
+        const mid = key.slice(0, split), sid = key.slice(split + 1);
+        const jobs = entries
+          .filter((entry) => entry.state === "failed" && entry.inDoubt && (includeChecked || !entry.checkFailed) && !checks.has(entry))
+          .map((entry) => readDelivery(mid, sid, entry.id, false));
+        // A burst can include several messages from the same chat. Read its open transcript once.
+        if (jobs.length) void Promise.all(jobs).then((results) => {
+          if (credentialOwner() === owner && results.some((result) => result !== "stale")) refreshOutboxTranscript(key);
+        });
+      }
+    }, RECHECK_DELAY_MS);
+  };
+  const recover = () => schedule(true);
+  const foreground = () => { if (document.visibilityState === "visible") recover(); };
+  const offHello = onHubEvent("hello", recover);
+  const offOutbox = subscribe(() => {
+    const next = getState().outbox;
+    if (next === previous) return;
+    const added = Object.entries(next).some(([key, entries]) =>
+      entries.some((entry) => entry.state === "failed" && entry.inDoubt && !entry.checkFailed && !previous[key]?.includes(entry)));
+    previous = next;
+    // A send can become uncertain without a disconnect. This also picks up messages restored when a chat opens.
+    if (added && document.visibilityState === "visible") schedule(false);
   });
+  window.addEventListener("online", recover);
+  window.addEventListener("focus", foreground);
+  document.addEventListener("visibilitychange", foreground);
+  recover();
+  return () => {
+    clearTimeout(timer);
+    offHello();
+    offOutbox();
+    window.removeEventListener("online", recover);
+    window.removeEventListener("focus", foreground);
+    document.removeEventListener("visibilitychange", foreground);
+  };
 }
 
 /** A message that already went in another way (the prompt that started a conversation): its bubble until the transcript has it. */
