@@ -21,17 +21,21 @@ const (
 
 var errAgentNote = errors.New("no shared project or topic note at that path")
 
-// AgentNoteMatches contains only references to published notes. Search never returns
-// snippets or matches a generated archive field.
-type AgentNoteMatches struct {
-	Paths     []string `json:"paths"`
-	Truncated bool     `json:"truncated"`
+type agentNoteSearchResult struct {
+	paths     []string
+	truncated bool
 }
 
 // SearchAgentNotes reads only the two publication namespaces, without opening
-// the engine, its search index or any source archive.
-func SearchAgentNotes(ctx context.Context, archive, scope, query string) (AgentNoteMatches, error) {
-	result := AgentNoteMatches{Paths: []string{}}
+// the engine, its search index or any source archive. It returns note paths
+// and whether the search stopped at a work limit.
+func SearchAgentNotes(ctx context.Context, archive, scope, query string) (paths []string, truncated bool, err error) {
+	result, err := searchAgentNotes(ctx, archive, scope, query)
+	return result.paths, result.truncated, err
+}
+
+func searchAgentNotes(ctx context.Context, archive, scope, query string) (agentNoteSearchResult, error) {
+	result := agentNoteSearchResult{paths: []string{}}
 	query = strings.ToLower(strings.TrimSpace(query))
 	if query == "" || len(query) > 256 {
 		return result, errors.New("knowledge search needs a query of 1 to 256 bytes")
@@ -64,15 +68,15 @@ func SearchAgentNotes(ctx context.Context, archive, scope, query string) (AgentN
 		if err != nil {
 			return result, err
 		}
-		if len(result.Paths) == agentNoteMatches {
+		if len(result.paths) == agentNoteMatches {
 			break
 		}
 	}
-	slices.Sort(result.Paths)
+	slices.Sort(result.paths)
 	return result, nil
 }
 
-func searchAgentNoteCategory(ctx context.Context, category *os.Root, kind, query string, result *AgentNoteMatches) error {
+func searchAgentNoteCategory(ctx context.Context, category *os.Root, kind, query string, result *agentNoteSearchResult) error {
 	dir, err := category.Open(".")
 	if err != nil {
 		return errors.New("knowledge search unavailable")
@@ -83,7 +87,7 @@ func searchAgentNoteCategory(ctx context.Context, category *os.Root, kind, query
 		return errors.New("knowledge search unavailable")
 	}
 	if len(entries) > agentNoteEntries {
-		result.Truncated = true
+		result.truncated = true
 		entries = entries[:agentNoteEntries]
 	}
 	for _, entry := range entries {
@@ -98,9 +102,9 @@ func searchAgentNoteCategory(ctx context.Context, category *os.Root, kind, query
 		if err != nil || !strings.Contains(strings.ToLower(id+"\n"+note), query) {
 			continue
 		}
-		result.Paths = append(result.Paths, kind+"/"+id+"/"+agentNoteFile)
-		if len(result.Paths) == agentNoteMatches {
-			result.Truncated = true
+		result.paths = append(result.paths, kind+"/"+id+"/"+agentNoteFile)
+		if len(result.paths) == agentNoteMatches {
+			result.truncated = true
 			break
 		}
 	}

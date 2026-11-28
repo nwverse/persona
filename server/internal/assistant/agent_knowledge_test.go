@@ -18,6 +18,7 @@ func TestDispatchedAgentKnowledge(t *testing.T) {
 	ctx := context.Background()
 	archive := t.TempDir()
 	hub := newFakeHub()
+	hub.hello.KB = &assistantwire.KBSettings{}
 	hub.hello.Assistant.WorkMachines = []string{"work"}
 	store := &memStore{}
 	s := withSettings(t, hub, New(Options{
@@ -42,7 +43,7 @@ func TestDispatchedAgentKnowledge(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	nodeRequest := func(machine, method string, input map[string]any) any {
+	nodeRequest := func(t *testing.T, machine, method string, input map[string]any) any {
 		t.Helper()
 		raw, err := json.Marshal(input)
 		if err != nil {
@@ -54,26 +55,26 @@ func TestDispatchedAgentKnowledge(t *testing.T) {
 		}
 		return out
 	}
-	tools := func(machine, session string) []proto.Tool {
+	tools := func(t *testing.T, machine, session string) []proto.Tool {
 		t.Helper()
-		out := nodeRequest(machine, "mcp.tools", map[string]any{"session_id": session}).(map[string]any)
+		out := nodeRequest(t, machine, "mcp.tools", map[string]any{"session_id": session}).(map[string]any)
 		list, ok := out["tools"].([]proto.Tool)
 		if !ok {
 			t.Fatalf("tool discovery: %v", out)
 		}
 		return list
 	}
-	call := func(machine, session, name string, args map[string]string) proto.ToolResult {
+	call := func(t *testing.T, machine, session, name string, args map[string]string) proto.ToolResult {
 		t.Helper()
-		return nodeRequest(machine, "mcp.call", map[string]any{"session_id": session, "name": name, "args": args}).(proto.ToolResult)
+		return nodeRequest(t, machine, "mcp.call", map[string]any{"session_id": session, "name": name, "args": args}).(proto.ToolResult)
 	}
-	assertResult := func(got proto.ToolResult, want string) {
+	assertResult := func(t *testing.T, got proto.ToolResult, want string) {
 		t.Helper()
 		if got.IsError || resultText(got) != want {
 			t.Fatalf("got %v, want %q", got, want)
 		}
 	}
-	write := func(path, contents string) string {
+	write := func(t *testing.T, path, contents string) string {
 		t.Helper()
 		path = filepath.Join(archive, filepath.FromSlash(path))
 		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
@@ -89,15 +90,15 @@ func TestDispatchedAgentKnowledge(t *testing.T) {
 	const project = "projects/other-project/agent-notes.md"
 	const topic = "topics/release-practices/agent-notes.md"
 	const emptySearch = `{"paths":[],"truncated":false}`
-	find := func(args map[string]string) proto.ToolResult {
-		return call("mac", "worker", assistantwire.KBAgentSearch, args)
+	find := func(t *testing.T, args map[string]string) proto.ToolResult {
+		return call(t, "mac", "worker", assistantwire.KBAgentSearch, args)
 	}
-	read := func(path string) proto.ToolResult {
-		return call("mac", "worker", assistantwire.KBAgentRead, map[string]string{"path": path})
+	read := func(t *testing.T, path string) proto.ToolResult {
+		return call(t, "mac", "worker", assistantwire.KBAgentRead, map[string]string{"path": path})
 	}
 
 	for _, name := range []string{assistantwire.KBAgentSearch, assistantwire.KBAgentRead, "kb_search", "kb_get", "kb_list", "kb_update"} {
-		listed := slices.ContainsFunc(tools("mac", "worker"), func(tool proto.Tool) bool { return tool.Name == name })
+		listed := slices.ContainsFunc(tools(t, "mac", "worker"), func(tool proto.Tool) bool { return tool.Name == name })
 		if listed != slices.Contains(agentKnowledgeToolNames, name) {
 			t.Errorf("unexpected discovery result for %s: %v", name, listed)
 		}
@@ -113,50 +114,50 @@ func TestDispatchedAgentKnowledge(t *testing.T) {
 			"chats/source/agent-notes.md", "mail/source/agent-notes.md", "recordings/source/agent-notes.md",
 			"people/source/agent-notes.md", "docs/source/agent-notes.md", "other/source/agent-notes.md",
 		} {
-			write(path, private)
-			if !read(path).IsError {
+			write(t, path, private)
+			if !read(t, path).IsError {
 				t.Errorf("read exposed %s", path)
 			}
 		}
-		assertResult(find(map[string]string{"query": query}), emptySearch)
+		assertResult(t, find(t, map[string]string{"query": query}), emptySearch)
 		for _, scope := range []string{"chats", "mail", "recordings", "people", "docs", "other"} {
-			if !find(map[string]string{"query": query, "scope": scope}).IsError {
+			if !find(t, map[string]string{"query": query, "scope": scope}).IsError {
 				t.Errorf("search accepted disallowed scope %s", scope)
 			}
 		}
 		for _, name := range []string{"kb_search", "kb_get", "kb_list", "kb_update"} {
-			if !call("mac", "worker", name, map[string]string{"kind": "chats", "id": "source", "query": query}).IsError {
+			if !call(t, "mac", "worker", name, map[string]string{"kind": "chats", "id": "source", "query": query}).IsError {
 				t.Errorf("called unrestricted tool %s", name)
 			}
 		}
 	})
 
 	t.Run("publish, search, read and revoke", func(t *testing.T) {
-		projectNote := write(project, "# Project synthesis\n- Timeline: shipped a bounded rollout.")
-		write(topic, "# Topic synthesis\n- Use a dry run before a rollout.")
-		assertResult(find(map[string]string{"query": "SYNTHESIS"}), `{"paths":["`+project+`","`+topic+`"],"truncated":false}`)
-		assertResult(find(map[string]string{"query": query, "scope": "topics"}), `{"paths":["`+topic+`"],"truncated":false}`)
-		assertResult(read(project), "# Project synthesis\n- Timeline: shipped a bounded rollout.")
-		assertResult(read(topic), "# Topic synthesis\n- Use a dry run before a rollout.")
+		projectNote := write(t, project, "# Project synthesis\n- Timeline: shipped a bounded rollout.")
+		write(t, topic, "# Topic synthesis\n- Use a dry run before a rollout.")
+		assertResult(t, find(t, map[string]string{"query": "SYNTHESIS"}), `{"paths":["`+project+`","`+topic+`"],"truncated":false}`)
+		assertResult(t, find(t, map[string]string{"query": query, "scope": "topics"}), `{"paths":["`+topic+`"],"truncated":false}`)
+		assertResult(t, read(t, project), "# Project synthesis\n- Timeline: shipped a bounded rollout.")
+		assertResult(t, read(t, topic), "# Topic synthesis\n- Use a dry run before a rollout.")
 		for _, path := range []string{
 			"projects/../chats/source/agent-notes.md", "projects/other-project/../other-project/agent-notes.md",
 			"projects//other-project/agent-notes.md", `projects\other-project\agent-notes.md`,
 			"/" + project, "projects/%2e%2e/agent-notes.md",
 		} {
-			if !read(path).IsError {
+			if !read(t, path).IsError {
 				t.Errorf("read accepted non-canonical path %q", path)
 			}
 		}
 
 		for _, caller := range [][2]string{{"mac", ""}, {"mac", "unlinked"}, {"mac", "worker-guest"}, {"work", "worker"}} {
 			machine, session := caller[0], caller[1]
-			for _, tool := range tools(machine, session) {
+			for _, tool := range tools(t, machine, session) {
 				if slices.Contains(agentKnowledgeToolNames, tool.Name) {
 					t.Errorf("%v discovered %s", caller, tool.Name)
 				}
 			}
-			if !call(machine, session, assistantwire.KBAgentRead, map[string]string{"path": project}).IsError ||
-				!call(machine, session, assistantwire.KBAgentSearch, map[string]string{"query": query}).IsError {
+			if !call(t, machine, session, assistantwire.KBAgentRead, map[string]string{"path": project}).IsError ||
+				!call(t, machine, session, assistantwire.KBAgentSearch, map[string]string{"query": query}).IsError {
 				t.Errorf("%v used a private knowledge tool", caller)
 			}
 		}
@@ -164,10 +165,10 @@ func TestDispatchedAgentKnowledge(t *testing.T) {
 		if err := os.Remove(projectNote); err != nil {
 			t.Fatal(err)
 		}
-		if !read(project).IsError {
+		if !read(t, project).IsError {
 			t.Error("removed note remained readable")
 		}
-		assertResult(find(map[string]string{"query": query, "scope": "projects"}), emptySearch)
+		assertResult(t, find(t, map[string]string{"query": query, "scope": "projects"}), emptySearch)
 	})
 
 	t.Run("links do not publish source content", func(t *testing.T) {
@@ -180,14 +181,14 @@ func TestDispatchedAgentKnowledge(t *testing.T) {
 		if err := os.Link(source, link); err != nil {
 			t.Fatal(err)
 		}
-		if !read("projects/linked-file/agent-notes.md").IsError {
+		if !read(t, "projects/linked-file/agent-notes.md").IsError {
 			t.Error("read followed a hard link to a recording")
 		}
 		if err := os.Remove(link); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.Symlink(source, link); err == nil {
-			if !read("projects/linked-file/agent-notes.md").IsError {
+			if !read(t, "projects/linked-file/agent-notes.md").IsError {
 				t.Error("read followed a symlink to a recording")
 			}
 		} else if runtime.GOOS != "windows" {
@@ -195,20 +196,20 @@ func TestDispatchedAgentKnowledge(t *testing.T) {
 		}
 		entry := filepath.Join(archive, "projects", "linked-directory")
 		if err := os.Symlink(filepath.Dir(source), entry); err == nil {
-			if !read("projects/linked-directory/agent-notes.md").IsError {
+			if !read(t, "projects/linked-directory/agent-notes.md").IsError {
 				t.Error("read followed a linked directory to a recording")
 			}
 		} else if runtime.GOOS != "windows" {
 			t.Fatal(err)
 		}
-		assertResult(find(map[string]string{"query": query, "scope": "projects"}), emptySearch)
+		assertResult(t, find(t, map[string]string{"query": query, "scope": "projects"}), emptySearch)
 	})
 
 	t.Run("note has a size bound", func(t *testing.T) {
-		write(project, strings.Repeat(query, 16*1024))
-		if !read(project).IsError {
+		write(t, project, strings.Repeat(query, 16*1024))
+		if !read(t, project).IsError {
 			t.Error("oversized note was read")
 		}
-		assertResult(find(map[string]string{"query": query, "scope": "projects"}), emptySearch)
+		assertResult(t, find(t, map[string]string{"query": query, "scope": "projects"}), emptySearch)
 	})
 }

@@ -39,11 +39,14 @@ func (s *Service) agentKnowledgeCall(ctx context.Context, name string, args json
 		if err := json.Unmarshal(args, &a); err != nil {
 			return proto.TextResult("invalid knowledge search arguments", true)
 		}
-		result, err := kb.SearchAgentNotes(ctx, s.kb.dir, a.Scope, a.Query)
+		paths, truncated, err := kb.SearchAgentNotes(ctx, s.kb.dir, a.Scope, a.Query)
 		if err != nil {
 			return proto.TextResult(err.Error(), true)
 		}
-		raw, err := json.Marshal(result)
+		raw, err := json.Marshal(struct {
+			Paths     []string `json:"paths"`
+			Truncated bool     `json:"truncated"`
+		}{Paths: paths, Truncated: truncated})
 		if err != nil {
 			return proto.TextResult("knowledge search unavailable", true)
 		}
