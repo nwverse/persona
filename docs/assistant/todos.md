@@ -650,7 +650,7 @@ keep the older report handling.
 - **PR feedback routing** (#16782) uses the opt-in `assistant.pr_events_route_to_agent` setting. On the task's current GitHub PR, it covers substantive `COMMENTED` reviews (review text and inline findings together, even after approval) and discussion comments on both Ready and Draft PRs. The hub sends directly to an idle Agent, queues behind an active turn, and notifies the supervisor when the Agent is stopped. The first complete read sets the starting point for each feedback stream. Later polls retry failed reads or writes and deduplicate discussion comments across new commits.
 - **PR feedback during an owner decision** (#16782) goes to the supervisor as separate `needs_user_external_info` events when the same setting is enabled. The hub keeps the pending decision card intact and checks the current PR and decision round before sending. The supervisor can use the new context to decide how to follow up.
 - **Post-closure PR follow-up** (#12371, `assistant/pr_followup.go`, table `todo_pr_followups`): acceptance subscribes to the task's own delivery PRs (`pr_url` and the stage-tracked `prs`) and skips PRs already known to be merged. The deploy pass (`sweepPRFollowups`, on the same pass as `sweepPRStatuses`) removes a subscription when the PR merges or closes. It saves a terminal notice only when an earlier follow-up poll saw the PR open or the forge dates the event after task closure. A new **merge conflict** or **changes-requested review on the current head** saves one notice per head (`notified_conflict_head` and `notified_review_head`). Follow-ups are carried into the original supervisor conversation (`supervision.supervisor`, falling back to `origin`) on its next turn without waking it. The task stays closed. When GitHub is not connected or the PR's host has no code host that can read review status, the subscription persists `watch_status = "host_not_connected"` (with `watch_reason` `"host_not_connected"` or `"unsupported_host"` and `watch_updated_at`) without updating `last_observed_at` or sending spam notices, surfaces honestly as unwatched in the daily briefing (`brief_body.pr_followups`), and returns automatically to `"active"` watching once a later sweep polls the PR successfully. Transient network/forge errors leave the stored watch status unchanged for retry. Actively watched non-terminal subscriptions silent for more than 24 hours also surface in `brief_body.pr_followups`.
-- **Acceptance requires a settled result and accounted-for scope** (#12026, #13169, #17084). The hub checks the review and the Agent's last reply for an unfinished closeout, an owner-only blocker, or an inconclusive result. Structured uncovered scope needs evidence, a linked follow-up or an owner decision. An outstanding Closeout `Waiting` line or an actionable `Missing` line prompts the supervisor to record its exact text in `deferred_scope` with a linked follow-up, match it to a reviewed finding, or use `needs_user`. These checks apply when requesting owner verification with `user_check`.
+- **Acceptance requires a settled result and accounted-for scope** (#12026, #13169, #17084). The hub checks the review and the Agent's last reply for an unfinished closeout, an owner-only blocker, or an inconclusive result. Structured uncovered scope needs evidence, a linked follow-up or an owner decision. An outstanding Closeout `Waiting` line or an actionable `Missing` line prompts the supervisor to record its exact text in `deferred_scope` with a linked follow-up, match it to a reviewed finding, or use `needs_user`. These checks apply when requesting owner verification with `user_check`. An explicit `outcome: cannot` can close without a Closeout follow-up disposition.
 - **An accepted review must account for reported deferred scope** (#13168): when work from the original brief is held for a later decision or hand-off, report it in `deferred_scope` even if all `done_when` checks pass. Use `needs_user` for a decision or identify an open related to-do with `follow_up_todo_id`, including when the owner will verify the finished work. A same-task decide card is kept open until answered.
 - **Owner instructions after dispatch stay visible to the close guard** (#15406, `assistant/supervise_owner_instruction.go`): the hub keeps the latest owner-authored message per linked Agent session with its time, authenticated source (`app` or the terminal Agent-message route), message id when present, and a short excerpt, plus the latest assignment Persona delivered to that session. A bare `accepted` is refused when that instruction is newer than the assignment and the latest Agent reply after it is not a complete work report, or that report is not `done` / still has `Missing:` or `Waiting:`. This applies to a conversation supervisor and to a task leader accepting a worker. A complete `done` report after the instruction clears it. Criteria revised through `task_scope` count as a newer assignment and go through the existing per-criterion checks. The records are server-only, are not shown by `todo_get` or the apps, and the refusal exposes the excerpt only to the task's responsible supervisor. `accepted` with `user_check: true`, the owner completing the to-do in the app, or a task leader asking the conversation above to collect that confirmation, remains the explicit owner-confirmation path.
 - A supervisor can change the estimate without reopening the scope. With `expect_minutes` and no `done_when`, the change and reason belong to the scheduling history. They grant no authority to do additional work. The review clock moves and a pending continuation keeps its Start action. For a change to the work as well, supply the effective criteria. Read `scope_revision` with `todo_get` before explicitly binding a continuation to a revision.
@@ -710,6 +710,12 @@ while a hub-completed task reopens on new work as described below.
 After a task dispatched from assistant chat (nonempty `origin`) completes—manually or automatically—its Agent stops running (with Agent tasks on, `docs/assistant/unified-entry.md` "Agent tasks", that includes the Agents started from an app or another chat, whose to-dos have an `origin` too):
 assistant checks every minute (`assistant/tasks_close.go`, reading hub's App-facing session list through `sessions.list`); once task completion, Agent inactivity and owner inactivity all reach 10 minutes (`taskCloseIdle`, measured from the latest of completion time, Agent activity, owner activity and when the pass first saw the Agent running), it asks node to stop it (`session.stop_if_idle` with `retire`, `node/retire.go`):
 the Agent process quits (Ctrl+C twice, up to three rounds, until the engine no longer shows the Agent in its pane) and **its terminal stays** unless the owner enabled `close_ended_terminals` (#10355): the guarded request then closes the idle Agent and its terminal, rechecking input and cancellation before the first interrupt and the final close. An already exited Agent may only lose its marked, idle Herdr shell, with the same final activity check. With the setting off, the tab keeps the shell the Agent ran in, ending with Claude's "Resume this session with: …". Stopping never closes it (#4754); the node closes the terminal itself only once it has sat unchanged for the grace period (#10111, `docs/integrations/engines.md` "Agents run in a terminal"); an Agent that does not quit is reported (`not_stopped`) and left running, never closed to make it go.
+
+An idle runtime-backed task session (such as Antigravity's) is released through the same opt-in path when it is
+exclusive to the task, declares `capabilities.close`, has no terminal, and is not an assistant conversation. The hub
+calls `closeEndedTerminal`, which asks the node for `session.retire` with `close_terminal`/`after_exit`; the node uses
+the runtime's own close and answers `closed`. It never falls back to `session.close`. An older node's refusal means
+"not closed" and leaves the session open; a runtime that declares a terminal stays refused.
 
 **Owner activity protects the conversation** (#6819): `task_review` acceptance/cancellation and automatic completion
 refuse to close an open task while the owner has viewed or messaged a still-linked Agent within ten minutes, or an
@@ -1023,7 +1029,7 @@ may remain on the parked task when its `wait_target` matches the validated exter
 `done_evidence` backed by a supervisor check for that exact next action in the current `done_when`. Submit the same evidence in `checks` with the findings review if the check is new. For an owner decision, add a child to-do with `part_of` set to the investigation, then use `task_review needs_user` on that child with the exact `next` action as its reason. Record the child ID as `needs_user_todo_id`. Its card stays answerable when the investigation is accepted. An owner's explicit drop can be recorded in the to-do's decision history as question
 `Drop investigation finding <id>?`, choice `Drop`, and a reason, then referenced by `owner_drop_decision_id`.
 
-Manual and automatic parking, final acceptance (including `user_check`), owner Pass and other completion paths check the current report. A
+Manual and automatic parking, acceptance (including `user_check`), owner Pass and other completion paths check the current report. A
 new working turn can mark a recorded report stale while keeping its disposition history. On an open task, the current
 supervisor can review that exact recorded version with the same disposition checks, or cancel the investigation with
 `task_review` and keep the report as history. A follow-up with an outstanding finding stays open until the exact
@@ -1166,6 +1172,36 @@ checkable and the request must actually have been sent; drafts and unknown sends
 - Web (`views/Todos.tsx` `ThreadSection`, `lib/todo-thread.ts`): the to-do's page has a **Topic** section under the notes: one line "Lark topic · <title, or the thread id shortened>" (any other channel: "Topic (<channel>)") and **Unbind**, which asks first and then `DELETE`s the thread; the list row of a bound to-do has a small chat mark. No link to the topic is drawn: the binding holds no message id, and the repo has no verified Lark link that opens a topic by `thread_id`. Binding is not on the web: it would need the bot's recent topics, which the hub has no route for, so an unbound to-do says that a topic started in a `/topics` group opens and binds a new to-do, and that an Agent can bind it (the note does not name the tool). The web is always a full-role device, so Unbind is always there. A hub with no thread route (a route-level 404 on the unbind, as `isLegacySpacesRouteError` reads it) loses the section without a word.
 
 ### Replies in the thread
+
+(#9763) **Other participants' follow-ups** use a read-only observation path (`assistant/topic_followup.go`). An open to-do's existing Feishu topic binding is watched through the configured,
+enabled built-in lark-cli connector, independently of parking, the named-person wait, Inbox AI processing, and
+`assistant.inbox_signals`. A human text/post message can notify its current Agent and supervisor; it is third-party
+context, never owner consent, task acceptance, or an automatic outward reply. Own-account, app/bot, forwarded,
+deleted, unsupported and unrelated-topic messages are excluded. Another participant's follow-up does not satisfy
+the named person's parking receipt. The Agent's subsequent turn follows the existing task/parking lifecycle.
+
+- Observation reuses the named-reply reader's provider identity, exact chat/topic proof, timestamp intervals and
+  read-only pagination helpers. The minute source pass visits at most four topics, oldest attempted first, with
+  eight seconds per read and a thirty-second read context; each source reads at most four newest-first pages of fifty,
+  stopping once it reaches the checkpoint. This is bounded polling, not a push subscription, complete history scan,
+  or fixed-latency guarantee. Source I/O never runs on task-list or snapshot requests.
+- `todos.thread.followups` is internal JSON, not part of the public `TodoThread` response or accepted binding input.
+  New bindings start at the recorded bind time. A legacy binding without a trustworthy cutoff establishes one on
+  its first successful observation without replaying earlier messages. If a checkpoint has a timestamp but no
+  recorded IDs, its first successful read records the IDs already visible at that timestamp. Subsequent reads can
+  deliver newly visible IDs at the same timestamp. The checked app/account identity is retained
+  across restarts; changing the configured identity does not silently retarget an existing watch. Unbind/rebind
+  explicitly starts a new observation. Incomplete or coarse ordering that cannot prove activity after binding is ignored.
+- A bounded timestamp/ID checkpoint and one pending source receipt coalesce activity into the newest topic context.
+  Commit the receipt before dispatch and keep it until both paths acknowledge it.
+  Use the existing task input and supervisor digest paths; choose the current Agent
+  and revalidate the current open task, binding and queued copy. Closed/rebound tasks drop stale work. A binding CAS
+  prevents a read or retry from overwriting a newer binding/checkpoint; observation does not update `todo.updated_at`.
+- The supervisor copy distinguishes a successful Agent send from a retryable failure or missing Agent. The observer leaves stopped and unreachable Agents pending for retry.
+  The receipt survives failed writes and reconstruction.
+  Repeated polls do not resend an acknowledged Agent notification. A crash after a transport accepted a message but
+  before its receipt/acknowledgment was committed can still retry: this is at-least-once, not exactly-once delivery,
+  execution, or #6206's separate general delivery/outbox redesign. No owner push or external message is sent here.
 
 (#5279, step 3.) The bot routes group messages by their topic (`modules/lark/thread.go`). It skips private-chat commands, card answers and the current target. The hub hands the assistant only the owner's messages in a topic of a group chat the owner opted in (`docs/extensions/bots.md` ("Topic group chats")); the assistant's own rule here is the second line of defense.
 
@@ -2004,13 +2040,26 @@ If a mirror times out, preparation can still fetch directly from the remote.
 The Hub gives manual mirror sync and workspace prepare requests time to finish
 those operations.
 
+Each Node lets two network Git commands run at a time across direct workspace
+preparation and managed mirror sync. Commands for the same normalized clone
+URL take turns, even if they target separate bare stores. The key ignores
+userinfo, scheme and host casing, and trailing `.git` and slashes. Git uses
+the stored clone URL for authentication and transport. Local mirror copies,
+ref reads, and worktree creation can proceed while both network slots are busy.
+
+The preparation deadline and the mirror flight's ten-minute deadline include
+queue time. The Git command gets its own budget after admission, capped by the
+remaining outer budget. A deadline while waiting for or running a workspace
+source lookup or fetch is recorded as `source_fetch_timeout` in its receipt.
+
 - **Node RPCs (`server/internal/node/repo_mirror.go`, registered via `nodeRPC`)**:
   - `repo.mirror.ensure`: initializes `~/.persona/repos/<repo_id>.git` as a bare
     mirror if missing, or refreshes it with `git fetch --prune --tags` when
     older than the requested TTL (default 5 minutes, overridable with
-    `ttl_seconds` or `force: true`). A cold build gets up to 10 minutes and
-    an incremental refresh gets up to 2 minutes. The Manager gives the RPC
-    11 minutes, including time to return the result. Per-repository single-flight
+    `ttl_seconds` or `force: true`). A cold network Git command gets up to
+    10 minutes and an incremental one gets up to 2 minutes within the shared
+    flight deadline. The Manager gives the RPC 11 minutes, including time to
+    return the result. Per-repository single-flight
     locking coalesces concurrent calls. Git runs with empty hooks
     (`core.hooksPath`) and symlink/path guards (`~/.persona/repos` is also
     protected from remote file-browsing APIs in `server/internal/node/pathguard.go`).

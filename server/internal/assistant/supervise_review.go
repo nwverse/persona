@@ -309,16 +309,38 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		}
 	}
 	// A bare accept still needs to settle any outstanding owner instruction or request. A declared contract with
-	// checked criteria supplies the scope of its review. Legacy tasks keep the wording and scope guards (#12026, #13169).
-	// user_check, outcome cannot and an explicit needs_user withdrawal have their own closure rules.
+	// checked criteria supplies the scope of a bare review; owner verification still checks the review evidence.
+	// An outcome of cannot and an explicit needs_user withdrawal have their own closure rules.
 	if verdict == reviewAccepted && t.DoneAt == nil && !a.UserCheck {
 		if _, why := s.ownerInstructionBlock(ctx, t); why != "" {
 			return "", errors.New("bare accepted refused: " + why + ". Ask the Agent to address it and report, revise " +
 				"done_when with task_scope and re-review, or use accepted with user_check so the owner explicitly confirms the result")
 		}
 	}
-	if verdict == reviewAccepted && !a.UserCheck && a.Outcome != outcomeCannot && !withdraw {
-		if err := s.bareAcceptGuardError(ctx, t, note, strings.TrimSpace(a.Reason), checks, a.AlsoDone); err != nil {
+	if verdict == reviewAccepted && a.Outcome != outcomeCannot && !withdraw {
+		reason := strings.TrimSpace(a.Reason)
+		guard := s.bareAcceptGuardError
+		if a.UserCheck {
+			guard = s.acceptEvidenceGuardError
+		}
+		if err := guard(ctx, t, note, reason, checks, a.AlsoDone); err != nil {
+			return "", err
+		}
+		scope := ""
+		if a.FollowUpTodoID != "" {
+			scope = a.DeferredScope // the linked to-do is checked inside the write boundary below
+		}
+		if err := s.closeoutFollowUpError(ctx, t, scope); err != nil {
+			return "", err
+		}
+	}
+	if verdict == reviewAccepted && a.UserCheck && t.DoneAt != nil {
+		if t.Supervision != nil && a.Outcome != outcomeCannot {
+			if err := completeReviewCriteriaError(t.Supervision.DoneWhen, a.Checks); err != nil {
+				return "", err
+			}
+		}
+		if err := s.reopenTodo(ctx, t.ID); err != nil {
 			return "", err
 		}
 	}

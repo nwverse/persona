@@ -25,14 +25,12 @@ func (p *Proxy) dialConfigured(ctx context.Context, host, port string) (net.Conn
 	if err != nil {
 		return nil, err
 	}
-	var ok []net.IP
 	for _, ip := range ips {
 		if !p.forSettings(ip, port) {
 			return nil, fmt.Errorf("%s (%s) %w", host, ip, errNotForSettings) // one bad answer refuses the name
 		}
-		ok = append(ok, ip)
 	}
-	if len(ok) == 0 {
+	if len(ips) == 0 {
 		return nil, fmt.Errorf("%s: no address", host)
 	}
 	target := net.JoinHostPort(host, port)
@@ -44,10 +42,8 @@ func (p *Proxy) dialConfigured(ctx context.Context, host, port string) (net.Conn
 	if err != nil {
 		return nil, err
 	}
-	if up != nil {
-		return dialRace(ctx, ok, port, func(ctx context.Context, target string) (net.Conn, error) { return p.connectVia(ctx, up, target) })
-	}
-	return p.dialResolved(ctx, host, port, ok)
+	key := connectKey{host: host, port: port, upstream: upstreamEndpoint(up)}
+	return p.dialResolved(ctx, key, ips, p.dialAttemptFor(up))
 }
 
 // resolveAll is host's addresses (itself, for an IP).
@@ -67,9 +63,10 @@ func (p *Proxy) resolveAll(ctx context.Context, host string) ([]net.IP, error) {
 }
 
 // Unreachable says whether ip is one no extension is let reach by an address its settings name or its owner allowed:
-// loopback, link-local, unspecified/0.0.0.0/8, multicast, limited broadcast or a metadata service. Private LAN addresses are reachable.
+// invalid IP, loopback, link-local, unspecified/0.0.0.0/8, multicast, limited broadcast or a metadata service.
+// Private LAN addresses are reachable.
 func Unreachable(ip net.IP) bool {
-	if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() || ip.Equal(net.IPv4bcast) {
+	if ip.To16() == nil || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() || ip.Equal(net.IPv4bcast) {
 		return true
 	}
 	if ip4 := ip.To4(); ip4 != nil && ip4[0] == 0 {
@@ -78,13 +75,18 @@ func Unreachable(ip net.IP) bool {
 	return slices.ContainsFunc(metadataIPs, func(m string) bool { return net.ParseIP(m).Equal(ip) })
 }
 
-// forSettings says whether an address from an extension's settings (or one its owner allowed) may be dialled at port:
-// not Unreachable, and not this machine's own address at the hub's or this proxy's port.
-func (p *Proxy) forSettings(ip net.IP, port string) bool {
-	if Unreachable(ip) {
+// isSelfService reports whether ip:port targets this machine's own hub or
+// egress-proxy listener. Unspecified/0.0.0.0/8 addresses are included because
+// dialing them connects to loopback on Linux. Fails closed if interface
+// addresses cannot be listed.
+func (p *Proxy) isSelfService(ip net.IP, port string) bool {
+	if !p.hubPort(port) && !p.ownPort(port) {
 		return false
 	}
-	if !p.hubPort(port) && !p.ownPort(port) {
+	if ip.IsLoopback() || ip.IsUnspecified() {
+		return true
+	}
+	if ip4 := ip.To4(); ip4 != nil && ip4[0] == 0 {
 		return true
 	}
 	var addrs []net.IP
@@ -94,10 +96,16 @@ func (p *Proxy) forSettings(ip net.IP, port string) bool {
 		var err error
 		addrs, err = machineAddrs()
 		if err != nil {
-			return false
+			return true
 		}
 	}
-	return !slices.ContainsFunc(addrs, ip.Equal)
+	return slices.ContainsFunc(addrs, ip.Equal)
+}
+
+// forSettings says whether an address from an extension's settings (or one its owner allowed) may be dialled at port:
+// not Unreachable, and not this machine's own address at the hub's or this proxy's port.
+func (p *Proxy) forSettings(ip net.IP, port string) bool {
+	return !Unreachable(ip) && !p.isSelfService(ip, port)
 }
 
 // machineAddrs are this machine's own addresses.

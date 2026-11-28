@@ -36,6 +36,10 @@ func (s *Service) bareAcceptGuardError(ctx context.Context, t Todo, note, reason
 			return nil
 		}
 	}
+	return s.acceptEvidenceGuardError(ctx, t, note, reason, checks, alsoDone)
+}
+
+func (s *Service) acceptEvidenceGuardError(ctx context.Context, t Todo, note, reason string, checks []ReviewCheck, alsoDone []string) error {
 	if matched, _ := acceptGuardBlock(s.acceptGuardEvidence(ctx, t, note, reason, checks)); matched != "" {
 		return errors.New(acceptGuardRefusal(matched))
 	}

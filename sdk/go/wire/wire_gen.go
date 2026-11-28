@@ -4057,6 +4057,10 @@ type ConnectorCallParams struct {
 	// general. Absent means not known (an older hub, a turn not tagged yet): take it for sensitive. Whether the phone
 	// confirms a write stays the hub's decision.
 	Categories []string `json:"categories,omitempty"`
+	// The hub-authenticated paired device ID (for example dev_...) that originated the current user turn; absent when
+	// the turn did not come from a paired user device (scheduled task, channel, extension, or older hub). Set
+	// exclusively by the hub from verified credentials.
+	OriginDeviceID ConnectorOriginDeviceID `json:"origin_device_id,omitempty"`
 }
 
 // ConnectorCallResult: tools.call and actions.do.
@@ -4126,6 +4130,10 @@ type ConnectorDoParams struct {
 	// general. Absent means not known (an older hub, a turn not tagged yet): take it for sensitive. Whether the phone
 	// confirms a write stays the hub's decision.
 	Categories []string `json:"categories,omitempty"`
+	// The hub-authenticated paired device ID (for example dev_...) that originated the current user turn; absent when
+	// the turn did not come from a paired user device (scheduled task, channel, extension, or older hub). Set
+	// exclusively by the hub from verified credentials.
+	OriginDeviceID ConnectorOriginDeviceID `json:"origin_device_id,omitempty"`
 }
 
 // ConnectorRecallParams: recall: take back a message the connector's program sent in the user's name, which the
@@ -4393,12 +4401,40 @@ type ConnectorInboxThing struct {
 	OwnerPromise *ConnectorOwnerPromise `json:"owner_promise,omitempty"`
 }
 
+// ConnectorOwnerPromise: A follow-up the owner promised in a reply in a selected Lark group's topic, on a thing of
+// kind owner_promise (docs/assistant/inbox.md "Owner promise reminders in selected Lark groups"). Only the built-in
+// lark-cli source sends it: the hub ignores it from an extension, and reminds the owner privately when no to-do
+// covers the promise.
 type ConnectorOwnerPromise struct {
-	ChatID    string `json:"chat_id"`
-	TopicID   string `json:"topic_id"`
-	RequestID string `json:"request_id,omitempty"`
-	Model     bool   `json:"model,omitempty"`
+	// The group chat the reply is in.
+	ChatID ConnectorLarkChatID `json:"chat_id"`
+	// The topic the reply is in.
+	TopicID ConnectorLarkTopicID `json:"topic_id"`
+	// The request the reply answers, when the connector could verify it: a to-do made from that request covers the
+	// promise.
+	RequestID ConnectorLarkMessageID `json:"request_id,omitempty"`
+	// The reply is not an explicit promise: the Inbox triage model decides, from the request (needs request_id and the
+	// thing's context), whether it is one.
+	Model bool `json:"model,omitempty"`
 }
+
+// ConnectorLarkChatID: A Lark group chat's ID.
+type ConnectorLarkChatID string
+
+// String returns the ID as it is on the wire.
+func (v ConnectorLarkChatID) String() string { return string(v) }
+
+// ConnectorLarkTopicID: A topic's ID within a Lark group chat.
+type ConnectorLarkTopicID string
+
+// String returns the ID as it is on the wire.
+func (v ConnectorLarkTopicID) String() string { return string(v) }
+
+// ConnectorLarkMessageID: A Lark message's ID.
+type ConnectorLarkMessageID string
+
+// String returns the ID as it is on the wire.
+func (v ConnectorLarkMessageID) String() string { return string(v) }
 
 type ConnectorTag struct {
 	// ConnectorTagKey, or the connector's own.
@@ -4462,6 +4498,13 @@ type ConnectorMentionUserID string
 
 // String returns the ID as it is on the wire.
 func (v ConnectorMentionUserID) String() string { return string(v) }
+
+// ConnectorOriginDeviceID: hub-authenticated paired device ID (for example dev_...) that originated the current user
+// turn.
+type ConnectorOriginDeviceID string
+
+// String returns the ID as it is on the wire.
+func (v ConnectorOriginDeviceID) String() string { return string(v) }
 
 type ConnectorStatusChange struct {
 	Ref   string `json:"ref"`
@@ -7485,8 +7528,10 @@ type MemoryEntriesResult struct {
 	// Opaque: what to send as after for the next page; required in practice whenever has_more is true.
 	After string `json:"after,omitempty"`
 	// The bytes of standing entries' text the program wants a standing channel to carry (its own setting, say). The hub
-	// keeps this budget apart from its own memory ledger's, caps it at 8192 and takes the largest any page states; left
-	// out or 0: 4096. Entries past it are left out, the most important kept.
+	// keeps this budget apart from its own memory ledger's and takes the largest any page states; it caps it at 8192, or
+	// at the owner's choice of 8192 or 16384 bytes when larger (assistant.memory_extension_standing_bytes: 4096 by
+	// default, 8192 or 16384); left out or 0: that choice, 4096 by default. Entries past it are left out, the most
+	// important kept.
 	StandingBytes int `json:"standing_bytes,omitempty"`
 }
 

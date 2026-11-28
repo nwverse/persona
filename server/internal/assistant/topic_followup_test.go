@@ -432,6 +432,42 @@ func TestLinkedTopicFollowupLegacyBindingStartsWithoutHistoryReplay(t *testing.T
 	}
 }
 
+func TestLinkedTopicFollowupTimestampOnlyCheckpoint(t *testing.T) {
+	for _, initial := range []string{"om_history", ""} {
+		t.Run("initial="+initial, func(t *testing.T) {
+			database := taskRecoveryDatabase(t)
+			s, f, task, now := linkedFollowupTask(t, database, database)
+			before := len(sentToAgent(f))
+			for i, id := range []string{initial, "om_new", "om_new", "om_older"} {
+				f.answerApp(AppConnectors, "connectors.lark_topic", func(raw json.RawMessage) (any, error) {
+					at := now.Add(-8 * time.Minute)
+					if id == "om_older" {
+						at = at.Add(-time.Second)
+					}
+					o := linkedFollowupObservation(raw, at, id, "ou_requester")
+					if id == "" {
+						o["messages"] = []any{}
+					}
+					return o, nil
+				})
+				s.sweepDeploys(now.Add(time.Duration(i) * time.Minute))
+				flushLinkedFollowup(s)
+				holdDigest(s)
+				want := min(i, 1)
+				if got := len(sentToAgent(f)) - before; got != want {
+					t.Fatalf("poll %d (%q): got %d Agent deliveries, want %d", i, id, got, want)
+				}
+				if got := len(f.notices()); got != want {
+					t.Fatalf("poll %d (%q): got %d supervisor deliveries, want %d", i, id, got, want)
+				}
+			}
+			if pending := linkedFollowupStoredPending(t, database, task.ID); pending != nil {
+				t.Fatalf("the acknowledged boundary message remained pending: %v", pending)
+			}
+		})
+	}
+}
+
 func TestLinkedTopicFollowupSameTimeIDsAndOlderMessages(t *testing.T) {
 	database := taskRecoveryDatabase(t)
 	s, f, _, now := linkedFollowupTask(t, database, database)
@@ -613,10 +649,30 @@ func TestLinkedTopicFollowupSupervisorAckWriteIsRetryable(t *testing.T) {
 		!slices.Contains(pendingKinds(s, task.ID), "topic_followup") {
 		t.Fatal("lost acknowledgment was hidden or falsely committed")
 	}
+	// The supervisor took the digest, but the receipt write is still pending.
+	// Age the stored fingerprint past the normal deduplication window.
+	ctx := t.Context()
+	history := map[string]superviseFingerprint{}
+	if _, err := database.Setting(ctx, superviseDedupKey, &history); err != nil {
+		t.Fatal(err)
+	}
+	if len(history) != 1 {
+		t.Fatalf("expected one confirmed delivery fingerprint, got %v", history)
+	}
+	for key, seen := range history {
+		seen.At = now.Add(-2 * superviseDedupWindow)
+		history[key] = seen
+	}
+	if err := database.PutSetting(ctx, superviseDedupKey, history); err != nil {
+		t.Fatal(err)
+	}
 	store.down.Store(false)
 	flushLinkedFollowup(s)
 	if linkedFollowupStoredPending(t, database, task.ID)["supervisor_told"] != true {
 		t.Fatal("acknowledgment was not recovered through the existing delivery/dedup path")
+	}
+	if got := len(f.notices()); got != 1 {
+		t.Fatalf("confirmed supervisor delivery repeated after deduplication window: got %d notices, want 1", got)
 	}
 	s.sweepDeploys(now.Add(time.Minute))
 	if pending := linkedFollowupStoredPending(t, database, task.ID); pending != nil {

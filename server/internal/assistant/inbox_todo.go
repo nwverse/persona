@@ -294,10 +294,12 @@ func (s *Service) confirmTodo(ctx context.Context, it *InboxItem, text, due stri
 		return InboxItem{}, errTodosUnavailable
 	}
 	b := &s.inbox
+	var notes string
 	b.mu.Lock()
-	_, notes := todoFromItem(it, "")
 	if len(sourceNote) > 0 {
 		notes = sourceNote[0]
+	} else {
+		_, notes = todoFromItem(it, "")
 	}
 	var promise *connectorwire.OwnerPromise
 	message := it.Last

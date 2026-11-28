@@ -407,11 +407,15 @@ func (s *Service) actOnSuggestion(ctx context.Context, id string, in suggestionR
 		if in.Due != nil {
 			due = strings.TrimSpace(*in.Due)
 		}
-		var sourceNotes []string
+		var (
+			out InboxItem
+			err error
+		)
 		if externalAsked != "" && g.SourceOf == externalAsked {
-			sourceNotes = []string{g.Note}
+			out, err = s.confirmTodo(ctx, it, text, due, g.Note)
+		} else {
+			out, err = s.confirmTodo(ctx, it, text, due)
 		}
-		out, err := s.confirmTodo(ctx, it, text, due, sourceNotes...)
 		if ownerPromise && err != nil {
 			b.mu.Lock()
 			if b.items[id] == it && it.open() && it.Suggestion == nil && it.SuggestSeq == g.Version {
