@@ -4,8 +4,6 @@ import (
 	"context"
 	"maps"
 	"slices"
-	"strconv"
-	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/channel"
@@ -28,10 +26,8 @@ type threadBindingRef struct {
 	alias      string
 }
 
-// Legacy receipts reserve the key supplied by the plugin before asking the hub for its view. Delivery still
-// requires the threads capability in that mode.
 func (r threadBindingRef) isThread(v channel.View) bool {
-	return r.primary != "" && v.ID != "" && (r.v2 || v.Capabilities.Threads)
+	return r.primary != "" && v.ID != ""
 }
 
 func (i *threadBindingIndex) generation(id string) uint64 { return i.generations[id] }
@@ -53,65 +49,19 @@ func (s *Service) threadBindingCurrent(r threadBindingRef) bool {
 	return s.chans.bindings.isCurrent(r)
 }
 
-// channelRoutingMode is shared by inbound routing and the settings projection. An explicit choice stays visible
-// in settings with Labs off, when routing uses the legacy key.
-func channelRoutingMode(v channel.View, configured channel.ThreadMode, v2 bool) channel.ThreadMode {
-	return configured.Effective(v2 && v.Capabilities.Threads)
-}
-
 func (s *Service) resolveThreadBindingLocked(ctx context.Context, id string, m channel.Message, v channel.View, v2 bool) (threadBindingRef, error) {
 	c := &s.chans
-	var mode channel.ThreadMode
-	if v2 {
-		s.loadChannelsLocked(ctx)
-		if !c.loaded {
-			return threadBindingRef{}, errChannelsUnread
-		}
-		mode = channelRoutingMode(v, s.channelPrefLocked(id).ThreadMode, v2)
+	s.loadChannelsLocked(ctx)
+	if !c.loaded {
+		return threadBindingRef{}, errChannelsUnread
 	}
-	return c.bindings.resolve(id, m, mode, v2), nil
+	return c.bindings.resolve(id, m, threadRouting(v, c.prefsForUpdate(id).ThreadMode, v2)), nil
 }
 
-func (i *threadBindingIndex) resolve(id string, m channel.Message, mode channel.ThreadMode, v2 bool) threadBindingRef {
-	legacy := strings.TrimSpace(m.Thread)
-	chatID, topicID := strings.TrimSpace(m.ChatID), strings.TrimSpace(m.TopicID)
-	kind := m.ChatKind.Known()
-	var topic string
-	if kind != channel.ChatKindDirect && chatID != "" && topicID != "" {
-		topic = channelTopicRouteKey(chatID, topicID)
-	}
-	// Legacy producers and incomplete structured input can identify a thread using only the old key.
-	r := threadBindingRef{channel: id, generation: i.generation(id), v2: v2, primary: legacy}
-	if v2 {
-		switch {
-		case (mode != channel.ThreadModePerGroupAndTopic && mode != channel.ThreadModePerTopic) || kind == channel.ChatKindDirect:
-			r.primary = ""
-		case topic != "":
-			r.primary = topic
-		case kind == channel.ChatKindGroup && topicID == "":
-			r.primary = ""
-			if mode == channel.ThreadModePerGroupAndTopic && chatID != "" {
-				r.primary = channelGroupRouteKey(chatID)
-			}
-		}
-	}
-	if legacy != "" && topic != "" && legacy != topic {
-		switch r.primary {
-		case legacy:
-			r.alias = topic
-		case topic:
-			r.alias = legacy
-		}
-	}
-	return r
+func (i *threadBindingIndex) resolve(id string, m channel.Message, routing channelThreadRouting) threadBindingRef {
+	keys := routing.keys(m)
+	return threadBindingRef{channel: id, generation: i.generation(id), v2: routing.structured, primary: keys.primary, alias: keys.alias}
 }
-
-// The length prefix keeps chat and topic identifiers unambiguous even when they contain colons.
-func channelTopicRouteKey(chatID, topicID string) string {
-	return "v2:topic:" + strconv.Itoa(len(chatID)) + ":" + chatID + ":" + topicID
-}
-
-func channelGroupRouteKey(chatID string) string { return "v2:group:" + chatID }
 
 // channelThread is the existing stored binding and the time of its last delivery.
 type channelThread struct {

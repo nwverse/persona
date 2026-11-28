@@ -73,7 +73,7 @@ whose comments say the rules follow the Lark bot), and Siri (in the App). `/agen
 | `account` | Bound account `{id?, name}`: display only (WeChat uses the last few characters of the id from iLink; Lark uses the owner's name), no phone number or email |
 | `capabilities` | See the table below |
 | `target` | Which chat messages go to: `{kind: "main"}` (main chat, default for `im`), `{kind: "conversation", machine_id, session_id, title}` (a particular chat), `{kind: "new"}` (the next message starts a new chat, then becomes `conversation`). A `mention` channel defaults to `new`; only its explicit `target: {kind: "main"}` opts it into the owner's main chat. The Lark bot also has `{kind: "agent", …}` (the Agent selected with `/agents`) |
-| `thread_mode` | Optional (plugin channels; active only when `integrations_v2` is enabled): `channel_default`, `per_group_and_topic`, or `per_topic`. With no saved choice, plugins declaring `capabilities.threads` use `per_topic` and other plugins use `channel_default`. An explicit choice takes precedence |
+| `thread_mode` | Optional (plugin channels; saved choices apply while `integrations_v2` is enabled): `channel_default`, `per_group_and_topic`, or `per_topic`. With no saved choice, Settings suggests `per_topic` for plugins declaring `capabilities.threads` and `channel_default` for other plugins. The suggestion leaves the channel's existing thread routes in effect |
 | `thread_idle_hours` | Optional non-negative integer (plugin channels; active only when `integrations_v2` is enabled): `0` (default) uses the 30-day inactivity timeout; a positive value rotates a routed group/topic conversation to a new conversation after N idle hours |
 | `features` | Features this channel can toggle individually, a list of `{id, title, description, on}`: the App draws switches from this list, even for unknown features. For the Lark bot: `main`, `cards`, `all_cards`, `pushes`, `sync`, `agents`, `reports`, `board`, `only_conclusions`, `report_steps`, `answer_new_card`, `topic_cot`, `dm_cot`, `cot_answer`, `workbench`, `read_group`, `read_group_direct` (`docs/extensions/bots.md` ("What it can do")); extension channels uniformly use `asks` (Questions and approvals), `all_asks` (All agents' questions), `pushes` (Send notifications here too), `sync` (Sync main chat turns started elsewhere), shown according to capabilities |
 | `bind` | How to bind: `qr` (scan a QR code), `code` (the App gives a pairing code to send to the bot in IM), `fields` (enter credentials, possibly followed by a `code` step), `none` (no binding needed: `app`, `voice`), `config` (only configurable in the manager's manager.json; no channel uses it since #1571) |
@@ -148,14 +148,17 @@ While the assistant process is restarting or disconnected from hub, **receivers 
 4. **Answer a question**: if this channel has a pending text question (`asks: text`) still in hub's pending list (`interactions.list`), this message is its answer. Drop questions already answered elsewhere and treat this as an ordinary message.
 5. **Target**: if replying to a target-bound message (`threads`), send to that target; otherwise send to the channel's `target`. If main chat doesn't exist yet, create a chat and set it as main chat; a chat created by `new` becomes the target afterward.
    With legacy thread routing, a message carrying `thread` goes to that thread's chat, and the thread's first message
-   starts a new one. A message without `thread`, or from a channel without `threads`, goes to the `target`. With
-   `integrations_v2` on, `thread_mode` selects the routing key and `thread_idle_hours` can override the 30-day inactivity
-   timeout. When a topic message carries both a structured topic and a legacy thread, a missing or expired primary
+   starts a new one. Turning on the unified Settings page preserves this behavior on channels with no saved mode,
+   including group messages and `/new` with only a legacy thread key. While `integrations_v2` is on, a thread-capable
+   channel with no saved mode also accepts a complete structured topic. A saved `thread_mode` selects the routing
+   policy, and `thread_idle_hours` can override the 30-day inactivity timeout. Turning Labs off restores opaque
+   thread routing for thread-capable channels and the 30-day timeout. When a topic message carries both a
+   structured topic and a legacy thread, a missing or expired primary
    binding falls back to an active binding under the other key. Successful delivery refreshes both known bindings,
    and `/new` clears the conversation's known bindings even if the command carries a single key. A routed
    conversation that is gone or has timed out starts fresh. Up to 500 routing keys are kept per channel in the
    `channels` setting. A message keeps its routing keys from admission through delivery, including if Labs changes
-   while it waits.
+   while it waits. A cold settings read failure returns `try_again` to the hub before the receipt is claimed.
 6. **Assemble content**: prepend a `<persona-context>` explaining which channel this came from, that the answer goes back there, and the format to use (prompt `prompts/channel/message.md`; the Lark bot keeps its own `bot/message.md`);
    put quoted messages and merged-forward chat records in separate `<persona-context>` blocks; images become attachments; files follow `files_in`. A mention uses `prompts/channel/mention_message.md` instead: its chat, topic and gathered context are data blocks, and the turn is explicitly public. The prompt does not disclose private context from other chats, sessions, mail or health unless the owner's request explicitly asks for the specific information. The internal per-message `public` marker also suppresses the owner's live snapshot for that input only; it never changes the main conversation's origin or later private turns.
 7. **Send**: Persona chats use `session.send` (main chat follows the model selected in Settings), `client_msg_id = <channel>-<message id>`.

@@ -52,7 +52,8 @@ func TestThreadBindingLookupPriorityAndExpiry(t *testing.T) {
 				t.Fatal(err)
 			}
 			var index threadBindingIndex
-			ref := index.resolve("examplechat", testDualThreadMessage(), channel.ThreadModePerTopic, tc.v2)
+			v := channel.View{Capabilities: channel.Capabilities{Threads: true}}
+			ref := index.resolve("examplechat", testDualThreadMessage(), threadRouting(v, channel.ThreadModePerTopic, tc.v2))
 			var got string
 			if binding := s.lookupThreadBinding(ctx, ref); binding != nil {
 				got = binding.SessionID
@@ -71,9 +72,10 @@ func TestThreadBindingRefreshAndResetPersistence(t *testing.T) {
 	clock := &fakeClock{now: time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)}
 	s.setChannelTestClock(clock.Now)
 	var index threadBindingIndex
-	legacy := index.resolve("examplechat", channel.Message{Thread: testLegacyThreadKey}, "", false)
+	v := channel.View{Capabilities: channel.Capabilities{Threads: true}}
+	legacy := index.resolve("examplechat", channel.Message{Thread: testLegacyThreadKey}, threadRouting(v, "", false))
 	dual := testDualThreadMessage()
-	structured := index.resolve("examplechat", dual, channel.ThreadModePerTopic, true)
+	structured := index.resolve("examplechat", dual, threadRouting(v, channel.ThreadModePerTopic, true))
 	if !s.refreshThreadBinding(structured, "server", "first") {
 		t.Fatal("current binding did not accept the first delivery")
 	}
@@ -83,7 +85,7 @@ func TestThreadBindingRefreshAndResetPersistence(t *testing.T) {
 
 	clock.advance(time.Hour)
 	now := clock.Now()
-	if !s.refreshThreadBinding(index.resolve("examplechat", dual, "", false), "server", "second") {
+	if !s.refreshThreadBinding(index.resolve("examplechat", dual, threadRouting(v, "", false)), "server", "second") {
 		t.Fatal("current binding did not accept the second delivery")
 	}
 	var persisted map[string]channelPrefs

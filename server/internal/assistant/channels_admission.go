@@ -20,12 +20,9 @@ func (s *Service) admitChannelMessage(ctx context.Context, id string, m channel.
 	if err != nil {
 		return nil, err
 	}
-	var v channel.View
-	if v2 {
-		v, _, err = s.pluginChannelNow(ctx, id)
-		if err != nil {
-			return nil, err
-		}
+	v, _, err := s.pluginChannelNow(ctx, id)
+	if err != nil {
+		return nil, err
 	}
 	c := &s.chans
 	c.mu.Lock()

@@ -58,8 +58,54 @@ func TestChannelReceiveColdSettingsReadFailureCanRetry(t *testing.T) {
 	}
 }
 
+func TestUnconfiguredChannelKeepsLegacyGroupRouting(t *testing.T) {
+	s, f, _ := threadsChannelService(t, true)
+	ctx := t.Context()
+	const key = "legacy-group-thread"
+	s.seedThreadBinding("examplechat", key, "server", "existing")
+	registerAssistantSession(f, "existing")
+	receive := func(id, text string) {
+		t.Helper()
+		m := channel.Message{ID: id, Text: text, ChatID: "group", ChatKind: channel.ChatKindGroup, Thread: key}
+		raw, err := json.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.ChannelReceive(ctx, ChannelReceive{Channel: "examplechat", Message: raw}); err != nil {
+			t.Fatal(err)
+		}
+		waitAdmissionDrained(t, s)
+	}
+	assertIntegrationsV2Flag(t, s, true)
+	receive("continue", "continue the group")
+	if got := lastSendOnceSession(f); got != "existing" {
+		t.Fatalf("group delivered to %q, want existing", got)
+	}
+	receive("reset", "/new")
+	if boundThread(s, key) != "" {
+		t.Fatal("group /new left its legacy thread bound")
+	}
+	receive("fresh", "start a fresh group conversation")
+	fresh := boundThread(s, key)
+	if fresh == "" || fresh == "existing" || f.sent() != 1 {
+		t.Fatalf("group after /new: binding=%q starts=%d", fresh, f.sent())
+	}
+	if rt, err := s.channelTarget(ctx, "examplechat"); err != nil || !rt.main || rt.session.SessionID != "m1" {
+		t.Fatalf("group /new moved the default target: %+v, %v", rt, err)
+	}
+	registerAssistantSession(f, fresh)
+	previous := true
+	for i, on := range []bool{false, true} {
+		setIntegrationsV2ViaHTTP(t, s, on, previous)
+		previous = on
+		receive(fmt.Sprintf("toggle-%d", i), "continue after toggling Settings")
+		if got := lastSendOnceSession(f); got != fresh {
+			t.Fatalf("integrations_v2=%t: group delivered to %q, want %q", on, got, fresh)
+		}
+	}
+}
+
 func TestChannelRouteKeyPartialClassification(t *testing.T) {
-	var bindings threadBindingIndex
 	for _, tc := range []struct {
 		name              string
 		kind              channel.ChatKind
@@ -73,12 +119,13 @@ func TestChannelRouteKeyPartialClassification(t *testing.T) {
 		{"topic pair without kind", "", "chat", "topic", channelTopicRouteKey("chat", "topic")},
 	} {
 		for _, mode := range []channel.ThreadMode{channel.ThreadModePerTopic, channel.ThreadModePerGroupAndTopic} {
+			routing := threadRouting(channel.View{}, mode, true)
 			m := channel.Message{ChatKind: tc.kind, ChatID: tc.chat, TopicID: tc.topic, Thread: " legacy "}
-			if got := bindings.resolve("examplechat", m, mode, true).primary; got != tc.want {
+			if got := routing.keys(m).primary; got != tc.want {
 				t.Errorf("%s (%s): got %q, want %q", tc.name, mode, got, tc.want)
 			}
 			m.Thread = ""
-			if tc.want == "legacy" && bindings.resolve("examplechat", m, mode, true).primary != "" {
+			if tc.want == "legacy" && routing.keys(m).primary != "" {
 				t.Errorf("%s (%s): incomplete route without a legacy thread must use the default target", tc.name, mode)
 			}
 		}
@@ -115,20 +162,20 @@ func TestChannelRoutingDefaultsAcrossManagers(t *testing.T) {
 		}
 	}
 	topic := channelTopicRouteKey("chat", "topic")
-	check(a, true, channel.ThreadModePerTopic, channel.TargetOverrideTopics, topic, 0)
-	check(b, true, channel.ThreadModePerTopic, channel.TargetOverrideTopics, topic, 0)
+	check(a, true, channel.ThreadModePerTopic, channel.TargetOverrideThreads, topic, 0)
+	check(b, true, channel.ThreadModePerTopic, channel.TargetOverrideThreads, topic, 0)
 	rec := channelAPIRequest(t, a, http.MethodPut, "/api/v1/channels/examplechat", "full", `{"thread_mode":"channel_default","thread_idle_hours":7}`)
 	if rec.Code != http.StatusOK {
 		t.Fatal(rec.Code, rec.Body.String())
 	}
 	setIntegrationsV2ViaHTTP(t, a, false, true)
 	check(a, false, channel.ThreadModeChannelDefault, channel.TargetOverrideThreads, "legacy", 7)
-	check(b, true, channel.ThreadModePerTopic, channel.TargetOverrideTopics, topic, 0)
+	check(b, true, channel.ThreadModePerTopic, channel.TargetOverrideThreads, topic, 0)
 	a = New(Options{ID: a.id, Hub: hubA, Store: func() Store { return storeA }, Logf: testLogf(t)})
 	check(a, false, channel.ThreadModeChannelDefault, channel.TargetOverrideThreads, "legacy", 7)
 	setIntegrationsV2ViaHTTP(t, a, true, false)
 	check(a, true, channel.ThreadModeChannelDefault, "", "", 7)
-	check(b, true, channel.ThreadModePerTopic, channel.TargetOverrideTopics, topic, 0)
+	check(b, true, channel.ThreadModePerTopic, channel.TargetOverrideThreads, topic, 0)
 }
 
 func TestIntegrationsV2PartialAssistantPUT(t *testing.T) {
