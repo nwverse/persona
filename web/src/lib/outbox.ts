@@ -14,7 +14,7 @@ import { uuid } from "./format";
 import { conversationPage } from "./conversation-page";
 import { navigate } from "./router";
 import { getState, refreshAssistant, setOutbox } from "./store";
-import { chosenManager, noteConversation, otherManager, ownerHeaders } from "./manager-choice";
+import { chosenManager, noteConversation, otherManager, ownerHeaders, stampedHeaders } from "./manager-choice";
 import { apiOp, isTransient, OP_OFFLINE_MS, OP_RETRY_MS } from "./ops";
 import { echoed, isEcho, type Seen, type Sent } from "./echo";
 import { parseUserText, type ChatLine, type UserMessage } from "./turns";
@@ -698,8 +698,10 @@ export async function askPersona(text: string): Promise<void> {
  * page moves; `sent` then says whether the text got there (a failed bubble says why).
  */
 export async function askPersonaOf(owner: string | undefined, text: string): Promise<{ sent: Promise<boolean> }> {
-  const headers = ownerHeaders(owner);
+  const credential = credentialOwner();
+  const headers = stampedHeaders(owner) ?? ownerHeaders(owner);
   const a = await api<AssistantInfo>("/assistant", { headers });
+  if (credentialOwner() !== credential) throw new DOMException("aborted", "AbortError");
   if (a.machine_id && a.main) {
     adoptConversation(owner, a.main, a.machine_id);
     return { sent: sendToMain(a.machine_id, a.main, text, owner) };

@@ -22,7 +22,9 @@ import type { IntegrationTarget } from "./model";
 export type IntegrationCapability = "channels" | "data" | "tools";
 export type IntegrationTone = "green" | "orange" | "red" | "idle";
 
-export interface IntegrationSubscriptionAlert {
+/** What an item's badge and subtitle say about its subscriptions' alerts, worked out here from the hub's subscriptions.
+ * Not the wire's `IntegrationSubscriptionAlert` (`schema/wire/integrations-projection.schema.json`). */
+export interface SubscriptionAlertSummary {
   count: number;
   tone: "red" | "orange";
   state: SubscriptionAlertState;
@@ -53,7 +55,7 @@ export interface IntegrationItem {
   statusText: string;
   subtitle?: string;
   alertTone?: "red" | "orange";
-  subscriptionAlert?: IntegrationSubscriptionAlert;
+  subscriptionAlert?: SubscriptionAlertSummary;
   channel?: Channel;
   connector?: HubConnector;
   extension?: HubExtension;
@@ -144,7 +146,7 @@ function subscriptionAlertLabel(state: SubscriptionAlertState): string {
   }
 }
 
-function buildSubscriptionAlert(subs: readonly HubSubscription[]): IntegrationSubscriptionAlert | undefined {
+function buildSubscriptionAlert(subs: readonly HubSubscription[]): SubscriptionAlertSummary | undefined {
   const alerts = subs.filter((s): s is HubSubscription & { state: SubscriptionAlertState } => isSubscriptionAlertState(s.state));
   if (!alerts.length) return undefined;
   const sorted = [...alerts].sort((a, b) => ALERT_RANK[b.state] - ALERT_RANK[a.state]);
@@ -247,6 +249,7 @@ export function buildIntegrationCatalog(input: IntegrationCatalogInput): Integra
     const primaryChannel = matchedChannels[0];
     const primaryConnector = matchedConnectors[0];
     const channelId = primaryChannel?.id ?? channelOf(ext) ?? undefined;
+    const channelIds = [...new Set([...contribChannels, ...matchedChannels.map((ch) => ch.id)])];
     const connectorId = primaryConnector?.id ?? contribConnectors[0] ?? undefined;
 
     const capabilities = classifyExtensionCapabilities(ext, primaryChannel, matchedConnectors);
@@ -289,6 +292,7 @@ export function buildIntegrationCatalog(input: IntegrationCatalogInput): Integra
           id: ext.id,
           name: ext.name,
           ...(channelId ? { channelId } : {}),
+          ...(channelIds.length > 0 && { channelIds }),
           ...(connectorId ? { connectorId } : {}),
           ...(extManager ? { manager: extManager } : {}),
         },
@@ -597,8 +601,8 @@ export function resolveIntegrationTarget(
   }
 
   if (view.kind === "channel") {
-    const matched = items.find((it) => it.channel?.id === view.id && sameManager(it.manager, targetManager));
-    if (matched?.target) return matched.target;
+    const matched = items.find((it) => includesChannel(it, view.id) && sameManager(it.manager, targetManager));
+    if (matched?.target) return { ...matched.target, channelId: view.id };
     return {
       kind: "builtin",
       id: view.id,
@@ -646,6 +650,11 @@ function matchesSourceState(item: IntegrationItem, rawState: string): boolean {
   }
 }
 
+function includesChannel(item: IntegrationItem, id: string): boolean {
+  return item.channel?.id === id || item.target?.channelId === id ||
+    (item.target?.kind === "extension" && !!item.target.channelIds?.includes(id));
+}
+
 /** Finds the standalone push source for this view, if the directory has it. */
 export function resolveSourceItem(
   route: IntegrationsRoute,
@@ -672,7 +681,7 @@ export function isIntegrationRowSelected(
     case "extension":
       return item.kind === view.kind && item.id === view.id;
     case "channel":
-      return item.channel?.id === view.id;
+      return includesChannel(item, view.id);
     case "connector":
       return view.id !== "larkcli" &&
         (item.connector?.id === view.id || !!item.extension?.contributes?.connectors?.includes(view.id));

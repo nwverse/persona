@@ -172,7 +172,7 @@ export class HubTimeoutError extends Error {
   }
 }
 
-type ApiOptions = RequestInit & { json?: unknown; query?: Record<string, string>; token?: string; tokenOwner?: string; isAuthContextCurrent?: () => boolean; onResponse?: (headers: Headers, status: number) => void; readBlob?: (response: Response, signal?: AbortSignal | null) => Promise<Blob>; allowHtmlResponse?: boolean; dedupe?: boolean };
+type ApiOptions = RequestInit & { json?: unknown; query?: Record<string, string>; token?: string; tokenOwner?: string; isAuthContextCurrent?: () => boolean; onResponse?: (headers: Headers, status: number) => void; readBlob?: (response: Response, signal?: AbortSignal | null) => Promise<Blob>; allowHtmlResponse?: boolean; dedupe?: boolean; skipManagerSelection?: boolean };
 
 /** Detach in-flight GET entries so subsequent reads issue a fresh request (writes, store mutations, resets). */
 export function invalidateInFlightGets(prefix?: string): void {
@@ -202,8 +202,10 @@ function buildHeaders(path: string, init: ApiOptions): Headers {
   const op = OP_HEADERS.map(name => headers.get(name)).find(Boolean);
   if (op) OP_HEADERS.forEach(name => headers.set(name, op));
   // the manager the assistant page shows, on the assistant's requests (lib/manager-choice.ts); none for the default
-  const manager = managerHeaderFor(path);
-  if (manager && !headers.has(MANAGER_HEADER)) headers.set(MANAGER_HEADER, manager);
+  if (!init.skipManagerSelection && !headers.has(MANAGER_HEADER)) {
+    const manager = managerHeaderFor(path);
+    if (manager) headers.set(MANAGER_HEADER, manager);
+  }
   return headers;
 }
 
@@ -219,6 +221,7 @@ function withQuery(path: string, query?: Record<string, string>): string {
 
 /** `tokenOwner`: explicit credentials opt into 401 recovery only while both the token and credential generation are current.
  *  `isAuthContextCurrent`: an optional additional lifetime fence for a request scoped to a view or manager.
+ *  `skipManagerSelection`: omit the browser's implicit manager for an explicitly verified legacy request.
  *  `timeout`: ms before a read gives up with HubTimeoutError (default READ_TIMEOUT_MS for GET, none otherwise; 0: none).
  *  `dedupe`: coalesce identical in-flight GET requests (default true; pass false for reads that must bypass an older in-flight GET). */
 export function api<T>(path: string, init: ApiOptions & { timeout?: number } = {}): Promise<T> {
@@ -353,7 +356,7 @@ function pause(ms: number, signal: AbortSignal): Promise<void> {
 }
 
 async function runSharedGet(key: string, entry: InFlightGet, path: string, init: ApiOptions, owner: string | undefined, headers: Headers): Promise<SharedGetResult> {
-  const { onResponse: _onResponse, isAuthContextCurrent: _fence, readBlob: _readBlob, allowHtmlResponse, dedupe: _dedupe, ...fetchOptions } = init;
+  const { onResponse: _onResponse, isAuthContextCurrent: _fence, readBlob: _readBlob, allowHtmlResponse, dedupe: _dedupe, skipManagerSelection: _skipManagerSelection, ...fetchOptions } = init;
   const method = init.method ?? "GET";
   try {
     for (let tries = 0; ; tries++) {
@@ -404,7 +407,7 @@ async function runSharedGet(key: string, entry: InFlightGet, path: string, init:
 }
 
 async function request<T>(path: string, init: ApiOptions, binary = false): Promise<T> {
-  const { onResponse, isAuthContextCurrent, readBlob, allowHtmlResponse, dedupe: _dedupe, ...fetchOptions } = init;
+  const { onResponse, isAuthContextCurrent, readBlob, allowHtmlResponse, dedupe: _dedupe, skipManagerSelection: _skipManagerSelection, ...fetchOptions } = init;
   const owner = init.token === undefined ? credentialOwner() : init.tokenOwner;
   const headers = buildHeaders(path, init);
   let body = init.body;

@@ -35,8 +35,8 @@ private struct LarkConversationsPage: View {
     @State private var path = NavigationPath()
     /// The personal Agents listed with the chats (`LarkAgentFeed`), while Settings › Lark › AI Assistants in Messages is on.
     @State private var agentFeed = LarkAgentFeedModel()
-    /// The "AI Assistants" pill: the Agents alone, no Feishu chat and no paging.
-    @State private var agentsOnly = false
+    /// Which source slice is selected (`all`, `agents`, or `coding`), orthogonal to the Feishu Unread filter.
+    @State private var scope: LarkFeedScope = .all
     @State private var query = ""
     @State private var pins = LarkPinnedInteraction()
     @State private var canExpandPins = false
@@ -71,19 +71,40 @@ private struct LarkConversationsPage: View {
     }
 
     private var mixesAgents: Bool { LarkHomePreference.shared.agentsInMessages }
+    private var mixesCodingAgents: Bool { LarkHomePreference.shared.codingAgentsInMessages }
     private var agents: [PersonalAgentSession] { mixesAgents ? agentFeed.sessions : [] }
-    private var onlyAgents: Bool { agentsOnly && !agents.isEmpty }
-
-    /// The list: the chats `filtered` gives with the Agents put in by their latest message.
-    private func feed(_ chats: [LarkConversation]) -> [LarkFeedRow] {
-        LarkAgentFeed.rows(chats: chats, loaded: store.conversations, more: store.nextCursor != nil, agents: agents,
-                           query: query, agentsOnly: onlyAgents, unreadOnly: store.filter == .unread)
+    private var codingAgents: [Session] {
+        guard mixesCodingAgents else { return [] }
+        let source = model.sessionLists.sessions.isEmpty ? model.allSessions : model.sessionLists.sessions
+        return LarkAgentFeed.eligibleCoding(source)
+    }
+    private var activeScope: LarkFeedScope {
+        switch scope {
+        case .agents: agents.isEmpty ? .all : .agents
+        case .coding: codingAgents.isEmpty ? .all : .coding
+        case .all: .all
+        }
+    }
+    private var onlyNonLark: Bool { activeScope != .all }
+    private var mutedCodingKeys: Set<SessionKey> {
+        Set(codingAgents.compactMap { model.isMuted($0) ? $0.key : nil })
+    }
+    private var pinnedCodingKeys: Set<SessionKey> {
+        Set(codingAgents.compactMap { model.isPinned($0.key) ? $0.key : nil })
     }
 
-    /// The shelf: pinned chats and pinned Agents, on the "All" list without a search.
+    /// The list: the chats `filtered` gives with the personal Agents and active coding Agents put in by latest activity.
+    private func feed(_ chats: [LarkConversation]) -> [LarkFeedRow] {
+        LarkAgentFeed.rows(chats: chats, loaded: store.conversations, more: store.nextCursor != nil,
+                           agents: agents, coding: codingAgents, mutedCoding: mutedCodingKeys,
+                           query: query, scope: activeScope, unreadOnly: store.filter == .unread)
+    }
+
+    /// The shelf: pinned chats, pinned personal Agents, and pinned coding Agents, on the "All" list without a search.
     private var shelf: [LarkFeedRow] {
         guard store.filter == .all, query.isEmpty else { return [] }
-        return LarkAgentFeed.shelf(chats: store.pinned, agents: agents, pins: PersonalAgentPrefsStore.shared.prefs.pins, agentsOnly: onlyAgents)
+        return LarkAgentFeed.shelf(chats: store.pinned, agents: agents, pins: PersonalAgentPrefsStore.shared.prefs.pins,
+                                   coding: codingAgents, codingPins: pinnedCodingKeys, scope: activeScope)
     }
 
     var body: some View {
@@ -106,20 +127,24 @@ private struct LarkConversationsPage: View {
                         .themedRow()
                 }
                 Section {
-                    if onlyAgents ? !agents.contains(where: { store.filter != .unread || $0.unreadCount > 0 }) : store.conversations.isEmpty && store.nextCursor == nil && agents.isEmpty {
+                    if activeScope == .agents
+                        ? !agents.contains(where: { store.filter != .unread || $0.unreadCount > 0 })
+                        : activeScope == .coding
+                            ? !codingAgents.contains(where: { store.filter != .unread || LarkAgentFeed.isUnreadCoding($0, muted: mutedCodingKeys.contains($0.key)) })
+                            : store.conversations.isEmpty && store.nextCursor == nil && agents.isEmpty && codingAgents.isEmpty {
                         empty
                             .listRowSeparator(.hidden)
                     } else {
                         // Once per update: with a query it filters every loaded chat (`listed`), and three places read it.
-                        let rows = feed(onlyAgents ? [] : filtered)
-                        if store.failed, !onlyAgents {
+                        let rows = feed(onlyNonLark ? [] : filtered)
+                        if store.failed, !onlyNonLark {
                             Button { Task { await store.refresh() } } label: {
                                 Label(store.needsUpgrade ? String(localized: "Update the hub to sync pinned chats · Check Again") : String(localized: "Not updated · Retry"), systemImage: Theme.Icon.retry)
                                     .font(Theme.Font.label).foregroundStyle(.secondary).lineLimit(1)
                             }
                             .listRowSeparator(.hidden)
                         }
-                        let prefetch = query.isEmpty && store.filter == .all && !onlyAgents ? rows.dropLast(Self.prefetchRows).last?.id : nil
+                        let prefetch = query.isEmpty && store.filter == .all && !onlyNonLark ? rows.dropLast(Self.prefetchRows).last?.id : nil
                         ForEach(rows) { row in
                             feedLink(row)
                                 .id(row.id)
@@ -138,7 +163,7 @@ private struct LarkConversationsPage: View {
                                 .listRowSeparator(.hidden)
                                 .listRowBackground(Color.clear)
                         }
-                        if store.nextCursor != nil, !onlyAgents {
+                        if store.nextCursor != nil, !onlyNonLark {
                             Group {
                                 if store.pageFailed {
                                     Button("Retry [Lark Conversations View 8924c7]") { Task { await store.more() } }.lineLimit(1)
@@ -226,6 +251,7 @@ private struct LarkConversationsPage: View {
             }
             .navigationDestination(for: LarkConversation.self) { LarkChatView(conversation: $0, messageComposer: true) }
             .navigationDestination(for: PersonalAgentSession.self) { PersonalAgentSessionView(session: $0).id($0.id) }
+            .navigationDestination(for: SessionKey.self) { key in ChatView(key: key).id(key) }
         }
         .onChange(of: store.accountID) { _, _ in path = NavigationPath(); pins = LarkPinnedInteraction() }
         .onChange(of: query) { _, _ in
@@ -292,7 +318,7 @@ private struct LarkConversationsPage: View {
 
     private func loadAtEnd() async {
         let selected = store.filter
-        while !onlyAgents, pageVisible, sceneActive, path.isEmpty, selected == store.filter, endVisible, let cursor = store.nextCursor, !store.pageFailed, !Task.isCancelled {
+        while !onlyNonLark, pageVisible, sceneActive, path.isEmpty, selected == store.filter, endVisible, let cursor = store.nextCursor, !store.pageFailed, !Task.isCancelled {
             let searching = scansPages
             if searching, searchPages >= Self.searchPageLimit { return }
             await store.more()
@@ -305,9 +331,9 @@ private struct LarkConversationsPage: View {
     }
 
     private func select(_ filter: LarkConversationsModel.Filter, proxy: ScrollViewProxy) {
-        let wasAgents = onlyAgents
-        agentsOnly = false
-        guard filter != store.filter || wasAgents else { return }
+        let wasScoped = onlyNonLark
+        scope = .all
+        guard filter != store.filter || wasScoped else { return }
         searchPages = 0
         endVisible = false
         pins = LarkPinnedInteraction()
@@ -319,18 +345,31 @@ private struct LarkConversationsPage: View {
         }
     }
 
+    private func selectScope(_ next: LarkFeedScope, proxy: ScrollViewProxy) {
+        guard activeScope != next else { return }
+        scope = next
+        searchPages = 0
+        endVisible = false
+        pins = LarkPinnedInteraction()
+        scroll.resetShelf()
+        proxy.scrollTo(!shelf.isEmpty ? "feishu-pins" : "feishu-filters", anchor: .top)
+    }
+
     /// The section header pins below the page bar; the pinned shelf remains ordinary scrolling content above it.
     private func filters(proxy: ScrollViewProxy) -> some View {
-        HStack(spacing: Theme.Space.flush) {
-            filter(.all, title: String(localized: "lark.filter.all"), proxy: proxy)
-            filter(.unread, title: String(localized: "lark.filter.unread"), proxy: proxy)
-            if !agents.isEmpty { agentsPill(proxy: proxy) }
-        }
-        .padding(.horizontal, Theme.Space.xxs)
-        .background {
-            RoundedRectangle(cornerRadius: Theme.Radius.control)
-                .fill(Theme.Fill.well)
-                .padding(.vertical, Theme.Space.sm)
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: Theme.Space.flush) {
+                filter(.all, title: String(localized: "lark.filter.all"), proxy: proxy)
+                filter(.unread, title: String(localized: "lark.filter.unread"), proxy: proxy)
+                if !agents.isEmpty { agentsPill(proxy: proxy) }
+                if !codingAgents.isEmpty { codingPill(proxy: proxy) }
+            }
+            .padding(.horizontal, Theme.Space.xxs)
+            .background {
+                RoundedRectangle(cornerRadius: Theme.Radius.control)
+                    .fill(Theme.Fill.well)
+                    .padding(.vertical, Theme.Space.sm)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, Theme.Space.page)
@@ -338,20 +377,22 @@ private struct LarkConversationsPage: View {
     }
 
     private func filter(_ value: LarkConversationsModel.Filter, title: String, proxy: ScrollViewProxy) -> some View {
-        pill(title, selected: store.filter == value && !onlyAgents, id: value.rawValue) { select(value, proxy: proxy) }
+        pill(title, selected: store.filter == value && !onlyNonLark, id: value.rawValue) { select(value, proxy: proxy) }
     }
 
     /// "AI Assistants": the personal Agents alone (the Feishu filter underneath stays as it was).
     private func agentsPill(proxy: ScrollViewProxy) -> some View {
         pill(String(localized: "lark.filter.agents", defaultValue: "AI Assistants", comment: "Messages filter: only the personal AI assistants"),
-             selected: onlyAgents, id: "agents") {
-            guard !onlyAgents else { return }
-            agentsOnly = true
-            searchPages = 0
-            endVisible = false
-            pins = LarkPinnedInteraction()
-            scroll.resetShelf()
-            proxy.scrollTo(!shelf.isEmpty ? "feishu-pins" : "feishu-filters", anchor: .top)
+             selected: activeScope == .agents, id: "agents") {
+            selectScope(.agents, proxy: proxy)
+        }
+    }
+
+    /// "Coding Agents": active coding Agents alone (shown only when enabled in Settings and non-empty).
+    private func codingPill(proxy: ScrollViewProxy) -> some View {
+        pill(String(localized: "lark.filter.coding", defaultValue: "Coding Agents", comment: "Messages filter: only active coding Agents"),
+             selected: activeScope == .coding, id: "coding") {
+            selectScope(.coding, proxy: proxy)
         }
     }
 
@@ -381,6 +422,7 @@ private struct LarkConversationsPage: View {
         switch row {
         case .chat(let c): path.append(c)
         case .agent(let s): path.append(s)
+        case .coding(let s): path.append(s.key)
         }
     }
 
@@ -398,6 +440,17 @@ private struct LarkConversationsPage: View {
                                   : String(localized: "lark.agent.pin", defaultValue: "Pin", comment: "Messages: pin a personal AI assistant to the shelf"),
                            systemImage: pinned ? Theme.Icon.unpin : Theme.Icon.pin) {
                         PersonalAgentPrefsStore.shared.update(model.hub?.api) { $0.togglePin(s.id) }
+                    }
+                }
+        case .coding(let s):
+            NavigationLink(value: s.key) { LarkCodingAgentRow(session: s, muted: mutedCodingKeys.contains(s.key)) }
+                .accessibilityIdentifier("feishu-coding-" + s.sessionID)
+                .contextMenu {
+                    let pinned = pinnedCodingKeys.contains(s.key)
+                    Button(pinned ? String(localized: "lark.agent.unpin", defaultValue: "Unpin", comment: "Messages: unpin a personal AI assistant")
+                                  : String(localized: "lark.agent.pin", defaultValue: "Pin", comment: "Messages: pin a personal AI assistant to the shelf"),
+                           systemImage: pinned ? Theme.Icon.unpin : Theme.Icon.pin) {
+                        model.togglePin(s.key)
                     }
                 }
         }

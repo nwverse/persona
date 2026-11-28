@@ -84,13 +84,13 @@ func (n *Node) dirsByUse() map[string]time.Time {
 }
 
 // recentDirs are the directories New Agent offers as recently used: the 15 most recently used that still exist, the
-// assistant's aside. A directory reached by more than one path (a symlinked home, a bind mount, another letter case on
-// a case-insensitive disk) is one entry, under the path it was used by last and with that time (#8909).
+// assistant and Go suite scratch directories aside. A directory reached by more than one path (a symlinked home,
+// a bind mount, another letter case on a case-insensitive disk) is one entry under its last-used path (#8909).
 func (n *Node) recentDirs() []proto.RecentDir {
 	last := n.dirsByUse()
 	paths := make([]string, 0, len(last))
 	for p := range last {
-		if !identity.IsAssistantDir(p) {
+		if !identity.IsGoSuiteScratch(p) && !identity.IsAssistantDir(p) {
 			paths = append(paths, p)
 		}
 	}

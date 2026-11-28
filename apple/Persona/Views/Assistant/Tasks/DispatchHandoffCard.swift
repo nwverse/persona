@@ -47,6 +47,7 @@ struct DispatchHandoffCard: View {
         case gone
         case closedEarly
         case starting
+        case placementWait(String)
     }
 
     var body: some View {
@@ -91,6 +92,7 @@ struct DispatchHandoffCard: View {
         }
         if todo?.doneAt != nil { return .closedEarly }
         if todo == nil, entry.todoID != nil, !store.todos.isEmpty { return .gone }
+        if let reason = entry.placementWait, !reason.isEmpty { return .placementWait(reason) }
         return .starting
     }
 
@@ -243,6 +245,8 @@ struct DispatchHandoffCardBody: View, Equatable {
             Text("This task no longer exists").font(Theme.Font.caption).foregroundStyle(.tertiary).lineLimit(1)
         case .closedEarly:
             Text("Closed before an Agent started").font(Theme.Font.caption).foregroundStyle(.tertiary).lineLimit(1)
+        case .placementWait(let reason):
+            Text(reason).font(Theme.Font.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         case .starting:
             Text("Starting the agent").font(Theme.Font.caption).foregroundStyle(.tertiary).lineLimit(1)
         }

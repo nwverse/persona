@@ -6,9 +6,17 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentSession } from "../../lib/agents";
+import type { Session } from "../../lib/types";
 import type { LarkConversation } from "./lark-chats";
 
 vi.mock("../../lib/store", async (original) => ({ ...(await original<typeof import("../../lib/store")>()), useLarkOn: () => true }));
+vi.mock("../../views/chat/ChatView", () => ({
+  ChatView: ({ mid, sid, embedded }: { mid: string; sid: string; embedded?: boolean }) => (
+    <div data-testid="embedded-coding-chat" data-mid={mid} data-sid={sid} data-embedded={String(Boolean(embedded))}>
+      Coding chat {mid}/{sid}
+    </div>
+  ),
+}));
 await import("./Messages");
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -36,7 +44,14 @@ const reads: string[] = [];
 const load = async () => {
   vi.resetModules();
   (await import("./home")).setLarkHome(true);
-  return { ...(await import("./Messages")), ...(await import("./mix")), ...(await import("../../lib/agents")), i18n: await import("../../i18n") };
+  return {
+    ...(await import("./Messages")),
+    ...(await import("./LarkHomeSwitch")),
+    ...(await import("./mix")),
+    ...(await import("../../lib/agents")),
+    store: await import("../../lib/store"),
+    i18n: await import("../../i18n"),
+  };
 };
 const flush = async (n = 30) => {
   for (let i = 0; i < n; i++) await act(async () => { await Promise.resolve(); });
@@ -180,5 +195,93 @@ describe("personal Agents on the Messages page", () => {
     await flush();
     expect(reads.filter((u) => u.includes("/agents/prefs")).length).toBeGreaterThan(0); // saved on the hub, shared with the other apps
     expect(shelfKeys()).toEqual(["agent:example:a7", "p1"]);
+  });
+});
+
+const codingSession = (mid: string, sid: string, h: number, more: Partial<Session> = {}): Session => ({
+  machine_id: mid,
+  session_id: sid,
+  title: `Task ${sid}`,
+  cwd: `/work/${sid}`,
+  status: "idle",
+  state: "idle",
+  agent: "claude",
+  model: "claude-opus-5-5",
+  host: "orca",
+  updated_at: new Date(at(h)).toISOString(),
+  ...more,
+});
+
+describe("coding Agents on the Messages page (opt-in)", () => {
+  it("defaults to off in Settings and leaves Messages unchanged until turned on", async () => {
+    const m = await load();
+    expect(m.getMessagesCodingMix()).toBe(false);
+    Object.assign(m.store.getState(), {
+      sessions: { m1: [codingSession("m1", "s6", 6, { title: "Refactor auth" })] },
+      sessionSummaries: [],
+      machines: [{ id: "m1", name: "Studio", online: true }],
+      pins: { spaces: [], sessions: [] },
+    });
+
+    await act(async () => root.render(<m.LarkHomeSwitch />));
+    expect(host.textContent).toContain(m.i18n.t("lark-homeswitch.mix_label"));
+    expect(host.textContent).toContain(m.i18n.t("lark-homeswitch.coding_mix_label"));
+    const codingSwitch = host.querySelector<HTMLButtonElement>(`button[aria-label="${m.i18n.t("lark-homeswitch.coding_mix_label")}"]`)!;
+    expect(codingSwitch.getAttribute("aria-checked")).toBe("false");
+
+    await act(async () => root.render(<m.Messages onToggleSidebar={() => {}} />));
+    await flush();
+    expect(rowKeys()).not.toContain("coding:m1/s6");
+    expect(host.textContent).not.toContain(m.i18n.t("lark-messages.filter_coding"));
+  });
+
+  it("mixes active coding Agents with CodingAgentAvatar, filter chip, pins, search, and opens them in-tab", async () => {
+    const m = await load();
+    m.setMessagesCodingMix(true);
+    Object.assign(m.store.getState(), {
+      sessions: {
+        m1: [
+          codingSession("m1", "s6", 6, { title: "Router rewrite", host: "orca", state: "needs_you", pending_interactions: 2, last_text: "Needs approval" }),
+          codingSession("m1", "s4", 4, { title: "Parser fix", agent: "codex", model: "gpt-5.4", host: "herdr", state: "unread", last_text: "Done" }),
+          codingSession("m1", "s-pin", 2, { title: "Pinned build", host: "herdr-core" }),
+          codingSession("m1", "s-arch", 10, { title: "Archived job", archived: true }),
+          codingSession("m1", "s-asst", 10, { title: "Assistant chat", assistant: true }),
+        ],
+      },
+      sessionSummaries: [],
+      machines: [{ id: "m1", name: "Studio", online: true }],
+      pins: { spaces: [], sessions: ["m1/s-pin"] },
+    });
+
+    await act(async () => root.render(<m.Messages onToggleSidebar={() => {}} />));
+    await flush();
+
+    // Pinned coding Agent sits on the shelf and leaves the list; archived and assistant rows stay excluded.
+    expect(shelfKeys()).toEqual(["coding:m1/s-pin", "p1"]);
+    expect(rowKeys()).toEqual(["c9", "agent:example:a8", "agent:example:a7", "coding:m1/s6", "c5", "coding:m1/s4", "agent:example:a3"]);
+
+    const row = host.querySelector<HTMLAnchorElement>('[data-chat="coding:m1/s6"]')!;
+    expect(row.getAttribute("href")).toBe("/messages/coding/m1/s6");
+    expect(row.querySelector('[data-coding-agent-avatar="claude"]')).not.toBeNull();
+    expect(row.querySelector('[data-hosting-engine="orca"]')).not.toBeNull();
+    expect(row.querySelector('[data-avatar-status="needs_you"]')).not.toBeNull();
+    expect(row.textContent).toContain("Orca");
+    expect(row.textContent).toContain("Needs approval");
+
+    // Top filter chip filters down to coding Agents alone.
+    const chip = (label: string) => [...host.querySelectorAll("button")].find((b) => b.textContent === label)!;
+    await act(async () => chip(m.i18n.t("lark-messages.filter_coding")).click());
+    expect(rowKeys()).toEqual(["coding:m1/s6", "coding:m1/s4"]);
+    expect(shelfKeys()).toEqual(["coding:m1/s-pin"]);
+
+    // Opening a coding Agent renders embedded ChatView inside Messages without leaving the page.
+    await act(async () => root.render(<m.Messages coding={{ mid: "m1", sid: "s6" }} onToggleSidebar={() => {}} />));
+    await flush();
+    await vi.waitFor(() => expect(host.querySelector('[data-testid="embedded-coding-chat"]')).not.toBeNull());
+    const embedded = host.querySelector<HTMLElement>('[data-testid="embedded-coding-chat"]')!;
+    expect(embedded.dataset.mid).toBe("m1");
+    expect(embedded.dataset.sid).toBe("s6");
+    expect(embedded.dataset.embedded).toBe("true");
+    expect(host.querySelector('[data-chat="coding:m1/s6"]')!.getAttribute("aria-current")).toBe("page");
   });
 });

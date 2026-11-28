@@ -2,33 +2,49 @@
 // that turned on Settings › Connectors › Lark › Show messages on home, on a hub that reads Feishu (feature `lark`). Not a second Feishu: one list and the inbox's own chat view
 // (LarkThread: reading, sending, Pins), no contacts or workbench. Wide: the list (380px) and the chat side by side;
 // narrow: the chat takes the list's place, with a way back. The pinned chats sit on top as a row of faces.
-// The personal Agents (lib/agents.ts) are listed with the chats, the latest message first (mixed-feed.ts), each with its
-// own face and its service's name; one opens here too (`/messages/agent/<session id>`), in the Agents page's own
-// conversation view without its title row (views/agents/AgentsView.tsx AgentConversation).
-import { memo, useEffect, useMemo, useRef, useState } from "react";
+// The personal Agents (lib/agents.ts) and optionally active coding Agents (lib/store.ts, off by default) are listed with
+// the chats, the latest message/activity first (mixed-feed.ts); each opens in place here without leaving Messages
+// (`/messages/agent/<session id>`, `/messages/coding/<machine id>/<session id>`).
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { providerLabel, refreshAgentSessions, togglePin, updateAgentPrefs, useAgentList, useAgentPrefs, type AgentSession } from "../../lib/agents";
+import { flipPin } from "../../lib/agent-actions";
+import { awaitsReply, justFinished, type AgentMutes } from "../../lib/agent-groups";
+import { resolveHostingEngine } from "../../lib/coding-agent-avatar";
+import { activityOf, backgroundWaiting, sessionPreview, sessionTitle, stateOf } from "../../lib/format";
 import { shortTime } from "../../lib/inbox";
 import { accountTitle, larkAccounts, useLarkAccounts, type LarkAccountsState } from "../../lib/lark-accounts";
 import { useLarkDisplayState } from "../../lib/lark-display";
 import { entryOf, type LarkEntry } from "../../lib/lark-history";
-import { useLarkHome } from "./home";
-import {
-  arrangeConversations, conversationPreview, larkChatsFor, unreadBadge, useLarkChats, type LarkChatsStore, type LarkConversation,
-} from "./lark-chats";
+import { machineWithHub } from "../../lib/mesh";
+import { isPinned } from "../../lib/pins";
+import { plainMarkdown } from "../../lib/plain-markdown";
 import { isResumed } from "../../lib/reconnect";
 import { href, navigate, onLinkClick, type Route } from "../../lib/router";
+import { rowLine } from "../../lib/row-line";
+import { isMuted } from "../../lib/session-actions";
+import { onHubEvent, refresh as refreshHub, rememberSessionRow, useLarkOn, useStore } from "../../lib/store";
+import { rowCards } from "../../lib/supervisor-held";
+import type { Machine, Session } from "../../lib/types";
 import type { ModulePageProps } from "../../core/module-host";
-import { onHubEvent, useLarkOn } from "../../lib/store";
 import { t } from "../../i18n";
 import { Button, cx, IconButton, Loading, Spinner } from "../../ui/atoms";
+import { CodingAgentAvatar } from "../../ui/CodingAgentAvatar";
 import { Icon } from "../../ui/icons";
 import { Chip, Count, LarkAvatar } from "../../views/inbox/InboxParts";
 import { LarkThread } from "../../views/inbox/LarkThread";
 import { AgentAvatar } from "../../views/agents/AgentAvatar";
 import { QuotaBattery, QuotaRing } from "../../views/agents/AgentQuota";
 import { AgentConversation } from "../../views/agents/AgentsView";
-import { agentKey, agentPreview, arrangeFeed, FEED_FILTERS, messagesTarget, type FeedFilter, type FeedItem } from "./mixed-feed";
-import { useMessagesMix } from "./mix";
+import { ChatView } from "../../views/chat/ChatView";
+import { useLarkHome } from "./home";
+import {
+  arrangeConversations, conversationPreview, larkChatsFor, unreadBadge, useLarkChats, type LarkChatsStore, type LarkConversation,
+} from "./lark-chats";
+import {
+  agentKey, agentPreview, arrangeFeed, codingKey, codingSessionKey, eligibleCodingSessions, messagesTarget,
+  type FeedFilter, type FeedItem,
+} from "./mixed-feed";
+import { useMessagesCodingMix, useMessagesMix } from "./mix";
 
 const SETTINGS = "/settings?tab=connectors";
 
@@ -36,20 +52,53 @@ const SETTINGS = "/settings?tab=connectors";
 export const messagesRoute = (id?: string): Route => ({ name: "module", module: "lark", base: "messages", path: id ? [id] : [] });
 /** A personal Agent opened on the page: two segments, so no Feishu chat id is read as one (mixed-feed.ts messagesTarget). */
 export const agentMessagesRoute = (id: string): Route => ({ name: "module", module: "lark", base: "messages", path: ["agent", id] });
-const itemRoute = (x: FeedItem): Route => (x.kind === "agent" ? agentMessagesRoute(x.session.id) : messagesRoute(x.chat.id));
+/** A coding Agent opened on the page: three segments under `coding/`, never colliding with Lark chat ids or `/messages/agent/...`. */
+export const codingMessagesRoute = (mid: string, sid: string): Route => ({ name: "module", module: "lark", base: "messages", path: ["coding", mid, sid] });
+const itemRoute = (x: FeedItem): Route => (
+  x.kind === "agent" ? agentMessagesRoute(x.session.id)
+    : x.kind === "coding" ? codingMessagesRoute(x.session.machine_id, x.session.session_id)
+      : messagesRoute(x.chat.id)
+);
 
-/** The module's page (core/module-host.ts ModuleCode.Page): `/messages`, `/messages/<chat id>`, `/messages/agent/<id>`. */
+/** The module's page (core/module-host.ts ModuleCode.Page): `/messages`, `/messages/<chat id>`, `/messages/agent/<id>`, `/messages/coding/<mid>/<sid>`. */
 export function MessagesPage({ path, onToggleSidebar }: ModulePageProps) {
   const target = messagesTarget(path);
-  return <Messages id={target?.kind === "lark" ? target.id : undefined} agent={target?.kind === "agent" ? target.id : undefined} onToggleSidebar={onToggleSidebar ?? (() => {})} />;
+  return (
+    <Messages
+      id={target?.kind === "lark" ? target.id : undefined}
+      agent={target?.kind === "agent" ? target.id : undefined}
+      coding={target?.kind === "coding" ? { mid: target.mid, sid: target.sid } : undefined}
+      onToggleSidebar={onToggleSidebar ?? (() => {})}
+    />
+  );
 }
 
 // The list's filter, kept for this tab while the page comes and goes.
 let lastFilter: FeedFilter = "all";
 
-export function Messages({ id: larkId, agent, onToggleSidebar }: { id?: string; agent?: string; onToggleSidebar: () => void }) {
-  const id = agent ? undefined : larkId;
-  const open = Boolean(id || agent);
+/** Merge store `sessions` (complete rows) and `sessionSummaries` (paged list deltas) into one deduplicated list of active coding Agents. */
+function collectCodingSessions(sessions: Record<string, Session[]>, summaries: readonly Session[]): Session[] {
+  const byKey = new Map<string, Session>();
+  for (const s of summaries) byKey.set(codingSessionKey(s), s);
+  for (const list of Object.values(sessions)) {
+    for (const s of list) {
+      const k = codingSessionKey(s);
+      const prev = byKey.get(k);
+      // Keep summary row when it is newer (list mode keeps summaries live via deltas); fill full row otherwise.
+      if (!prev || (s.updated_at ?? "") >= (prev.updated_at ?? "")) byKey.set(k, s);
+    }
+  }
+  return eligibleCodingSessions([...byKey.values()]);
+}
+
+export function Messages({ id: larkId, agent, coding, onToggleSidebar }: {
+  id?: string;
+  agent?: string;
+  coding?: { mid: string; sid: string };
+  onToggleSidebar: () => void;
+}) {
+  const id = agent || coding ? undefined : larkId;
+  const open = Boolean(id || agent || coding);
   const lark = useLarkOn();
   const larkSwitch = useLarkHome();
   const on = lark && larkSwitch;
@@ -82,8 +131,27 @@ export function Messages({ id: larkId, agent, onToggleSidebar }: { id?: string; 
   const agentList = useAgentList();
   const agentPrefs = useAgentPrefs();
   const mix = useMessagesMix();
+  const codingMix = useMessagesCodingMix();
   const agentSession = agent ? agentList.sessions.find((x) => x.id === agent) : undefined;
   const agentPinned = Boolean(agent && agentPrefs.pins.includes(agent));
+
+  // Coding Agents from the hub store (only read when the opt-in toggle is on or a coding Agent is open here).
+  const rawSessions = useStore((st) => (codingMix || coding ? st.sessions : EMPTY_SESSIONS));
+  const rawSummaries = useStore((st) => (codingMix || coding ? st.sessionSummaries : EMPTY_LIST));
+  const storePins = useStore((st) => st.pins);
+  const storeMutes = useStore((st) => st.mutes);
+  const storeMachines = useStore((st) => st.machines);
+  const codingSessions = useMemo(
+    () => (codingMix ? collectCodingSessions(rawSessions, rawSummaries) : []),
+    [codingMix, rawSessions, rawSummaries],
+  );
+  const codingSession = useMemo(() => {
+    if (!coding) return undefined;
+    return (rawSessions[coding.mid] ?? []).find((x) => x.session_id === coding.sid)
+      ?? rawSummaries.find((x) => x.machine_id === coding.mid && x.session_id === coding.sid);
+  }, [coding, rawSessions, rawSummaries]);
+  const codingPinned = Boolean(coding && isPinned({ machine_id: coding.mid, session_id: coding.sid }, storePins));
+
   useEffect(() => {
     if (on && (mix || agent) && !agentList.loaded) void refreshAgentSessions(false);
   }, [on, mix, agent, agentList.loaded]);
@@ -124,7 +192,12 @@ export function Messages({ id: larkId, agent, onToggleSidebar }: { id?: string; 
     listed.current = accounts.accounts.length > 0;
     if (switched && id) navigate(messagesRoute());
   }, [accounts.request, accounts.accounts.length, id]);
-  const title = agent ? agentSession?.title || t("lib-format.untitled_session") : chat?.name || t("lark-messages.lark_chat");
+  const title = coding
+    ? (codingSession ? sessionTitle(codingSession) : t("lark-messages.kind_coding"))
+    : agent
+      ? agentSession?.title || t("lib-format.untitled_session")
+      : chat?.name || t("lark-messages.lark_chat");
+  const selectedKey = coding ? codingKey(coding.mid, coding.sid) : agent ? agentKey(agent) : id;
 
   if (!on) {
     return (
@@ -166,15 +239,49 @@ export function Messages({ id: larkId, agent, onToggleSidebar }: { id?: string; 
           <IconButton icon="pin" label={agentPinned ? t("lark-messages.unpin_agent") : t("lark-messages.pin_agent")} onClick={() => updateAgentPrefs((x) => togglePin(x, agent))}
             className={agentPinned ? "text-accent" : undefined} />
         )}
-        <IconButton icon="retry" label={t("lark-messages.refresh")} onClick={() => void larkChats.refresh()} disabled={s.loading} />
+        {coding && codingSession && (
+          <IconButton
+            icon="pin"
+            label={codingPinned ? t("lark-messages.unpin_agent") : t("lark-messages.pin_agent")}
+            onClick={() => void flipPin(codingSession)}
+            className={codingPinned ? "text-accent" : undefined}
+          />
+        )}
+        <IconButton
+          icon="retry"
+          label={t("lark-messages.refresh")}
+          onClick={() => {
+            void larkChats.refresh();
+            if (codingMix) void refreshHub();
+          }}
+          disabled={s.loading}
+        />
         <IconButton icon="gear" label={t("lark-messages.lark_settings")} onClick={() => navigate(SETTINGS)} />
       </header>
       <div className="flex min-h-0 flex-1">
         <section aria-label={t("lark-messages.chat_list")} className={cx("min-h-0 w-full flex-col @4xl:flex @4xl:w-[380px] @4xl:shrink-0 @4xl:border-r @4xl:border-line", open ? "hidden" : "flex")}>
-          <ChatList selected={agent ? agentKey(agent) : id} store={larkChats} accounts={accounts} agents={mix ? agentList.sessions : []} agentPins={agentPrefs.pins} />
+          <ChatList
+            selected={selectedKey}
+            store={larkChats}
+            accounts={accounts}
+            agents={mix ? agentList.sessions : []}
+            agentPins={agentPrefs.pins}
+            coding={codingSessions}
+            codingPins={storePins.sessions}
+            codingMix={codingMix}
+            mutes={storeMutes}
+            machines={storeMachines}
+          />
         </section>
         <section aria-label={t("lark-messages.chat")} className={cx("min-h-0 min-w-0 flex-1 flex-col @4xl:flex", open ? "flex" : "hidden")}>
-          {agent ? (
+          {coding ? (
+            <div className="flex h-full min-h-0 flex-col">
+              <CodingAgentHeader session={codingSession} machines={storeMachines} />
+              <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+                <ChatView key={`${coding.mid}/${coding.sid}`} mid={coding.mid} sid={coding.sid} embedded />
+              </div>
+            </div>
+          ) : agent ? (
             <div className="flex h-full min-h-0 flex-col">
               <AgentHeader session={agentSession} />
               <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
@@ -203,6 +310,9 @@ export function Messages({ id: larkId, agent, onToggleSidebar }: { id?: string; 
     </div>
   );
 }
+
+const EMPTY_SESSIONS: Record<string, Session[]> = {};
+const EMPTY_LIST: Session[] = [];
 
 /** The opened chat's name over it (wide only: narrow puts it in the page's title row); whose account it is while
  * more than one is signed in. */
@@ -233,10 +343,41 @@ function AgentHeader({ session }: { session?: AgentSession }) {
   );
 }
 
-const filterLabel = (f: FeedFilter) => (f === "lark" ? t("lark-messages.filter_lark") : f === "agents" ? t("lark-messages.filter_agents") : t("lark-messages.filter_all"));
+/** The opened coding Agent's contact avatar and name over its embedded ChatView (wide only, matching ChatHeader). */
+function CodingAgentHeader({ session, machines }: { session?: Session; machines: readonly Machine[] }) {
+  if (!session) return null;
+  const machine = machines.find((m) => m.id === session.machine_id);
+  const engine = resolveHostingEngine(session, machine);
+  const machineLabel = machineWithHub(session.machine_id, [...machines]) || session.machine_id;
+  return (
+    <div className="hidden shrink-0 items-center gap-3 border-b border-line px-4 py-2.5 @4xl:flex sm:px-6">
+      <CodingAgentAvatar session={session} size={28} ring="page" machine={machine} />
+      <div className="min-w-0 flex-1">
+        <p className="truncate text-[13.5px] font-semibold text-ink">{sessionTitle(session)}</p>
+        <p className="truncate text-submeta text-ink-3">{[t("lark-messages.kind_coding"), engine?.name, machineLabel].filter(Boolean).join(" · ")}</p>
+      </div>
+    </div>
+  );
+}
 
-function ChatList({ selected, store: larkChats, accounts, agents, agentPins }: {
-  selected?: string; store: LarkChatsStore; accounts: LarkAccountsState; agents: readonly AgentSession[]; agentPins: readonly string[];
+const filterLabel = (f: FeedFilter) => (
+  f === "lark" ? t("lark-messages.filter_lark")
+    : f === "agents" ? t("lark-messages.filter_agents")
+      : f === "coding" ? t("lark-messages.filter_coding")
+        : t("lark-messages.filter_all")
+);
+
+function ChatList({ selected, store: larkChats, accounts, agents, agentPins, coding, codingPins, codingMix, mutes, machines }: {
+  selected?: string;
+  store: LarkChatsStore;
+  accounts: LarkAccountsState;
+  agents: readonly AgentSession[];
+  agentPins: readonly string[];
+  coding: readonly Session[];
+  codingPins: readonly string[];
+  codingMix: boolean;
+  mutes: AgentMutes;
+  machines: readonly Machine[];
 }) {
   // Keeps the account's message display settings loaded and reread after a reconnect, ready for the chat that opens.
   useLarkDisplayState(accounts.request);
@@ -244,14 +385,42 @@ function ChatList({ selected, store: larkChats, accounts, agents, agentPins }: {
   const [query, setQuery] = useState("");
   const [filterState, setFilterState] = useState<FeedFilter>(lastFilter);
   const end = useRef<HTMLDivElement>(null);
-  // Agents shown at all: no filter row (and the Feishu list as before) while there are none.
+  const machineMap = useMemo(() => new Map(machines.map((m) => [m.id, m])), [machines]);
   const withAgents = agents.length > 0;
-  const filter = withAgents ? filterState : "all";
+  const withCoding = codingMix && coding.length > 0;
+  const filters: FeedFilter[] = useMemo(() => {
+    if (!withAgents && !withCoding) return [];
+    const list: FeedFilter[] = ["all", "lark"];
+    if (withAgents) list.push("agents");
+    if (withCoding) list.push("coding");
+    return list;
+  }, [withAgents, withCoding]);
+  const filter: FeedFilter = filters.includes(filterState) ? filterState : "all";
   const setFilter = (f: FeedFilter) => setFilterState((lastFilter = f));
   const { pinned: larkPinned, rest } = arrangeConversations(s.pinned, s.rows);
-  const feed = arrangeFeed({ larkPinned, larkRows: rest, larkMore: Boolean(s.cursor), agents, agentPins, mix: withAgents, filter, query });
+  const codingMeta = useCallback((row: Session) => {
+    const machine = machineMap.get(row.machine_id);
+    return {
+      machine: machine?.name,
+      engine: resolveHostingEngine(row, machine)?.name,
+    };
+  }, [machineMap]);
+  const feed = arrangeFeed({
+    larkPinned,
+    larkRows: rest,
+    larkMore: Boolean(s.cursor),
+    agents,
+    agentPins,
+    mix: withAgents,
+    coding,
+    codingPins,
+    codingMix: withCoding,
+    codingMeta,
+    filter,
+    query,
+  });
   const shown = feed.rows;
-  const showLark = filter !== "agents";
+  const showLark = filter !== "agents" && filter !== "coding";
 
   // The next page as the list nears its end (not while searching: the search covers what is loaded).
   useEffect(() => {
@@ -276,9 +445,9 @@ function ChatList({ selected, store: larkChats, accounts, agents, agentPins }: {
           {query && <IconButton icon="x" label={t("lark-messages.clear")} size={20} iconSize={11} onClick={() => setQuery("")} />}
         </label>
 
-        {withAgents && (
+        {filters.length > 0 && (
           <div role="group" aria-label={t("lark-messages.filter_label")} className="mt-2.5 flex gap-1.5 overflow-x-auto pb-0.5">
-            {FEED_FILTERS.map((f) => <Chip key={f} on={f === filter} onClick={() => setFilter(f)}>{filterLabel(f)}</Chip>)}
+            {filters.map((f) => <Chip key={f} on={f === filter} onClick={() => setFilter(f)}>{filterLabel(f)}</Chip>)}
           </div>
         )}
 
@@ -308,7 +477,9 @@ function ChatList({ selected, store: larkChats, accounts, agents, agentPins }: {
         )}
         {showLark && !s.loaded && !s.rows.length && <div className="mt-6 px-1"><Loading label={t("lark-messages.loading")} /></div>}
 
-        {!query && feed.pinned.length > 0 && <PinnedShelf items={feed.pinned} selected={selected} account={accounts.selected} />}
+        {!query && feed.pinned.length > 0 && (
+          <PinnedShelf items={feed.pinned} selected={selected} account={accounts.selected} mutes={mutes} machineMap={machineMap} />
+        )}
 
         {(s.loaded || !showLark) && !shown.length && !(showLark && s.problem) && (
           <div className="mt-10 flex flex-col items-center gap-2 text-center">
@@ -322,7 +493,18 @@ function ChatList({ selected, store: larkChats, accounts, agents, agentPins }: {
           <div className="mt-3 flex flex-col gap-1.5">
             {shown.map((x) => x.kind === "agent"
               ? <AgentRow key={x.key} s={x.session} selected={x.key === selected} time={x.at ? shortTime(new Date(x.at).toISOString()) : ""} />
-              : <ChatRow key={x.key} c={x.chat} account={accounts.selected} selected={x.key === selected} time={shortTime(x.chat.updated_at)} />)}
+              : x.kind === "coding"
+                ? (
+                  <CodingAgentRow
+                    key={x.key}
+                    s={x.session}
+                    selected={x.key === selected}
+                    time={x.at ? shortTime(new Date(x.at).toISOString()) : ""}
+                    mutes={mutes}
+                    machine={machineMap.get(x.session.machine_id)}
+                  />
+                )
+                : <ChatRow key={x.key} c={x.chat} account={accounts.selected} selected={x.key === selected} time={shortTime(x.chat.updated_at)} />)}
           </div>
         )}
         {!query && showLark && s.moreProblem && (
@@ -337,31 +519,73 @@ function ChatList({ selected, store: larkChats, accounts, agents, agentPins }: {
   );
 }
 
-/** "Pinned": the pinned chats and Agents, a row of faces with their names and unread counts (Feishu's chats in the
- * gateway's order, the Agents put in by their latest message). */
-function PinnedShelf({ items, selected, account }: { items: FeedItem[]; selected?: string; account?: number }) {
+/** "Pinned": the pinned chats, personal Agents, and coding Agents, a row of faces with their names and unread/status badges. */
+function PinnedShelf({ items, selected, account, mutes, machineMap }: {
+  items: FeedItem[];
+  selected?: string;
+  account?: number;
+  mutes: AgentMutes;
+  machineMap: ReadonlyMap<string, Machine>;
+}) {
   return (
     <section aria-label={t("lark-messages.pinned_label")} className="mt-3">
       <p className="px-1 pb-1.5 text-label font-medium text-ink-3">{t("lark-messages.pinned")} <span className="text-submeta tabular-nums">{items.length}</span></p>
       <div className="flex gap-1 overflow-x-auto pb-1">
         {items.map((x) => {
           const to = itemRoute(x);
-          const name = x.kind === "agent" ? x.session.title || t("lib-format.untitled_session") : x.chat.name;
-          const b = x.kind === "agent" ? { count: x.session.unreadCount || undefined, dot: false, muted: false } : unreadBadge(x.chat);
+          const name = x.kind === "agent"
+            ? x.session.title || t("lib-format.untitled_session")
+            : x.kind === "coding"
+              ? sessionTitle(x.session)
+              : x.chat.name;
+          const codingPending = x.kind === "coding" ? (x.session.pending_interactions ?? 0) : 0;
+          const codingMuted = x.kind === "coding" ? isMuted(x.session, mutes) : false;
+          const b = x.kind === "agent"
+            ? { count: x.session.unreadCount || undefined, dot: false, muted: false }
+            : x.kind === "coding"
+              ? { count: codingPending > 0 ? codingPending : undefined, dot: false, muted: codingMuted }
+              : unreadBadge(x.chat);
+          const codingMachine = x.kind === "coding" ? machineMap.get(x.session.machine_id) : undefined;
+          const codingEngine = x.kind === "coding" ? resolveHostingEngine(x.session, codingMachine) : null;
+          const tip = x.kind === "agent"
+            ? `${name} · ${providerLabel(x.session.provider)}`
+            : x.kind === "coding"
+              ? [name, codingEngine?.name].filter(Boolean).join(" · ")
+              : name;
           return (
             <a
               key={x.key}
               data-chat={x.key}
               href={href(to)}
-              onClick={(e) => onLinkClick(e, to)}
+              onClick={(e) => {
+                if (x.kind === "coding") rememberSessionRow(x.session);
+                onLinkClick(e, to);
+              }}
               aria-current={x.key === selected ? "page" : undefined}
-              title={x.kind === "agent" ? `${name} · ${providerLabel(x.session.provider)}` : name}
+              title={tip}
               className={cx("flex w-[64px] shrink-0 flex-col items-center gap-1 rounded-[12px] px-1 py-2 transition-colors hover:bg-hover", x.key === selected && "bg-inset shadow-[0_0_0_1.5px_var(--accent)]")}
             >
               <span className="relative">
-                {x.kind === "agent" ? <QuotaRing quota={x.session.quota} size={40}><AgentAvatar s={x.session} size={40} /></QuotaRing> : <LarkAvatar name={x.chat.name} size={40} avatarURL={x.chat.avatar_url} avatar={x.chat.avatar} account={account} />}
+                {x.kind === "agent" ? (
+                  <QuotaRing quota={x.session.quota} size={40}><AgentAvatar s={x.session} size={40} /></QuotaRing>
+                ) : x.kind === "coding" ? (
+                  <CodingAgentAvatar
+                    session={x.session}
+                    size={40}
+                    ring="page"
+                    machine={codingMachine}
+                    status={b.count ? undefined : {
+                      state: stateOf(x.session),
+                      awaiting: awaitsReply(x.session, mutes),
+                      finished: justFinished(x.session, mutes),
+                      waiting: backgroundWaiting(x.session),
+                    }}
+                  />
+                ) : (
+                  <LarkAvatar name={x.chat.name} size={40} avatarURL={x.chat.avatar_url} avatar={x.chat.avatar} account={account} />
+                )}
                 {(b.count || b.dot) && (
-                  <span className="absolute -top-1 -right-1">
+                  <span className="absolute -top-1 -right-1 z-20">
                     {b.count ? <Count n={b.count} accent={!b.muted} /> : <span className={cx("block size-2.5 rounded-full ring-2 ring-page", b.muted ? "bg-ink-3" : "bg-accent")} />}
                   </span>
                 )}
@@ -374,6 +598,76 @@ function PinnedShelf({ items, selected, account }: { items: FeedItem[]; selected
     </section>
   );
 }
+
+/** One active coding Agent in the Messages list, drawn as a single contact with CodingAgentAvatar (model avatar +
+ * bottom-right hosting-engine badge + top-right live status dot), preview line, and unread/attention state. */
+const CodingAgentRow = memo(function CodingAgentRow({ s, selected, time, mutes, machine }: {
+  s: Session;
+  selected: boolean;
+  time: string;
+  mutes: AgentMutes;
+  machine?: Machine;
+}) {
+  const { ix, heldOnly } = useStore((state) => rowCards(state.interactions, s.machine_id, s.session_id));
+  const row = !s.view && heldOnly && stateOf(s) === "needs_you" ? { ...s, state: "working" as const, pending_interactions: 0 } : s;
+  const st = stateOf(row);
+  const act = activityOf(row);
+  const muted = isMuted(row, mutes);
+  const awaiting = awaitsReply(row, mutes);
+  const finished = justFinished(row, mutes);
+  const waiting = backgroundWaiting(row);
+  const line = rowLine(row, ix, awaiting, finished);
+  const preview = line?.text || plainMarkdown(sessionPreview(row)) || row.activity || "";
+  const pending = row.pending_interactions ?? 0;
+  const unreadDot = !muted && pending === 0 && (act === "unread" || act === "needs_you");
+  const engine = resolveHostingEngine(row, machine);
+  const badgeText = engine?.name || machine?.name || "";
+  const to = codingMessagesRoute(s.machine_id, s.session_id);
+  const title = sessionTitle(row);
+
+  return (
+    <a
+      data-chat={codingKey(s.machine_id, s.session_id)}
+      href={href(to)}
+      onClick={(e) => {
+        rememberSessionRow(s);
+        onLinkClick(e, to);
+      }}
+      aria-current={selected ? "page" : undefined}
+      className={cx("flex scroll-my-3 gap-3 rounded-[14px] p-3 outline-offset-[-2px] transition-[background-color,box-shadow] duration-150 hover:bg-inset", selected ? "bg-inset shadow-[0_0_0_1.5px_var(--accent)]" : "bg-surface shadow-card")}
+    >
+      <CodingAgentAvatar
+        session={row}
+        size={40}
+        ring="surface"
+        machine={machine}
+        status={{ state: st, awaiting, finished, waiting }}
+      />
+      <span className="min-w-0 flex-1">
+        <span className="flex min-w-0 items-center gap-1.5">
+          <span className={cx("truncate text-[13.5px]", (pending > 0 || act === "unread" || act === "needs_you") && !muted ? "font-semibold text-ink" : "font-medium text-ink")}>{title}</span>
+          {badgeText && (
+            <span className="shrink-0 rounded-full bg-field px-1.5 text-submeta leading-[16px] font-medium whitespace-nowrap text-ink-3">{badgeText}</span>
+          )}
+          {muted && <Icon name="bellOff" size={11} className="shrink-0 text-ink-3" />}
+          <span className="flex-1" />
+          <span className="shrink-0 text-submeta text-ink-3 tabular-nums">{time}</span>
+        </span>
+        <span className="mt-0.5 flex items-center gap-2">
+          <span className="min-w-0 flex-1 truncate text-tree-row text-ink-2">
+            {line?.lead && (
+              <span className={cx("mr-1 font-medium", line.tone === "reply" ? "text-green" : "text-attention")}>
+                {line.lead}
+              </span>
+            )}
+            {preview || t("lark-messages.kind_coding")}
+          </span>
+          {pending > 0 ? <Count n={pending} accent={!muted} /> : unreadDot ? <span className="size-2 shrink-0 rounded-full bg-accent" /> : null}
+        </span>
+      </span>
+    </a>
+  );
+});
 
 /** One personal Agent of the list, drawn like a chat: its own face, its service's name, its latest message and unread
  * count. */

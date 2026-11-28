@@ -100,4 +100,13 @@ struct CodingAgentAvatarTests {
         let suppressed = CodingAgentAvatarModel(Self.session(#","agent":"claude","host":"herdr""#), showEngineBadge: false)
         #expect(suppressed.engine == nil && suppressed.spokenLabel == "Claude Code")
     }
+
+    @Test func knownEnginesExposeDistinctTokensForHerdrAndHerdrApp() {
+        #expect(HostingEngine.herdr.badgeColor != HostingEngine.herdrCore.badgeColor)
+        #expect(HostingEngine.orca.displayName == "Orca")
+        #expect(HostingEngine.herdr.displayName == "herdr")
+        #expect(HostingEngine.herdrCore.displayName == "Herdr App")
+        #expect(HostingEngine.t3code.displayName == "T3 Code")
+        #expect(HostingEngine.paseo.displayName == "Paseo")
+    }
 }

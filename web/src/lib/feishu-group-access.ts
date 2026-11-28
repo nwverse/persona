@@ -3,6 +3,7 @@
 // revision they read; a stale revision answers 409. Pure helpers here; the section is views/settings/integrations/FeishuGroupAccess.tsx.
 import { t } from "../i18n";
 import { api, ApiError } from "./api";
+import type { ScopedAssistantClient } from "./scoped-assistant-api";
 
 export type GroupAccessMode = "owner_only" | "allowlist" | "everyone_in_allowed_chats";
 
@@ -63,17 +64,17 @@ export interface GroupAccess {
 export const HOURLY_CHOICES = [5, 10, 20, 40, 60, 120];
 
 /** Null when the hub predates group access (404): the section is hidden, nothing else changes. */
-export async function groupAccess(): Promise<GroupAccess | null> {
+export async function groupAccess(client?: ScopedAssistantClient): Promise<GroupAccess | null> {
   try {
-    return await api<GroupAccess>("/bots/feishu/group-access");
+    return await (client?.request ?? api)<GroupAccess>("/bots/feishu/group-access");
   } catch (e) {
     if (e instanceof ApiError && e.status === 404) return null;
     throw e;
   }
 }
 
-export const updateGroupAccess = (revision: number, policy: GroupAccessPolicy) =>
-  api<GroupAccess>("/bots/feishu/group-access", { method: "PUT", json: { revision, policy } });
+export const updateGroupAccess = (revision: number, policy: GroupAccessPolicy, client?: ScopedAssistantClient) =>
+  (client?.request ?? api)<GroupAccess>("/bots/feishu/group-access", { method: "PUT", json: { revision, policy } });
 
 /** The hub says the revision we wrote from is stale: someone changed the policy elsewhere. */
 export function isGroupAccessConflict(e: unknown): boolean {
