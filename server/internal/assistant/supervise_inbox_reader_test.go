@@ -47,7 +47,7 @@ func TestQueuedSupervisionReadsInboxReminders(t *testing.T) {
 			s.stopSuperviseTimers()
 			task := supervisedTodo(t, s, "Queued reminder")
 			reader := &recordingInboxReminders{enabled: true, pending: true}
-			s.inboxReminders = reader
+			s.supervise.inboxReminders = reader
 			g := superviseSignal{Todo: task.ID, Kind: tc.kind, Key: "event-1", To: "conv1"}
 			if tc.kind == sigInbox {
 				g.Inbox = &prompts.SuperviseInbox{Item: "item-1", ToAgent: "unhandled", Count: 1}

@@ -4,7 +4,8 @@ import { errorText, isAbort } from "../../../lib/api";
 import { ConfigurationError } from "../../../lib/configuration/contract";
 import { opOf, operations, operationsListed, watchOperations } from "../../../lib/extension-operations";
 import {
-  changed, checkError, clearedSecrets, compact, configError, draftEdits, extensionDetail, isDirty, isEntryList,
+  changed, checkError, clearedSecrets, compact, configError, draftEdits, extensionConfigConflictCurrent,
+  extensionDetail, isDirty, isEntryList, isExtensionConfigConflict,
   fieldPath, numberProblems, prefillDraft, readNumber, rebaseDraft, same, setAt, setExtensionConfig,
   setExtensionConfigPreservingEntries, valueAt, type HubExtension, type HubExtensionDetail, type Json, type JsonObject,
 } from "../../../lib/extensions";
@@ -126,8 +127,13 @@ function prepareWrite(resource: ExtensionResource, remote: HubExtensionDetail, s
   const applied = edits.reduce((config, { path, value }) => setAt(config, path, value), configOf(remote));
   const payload = compact(applied, required);
   const write = immediate ? setExtensionConfigPreservingEntries : setExtensionConfig;
+  const { revision } = remote;
   return {
-    send: () => write(resource.id, payload, resource.client),
+    send: () => revision ? write(resource.id, payload, resource.client, revision) : write(resource.id, payload, resource.client),
+    conflictRemote: (error: unknown, previous: HubExtensionDetail) => {
+      const current = extensionConfigConflictCurrent(error);
+      return current && { ...previous, ...current };
+    },
     matches: (d: HubExtensionDetail) => {
       const values = compact(configOf(d), required);
       return edits.every(({ path }) => same(valueAt(values, path), valueAt(payload, path)));
@@ -183,7 +189,8 @@ export function useExtensionConfiguration(id: string, binding: ExtensionBinding,
   const error = state.saveError?.label === "config" ? state.saveError.error : null;
   const refused = configError(error);
   const fieldErrors = refused ? { [refused.field]: refused.message } : {};
-  const checkFailed = state.unconfirmed ? t("settings-configuration.error_unconfirmed") : error && !refused ? errorText(error) : "";
+  const checkFailed = detail?.revision && isExtensionConfigConflict(error) ? t("settings-extensions.config_conflict_review")
+    : state.unconfirmed ? t("settings-configuration.error_unconfirmed") : error && !refused ? errorText(error) : "";
 
   const remove = useCallback(() => {
     if (!active.current) return;
