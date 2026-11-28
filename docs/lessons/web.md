@@ -1649,6 +1649,11 @@ The roster announces the projection per assistant. Wait for that credential's ro
 reader. A failed projection read stays with its assistant and can be retried. A connector referenced by a detail
 section is loaded for that owner even when the sidebar shows another assistant with an identically named connector.
 
+The roster advertises capabilities for connected assistants. A missing projection flag on an offline assistant
+requires checking that assistant again before choosing legacy reads. Authentication changes replace a projected
+connector read for the same assistant. Its existing waiters follow the replacement read, so a pre-sign-in
+response cannot set the connection status after the refresh.
+
 ## A cached first screen is not evidence of an outcome (#16286)
 
 The chat draws its cached page at once and reads the hub's newest page behind it (`useTranscript`, `firstRead`). The

@@ -7,5 +7,6 @@
   "category": "允许读取「{name}」",
   "load_failed": "无法读取访问权限：{error}",
   "unconfirmed": "无法确认此扩展可以读取哪些个人信息。",
-  "save_failed": "无法修改读取权限：{error}"
+  "save_failed": "无法修改读取权限：{error}",
+  "conflict_review": "读取权限已在别处更改。请查看当前权限后重新选择。"
 }

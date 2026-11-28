@@ -57,7 +57,18 @@ export function projectedCatalogItem(item: IntegrationCatalogItem): IntegrationI
     capability: t(capabilityLabel[capability]), status: projectionStatus(availability).text,
   })).join(" · ");
   const failedCapability = subjectProblems.some(({ availability }) => availability.state === "unavailable");
-
+  const alert = item.subscription_alert;
+  let subscriptionAlert: IntegrationItem["subscriptionAlert"];
+  if (alert) {
+    const stateText = t(`settings-integrations.sub_alert_${alert.state}`);
+    const label = typeof alert.label === "string" ? alert.label.trim() : "";
+    const message = typeof alert.message === "string" ? alert.message.trim() : "";
+    subscriptionAlert = {
+      count: alert.count, state: alert.state, tone: alert.state === "failing" ? "red" : "orange",
+      badgeText: alert.count > 1 ? t("settings-integrations.sub_alert_count", { count: alert.count }) : stateText,
+      detailText: label ? (message ? `${label}: ${message}` : `${label} · ${stateText}`) : message || stateText,
+    };
+  }
   return {
     ref, origin, sourceState, view, name, id, manager, capabilities,
     key: JSON.stringify([manager, ref.kind, id]),
@@ -67,6 +78,7 @@ export function projectedCatalogItem(item: IntegrationCatalogItem): IntegrationI
     tone: status.tone,
     subtitle,
     alertTone: failedCapability ? "red" : status.tone === "red" || status.tone === "orange" ? status.tone : undefined,
+    subscriptionAlert,
   };
 }
 

@@ -363,6 +363,9 @@ type superviseBook struct {
 	closeoutScanned map[string]bool
 	// lines are the reports being paraphrased for the Progress row (report_line.go; the tests wait on them).
 	lines sync.WaitGroup
+	// inboxReminders answers the Inbox's side of a queued reminder's recheck (supervise_digest.go); the Inbox module
+	// sets it when it registers (inbox_module.go), before any digest runs.
+	inboxReminders inboxReminderReader
 }
 
 func (b *superviseBook) init() {

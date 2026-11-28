@@ -284,6 +284,8 @@ export interface HubExtensionDetail extends HubExtension {
   read_only?: boolean;
   form?: { fields?: ExtensionField[] };
   config?: JsonObject;
+  /** Opaque revision of the saved configuration returned by the manager. */
+  revision?: string;
   secrets?: ExtensionSecret[];
   permissions?: ExtensionPermission[];
   /** The pages it draws in its settings (placement plugin_page, docs/extensions/extensions.md "Declarative UI"). */
@@ -349,11 +351,11 @@ export const setExtensionAutoUpgrade = (id: string, auto: boolean, client?: Scop
 export const extensionUpgrades = (manager?: string) =>
   api<{ auto: boolean; upgrades?: ExtensionUpgrade[] }>(`${extRoot()}/-/upgrades`, { headers: itemHeaders(manager) }).then((r) => r.auto, () => null);
 export const setExtensionUpgrades = (auto: boolean) => api<{ auto: boolean }>(`${extRoot()}/-/upgrades`, { method: "PUT", json: { auto } }).then((r) => r.auto);
-export const setExtensionConfig = (id: string, config: JsonObject, client?: ScopedAssistantClient) =>
-  extensionWrite(id, "config", { method: "PUT", json: { config } }, client).then(changed);
+export const setExtensionConfig = (id: string, config: JsonObject, client?: ScopedAssistantClient, revision?: string) =>
+  extensionWrite(id, "config", { method: "PUT", json: { config, expected_revision: revision || undefined } }, client).then(changed);
 /** An immediate fixed-field save, not an entry-list edit: the hub keeps its current arrays and answers with the capable form. */
-export const setExtensionConfigPreservingEntries = (id: string, config: JsonObject, client?: ScopedAssistantClient) =>
-  extensionWrite(id, "config", { method: "PUT", json: { config } }, client, true).then(changed);
+export const setExtensionConfigPreservingEntries = (id: string, config: JsonObject, client?: ScopedAssistantClient, revision?: string) =>
+  extensionWrite(id, "config", { method: "PUT", json: { config, expected_revision: revision || undefined } }, client, true).then(changed);
 export const setExtensionSecret = (id: string, name: string, value: string, client?: ScopedAssistantClient) =>
   extensionWrite(id, `secrets/${enc(name)}`, { method: "PUT", json: { value } }, client).then(changed);
 export const setExtensionSecretReference = (id: string, name: string, reference: string, client?: ScopedAssistantClient) =>
@@ -362,6 +364,20 @@ export const removeHandoffRule = (id: string, rule: string, client?: ScopedAssis
   extensionWrite(id, `handoff-rules/${enc(rule)}`, { method: "DELETE" }, client).then(changed);
 export const clearExtensionSecret = (id: string, name: string, client?: ScopedAssistantClient) =>
   extensionWrite(id, `secrets/${enc(name)}`, { method: "DELETE" }, client).then(changed);
+
+export function isExtensionConfigConflict(error: unknown): error is ApiError {
+  return error instanceof ApiError && error.status === 409 && error.code === "settings_moved";
+}
+
+/** A versioned conflict carries the configuration visible to the editor, with secrets excluded. */
+export function extensionConfigConflictCurrent(error: unknown): { config: JsonObject; revision: string } | undefined {
+  if (!isExtensionConfigConflict(error)) return;
+  const current = error.body.current as { config?: JsonObject; revision?: unknown } | null | undefined;
+  if (current?.config && typeof current.config === "object" && !Array.isArray(current.config) &&
+    typeof current.revision === "string" && current.revision) {
+    return { config: current.config, revision: current.revision };
+  }
+}
 
 /** A 400 invalid_config: the field the hub refused (its dotted path, "" when it names none) and why. */
 export function configError(e: unknown): { field: string; message: string } | null {
