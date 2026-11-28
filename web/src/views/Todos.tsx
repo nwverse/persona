@@ -2660,7 +2660,7 @@ const TodoDirectionSection = memo(function TodoDirectionSection({
           <Icon name={direction.secretary ? (slim ? "inbox" : "person") : "target"} size={12} stroke={2} className="shrink-0 text-ink-3" />
           <span className="min-w-0 flex-1 truncate font-semibold">{title}</span>
           {folded && <OwnerMarkCount count={ownerCount(todos, views)} />}
-          <DirectionCountsText direction={headerDirection} />
+          <DirectionCountsText direction={headerDirection} className="px-0.5" />
         </button>
         {slim && completedCount > 0 && onReviewCompleted && (
           <button
