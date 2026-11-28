@@ -51,6 +51,8 @@ export async function deliverLaunch(id: string, clearDraft?: string) {
       desktop_project_id: launch.desktopProjectId || undefined,
       launcher: launch.launcher || undefined, agent_type: launch.agentType, work_session: launch.workSession,
       model: launch.model || undefined, effort: launch.effort || undefined, host: launch.host || undefined, todo_id: launch.todoId || undefined,
+      pool: launch.pool || undefined,
+      sticky_machine: launch.stickyMachine || undefined,
       launcher_default_effort: launch.launcherDefaultEffort,
       permission_mode: launch.permissionMode || undefined,
     };
