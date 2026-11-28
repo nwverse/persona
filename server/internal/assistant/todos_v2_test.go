@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 func TestTodosV2SettingsLifecycle(t *testing.T) {
@@ -571,19 +572,19 @@ func TestTodosV2SharedBlockersAndRollback(t *testing.T) {
 	if !has {
 		t.Fatalf("todos_v2=true expected shared_blockers key in response")
 	}
-	var got []projection.SharedBlocker
+	var got []assistantwire.TodoSharedBlocker
 	if err := json.Unmarshal(rawBlockers, &got); err != nil {
 		t.Fatalf("decode shared_blockers: %v", err)
 	}
-	prIDs := []string{prA.ID, prB.ID}
+	prIDs := []wireids.TodoID{wireids.TodoID(prA.ID), wireids.TodoID(prB.ID)}
 	if prIDs[0] > prIDs[1] {
 		prIDs[0], prIDs[1] = prIDs[1], prIDs[0]
 	}
-	tgtIDs := []string{targetA.ID, targetB.ID}
+	tgtIDs := []wireids.TodoID{wireids.TodoID(targetA.ID), wireids.TodoID(targetB.ID)}
 	if tgtIDs[0] > tgtIDs[1] {
 		tgtIDs[0], tgtIDs[1] = tgtIDs[1], tgtIDs[0]
 	}
-	want := []projection.SharedBlocker{
+	want := []assistantwire.TodoSharedBlocker{
 		{
 			Key:     "pull_request:https://github.com/acme/core/pull/88",
 			Kind:    projection.SharedBlockerKindPullRequest,

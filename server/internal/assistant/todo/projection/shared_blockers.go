@@ -7,42 +7,35 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 const (
 	SharedBlockerKindPullRequest    = "pull_request"
 	SharedBlockerKindIssue          = "issue"
 	SharedBlockerKindExternalTarget = "external_target"
+	SharedBlockerKindTodo           = "todo"
 )
 
-// SharedBlocker is a deterministic summary of an external blocker shared by two or more open tasks under todos_v2.
-type SharedBlocker struct {
-	Key     string   `json:"key"`
-	Kind    string   `json:"kind"`
-	Label   string   `json:"label"`
-	URL     string   `json:"url,omitempty"`
-	TodoIDs []string `json:"todo_ids"`
-	Count   int      `json:"count"`
-}
-
 type blockerRef struct {
-	key   string
-	kind  string
-	label string
-	url   string
+	key          string
+	kind         string
+	label        string
+	url          string
+	targetTodoID wireids.TodoID
+	targetStatus assistantwire.TodoBlockerTargetStatus
 }
 
-// SharedBlockers groups open tasks that share the same normalized external blocker root cause
-// (PR URL, issue URL, or external wait target) when todos_v2 is enabled.
+// SharedBlockers groups open tasks by a prerequisite to-do, PR, issue or external wait target under todos_v2.
 // Only groups with Count >= 2 are emitted, ordered deterministically by Count descending then Key ascending.
 // Closed (Done / Cancelled) and Someday tasks are excluded.
-func SharedBlockers(list []Facts, views []assistantwire.TodoSummary) []SharedBlocker {
+func SharedBlockers(list []Facts, views []assistantwire.TodoSummary) []assistantwire.TodoSharedBlocker {
 	if len(list) == 0 || len(views) == 0 {
 		return nil
 	}
 	type group struct {
 		ref   blockerRef
-		todos map[string]bool
+		todos map[wireids.TodoID]bool
 	}
 	groups := map[string]*group{}
 	for i := range list {
@@ -54,38 +47,40 @@ func SharedBlockers(list []Facts, views []assistantwire.TodoSummary) []SharedBlo
 		for _, ref := range refs {
 			g := groups[ref.key]
 			if g == nil {
-				g = &group{ref: ref, todos: map[string]bool{}}
+				g = &group{ref: ref, todos: map[wireids.TodoID]bool{}}
 				groups[ref.key] = g
 			} else if ref.label != "" && (g.ref.label == "" || ref.label < g.ref.label) {
 				// Pick lexicographically smallest display label across matching tasks so output is order-independent.
 				g.ref.label = ref.label
 			}
-			g.todos[f.ID] = true
+			g.todos[wireids.TodoID(f.ID)] = true
 		}
 	}
-	var out []SharedBlocker
+	var out []assistantwire.TodoSharedBlocker
 	for _, g := range groups {
 		if len(g.todos) < 2 {
 			continue
 		}
-		ids := make([]string, 0, len(g.todos))
+		ids := make([]wireids.TodoID, 0, len(g.todos))
 		for id := range g.todos {
 			ids = append(ids, id)
 		}
 		slices.Sort(ids)
-		out = append(out, SharedBlocker{
-			Key:     g.ref.key,
-			Kind:    g.ref.kind,
-			Label:   g.ref.label,
-			URL:     g.ref.url,
-			TodoIDs: ids,
-			Count:   len(ids),
+		out = append(out, assistantwire.TodoSharedBlocker{
+			Key:          g.ref.key,
+			Kind:         g.ref.kind,
+			Label:        g.ref.label,
+			URL:          g.ref.url,
+			TodoIDs:      ids,
+			Count:        len(ids),
+			TargetTodoID: g.ref.targetTodoID,
+			TargetStatus: g.ref.targetStatus,
 		})
 	}
 	if len(out) == 0 {
 		return nil
 	}
-	slices.SortFunc(out, func(a, b SharedBlocker) int {
+	slices.SortFunc(out, func(a, b assistantwire.TodoSharedBlocker) int {
 		return cmp.Or(cmp.Compare(b.Count, a.Count), strings.Compare(a.Key, b.Key))
 	})
 	return out
@@ -93,25 +88,29 @@ func SharedBlockers(list []Facts, views []assistantwire.TodoSummary) []SharedBlo
 
 func extractTaskBlockers(f *Facts, v assistantwire.TodoSummary) []blockerRef {
 	var refs []blockerRef
-	seen := map[string]bool{}
 	add := func(ref blockerRef, ok bool) {
-		if !ok || ref.key == "" || seen[ref.key] {
-			return
+		if ok {
+			refs = append(refs, ref)
 		}
-		seen[ref.key] = true
-		refs = append(refs, ref)
 	}
 
-	if sv := f.Supervision; sv != nil && sv.State == reviewParked && sv.Parked != nil && sv.Parked.Evidence != nil {
-		ev := sv.Parked.Evidence
-		if strings.TrimSpace(ev.URL) != "" {
-			add(normalizeBlockerURL(ev.URL))
-		} else if strings.TrimSpace(ev.Target) != "" {
-			if ref, ok := normalizeBlockerURL(ev.Target); ok {
-				add(ref, true)
+	if sv := f.Supervision; sv != nil && sv.State == reviewParked && sv.Parked != nil {
+		if target := sv.Parked.TargetTodo; target != nil {
+			refs = append(refs, todoBlockerRef(target.ID, target.Title, target.Status))
+		} else if ev := sv.Parked.Evidence; ev != nil {
+			if strings.TrimSpace(ev.URL) != "" {
+				add(normalizeBlockerURL(ev.URL))
 			} else {
-				add(normalizeBlockerTarget(ev.Target))
+				add(normalizeExternalBlocker(ev.Target))
 			}
+		}
+	}
+	for _, b := range f.ActiveBlockers {
+		if b.TargetTitle != "" {
+			id := wireids.TodoID(strings.TrimSpace(b.TargetRef))
+			refs = append(refs, todoBlockerRef(id, b.TargetTitle, b.TargetStatus))
+		} else {
+			add(normalizeExternalBlocker(b.TargetRef))
 		}
 	}
 
@@ -129,6 +128,27 @@ func extractTaskBlockers(f *Facts, v assistantwire.TodoSummary) []blockerRef {
 		}
 	}
 	return refs
+}
+
+func todoBlockerRef(id wireids.TodoID, title string, status assistantwire.TodoBlockerTargetStatus) blockerRef {
+	ref := blockerRef{key: SharedBlockerKindTodo + ":" + id.String(), kind: SharedBlockerKindTodo, label: title, targetStatus: status}
+	if status != "" {
+		ref.targetTodoID = id
+	}
+	return ref
+}
+
+// ExternalBlockerDisplay returns the same label and URL for an individual wait as for a shared blocker.
+func ExternalBlockerDisplay(raw string) (label, url string) {
+	ref, _ := normalizeExternalBlocker(raw)
+	return ref.label, ref.url
+}
+
+func normalizeExternalBlocker(raw string) (blockerRef, bool) {
+	if ref, ok := normalizeBlockerURL(raw); ok {
+		return ref, true
+	}
+	return normalizeBlockerTarget(raw)
 }
 
 func normalizeBlockerURL(raw string) (blockerRef, bool) {
