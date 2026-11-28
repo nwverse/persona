@@ -3,9 +3,8 @@
 // turn. Model runtimes never receive these views (docs/SUPER_RULES.md, rule 2).
 import { readView, type UIView } from "./extension-ui";
 import { toolDisplayName, type Step } from "./turns";
+import { MAX_TURN_TOOL_VIEWS } from "./turn-tool-view-estimate";
 import type { FoldToolView } from "./types";
-
-export const MAX_TURN_TOOL_VIEWS = 8;
 
 export interface TurnToolView {
   id: string;

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { MAX_TURN_TOOL_VIEWS, turnToolViews } from "./turn-tool-views";
+import { estimateTurnToolViews, MAX_TURN_TOOL_VIEWS } from "./turn-tool-view-estimate";
+import { turnToolViews } from "./turn-tool-views";
 import type { Step } from "./turns";
 import type { Item } from "./types";
 
@@ -77,5 +78,6 @@ describe("turnToolViews", () => {
       toolStep(`t${i}`, `c${i}`, "Bash", [{ title: `V${i}`, sections: [{ items: [{ type: "text", text: `Line ${i}` }] }] }]),
     );
     expect(turnToolViews(many)).toHaveLength(MAX_TURN_TOOL_VIEWS);
+    expect(estimateTurnToolViews(many)).toBe(MAX_TURN_TOOL_VIEWS);
   });
 });
