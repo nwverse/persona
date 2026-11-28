@@ -11,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -587,7 +586,7 @@ func TestTodosV2SharedBlockersAndRollback(t *testing.T) {
 	want := []assistantwire.TodoSharedBlocker{
 		{
 			Key:     "pull_request:https://github.com/acme/core/pull/88",
-			Kind:    projection.SharedBlockerKindPullRequest,
+			Kind:    assistantwire.TodoSharedBlockerKindPullRequest,
 			Label:   "acme/core#88",
 			URL:     "https://github.com/acme/core/pull/88",
 			TodoIDs: prIDs,
@@ -595,7 +594,7 @@ func TestTodosV2SharedBlockersAndRollback(t *testing.T) {
 		},
 		{
 			Key:     "target:vendor ops",
-			Kind:    projection.SharedBlockerKindExternalTarget,
+			Kind:    assistantwire.TodoSharedBlockerKindExternalTarget,
 			Label:   "Vendor Ops",
 			TodoIDs: tgtIDs,
 			Count:   2,

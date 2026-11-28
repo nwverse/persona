@@ -36,7 +36,7 @@ func TestMergeSharedTodoBlockersKeepsResolvedTarget(t *testing.T) {
 			t.Fatalf("expected one merged blocker: %s", raw)
 		}
 		group := groups[0]
-		if group.Kind != "todo" || group.Label != "Write release notes" || group.TargetTodoID != "todo_release" ||
+		if group.Kind != assistantwire.TodoSharedBlockerKindTodo || group.Label != "Write release notes" || group.TargetTodoID != "todo_release" ||
 			group.TargetStatus != assistantwire.TodoBlockerTargetDone ||
 			group.Count != 4 || !slices.Equal(group.TodoIDs, []wireids.TodoID{"todo_a", "todo_b", "todo_c", "todo_d"}) {
 			t.Fatalf("resolved prerequisite metadata was lost: %+v", group)

@@ -10,16 +10,9 @@ import (
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
-const (
-	SharedBlockerKindPullRequest    = "pull_request"
-	SharedBlockerKindIssue          = "issue"
-	SharedBlockerKindExternalTarget = "external_target"
-	SharedBlockerKindTodo           = "todo"
-)
-
 type blockerRef struct {
 	key          string
-	kind         string
+	kind         assistantwire.TodoSharedBlockerKind
 	label        string
 	url          string
 	targetTodoID wireids.TodoID
@@ -131,7 +124,12 @@ func extractTaskBlockers(f *Facts, v assistantwire.TodoSummary) []blockerRef {
 }
 
 func todoBlockerRef(id wireids.TodoID, title string, status assistantwire.TodoBlockerTargetStatus) blockerRef {
-	ref := blockerRef{key: SharedBlockerKindTodo + ":" + id.String(), kind: SharedBlockerKindTodo, label: title, targetStatus: status}
+	ref := blockerRef{
+		key:          string(assistantwire.TodoSharedBlockerKindTodo) + ":" + id.String(),
+		kind:         assistantwire.TodoSharedBlockerKindTodo,
+		label:        title,
+		targetStatus: status,
+	}
 	if status != "" {
 		ref.targetTodoID = id
 	}
@@ -190,16 +188,16 @@ func normalizeBlockerURL(raw string) (blockerRef, bool) {
 		case "pull":
 			canonical := scheme + "://" + host + "/" + owner + "/" + repo + "/pull/" + num
 			return blockerRef{
-				key:   SharedBlockerKindPullRequest + ":" + canonical,
-				kind:  SharedBlockerKindPullRequest,
+				key:   string(assistantwire.TodoSharedBlockerKindPullRequest) + ":" + canonical,
+				kind:  assistantwire.TodoSharedBlockerKindPullRequest,
 				label: owner + "/" + repo + "#" + num,
 				url:   canonical,
 			}, true
 		case "issues":
 			canonical := scheme + "://" + host + "/" + owner + "/" + repo + "/issues/" + num
 			return blockerRef{
-				key:   SharedBlockerKindIssue + ":" + canonical,
-				kind:  SharedBlockerKindIssue,
+				key:   string(assistantwire.TodoSharedBlockerKindIssue) + ":" + canonical,
+				kind:  assistantwire.TodoSharedBlockerKindIssue,
 				label: owner + "/" + repo + "#" + num,
 				url:   canonical,
 			}, true
@@ -217,16 +215,16 @@ func normalizeBlockerURL(raw string) (blockerRef, bool) {
 		case "merge_requests":
 			canonical := scheme + "://" + host + "/" + repoPath + "/-/merge_requests/" + num
 			return blockerRef{
-				key:   SharedBlockerKindPullRequest + ":" + canonical,
-				kind:  SharedBlockerKindPullRequest,
+				key:   string(assistantwire.TodoSharedBlockerKindPullRequest) + ":" + canonical,
+				kind:  assistantwire.TodoSharedBlockerKindPullRequest,
 				label: repoPath + "!" + num,
 				url:   canonical,
 			}, true
 		case "issues":
 			canonical := scheme + "://" + host + "/" + repoPath + "/-/issues/" + num
 			return blockerRef{
-				key:   SharedBlockerKindIssue + ":" + canonical,
-				kind:  SharedBlockerKindIssue,
+				key:   string(assistantwire.TodoSharedBlockerKindIssue) + ":" + canonical,
+				kind:  assistantwire.TodoSharedBlockerKindIssue,
 				label: repoPath + "#" + num,
 				url:   canonical,
 			}, true
@@ -237,7 +235,7 @@ func normalizeBlockerURL(raw string) (blockerRef, bool) {
 	label := host + trimmedPath
 	return blockerRef{
 		key:   "url:" + canonical,
-		kind:  SharedBlockerKindExternalTarget,
+		kind:  assistantwire.TodoSharedBlockerKindExternalTarget,
 		label: label,
 		url:   canonical,
 	}, true
@@ -251,7 +249,7 @@ func normalizeBlockerTarget(raw string) (blockerRef, bool) {
 	norm := strings.ToLower(collapsed)
 	return blockerRef{
 		key:   "target:" + norm,
-		kind:  SharedBlockerKindExternalTarget,
+		kind:  assistantwire.TodoSharedBlockerKindExternalTarget,
 		label: collapsed,
 	}, true
 }

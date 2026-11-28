@@ -208,7 +208,13 @@ func (s *Service) applyTodoReadiness(ctx context.Context, row *listedTodo, readi
 	})
 	var waitedOn map[wireids.TodoID]bool
 	for _, b := range readiness.active {
-		view := assistantwire.TodoActiveBlocker{ID: assistantwire.TodoBlockerID(b.ID), Kind: b.Kind, TargetRef: b.TargetRef, State: b.State, Attempts: b.Attempts}
+		view := assistantwire.TodoActiveBlocker{
+			ID:        assistantwire.TodoBlockerID(b.ID),
+			Kind:      assistantwire.TodoActiveBlockerKind(b.Kind),
+			TargetRef: b.TargetRef,
+			State:     assistantwire.TodoBlockerState(b.State),
+			Attempts:  b.Attempts,
+		}
 		ref := b.TargetRef
 		var target projection.BlockerTodo
 		if v2 {
@@ -234,7 +240,9 @@ func (s *Service) applyTodoReadiness(ctx context.Context, row *listedTodo, readi
 		row.readinessWaits = append(row.readinessWaits, activeBlockerWait(view))
 	}
 	for _, ref := range readiness.missingPRs {
-		row.readinessWaits = append(row.readinessWaits, activeBlockerWait(assistantwire.TodoActiveBlocker{Kind: todoBlockerKindExternalPR, TargetRef: ref}))
+		row.readinessWaits = append(row.readinessWaits, activeBlockerWait(assistantwire.TodoActiveBlocker{
+			Kind: assistantwire.TodoActiveBlockerKindExternalPR, TargetRef: ref,
+		}))
 	}
 	for _, depID := range readiness.after {
 		if v2 {
@@ -319,7 +327,7 @@ func activeBlockerWait(b assistantwire.TodoActiveBlocker) assistantwire.TodoWait
 	}
 	label, u := projection.ExternalBlockerDisplay(b.TargetRef)
 	kind := assistantwire.TodoWaitKindExternalEvent
-	if b.Kind == todoBlockerKindExternalPR {
+	if b.Kind == assistantwire.TodoActiveBlockerKindExternalPR {
 		kind = assistantwire.TodoWaitKindPrMerge
 	}
 	return assistantwire.TodoWait{Kind: kind, WaitingOn: label, URL: u}

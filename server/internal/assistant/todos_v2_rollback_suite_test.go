@@ -12,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -269,7 +268,7 @@ func TestTodosV2CombinedRollbackSuite(t *testing.T) {
 	slices.Sort(wantSharedPRIDs)
 	wantSharedBlockers := []assistantwire.TodoSharedBlocker{{
 		Key:     "pull_request:https://github.com/acme/core/pull/99",
-		Kind:    projection.SharedBlockerKindPullRequest,
+		Kind:    assistantwire.TodoSharedBlockerKindPullRequest,
 		Label:   "acme/core#99",
 		URL:     "https://github.com/acme/core/pull/99",
 		TodoIDs: wantSharedPRIDs,

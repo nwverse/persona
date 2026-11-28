@@ -134,14 +134,14 @@ func TestActiveBlockerWaitEmitsTypedTodoWait(t *testing.T) {
 		{
 			Todo: Todo{ID: "t1", Title: "Deploy release"},
 			ActiveBlockers: []assistantwire.TodoActiveBlocker{
-				{ID: "b1", Kind: todoBlockerKindExternalPR, TargetRef: "https://github.com/example/app/pull/77", State: "active"},
+				{ID: "b1", Kind: assistantwire.TodoActiveBlockerKindExternalPR, TargetRef: "https://github.com/example/app/pull/77", State: assistantwire.TodoBlockerStateActive},
 			},
 		},
 		{
 			Todo: Todo{ID: "t2", Title: "Publish docs"},
 			ActiveBlockers: []assistantwire.TodoActiveBlocker{
-				{ID: "b2", Kind: "external_target", TargetRef: "Upstream CDN rollout", State: "active"},
-				{ID: "b3", Kind: "external_target", TargetRef: "DNS propagation", State: "active"},
+				{ID: "b2", Kind: "external_target", TargetRef: "Upstream CDN rollout", State: assistantwire.TodoBlockerStateActive},
+				{ID: "b3", Kind: "external_target", TargetRef: "DNS propagation", State: assistantwire.TodoBlockerStateActive},
 			},
 		},
 	}

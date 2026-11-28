@@ -13,7 +13,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -401,8 +400,8 @@ func TestTodosV2BlockersMergedIntoSharedBlockersAndDedup(t *testing.T) {
 		t.Fatalf("SharedBlockers = %+v, want exactly 1 deduplicated group", resp.SharedBlockers)
 	}
 	sb := resp.SharedBlockers[0]
-	wantKey := projection.SharedBlockerKindPullRequest + ":" + prURL
-	if sb.Key != wantKey || sb.Kind != projection.SharedBlockerKindPullRequest || sb.Label != "example/shared#42" || sb.URL != prURL {
+	wantKey := string(assistantwire.TodoSharedBlockerKindPullRequest) + ":" + prURL
+	if sb.Key != wantKey || sb.Kind != assistantwire.TodoSharedBlockerKindPullRequest || sb.Label != "example/shared#42" || sb.URL != prURL {
 		t.Fatalf("unexpected shared blocker metadata: %+v", sb)
 	}
 	if sb.Count != 4 || len(sb.TodoIDs) != 4 {
@@ -651,7 +650,7 @@ func TestTodosV2MissingPrerequisiteUsesLocalizedLabel(t *testing.T) {
 		t.Fatalf("shared blockers = %+v, want one group for the missing prerequisite", list.SharedBlockers)
 	}
 	group := list.SharedBlockers[0]
-	if group.Kind != "todo" || group.Label != fallback || group.TargetTodoID != "" || group.TargetStatus != "" {
+	if group.Kind != assistantwire.TodoSharedBlockerKindTodo || group.Label != fallback || group.TargetTodoID != "" || group.TargetStatus != "" {
 		t.Fatalf("missing prerequisite group = %+v, want a localized label without navigation or status", group)
 	}
 	for _, row := range list.Todos {
