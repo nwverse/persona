@@ -3369,7 +3369,7 @@ done, not applicable, or deviated (with the reason). It is short on purpose. The
 
 **Rules**
 
-- [ ] Web sidebar page arrangement: Settings remains the fixed recovery entry; when More is explicitly hidden, its pages keep their arrangement and stay in quick search, but their badges are not promoted into the shell (principles 2, 3 and 7; `docs/web/web.md` "The sidebar's pages", #13798).
+- [ ] Web sidebar page arrangement: Settings remains the fixed recovery entry. More appears only while it has pages and hides automatically when empty. A legacy `more:false` record is ignored, so its pages keep their placement, quick-search presence and badges; there is no hidden-More state (principles 2, 3 and 7; `docs/web/web.md` "The sidebar's pages", #18009).
 - [ ] Only tokens and design-system components: no literal sizes, colors, fonts, SF Symbol names, `glassEffect` or lookalike components. The token ratchets did not go up (sections 1.2, 1.3).
 - [ ] Existing styles and theme colors look pixel-identical, except for a change that brings a screen in line with this document (section 1.2).
 - [ ] Hit areas at least 44 x 44 pt (Android 48 dp); every control has a spoken label; gesture-only actions also have a visible control or an accessibility action (section 6.3).
@@ -3432,10 +3432,10 @@ It follows Settings when pages are reordered and folds away with Pages. In the p
 below the row of icons containing Settings. Status text wraps and inline actions keep their single-line labels.
 Opening the status takes the user to Settings › Hub.
 
-The Labs reminder (#15802) helps people who want to try a feature find it in Settings. The main sidebar's Settings
-entry and the Settings category list put a still accent dot beside their existing labels when an experiment is available,
-off and unseen. The labels include the reminder for screen readers. The dots clear on opening the Labs category. Each new
-card keeps a small `Pill` beside the experiment's title for that visit, using the existing description.
+The Labs reminder (#15802) helps people who want to try a feature find it in Settings. The Settings category list puts
+a still accent dot beside Labs when an experiment is available, off and unseen. The label includes the reminder for
+screen readers. The dot clears on opening the Labs category. Each new card keeps a small `Pill` beside the experiment's
+title for that visit, using the existing description.
 
 Admit a temporary trial of a real feature or a choice between the stable and new implementations of one capability.
 Keep the stable default and a lossless rollback, with a linked tracking issue for graduation or removal. Put shipped
@@ -4689,8 +4689,8 @@ unchanged. New here, each with why the existing pattern did not fit:
 - **By hierarchy | By tag**: the map header's segmented control (on a phone over the map's corner, where the header has
   no room). By tag draws a project under each of its tags with where it sits in the tree under its name; no drag there.
 - **The panel is the project's home**: where it sits, sub-projects (Move out), milestones (edit in place: title,
-  target date, acceptance), its own yesterday notes (never its parent's), and a **Report** tab that says reports come
-  later. On a phone it rises as a sheet over the map.
+  target date, acceptance), and its own yesterday notes (never its parent's). On a phone it rises as a sheet over the
+  map.
 
 ## Repository link preview
 

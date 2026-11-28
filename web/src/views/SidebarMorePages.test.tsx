@@ -11,7 +11,7 @@ vi.hoisted(() => {
   window.matchMedia ??= ((query: string) => ({ matches: false, media: query, onchange: null, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent: () => false })) as typeof window.matchMedia;
 });
 import { setSidebarCollapsed } from "../lib/layout";
-import { getSidebarPrefs, resetSidebarPrefs, setMoreShown, setPageShown } from "../lib/sidebar-pages";
+import { getSidebarPrefs, resetSidebarPrefs, setPageShown } from "../lib/sidebar-pages";
 import { reset } from "../lib/store";
 import { SidebarPagesGroup } from "./settings/SidebarPages";
 import { NavGrid, Sidebar, SidebarRail } from "./Sidebar";
@@ -80,31 +80,17 @@ describe("更多 in the sidebar", () => {
     expect(moreButton()!.getAttribute("aria-expanded")).toBe("true");
   });
 
-  it("can hide More in the sidebar, rail and phone grid without losing its pages", async () => {
+  it("keeps More available for pages put away in an older arrangement", async () => {
     setPageShown("inbox", false);
     setPageShown("kb", false);
-    setMoreShown(false);
-    act(() => root.render(<Sidebar route={{ name: "inbox" }} onSearch={() => {}} onNewAgent={() => {}} />));
+    localStorage.setItem("sidebar.pages", JSON.stringify({ ...getSidebarPrefs(), more: false }));
+    act(() => root.render(<Sidebar route={{ name: "home" }} onSearch={() => {}} onNewAgent={() => {}} />));
     await flush();
-    expect(moreButton()).toBeUndefined();
+    expect(moreButton()).toBeTruthy();
+    expect(getSidebarPrefs()).not.toHaveProperty("more");
     expect(pageLinks()).toContain("设置");
     expect(pageLinks()).not.toContain("收件箱");
-    history.replaceState(null, "", "/inbox");
-    expect(location.pathname).toBe("/inbox");
-    act(() => root.render(<SidebarRail route={{ name: "inbox" }} onSearch={() => {}} onNewAgent={() => {}} />));
-    await flush();
-    expect(host.querySelector('button[aria-haspopup="menu"]')).toBeNull();
-    const page = (k: string, label: string) => ({ k, to: { name: k } as never, icon: "gear" as const, label });
-    act(() => root.render(<NavGrid pages={[page("settings", "设置")]} more={[]} activeKey="settings" go={() => () => {}} />));
-    expect(host.querySelector('button[aria-haspopup="menu"]')).toBeNull();
-    act(() => {
-      setMoreShown(true);
-      root.render(<NavGrid pages={[page("settings", "设置")]} more={[page("inbox", "收件箱"), page("kb", "知识库")]} activeKey="settings" go={() => () => {}} />);
-    });
-    await flush();
-    const more = host.querySelector<HTMLButtonElement>('button[aria-haspopup="menu"]')!;
-    expect(more.getAttribute("aria-label")).toContain("2");
-    act(() => more.click());
+    act(() => moreButton()!.click());
     await flush();
     expect(document.body.textContent).toContain("收件箱");
     expect(document.body.textContent).toContain("知识库");
@@ -168,19 +154,13 @@ describe("设置 › 通用 › 侧栏", () => {
     expect(getSidebarPrefs()).toEqual({ order: [], shown: [], hidden: [] });
   });
 
-  it("hides More itself from the setting, then restores the pages put away", async () => {
+  it("has no hide-More control while keeping put-away pages in the normal list", async () => {
     setPageShown("kb", false);
     act(() => root.render(<SidebarPagesGroup />));
     await flush();
-    const sw = () => host.querySelector<HTMLButtonElement>('[data-sidebar-more] button[role="switch"]')!;
-    expect(sw().getAttribute("aria-checked")).toBe("true");
-    act(() => sw().click());
-    expect(sw().getAttribute("aria-checked")).toBe("false");
+    expect(host.querySelector("[data-sidebar-more]")).toBeNull();
+    expect(host.textContent).not.toContain("显示「更多」");
     expect(getSidebarPrefs().hidden).toEqual(["kb"]);
-    expect(getSidebarPrefs().more).toBe(false);
-    expect(host.textContent).toContain("仍可通过搜索或已有链接打开");
-    act(() => sw().click());
-    expect(sw().getAttribute("aria-checked")).toBe("true");
-    expect(getSidebarPrefs()).toEqual({ order: [], shown: [], hidden: ["kb"], more: true });
+    expect(host.textContent).toContain("位于「更多」中");
   });
 });

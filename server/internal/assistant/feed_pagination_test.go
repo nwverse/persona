@@ -92,3 +92,85 @@ func TestFeedPaginationRejectsInvalidCursorState(t *testing.T) {
 		}
 	}
 }
+
+func TestFeedPaginationSnapshotZeroOmitsRepeatedSnapshotsOnContinuationPages(t *testing.T) {
+	s, _ := newTaskService(t)
+	setSettings(t, s, func(v *Settings) { v.Main = "page-chat" })
+	now := time.Now().UTC()
+	old := now.Add(-3 * time.Hour)
+	since := old.Add(time.Hour)
+	changed := old.Add(2 * time.Hour)
+	body, _ := json.Marshal(map[string]any{"draft": "Old progress", "dismissed_at": changed, "dismissal_id": "synthetic-decision", "dismissal_updated_at": changed})
+
+	// Seed a cross-conversation pending plan (hydrated into Main's snapshot) and a page-2-only plan.
+	if err := s.savePlan(t.Context(), &TaskPlan{ID: "plan-pending-other", Conversation: "side-chat", State: planOpen, CreatedAt: old, UpdatedAt: old}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.savePlan(t.Context(), &TaskPlan{ID: "plan-page-two", Conversation: "page-chat", State: planStarted, CreatedAt: since.Add(time.Minute), UpdatedAt: since.Add(time.Minute)}); err != nil {
+		t.Fatal(err)
+	}
+	s.tasks.mu.Lock()
+	for i := 499; i >= 0; i-- {
+		s.tasks.feed["page-chat"] = append(s.tasks.feed["page-chat"], FeedItem{ID: fmt.Sprintf("page-%03d", i), Conversation: "page-chat", At: old, Kind: feedMessage, Body: body})
+	}
+	s.tasks.feed["page-chat"] = append(s.tasks.feed["page-chat"], FeedItem{ID: "plan-item-2", Conversation: "page-chat", At: since.Add(time.Minute), Kind: feedPlan, Ref: "plan-page-two"})
+	s.tasks.mu.Unlock()
+
+	path := "/api/v1/assistant/conversations/page-chat/feed"
+
+	// First page ignores snapshot=0 (no cursor) and always returns the full conversation snapshot.
+	code, first := inboxCall(t, s, "GET", path+"?paginate=1&snapshot=0&since="+url.QueryEscape(since.Format(time.RFC3339Nano)), "")
+	if code != 200 {
+		t.Fatalf("first page: %d %v", code, first)
+	}
+	cursor, _ := first["next_cursor"].(string)
+	if cursor == "" {
+		t.Fatalf("first page missing next_cursor: %v", first)
+	}
+	for _, key := range []string{"views", "view_actions", "view_blocks", "pending_plan_ids"} {
+		if _, ok := first[key]; !ok {
+			t.Fatalf("first page missing snapshot field %q", key)
+		}
+	}
+	firstPlans, _ := first["plans"].(map[string]any)
+	if firstPlans["plan-pending-other"] == nil {
+		t.Fatalf("first page missing main pending plan: %v", firstPlans)
+	}
+
+	// Legacy continuation page (without snapshot=0) stays 100% compatible and keeps snapshot fields.
+	code, legacySecond := inboxCall(t, s, "GET", path+"?cursor="+url.QueryEscape(cursor), "")
+	if code != 200 {
+		t.Fatalf("legacy second page: %d %v", code, legacySecond)
+	}
+	for _, key := range []string{"views", "view_actions", "view_blocks", "pending_plan_ids"} {
+		if _, ok := legacySecond[key]; !ok {
+			t.Fatalf("legacy continuation page lost snapshot field %q", key)
+		}
+	}
+	legacyPlans, _ := legacySecond["plans"].(map[string]any)
+	if legacyPlans["plan-pending-other"] == nil || legacyPlans["plan-page-two"] == nil {
+		t.Fatalf("legacy continuation plans = %v", legacyPlans)
+	}
+
+	// Continuation page with snapshot=0 omits conversation-wide snapshot fields while keeping page-local items & plans.
+	code, slimSecond := inboxCall(t, s, "GET", path+"?cursor="+url.QueryEscape(cursor)+"&snapshot=0", "")
+	if code != 200 {
+		t.Fatalf("slim second page: %d %v", code, slimSecond)
+	}
+	items := pageItems(t, slimSecond)
+	if len(items) != 1 || items[0].ID != "plan-item-2" || slimSecond["next_cursor"] != "" {
+		t.Fatalf("slim second page items/cursor: %d %v", len(items), slimSecond)
+	}
+	for _, key := range []string{"views", "view_actions", "view_blocks", "pending_plan_ids"} {
+		if _, ok := slimSecond[key]; ok {
+			t.Fatalf("slim continuation page unexpectedly carried snapshot field %q", key)
+		}
+	}
+	slimPlans, _ := slimSecond["plans"].(map[string]any)
+	if slimPlans["plan-page-two"] == nil {
+		t.Fatalf("slim continuation page lost page-local plan: %v", slimPlans)
+	}
+	if slimPlans["plan-pending-other"] != nil {
+		t.Fatalf("slim continuation page repeated main pending plan: %v", slimPlans)
+	}
+}
