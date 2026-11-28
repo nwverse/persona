@@ -9,12 +9,12 @@ import { currentAssistant, ownedAssistant, type ScopedAssistantClient } from "..
 import { useScopedAssistant } from "./integrations/useScopedAssistant";
 import { OwnerMark } from "./OwnerMark";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { errorText, invalidateInFlightGets } from "../../lib/api";
+import { errorText } from "../../lib/api";
 import { safeLink } from "../../lib/extension-auth";
-import { otherManager, ownedSub, sameManager, useChosenManager, useShownManager } from "../../lib/manager-choice";
+import { ownedSub, sameManager, useChosenManager, useShownManager } from "../../lib/manager-choice";
 import { isOpenBeside } from "./open-beside";
 import {
-  canSendStep, CI_MODES, deleteIMessageData, imessageAIFooter, imessageStatus, setIMessageAI, connectorBrand, connectorLogin, connectorLogout, connectorState, connectorSummary, connectorTone, deleteConnectorArchive,
+  canSendStep, CI_MODES, deleteIMessageData, imessageAIFooter, imessageStatus, setIMessageAI, connectorBrand, connectorLogin, connectorLogout, connectorOf, connectorState, connectorSummary, connectorTone, deleteConnectorArchive,
   deleteConnectorData, deletedLine, feedsFooter, fieldInput, githubAuth, githubInboxFooter, githubMachineLine, githubMachineWarns, githubOptions, larkcliOptions,
   githubScopeAdvice, isEnabled, isPolledStep, isSignedIn, isStarting, listConnectors, logoutMessage, mutableRepo, otherConnectors, setConnector, setGitHubAuth,
   signInFooter, signsInHere, stepView, storesData, switchFooter, switchLabel, undescribed,
@@ -156,7 +156,7 @@ function ConnectorResource({ id, manager, onBack, onChannel, client }: Connector
     if (!quietly) setLoading(true);
     r.pending++;
     try {
-      await r.request.run(async () => (await client.request<{ connectors?: HubConnector[] }>("/connectors")).connectors ?? []);
+      await r.request.run(() => listConnectors(false, client));
     } finally {
       r.pending--;
     }
@@ -164,7 +164,7 @@ function ConnectorResource({ id, manager, onBack, onChannel, client }: Connector
   useEffect(() => {
     const request = latestRequest<HubConnector[]>(
       (list) => {
-        const found = list.find((x) => x.id === id && (!x.manager || x.manager === client.managerId)) ?? null;
+        const found = connectorOf(list, id, client.managerId) ?? null;
         setC(found);
         setFailure(found ? "" : t("settings-hubconnector.not_on_hub"));
         setLoading(false);
@@ -336,25 +336,24 @@ export function FeedsGroup({ c, a }: { c: HubConnector; a: Actions }) {
 
 /**
  * An extension's page (Settings › Extensions › …) for the connectors it contributes: each one's "Add to Inbox" switch, the hub's own
- * (the same as on the connector's page), and the way to the connector's page for the rest (persona#3178). `manager`: whose
- * extension it is (each manager has its own connectors, docs/assistant/managers.md "Clients"); none: the default's.
+ * (the same as on the connector's page), and the way to the connector's page for the rest (persona#3178).
  */
-export function ExtensionConnectorInbox({ ids, manager, onOpen, refreshKey = 0 }: { ids: string[]; manager?: string; onOpen?: (id: string, manager?: string) => void; refreshKey?: number }) {
+export function ExtensionConnectorInbox({ ids, client, onOpen, refreshKey = 0 }: {
+  ids: string[]; client: ScopedAssistantClient; onOpen?: (id: string, manager?: string) => void; refreshKey?: number;
+}) {
   const [list, setList] = useState<HubConnector[]>([]);
   const sequence = useRef(0);
   const key = ids.join(",");
   const load = useCallback(async (fresh = false) => {
     const read = ++sequence.current;
     try {
-      if (fresh) invalidateInFlightGets("/connectors");
-      const all = await listConnectors();
+      const all = await listConnectors(false, client);
       if (sequence.current !== read) return;
-      // the merged list has each manager's copy: this extension's manager's
-      setList(key.split(",").flatMap((id) => all.find((c) => c.id === id && sameManager(c.manager, manager)) ?? []));
+      setList(key.split(",").flatMap((id) => connectorOf(all, id, client.managerId) ?? []));
     } catch {
       if (sequence.current === read && !fresh) setList([]); // the connector page says what is wrong; this group just stays away
     }
-  }, [key, manager]);
+  }, [key, client]);
   useEffect(() => {
     void load(refreshKey > 0);
     return () => {
@@ -363,13 +362,14 @@ export function ExtensionConnectorInbox({ ids, manager, onOpen, refreshKey = 0 }
   }, [load, refreshKey]);
   return (
     <>
-      {list.map((c) => (c.inbox === undefined ? null : <ExtensionConnectorGroup key={`${c.manager ?? ""}:${c.id}`} c={c} reload={() => load(true)} onOpen={onOpen} />))}
+      {list.map((c) => (c.inbox === undefined ? null : <ExtensionConnectorGroup key={`${c.manager ?? ""}:${c.id}`} c={c} client={client} reload={() => load(true)} onOpen={onOpen} />))}
     </>
   );
 }
 
-export function ExtensionConnectorGroup({ c, reload, onOpen }: { c: HubConnector; reload: () => Promise<void>; onOpen?: (id: string, manager?: string) => void }) {
-  const { client } = useScopedAssistant(c.manager ? ownedAssistant(c.manager) : currentAssistant, "connector", c.id);
+export function ExtensionConnectorGroup({ c, client, reload, onOpen }: {
+  c: HubConnector; client: ScopedAssistantClient; reload: () => Promise<void>; onOpen?: (id: string, manager?: string) => void;
+}) {
   const a = useActions(c.id, reload, client);
   const label = t("settings-hubconnector.to_inbox");
   return (
@@ -379,7 +379,7 @@ export function ExtensionConnectorGroup({ c, reload, onOpen }: { c: HubConnector
         {a.busy === "inbox" && <Spinner />}
         <Switch on={!!c.inbox} disabled={!!a.busy} label={label} onChange={(v) => void a.run("inbox", () => setConnector(c.id, { inbox: v }, c.manager, a.client))} />
       </div>
-      {onOpen && <Row label={t("settings-hubconnector.extension_open")} hint={t("settings-hubconnector.extension_open_hint")} onClick={() => (otherManager(c.manager) ? onOpen(c.id, otherManager(c.manager)) : onOpen(c.id))} />}
+      {onOpen && <Row label={t("settings-hubconnector.extension_open")} hint={t("settings-hubconnector.extension_open_hint")} onClick={() => onOpen(c.id, client.managerId)} />}
     </Group>
   );
 }

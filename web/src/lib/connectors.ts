@@ -377,9 +377,14 @@ export function mutableRepo(input: string, muted: string[]): string | null {
 // ── requests ─────────────────────────────────────────────
 
 /** The hub's connectors; `all` takes Feishu and mail too. */
-export async function listConnectors(all = false): Promise<HubConnector[]> {
-  const r = await api<{ connectors?: HubConnector[] }>(`/connectors${all ? "?all=1" : ""}`);
+export async function listConnectors(all = false, client?: ScopedAssistantClient): Promise<HubConnector[]> {
+  const r = await (client?.request ?? api)<{ connectors?: HubConnector[] }>(`/connectors${all ? "?all=1" : ""}`);
   return r.connectors ?? [];
+}
+
+/** A connector from a scoped list, with the unstamped shape from older hubs. */
+export function connectorOf(list: HubConnector[], id: string, manager: string): HubConnector | undefined {
+  return list.find((c) => c.id === id && c.manager === manager) ?? list.find((c) => c.id === id && !c.manager);
 }
 
 export function connectorLogin(id: string, step: string, values: Record<string, string>, client?: ScopedAssistantClient): Promise<ConnectorPrompt> {

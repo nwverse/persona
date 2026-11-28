@@ -7,7 +7,7 @@ import { mailSummary, type MailAccount } from "../../lib/agent-settings";
 import { t } from "../../i18n";
 import { ExternalSourceSettingsEntry } from "../../features/external-sources/ExternalSourceSettingsEntry";
 import { api, enc, errorText } from "../../lib/api";
-import { setConnector, type HubConnector } from "../../lib/connectors";
+import { connectorOf, listConnectors, setConnector, type HubConnector } from "../../lib/connectors";
 import { Button, copyText, cx, Dialog, IconButton, Loading, Spinner, toast } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { Group, Pill, RowConfirm, Switch } from "../../views/settings/SettingsParts";
@@ -134,8 +134,8 @@ export function MailInboxSwitch({ manager, grouped }: ModuleMailboxInboxSwitchPr
   useEffect(() => {
     let alive = true;
     setMail(null);
-    client.request<{ connectors?: HubConnector[] }>("/connectors?all=1").then(
-      (list) => alive && setMail(list.connectors?.find((c) => c.id === "mail" && (!c.manager || c.manager === client.managerId)) ?? null),
+    listConnectors(true, client).then(
+      (list) => alive && setMail(connectorOf(list, "mail", client.managerId) ?? null),
       () => {}, // an older hub, or none to say: no switch
     );
     return () => void (alive = false);
