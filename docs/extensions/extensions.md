@@ -1672,6 +1672,10 @@ Clients use the existing settings routes for writes and for reading the settings
   including the explicit default assistant id, a display name, `origin`, typed `capabilities` and
   `availability {state, reason?}`. `counts.all` counts visible rows once. Each other count is the number of visible
   rows that have that capability. One row may belong to several filters. Only the detail response carries sections.
+- A row with subscription alerts includes `subscription_alert`. Its `count` counts each owned subscription once
+  when its effective state is `failing`, `needs_recipe`, `rate_limited`, or `not_connected`, in descending severity.
+  The highest-severity subscription supplies the `state` and any `label` and `message`. Ties follow the subscription
+  list order (oldest first, then ID). The canonical detail item reports the same summary.
 - Host registrations take precedence over extension contribution references. A legacy producer can use an exact id
   match within a resource type and the same assistant when it has no explicit relationship of that type.
   An independent row reports `relationship_issue` for ambiguous claims, a missing or unavailable owner, or a
@@ -1689,6 +1693,9 @@ Clients use the existing settings routes for writes and for reading the settings
   its permission and confirmation checks. An addressable member resolves to its owning integration. Configuration
   hints map to Connection, Conversation and Push, Inbox and Sync, or Extension Configuration. Missing and unknown
   hints map to the general configuration group. The projection carries section descriptors and status codes.
+- The Feishu bot's service Connection section sets `credentials_read_only: true` when its active credentials
+  come from the configuration file. `edit: settings` still delegates the enable switch, pairing, and unpairing
+  to their existing settings routes.
 
 The wire contract is generated from `schema/wire/integrations-projection.schema.json`. The reads require no new
 setting or migration, and `integrations_v2` continues to control the client entry.
