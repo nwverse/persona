@@ -222,7 +222,7 @@ WEB = {
             # the Settings › Connectors › Lark shortcut row pointing to Settings › Messages (Messages itself is a
             # first-class surface independent of module.lark)
             {"name": "Settings › Connectors › Lark row", "hubs": ["mock"], "page": "/settings?tab=connectors",
-             "ready": {"selector": "main"}, "text": r"^Messages settings moved$"},
+             "ready": {"selector": "main"}, "text": r"^Messages tab settings$"},
         ],
         "chunks": [r"/assets/(lark-code|LarkHomeSwitch)-[\w-]+\.js", r"/src/modules/lark/"],
         "chunk_when_on": ["mock"],  # the row is the module's code, loaded when the section draws
