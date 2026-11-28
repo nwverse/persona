@@ -3419,6 +3419,7 @@ func (n *Node) info(ctx context.Context) proto.NodeInfo {
 		BuiltinPrograms:    builtinProgramsInfo(),
 		Clipboard:          clipshare.Support(),
 		ClaudePlugin:       n.claudePluginStatus(),
+		Instance:           processInstance(),
 	}
 }
 
