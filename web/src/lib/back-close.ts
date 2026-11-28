@@ -153,8 +153,7 @@ export function useCloseOnBack(open: boolean, onClose: () => void, enabled = tru
   const takeover = useRef(before);
   takeover.current = before;
   useEffect(() => {
-    if (!open || !enabled) return;
     takeover.current?.();
-    return openOverlay(() => close.current());
+    return open && enabled ? openOverlay(() => close.current()) : undefined;
   }, [open, enabled, step]);
 }

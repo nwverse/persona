@@ -9,8 +9,9 @@ must survive closing. Install dismissal listeners in the trigger handler: a susp
 effect in time, and a popover must not appear after an outside-click or Escape already cancelled it. Keep the eager
 component's Tab, narrow-screen Back, IME and focus rules too (`openOverlay`, `composing`); do not replace them with a
 simplified Escape handler. Let the lazy child release the pending Back entry before it registers its own
-(`beforeBackClose`), and check both mount and close depths so a loaded menu never leaves a dead second entry. Test the
-deferred cases, and make synchronous unit suites preload the new boundary; the browser check still opens the real chunk.
+(`beforeBackClose`), follow width changes with the lazy page's `ready()` state rather than arming only at the trigger,
+and check both mount and close depths so a loaded menu never leaves a dead second entry. Test the deferred cases, and
+make synchronous unit suites preload the new boundary; the browser check still opens the real chunk.
 New files need the named text tokens, not hard-coded pixel sizes with a zero font-ratchet baseline.
 
 ## Narrow startup locale entries against the built cold chunks

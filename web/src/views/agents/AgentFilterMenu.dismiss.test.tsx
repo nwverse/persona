@@ -17,20 +17,27 @@ vi.mock("./AgentFilterMenu", async (load) => {
 let host: HTMLDivElement;
 let root: Root;
 let narrow = false;
+type MediaListener = (event: MediaQueryListEvent) => void;
+const mediaListeners = new Set<MediaListener>();
+const setNarrow = (next: boolean) => {
+  narrow = next;
+  mediaListeners.forEach((listener) => listener({} as MediaQueryListEvent));
+};
 
 beforeEach(() => {
   narrow = false;
+  mediaListeners.clear();
   history.replaceState(null, "", "/");
-  window.matchMedia = (query: string) => ({
+  window.matchMedia = ((query: string) => ({
     get matches() { return query === NARROW_QUERY && narrow; },
     media: query,
     onchange: null,
-    addEventListener() {},
-    removeEventListener() {},
-    addListener() {},
-    removeListener() {},
+    addEventListener(type: string, listener: MediaListener) { if (type === "change") mediaListeners.add(listener); },
+    removeEventListener(type: string, listener: MediaListener) { if (type === "change") mediaListeners.delete(listener); },
+    addListener(listener: MediaListener) { mediaListeners.add(listener); },
+    removeListener(listener: MediaListener) { mediaListeners.delete(listener); },
     dispatchEvent: () => false,
-  });
+  })) as unknown as typeof window.matchMedia;
   host = document.createElement("div");
   document.body.append(host);
   root = createRoot(host);
@@ -67,7 +74,7 @@ it("cancels Tab, outside-click, Back and plain Escape while the filter chunk is 
   act(() => window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
   await vi.waitFor(() => expect(expanded()).toBe("false"));
 
-  narrow = true;
+  setNarrow(true);
   await act(async () => root.unmount());
   root = createRoot(host);
   await act(async () => root.render(
@@ -79,7 +86,7 @@ it("cancels Tab, outside-click, Back and plain Escape while the filter chunk is 
     window.dispatchEvent(new PopStateEvent("popstate"));
   });
   await vi.waitFor(() => expect(expanded()).toBe("false"));
-  narrow = false;
+  setNarrow(false);
 
   await act(async () => button().click());
   const input = document.createElement("input");
@@ -98,7 +105,7 @@ it("cancels Tab, outside-click, Back and plain Escape while the filter chunk is 
 });
 
 it("hands narrow Back to the loaded menu without a duplicate history entry", async () => {
-  narrow = true;
+  setNarrow(true);
   await act(async () => root.render(
     <AgentFilterButton filters={DEFAULT_DIMENSION_FILTERS} onChange={() => {}} facets={NO_FACETS} chatList={false} onToggleChatList={() => {}} />,
   ));
@@ -115,4 +122,31 @@ it("hands narrow Back to the loaded menu without a duplicate history entry", asy
   await vi.waitFor(() => expect(button().getAttribute("aria-expanded")).toBe("false"));
   await act(async () => history.back());
   await vi.waitFor(() => expect(overlayDepth(history.state)).toBe(0));
+});
+
+it("moves pending Back handling with the viewport width", async () => {
+  await act(async () => root.render(
+    <AgentFilterButton filters={DEFAULT_DIMENSION_FILTERS} onChange={() => {}} facets={NO_FACETS} chatList={false} onToggleChatList={() => {}} />,
+  ));
+  const button = () => host.querySelector<HTMLButtonElement>('[data-testid="agent-filter-button"]')!;
+  const expanded = () => button().getAttribute("aria-expanded");
+
+  await act(async () => button().click());
+  setNarrow(true);
+  await act(async () => Promise.resolve());
+  await act(async () => history.back());
+  await vi.waitFor(() => expect(expanded()).toBe("false"));
+
+  await act(async () => button().click());
+  setNarrow(false);
+  await act(async () => Promise.resolve());
+  await act(async () => history.back());
+  await act(async () => Promise.resolve());
+  expect(expanded()).toBe("true");
+
+  await act(async () => {
+    gate.release();
+    await vi.dynamicImportSettled();
+  });
+  expect(document.querySelector('[role="menu"]')).not.toBeNull();
 });

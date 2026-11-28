@@ -117,6 +117,14 @@ export function AgentFilterButton({
       backClose.current = undefined;
     };
   };
+  useEffect(() => {
+    if (!filterMenu.anchor) return;
+    if (narrow && !AgentFilterMenu.ready() && !backClose.current) backClose.current = openOverlay(close);
+    else if (!narrow) {
+      backClose.current?.();
+      backClose.current = undefined;
+    }
+  }, [narrow, filterMenu.anchor]);
   useEffect(() => () => dismissCleanup.current?.(), []);
 
   const filterLabel = count > 0 ? `${t("lib-agent-filter.filter")} (${count})` : t("lib-agent-filter.filter");
@@ -157,7 +165,10 @@ export function AgentFilterButton({
           count={count}
           chatList={chatList}
           onToggleChatList={onToggleChatList}
-          beforeBackClose={backClose.current}
+          beforeBackClose={() => {
+            backClose.current?.();
+            backClose.current = undefined;
+          }}
           onClose={close}
         />
       )}
