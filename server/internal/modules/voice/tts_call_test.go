@@ -94,11 +94,16 @@ func (m *mockTTSServer) lastAuth() string {
 	return m.auths[len(m.auths)-1]
 }
 
+var ttsTestProviderSeq atomic.Uint64
+
 // ttsPlugin builds a voice Plugin configured with a live upstream and a streaming TTS endpoint.
+// Uses a distinct provider ID and clears its trMemos entry on cleanup so ephemeral loopback port
+// reuse across subtests never inherits another test's cached text-only refusal.
 func ttsPlugin(t *testing.T, up *fakeUpstream, ttsSrv *mockTTSServer, hub *httptest.Server, edit func(*Config)) *Plugin {
 	t.Helper()
+	id := fmt.Sprintf("rt-tts-%d", ttsTestProviderSeq.Add(1))
 	cfg := Config{
-		Providers:       []Provider{{ID: "rt", URL: up.url(), Dialect: DialectLive, Key: "k", Models: []string{"m1"}, Tools: new(false)}},
+		Providers:       []Provider{{ID: id, URL: up.url(), Dialect: DialectLive, Key: "k", Models: []string{"m1"}, Tools: new(false)}},
 		TTSURL:          ttsSrv.srv.URL,
 		TTSModel:        "kokoro-test",
 		TTSDefaultVoice: "af_heart",
@@ -106,6 +111,11 @@ func ttsPlugin(t *testing.T, up *fakeUpstream, ttsSrv *mockTTSServer, hub *httpt
 	}
 	if edit != nil {
 		edit(&cfg)
+	}
+	for _, p := range cfg.Providers {
+		key := p.ID + "\x00" + p.URL
+		trMemos.Delete(key)
+		t.Cleanup(func() { trMemos.Delete(key) })
 	}
 	return testPlugin(t, cfg, hub)
 }
