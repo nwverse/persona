@@ -1582,7 +1582,6 @@
   },
   "literal-call": {
    "auth.step": 1,
-   "hello": 1,
    "node.configure": 1,
    "node.info": 2,
    "ping": 2,
@@ -1595,7 +1594,6 @@
    "ui.page.mount": 1,
    "ui.page.resume": 1,
    "ui.render": 1,
-   "unpair": 1,
    "usage.query": 1
   }
  },

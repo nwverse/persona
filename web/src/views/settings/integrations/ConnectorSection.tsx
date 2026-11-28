@@ -34,6 +34,7 @@ export function ConnectorConnectionBlock({
   reload,
   loading = false,
   showStatusCard = true,
+  hideStatusHeader = false,
   authManagedByHost = false,
   readOnly = false,
 }: {
@@ -42,6 +43,7 @@ export function ConnectorConnectionBlock({
   reload: () => Promise<void>;
   loading?: boolean;
   showStatusCard?: boolean;
+  hideStatusHeader?: boolean;
   readOnly?: boolean;
   /**
    * True when the host integration already renders interactive top-level authentication UI
@@ -57,7 +59,7 @@ export function ConnectorConnectionBlock({
   return (
     <>
       {showStatusCard && (
-        <Group title={t("settings-integrations.connector_status_title")}>
+        <Group title={hideStatusHeader ? undefined : t("settings-integrations.connector_status_title")}>
           <Row label={c.account || c.name}>
             <span className="flex items-center gap-1.5 text-label text-ink-2">
               <span aria-hidden className={cx("size-1.5 shrink-0 rounded-full", DOT[connectorTone(c)])} />

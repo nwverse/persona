@@ -10,26 +10,27 @@ import { ConnectorExternalSourceSettings } from "../../features/external-sources
 import { errorText, isAbort } from "../../lib/api";
 import { canBind, isBound, type ChannelDetail } from "../../lib/channels";
 import { connectorState, connectorTone, type ConnectorTone } from "../../lib/connectors";
-import { shownPages, signInAsked, takeSignIn } from "../../lib/extension-auth";
+import { authStateText, needsSignIn, shownPages, signInAsked, signInLabel, takeSignIn } from "../../lib/extension-auth";
 import { marketOf } from "../../lib/extension-market";
 import { dependencyText, dependentError, type Contribution, type Dependent } from "../../lib/extension-model";
 import {
-  channelOf, extensionTone, fieldLabel, pointText, runNote, saveFooter, secretState, setContribution,
-  setExtensionAutoUpgrade, setExtensionEnabled, setupSecret, stateLine,
-  type ExtensionField, type ExtensionSecret, type JsonObject,
+  channelOf, extensionTone, fieldLabel, permissionDetail, permissionTitle, pointText, runNote, sandboxState,
+  saveFooter, secretState, setContribution, setExtensionAutoUpgrade, setExtensionEnabled, setupSecret, stateLine,
+  type ExtensionField, type ExtensionSecret, type ExtensionUpgrade, type JsonObject,
 } from "../../lib/extensions";
+import { ago } from "../../lib/format";
 import { otherManager, useChosenManager } from "../../lib/manager-choice";
 import { useRoster } from "../../lib/managers";
 import { currentAssistant, ownedAssistant } from "../../lib/scoped-assistant-api";
 import { useStore } from "../../lib/store";
-import { Button, cx, Dialog, Loading, toast } from "../../ui/atoms";
+import { Button, cx, Dialog, Loading, Pill, toast } from "../../ui/atoms";
 import { ExtensionLogo } from "../../ui/ExtensionLogo";
 import { Icon } from "../../ui/icons";
 import { countsOf, useSubscriptionSummary } from "../../lib/subscriptions";
 import { SubscriptionsEntry } from "../subscriptions/SubscriptionsEntry";
 import { Feishu, Mail, MailInboxSwitch } from "./Connectors";
 import { ChannelLink } from "./Channels";
-import { AuthGroup } from "./ExtensionAuth";
+import { AuthGroup, SignInDialog } from "./ExtensionAuth";
 import { ExtensionInfoAccess } from "./ExtensionInfoAccess";
 import { PackMemberRow, UninstallDialog, useInstalledNames } from "./ExtensionMarket";
 import {
@@ -40,7 +41,6 @@ import {
   enableFooter, Information as ExtensionInformationGroup, lifecycleReason,
   Updates as ExtensionUpdatesGroup,
 } from "./ExtensionSettingsPage";
-import { Disclosure } from "./ProviderFields";
 import { Group, Row, SettingsHint, Switch } from "./SettingsParts";
 import { useExtensionBinding, useExtensionConfiguration, type ExtensionBinding } from "./integrations/extensionDrafts";
 import { useDetailConnectors } from "./integrations/useDetailConnectors";
@@ -58,6 +58,7 @@ import {
   resolveBuiltinChannelId, resolveBuiltinConnectorId, resolveIntegrationResource,
   type BuiltinIntegrationId, type IntegrationSectionId, type IntegrationTarget,
 } from "./integrations/model";
+import { DangerZone, DisclosureRow } from "./integrations/primitives";
 import { editableSection, projectedSections, type ProjectedDetail } from "./integrations/projectedDetail";
 
 export type { BuiltinIntegrationId, IntegrationSectionId, IntegrationTarget };
@@ -132,16 +133,37 @@ function SectionFieldGroups({
   fields,
   title,
   footer,
+  embedded = false,
   fieldProps,
 }: {
   fields: ExtensionField[];
   title?: string;
   footer?: string;
+  embedded?: boolean;
   fieldProps: Omit<FieldProps, "field" | "path">;
 }) {
   if (!fields.length) return null;
   const flat = fields.filter((f) => f.type !== "object");
   const groups = fields.filter((f) => f.type === "object");
+  if (embedded) {
+    return (
+      <div className="divide-y divide-line">
+        {flat.map((f) => (
+          <FieldRow key={f.name} {...fieldProps} field={f} path={[f.name]} />
+        ))}
+        {groups.map((g) => (
+          <div key={g.name} className="divide-y divide-line">
+            <div className="px-4 pt-2.5 pb-1 text-label font-medium text-ink-3">{fieldLabel(g)}</div>
+            {(g.fields ?? []).map((f) => (
+              <FieldRow key={f.name} {...fieldProps} field={f} path={[g.name, f.name]} />
+            ))}
+            {g.description && <SettingsHint>{g.description}</SettingsHint>}
+          </div>
+        ))}
+        {footer && <SettingsHint>{footer}</SettingsHint>}
+      </div>
+    );
+  }
   return (
     <>
       {flat.length > 0 && (
@@ -320,8 +342,11 @@ function FeishuBotCapabilityDetail({
     </>
   ) : undefined;
 
+  const serviceReadOnly = Boolean(serviceConnection && !botEditable);
+  const hasConnectionContent = Boolean(connectorError || botEditable || larkcli);
+
   const slots: IntegrationDetailSlots = {
-    connection: (!projection || serviceConnection || connectorId) ? (
+    connection: hasConnectionContent ? (
       <>
         {connectorError && (
           <ConnectorReadError error={connectorError} onRetry={() => void loadLarkcli({ fresh: true })} loading={connectorLoading} />
@@ -335,18 +360,16 @@ function FeishuBotCapabilityDetail({
             onOpenConnector={(id) => onOpenConnector?.(id, manager)}
           />
         ) : (
-          <>
-            {serviceConnection && <Group><SettingsHint>{t("settings-integrations.projection_read_only")}</SettingsHint></Group>}
-            {larkcli && (
-              <ConnectorConnectionBlock
-                manager={manager}
-                connector={larkcli}
-                reload={() => loadLarkcli({ fresh: true })}
-                loading={connectorLoading}
-                readOnly={!projectedSections(projection, "connection", "connector").some(editableSection)}
-              />
-            )}
-          </>
+          larkcli && (
+            <ConnectorConnectionBlock
+              manager={manager}
+              connector={larkcli}
+              reload={() => loadLarkcli({ fresh: true })}
+              loading={connectorLoading}
+              hideStatusHeader={!connectorError}
+              readOnly={!projectedSections(projection, "connection", "connector").some(editableSection)}
+            />
+          )
         )}
       </>
     ) : undefined,
@@ -397,6 +420,7 @@ function FeishuBotCapabilityDetail({
       status={status}
       headerLoading={(channelCtl.loading || feishuCtl.loading) && !channelCtl.detail && !feishuCtl.status}
       headerBody={description ? <p className="text-meta leading-relaxed text-ink-2">{description}</p> : undefined}
+      readOnlyNotice={serviceReadOnly ? `${t("settings-integrations.projection_read_only")} · ${t("settings-integrations.read_only_admin_hint")}` : undefined}
       projection={projection}
       slots={slots}
     />
@@ -475,8 +499,10 @@ function BuiltinCapabilityDetail({
     (connector?.capabilities?.includes("history") ?? false);
   const showInboxSection = (!projection || projectedSections(projection, "inbox_and_sync").length > 0) &&
     (showKnowledgeScope || (!!connector && connectorHasInbox(connector)) || !!subscriptions);
-  const showConnection = (service && (!projection || serviceConnection) && (isMail || isLarkGateway)) ||
-    connectorId || isGitHub || hasBinding(channelCtl.detail);
+  const serviceReadOnly = Boolean(serviceConnection && !editService);
+  const showConnection = (service && editService && (!projection || serviceConnection) && (isMail || isLarkGateway)) ||
+    Boolean(connectorId) || isGitHub || hasBinding(channelCtl.detail);
+  const soleConnectorBlock = Boolean(connectorId && !isMail && !isLarkGateway && !isGitHub && !hasBinding(channelCtl.detail));
   const sourceChannel = channelCtl.detail?.installed && channelCtl.detail.kind !== "app" ? channelId : null;
   const externalSources = projection
     ? projectedSections(projection, "external_sources").filter(editableSection).map(({ ref }) => ref.id)
@@ -490,6 +516,7 @@ function BuiltinCapabilityDetail({
       <span className="truncate">
         {connectorState(connector)}
         {connector.account ? ` · ${connector.account}` : ""}
+        {connector.last_sync ? ` · ${ago(connector.last_sync)}` : ""}
       </span>
       <LastChannelEvent detail={channelCtl.detail} />
     </>
@@ -510,7 +537,6 @@ function BuiltinCapabilityDetail({
       <>
         {isMail && editService && <Mail hideInboxSwitch manager={manager} reloadKey={reloadKey} onHasAccounts={setMailHasAccounts} />}
         {isLarkGateway && editService && <Feishu reloadKey={reloadKey} manager={manager} />}
-        {serviceConnection && !editService && <Group><SettingsHint>{t("settings-integrations.projection_read_only")}</SettingsHint></Group>}
         {connectorId && (
           <>
             {connectorError && (
@@ -522,6 +548,7 @@ function BuiltinCapabilityDetail({
                 connector={connector}
                 reload={() => loadConnector({ fresh: true })}
                 loading={connectorLoading}
+                hideStatusHeader={soleConnectorBlock && !connectorError}
                 readOnly={!editConnector}
               />
             )}
@@ -575,6 +602,7 @@ function BuiltinCapabilityDetail({
       status={status}
       headerLoading={(connectorLoading || channelCtl.loading) && !connector && !channelCtl.detail}
       headerBody={description ? <p className="text-meta leading-relaxed text-ink-2">{description}</p> : undefined}
+      readOnlyNotice={serviceReadOnly ? `${t("settings-integrations.projection_read_only")} · ${t("settings-integrations.read_only_admin_hint")}` : undefined}
       projection={projection}
       slots={slots}
     />
@@ -633,6 +661,8 @@ function ExtensionCapabilityResource({
   const [dependents, setDependents] = useState<Dependent[] | null>(null);
   const [packOff, setPackOff] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [heroSignInOpen, setHeroSignInOpen] = useState(false);
+  const [detectedUpgrade, setDetectedUpgrade] = useState<ExtensionUpgrade | null>(null);
   const [startSignIn] = useState(() => signInAsked(id));
   useEffect(() => void takeSignIn(id), [id]);
 
@@ -829,41 +859,95 @@ function ExtensionCapabilityResource({
     void loadConnectors({ fresh: true });
   };
 
+  const primarySync = connectors.find((c) => c.last_sync)?.last_sync;
+  const heroStatusParts = [
+    p ? stateLine(p) : loading ? t("settings-extensions.loading") : t("settings-extensions.unavailable"),
+    primarySync ? ago(primarySync) : "",
+    noConfiguration ? t("settings-integrations.no_config_inline") : "",
+  ].filter(Boolean);
+
   const status = projection ? (
-    <ProjectedStatus projection={projection} channel={channelCtl.detail} />
+    <>
+      <ProjectedStatus projection={projection} channel={channelCtl.detail} />
+      {noConfiguration && (
+        <span className="truncate">· {t("settings-integrations.no_config_inline")}</span>
+      )}
+    </>
   ) : (
     <>
       <span aria-hidden className={cx("size-1.5 shrink-0 rounded-full", EXT_DOT[extensionTone(p)])} />
-      <span className="truncate">
-        {p ? stateLine(p) : loading ? t("settings-extensions.loading") : t("settings-extensions.unavailable")}
-      </span>
+      <span className="truncate">{heroStatusParts.join(" · ")}</span>
       <LastChannelEvent detail={channelCtl.detail} />
     </>
   );
 
-  const hasHeaderBody = Boolean(p?.description || (p && runNote(p)) || p?.needs_setup?.length || p?.error || error);
-  const headerBody = hasHeaderBody ? (
+  // L1 Hero top-right master enable switch (promoted out of the bottom L4 lifecycle slot).
+  const heroControl = showLifecycle && p ? (
+    <Switch
+      on={p.enabled ?? true}
+      onChange={(on) => (!on && p.pack_members_follow && p.pack_on?.length ? setPackOff(true) : void toggle(on))}
+      disabled={blocked || !editableLifecycle}
+      label={t("settings-extensions.enable")}
+      title={offline ? t("settings-extensions.manager_offline") : editableLifecycle ? enableFooter(p, memberNames) : undefined}
+    />
+  ) : undefined;
+
+  const hasHeroBody = Boolean(p?.description || (p && runNote(p)));
+  const headerBody = hasHeroBody ? (
     <>
       {p?.description && <p className="text-meta leading-relaxed text-ink-2">{p.description}</p>}
       {p && runNote(p) && <p className="text-submeta text-ink-3">{runNote(p)}</p>}
-      {!!p?.needs_setup?.length && (setupTarget ? (
-        <button
-          type="button"
-          onClick={() => setSecret(setupTarget)}
-          className="touch-hit flex items-center gap-1 text-left text-label text-orange hover:underline"
-          data-extension-needs-setup
-        >
-          {t("settings-extensions.needs_setup", { items: formatList(p.needs_setup, NARROW_LIST) })}
-          <Icon name="chevron" size={10} stroke={2.4} className="shrink-0" style={{ transform: "rotate(-90deg)" }} />
-        </button>
-      ) : (
-        <p className="text-label text-orange" data-extension-needs-setup>
-          {t("settings-extensions.needs_setup", { items: formatList(p.needs_setup, NARROW_LIST) })}
-        </p>
-      ))}
+    </>
+  ) : undefined;
+
+  const showHeroAuthAction = Boolean(p && p.enabled !== false && showAuth && p.auth && needsSignIn(p.auth));
+  const heroHasErrors = Boolean(p?.error || error);
+  const heroNeedsSetup = Boolean(p?.needs_setup?.length);
+  const heroDisabled = Boolean(p && p.enabled === false);
+
+  const heroActionTone: "neutral" | "caution" | "danger" =
+    heroHasErrors ? "danger" : (heroNeedsSetup || showHeroAuthAction) ? "caution" : "neutral";
+
+  const heroActionStrip = (heroHasErrors || heroNeedsSetup || showHeroAuthAction || heroDisabled) ? (
+    <>
       {p?.error && <p className="text-label break-words text-red select-text">{p.error}</p>}
       {error && <p className="text-label break-words text-red select-text">{t("settings-extensions.detail_error", { error })}</p>}
+      {!!p?.needs_setup?.length && (
+        <div className="flex flex-wrap items-center justify-between gap-2" data-extension-needs-setup>
+          <span className="min-w-0 flex-1 text-label text-orange">
+            {t("settings-extensions.needs_setup", { items: formatList(p.needs_setup, NARROW_LIST) })}
+          </span>
+          {setupTarget && (
+            <Button tone="accent" size="sm" icon="key" className="touch-hit" onClick={() => setSecret(setupTarget)}>
+              {setupTarget.title}
+            </Button>
+          )}
+        </div>
+      )}
+      {showHeroAuthAction && p?.auth && (
+        <div className="flex flex-wrap items-center justify-between gap-2" data-extension-hero-auth>
+          <span className="min-w-0 flex-1 text-label text-orange">{authStateText(p.auth)}</span>
+          <Button tone={heroNeedsSetup && setupTarget ? "secondary" : "accent"} size="sm" icon="key" className="touch-hit" onClick={() => setHeroSignInOpen(true)}>
+            {signInLabel(p.auth)}
+          </Button>
+        </div>
+      )}
+      {heroDisabled && p && (
+        <p className="text-label leading-relaxed text-ink-2" data-extension-disabled-notice>
+          {p.pack_members_follow && p.pack_off?.length ? enableFooter(p, memberNames) : t("settings-integrations.extension_disabled_notice")}
+        </p>
+      )}
     </>
+  ) : undefined;
+
+  const isBuiltinExtension = p?.source === "builtin";
+  const readOnlyNotice = p && !editable
+    ? t(p.read_only || p.source === "hub.json" ? "settings-extensions.read_only" : "settings-extensions.externally_managed")
+    : undefined;
+  const readOnlyAction = p && !editable && (p.read_only || p.source === "hub.json") ? (
+    <Button tone="secondary" size="sm" icon="external" href="/admin/extensions">
+      {t("settings-integrations.open_admin")}
+    </Button>
   ) : undefined;
 
   const banner = (
@@ -879,11 +963,77 @@ function ExtensionCapabilityResource({
     </>
   );
 
+  // Deduplicate redundant group headings when a section holds a single homogeneous card.
+  const connectionBlockCount =
+    (showAuth ? 1 : 0) +
+    connectors.length +
+    (channelId && hasBinding(channelCtl.detail) ? 1 : 0) +
+    (editable && sections.connection.length > 0 ? 1 : 0) +
+    (isGitHub ? 1 : 0);
+  const channelBlockCount = (channelId ? 1 : 0) + (editable && sections.channel.length > 0 ? 1 : 0);
+  const inboxBlockCount =
+    inboxConnectors.length +
+    (showSubscriptions ? 1 : 0) +
+    (editable && sections.inbox.length > 0 ? 1 : 0) +
+    (showKnowledgeScope ? 1 : 0);
+
+  const hasExtensionSettings = Boolean(
+    p && (
+      (uiPages.length > 0 && onPage) ||
+      (editable && sections.general.length > 0) ||
+      (editable && sections.advanced.length > 0) ||
+      (canConfigureSecrets && topSecrets.length > 0)
+    ),
+  );
+
+  // L4 maintenance summaries and alert flags.
+  const sandbox = p?.sandbox;
+  const sandboxDenied = sandbox?.egress?.denied ?? 0;
+  const sandboxBlocked = Boolean(sandbox && (sandboxDenied > 0 || sandbox.egress?.last_denied));
+  const sandboxWarning = Boolean(sandbox && (sandboxBlocked || (sandbox.enabled && !sandbox.active)));
+  const sandboxSummary = sandbox
+    ? sandbox.egress
+      ? `${sandboxState(sandbox)} · ${sandboxBlocked ? t("settings-extensions.sandbox_blocked_count", { count: sandboxDenied || 1 }) : t("settings-integrations.sandbox_no_blocks")}`
+      : sandboxState(sandbox)
+    : undefined;
+
+  const effectiveUpgrade = p?.upgrade ?? detectedUpgrade;
+  const updatesSummary = p ? [
+    p.version ? `v${p.version}` : "",
+    p.auto_upgrade_paused
+      ? t("settings-integrations.updates_paused")
+      : p.auto_upgrade
+        ? t("settings-integrations.updates_auto_on")
+        : automatic
+          ? t("settings-integrations.updates_auto_off")
+          : "",
+  ].filter(Boolean).join(" · ") : "";
+
+  const aboutSummary = p ? [
+    p.version ? `v${p.version}` : "",
+    isBuiltinExtension ? t("settings-integrations.builtin_badge") : "",
+    p.permissions?.length ? t("settings-integrations.permissions_count", { count: p.permissions.length }) : "",
+  ].filter(Boolean).join(" · ") : "";
+
+  const showDangerZone = Boolean(
+    showLifecycle && p && !isBuiltinExtension && (
+      uninstallable || (allowLifecycle && p.source === "installed" && !p.attached && !p.read_only && !!marketOf(p.origin))
+    ),
+  );
+
   const slots: IntegrationDetailSlots = p ? {
     connection: hasConnectionSection ? (
       <>
         {showAuth && p.auth && (
-          <AuthGroup id={p.id} client={binding.client} auth={p.auth} enabled={p.enabled ?? true} start={startSignIn} onChange={authChanged} />
+          <AuthGroup
+            id={p.id}
+            client={binding.client}
+            auth={p.auth}
+            enabled={p.enabled ?? true}
+            start={startSignIn}
+            onChange={authChanged}
+            hideHeader={connectionBlockCount === 1}
+          />
         )}
         {connectorError && (
           <ConnectorReadError error={connectorError} onRetry={() => void loadConnectors({ fresh: true })} loading={connectorsLoading} />
@@ -895,6 +1045,7 @@ function ExtensionCapabilityResource({
             connector={c}
             reload={() => loadConnectors({ fresh: true })}
             loading={connectorsLoading}
+            hideStatusHeader={connectionBlockCount === 1 && !connectorError}
             authManagedByHost={showAuth}
             readOnly={!!projection && !projectedConnections.some((section) => section.ref.id === c.id && editableSection(section))}
           />
@@ -903,7 +1054,7 @@ function ExtensionCapabilityResource({
         {editable && sections.connection.length > 0 && (
           <SectionFieldGroups
             fields={sections.connection}
-            title={t("settings-integrations.connection_fields_title")}
+            title={connectionBlockCount > 1 ? t("settings-integrations.connection_fields_title") : undefined}
             footer={saveFooter(sections.connection)}
             fieldProps={sharedFieldProps}
           />
@@ -914,14 +1065,14 @@ function ExtensionCapabilityResource({
 
     channel: hasChannelSection ? (
       <>
-        {onOpenChannel && channelIds.length > 1 && channelIds.filter((id) => id !== channelId).map((id) => (
-          <ChannelLink key={id} id={id} manager={binding.client.managerId} onOpen={() => onOpenChannel(id, binding.client.managerId)} />
+        {onOpenChannel && channelIds.length > 1 && channelIds.filter((cid) => cid !== channelId).map((cid) => (
+          <ChannelLink key={cid} id={cid} manager={binding.client.managerId} onOpen={() => onOpenChannel(cid, binding.client.managerId)} />
         ))}
         {channelId && <ChannelDeliveryBlock key={channelCtl.resourceKey} ctl={channelCtl} target={target} onSettings={onSettings} />}
         {editable && sections.channel.length > 0 && (
           <SectionFieldGroups
             fields={sections.channel}
-            title={t("settings-integrations.channel_fields_title")}
+            title={channelBlockCount > 1 ? t("settings-integrations.channel_fields_title") : undefined}
             footer={saveFooter(sections.channel)}
             fieldProps={sharedFieldProps}
           />
@@ -950,7 +1101,7 @@ function ExtensionCapabilityResource({
         {editable && sections.inbox.length > 0 && (
           <SectionFieldGroups
             fields={sections.inbox}
-            title={t("settings-integrations.inbox_fields_title")}
+            title={inboxBlockCount > 1 ? t("settings-integrations.inbox_fields_title") : undefined}
             footer={saveFooter(sections.inbox)}
             fieldProps={sharedFieldProps}
           />
@@ -960,21 +1111,21 @@ function ExtensionCapabilityResource({
     ) : undefined,
 
     externalSources: externalSources.length > 0 ? (
-      <ConnectorExternalSourceSettings ids={externalSources} manager={manager} />
+      <ConnectorExternalSourceSettings
+        ids={externalSources}
+        manager={manager}
+        copy={{
+          channelDefaultsTitle: t("settings-extensions.source_defaults_title"),
+          channelHint: t("settings-extensions.source_defaults_hint"),
+          flowsTitle: t("settings-extensions.source_flows_title"),
+          flowsHint: t("settings-extensions.source_flows_hint"),
+          hideEmptyFlows: true,
+        }}
+      />
     ) : undefined,
 
-    extensionSettings: (
+    extensionSettings: hasExtensionSettings ? (
       <>
-        {!editable && (
-          <Group>
-            <Row label={t(p.read_only || p.source === "hub.json" ? "settings-extensions.read_only" : "settings-extensions.externally_managed")} wrapHint />
-          </Group>
-        )}
-        {noConfiguration && (
-          <Group>
-            <Row label={t("settings-extensions.no_configuration")} />
-          </Group>
-        )}
         {uiPages.length > 0 && onPage && (
           <Group title={t("settings-extensions.pages_title")} footer={t("settings-extensions.pages_footer")}>
             {uiPages.map((u) => (
@@ -994,25 +1145,32 @@ function ExtensionCapabilityResource({
         {editable && sections.general.length > 0 && (
           <SectionFieldGroups
             fields={sections.general}
-            title={t("settings-extensions.fields_title")}
+            title={uiPages.length > 0 ? t("settings-extensions.fields_title") : undefined}
             footer={saveFooter(sections.general)}
             fieldProps={sharedFieldProps}
           />
         )}
         {editable && sections.advanced.length > 0 && (
-          <div className="mb-6" data-integration-advanced>
-            <Disclosure
-              title={t("settings-integrations.advanced_title")}
-              badge={t("settings-integrations.advanced_count", { count: sections.advanced.length })}
-              open={advancedOpen}
-              onToggle={() => setAdvancedOpen((v) => !v)}
-            >
-              <SectionFieldGroups
-                fields={sections.advanced}
-                footer={saveFooter(sections.advanced)}
-                fieldProps={sharedFieldProps}
-              />
-            </Disclosure>
+          <div data-integration-advanced>
+            <Group>
+              <DisclosureRow
+                icon="sliders"
+                anchor="advanced"
+                title={t("settings-integrations.advanced_title")}
+                summary={t("settings-integrations.advanced_count", { count: sections.advanced.length })}
+                open={advancedOpen}
+                onToggle={setAdvancedOpen}
+                tone={advancedError ? "danger" : "default"}
+                lazy
+              >
+                <SectionFieldGroups
+                  fields={sections.advanced}
+                  footer={saveFooter(sections.advanced)}
+                  embedded
+                  fieldProps={sharedFieldProps}
+                />
+              </DisclosureRow>
+            </Group>
           </div>
         )}
         {canConfigureSecrets && topSecrets.length > 0 && (
@@ -1035,114 +1193,196 @@ function ExtensionCapabilityResource({
           </Group>
         )}
       </>
-    ),
+    ) : undefined,
 
     informationAccess: showInfoAccess ? (
       <ExtensionInfoAccess
         client={binding.client}
         extension={id}
         editable={editable && !offline && (!infoAccess || editableSection(infoAccess))}
+        disclosure
       />
     ) : undefined,
 
     lifecycle: showLifecycle ? (
       <>
-        <Group footer={offline ? t("settings-extensions.manager_offline") : editableLifecycle ? enableFooter(p, memberNames) : t(p.read_only ? "settings-extensions.read_only" : "settings-extensions.externally_managed")}>
-          <Row label={t("settings-extensions.enable")}>
-            <Switch
-              on={p.enabled ?? true}
-              onChange={(on) => (!on && p.pack_members_follow && p.pack_on?.length ? setPackOff(true) : void toggle(on))}
-              disabled={blocked || !editableLifecycle}
-              label={t("settings-extensions.enable")}
+        {sandbox && (
+          <DisclosureRow
+            icon={sandbox.enabled ? "lock" : "unlock"}
+            anchor="sandbox"
+            title={t("settings-extensions.sandbox_title")}
+            summary={sandboxSummary}
+            badge={sandboxBlocked ? (
+              <Pill tone="orange">{t("settings-extensions.sandbox_blocked_count", { count: sandboxDenied || 1 })}</Pill>
+            ) : undefined}
+            tone={sandboxWarning ? "caution" : sandbox.active ? "positive" : "default"}
+            autoOpen={sandboxWarning}
+          >
+            <SandboxGroup s={sandbox} id={p.id} name={p.name} assistantId={binding.client.managerId} embedded />
+          </DisclosureRow>
+        )}
+
+        {!isBuiltinExtension && (
+          <DisclosureRow
+            icon="download"
+            anchor="updates"
+            title={t("settings-extensions.upgrade_title")}
+            summary={updatesSummary || undefined}
+            badge={effectiveUpgrade ? (
+              <Pill tone={effectiveUpgrade.state === "needs_permission" ? "orange" : "green"}>
+                {t("settings-integrations.updates_available_badge", { version: effectiveUpgrade.to })}
+              </Pill>
+            ) : undefined}
+            tone={effectiveUpgrade ? (effectiveUpgrade.state === "needs_permission" ? "caution" : "positive") : "default"}
+            autoOpen={Boolean(effectiveUpgrade)}
+          >
+            <ExtensionUpdatesGroup
+              d={p}
+              manager={manager}
+              busy={blocked}
+              market={market}
+              canCheck={marketManaged && !offline && !marketRemoved}
+              automatic={automatic}
+              reason={noUpdates}
+              onToggle={(on) => void toggleAutoUpgrade(on)}
+              onUpgrade={(m, extId) => onUpgrade?.(m, extId, manager)}
+              onChecked={reload}
+              embedded
+              onUpgradeDetected={setDetectedUpgrade}
             />
-          </Row>
-        </Group>
-
-        <ExtensionUpdatesGroup
-          d={p}
-          manager={manager}
-          busy={blocked}
-          market={market}
-          canCheck={marketManaged && !offline && !marketRemoved}
-          automatic={automatic}
-          reason={noUpdates}
-          onToggle={(on) => void toggleAutoUpgrade(on)}
-          onUpgrade={(m, extId) => onUpgrade?.(m, extId, manager)}
-          onChecked={reload}
-        />
-
-        <ExtensionInformationGroup d={p} />
-
-        <SecretProviderGroups
-          extension={id}
-          users={p.secret_users}
-          rules={p.handoff_rules}
-          editable={editableLifecycle}
-          mutate={mutate}
-        />
-        {!!p.depends?.length && (
-          <Group title={t("settings-extensions.depends_title")} footer={t("settings-extensions.depends_footer")}>
-            {p.depends.map((d) => (
-              <Row key={d.id} label={d.name || d.id} hint={d.version}>
-                <span className={cx(d.state !== "ok" && "text-orange")}>{dependencyText(d)}</span>
-              </Row>
-            ))}
-          </Group>
+          </DisclosureRow>
         )}
-        {!!p.extension_pack?.length && (
-          <div data-pack-members>
-            <Group title={t("settings-extensions.pack_title")} footer={t("settings-extensions.pack_footer")}>
-              {p.extension_pack.map((m) => <PackMemberRow key={m.id} member={m} name={memberNames[m.id]} mono />)}
-            </Group>
-          </div>
-        )}
+
         {!!p.contributions?.length && (
-          <Group title={t("settings-extensions.contributions_title")} footer={t("settings-extensions.contributions_footer")}>
-            {p.contributions.map((c) => (
-              <Row
-                key={`${c.point}/${c.id}`}
-                label={c.title || c.id}
-                hint={`${pointText(c.point)} · ${c.id}${c.via === "connector" ? t("settings-extensions.via_connector") : c.via === "config" ? t("settings-extensions.via_config") : ""}`}
-              >
-                <Switch
+          <DisclosureRow
+            icon="sliders"
+            anchor="contributions"
+            title={t("settings-extensions.contributions_title")}
+            summary={t("settings-integrations.contributions_summary", {
+              on: p.contributions.filter((c) => c.enabled).length,
+              count: p.contributions.length,
+            })}
+          >
+            <div className="divide-y divide-line">
+              {p.contributions.map((c) => (
+                <Row
+                  key={`${c.point}/${c.id}`}
                   label={c.title || c.id}
-                  on={c.enabled}
-                  disabled={!editableLifecycle || toggling || offline || !c.can_disable}
-                  onChange={(on) => void toggleContribution(c, on)}
-                />
-              </Row>
-            ))}
-          </Group>
-        )}
-        {!p.contributions?.length && p.contributes && Object.keys(p.contributes).length > 0 && (
-          <Group title={t("settings-extensions.provides_title")}>
-            {Object.keys(p.contributes).sort().map((point) => (
-              <Row key={point} label={pointText(point)} mono>
-                <span className="truncate">{formatList(p.contributes?.[point] ?? [], NARROW_LIST)}</span>
-              </Row>
-            ))}
-          </Group>
-        )}
-        {p.sandbox && <SandboxGroup s={p.sandbox} id={p.id} name={p.name} assistantId={binding.client.managerId} />}
-        {!!p.permissions?.length && (
-          <Group title={t("settings-extensions.permissions_title")} footer={t("settings-extensions.permissions_footer")}>
-            {p.permissions.map((perm) => (
-              <div key={perm.key} className="px-4 py-2.5">
-                <div className="text-meta text-ink">{perm.title}</div>
-                {perm.detail && <div className="mt-0.5 text-submeta leading-snug text-ink-3">{perm.detail}</div>}
-              </div>
-            ))}
-          </Group>
+                  hint={`${pointText(c.point)} · ${c.id}${c.via === "connector" ? t("settings-extensions.via_connector") : c.via === "config" ? t("settings-extensions.via_config") : ""}`}
+                >
+                  <Switch
+                    label={c.title || c.id}
+                    on={c.enabled}
+                    disabled={!editableLifecycle || toggling || offline || !c.can_disable}
+                    onChange={(on) => void toggleContribution(c, on)}
+                  />
+                </Row>
+              ))}
+              <SettingsHint>{t("settings-extensions.contributions_footer")}</SettingsHint>
+            </div>
+          </DisclosureRow>
         )}
 
-        <Group title={t("settings-extensions.danger_title")} footer={uninstallable && !offline ? t("settings-extensions.market_installed_footer") : noUninstall}>
-          <Row label={t("settings-extensions.uninstall")}>
-            <Button tone="danger" icon="trash" className="touch-hit" disabled={blocked || !uninstallable} onClick={() => setRemoving(true)}>
-              {t("settings-extensions.uninstall")}
-            </Button>
-          </Row>
-        </Group>
+        {!!p.depends?.length && (() => {
+          const badDeps = p.depends.filter((d) => d.state !== "ok").length;
+          return (
+            <DisclosureRow
+              icon="link"
+              anchor="depends"
+              title={t("settings-extensions.depends_title")}
+              summary={badDeps
+                ? t("settings-integrations.depends_summary_issue", { count: badDeps })
+                : t("settings-integrations.depends_summary_ok", { count: p.depends.length })}
+              tone={badDeps ? "caution" : "default"}
+              autoOpen={badDeps > 0}
+            >
+              <div className="divide-y divide-line">
+                {p.depends.map((d) => (
+                  <Row key={d.id} label={d.name || d.id} hint={d.version}>
+                    <span className={cx(d.state !== "ok" && "text-orange")}>{dependencyText(d)}</span>
+                  </Row>
+                ))}
+                <SettingsHint>{t("settings-extensions.depends_footer")}</SettingsHint>
+              </div>
+            </DisclosureRow>
+          );
+        })()}
+
+        {!!p.extension_pack?.length && (
+          <DisclosureRow
+            icon="layers"
+            anchor="pack"
+            title={t("settings-extensions.pack_title")}
+            summary={t("settings-integrations.count", { count: p.extension_pack.length })}
+          >
+            <div data-pack-members className="divide-y divide-line">
+              {p.extension_pack.map((m) => <PackMemberRow key={m.id} member={m} name={memberNames[m.id]} mono />)}
+              <SettingsHint>{t("settings-extensions.pack_footer")}</SettingsHint>
+            </div>
+          </DisclosureRow>
+        )}
+
+        {(!!p.secret_users?.length || !!p.handoff_rules?.length) && (
+          <DisclosureRow
+            icon="key"
+            anchor="secret-provider"
+            title={t("settings-extensions.users_title")}
+            summary={t("settings-integrations.count", { count: (p.secret_users?.length ?? 0) + (p.handoff_rules?.length ?? 0) })}
+          >
+            <SecretProviderGroups
+              extension={id}
+              users={p.secret_users}
+              rules={p.handoff_rules}
+              editable={editableLifecycle}
+              mutate={mutate}
+              embedded
+            />
+          </DisclosureRow>
+        )}
+
+        <DisclosureRow
+          icon="info"
+          anchor="about"
+          title={t("settings-integrations.about_and_permissions")}
+          summary={aboutSummary || undefined}
+        >
+          <div className="divide-y divide-line">
+            <ExtensionInformationGroup d={p} embedded builtinUpdateNote={isBuiltinExtension} />
+            {!p.contributions?.length && p.contributes && Object.keys(p.contributes).length > 0 && (
+              <div className="divide-y divide-line">
+                <div className="px-4 pt-2.5 pb-1 text-label font-medium text-ink-3">{t("settings-extensions.provides_title")}</div>
+                {Object.keys(p.contributes).sort().map((point) => (
+                  <Row key={point} label={pointText(point)} mono>
+                    <span className="truncate">{formatList(p.contributes?.[point] ?? [], NARROW_LIST)}</span>
+                  </Row>
+                ))}
+              </div>
+            )}
+            {!!p.permissions?.length && (
+              <div className="divide-y divide-line">
+                <div className="px-4 pt-2.5 pb-1 text-label font-medium text-ink-3">{t("settings-extensions.permissions_title")}</div>
+                {p.permissions.map((perm) => (
+                  <div key={perm.key} className="px-4 py-2.5">
+                    <div className="text-meta text-ink">{permissionTitle(perm)}</div>
+                    {permissionDetail(perm) && <div className="mt-0.5 text-submeta leading-snug text-ink-3">{permissionDetail(perm)}</div>}
+                  </div>
+                ))}
+                <SettingsHint>{t("settings-extensions.permissions_footer")}</SettingsHint>
+              </div>
+            )}
+          </div>
+        </DisclosureRow>
       </>
+    ) : undefined,
+
+    danger: showDangerZone ? (
+      <DangerZone footer={uninstallable && !offline ? t("settings-extensions.market_installed_footer") : noUninstall}>
+        <Row label={t("settings-extensions.uninstall")}>
+          <Button tone="danger" icon="trash" className="touch-hit" disabled={blocked || !uninstallable} onClick={() => setRemoving(true)}>
+            {t("settings-extensions.uninstall")}
+          </Button>
+        </Row>
+      </DangerZone>
     ) : undefined,
   } : {};
 
@@ -1160,6 +1400,15 @@ function ExtensionCapabilityResource({
 
   const dialogs = (
     <>
+      {heroSignInOpen && p?.auth && (
+        <SignInDialog
+          id={p.id}
+          client={binding.client}
+          title={p.auth.title}
+          onClose={() => setHeroSignInOpen(false)}
+          onDone={() => authChanged()}
+        />
+      )}
       {removing && p && (!projection || uninstallable) && (
         <UninstallDialog
           id={p.id}
@@ -1237,10 +1486,15 @@ function ExtensionCapabilityResource({
         />
       }
       title={name}
-      badge={originBadgeLabel(projection?.detail.item.origin, "extension", { builtinExtension: p?.source === "builtin" })}
+      badge={originBadgeLabel(projection?.detail.item.origin, "extension", { builtinExtension: isBuiltinExtension })}
       status={status}
       headerLoading={loading && !p}
       headerBody={headerBody}
+      heroControl={heroControl}
+      heroActionStrip={heroActionStrip}
+      heroActionTone={heroActionTone}
+      readOnlyNotice={readOnlyNotice}
+      readOnlyAction={readOnlyAction}
       projection={projection}
       banner={banner}
       slots={slots}

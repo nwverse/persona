@@ -1,6 +1,8 @@
-// Localized shortcut names and validation messages for the lazy palette, help and settings surfaces. The eager
-// dispatcher in shortcuts.ts keeps only ids, chords and flags, so these words load when one of those surfaces opens.
+// Localized shortcut names and validation messages for the lazy help and settings surfaces; the palette's command names
+// and scope headings are lib/shortcut-labels.ts, re-exported here. The eager dispatcher in shortcuts.ts keeps only ids,
+// chords and flags, so these words load when one of those surfaces opens.
 import { t } from "../i18n";
+import { commandLabel, SHORTCUTS } from "./shortcut-labels";
 import {
   chordText,
   conflictOf,
@@ -11,27 +13,14 @@ import {
   modName,
   parseChord,
   reservedWhy,
-  SHORTCUTS as STRUCTURAL_SHORTCUTS,
   type Bindings,
   type Check,
   type Chord,
   type LabeledLocalShortcut,
-  type LabeledShortcutDef,
   type Platform,
-  type ShortcutScope,
 } from "./shortcuts";
 
-function commandLabel(id: string): string {
-  return id === "terminal-mode" ? t("terminal-full.cmd_terminal_mode") : t(`lib-shortcuts.cmd_${id.replaceAll("-", "_")}`);
-}
-
-export const SCOPE_LABEL: Record<ShortcutScope, string> = {
-  global: t("lib-shortcuts.scope_global"),
-  session: t("lib-shortcuts.scope_session"),
-  sidebar: t("lib-shortcuts.scope_sidebar"),
-};
-
-export const SHORTCUTS: readonly LabeledShortcutDef[] = STRUCTURAL_SHORTCUTS.map((def) => ({ ...def, label: commandLabel(def.id) }));
+export { SCOPE_LABEL, SHORTCUTS } from "./shortcut-labels";
 export const shortcutDef = (id: string) => SHORTCUTS.find((s) => s.id === id);
 
 export const LOCAL_SHORTCUTS: readonly LabeledLocalShortcut[] = STRUCTURAL_LOCAL_SHORTCUTS.map((shortcut) => ({

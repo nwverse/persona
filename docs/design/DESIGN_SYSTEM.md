@@ -5035,6 +5035,26 @@ same-assistant **Data flow** row when the split-pane view switcher is not visibl
 An extension with several channels uses the existing channel links in **Chat & delivery**. Opening a linked channel
 keeps the extension row selected and gives that channel its own address.
 
+The detail view organizes each integration across four attention levels using lazy shared primitives in
+`web/src/views/settings/integrations/primitives.tsx` (`IntegrationHero`, `SectionHeading`, `DisclosureRow`,
+`DangerZone`, `CrossAssistantBanner`, and `ReadOnlyBanner`), built exclusively from existing semantic tokens with zero
+first-screen bundle growth:
+
+- **L1 Hero**: `IntegrationHero` combines identity, origin pill, live single-line status (folding "No setup needed"
+  inline for zero-configuration extensions so empty configuration cards are omitted), the primary top-right enable
+  switch, and a conditional action strip for errors, missing setup secrets, sign-in, or a calm disabled notice.
+- **Context & read-only strips**: `CrossAssistantBanner` sits directly above L1 when viewing another assistant's
+  integration (preserving the explicit switch action); `ReadOnlyBanner` explains read-only or externally managed
+  integrations once directly below L1 instead of repeating empty read-only cards in individual slots.
+- **L2–L3 Sections**: `SectionHeading` (`text-sm font-medium text-ink-2`) separates top-level capability sections from
+  nested card subtitles (`text-[12px] text-ink-3`), omitting redundant child headings when a section holds one card.
+- **L4 Maintenance & Danger**: `DisclosureRow` folds low-frequency maintenance items (Personal information access,
+  Isolation, Updates, Contributions, Dependencies, Pack members, and About & permissions) with live status summaries
+  inside one grouped card, auto-expanding with semantic badges on sandbox blocks, available updates, or revision
+  conflicts. Built-in extensions omit disabled Update and Uninstall controls and note Persona updates inside About &
+  permissions. Destructive uninstall actions live at the bottom inside `DangerZone`. The four legacy Settings pages
+  stay unchanged when `integrations_v2` is turned off.
+
 ## Searchable single-select for long extension enums (web, #17982)
 
 In Web Settings (`web/src/views/settings/Extensions.tsx`, shared by classic Extensions and unified

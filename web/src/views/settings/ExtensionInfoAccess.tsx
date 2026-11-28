@@ -12,12 +12,13 @@ import {
   setScopedExtensionTrust, type ScopedExtensionTrust,
 } from "../../lib/scoped-extension-trust";
 import { INFO_CATEGORIES, type ExtensionTrust } from "../../lib/tracks";
-import { Loading, Switch, toast } from "../../ui/atoms";
+import { Loading, Pill, Switch, toast } from "../../ui/atoms";
 import { categoryLabel } from "../spaces/labels";
 import { Group, Row, RowFailed, SettingsHint } from "./SettingsParts";
+import { DisclosureRow } from "./integrations/primitives";
 import { useScopedAssistant } from "./integrations/useScopedAssistant";
 
-type Props = { client: ScopedAssistantClient; extension: string; editable?: boolean };
+type Props = { client: ScopedAssistantClient; extension: string; editable?: boolean; disclosure?: boolean };
 
 export function ExtensionInfoAccess({ client: owner, ...props }: Props) {
   // Trust has its own resource key so a grant change does not invalidate configuration reads.
@@ -47,7 +48,7 @@ type AccessState =
   | { kind: "failed"; error: unknown }
   | { kind: "confirmed" | "saving"; trust: ScopedExtensionTrust };
 
-function GrantCard({ extension, editable = true, client, scoped }: Props & { scoped: boolean }) {
+function GrantCard({ extension, editable = true, disclosure = false, client, scoped }: Props & { scoped: boolean }) {
   const [state, setState] = useState<AccessState>({ kind: "loading" });
   const [conflicted, setConflicted] = useState(false);
   const latest = useRef(state);
@@ -113,37 +114,80 @@ function GrantCard({ extension, editable = true, client, scoped }: Props & { sco
   const trust = state.kind === "confirmed" || state.kind === "saving" ? state.trust : null;
   const owner = trust?.trust === "owner";
   const disabled = state.kind === "saving" || !editable;
+  const footer = trust ? t(owner ? "settings-extensioninfoaccess.owner_footer" : "settings-extensioninfoaccess.footer") : undefined;
+  const rows = (
+    <>
+      {conflicted && <SettingsHint alert>{t("settings-extensioninfoaccess.conflict_review")}</SettingsHint>}
+      {state.kind === "loading" && <Row label={<Loading />} />}
+      {(state.kind === "failed" || state.kind === "unconfirmed") && (
+        <RowFailed
+          text={state.kind === "failed" ? t("settings-extensioninfoaccess.load_failed", { error: errorText(state.error) }) : t("settings-extensioninfoaccess.unconfirmed")}
+          retry={t("settings-extensions.retry")}
+          onRetry={() => void load()}
+        />
+      )}
+      {trust && <>
+        <Row label={t("settings-extensioninfoaccess.owner")} hint={t("settings-extensioninfoaccess.owner_hint")} wrapHint>
+          <Switch on={owner} disabled={disabled} label={t("settings-extensioninfoaccess.owner")} onChange={(on) => void save({ trust: on ? "owner" : "third_party", categories: trust.categories })} />
+        </Row>
+        {!owner && INFO_CATEGORIES.map((c) => {
+          const on = trust.categories.includes(c);
+          const label = categoryLabel(c);
+          return (
+            <Row key={c} label={label}>
+              <Switch
+                on={on}
+                disabled={disabled}
+                label={t("settings-extensioninfoaccess.category", { name: label })}
+                onChange={(next) => void save({ trust: "third_party", categories: next ? [...trust.categories, c] : trust.categories.filter((x) => x !== c) })}
+              />
+            </Row>
+          );
+        })}
+      </>}
+    </>
+  );
+
+  if (disclosure) {
+    const failed = state.kind === "failed" || state.kind === "unconfirmed";
+    const summary = state.kind === "loading"
+      ? t("settings-extensions.loading")
+      : failed
+        ? t("settings-integrations.status_error")
+        : owner
+          ? t("settings-integrations.info_access_summary_owner")
+          : trust && trust.categories.length > 0
+            ? t("settings-integrations.info_access_summary_count", { count: trust.categories.length })
+            : t("settings-integrations.info_access_summary_none");
+    const badge = conflicted
+      ? <Pill tone="orange">{t("settings-integrations.info_access_conflict_badge")}</Pill>
+      : failed
+        ? <Pill tone="red">{t("settings-integrations.status_error")}</Pill>
+        : undefined;
+    return (
+      <div data-extension-info-access>
+        <DisclosureRow
+          icon="shield"
+          anchor="info-access"
+          title={t("settings-extensioninfoaccess.title")}
+          summary={summary}
+          badge={badge}
+          tone={failed ? "danger" : conflicted ? "caution" : "default"}
+          autoOpen={conflicted || failed}
+        >
+          <div className="divide-y divide-line">
+            {rows}
+            {footer && <SettingsHint>{footer}</SettingsHint>}
+          </div>
+        </DisclosureRow>
+      </div>
+    );
+  }
+
   return (
     <div data-extension-info-access>
-      <Group title={t("settings-extensioninfoaccess.title")} footer={trust ? t(owner ? "settings-extensioninfoaccess.owner_footer" : "settings-extensioninfoaccess.footer") : undefined}>
-        {conflicted && <SettingsHint alert>{t("settings-extensioninfoaccess.conflict_review")}</SettingsHint>}
-        {state.kind === "loading" && <Row label={<Loading />} />}
-        {(state.kind === "failed" || state.kind === "unconfirmed") && (
-          <RowFailed
-            text={state.kind === "failed" ? t("settings-extensioninfoaccess.load_failed", { error: errorText(state.error) }) : t("settings-extensioninfoaccess.unconfirmed")}
-            retry={t("settings-extensions.retry")}
-            onRetry={() => void load()}
-          />
-        )}
-        {trust && <>
-          <Row label={t("settings-extensioninfoaccess.owner")} hint={t("settings-extensioninfoaccess.owner_hint")} wrapHint>
-            <Switch on={owner} disabled={disabled} label={t("settings-extensioninfoaccess.owner")} onChange={(on) => void save({ trust: on ? "owner" : "third_party", categories: trust.categories })} />
-          </Row>
-          {!owner && INFO_CATEGORIES.map((c) => {
-            const on = trust.categories.includes(c);
-            const label = categoryLabel(c);
-            return (
-              <Row key={c} label={label}>
-                <Switch
-                  on={on}
-                  disabled={disabled}
-                  label={t("settings-extensioninfoaccess.category", { name: label })}
-                  onChange={(next) => void save({ trust: "third_party", categories: next ? [...trust.categories, c] : trust.categories.filter((x) => x !== c) })}
-                />
-              </Row>
-            );
-          })}
-        </>}
+      <Group title={t("settings-extensioninfoaccess.title")} footer={footer}>
+        {rows}
       </Group>
     </div>
   );
