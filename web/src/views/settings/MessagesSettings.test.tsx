@@ -14,6 +14,7 @@ import {
   LEGACY_LARK_HOME_KEY,
   LEGACY_MIX_KEY,
   MESSAGES_CODING_MIX_KEY,
+  MESSAGES_DISABLED_SOURCES_KEY,
   MESSAGES_HOME_KEY,
   MESSAGES_MIX_KEY,
   setMessagesHome,
@@ -82,6 +83,23 @@ describe("messages-prefs legacy key migration", () => {
     expect(isMessagingSourceEnabled("community_dm")).toBe(false);
     expect(isMessagingSourceEnabled("work_chat")).toBe(true);
     setMessagingSourceEnabled("community_dm", true);
+    expect(isMessagingSourceEnabled("community_dm")).toBe(true);
+  });
+
+  it("invalidates disabled-sources cache on cross-tab storage removal of messages.disabledSources", () => {
+    setMessagingSourceEnabled("community_dm", false);
+    expect(getDisabledMessagingSources()).toEqual(["community_dm"]);
+    expect(isMessagingSourceEnabled("community_dm")).toBe(false);
+
+    // Simulate another tab re-enabling the last disabled source (which calls removeItem + fires StorageEvent).
+    localStorage.removeItem(MESSAGES_DISABLED_SOURCES_KEY);
+    window.dispatchEvent(new StorageEvent("storage", {
+      key: MESSAGES_DISABLED_SOURCES_KEY,
+      oldValue: JSON.stringify(["community_dm"]),
+      newValue: null,
+    }));
+
+    expect(getDisabledMessagingSources()).toEqual([]);
     expect(isMessagingSourceEnabled("community_dm")).toBe(true);
   });
 });

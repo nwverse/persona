@@ -74,17 +74,20 @@ export function setMessagesCodingMix(on: boolean): void {
   codingListeners.forEach((l) => l());
 }
 
-let cachedDisabledRaw: string | null = null;
-let cachedDisabled: readonly string[] = [];
+const EMPTY_SOURCES: readonly string[] = [];
+const UNSET = Symbol("unset");
+let cachedDisabledRaw: string | null | typeof UNSET = UNSET;
+let cachedDisabled: readonly string[] = EMPTY_SOURCES;
 
 function parseDisabled(raw: string | null): readonly string[] {
-  if (!raw) return [];
+  if (!raw) return EMPTY_SOURCES;
   try {
     const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return [...new Set(parsed.filter((v): v is string => typeof v === "string" && v.length > 0))].sort();
+    if (!Array.isArray(parsed)) return EMPTY_SOURCES;
+    const list = [...new Set(parsed.filter((v): v is string => typeof v === "string" && v.length > 0))].sort();
+    return list.length ? list : EMPTY_SOURCES;
   } catch {
-    return [];
+    return EMPTY_SOURCES;
   }
 }
 
@@ -98,7 +101,7 @@ export function getDisabledMessagingSources(): readonly string[] {
     }
     return cachedDisabled;
   } catch {
-    return [];
+    return EMPTY_SOURCES;
   }
 }
 
@@ -120,7 +123,7 @@ export function setMessagingSourceEnabled(sourceId: string, enabled: boolean): v
     } else {
       localStorage.removeItem(MESSAGES_DISABLED_SOURCES_KEY);
       cachedDisabledRaw = null;
-      cachedDisabled = [];
+      cachedDisabled = EMPTY_SOURCES;
     }
   } catch {
     // storage refused
@@ -133,13 +136,11 @@ if (typeof window !== "undefined") {
     if (e.key === MESSAGES_MIX_KEY || e.key === LEGACY_MIX_KEY || e.key === null) mixListeners.forEach((l) => l());
     if (e.key === MESSAGES_CODING_MIX_KEY || e.key === LEGACY_CODING_MIX_KEY || e.key === null) codingListeners.forEach((l) => l());
     if (e.key === MESSAGES_DISABLED_SOURCES_KEY || e.key === null) {
-      cachedDisabledRaw = null;
+      cachedDisabledRaw = UNSET;
       sourceListeners.forEach((l) => l());
     }
   });
 }
-
-const EMPTY_SOURCES: readonly string[] = [];
 
 export function useMessagesMix(): boolean {
   return useSyncExternalStore(
