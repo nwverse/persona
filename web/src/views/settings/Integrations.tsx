@@ -36,7 +36,6 @@ import { ExtensionLogo } from "../../ui/ExtensionLogo";
 import { Icon } from "../../ui/icons";
 import { Segmented } from "../assistant/parts";
 import { OfflineState, useShownOffline } from "../ManagerParts";
-import { OwnerMark } from "./OwnerMark";
 import { SentSettings } from "./SentSettings";
 import { Group, Row, SettingsHint } from "./SettingsParts";
 import {
@@ -77,8 +76,9 @@ const MarketItem = lazyPage(() => import("./ExtensionMarket").then((m) => m.Mark
 const Markets = lazyPage(() => import("./ExtensionMarket").then((m) => m.Markets));
 const ExtensionUI = lazyPage(() => import("./ExtensionView").then((m) => m.ExtensionUI));
 
-// Lazily load SourcesUI (and its SourcesGraph chunk) only when opening the Data Flow view or a push source detail.
+// Lazily load SourcesUI (for single push-source details) and IntegrationsFlow (dedicated v2 Data Flow view).
 const LazySourcesUI = lazyPage(() => import("../subscriptions/SourcesUI").then((m) => m.SourcesUI));
+const LazyIntegrationsFlow = lazyPage(() => import("./integrations/IntegrationsFlow").then((m) => m.IntegrationsFlow));
 
 export interface IntegrationsProps {
   route: IntegrationsRoute;
@@ -262,33 +262,28 @@ function PushSourceDetailPane({
   );
 }
 
-/** Full-width Data Flow pane for the route's assistant. */
+/** Full-width v2 Data Flow pane for the route's assistant. */
 function SourcesFlowPane({
   onOpenSource,
+  onOpenSent,
   manager,
   reloadKey,
 }: {
   manager?: string;
   reloadKey: number;
   onOpenSource?: (page: string) => void;
+  onOpenSent?: () => void;
 }) {
   return (
-    <>
-      {manager && (
-        <div className="mb-3 flex items-center gap-2">
-          <OwnerMark manager={manager} />
-        </div>
-      )}
-      <Suspense fallback={<Loading />}>
-        <LazySourcesUI
-          key={`${manager ?? ""}:${reloadKey}`}
-          title={t("subscriptions.title_sources")}
-          initialView="graph"
-          onOpenSource={onOpenSource}
-          manager={manager}
-        />
-      </Suspense>
-    </>
+    <Suspense fallback={<Loading />}>
+      <LazyIntegrationsFlow
+        key={manager ?? ""}
+        manager={manager}
+        reloadKey={reloadKey}
+        onOpenSource={onOpenSource}
+        onOpenSent={onOpenSent}
+      />
+    </Suspense>
   );
 }
 
@@ -846,6 +841,7 @@ function IntegrationsForManager({
           manager={managerId}
           reloadKey={sourcesReload}
           onOpenSource={(state) => go({ kind: "source", state })}
+          onOpenSent={() => go({ kind: "sent" })}
         />
       </div>
     );
@@ -1025,9 +1021,11 @@ function IntegrationsForManager({
         </div>
       )}
 
-      <Group anchor="sent">
-        <Row icon="send" label={t("settings-sent.entry_label")} hint={t("settings-sent.hint")} onClick={() => go({ kind: "sent" })} />
-      </Group>
+      {!hasInboxSources && (
+        <Group anchor="sent">
+          <Row icon="send" label={t("settings-sent.entry_label")} hint={t("settings-sent.hint")} onClick={() => go({ kind: "sent" })} />
+        </Group>
+      )}
     </>
   );
 
