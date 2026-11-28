@@ -86,11 +86,12 @@ async function scenario(browser, width, theme) {
       localStorage.setItem("persona.language", "en");
       localStorage.setItem("persona.theme", theme);
     }, theme);
-    // Unrelated read-only panels have no board, linked work or daily bot sync in this fixture.
+    // Unrelated settings use the default fonts and empty board, linked work and bot sync states.
     await context.route("**/*", route => {
       const url = new URL(route.request().url());
       if (url.origin !== base.origin) return route.abort();
       if (route.request().method() === "GET") {
+        if (url.pathname === "/api/v1/settings/web-fonts") return route.fulfill({ json: { sans: { preset: "default" }, mono: { preset: "default" } } });
         if (url.pathname === "/api/v1/bots/feishu/sync") return route.fulfill({ json: { available: false } });
         if (url.pathname === "/api/v1/workspace-board/settings") return route.fulfill({ json: { enabled: false } });
         if (url.pathname === "/api/v1/assistant/external-source-bindings/summary") return route.fulfill({ json: { bindings: [] } });
