@@ -132,8 +132,19 @@ func (s *Store) ExternalSourceSummary(ctx context.Context, provider assistantwir
 
 // The summary orders both sources by the same to-do timestamps. The repository identity filter
 // can use the GIN index before expanding individual links. An empty stored role means delivery.
+// The to-do projection mirrors Todo.closedForGood. The stored cancellation marker and the legacy review state
+// are also the sources for cancelled_at in formatTodo.
 const externalSourceSummaryQuery = `
-	WITH github_filter AS (
+	WITH todo_targets AS NOT MATERIALIZED (
+		SELECT td.id, td.title, td.updated_at,
+			td.done_at IS NOT NULL AND (
+				td.start_error = '' OR td.done_by = 'cancelled' OR
+				(td.done_by = 'review' AND EXISTS (
+					SELECT 1 FROM todo_supervision ts WHERE ts.todo_id = td.id AND ts.state = 'cancelled'
+				))
+			) AS target_done
+		FROM todos td
+	), github_filter AS (
 		SELECT jsonb_strip_nulls(jsonb_build_object('provider', 'github',
 			'instance_url', CASE WHEN $2::text = '' THEN 'https://github.com' ELSE $2 END)) AS identity
 		WHERE $1 IN ('', 'github')
@@ -141,11 +152,11 @@ const externalSourceSummaryQuery = `
 		SELECT DISTINCT ON (t.todo_id, instance, path, kind, number)
 			t.todo_id, repo #>> '{source_snapshot,identity,instance_url}' AS instance,
 			repo #>> '{source_snapshot,identity,path}' AS path, link->>'kind' AS kind, link->>'number' AS number,
-			COALESCE(link->>'role', '') AS role, td.title, td.done_at IS NOT NULL AS done, td.updated_at
+			COALESCE(link->>'role', '') AS role, td.title, td.target_done, td.updated_at
 		FROM github_filter f
 		JOIN todo_repository_sets t ON t.repositories @> jsonb_build_array(
 			jsonb_build_object('source_snapshot', jsonb_build_object('identity', f.identity)))
-		JOIN todos td ON td.id = t.todo_id
+		JOIN todo_targets td ON td.id = t.todo_id
 		CROSS JOIN LATERAL jsonb_array_elements(t.repositories) AS repos(repo)
 		CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(repo->'links') = 'array' THEN repo->'links' ELSE '[]'::jsonb END) AS links(link)
 		WHERE repo #> '{source_snapshot,identity}' @> f.identity
@@ -153,15 +164,15 @@ const externalSourceSummaryQuery = `
 		ORDER BY t.todo_id, instance, path, kind, number, (COALESCE(link->>'role', '') IN ('', 'delivery')) DESC, role
 	), matches AS (
 		SELECT b.external_ref, b.target_kind, b.target_id, b.id AS binding_id,
-			COALESCE(td.title, '') AS target_title, td.done_at IS NOT NULL AS target_done,
+			COALESCE(td.title, '') AS target_title, COALESCE(td.target_done, false) AS target_done,
 			COALESCE(td.updated_at, to_timestamp(0)) AS updated_at,
 			''::text AS instance, ''::text AS path, ''::text AS kind, ''::text AS number, ''::text AS role
 		FROM assistant_external_bindings b
-		LEFT JOIN todos td ON b.target_kind = 'todo' AND td.id = b.target_id
+		LEFT JOIN todo_targets td ON b.target_kind = 'todo' AND td.id = b.target_id
 		WHERE ($1 = '' OR b.external_ref->>'provider' = $1)
 		  AND ($2::text IS NULL OR COALESCE(b.external_ref->>'channel', '') = $2)
 		UNION ALL
-		SELECT NULL, 'todo', todo_id, '', title, done, updated_at,
+		SELECT NULL, 'todo', todo_id, '', title, target_done, updated_at,
 			COALESCE(instance, ''), COALESCE(path, ''), kind, COALESCE(number, ''), role
 		FROM repository_matches
 	)

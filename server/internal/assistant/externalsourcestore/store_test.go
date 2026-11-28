@@ -431,3 +431,84 @@ func TestExternalSourceSummaryFiltersAndOrdersToDos(t *testing.T) {
 		t.Fatalf("lookup: %+v, want matches %+v", got, wantLookup)
 	}
 }
+
+func TestExternalSourceSummaryUsesClosedForGood(t *testing.T) {
+	d := open(t)
+	ctx := t.Context()
+	const instance = "https://git.example.org"
+	const title = "Run the release check"
+	item := ref{
+		Provider: "github", Channel: instance,
+		Container: node{Kind: "repository", ID: "example/web"},
+		Item:      node{Kind: "issue", ID: "23"},
+	}
+	var openMatches, closedMatches []assistantwire.ExternalBindingMatch
+	at := time.Date(2025, time.January, 1, 1, 0, 0, 0, time.UTC)
+	for i, fixture := range []struct {
+		id        assistantwire.ExternalTargetID
+		doneBy    string
+		ledger    string
+		cancelled bool
+	}{
+		{id: "failed_cancelled", doneBy: db.DoneByCancelled, cancelled: true},
+		{id: "failed_legacy_cancelled", doneBy: db.DoneByReview, ledger: "cancelled", cancelled: true},
+		{id: "failed_awaiting_retry"},
+		{id: "failed_with_stale_cancellation", ledger: "cancelled"},
+	} {
+		failedAt := at.Add(-time.Duration(i) * time.Minute)
+		todo := db.TodoRow{ID: string(fixture.id), Title: title, DoneBy: fixture.doneBy,
+			CreatedAt: at.Add(-time.Hour), UpdatedAt: failedAt}
+		if fixture.cancelled {
+			todo.DoneAt = &failedAt
+		}
+		if err := d.CreateTodo(ctx, todo); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.FailTodo(ctx, todo.ID, "The agent did not start", failedAt); err != nil {
+			t.Fatal(err)
+		}
+		if fixture.ledger != "" {
+			if err := d.PutTodoSupervision(ctx, db.TodoSupervisionRow{
+				TodoID: todo.ID, Supervisor: "fixture", State: fixture.ledger, UpdatedAt: failedAt,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		binding := createBinding(t, d.Store, assistantwire.ExternalBindingInput{
+			ExternalRef: item, TargetKind: "todo", TargetID: fixture.id,
+		})
+		if _, _, err := d.ImportTodoRepositoryLinks(ctx, todo.ID, []string{instance + "/example/web/issues/23"}, "explicit"); err != nil {
+			t.Fatal(err)
+		}
+
+		explicit := assistantwire.ExternalBindingMatch{
+			ExternalRef: item, Source: "explicit", BindingID: binding.ID, TargetKind: "todo",
+			TargetID: fixture.id, TargetTitle: title, TargetDone: fixture.cancelled,
+		}
+		projected := explicit
+		projected.Source, projected.BindingID, projected.RepositoryRole = "repository_link", "", "delivery"
+		if fixture.cancelled {
+			closedMatches = append(closedMatches, explicit, projected)
+		} else {
+			openMatches = append(openMatches, explicit, projected)
+		}
+	}
+
+	for _, tc := range []struct {
+		name        string
+		includeDone bool
+		bindings    []assistantwire.ExternalBindingMatch
+		omitted     int
+	}{
+		{"open only", false, openMatches, 4},
+		{"include done", true, append(slices.Clone(openMatches), closedMatches...), 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := d.ExternalSourceSummary(t.Context(), "github", new(assistantwire.ExternalChannelID(instance)), tc.includeDone)
+			if err != nil || !reflect.DeepEqual(got.Bindings, tc.bindings) ||
+				got.TotalCount != len(tc.bindings) || got.OmittedDoneCount != tc.omitted {
+				t.Fatalf("summary: %+v, %v\nwant bindings %+v, total %d, omitted %d", got, err, tc.bindings, len(tc.bindings), tc.omitted)
+			}
+		})
+	}
+}
