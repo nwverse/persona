@@ -51,19 +51,61 @@ var voiceRoutes = []struct {
 var closedToExtensions = []struct{ pattern, why string }{
 	{"GET /api/v1/ws", "the apps' socket: a connection that is not a scoped or read-only device's is served as the owner's (the " +
 		"event log, every manager's sessions, terminals); extensions are told of changes through contributes.events"},
-	{"POST /api/v1/machines/{mid}/files", "a file put anywhere the phone may write"},
-	{"POST /api/v1/machines/{mid}/files/write", "a file written anywhere in the home (a shell's startup file is one)"},
-	{"POST /api/v1/machines/{mid}/files/mkdir", "the Files browser's changes share one handler"},
-	{"POST /api/v1/machines/{mid}/files/rename", "the Files browser's changes share one handler"},
-	{"POST /api/v1/machines/{mid}/files/move", "the Files browser's changes share one handler"},
-	{"POST /api/v1/machines/{mid}/files/trash", "the Files browser's changes share one handler"},
-	{"POST /api/v1/machines/{mid}/files/restore", "the Files browser's changes share one handler"},
-	{"POST /api/v1/machines/{mid}/files/zip", "the Files browser's changes share one handler"},
-	{"POST /api/v1/machines/{mid}/files/copy", "the Files browser's changes share one handler"},
-	{"POST /api/v1/machines/{mid}/files/chmod", "the Files browser's changes share one handler"},
 	{"GET /api/v1/recordings/{id}/live", "a meeting's live lines, questions, photos and highlights; its room is on the session row (origin, origin_ref)"},
 	{"POST /api/v1/recordings/{id}/live", "the phone's live sentences of a meeting"},
 	{"PUT /api/v1/agents/triage", "changing the triage's switches; reading them is agents.read's"},
+}
+
+// closedFamilies are whole families of routes no scope may ever open: every route at prefix or under it, the ones
+// registered now and any added later, whatever its method. A new route there is closed without anyone listing it, so
+// opening one means changing this list, with the reason against it in front of the reader. must are routes of the
+// family that are there today: the family read as empty, or without them, is a scan that no longer sees it.
+var closedFamilies = []struct {
+	prefix, why string
+	must        []string
+}{
+	{"/api/v1/machines/{mid}/files", "the Files browser: listing, reading and changing anything in the home, a shell's startup file among it",
+		[]string{"POST /api/v1/machines/{mid}/files", "POST /api/v1/machines/{mid}/files/write", "POST /api/v1/machines/{mid}/files/mkdir",
+			"POST /api/v1/machines/{mid}/files/upload", "POST /api/v1/machines/{mid}/files/create", "PUT /api/v1/machines/{mid}/files/content",
+			"PATCH /api/v1/machines/{mid}/files/entry", "DELETE /api/v1/machines/{mid}/files/entry", "GET /api/v1/machines/{mid}/files/download",
+			"GET /api/v1/machines/{mid}/files/list"}},
+	{"/api/v1/machines/{mid}/file", "reading any file the phone may read, its bytes and its previews",
+		[]string{"GET /api/v1/machines/{mid}/file", "GET /api/v1/machines/{mid}/file/download"}},
+	{"/api/v1/machines/{mid}/fs", "listing and finding every file under a folder",
+		[]string{"GET /api/v1/machines/{mid}/fs", "GET /api/v1/machines/{mid}/fs/find"}},
+	{"/api/v1/machines/{mid}/dirs", "listing a computer's folders", []string{"GET /api/v1/machines/{mid}/dirs"}},
+	{"/api/v1/machines/{mid}/file-transfer", "the owner's switch for files sent to a computer",
+		[]string{"PUT /api/v1/machines/{mid}/file-transfer/settings"}},
+}
+
+// closedFamily is the family of closedFamilies route is in (by its path, whatever its method), and whether it is in one.
+func closedFamily(route string) (prefix, why string, ok bool) {
+	path := route
+	if _, p, cut := strings.Cut(route, " "); cut {
+		path = p
+	}
+	for _, f := range closedFamilies {
+		if path == f.prefix || strings.HasPrefix(path, f.prefix+"/") {
+			return f.prefix, f.why, true
+		}
+	}
+	return "", "", false
+}
+
+// closedRoutes are the routes closed to extensions among patterns: closedToExtensions' and every one of a closed
+// family, sorted.
+func closedRoutes(patterns []string) []string {
+	var out []string
+	for _, c := range closedToExtensions {
+		out = append(out, c.pattern)
+	}
+	for _, p := range patterns {
+		if _, _, ok := closedFamily(p); ok {
+			out = append(out, p)
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
 }
 
 // Each route the voice program calls is registered and needs one of its five scopes, nothing else; the five are all
@@ -93,7 +135,8 @@ func TestVoiceRoutesNeedOnlyTheVoiceScopes(t *testing.T) {
 	}
 }
 
-// No scope opens the apps' socket, a computer's file changes, a meeting's live route or the triage's PUT.
+// No scope opens the apps' socket, a meeting's live route, the triage's PUT or any route of a closed family (a
+// computer's files and folders): the routes registered now, whichever the scope table names, and any added later.
 func TestRoutesClosedToExtensionTokens(t *testing.T) {
 	patterns := routePatterns(t)
 	for _, c := range closedToExtensions {
@@ -103,6 +146,38 @@ func TestRoutesClosedToExtensionTokens(t *testing.T) {
 		if scope, ok := extwire.RouteScopes[c.pattern]; ok {
 			t.Errorf("%s is opened by %s; it stays for full credentials only: %s", c.pattern, scope, c.why)
 		}
+	}
+	// What is registered: every route of a family, found by its path.
+	found := map[string][]string{}
+	for _, p := range patterns {
+		prefix, why, ok := closedFamily(p)
+		if !ok {
+			continue
+		}
+		found[prefix] = append(found[prefix], p)
+		if scope, opened := extwire.RouteScopes[p]; opened {
+			t.Errorf("%s is opened by %s; every route under %s stays for full credentials only: %s", p, scope, prefix, why)
+		}
+	}
+	for _, f := range closedFamilies {
+		if len(found[f.prefix]) == 0 {
+			t.Errorf("no route is registered under %s: the scan no longer sees the family (or take it off closedFamilies)", f.prefix)
+		}
+		for _, m := range f.must {
+			if !slices.Contains(found[f.prefix], m) {
+				t.Errorf("%s is not found under %s: the scan no longer sees it (or take it off closedFamilies)", m, f.prefix)
+			}
+		}
+	}
+	// What the scope table names, registered or not: a scope given to a route of a family before the route is there.
+	for route, scope := range extwire.RouteScopes {
+		if prefix, why, ok := closedFamily(route); ok {
+			t.Errorf("%s is opened by %s; every route under %s stays for full credentials only: %s", route, scope, prefix, why)
+		}
+	}
+	// The Files browser's family as it is today: a route added to it is closed by the scan, not by this number.
+	if n := len(found["/api/v1/machines/{mid}/files"]); n < 21 {
+		t.Errorf("%d routes found under /api/v1/machines/{mid}/files, 21 when this was written: the scan lost some: %v", n, found["/api/v1/machines/{mid}/files"])
 	}
 }
 
@@ -177,14 +252,30 @@ func TestVoiceProgramOnAnExtensionsToken(t *testing.T) {
 		}
 	})
 	t.Run("the closed routes refuse it", func(t *testing.T) {
-		for _, c := range []struct{ method, path, body string }{
-			{"GET", "/api/v1/ws", ""},
-			{"POST", "/api/v1/machines/mb/files/mkdir", `{"dir":"~","name":"PersonaCalls"}`},
-			{"POST", "/api/v1/machines/mb/files/write", `{"path":"~/PersonaCalls/call.md","text":"x","create":true}`},
-			{"GET", "/api/v1/recordings/" + room + "/live?parts=room", ""},
-			{"PUT", "/api/v1/agents/triage", `{"enabled":false}`},
-			{"GET", "/api/v1/channels", ""}, // no scope opens it: the program names the built-in channels itself
-		} {
+		// Every closed route as the hub registers it (the families' whole, closedRoutes), a request of each, and the
+		// channel list, which no scope opens either (the program names the built-in channels itself).
+		type request struct{ method, path, body string }
+		reqs := []request{{"GET", "/api/v1/channels", ""}}
+		closed := closedRoutes(routePatterns(t))
+		for _, p := range closed {
+			method, path, ok := strings.Cut(p, " ")
+			if !ok {
+				t.Fatalf("%s: a closed route without a method", p)
+			}
+			path = strings.NewReplacer("{mid}", "mb", "{oid}", "op1", "{id}", room).Replace(path)
+			if strings.Contains(path, "{") {
+				t.Fatalf("%s: a path value this test does not fill in: %s", p, path)
+			}
+			body := ""
+			if method != http.MethodGet && method != http.MethodDelete {
+				body = `{"path":"~/PersonaCalls/call.md","dir":"~","name":"PersonaCalls","text":"x","create":true,"enabled":false}`
+			}
+			reqs = append(reqs, request{method, path, body})
+		}
+		if len(closed) < 34 {
+			t.Errorf("%d closed routes asked, 34 when this was written: %v", len(closed), closed)
+		}
+		for _, c := range reqs {
 			before := len(reached(b))
 			if code, body := extDoAs(t, url, "voice-token", c.method, c.path, c.body); !denied(code, body) {
 				t.Errorf("%s %s: %d %s, want 403 permission_denied", c.method, c.path, code, clip(body, 200))
@@ -245,7 +336,7 @@ func TestVoiceProgramOnAnExtensionsToken(t *testing.T) {
 		if i < 0 || out.Sessions[i].Origin != "meeting" || out.Sessions[i].OriginRef != room {
 			t.Fatalf("the room's row: %+v", out.Sessions)
 		}
-		if code, body := extDoAs(t, url, "voice-token", "GET", "/api/v1/sessions/mb/br/items?turns=1", ""); code == http.StatusNotFound || denied(code, body) {
+		if code, body := extDoAs(t, url, "voice-token", "GET", "/api/v1/sessions/mb/br/items?turns=1", ""); code != http.StatusOK {
 			t.Errorf("the room's items: %d %s", code, clip(body, 200))
 		}
 	})
