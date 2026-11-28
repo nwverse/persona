@@ -5,6 +5,7 @@
 // in lib/extension-auth.ts; the QR code is the one the connectors' sign-in draws (LoginSteps.tsx).
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { errorText } from "../../lib/api";
+import type { ScopedAssistantClient } from "../../lib/scoped-assistant-api";
 import { fieldInput } from "../../lib/connectors";
 import {
   authLogout, authStateText, authStep, authStepView, authTone, canSignOut, isPolled, pollAuth, safeLink, signInLabel,
@@ -24,12 +25,14 @@ const fieldClass = "h-8 w-full rounded-control bg-field px-2.5 text-[12.5px] tex
  * The "Sign in" group: the state, "Sign in" ("Sign in again" once signed in to) and "Sign out". `enabled` false: a switched-off extension
  * cannot sign in. `start` opens the dialog once (an install whose next step is to sign in). `onChange` takes the new state.
  */
-export function AuthGroup({ id, auth, enabled, start, onChange }: {
+export function AuthGroup({ id, auth, enabled, start, onChange, client, hideHeader = false }: {
   id: string;
+  client?: ScopedAssistantClient;
   auth: ExtensionAuth;
   enabled: boolean;
   start?: boolean;
   onChange: (a?: ExtensionAuth) => void;
+  hideHeader?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const [leaving, setLeaving] = useState(false);
@@ -44,7 +47,7 @@ export function AuthGroup({ id, auth, enabled, start, onChange }: {
   const signOut = async () => {
     setLeaving(true);
     try {
-      onChange(await authLogout(id));
+      onChange(await authLogout(id, client));
       toast(t("settings-extensionauth.signed_out"), "ok");
     } catch (e) {
       toast(t("settings-extensionauth.sign_out_failed", { error: errorText(e) }), "error");
@@ -53,7 +56,7 @@ export function AuthGroup({ id, auth, enabled, start, onChange }: {
     }
   };
   return (
-    <Group title={t("settings-extensionauth.title")} footer={enabled ? auth.description : t("settings-extensionauth.enable_first")}>
+    <Group title={hideHeader ? undefined : t("settings-extensionauth.title")} footer={enabled ? auth.description : t("settings-extensionauth.enable_first")}>
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-2.5">
         <span className="flex min-w-0 flex-1 items-center gap-2">
           <span aria-hidden className={cx("size-1.5 shrink-0 rounded-full", DOT[tone])} />
@@ -73,19 +76,19 @@ export function AuthGroup({ id, auth, enabled, start, onChange }: {
           </Button>
         </span>
       </div>
-      {open && <SignInDialog id={id} title={auth.title} onClose={() => setOpen(false)} onDone={() => onChange()} />}
+      {open && <SignInDialog id={id} client={client} title={auth.title} onClose={() => setOpen(false)} onDone={() => onChange()} />}
     </Group>
   );
 }
 
 /** The sign-in, one step at a time; closes itself when the extension says it is done (onDone asks for the new state). */
-export function SignInDialog(props: { id: string; title: string; onClose: () => void; onDone: () => void }) {
-  return <SignInFlow key={props.id} {...props} />;
+export function SignInDialog(props: { id: string; client?: ScopedAssistantClient; title: string; onClose: () => void; onDone: () => void }) {
+  return <SignInFlow key={props.client?.key ?? props.id} {...props} />;
 }
 
 type AuthRun = { busy: boolean };
 
-function SignInFlow({ id, title, onClose, onDone }: Parameters<typeof SignInDialog>[0]) {
+function SignInFlow({ id, title, onClose, onDone, client }: Parameters<typeof SignInDialog>[0]) {
   const [prompt, setPrompt] = useState<AuthPrompt | null>(null);
   const [values, setValues] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(true);
@@ -127,7 +130,7 @@ function SignInFlow({ id, title, onClose, onDone }: Parameters<typeof SignInDial
     owner.busy = true; // Form submission, Next and Restart share synchronous admission before React rerenders.
     setBusy(true);
     try {
-      take(await authStep(id, step, vals), owner);
+      take(await authStep(id, step, vals, client), owner);
     } catch (e) {
       if (run.current === owner) setFailure(errorText(e));
     } finally {
@@ -136,7 +139,7 @@ function SignInFlow({ id, title, onClose, onDone }: Parameters<typeof SignInDial
         setBusy(false);
       }
     }
-  }, [id, take]);
+  }, [client, id, take]);
 
   useLayoutEffect(() => {
     const owner: AuthRun = { busy: false };
@@ -154,7 +157,7 @@ function SignInFlow({ id, title, onClose, onDone }: Parameters<typeof SignInDial
   useEffect(() => {
     const owner = run.current;
     if (!owner || !prompt || !isPolled(prompt)) return;
-    const stop = pollAuth(prompt, (step) => authStep(id, step), (p) => take(p, owner), (e) => {
+    const stop = pollAuth(prompt, (step) => authStep(id, step, undefined, client), (p) => take(p, owner), (e) => {
       if (run.current === owner) setFailure(errorText(e));
     });
     stopPolling.current = stop;
@@ -162,9 +165,10 @@ function SignInFlow({ id, title, onClose, onDone }: Parameters<typeof SignInDial
       stop();
       if (stopPolling.current === stop) stopPolling.current = undefined;
     };
-  }, [prompt, id, take]);
+  }, [prompt, client, id, take]);
 
   const fields = prompt?.fields ?? [];
+  const stepUrl = view === "fields" ? safeLink(prompt?.url) : "";
   const canSend = view === "fields" && !busy && fields.every((f) => (values[f.name] ?? "").trim().length > 0);
   const submit = () => {
     if (canSend && prompt) void send(prompt.step ?? "", values);
@@ -220,13 +224,15 @@ function SignInFlow({ id, title, onClose, onDone }: Parameters<typeof SignInDial
         </div>
       )}
       {prompt && view === "fields" && (
-        <form
-          className="flex flex-col gap-2.5"
-          onSubmit={(e) => {
-            e.preventDefault();
-            submit();
-          }}
-        >
+        <div className="flex flex-col gap-3">
+          {stepUrl && <OpenLink url={stepUrl} />}
+          <form
+            className="flex flex-col gap-2.5"
+            onSubmit={(e) => {
+              e.preventDefault();
+              submit();
+            }}
+          >
           {fields.map((f, i) => {
             const input = fieldInput(f);
             return (
@@ -248,9 +254,10 @@ function SignInFlow({ id, title, onClose, onDone }: Parameters<typeof SignInDial
               </label>
             );
           })}
-          {/* Enter sends the form; the dialog's footer has the button */}
-          <button type="submit" hidden aria-hidden tabIndex={-1} />
-        </form>
+            {/* Enter sends the form; the dialog's footer has the button */}
+            <button type="submit" hidden aria-hidden tabIndex={-1} />
+          </form>
+        </div>
       )}
       {(prompt?.error || failure) && (
         <p role="alert" className="mt-2.5 text-[12px] leading-relaxed break-words text-red">{prompt?.error || failure}</p>
@@ -268,7 +275,7 @@ function Waiting({ text }: { text: string }) {
   );
 }
 
-/** A link to open in a new tab (https only), copyable. */
+/** A link to open in a new tab (https or loopback http), copyable. */
 function Link({ url }: { url: string }) {
   return (
     <div className="flex min-w-0 items-center gap-2 rounded-control bg-inset px-3 py-1.5 shadow-hairline">
@@ -284,19 +291,24 @@ function Link({ url }: { url: string }) {
   );
 }
 
+/** Action button + copyable link box shared by device-code and fields steps that provide a URL. */
+function OpenLink({ url }: { url: string }) {
+  return (
+    <div className="flex flex-col gap-2">
+      <div>
+        <Button tone="accent" icon="external" href={url}>{t("settings-extensionauth.open_page")}</Button>
+      </div>
+      <Link url={url} />
+    </div>
+  );
+}
+
 /** A device code: the page to open, the code to enter there (when there is one), and the page's QR code for another phone. */
 function DeviceCode({ p }: { p: AuthPrompt }) {
   const url = safeLink(p.url);
   return (
     <div className="flex flex-col gap-3">
-      {url && (
-        <div className="flex flex-col gap-2">
-          <div>
-            <Button tone="accent" icon="external" href={url}>{t("settings-extensionauth.open_page")}</Button>
-          </div>
-          <Link url={url} />
-        </div>
-      )}
+      {url && <OpenLink url={url} />}
       {p.user_code && (
         <div className="flex flex-col gap-1">
           <span className="text-[12px] text-ink-3">{t("settings-extensionauth.code_label")}</span>

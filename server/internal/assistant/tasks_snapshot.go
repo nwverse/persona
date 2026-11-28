@@ -186,6 +186,10 @@ func (s *Service) snapshotTasks(ctx context.Context, web string) []prompts.Snaps
 		}
 	}
 	reposByTodo := s.loadOpenTodoRepositories(ctx, openIDs)
+	queued, err := s.queuedTodoTasks(ctx)
+	if err != nil {
+		s.logf("snapshot: read placement waits: %v", err)
+	}
 	lists := machineSessions{} // each machine listed once for all the tasks
 	for _, t := range list {
 		// The hold as the apps read it (currentDelivery): a parked wait or a supervisor's unreviewed hold is not the owner's.
@@ -249,6 +253,13 @@ func (s *Service) snapshotTasks(ctx context.Context, web string) []prompts.Snaps
 			st = "auto_done"
 		}
 		task := snapshotTask(t, st, agents, now)
+		if t.DoneAt == nil {
+			task.PlacementWait = s.placementWaitReason(ctx, queued[t.ID])
+			if task.PlacementWait != "" && (st == "not_started" || st == "followup") {
+				task.State = task.PlacementWait
+				task.PlacementWait = "" // the wait is already the task's status line
+			}
+		}
 		if st == "failed" && task.Last == "" {
 			task.Last = clip(oneLine(t.StartError), 80) // why it did not start, for the morning brief (#4124)
 		}

@@ -5,6 +5,7 @@ import (
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"net/http"
+	"net/url"
 	"slices"
 
 	"github.com/nwverse/persona/server/internal/apierr"
@@ -22,7 +23,7 @@ type externalSourceStore interface {
 	UpdateExternalBinding(context.Context, assistantwire.ExternalBindingID, assistantwire.ExternalBindingInput) (assistantwire.ExternalBinding, error)
 	DeleteExternalBinding(context.Context, assistantwire.ExternalBindingID) error
 	LookupExternalBindings(context.Context, []assistantwire.ExternalRef) (assistantwire.ExternalBindingLookup, error)
-	ExternalSourceSummary(context.Context, assistantwire.ExternalProvider, *assistantwire.ExternalChannelID) (assistantwire.ExternalSourceSummary, error)
+	ExternalSourceSummary(context.Context, assistantwire.ExternalProvider, *assistantwire.ExternalChannelID, assistantwire.ExternalSummaryFilter) (assistantwire.ExternalSourceSummary, error)
 	ExternalSourcePolicies(context.Context, []assistantwire.ExternalRef, assistantwire.ExternalBindingID) ([]assistantwire.ExternalScopedPolicy, *assistantwire.ExternalBinding, error)
 	PutExternalSourcePolicy(context.Context, assistantwire.ExternalScopedPolicy) error
 }
@@ -186,7 +187,28 @@ func (x externalSourceRoutes) lookup(w http.ResponseWriter, r *http.Request, sto
 }
 
 func (x externalSourceRoutes) summary(w http.ResponseWriter, r *http.Request, store externalSourceStore) {
-	q := r.URL.Query()
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		writeExternalSourceError(w, http.StatusBadRequest, "invalid_external_query")
+		return
+	}
+	includeDone, valid := externalSummaryBool(q, "include_done")
+	if !valid {
+		writeExternalSourceError(w, http.StatusBadRequest, "invalid_include_done")
+		return
+	}
+	doneOnly, valid := externalSummaryBool(q, "done_only")
+	if !valid {
+		writeExternalSourceError(w, http.StatusBadRequest, "invalid_done_only")
+		return
+	}
+	filter := assistantwire.ExternalSummaryOpen
+	switch {
+	case doneOnly:
+		filter = assistantwire.ExternalSummaryDoneOnly
+	case includeDone:
+		filter = assistantwire.ExternalSummaryAll
+	}
 	var provider assistantwire.ExternalProvider
 	if q.Has("provider") {
 		p, err := externalbindingadapt.Provider(assistantwire.ExternalProvider(q.Get("provider")))
@@ -207,12 +229,28 @@ func (x externalSourceRoutes) summary(w http.ResponseWriter, r *http.Request, st
 		}
 		channel = &path[0].Channel
 	}
-	summary, err := store.ExternalSourceSummary(r.Context(), provider, channel)
+	summary, err := store.ExternalSourceSummary(r.Context(), provider, channel, filter)
 	if err != nil {
 		x.storeError(w, err)
 		return
 	}
 	apierr.WriteJSON(w, summary)
+}
+
+func externalSummaryBool(q url.Values, key string) (value, valid bool) {
+	values, present := q[key]
+	if !present {
+		return false, true
+	}
+	if len(values) == 1 {
+		switch values[0] {
+		case "true", "1":
+			return true, true
+		case "false", "0":
+			return false, true
+		}
+	}
+	return false, false
 }
 
 func (x externalSourceRoutes) readPolicy(w http.ResponseWriter, r *http.Request, store externalSourceStore) {

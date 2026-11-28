@@ -1,5 +1,5 @@
 // The web approval card describes the requested action. Only recognized local operations skip its extra step.
-import { isCommandPrompt } from "./command-ask";
+import { isCommandPrompt } from "./command-prompt";
 import type { Interaction } from "./types";
 
 export type ApprovalImpact = "push" | "publish" | "deploy" | "remote_read" | "send" | "external" | "unknown";

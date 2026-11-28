@@ -151,6 +151,7 @@ What an extension contributes where is written in the manifest's `contributes`: 
 | `text_lookup` (version 1, #10977) | `text_lookup.` | `id` (`^[a-z0-9][a-z0-9_-]{0,63}$`), `name?` (1–80 characters), `languages?` (only `["en"]`; omitted means `["en"]`) | Process speaks the protocol | A dictionary the apps ask for a word the user taps (`text_lookup.state`, `text_lookup.lookup`, `text_lookup.save`, `text_lookup.remove`); see "Looking up a word" below |
 | `memory_sources` (version 1, #13532, #13586) | `memory.` | `id`, `name` (1–80 characters, not only spaces, no control characters: what settings call the source); one per extension | Process speaks the protocol | The extension's memory, entry by entry: the manager reads it with `memory.entries` (`schema/extension/memory.schema.json`) and grades each entry by scene itself, and stops delivering the extension's own text outlets directly; the install page says so, the permission digest does not change; see "Memory sources" below |
 | `disk_offload` (version 1, #14576) | `offload.` | `id`, `name` (1–40 characters: the disk map offers "Offload to <name>"), `kinds?` (1–3 of `file`, `dir`, `app`, each once; omitted means `file`, `dir`), `restore?` (items can be brought back) | Process speaks the protocol | A provider for a computer's disk usage map: the map lists the enabled contributions, draws what the provider already holds of that computer beside the local map (`offload.inventory`), and, after the user confirmed and the computer's own protection rules agreed to every path, starts an offload or restore (`offload.run`, followed with `offload.job`, the optional `offload.cancel`; `schema/extension/offload.schema.json`). Asked by the manager only, each answer held to the schema; see "Disk offload" below |
+| `cloud_hosts` (version 1) | `cloud.` | `id`, `name` (1–40 characters: what the apps call the provider), `vendor` (a short lowercase id the apps draw as text), `custom_actions?` (at most 8, each id once: `id`, `title` (1–40 characters), `safety` (`read`, `confirm` or `destructive`), `confirm` (the confirmation's sentence, required unless `safety` is `read`)) | Process speaks the protocol; a sandboxed program reaches the vendor's API only through `permissions.network` | A provider for rented computers: the manager lists the instances of the user's accounts (`cloud.instances`, `cloud.instance`), binds a computer to its instance at the user's word, and, after the hub's safety gate passed, asks for an action (`cloud.action`: start, stop, reboot, hard reset, force stop, read the addresses back, snapshot, console, or a declared custom action; the optional `cloud.snapshots`; `schema/extension/cloud.schema.json`). Asked by the manager only, each answer held to the schema and re-checked; see "Cloud hosts" below |
 | `track_kinds` (version 1, #14574) | `track_kinds.` | `id`, `title`, `config` (`schema: 1`, the declarative `assistantwire.TrackKindConfig`: template, context, categories, rhythms, attention, supervision, usage, assembly, capture target, channels and sidebar) | Declarative only; the manager validates every field and option | The headless assistant track registry and execution policy. The optional `space-conversations` extension contributes the `space` kind. An extension-provided kind is read-only through the custom-kind API; disabling its provider hides its surface but preserves existing records and conversations. |
 
 Extension points the hub doesn't know: the extension still installs (it may be written for a newer hub), that item has no effect, and the preview and list show a warning. When adding extension points later (knowledge base sources, link recognition…), add a row to this table.
@@ -884,6 +885,20 @@ a command-line tool on the computer, `offload.run` answers `needs_install` with 
 apps ask the user a second time and only then send `install: true`. The routes, errors and the install confirmation
 are in `docs/server/machine-usage-map.md` "Extension point `disk_offload`".
 
+### Cloud hosts
+
+An extension that speaks for a cloud vendor or a hosting panel contributes `cloud_hosts`. Core never names a vendor:
+`vendor` is a free id the apps draw as text, and the vendor's API, accounts and credentials stay the extension's (its
+own `secrets`; no `cloud.` call or answer carries one). The manager asks the program (`cloud.instances`,
+`cloud.instance`, `cloud.action`, the optional `cloud.snapshots`; `schema/extension/cloud.schema.json`) with the
+contribution and the caller's language, and only for a device with full credentials. The user binds a computer to
+one instance; its page, the offline sheet (**Start and reconnect**) and the assistant's `cloud_hosts` and
+`cloud_host_action` tools then offer the actions that instance offers. A standard action's safety level is the hub's
+table (`extension.CloudActionSafety`), which a program cannot lower: `confirm` and `destructive` actions need the
+user's confirmation (from the apps, or an approval card for the assistant) before the program hears of them, and
+every write that passed the gate is audited. The whole contract (instances, actions and safety, bindings, start and reconnect, routes,
+audit, tools) is in `docs/design/machine-cloud-ops.md`.
+
 ### Facts and report sections for scheduled routines
 
 A library extension can add upcoming book returns to a morning briefing. The extension supplies the words and
@@ -1206,7 +1221,7 @@ Whatever scopes it was granted, an extension's token never sees what follows, wi
 user marked as their own (`PUT /api/v1/assistant/extension-trust/{id}` with `trust: owner`, such as their memory extension) reads
 the tracks' conversations and cards on the read routes below, and the manager's reads by the user's grants
 (docs/assistant/health.md "Using information by scene"). It still never controls a track's session or sees a private card,
-and the extensions' `agent.needs_you` / `agent.finished` events still leave the tracks out.
+and the extensions' `agent.needs_you` / `agent.finished` / `agent.changed` events still leave the tracks out.
 
 - **The health space's conversations** (`docs/assistant/health.md`): not in `GET /api/v1/sessions` (the full list, the paged list, its
   totals and counts) or `/sessions/archived`, and their items, images, info and screen answer 404 as for a chat that does not exist.
@@ -1218,10 +1233,10 @@ and the extensions' `agent.needs_you` / `agent.finished` events still leave the 
   the memory of tracks the extension may read. The assistant's `agents_list`, `agent_read` and `agent_send` use the calling
   conversation's space to filter their targets. `GET /api/v1/assistant` lists none of them (`?space=health` lists
   nothing, and no `?space=` lists a space's conversations to an extension; with the `spaces` scope, only `GET /api/v1/assistant/tracks/{slug}/conversations` does, never the health space's, and row by row by its policy), and a chat's feed (`GET …/conversations/{id}/feed`) answers 404 for one of them, or for one whose space
-  cannot be told. `agent.finished` is not sent of such a chat either.
+  cannot be told. `agent.finished` and `agent.changed` are not sent of such a chat either.
 - **Private and health cards**: a card a Just me turn raised (`private`, `docs/assistant/meeting-minutes.md` "Just me"), a card of
   the health space (by its directory or its conversation's space), and a card without a directory whose conversation cannot be found
-  are left out of `GET /api/v1/interactions` and `/interactions/history`, and `agent.needs_you` is not sent of them. An extension
+  are left out of `GET /api/v1/interactions` and `/interactions/history`, and `agent.needs_you` and `agent.changed` are not sent of them. An extension
   page's own confirmation card (`confirm` on an action) names no computer or directory, so it is one of them: the page's action
   already waits for its answer. A token that nonetheless holds or guesses such a pending card's id cannot act on it either:
   `POST /api/v1/interactions/{id}/resolve` and `…/choose` answer 404 as for a card that does not exist, and nothing is forwarded
@@ -1445,18 +1460,22 @@ The hub has an **egress proxy** (`server/internal/extension/egress`), started th
   (`dialRace` in `extension/egress/race.go`, after RFC 8305 Happy Eyeballs v2): IPv4 and IPv6 alternate starting with the resolver's first family, the next address starts 250 ms after
   the previous one or at once when one fails, at most four attempts are open at once (with four open and addresses waiting, the oldest is canceled after 10 s and its address goes once
   more to the back of the line, with 20 s that time, so making room never removes the only address that answers slowly), the first connection wins and every other attempt is canceled
-  or closed. When the request's deadline passes, the error is the deadline (with each address's cause), even when the attempts' own timeouts come first. Nothing is resolved again, so the address dialed is always one that was checked. The fetch broker of source runtimes pins the address
-  even through the hub's upstream proxy, so there each attempt is its own CONNECT to one checked address and is raced the same way. Process extensions race the addresses the proxy
-  resolves itself (allowed names and settings addresses); when the hub has an upstream proxy for them, the CONNECT carries the name and the upstream proxy picks the address, so there is
-  one attempt. The request budgets and the broker's admission limits are unchanged.
+  or closed. When the request's deadline passes, the error is the deadline (with each address's cause), even when the attempts' own timeouts come first.
+  Process extensions and the source-runtime fetch broker both pin each attempt to one locally checked address. Through the hub's upstream proxy, every CONNECT carries that numeric
+  address so the upstream has no hostname to resolve.
   Known limits: within a 15-second budget only the first eight addresses get an attempt (the ninth would start at 20 s; dialing one by one reached no further); and the process path
   bounds sockets per request, not in total: an extension's 128 pending requests can hold up to 512 attempts at once, with no cap across extensions.
-- **TCP connects but TLS stays silent** (#2745): direct CONNECT tunnels with several checked addresses keep the TCP race, then buffer a complete TLS ClientHello (up to 64 KiB). TLS on port 443 and other ports is recognized by its initial handshake record (`0x16`).
-  Each address gets 4 s to write the hello and return its first byte; a silent connection is closed and the hello is replayed to the remaining checked addresses, with each retry's TCP dial included in that budget.
-  Any server byte commits the connection, including a TLS alert: there is no switching after that, and TLS early application data is never replayed. When all addresses fail, the proxy logs the causes and closes the tunnel (CONNECT 200 has already been sent).
-  The responding address is preferred on the next CONNECT to that host:port, but only if it appears in the freshly checked DNS answer. This in-memory hint cache holds at most 1024 destinations.
-  Server-first protocols pass their banner through immediately. Clients get up to 1 s to send a complete hello; idle, incomplete, oversized or unrecognized input falls back to ordinary relay with its bytes preserved, without retries.
-  Single-address destinations, tunnels through an upstream proxy, plain HTTP, HTTP upgrades and the source-runtime fetch broker keep their existing behavior and timeouts. There is no new configuration.
+- **TCP connects but TLS stays silent** (#2745, #17802): CONNECT tunnels with several checked addresses buffer a complete TLS ClientHello (up to 64 KiB) after the initial address race.
+  TLS on any port is recognized by its initial handshake record (`0x16`). Each address gets 4 s to write the hello and return its first byte. A silent connection is closed and the
+  hello is replayed to the remaining checked addresses over the same route. Each retry's budget includes its TCP dial and any upstream CONNECT handshake.
+  Any server byte commits the connection, including a TLS alert. Early application data goes through ordinary relay after the connection commits. When all addresses fail,
+  the proxy logs the causes and closes the tunnel.
+  The responding address is preferred on the next CONNECT to the same host:port over the same route, provided it appears in the freshly checked DNS answer. The in-memory cache
+  holds at most 1024 hints, keyed by destination and either the direct route or the upstream proxy's TCP endpoint.
+  Server-first protocols pass their banner through immediately. Clients get up to 1 s to send a complete hello. Idle, incomplete, oversized or unrecognized input falls back to
+  ordinary relay with its bytes preserved. Single-address CONNECT tunnels go straight to relay. Plain HTTP and upgrades use the address race.
+  The source-runtime fetch broker uses the resolver's address preference because its HTTP transport handles TLS itself. A tunnel hint can come from a TLS alert, and the transport
+  cannot recover from a poor hint with tunnel failover.
 - Env vars: `HTTP_PROXY`, `HTTPS_PROXY`, `http_proxy`, `https_proxy`, `ALL_PROXY`, `all_proxy` point at the proxy, and `NO_PROXY` is empty. Go, Python, curl and Node libraries that apply the proxy themselves honor them;
   old clients that only honor `HTTPS_PROXY` still can't get out from the sandbox, which is the intended effect.
   `NODE_USE_ENV_PROXY=1` is set as well (#15707): without it Node's own `fetch` and `WebSocket` ignore the proxy variables, dial straight out and fail inside the Linux sandbox with `ENETUNREACH` while the proxy counts nothing.
@@ -1493,6 +1512,12 @@ The owner can change each one (`personad extension sandbox <id> on|off|default`,
 `PUT /api/v1/extensions/{id}/-/sandbox` `{"enabled": true|false|null}`, where `null` returns to the default). The phone can't change it (turning off the sandbox widens trust, so like installing extensions it is done only on the hub machine and in the admin UI).
 A change restarts the extension and is recorded as `sandbox` in the audit log. The choice is stored in the hub setting `extension_sandbox`; it is deleted on uninstall, and a reinstall starts from the default.
 In the admin UI (#5696) an installed extension's details have **Network and isolation**: one switch for the sandbox (turning it off asks first, with a destructive button; switching it back to its source's default sends `null`, so there is no separate "default" position), the reason when the machine has none, and the egress counts. The web's settings page only shows the state: when the proxy blocked an address it says so in one sentence (which extension, which address, when) and its **Allow in Admin Page** button opens `/admin/extensions?extension=<id>#network` in a new tab, where that row opens at this block and highlights it.
+
+The Admin extension list and detail, sandbox switch, and egress allow and revoke requests accept a roster ID
+in `X-Persona-Manager` or the `manager` query parameter. The header takes precedence. Omit both to use the default
+assistant. An empty, repeated, or malformed selector returns 400 `invalid_manager`, an unknown assistant returns
+404 `no_manager`, and a known offline assistant returns 503 `assistant_offline`. These routes require an Admin
+session and writes require its CSRF token.
 
 **Socket paths**: an installed extension's sockets live under its manager's directory (`<id>.sock` in `extensions/`, and in a sandbox the ones in its run directory), and a Unix socket path holds at most 103 bytes on macOS and 107 on Linux.
 An external manager's directory (`managers/<id>` in the data directory) leaves the least room. The manager checks each path before the program starts, so a bind does not fail with only `invalid argument`:
@@ -1662,6 +1687,10 @@ Clients use the existing settings routes for writes and for reading the settings
   including the explicit default assistant id, a display name, `origin`, typed `capabilities` and
   `availability {state, reason?}`. `counts.all` counts visible rows once. Each other count is the number of visible
   rows that have that capability. One row may belong to several filters. Only the detail response carries sections.
+- A row with subscription alerts includes `subscription_alert`. Its `count` counts each owned subscription once
+  when its effective state is `failing`, `needs_recipe`, `rate_limited`, or `not_connected`, in descending severity.
+  The highest-severity subscription supplies the `state` and any `label` and `message`. Ties follow the subscription
+  list order (oldest first, then ID). The canonical detail item reports the same summary.
 - Host registrations take precedence over extension contribution references. A legacy producer can use an exact id
   match within a resource type and the same assistant when it has no explicit relationship of that type.
   An independent row reports `relationship_issue` for ambiguous claims, a missing or unavailable owner, or a
@@ -1679,6 +1708,9 @@ Clients use the existing settings routes for writes and for reading the settings
   its permission and confirmation checks. An addressable member resolves to its owning integration. Configuration
   hints map to Connection, Conversation and Push, Inbox and Sync, or Extension Configuration. Missing and unknown
   hints map to the general configuration group. The projection carries section descriptors and status codes.
+- The Feishu bot's service Connection section sets `credentials_read_only: true` when its active credentials
+  come from the configuration file. `edit: settings` still delegates the enable switch, pairing, and unpairing
+  to their existing settings routes.
 
 The wire contract is generated from `schema/wire/integrations-projection.schema.json`. The reads require no new
 setting or migration, and `integrations_v2` continues to control the client entry.
@@ -2434,7 +2466,9 @@ manifest can ask for four things. A hub from before them refuses the manifest, s
   only changed it would move everyone who never filled the field in without asking again (#6099).
   - Only that host and port, as written: no subdomain, no other port. A redirect to another host is refused like any
     host.
-  - https only (a CONNECT tunnel) unless the entry is `config:<field>:http`, which also takes plain http.
+  - https only (a CONNECT tunnel) unless the entry is `config:<field>:http`, which also takes plain http. A WebSocket
+    address counts as its HTTP one (#16264): `wss://` as https, `ws://` as plain http (so it too needs `:http` or a
+    loopback host).
   - The proxy resolves the name itself and dials the address it checked. It refuses the name when any answer is
     loopback, link-local (the usual cloud metadata address included), unspecified, multicast, a metadata address (`fd00:ec2::254`,
     `100.100.100.200`), or this machine's own address at the hub's or the proxy's port. Private network addresses are
@@ -2804,9 +2838,12 @@ cards (`overview_card`, `capsule_card`) keep no `open` at all.
 
 **The hub's endpoints** (full-access devices):
 
-- `GET /api/v1/extensions/-/ui?placement=<p>[&launcher=<name>&machine=<machine>]` → `{ui: [{extension, extension_name, id, title, placement, size, icon?, icon_color?, opens?, badge?}]}`: what enabled, running extensions draw here;
+- `GET /api/v1/extensions/-/ui?placement=<p>[&launcher=<name>&machine=<machine>]` → `{ui: [{extension, extension_name, id, title, placement, size, icon?, icon_url?, icon_color?, opens?, badge?}]}`: what enabled, running extensions draw here;
   `launcher_section` needs `launcher` and only lists those whose gateway matches; without `placement`, all slots except `launcher_section` (main navigation, overview and machine details in one go).
   Extension details also have `ui` (its `plugin_page` and `nav_page`, both full pages reachable from settings).
+  When the installed extension includes `assets/icon.png`, the hub adds `UIPlace.icon_url` with the authenticated PNG path
+  `/api/v1/extensions/{id}/-/icon?v=<installed version>`. Extensions without the asset and synthetic `-pages` places omit
+  the field. The legacy `GET /api/v1/plugins/-/ui` returns the same optional URL alongside `plugin` and `plugin_name`.
 - `POST /api/v1/extensions/{id}/-/ui/{ui}` `{context?: {launcher, machine, item, tz, locale, platform, size, ui_version}, state?, action?, values?}` (for the items of `context` see "UI slots", "Context"): without `action` it draws (returns `{view}`),
   with `action` a button was tapped (returns `{view?, toast?, open_url?}`; if none, it draws again). If the extension is missing or not enabled, 404; for a section without `hosts` where the extension says it is not its gateway, 404 `unsupported`;
   `machine_section` without `machine` or for a nonexistent machine returns 404 `not_found`; `inbox_item` without `item`, or with an item not in the Inbox, returns 404 `not_found`; an item not collected by its connector returns 403 `forbidden`;
@@ -2893,7 +2930,7 @@ In the manifest:
 
 - Only `nav_page` can name a `group` (#9071): `{"id": "workbench", "title": "工作台"}`, the id `^[a-z][a-z0-9-]{0,31}$` and the title 1–40 characters in the manifest's language, translated in `l10n/<language>.json` under `groups` (`{"groups": {"workbench": "Workbench"}}`). Pages of any extension naming the same id share the group (the first one listed names it). It is only where the page goes by default: the user can move any page to another group, rename, reorder or remove groups, and a removed group's pages go back to **Pages**. `GET …/-/ui` lists it as the place's `group`, its title in the request's language. A hub from before reads manifests strictly and refuses one with `group`; iOS and Android ignore the field until their own PRs.
 - Only `nav_page` can set `icon`, picked from the fixed set a row's icon uses (`NavIcon`, "Row icon / avatar / thumbnail" below): `extension` (default, old name `plugin`), `chart`, `gauge`, `list`, `bell`, `doc`, `calendar`, `money`, `person`, `chat`, `mail`, `link`, `folder`, `star`, `check`, `warning`, `clock`, `tag`, `search`, `settings`, the code-hosting names of UI version 4 (`branch`, `commit`, `code`, `pull_request`, `merge`, `file`) and the names UI version 6 adds; each client maps them to the icon with the same meaning in its own design system (the same one a row draws for the name),
-  and draws unknown ones as `extension`. The web drew only the first eight, the code-hosting four and the UI version 6 names on a `nav_page` before #16281 (the rest as `extension`); iOS and Android drew the whole set. Extensions cannot supply images or SF Symbol names, and their only color is `icon_color` below.
+  and draws unknown ones as `extension`. The web drew only the first eight, the code-hosting four and the UI version 6 names on a `nav_page` before #16281 (the rest as `extension`); iOS and Android drew the whole set.
 - Only `nav_page` can set `icon_color` (#10822): one of the named colors (`Color`, the same as a row's `icon_color`), for the page's icon in the sidebar. It is drawn only while the owner chose **Colored** in Settings › Appearance › **Sidebar icons** (off by default, `docs/design/DESIGN_SYSTEM.md` "Sidebar icon colors"); in **Monochrome**, and for a page without it, the icon stays the sidebar's neutral ink, and the open page's icon keeps the open row's ink either way. `GET …/-/ui` lists it as the place's `icon_color`. A hub from before reads manifests strictly and refuses one with `icon_color`; iOS and Android ignore the field until their own PRs (#10822 tracks them).
 - Only `overview_card` can set `opens`: the id of a `nav_page` or `plugin_page` of the same extension; without it the card is not tappable (buttons and rows inside the card still are).
 - Titles are 1–40 characters; when they do not fit in navigation, each client truncates them (single line), never wrapping.
@@ -3991,6 +4028,7 @@ Extensions contribute `events` to subscribe to things happening on the hub. Thes
 | `inbox.changed` | `id`, `source`, `kind`, `title`: new or updated Inbox item (if more than 50 items are stored at once, only the first 50 are sent) |
 | `agent.needs_you` | `machine_id`, `machine`, `session_id`, `interaction_id`, `kind`, `summary`: an Agent is waiting for your answer or approval (never of a card it is not shown, "Never shown to extensions") |
 | `agent.finished` | `machine_id`, `machine`, `session_id`, `title`: an Agent finished (never of a chat it is not shown) |
+| `agent.changed` | `machine_id`, `session_id`, `ended?`: a chat's state changed, a card of it was raised or is over, or (`ended: true`) a turn of it just ended; it says nothing of what changed (needs `agents.read`; never of a chat or a card it is not shown; see "Agent changes") |
 | `todo.changed` | `id`, `title`, `thread?`, `responsible?`, `done?`, `supervisor?`, `kind?`, `what`: a to-do was created, deleted, or its title, whether it is done, its supervisor, its responsible party, or the thread it is bound to changed (needs `todos.read`, see below; never of a to-do it is not shown, "Never shown to extensions") |
 | `assistant.entries.changed` | `id`, `record_id`, `status:"wrong"`: an entry was marked wrong; needs `assistant.entries.read` (see "Unified entries ledger") |
 | `todo.decision` | `id`, `title`, `thread?`, `decision`: a decision was written on a to-do (needs `todos.read`, see below; never of a to-do it is not shown) |
@@ -4078,6 +4116,27 @@ no Persona conversation. Either kind has one stable direction id. Schema: `schem
 - **No message bodies**: message text, attachments, chat names and sender display names are never included. An extension reads message content on its own within whatever permissions it holds.
 - **Batching and pagination**: emitted per sync round rather than once per message, sorted chronologically by `at`. Rounds with more than 100 new messages are split into sequential pages of up to 100 messages each (`page: 1..pages`, all sharing `total`). Rounds with zero new messages, failed runs/commits, and sender-name backfill repairs emit nothing.
 - **Queue**: delivered through a dedicated queue (`larkEvents`, capacity 512) separate from `kb.changed` and to-do events, so a large sync batch cannot crowd out other extension events. Like other hub events, notifications are not persisted for redelivery across restarts.
+
+### Agent changes
+
+`agent.changed` is a wake-up for an extension that follows Agents' chats (#17851): it says which chat changed and nothing of what changed. The extension then reads the chat again through the routes `agents.read` opens (`GET /api/v1/sessions`, `GET /api/v1/interactions`, the chat's own read routes) instead of asking them on a timer.
+
+```json
+{"permissions":{"hub":["agents.read"]},"activation_events":["on_startup"],
+ "contributes":{"events":[{"id":"agents","subscribe":["agent.changed"]}]}}
+```
+
+- **Who is told**: an extension that is enabled, has that contribution on, has its program running, subscribed to `agent.changed`, **and** was granted `agents.read` (the legacy `hub_api` full grant covers it, as it covers the routes). Only the extensions of the manager the chat's computer belongs to are told, never another manager's.
+- **Payload**: `{machine_id, session_id, ended?}` and nothing else: no title, no state, no counts, no text. `ended` is present, and `true`, only when a turn of the chat just ended.
+- **When**:
+  - the chat's row changed in what tells whether it works, waits for its owner or stopped: `status`, `state`, `starting`, `pending_interactions`, `turn_error`, `work.phase`, how many background tasks it has, and which subagents it has and whether each runs. A chat new to the list counts. A new message, title or revision alone does not, and neither does a subagent's step;
+  - its `status` left `working`, or its Stop hook ran: `ended: true`. A turn that ends in a terminal usually does both, so one turn may be said twice; a chat without hooks says it through its status only;
+  - a card of the chat was raised or is over (answered, withdrawn, its manager gone). A chat that waits on a permission card while it is still listed `working`, as the main conversation does, is told this way.
+- **Never of what an extension is not shown** ("Never shown to extensions"): a track's conversation (the health space's or any other), a chat the hub does not list, a private card, a card of a space. This holds for an extension the user marked as their own too. A chat that leaves the list (deleted, archived) is not told of. A chat that comes out of a track is told of as a chat new to the list, never as a turn that ended there. A private card raised in a chat the extension is shown may change that chat's row (`pending_interactions`, `state`), which `agents.read` already reads: the row's change is told like any other, the card being raised or answered is not.
+- **What is taken back**: an event the hub has not begun to write is withdrawn when its chat becomes hidden (a track's conversation), leaves the list, or its computer goes to another manager. An event the hub has begun to write to the manager's connection is delivered: the change it reports happened while the chat was still shown. What the manager then does with a delivered event, on its way to the extension's program, is in transit and is not taken back.
+- **No side effect**: the hub sends it from what it is told anyway (the manager's list of chats and cards, a computer's hook). It starts no watch on the computer, wakes no idle Agent process and reads no transcript.
+- **A hint, not a log**: changes of one chat that are still waiting to be sent are folded into one event, with `ended` if any of them had it. Events are not kept across a restart of the hub, the manager or the extension, the hub tells nothing of the chats that were already there when it started, and a hub from before this event never sends it. Treat it as "read again now", and keep a slow poll as the fallback.
+- Implementation: `server/internal/hub/agent_changed.go` (what counts as a change, the checks when a change is noted, the backlog and what is taken back from it); tests `TestAgentChanged…` in `server/internal/hub/agent_changed_test.go`, `extension.TestAgentChangedSubscribersNeedAgentsRead` and `extmgr.TestAgentChangedReachesOnlyAuthorizedExtensions`.
 
 ## Error reports
 
@@ -5041,6 +5100,11 @@ The form's upstream has no `tools` switch, so it is auto: it declares the functi
     checking, key deletion, config save and key setting share one registry operation lock, so interleaved requests cannot pair a key with an address it was never set for.
   - **Prefer deletion on failure**: delete whether or not key-presence can be read (idempotent); unreadable presence still returns `secrets_cleared`. If deletion fails, save nothing, return 500 `secret_not_cleared`;
     if config save fails after deletion (database write failure, 409), the error also includes `secrets_cleared` and the old address remains. Invalid form config (400) changes nothing and keeps the key.
+- **The official package** (#16264): the official market's `voice` package may take this extension's row over
+  (catalog upgrade on a build with the module, adoption of the row on one without it), with the same settings, key and
+  default meeting transcription; the key keeps following the address there too (`isVoiceProvider`). A hub whose
+  built-in has a manager.json entry, a quota gateway's upstream or a call archive computer (`archive_machine`) is not
+  offered it and keeps the built-in; details in `docs/assistant/voice.md` ("Migration and rollback").
 - **Model fallback**: if the selected model's upstream disappears (address cleared, manager.json changed), no error/disconnect: use default model and voice, then send nonfatal `error{code: "model_unavailable"}` after connecting.
 - **`GET /info`**: `{"protocol": 2, "features": ["target", "runs", "asks", "resume", "suspend", "speak", "speech_gate", "meeting", "hold", "dictation"], "setup"?: "…", "warnings"?: ["…"]}`, without keys or upstream list. `protocol` is the highest voice-frame version this extension speaks (2 since #3502; clients not sending `protocol: 2` in `start` still use protocol 1 from this section); `features` lists only implemented capabilities (`docs/assistant/voice.md` ("Version negotiation")).
 - **`POST /speak`** (#5004, feature `speak`): `{"text", "model"?, "voice"?, "lang"?}` read aloud in its own upstream session (no tools, instructions to say the text exactly as written); answers `200` `audio/pcm` with `X-Persona-Audio-Rate` and the reply's PCM16 as it comes, or, before any audio, `{"error", "code"}` with `400 bad_request`, `403 forbidden` (not a full device), `503 no_upstream`, `502 upstream_forbidden`, `503 upstream_unavailable`, `502 upstream_failed` or `504 no_audio`. The iPhone says meeting answers with it outside a call; details in `docs/assistant/voice.md` ("Reading a text aloud").

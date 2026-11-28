@@ -43,6 +43,7 @@ export type IntegrationTarget =
       id: string;
       name?: string;
       channelId?: string;
+      channelIds?: readonly string[];
       connectorId?: string;
       manager?: string;
     };

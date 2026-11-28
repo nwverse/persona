@@ -1582,7 +1582,9 @@ field for these sessions.
 
 ### 3.8 Chips, badges, avatars, marks
 
-`Chip` (look neutral, tint or outline), `CountBadge` (99+ cap), `LinkBadge`, `Monogram`, `ChatAvatar`, `AgentMark`, `BrandMark`, `SessionAvatar`, `ThreadAvatar`. An agent named by its kind reads the same on every client, using the product's own spelling (TRAE CLI, with opencode and pi in lower case): `spec/fixtures/agent-names/names.json`, which the web's `agentName` and the iPhone's `AgentKind(usageAgent:)` are tested against (#10042). Chips are text-only and read as their text. Decorative marks are hidden from VoiceOver when adjacent text names them. Sources are in `apple/Persona/DesignSystem/Components.swift` and neighbors.
+`Chip` (look neutral, tint or outline), `CountBadge` (99+ cap), `LinkBadge`, `Monogram`, `ChatAvatar`, `AgentMark`, `CodingAgentAvatar`, `HostingEngineBadge`, `BrandMark`, `SessionAvatar`, `ThreadAvatar`. An agent named by its kind reads the same on every client, using the product's own spelling (TRAE CLI, with opencode and pi in lower case): `spec/fixtures/agent-names/names.json`, which the web's `agentName` and the iPhone's `AgentKind(usageAgent:)` are tested against (#10042). Chips are text-only and read as their text. Decorative marks are hidden from VoiceOver when adjacent text names them. Sources are in `apple/Persona/DesignSystem/Components.swift` and neighbors.
+
+**Coding Agent contact avatar and hosting-engine badge** (#17797; web `web/src/ui/CodingAgentAvatar.tsx` + `web/src/lib/coding-agent-avatar.ts`, Apple `apple/Persona/DesignSystem/CodingAgentAvatar.swift` + `apple/Shared/Design/EngineBadgeTokens.swift`): audience is people working in **Agents** (list rows, Agent session headers, and the opt-in coding-Agent mixed feed inside Messages; everyday **Assistant** screens and personal Agent avatars/charge rings from #17065 are unchanged). Each coding Agent draws as an individual contact: a circular disc (`40 px` / `40 pt` in contact-list rows, scaled down proportionally in compact sidebar rows and headers) carrying the model or Agent vendor brand mark (reusing the bundled marks for Claude, OpenAI/Codex, Gemini, Antigravity, Cursor, pi, TRAE, opencode, Grok, Kimi, DeepSeek, Copilot, or a single uppercase letter fallback for unknown agents/models), a compact circular outlined `HostingEngineBadge` at the bottom-right corner for the hosting engine (`orca`, `herdr`, `herdr-core`, `paseo`, `t3code`, `cindy`, `tern`, `rex`, `botmux`, or a single-letter fallback for custom hosts; omitted when unhosted), and any overlaid live status dot (`StatusMark` / `StatusDot`) or remote-computer arc at the top-right corner so the avatar mark, status dot and hosting-engine badge never overlap. Hosting-engine badges use each engine's official vector mark where available — Orca's whale silhouette on Orca blue (`stablyai/orca`, MIT), Herdr's ram + `>-` terminal mark on dark slate for `herdr` CLI and warm ivory for `herdr-core` / Herdr App (`herdrdev/herdr` & `herdrdev/herdr-app`, Apache-2.0), T3 Code's bold `T3` monogram on obsidian (`pingdotgg/t3code`, MIT), and Paseo's looping ribbon mark on emerald teal (`getpaseo/paseo`) — delivered as external `?no-inline` SVGs (`web/src/ui/engines/*.svg`) on web to preserve `FIRST_SCREEN_BUDGET` and matching `Shape` artwork with `EngineBadgeTokens` on Apple (zero `GeometryReader`), ringed in the surrounding surface color; hover tooltips and accessible names read both the model/Agent and the hosting engine (for example, "Claude Code · Orca"). Why a new component: `AgentMark` is an inline 14 px glyph whose lower-right corner holds the `</>` CLI indicator and leaves no contact-sized disc or non-overlapping slot for both live status and hosting-engine badges.
 
 The web has the same `CountBadge` (`web/src/ui/CountBadge.tsx`, #4538) in three tones: `needs` for what waits for the user (for now the web's other Needs-you counts' look, `--attention` on the neutral field as the sidebar's badges; #4653 turns all of them to the Needs-you blue at once), `neutral` for a passive total, `accent` for a selected item or a mention. It shows nothing at zero and "99+" past 99, is 18 px high (16 px `dense`), and its exact number is spoken unless the host control's label already says it (`label={false}`). The Inbox section bar (#9053) uses it first, so it is a module of its own, off the first screen, while only that page draws it; the web's other counts keep their own pills until #4538 moves them.
 
@@ -2653,8 +2655,8 @@ Kinds: questions, plan approvals, tool approvals, secret entry, MCP forms, and w
   count three things and say so: "N pending" the conversation's own cards in the stack, "N more" the tasks' other
   questions, and Needs you its rows (one for each task or Agent that asks, plus the conversation's own cards, plans and
   drafts). An open plan is also a card among the conversation's lines (iOS `FeedLine`, web `FeedLineView` #8193, Android on Glass `GlassPlanCard`), at the
-  end of the exchange it happened in: its tasks, where each would run, "Start these directly", then Start, Edit and Don't start;
-  once started the hand-off cards take its place, and a dismissed one reads "Not started · N tasks". A task's or an Agent's row in the tray opens that task's or Agent's detail, as iOS's rows do, where its page
+  end of the exchange it happened in: its tasks, where each would run, then Start, Edit and Don't start. On iOS and web, "Start these directly" appears before those actions only when the hub's `start` presentation says at least one task has a useful uncovered trust rule to remember. A hard gate, an unknown future reason or existing trust coverage hides that checkbox; if a refreshed plan withdraws the offer, Start does not submit the stale local tick. A legacy plan whose original outbound decision was not recorded keeps the previous presentation rather than making the hub run a model while it is read. The plan still waits for Start; Start, Edit and Don't start keep their place.
+  Once started the hand-off cards take its place, and a dismissed one reads "Not started · N tasks". A task's or an Agent's row in the tray opens that task's or Agent's detail, as iOS's rows do, where its page
   and its cards are. In the former native layout the two places of cards shared the footer room above the composer.
   Each had half the room when both were open. A shorter card left its unused space to the other (#9392, #12306).
   **Card height by hand** (iOS and iPadOS, #12306): with the keyboard down, a lone question card over the composer (the
@@ -2810,6 +2812,7 @@ existing draft in the originating conversation. Opening or removing the quote le
 The task cards follow `docs/design/task-cards.md`, which holds the state tables and the reasons.
 
 - **One card per task, when it is handed out** (#8237, replacing #5569's conclusion cards): the hand-off card is a task's only card in the chat, and it updates in place: its state word follows the task, and a start that failed or a turn the model service cut off reads as such on it, in the danger color, with why in plain words (a raw error stays in the task's details; one naming no known cause reads "Didn't start. Open it for details."). Receipts (done, stopped, failed to start, interrupted), reviews and reports are not drawn, old ones in the history neither, and nothing in the chat says where progress went. The task's row says it: In Progress and Needs You below. iOS, the web and Android since #8237 (Android: #8312). A failed start's and an interrupted task's Needs you row keeps `--danger-wash` with `--ink` words, as the conclusion cards had (contrast in D10 of `docs/design/task-cards.md`).
+- **Waiting for a computer** (#18034): when an approved task waits for automatic placement, the hand-off card and In Progress row show the hub's latest placement reason in the existing secondary line. A capacity or connection wait keeps its usual place in In Progress. Starting and failure take over once the wait ends. The Assistant snapshot and `todo_get` use the same reason.
 - **Rows that act** (#8237): a failed start's row in Needs You carries Retry and Remove, an interrupted one Continue (so does a usage limit nothing continues by itself, in In Progress), right under its words and aligned with them, as buttons of their own, never inside the row's tap. An unrecoverable conversation is the exception: its row says Invalid conversation, shows the full new-conversation guidance and has no Continue. A tap elsewhere on the row opens the task.
 - **Finished** (#10922, replacing #8237's Just Finished group under In Progress): an entry of its own after the unfinished work's (on the web after Parked and Persona reviewing; zh-Hans 已完成, ja 完了, the To-dos page's word for Done) listing the handed-out tasks that finished in the last 24 hours, seen or not, newest finished first: a row each with the done mark, the title, Done and what it did (its accepting review's note, why it closed, its receipt's summary, else its Agent's last words). A row nobody has opened since it finished (the To-dos page's Just Finished) is new: the unread green as a plain dot and the state word Just finished, as the Agents list's Just finished rows. Opening a row opens the task and counts as seeing it; it stays, as Done, until its 24 hours pass. On the web and Android the entry is there while it has rows or its tray is open, drawn quiet (secondary words; the done check's green as its mark), and its number is its rows: finished work, never added to the open-work counts of section 4.8. On iOS Assistant conversations (#16165), the collapsed bar keeps **Needs You** always visible (the only blue capsule on the collapsed row when non-zero), **In Progress**, and a neutral **Wrap Up** capsule (`WrapUpEntry` + `WrapUpTray`, folding main-chat Inbox hand-off wrap-up items into the same row and shared tray slot instead of a second row of blue chips); **Finished** is no longer persistent on the collapsed bar and opens from a quiet capsule in any open tray's header (`action-tray.finished-link`, showing the unread green dot while any finished row is unseen) while appearing on the bar only while its tray is open. Why not keep the group: it listed only the unseen rows, so opening one took it out of the tray and only the board had it. Why 24 hours: the window the To-dos page keeps Just finished by, so tasks have one "recent". The entries' row scrolls sideways when they do not fit, on every client (iOS since #10922).
 - **Accept and decision rows** stack when their container is narrow (a container query, not the viewport): the words take the whole width, the secondary buttons one row, the primary its own full-width line. Never a menu.
@@ -3366,7 +3369,7 @@ done, not applicable, or deviated (with the reason). It is short on purpose. The
 
 **Rules**
 
-- [ ] Web sidebar page arrangement: Settings remains the fixed recovery entry; when More is explicitly hidden, its pages keep their arrangement and stay in quick search, but their badges are not promoted into the shell (principles 2, 3 and 7; `docs/web/web.md` "The sidebar's pages", #13798).
+- [ ] Web sidebar page arrangement: Settings remains the fixed recovery entry. More appears only while it has pages and hides automatically when empty. A legacy `more:false` record is ignored, so its pages keep their placement, quick-search presence and badges; there is no hidden-More state (principles 2, 3 and 7; `docs/web/web.md` "The sidebar's pages", #18009).
 - [ ] Only tokens and design-system components: no literal sizes, colors, fonts, SF Symbol names, `glassEffect` or lookalike components. The token ratchets did not go up (sections 1.2, 1.3).
 - [ ] Existing styles and theme colors look pixel-identical, except for a change that brings a screen in line with this document (section 1.2).
 - [ ] Hit areas at least 44 x 44 pt (Android 48 dp); every control has a spoken label; gesture-only actions also have a visible control or an accessibility action (section 6.3).
@@ -3429,10 +3432,10 @@ It follows Settings when pages are reordered and folds away with Pages. In the p
 below the row of icons containing Settings. Status text wraps and inline actions keep their single-line labels.
 Opening the status takes the user to Settings › Hub.
 
-The Labs reminder (#15802) helps people who want to try a feature find it in Settings. The main sidebar's Settings
-entry and the Settings category list put a still accent dot beside their existing labels when an experiment is available,
-off and unseen. The labels include the reminder for screen readers. The dots clear on opening the Labs category. Each new
-card keeps a small `Pill` beside the experiment's title for that visit, using the existing description.
+The Labs reminder (#15802) helps people who want to try a feature find it in Settings. The Settings category list puts
+a still accent dot beside Labs when an experiment is available, off and unseen. The label includes the reminder for
+screen readers. The dot clears on opening the Labs category. Each new card keeps a small `Pill` beside the experiment's
+title for that visit, using the existing description.
 
 Admit a temporary trial of a real feature or a choice between the stable and new implementations of one capability.
 Keep the stable default and a lossless rollback, with a linked tracking issue for graduation or removal. Put shipped
@@ -4686,8 +4689,8 @@ unchanged. New here, each with why the existing pattern did not fit:
 - **By hierarchy | By tag**: the map header's segmented control (on a phone over the map's corner, where the header has
   no room). By tag draws a project under each of its tags with where it sits in the tree under its name; no drag there.
 - **The panel is the project's home**: where it sits, sub-projects (Move out), milestones (edit in place: title,
-  target date, acceptance), its own yesterday notes (never its parent's), and a **Report** tab that says reports come
-  later. On a phone it rises as a sheet over the map.
+  target date, acceptance), and its own yesterday notes (never its parent's). On a phone it rises as a sheet over the
+  map.
 
 ## Repository link preview
 
@@ -4994,8 +4997,10 @@ VoiceOver drop hint on Apple).
 
 ## Integrations & Extensions in web Settings
 
-People connecting a service can find its account, delivery and sync settings under one name. With
-the selected assistant’s Integrations experiment on, each service appears once. The capability chips
+People connecting a service can find its account, delivery and sync settings under one name. The selected
+assistant shows each service once by default. Turning off **Unified Integrations & Extensions** in
+**Settings › Labs** brings back the separate Connectors, Channels, Inbox Sources and Extensions pages
+and the previous channel routing. Saved data and preferences carry over. The capability chips
 (All, Chat channels, Data sources, Tools & appearance) filter those rows. A service can match more
 than one chip. Each chip exposes its selection with `aria-pressed` and shows its matching count.
 When the assistant supplies the Integrations projection, the chips show its counts. A failed
@@ -5027,3 +5032,48 @@ and Back placement without losing drafts. Capability sections mount in one canon
 Account & connection, Chat & delivery, Inbox & sync, External sources, Extension settings,
 Information access, and Extension management. Single-pane standalone source details provide a
 same-assistant **Data flow** row when the split-pane view switcher is not visible.
+An extension with several channels uses the existing channel links in **Chat & delivery**. Opening a linked channel
+keeps the extension row selected and gives that channel its own address.
+
+The detail view organizes each integration across four attention levels using lazy shared primitives in
+`web/src/views/settings/integrations/primitives.tsx` (`IntegrationHero`, `SectionHeading`, `DisclosureRow`,
+`DangerZone`, `CrossAssistantBanner`, and `ReadOnlyBanner`), built exclusively from existing semantic tokens with zero
+first-screen bundle growth:
+
+- **L1 Hero**: `IntegrationHero` combines identity, origin pill, live single-line status (folding "No setup needed"
+  inline for zero-configuration extensions so empty configuration cards are omitted), the primary top-right enable
+  switch, and a conditional action strip for errors, missing setup secrets, sign-in, or a calm disabled notice.
+- **Context & read-only strips**: `CrossAssistantBanner` sits directly above L1 when viewing another assistant's
+  integration (preserving the explicit switch action); `ReadOnlyBanner` explains read-only or externally managed
+  integrations once directly below L1 instead of repeating empty read-only cards in individual slots.
+- **L2–L3 Sections**: `SectionHeading` (`text-sm font-medium text-ink-2`) separates top-level capability sections from
+  nested card subtitles (`text-[12px] text-ink-3`), omitting redundant child headings when a section holds one card.
+- **L4 Maintenance & Danger**: `DisclosureRow` folds low-frequency maintenance items (Personal information access,
+  Isolation, Updates, Contributions, Dependencies, Pack members, and About & permissions) with live status summaries
+  inside one grouped card, auto-expanding with semantic badges on sandbox blocks, available updates, or revision
+  conflicts. Built-in extensions omit disabled Update and Uninstall controls and note Persona updates inside About &
+  permissions. Destructive uninstall actions live at the bottom inside `DangerZone`. The four legacy Settings pages
+  stay unchanged when `integrations_v2` is turned off.
+
+## Searchable single-select for long extension enums (web, #17982)
+
+In Web Settings (`web/src/views/settings/Extensions.tsx`, shared by classic Extensions and unified
+`IntegrationDetail`), extension configuration fields with `enum` / `oneOf` keep the lightweight native `<select>`
+when there are **8 or fewer** options so short choices add zero friction. When a field has **more than 8** options,
+it automatically upgrades to the reusable `SearchableSelect` (`web/src/ui/SearchableSelect.tsx`):
+
+- **Trigger**: matches the existing settings field geometry (`h-8`, `rounded-control`, `bg-field`, `max-w-[320px]`,
+  `shadow-inset-field` or red validation ring), displays the selected label or muted placeholder (`text-ink-3`), and
+  exposes `id`, `aria-haspopup="listbox"`, `aria-expanded`, and `aria-invalid`.
+- **Adaptive surface**: desktop opens a viewport-safe portal popover (`bg-surface`, `shadow-overlay`, positioned with
+  `placeMenu`) that is never clipped by scrollable settings panels; phone widths (`max-sm`) open in the shared `Dialog`
+  bottom sheet. Rows keep a bounded scrolling listbox (`max-h-[50vh]`) and touch-friendly heights (`min-h-9`,
+  `pointer-coarse:min-h-11`).
+- **Search, ranking & clearable default**: reuses `SearchField`'s focus token (`SEARCH_FOCUS`) and clear affordance
+  (auto-focused on desktop open, with a one-click clear button) to match both display labels and raw option values
+  case-insensitively with whitespace-separated AND tokens, ranked predictably (exact value > exact label > prefix >
+  substring, preserving declaration order on ties). When the query is empty, the placeholder/default option stays
+  selectable at the top to clear back to `undefined`.
+- **Keyboard & feedback**: supports `ArrowDown` / `ArrowUp` navigation, `Enter` to select and restore focus to the
+  trigger, `Escape` or outside pointer interaction to dismiss without mutating the value, `bg-accent-tint` /
+  `text-accent-ink` + check mark on the active selection, and a localized empty state when nothing matches.

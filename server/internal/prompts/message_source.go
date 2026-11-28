@@ -181,6 +181,9 @@ func ItemSource(it proto.Item) *proto.MessageSource {
 	if source := ParseRelaySource(it.Text); source != nil {
 		return source
 	}
+	if extName, _, ok := parseExtensionEventFromItem(it.Text); ok {
+		return &proto.MessageSource{Kind: proto.SourceExtension, Title: extName}
+	}
 	return proto.SourceFromInjected(ParseInjected(it.Text))
 }
 

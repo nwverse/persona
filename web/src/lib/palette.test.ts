@@ -20,7 +20,8 @@ import {
   type MachinePanes,
   type PaletteCommand,
 } from "./palette";
-import { bindingsOf, SHORTCUTS } from "./shortcuts";
+import { bindingsOf } from "./shortcuts";
+import { SCOPE_LABEL, SHORTCUTS } from "./shortcut-catalog";
 import { buildTerminalTree, type PanesResponse } from "./terminals";
 import type { Session } from "./types";
 
@@ -113,7 +114,7 @@ describe("context commands (the hook other modules register into)", () => {
 
 describe("registered commands", () => {
   const all = new Set(SHORTCUTS.map((s) => s.id));
-  const base = { bindings: bindingsOf({}), available: (id: string) => all.has(id), run: () => {}, machines: [] as { id: string; name: string }[] };
+  const base = { bindings: bindingsOf({}), available: (id: string) => all.has(id), run: () => {}, machines: [] as { id: string; name: string }[], shortcuts: SHORTCUTS, scopeLabels: SCOPE_LABEL };
 
   it("lists every available command with its chord, grouped by where it works", () => {
     const list = appCommands(base);

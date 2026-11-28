@@ -488,9 +488,9 @@ func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
 		n.notifyHookEvent(ctx, req, in, stopSig)
 	}
 	// Every Bash call of every agent waits on this hook. Only the assistant's go to larkGate, and another agent's
-	// needs only the cua-driver check below: one that does not name cua-driver goes on here, before the card's
-	// title is looked up (a re-read of the transcript's tail) and its claude is watched (#2474).
-	if in.HookEventName == "PreToolUse" && in.ToolName == "Bash" && !bashNamesCua(in.ToolInput) && !n.isAssistantSession(in.SessionID) {
+	// needs only the cua-driver and op checks below: one that names neither goes on here, before the card's title is
+	// looked up (a re-read of the transcript's tail) and its claude is watched (#2474).
+	if in.HookEventName == "PreToolUse" && in.ToolName == "Bash" && !bashNamesCua(in.ToolInput) && !bashNamesOp(in.ToolInput) && !n.isAssistantSession(in.SessionID) {
 		return nil, nil
 	}
 
@@ -565,6 +565,10 @@ func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
 		if json.Unmarshal(in.ToolInput, &c) == nil {
 			if why := cuaBashVerdict(ctx, c.Command); why != "" { // its cua-driver calls, the same way (cua_gate.go)
 				n.logf("refused a cua-driver call in Bash for %s: protected app, or not checked", in.SessionID)
+				return preToolDecision("deny", why), nil
+			}
+			if why := opBashVerdict(c.Command); why != "" { // its own 1Password CLI calls (op_gate.go, #17679)
+				n.logf("refused a direct op call in Bash for %s: 1Password authorizes per process chain", in.SessionID)
 				return preToolDecision("deny", why), nil
 			}
 		}
@@ -890,7 +894,20 @@ func bashNamesCua(input json.RawMessage) bool {
 	var c struct {
 		Command string `json:"command"`
 	}
-	return json.Unmarshal(input, &c) == nil && strings.Contains(c.Command, "cua-driver")
+	return json.Unmarshal(input, &c) == nil && shellWordsMention(c.Command, "cua-driver")
+}
+
+// bashNamesOp is whether a Bash call needs the op gate. It is deliberately textual: a command the parser cannot
+// follow still reaches opBashVerdict, which then fails closed.
+func bashNamesOp(input json.RawMessage) bool {
+	var c struct {
+		Command string `json:"command"`
+	}
+	if json.Unmarshal(input, &c) != nil {
+		return false
+	}
+	calls, ok := opCalls(c.Command)
+	return len(calls) > 0 || !ok
 }
 
 func asksPhone(in hookInput) bool {
@@ -1167,10 +1184,14 @@ func toolSummary(name string, input json.RawMessage) string {
 // (assistantwire.AgentToolNames: reporting to its supervisor; the decisions, thread, repositories and links of the
 // todo it works on), handing a subtask to another computer and reading it back (assistant/dispatch.go), and a task
 // leader's task_plan and task_review (assistant/task_leader.go), task_spawn, and file_transfer (its audit names
-// the Agent that moved a file, assistant/file_transfer.go). The manager's come from the list it
+// the Agent that moved a file, assistant/file_transfer.go) and the shared knowledge tools. The manager's come from the list it
 // reads itself, so a tool it adds there gets its caller here too (#9089: the repository tools were added to one list
 // only, and every agent's call of them reached the hub with no session).
-var callerTools = slices.Concat(assistantwire.AgentToolNames, assistantwire.A2AToolNames, []string{"resource_status", "resource_acquire", "resource_get", "resource_renew", "resource_release", "resource_cancel", "dispatch_start", "dispatch_read", "task_plan", "task_review", "task_spawn", "secret_store", "file_transfer"})
+var callerTools = slices.Concat(assistantwire.AgentToolNames, assistantwire.A2AToolNames, []string{
+	"resource_status", "resource_acquire", "resource_get", "resource_renew", "resource_release", "resource_cancel",
+	"dispatch_start", "dispatch_read", "task_plan", "task_review", "task_spawn", "secret_store", "file_transfer",
+	assistantwire.KBAgentSearch, assistantwire.KBAgentRead,
+})
 
 // mcpCaller is the session an MCP call of tool name goes to the hub with: the one it names, else, for an agent's
 // tools that need to know whose call it is (callerTools), the session its pane runs. The rest go on as before, with

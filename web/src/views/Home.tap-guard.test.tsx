@@ -5,7 +5,7 @@
 import { act } from "react";
 import serializedDialog from "../lib/testdata/terminal-approval.json";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 vi.hoisted(() => {
@@ -48,6 +48,7 @@ const { Home, resetOverviewTapGuardForTest } = await import("./Home");
 const { getState } = await import("../lib/store");
 const { setTapGuardClockForTest, TAP_GUARD_ATTR, TAP_GUARD_MS } = await import("../lib/tap-guard");
 import type { Interaction, Session } from "../lib/types";
+import { approvalRules } from "../lib/approval-impact-load";
 
 const session = { machine_id: "mac", session_id: "s1", title: "agent 1", cwd: "/code", status: "idle", state: "needs_you" } as Session;
 const permission = { id: "p1", kind: "permission", machine_id: "mac", session_id: "s1", tool_name: "Bash", tool_input: { command: "git status" } } as Interaction;
@@ -85,6 +86,10 @@ afterEach(() => {
   host.remove();
   setTapGuardClockForTest(null);
 });
+
+
+// the approval rules a permission row reads come in a chunk of their own (lib/approval-impact-load.ts, #18057)
+beforeAll(() => approvalRules.load());
 
 describe("the overview's quick-answer rows", () => {
   it("answers at once when the row is part of opening the overview", async () => {

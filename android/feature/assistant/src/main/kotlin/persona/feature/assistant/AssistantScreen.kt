@@ -2085,11 +2085,12 @@ internal fun ConversationRow(
     val swipe = onArchive?.takeIf { menuEnabled }?.let {
         SwipeAction(stringResource(R.string.assistant_archive), PersonaIcons.archive, Status.Working, it)
     }
+    val deliveryHint = if (said == null) assistantDeliveryHint(session) else null
     val openMenu: (() -> Unit)? = if (menuEnabled) ({ menu = true }) else null
     if (LocalHomeDrawer.current) JSwipeActions(modifier, end = swipe) {
         Column {
             JSidebarHistoryRow(dated?.topic ?: title, ownStatus, selected, onOpen, openMenu,
-                stringResource(R.string.assistant_conversation_actions), hint = if (said == null) counts else null, hintMark = said,
+                stringResource(R.string.assistant_conversation_actions), hint = if (said == null) deliveryHint ?: counts else null, hintMark = said,
                 titleAccessory = accessory, titleLead = dated?.head, trailingAccessory = disclosure, working = leadActive)
             ConversationTagLabels(session, Modifier.padding(horizontal = Tokens.Space.l).padding(bottom = Tokens.Space.xs))
         }
@@ -2098,7 +2099,7 @@ internal fun ConversationRow(
         // characters in the wide window's 300dp list (2026-11-02), and a narrow drawer cut it short too.
         JRow(dated?.topic ?: title, onClick = onOpen, onLongClick = openMenu,
             titleAccessory = accessory, titleLead = dated?.head,
-            subtitle = if (said == null) session.lastText?.takeIf { it.isNotBlank() } else null,
+            subtitle = if (said == null) deliveryHint ?: session.lastText?.takeIf { it.isNotBlank() } else null,
             subtitleMark = said,
             leading = {
                 if (leadActive) JSpinner(Modifier.size(Tokens.Size.iconXS), color = PersonaTheme.palette.accent, stroke = SpinnerTokens.compactStroke)
