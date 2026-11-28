@@ -11,6 +11,14 @@ import engineMessages from "./locales/en/lib-engines.json";
 import workflowMessages from "./locales/en/lib-workflows.json";
 import attachedPhotoMessages from "./locales/en/chat-attachedphotos.json";
 import sidepanelMessages from "./locales/en/sidepanel.json";
+import closeoutMessages from "./locales/en/chat-closeout.json";
+import backgroundMessages from "./locales/en/chat-background.json";
+import agentStatusMessages from "./locales/en/chat-agent-status.json";
+import landMessageMessages from "./locales/en/chat-land-message.json";
+import workgroupDetailMessages from "./locales/en/chat-workgroup-details.json";
+import apiErrorDetailMessages from "./locales/en/chat-api-error-details.json";
+import agentQuotaMessages from "./locales/en/lib-agent-quota.json";
+import newAgentMessages from "./locales/en/lib-new-agent.json";
 
 describe("startupMatcher", () => {
   const inStartup = startupMatcher(["common", "settings.avatar", "todos.stage_"]);
@@ -111,5 +119,26 @@ describe("startupMatcher", () => {
         expect(configured(key), key).toBe(eager[namespace].has(name));
       }
     }
+  });
+
+  it("loads closeout and secondary detail words after the first screen", () => {
+    const configured = startupMatcher(startup);
+    const deferredCatalogs: Record<string, Record<string, string>> = {
+      "chat-closeout": closeoutMessages,
+      "chat-background": backgroundMessages,
+      "chat-agent-status": agentStatusMessages,
+      "chat-land-message": landMessageMessages,
+      "chat-workgroup-details": workgroupDetailMessages,
+      "chat-api-error-details": apiErrorDetailMessages,
+      "lib-agent-quota": agentQuotaMessages,
+    };
+    for (const [namespace, messages] of Object.entries(deferredCatalogs)) {
+      for (const name of Object.keys(messages)) {
+        const key = `${namespace}.${name}`;
+        expect(configured(key), key).toBe(false);
+      }
+    }
+    expect(typeof newAgentMessages.start_refused).toBe("string");
+    expect(configured("lib-new-agent.start_refused")).toBe(false);
   });
 });

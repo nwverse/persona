@@ -1,0 +1,23 @@
+{
+  "closeout_label": "收尾记录",
+  "closeout_own_claim": "Agent 自述",
+  "closeout_status_done": "已完成",
+  "closeout_status_not_done": "未完成",
+  "closeout_status_blocked": "已阻塞",
+  "closeout_blocked_on": "阻塞于：{waiting}",
+  "closeout_did": "变更内容",
+  "closeout_artifacts": "产出",
+  "closeout_merged": "合并",
+  "closeout_deployed": "部署",
+  "closeout_verified": "验证",
+  "closeout_missing": "仍需完成",
+  "closeout_yes": "自述：是",
+  "closeout_no": "自述：否",
+  "closeout_not_said": "未提及",
+  "closeout_confirmed": "hub 已核实",
+  "closeout_unchecked": "hub 未核实",
+  "closeout_found_merged_yes": "hub 核实已合并",
+  "closeout_found_merged_no": "hub 核实未合并",
+  "closeout_found_deployed_yes": "hub 核实已部署",
+  "closeout_found_deployed_no": "hub 核实未部署"
+}
