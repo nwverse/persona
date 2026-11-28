@@ -36,10 +36,7 @@ final class PlanStartUITests: XCTestCase {
         attachment.lifetime = .keepAlways
         add(attachment)
         if let dir = ProcessInfo.processInfo.environment["PERSONA_SHOTS"] {
-            let look = ProcessInfo.processInfo.environment["PERSONA_SHOTS_APPEARANCE"].map { "-" + $0 } ?? ""
-            let size = ProcessInfo.processInfo.environment["PERSONA_SHOTS_TEXT_SIZE"].map { "-" + $0 } ?? ""
-            try? screenshot.pngRepresentation.write(to: URL(fileURLWithPath: dir)
-                .appendingPathComponent(name + look + size + ".png"))
+            try? screenshot.pngRepresentation.write(to: URL(fileURLWithPath: dir).appendingPathComponent(name + ".png"))
         }
     }
 
@@ -56,43 +53,47 @@ final class PlanStartUITests: XCTestCase {
             offered = true  // an older hub keeps the legacy offer
         }
 
-        app = XCUIApplication()
-        let pair = "persona://pair?url=" + hub.addingPercentEncoding(withAllowedCharacters: .alphanumerics)! + "&token=mock"
-        app.launchArguments = ["-pairURL", pair, "-openChatsFresh", "YES", "-openAssistant",
-                               "server/b2e4d6f8-0000-4000-8000-000000000001", "-app.tab", "assistant"]
-        let look = ProcessInfo.processInfo.environment["PERSONA_SHOTS_APPEARANCE"] ?? "light"
-        if look == "light" || look == "dark" { app.launchArguments += ["-ui.scheme", look] }
-        if ProcessInfo.processInfo.environment["PERSONA_SHOTS_TEXT_SIZE"] == "largest" {
-            app.launchArguments += ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
-        }
-        app.launchPinned()
-        let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
-        let allow = springboard.buttons.matching(NSPredicate(format: "label IN %@", ["Allow", "允许"])).firstMatch
-        if allow.waitForExistence(timeout: 3) { allow.tap() }
+        for (look, size) in [("light", "standard"), ("dark", "standard"), ("light", "largest"), ("dark", "largest")] {
+            app = XCUIApplication()
+            let pair = "persona://pair?url=" + hub.addingPercentEncoding(withAllowedCharacters: .alphanumerics)! + "&token=mock"
+            app.launchArguments = ["-pairURL", pair, "-openChatsFresh", "YES", "-openAssistant",
+                                   "server/b2e4d6f8-0000-4000-8000-000000000001", "-app.tab", "assistant", "-ui.scheme", look]
+            if size == "largest" {
+                app.launchArguments += ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
+            }
+            app.launchPinned()
+            let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+            let allow = springboard.buttons.matching(NSPredicate(format: "label IN %@", ["Allow", "允许"])).firstMatch
+            if allow.waitForExistence(timeout: 3) { allow.tap() }
 
-        let title = app.descendants(matching: .any)["处理 PR #42 的 review 意见"]
-        XCTAssertTrue(title.waitForExistence(timeout: 60), "the open plan never rendered")
-        let trust = app.buttons["这些目录及子目录以后直接开"]
-        let startButton = app.buttons.matching(NSPredicate(format: "label == %@", "开始")).firstMatch
-        XCTAssertTrue(startButton.waitForExistence(timeout: 20), "withholding trust must not withhold Start")
-        if offered {
-            XCTAssertTrue(trust.waitForExistence(timeout: 10), "the server's uncovered task index was not offered")
-        } else {
-            XCTAssertFalse(trust.waitForExistence(timeout: 2), "a hard gate still offered an ineffective trust rule")
-        }
-        shot(offered ? "plan-start-offered" : "plan-start-withheld")
+            let title = app.descendants(matching: .any)["处理 PR #42 的 review 意见"]
+            XCTAssertTrue(title.waitForExistence(timeout: 60), "the open plan never rendered")
+            let trust = app.buttons["这些目录及子目录以后直接开"]
+            let startButton = app.buttons.matching(NSPredicate(format: "label == %@", "开始")).firstMatch
+            XCTAssertTrue(startButton.waitForExistence(timeout: 20), "withholding trust must not withhold Start")
+            if offered {
+                XCTAssertTrue(trust.waitForExistence(timeout: 10), "the server's uncovered task index was not offered")
+            } else {
+                XCTAssertFalse(trust.waitForExistence(timeout: 2), "a hard gate still offered an ineffective trust rule")
+            }
+            shot((offered ? "plan-start-offered-" : "plan-start-withheld-") + look + "-" + size)
 
-        if offered {
-            for _ in 0..<6 where !trust.isHittable { app.swipeUp() }
-            XCTAssertTrue(trust.isHittable)
-            trust.tap()
+            if look != "dark" || size != "largest" {
+                app.terminate()  // keep the same open plan for the next appearance
+                continue
+            }
+            if offered {
+                for _ in 0..<6 where !trust.isHittable { app.swipeUp() }
+                XCTAssertTrue(trust.isHittable)
+                trust.tap()
+            }
+            XCTAssertTrue(startButton.isHittable)
+            startButton.tap()
+            XCTAssertTrue(wait {
+                let log = try self.object(hub, "/mock/plan-starts")
+                guard let requests = log["requests"] as? [[String: Any]], let last = requests.last else { return false }
+                return last["remember"] as? Bool == offered
+            }, "Start did not send remember=\(offered) for the current projection")
         }
-        XCTAssertTrue(startButton.isHittable)
-        startButton.tap()
-        XCTAssertTrue(wait {
-            let log = try self.object(hub, "/mock/plan-starts")
-            guard let requests = log["requests"] as? [[String: Any]], let last = requests.last else { return false }
-            return last["remember"] as? Bool == offered
-        }, "Start did not send remember=\(offered) for the current projection")
     }
 }
