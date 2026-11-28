@@ -54,9 +54,9 @@ import {
   resolveIntegrationTarget,
   resolveSourceItem,
   type IntegrationItem,
-  type IntegrationSubscriptionAlert,
   type IntegrationTone,
   type LarkGatewaySummary,
+  type SubscriptionAlertSummary,
 } from "./integrations/catalog";
 import { ownedAssistant } from "../../lib/scoped-assistant-api";
 import { useScopedAssistant } from "./integrations/useScopedAssistant";
@@ -156,7 +156,7 @@ function ItemMark({ item }: { item: IntegrationItem }) {
   );
 }
 
-function SubscriptionAlertBadge({ alert }: { alert: IntegrationSubscriptionAlert }) {
+function SubscriptionAlertBadge({ alert }: { alert: SubscriptionAlertSummary }) {
   return (
     <span
       data-subscription-alert-badge={alert.state}
