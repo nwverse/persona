@@ -1587,7 +1587,6 @@
    "node.configure": 1,
    "node.info": 2,
    "ping": 2,
-   "provider.models": 1,
    "quota.query": 1,
    "relay": 2,
    "session.watch": 2,
@@ -1599,8 +1598,6 @@
    "ui.page.resume": 1,
    "ui.render": 1,
    "unpair": 1,
-   "upgrade.health": 1,
-   "upgrade.prepare": 1,
    "usage.query": 1
   }
  },
