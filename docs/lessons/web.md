@@ -1,5 +1,21 @@
 # Lessons: web UI and interactions
 
+## Inline marks and click-only modules on the first screen: measure each move (#18057)
+
+The first screen went 4,270 B over `FIRST_SCREEN_BUDGET` in ja from four features. Moving their code behind
+`lib/on-demand.ts` gave back very different amounts, measured with the build's own count on one base: the approval rules
+of a "Needs you" row −1,360 B (with `lib/command-prompt.ts`, so the chat's cards ask `isCommandPrompt` without the rest of
+`lib/command-ask.ts`), an avatar's vendor and engine tables −521 B, a single Agent menu's layout −63 B. NavPageIcon gave
+nothing: it already loads its artwork on demand, and what is left is the sidebar passing the icon's address. The shared
+helper cost 80 B on its own, so it pays only once several loaders use it. The largest win was not code: six Agent marks and
+two connector marks that Vite inlined as data URIs (under `assetsInlineLimit`) were about 3.6 KB of every first screen;
+as `?no-inline` files they load beside it. Such a mark keeps its final box from the first frame, so nothing moves when the
+file lands, and falls back to its letter or generic icon on a failed load (`ui/mark-file.ts`); a mask cannot report a
+failure, so a probe `Image` asks for the file once a page. Tests that open a menu or read an avatar right after rendering
+load the module first (`agentMenuLayout.load()`, `avatarParts.load()`, `approvalRules.load()`), and one test per loader
+checks what shows before it is in. React 19's `renderToStaticMarkup` puts an image preload `<link>` before an `<img>` of a
+file, which a test reading the first tag has to skip.
+
 ## Split a click-only overlay without moving its owner state
 
 A lazy overlay saves useful first-screen code only when its items and rendering move too. Keep the button or chip,

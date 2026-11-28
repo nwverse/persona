@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -194,14 +195,6 @@ func (d *Devices) updateEngineChoice(ctx context.Context, machine string, next f
 	return nil
 }
 
-// engineUse is what engine.use carries: the single engine (all an older node reads) and the set with its default
-// (read by nodes that report proto.NodeInfo.EngineHosts). Hosts is never nil: [] is the empty set, not "no set".
-type engineUse struct {
-	Engine  string   `json:"engine"`
-	Hosts   []string `json:"hosts"`
-	Default string   `json:"default"`
-}
-
 // useEngine tells a connected node the set the user chose, if any: a machine never set is left alone (its node
 // starts on herdr, and an old node never sees a method it does not know). An older node takes the single engine and
 // ignores the set (proto.Machine.EngineSetsUnsupported says so when that is not the same). Calls take turns per machine and each sends
@@ -215,7 +208,9 @@ func (m *Machine) useEngine(ctx context.Context, peer *rpc.Peer) error {
 		return nil
 	}
 	engine := proto.LegacyEngine(c)
-	err := peer.Call(ctx, "engine.use", engineUse{Engine: engine, Hosts: c.Hosts, Default: c.Default}, nil)
+	_, err := buswire.Call(ctx, peer, devicewire.EngineUseMethod, devicewire.EngineUseParams{
+		Engine: engine, Hosts: c.Hosts, Default: c.Default,
+	})
 	if err != nil && !restartingError(err) {
 		m.d.logf("[%s] the node did not take engine %s %v (it stays on its own engine until updated): %v", m.cfg.ID, engine, c.Hosts, err)
 	}

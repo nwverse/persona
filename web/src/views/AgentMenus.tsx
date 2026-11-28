@@ -22,6 +22,7 @@ import { t } from "../i18n";
 import { lazy, Suspense, useEffect, type ComponentType } from "react";
 import type { SpaceMenuProps } from "./SpaceMenu";
 import { lazyDialog } from "./LazyOverlay";
+import { onDemand } from "../lib/on-demand";
 
 export type NoticeTone = "ok" | "error" | "info";
 export interface ArchiveCloseActions {
@@ -53,6 +54,10 @@ export interface MarkSeenDialogProps {
   list: Session[] | null; release?: Session[]; onClose: () => void; onDone?: () => void;
   onMarkSeen?: (sessions: Session[]) => void | Promise<void>; onNotice?: (message: string, tone: NoticeTone) => void;
 }
+
+/** How a single Agent's menu is laid out (views/agent-menu-layout.ts): loaded when the chat's ⋯ first opens, so it is
+ *  not on every first screen (#18057); the chat's ⋯ opens once it is in. A row's menu lays itself out in NodeMenu's chunk. */
+export const agentMenuLayout = onDemand(() => import("./agent-menu-layout"));
 
 const isPromiseLike = (v: unknown): v is PromiseLike<unknown> => Boolean(v) && typeof (v as PromiseLike<unknown>).then === "function";
 const LazyMarkSeenDialog = lazyDialog((): Promise<ComponentType<MarkSeenDialogProps & { open: boolean }>> => import("./MarkSeenDialog").then((m) => m.MarkSeenDialogBody));
