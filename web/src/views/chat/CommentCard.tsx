@@ -176,10 +176,40 @@ export function CommentsChip({ draftKey, comments, onRemove, onAddImages }: {
   } | null>(null);
   const editedQuote = editing && comments.find((q) => q.id === editing.id);
   const chipRef = useRef<HTMLButtonElement>(null);
+  const popRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (editing && !editedQuote) setEditing(null);
   }, [editing, editedQuote]);
+
+  const dismissCleanup = useRef<(() => void) | null>(null);
+  const close = () => {
+    dismissCleanup.current?.();
+    dismissCleanup.current = null;
+    setOpen(false);
+  };
+  const armDismissal = () => {
+    dismissCleanup.current?.();
+    const onDown = (e: PointerEvent) => {
+      if (!(e.target instanceof Node)) return;
+      if (chipRef.current?.contains(e.target) || popRef.current?.contains(e.target)) return;
+      close();
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      e.stopPropagation();
+      close();
+      chipRef.current?.focus({ preventScroll: true });
+    };
+    document.addEventListener("pointerdown", onDown, true);
+    window.addEventListener("keydown", onKey, true);
+    dismissCleanup.current = () => {
+      document.removeEventListener("pointerdown", onDown, true);
+      window.removeEventListener("keydown", onKey, true);
+    };
+  };
+  useEffect(() => () => dismissCleanup.current?.(), []);
 
   if (!comments.length) return null;
 
@@ -189,12 +219,13 @@ export function CommentsChip({ draftKey, comments, onRemove, onAddImages }: {
       draftKey={draftKey}
       comments={comments}
       chipRef={chipRef}
-      onClose={() => setOpen(false)}
+      popRef={popRef}
+      onClose={close}
       onRemove={onRemove}
       onEdit={(q, n, context) => {
         const r = chipRef.current?.getBoundingClientRect();
         const c = q.comment!;
-        setOpen(false);
+        close();
         setEditing({
           id: q.id!,
           n,
@@ -216,10 +247,14 @@ export function CommentsChip({ draftKey, comments, onRemove, onAddImages }: {
         aria-expanded={open}
         aria-haspopup="dialog"
         onClick={() => {
-          if (!open && draftKey) void preloadCommentBar().catch(() => {});
+          if (open) close();
+          else {
+            if (draftKey) void preloadCommentBar().catch(() => {});
+            armDismissal();
+            setOpen(true);
+          }
           // Edits are live-persisted to the quote store via onDraftChange, so closing the editor keeps any typed note.
           setEditing(null);
-          setOpen((o) => !o);
         }}
         className="inline-flex h-7 max-w-full items-center gap-1.5 rounded-full bg-accent-tint px-2.5 text-[12px] font-medium whitespace-nowrap text-accent-ink transition-[filter,transform] duration-150 hover:brightness-95 active:scale-[0.98] dark:hover:brightness-110"
         style={{ animation: `pop-in 160ms ${EASE} both` }}

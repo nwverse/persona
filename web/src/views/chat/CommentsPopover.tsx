@@ -1,5 +1,5 @@
 // The comments chip's click-open popover, loaded on demand (CommentCard.tsx keeps the chip, sent cards and editor).
-import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import { useLayoutEffect, useState, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { t } from "../../i18n";
 import type { DraftQuote } from "../../lib/drafts";
@@ -11,15 +11,15 @@ const POPOVER_MAX_W = 340;
 const EDGE = 8;
 const GAP = 6;
 
-export function CommentsPopover({ draftKey, comments, chipRef, onEdit, onRemove, onClose }: {
+export function CommentsPopover({ draftKey, comments, chipRef, popRef, onEdit, onRemove, onClose }: {
   draftKey?: string;
   comments: readonly DraftQuote[];
   chipRef: RefObject<HTMLButtonElement | null>;
+  popRef: RefObject<HTMLDivElement | null>;
   onEdit: (quote: DraftQuote, n: number, context: string) => void;
   onRemove: (id: string) => void;
   onClose: () => void;
 }) {
-  const popRef = useRef<HTMLDivElement>(null);
   const [place, setPlace] = useState<{ left: number; bottom: number; maxHeight: number } | null>(null);
 
   useLayoutEffect(() => {
@@ -42,27 +42,6 @@ export function CommentsPopover({ draftKey, comments, chipRef, onEdit, onRemove,
       window.removeEventListener("scroll", update, true);
     };
   }, [chipRef, comments.length]);
-
-  useEffect(() => {
-    const onDown = (e: PointerEvent) => {
-      if (!(e.target instanceof Node)) return;
-      if (chipRef.current?.contains(e.target) || popRef.current?.contains(e.target)) return;
-      onClose();
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
-      e.preventDefault();
-      e.stopPropagation();
-      onClose();
-      chipRef.current?.focus({ preventScroll: true });
-    };
-    document.addEventListener("pointerdown", onDown, true);
-    window.addEventListener("keydown", onKey, true);
-    return () => {
-      document.removeEventListener("pointerdown", onDown, true);
-      window.removeEventListener("keydown", onKey, true);
-    };
-  }, [chipRef, onClose]);
 
   if (typeof document === "undefined") return null;
   return createPortal(

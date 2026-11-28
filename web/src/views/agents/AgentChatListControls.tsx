@@ -1,4 +1,4 @@
-import { memo, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { t } from "../../i18n";
 import { flipPin } from "../../lib/agent-actions";
 import {
@@ -65,6 +65,36 @@ export function AgentFilterButton({
   const filterMenu = useMenu();
   const count = activeFilterCount(filters);
 
+  const dismissCleanup = useRef<(() => void) | null>(null);
+  const close = () => {
+    dismissCleanup.current?.();
+    dismissCleanup.current = null;
+    filterMenu.close();
+  };
+  const armDismissal = (anchor: HTMLElement) => {
+    dismissCleanup.current?.();
+    const onDown = (e: PointerEvent) => {
+      const target = e.target;
+      if (target instanceof Element && target.closest('[role="menu"]')) return;
+      if (target instanceof Node && anchor?.contains(target)) return;
+      close();
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      e.stopPropagation();
+      close();
+      anchor?.focus({ preventScroll: true });
+    };
+    document.addEventListener("pointerdown", onDown, true);
+    window.addEventListener("keydown", onKey, true);
+    dismissCleanup.current = () => {
+      document.removeEventListener("pointerdown", onDown, true);
+      window.removeEventListener("keydown", onKey, true);
+    };
+  };
+  useEffect(() => () => dismissCleanup.current?.(), []);
+
   const filterLabel = count > 0 ? `${t("lib-agent-filter.filter")} (${count})` : t("lib-agent-filter.filter");
   // the title row's other icon buttons' size and colors (⋯, fold all), and their 44 px box on a touch screen (they sit
   // 4 px apart: centred touch-hit squares would overlap); lit like ⋯ under a sort while something is on
@@ -74,7 +104,11 @@ export function AgentFilterButton({
       <button
         type="button"
         onClick={(e) => {
-          filterMenu.open(e);
+          if (filterMenu.anchor) close();
+          else {
+            armDismissal(e.currentTarget);
+            filterMenu.open(e);
+          }
         }}
         aria-haspopup="menu"
         aria-expanded={Boolean(filterMenu.anchor)}
@@ -99,7 +133,7 @@ export function AgentFilterButton({
           count={count}
           chatList={chatList}
           onToggleChatList={onToggleChatList}
-          onClose={filterMenu.close}
+          onClose={close}
         />
       )}
     </>
