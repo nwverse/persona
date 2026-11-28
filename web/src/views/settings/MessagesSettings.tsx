@@ -25,7 +25,7 @@ export function MessagesSettings() {
 
   return (
     <>
-      <p className="mb-5 px-1 text-[12.5px] leading-relaxed text-ink-3">
+      <p className="mb-5 px-1 text-tree-row leading-relaxed text-ink-3">
         {t("settings-messages.intro")}
       </p>
 

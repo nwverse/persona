@@ -356,7 +356,7 @@ function PartView({ part, sourceId, account }: { part: MessagingPart; sourceId: 
       );
     case "code":
       return (
-        <pre className="overflow-x-auto rounded-[8px] bg-field p-2.5 text-[12px] leading-snug text-ink">
+        <pre className="overflow-x-auto rounded-[8px] bg-field p-2.5 text-xs leading-snug text-ink">
           <code>{part.text}</code>
         </pre>
       );
