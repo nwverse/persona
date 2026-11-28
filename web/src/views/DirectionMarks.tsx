@@ -17,7 +17,7 @@ export const DirectionCountsText = memo(function DirectionCountsText({ direction
   if (!direction.running && !needsYou && !toVerify) return null;
   const title = [needsYou, toVerify].filter(Boolean).join(" · ") || undefined;
   return (
-    <span title={title} data-direction-counts data-running={direction.running || undefined} className={cx("flex shrink-0 items-center gap-1 whitespace-nowrap text-[11px] text-ink-3 tabular-nums", className)}>
+    <span title={title} data-direction-counts data-running={direction.running || undefined} className={cx("inline-flex shrink-0 items-center gap-1 px-0.5 whitespace-nowrap text-[11px] text-ink-3 tabular-nums", className)}>
       {direction.running && <StatusMark state="working" size="sm" />}
       {needsYou && <span className="font-semibold text-attention">{needsYou}</span>}
       {needsYou && toVerify && <span aria-hidden>·</span>}
