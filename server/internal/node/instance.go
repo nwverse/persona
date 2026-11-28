@@ -26,5 +26,5 @@ func processInstance() *proto.NodeInstance {
 
 // newProcessInstance is the instance of a process with that id, pid and start time.
 func newProcessInstance(id string, pid int, started time.Time) proto.NodeInstance {
-	return proto.NodeInstance{ID: id, PID: pid, StartedAt: started.UTC()}
+	return proto.NodeInstance{ID: proto.NodeInstanceID(id), PID: pid, StartedAt: started.UTC()}
 }

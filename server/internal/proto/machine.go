@@ -280,10 +280,13 @@ type NodeInfo struct {
 // that keeps the PID makes a new one); PID is the operating system's process id; StartedAt is when this process image
 // started, in UTC. It identifies the process only: nothing about the node's state rides on it.
 type NodeInstance struct {
-	ID        string    `json:"id"`
-	PID       int       `json:"pid"`
-	StartedAt time.Time `json:"started_at"`
+	ID        NodeInstanceID `json:"id"`
+	PID       int            `json:"pid"`
+	StartedAt time.Time      `json:"started_at"`
 }
+
+// NodeInstanceID is NodeInstance.ID: a UUIDv4 naming one run of a node process, never another kind of id.
+type NodeInstanceID string
 
 // Valid: an id, a positive PID and a start time are all there (a node that sends less is read as not reporting one).
 func (i *NodeInstance) Valid() bool {

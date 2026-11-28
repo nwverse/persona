@@ -22,7 +22,7 @@ func TestNodeInfoReportsItsProcessInstance(t *testing.T) {
 	if info.Instance.PID != os.Getpid() {
 		t.Errorf("pid %d, want %d", info.Instance.PID, os.Getpid())
 	}
-	if !uidPattern.MatchString(info.Instance.ID) {
+	if !uidPattern.MatchString(string(info.Instance.ID)) {
 		t.Errorf("id %q is not a UUIDv4", info.Instance.ID)
 	}
 	if s := info.Instance.StartedAt; s.After(time.Now()) || s.Location() != time.UTC {
