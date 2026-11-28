@@ -7,5 +7,6 @@
   "category": "Let it read {name}",
   "load_failed": "Couldn't load what it may read: {error}",
   "unconfirmed": "Couldn't confirm what this extension may read.",
-  "save_failed": "Couldn't change what it may read: {error}"
+  "save_failed": "Couldn't change what it may read: {error}",
+  "conflict_review": "Access changed elsewhere. Review the current permissions and choose again."
 }
