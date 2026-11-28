@@ -24,6 +24,12 @@ different component tree at the split-pane breakpoint discards unsaved input. A 
 when a GET overlaps it. Read again after the PUT to reconcile the displayed state and ignore the overlapping reply once
 that follow-up starts.
 
+## Extension view parsing belongs with the response readers (#18029)
+
+The sidebar needs slot metadata, and idle extension renderers need presentation helpers. Keep both independent of the
+declarative view decoder so opening the shell and preloading the renderer can skip parsing code. Check both the
+language-specific first-screen budgets and the idle budget in the same production build.
+
 ## Configuration editors share the resource's write order (#17762)
 
 A layout can remount an editor while its save is in flight. Put the confirmed snapshot, draft and write queue under the
