@@ -404,7 +404,6 @@
   "slim_wait_prereq": "Waiting on prerequisite",
   "slim_wait_prereq_target": "Waiting on: {target}",
   "slim_wait_target": "Waiting: {target}",
-  "slim_wait_external": "Waiting",
   "slim_wait_reply": "Awaiting reply",
   "slim_wait_reply_target": "Reply: {target}",
   "slim_wait_merge_review": "Awaiting review",

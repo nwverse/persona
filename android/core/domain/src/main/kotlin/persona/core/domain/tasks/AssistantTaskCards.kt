@@ -35,6 +35,7 @@ data class DispatchedTask(
     val error: String? = null,
     val wake: String? = null,
     val key: String? = null,
+    val placementWait: String? = null,
 )
 
 /** The hand-off cards under a reply that dispatched work: the tasks, in plan order. Each card opens its Agent. */
@@ -232,7 +233,7 @@ object AssistantTaskCards {
                     error = planned?.error,
                     // A plan's tasks are New. A standalone task item's wake is the badge (#5110).
                     wake = if (card.identity.index == null) card.records.lastOrNull { it.kind == "task" }?.field("wake") else null,
-                    key = card.identity.id)
+                    key = card.identity.id, placementWait = planned?.placementWait)
             })
         }
         val drawn = if (inline) drawnPlans(feed, plans, dispatched.keys) else emptySet()

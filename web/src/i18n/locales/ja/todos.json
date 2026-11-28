@@ -394,7 +394,6 @@
   "slim_wait_prereq": "前提待ち",
   "slim_wait_prereq_target": "前提待ち：{target}",
   "slim_wait_target": "待ち：{target}",
-  "slim_wait_external": "外部待ち",
   "slim_wait_reply": "返信待ち",
   "slim_wait_reply_target": "返信待ち：{target}",
   "slim_wait_merge_review": "レビュー待ち",
