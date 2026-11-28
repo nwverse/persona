@@ -16,6 +16,11 @@ load the module first (`agentMenuLayout.load()`, `avatarParts.load()`, `approval
 checks what shows before it is in. React 19's `renderToStaticMarkup` puts an image preload `<link>` before an `<img>` of a
 file, which a test reading the first tag has to skip.
 
+Moving a module off the first screen can push the idle tier over `IDLE_TIER_BUDGET` instead (#18099): an idle
+`lazyPage` (the palette) that imports it now counts its chunk. #18087's `lib/shortcut-catalog.ts` added 640 B there.
+Give the idle page a module with only what it reads (`lib/shortcut-labels.ts`): files under 1 KB count raw bytes, not
+gzip, so every name it does not need costs. Read the idle line of the build after any first-screen move.
+
 ## Split a click-only overlay without moving its owner state
 
 A lazy overlay saves useful first-screen code only when its items and rendering move too. Keep the button or chip,
