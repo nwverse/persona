@@ -10,6 +10,9 @@ import (
 // It says which session changed and whether a turn of it just ended, and nothing of what changed: the extension reads
 // the session again through the routes its scopes open. The hub sends it from what it is told anyway (the manager's
 // session list, its cards, a node's Stop hook): it starts no watch on the computer and reads no transcript.
+//
+// Whether the extensions are shown the session, and whose it is, are settled where the change is noted, in the
+// caller's own turn; the goroutine that sends reads only the backlog, never a computer's sessions.
 
 // eventAgentChanged is the topic (extension.EventTopics; it needs agents.read, extension.EventScopes).
 const eventAgentChanged = "agent.changed"
@@ -22,7 +25,9 @@ type agentChanged struct {
 	Ended bool `json:"ended,omitempty"`
 }
 
-type agentKey struct{ machine, session string }
+// agentKey is one session, and the manager its computer belonged to when it changed: that manager's extensions are
+// the ones told.
+type agentKey struct{ owner, machine, session string }
 
 // agentState is what of a session's row the event is about: the fields a client reads to tell whether it works, waits
 // for its owner or stopped. Not the transcript's size or revision, which move with every step.
@@ -85,8 +90,9 @@ type agentSeen struct {
 }
 
 // rows compares machine's list, as the apps get it, with the one before and returns the sessions whose state changed
-// (ended: its status left working), a session new to the list among them. A session gone from the list is forgotten
-// and not told of: the hub can no longer say whether the extensions are shown it.
+// (ended: its status left working), a session new to the list among them. Never a space's conversation
+// (spaceSession, as sessionHiddenFromExtensions has it): its state is kept, and nothing is told of it. A session gone
+// from the list is forgotten and not told of: the hub can no longer say whether the extensions are shown it.
 func (q *agentChanges) rows(machine string, list []proto.Session) (changed []agentChanged) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -104,7 +110,7 @@ func (q *agentChanges) rows(machine string, list []proto.Session) (changed []age
 		now := agentStateOf(s)
 		old, had := prev[s.SessionID]
 		prev[s.SessionID] = agentSeen{state: now, pass: q.pass}
-		if !known || had && old.state == now {
+		if !known || had && old.state == now || spaceSession(s) {
 			continue
 		}
 		changed = append(changed, agentChanged{MachineID: machine, SessionID: s.SessionID,
@@ -142,8 +148,9 @@ func (q *agentChanges) mark(k agentKey, ended bool) (start bool) {
 }
 
 // drain sends the backlog, the session that changed first first, until it is empty. A change marked while one is
-// being sent is sent after it.
-func (q *agentChanges) drain(send func(agentChanged)) {
+// being sent is sent after it. It reads nothing of the hub but the backlog: whether the extensions are shown the
+// session, and whose it is, were settled when the change was marked.
+func (q *agentChanges) drain(send func(k agentKey, ended bool)) {
 	for {
 		q.mu.Lock()
 		if len(q.order) == 0 {
@@ -156,45 +163,52 @@ func (q *agentChanges) drain(send func(agentChanged)) {
 		ended := q.pending[k]
 		delete(q.pending, k)
 		q.mu.Unlock()
-		send(agentChanged{MachineID: k.machine, SessionID: k.session, Ended: ended})
+		send(k, ended)
 	}
 }
 
-// agentChanged tells the extensions that session sid of computer machine changed, soon: the caller is not held (it
-// may hold the session list's lock, or be a node's event in its turn).
-func (h *Hub) agentChanged(machine, sid string, ended bool) {
+// agentChanged tells manager owner's extensions that session sid of computer machine changed, soon: the caller is
+// not held (it may hold the session list's lock, or be a node's event in its turn). The caller has checked that the
+// extensions are shown the session.
+func (h *Hub) agentChanged(owner, machine, sid string, ended bool) {
 	if machine == "" || sid == "" {
 		return
 	}
-	if h.agentChanges.mark(agentKey{machine, sid}, ended) {
+	if h.agentChanges.mark(agentKey{owner, machine, sid}, ended) {
 		go h.agentChanges.drain(h.sendAgentChanged)
 	}
 }
 
-// agentRowsChanged tells the extensions of the sessions of m whose state changed in list, the one the apps are being
-// sent (broadcastSessions).
-func (h *Hub) agentRowsChanged(m *Machine, list []proto.Session) {
+// agentRowsChanged tells the extensions of the sessions of m, owner's computer, whose state changed in list, the one
+// the apps are being sent (broadcastSessions).
+func (h *Hub) agentRowsChanged(owner string, m *Machine, list []proto.Session) {
 	for _, c := range h.agentChanges.rows(m.cfg.ID, list) {
-		h.agentChanged(c.MachineID, c.SessionID, c.Ended)
+		h.agentChanged(owner, c.MachineID, c.SessionID, c.Ended)
 	}
+}
+
+// agentTurnEnded tells the extensions that a turn of session sid of computer machine ended (its Stop hook ran).
+// Never of a session they are not shown (sessionHiddenFromExtensions: one of a space, or one the hub does not list).
+func (h *Hub) agentTurnEnded(machine, sid string) {
+	if sid == "" || h.sessionHiddenFromExtensions(machine, sid) {
+		return
+	}
+	h.agentChanged(h.machineOwner(machine), machine, sid, true)
 }
 
 // agentCardChanged tells the extensions that a card of a session was raised or is over. Never of a card they are not
-// shown (hiddenFromExtensions: a private one, one of a space), nor of a display copy, whose own card says it of the
-// session it belongs to.
+// shown (hiddenFromExtensions: a private one, one of a space), of a session they are not shown
+// (sessionHiddenFromExtensions), nor of a display copy, whose own card says it of the session it belongs to.
 func (h *Hub) agentCardChanged(ix proto.Interaction) {
-	if ix.MirrorOf != "" || ix.MachineID == "" || ix.SessionID == "" || h.hiddenFromExtensions(ix) {
+	if ix.MirrorOf != "" || ix.MachineID == "" || ix.SessionID == "" || h.hiddenFromExtensions(ix) ||
+		h.sessionHiddenFromExtensions(ix.MachineID, ix.SessionID) {
 		return
 	}
-	h.agentChanged(ix.MachineID, ix.SessionID, false)
+	h.agentChanged(h.machineOwner(ix.MachineID), ix.MachineID, ix.SessionID, false)
 }
 
-// sendAgentChanged sends one event to the extensions of the manager the session's computer belongs to, and only that
-// manager's (emitToExtensions). Checked as it is sent: never of a session the extensions are not shown
-// (sessionHiddenFromExtensions: one of a space, or one the hub does not list).
-func (h *Hub) sendAgentChanged(c agentChanged) {
-	if h.sessionHiddenFromExtensions(c.MachineID, c.SessionID) {
-		return
-	}
-	h.emitToExtensions(h.machineOwner(c.MachineID), eventAgentChanged, c)
+// sendAgentChanged sends one event to the extensions of the manager the session's computer belonged to when it
+// changed, and only that manager's (emitToExtensions).
+func (h *Hub) sendAgentChanged(k agentKey, ended bool) {
+	h.emitToExtensions(k.owner, eventAgentChanged, agentChanged{MachineID: k.machine, SessionID: k.session, Ended: ended})
 }

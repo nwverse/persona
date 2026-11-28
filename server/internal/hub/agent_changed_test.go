@@ -384,15 +384,15 @@ func TestAgentChangedGoesToTheSessionsManagerOnly(t *testing.T) {
 // waiting, its ended or-ed, and the sessions go out in the order they first changed.
 func TestAgentChangedBacklogIsOneASession(t *testing.T) {
 	var q agentChanges
-	s1, s2 := agentKey{"ma", "s1"}, agentKey{"ma", "s2"}
+	s1, s2 := agentKey{"m", "ma", "s1"}, agentKey{"m", "ma", "s2"}
 	var sent []agentChanged
 	sending, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
-	send := func(c agentChanged) {
+	send := func(k agentKey, ended bool) {
 		if len(sent) == 0 {
 			close(sending)
 			<-release // the bus is held: what changes meanwhile waits
 		}
-		sent = append(sent, c)
+		sent = append(sent, agentChanged{MachineID: k.machine, SessionID: k.session, Ended: ended})
 	}
 	if !q.mark(s1, false) {
 		t.Fatal("the first change starts no drain")
@@ -450,7 +450,7 @@ func TestAgentChangedFoldsEverySourceIntoOne(t *testing.T) {
 	s3.PendingInteractions, s3.Status, s3.State = 0, proto.StatusIdle, proto.StateUnread
 	maSessions(h, s3, s4)
 	q.mu.Lock()
-	if len(q.pending) != 2 || !slices.Equal(q.order, []agentKey{{"ma", "s4"}, {"ma", "s3"}}) || !q.pending[agentKey{"ma", "s3"}] {
+	if s3, s4 := (agentKey{assistantwire.AssistantID, "ma", "s3"}), (agentKey{assistantwire.AssistantID, "ma", "s4"}); len(q.pending) != 2 || !slices.Equal(q.order, []agentKey{s4, s3}) || !q.pending[s3] {
 		t.Fatalf("the backlog: %v in order %v, want s4 then s3 (ended)", q.pending, q.order)
 	}
 	q.mu.Unlock()
