@@ -27,7 +27,8 @@ import { href, navigate, type Route } from "../lib/router";
 import { composing } from "../lib/send-history";
 import { useAgentSessions } from "../lib/sessions";
 import { PALETTE_RECENT_CHATS, shownChats, useRecentChats } from "../lib/recent-chats";
-import { chordParts, handlerOf, runShortcut, SCOPE_LABEL, useBindings, type Bindings } from "../lib/shortcuts";
+import { chordParts, handlerOf, runShortcut, useBindings, type Bindings } from "../lib/shortcuts";
+import { SCOPE_LABEL, SHORTCUTS } from "../lib/shortcut-catalog";
 import { useStore } from "../lib/store";
 import { buildTerminalTree, type PanesResponse } from "../lib/terminals";
 import { NO_PINS, type AgentPins } from "../lib/pins";
@@ -824,7 +825,7 @@ function PaletteView({
       : typeof controlledContextCommands === "function"
         ? controlledContextCommands({ route, pane })
         : [...controlledContextCommands];
-    const all = [...ctxCmds, ...appCommands({ bindings, available, run, machines: machines.map((m) => ({ id: m.id, name: m.name })), extra })];
+    const all = [...ctxCmds, ...appCommands({ bindings, available, run, machines: machines.map((m) => ({ id: m.id, name: m.name })), shortcuts: SHORTCUTS, scopeLabels: SCOPE_LABEL, extra })];
     return filterCommands(all, text).map((cmd) => ({ kind: "command" as const, key: cmd.id, cmd }));
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `route` is parsed anew each render; its path says it all
   }, [open, mode, text, controlledCommands, controlledContextCommands, isCommandAvailable, onRunCommand, bindings, machines, pane?.mid, pane?.sid, formatHref(route), onNewAgent, recentChats, sessions, assistant, preferTab, nodeCommandsToken, go, notify, resolveConversationRoute]);

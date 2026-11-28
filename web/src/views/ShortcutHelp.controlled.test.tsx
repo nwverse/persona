@@ -6,7 +6,7 @@ import { act, startTransition, StrictMode, Suspense, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../i18n";
-import type { Bindings, LocalShortcut, Platform, ShortcutDef, ShortcutPrefs } from "../lib/shortcuts";
+import type { Bindings, LabeledLocalShortcut, LabeledShortcutDef, Platform, ShortcutPrefs } from "../lib/shortcuts";
 import type { ShortcutHelpDeps } from "./ShortcutHelp";
 
 const mocks = vi.hoisted(() => ({
@@ -65,14 +65,14 @@ const deferred = <T,>() => {
   return { promise, resolve, reject };
 };
 
-const SAMPLE_SHORTCUTS: readonly ShortcutDef[] = [
+const SAMPLE_SHORTCUTS: readonly LabeledShortcutDef[] = [
   { id: "jump", label: "Jump", chord: "Mod+K", scope: "global" },
   { id: "help", label: "Help", chord: "Mod+/", scope: "global" },
   { id: "term", label: "Toggle terminal", chord: "Mod+J", scope: "session" },
   { id: "group", label: "Group sidebar", chord: "Mod+E", scope: "sidebar" },
 ];
 
-const SAMPLE_LOCAL: readonly LocalShortcut[] = [
+const SAMPLE_LOCAL: readonly LabeledLocalShortcut[] = [
   { id: "terminal-find", label: "Find in terminal", chord: { mac: "Mod+F", other: "Mod+Shift+F" }, note: "Terminal note on non-Mac" },
 ];
 

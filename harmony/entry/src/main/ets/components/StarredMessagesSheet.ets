@@ -1,5 +1,6 @@
 import { pasteboard } from '@kit.BasicServicesKit';
 import {
+  clipMarkdownPreview,
   filterStarredSnapshots,
   isVerifiedStarSource,
   starSpeakerLabel,
@@ -55,15 +56,14 @@ export struct StarredMessagesSheet {
   }
 
   private isLongText(text: string): boolean {
-    return text.length > 420 || text.split('\n').length > 6;
+    return clipMarkdownPreview(text).truncated;
   }
 
   private displayText(star: StarredSnapshot): string {
-    if (!this.isLongText(star.text) || this.expandedIds.includes(star.id)) {
+    if (this.expandedIds.includes(star.id)) {
       return star.text;
     }
-    const lines = star.text.split('\n').slice(0, 6).join('\n');
-    return lines.slice(0, 420) + '…';
+    return clipMarkdownPreview(star.text).preview;
   }
 
   private toggleExpanded(id: string): void {
