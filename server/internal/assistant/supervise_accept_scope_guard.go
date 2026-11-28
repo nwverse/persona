@@ -210,7 +210,7 @@ func acceptScopeGuardRefusal(uncovered []string) string {
 	return fmt.Sprintf("bare accepted refused: brief scope not covered (%s). "+
 		"Re-review with verdict needs_user (why_owner, reason, recommend, options, cost_of_waiting), "+
 		"or hand out the uncovered scope as a linked follow-up to-do (part_of / after) and then accept. "+
-		"A question asked only in chat text never reaches Needs you.", list)
+		"Use user_check after the scope is covered. A question asked only in chat text never reaches Needs you.", list)
 }
 
 // extractTaskBriefScopes derives reliably structured deliverable scopes from t and its brief, excluding explicit

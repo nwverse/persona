@@ -555,7 +555,7 @@ func TestTaskPlanSuggestsIdleAgentAfterPreviousTodoClosed(t *testing.T) {
 			}
 		}
 		if tc.readonly {
-			for _, hint := range []string{"An Agent is already active on related work", open.ID, "machine=box session_id=" + openSession} {
+			for _, hint := range []string{"An Agent is already active on related work", open.ID, "machine=box session_id=" + short(openSession)} {
 				if !strings.Contains(res, hint) {
 					t.Errorf("missing open to-do reuse hint %q in %s", hint, res)
 				}

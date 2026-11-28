@@ -21,7 +21,7 @@ func TestInboxReplayToolForwardsBoundedReplay(t *testing.T) {
 	h.in.asked = nil
 	h.in.mu.Unlock()
 	args := `{"chat_id":"oc_example_chat","start":"2026-11-13T10:00:00Z","end":"2026-11-13T10:30:00Z","message_ids":["om_first","om_second"]}`
-	if _, err := h.toolInboxReplay(ctx, json.RawMessage(args)); err != nil {
+	if _, err := h.runTool(ctx, "", "", "inbox_replay", json.RawMessage(args)); err != nil {
 		t.Fatal(err)
 	}
 	h.in.mu.Lock()

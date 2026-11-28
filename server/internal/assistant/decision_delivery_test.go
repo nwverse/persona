@@ -102,6 +102,11 @@ func TestCheckDecisionWordsCardDelivery(t *testing.T) {
 				mu.Unlock()
 				return map[string]any{}, nil
 			})
+			// Inspect the queued handoff before the local immediate digest can deliver it.
+			// Unreachable cases still run the digest explicitly below.
+			s.supervise.mu.Lock()
+			s.supervise.stopped = true
+			s.supervise.mu.Unlock()
 			before := len(sentToAgent(f))
 			raw, _ := json.Marshal(input)
 			rec := answerTodoAsk(s, todo.ID, askDecisionPrefix+a.AskedAt.Format(timeKeyLayout), string(raw))

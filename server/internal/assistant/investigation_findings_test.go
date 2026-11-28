@@ -328,8 +328,15 @@ func TestInvestigationFindingsStaleDeadWorkerRecovery(t *testing.T) {
 
 		// Once orphanWatch marks the unlisted agent as orphanClosed, the supervisor can review and dispose of stale findings.
 		s.orphanWatch(ctx, time.Now().Add(orphanReconnectWait+time.Minute))
-		if o, ok := s.orphanOf(todo.ID); !ok || o.Reason != orphanClosed {
+		o, ok := s.orphanOf(todo.ID)
+		if !ok || o.Reason != orphanClosed {
 			t.Fatalf("expected orphanClosed, got %+v ok=%v", o, ok)
+		}
+		if _, ok := s.orphanSignal(todoNow(s, todo.ID)); ok {
+			t.Fatal("worker absence interrupted the owner's pending check")
+		}
+		if _, ok := s.digestEntry(ctx, superviseSignal{Todo: todo.ID, Kind: sigOrphaned, Key: o.key, Orphan: o.Reason}, ""); ok {
+			t.Fatal("an orphan notice stayed deliverable during the owner's check")
 		}
 		completeTestFinding(t, s, todo.ID, r.Version, investigateLogs, "Verified follow-up coverage.")
 		got := todoNow(s, todo.ID).Supervision.Investigation

@@ -105,7 +105,8 @@ func taskOrphan(t Todo, agents []orphanAgent, now time.Time) (TodoOrphan, bool) 
 	if t.DoneAt != nil || len(agents) == 0 {
 		return TodoOrphan{}, false
 	}
-	if orphanWaitsOnDecision(t) {
+	staleOwnerCheck := t.Supervision.state(t) == reviewUserCheck && t.hasStaleInvestigationReport()
+	if orphanWaitsOnDecision(t) && !staleOwnerCheck {
 		return TodoOrphan{}, false // a parked or timed-out task waits on purpose: nobody is meant to work on it
 	}
 	rank := map[string]int{orphanError: 3, orphanOffline: 2, orphanClosed: 1}
@@ -114,7 +115,7 @@ func taskOrphan(t Todo, agents []orphanAgent, now time.Time) (TodoOrphan, bool) 
 	var moved time.Time
 	for _, a := range agents {
 		why := agentGone(a, now)
-		if why == "" {
+		if why == "" || staleOwnerCheck && why == orphanOffline {
 			return TodoOrphan{}, false
 		}
 		ids = append(ids, a.machine+"/"+a.session)
@@ -411,7 +412,9 @@ func (s *Service) orphanSignal(t Todo) (superviseSignal, bool) {
 	if !ok || t.Supervision == nil || t.DoneAt != nil {
 		return superviseSignal{}, false
 	}
-	if st := t.Supervision.state(t); st == reviewTimedOut || st == reviewClosing {
+	// A stale investigation may need confirmed worker absence to unblock review.
+	// Its owner check still stays quiet while the owner decides.
+	if st := t.Supervision.state(t); st == reviewTimedOut || st == reviewClosing || st == reviewUserCheck {
 		return superviseSignal{}, false
 	}
 	return superviseSignal{Todo: t.ID, Kind: sigOrphaned, Key: o.key, Machine: o.machine, Session: o.session,
