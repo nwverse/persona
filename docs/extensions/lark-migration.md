@@ -51,6 +51,25 @@ Who it serves: everyday people who talk to both their colleagues and their AI as
   (docs/extensions/extensions.md), passed through unchanged; `previewText` is also part of the list index's search text.
   Avatars that are `.ico` favicons are served as PNG (`server/internal/agents/avatar_ico.go`), like SVGs.
 
+### Coding Agents in Messages (opt-in)
+
+People who also work with coding Agents (Claude Code, Codex, Cursor, etc.) can opt in to mix active (non-archived,
+top-level) coding Agents into the same Messages feed via **Settings › Connectors › Lark › Show coding Agents in
+Messages** (`web/src/modules/lark/mix.ts` `lark.messagesCodingAgents`; Apple `LarkHomePreference.codingAgentsInMessages`).
+The switch is **off by default** on every client and stored locally per browser or device, so everyday Messages users
+see no change unless they opt in.
+
+- **Contact row and badge.** Each coding Agent renders as an individual contact using `CodingAgentAvatar` (model/vendor
+  avatar + bottom-right `HostingEngineBadge` + top-right live `StatusMark` / `StatusDot`), reusing the shared Agents pin
+  and mute state, unread/needs-you attention indicators, and search matching (title, directory, preview, model, agent,
+  hosting engine, machine).
+- **Order and filter.** Uses the same `interleave` and Feishu paging-boundary rules in `mixed-feed.ts` and
+  `LarkAgentFeed.swift` so Feishu chats keep their gateway order and cursor. When enabled with at least one active
+  coding Agent, the top filter bar adds a **Coding Agents** chip/pill.
+- **In-tab opening.** Web opens a coding Agent in place at `/messages/coding/<machine id>/<session id>` (three segments,
+  distinct from one-segment Lark chat IDs and two-segment `/messages/agent/<id>`) using a lazily loaded embedded
+  `ChatView`; iOS pushes `ChatView(key:)` onto the Messages tab's `NavigationStack`.
+
 ## Later scope
 
 ### Pinned chats on the home page (#949 phase 1)

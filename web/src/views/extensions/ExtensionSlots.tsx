@@ -3,7 +3,8 @@
 // laid out among Overview's own sections by views/OverviewBody.tsx) and the sections on a machine's page (machine_section). Each draws the extension's declarative View with ExtensionUI;
 // the list comes from lib/extension-slots.ts.
 import { Suspense, useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { PAGES_INDEX, PAGES_UI, uiIcon, type UIIcon, type UIPlace, type UIPush, type UITone } from "../../lib/extension-ui";
+import { PAGES_INDEX, PAGES_UI, uiIcon, type UIIcon, type UIPlace, type UITone } from "../../lib/extension-ui-slots";
+import type { UIPush } from "../../lib/extension-ui";
 import { useExtensionPlace, useExtensionSlot } from "../../lib/extension-slots";
 import { halvesPaired, type ArrangedCard, type ArrangedItem, type CardSpan, type SectionId } from "../../lib/overview-cards";
 import { credentialOwner, subscribeCredentialOwner } from "../../lib/api";

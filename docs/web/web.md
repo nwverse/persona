@@ -2441,6 +2441,12 @@ Integration addresses accept an independent `manager` parameter. An address with
 sidebar's current assistant. The linked assistant's Labs setting selects the unified or legacy page, keeping the object,
 filter, push-source state, and proposed `set` values. Shareable object URLs carry the legacy owner suffix during the trial.
 When the two owner spellings disagree, Settings shows Back and leaves the integration unopened.
+An extension with several channels still has one catalog row. Its channel links keep the selected channel in the address,
+including when a legacy Channels bookmark opens the unified detail. The channel controls edit the channel named in that address.
+Integration requests name their assistant even on a hub with a single roster entry. The compatibility path for a hub without
+a roster can only reach its built-in assistant. Data flow's setup action goes to the assistant that owns the source.
+The extension's network-management link carries the same owner into Admin. An ordinary Admin Extensions visit uses the hub's default.
+For the Feishu bot, file-managed credentials lock App ID, App Secret and platform. The service can be enabled, paired and unpaired.
 Under the trial, Assistant settings shows the state of `inbox_todo_forward` and links to its single editable switch in
 **Data flow** (#16190), preserving the assistant named in the link. GitHub detail opens saved Repositories in Assistant
 settings. Mail, Feishu and sources with history link to the sync scope in Knowledge. Turning off the trial restores the

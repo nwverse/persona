@@ -7,7 +7,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode }
 import { hubServes, moduleFeature } from "../../core/module-host";
 import { formatList, t } from "../../i18n";
 import { ConnectorExternalSourceSettings } from "../../features/external-sources/ExternalSourceSettingsEntry";
-import { enc, errorText, isAbort } from "../../lib/api";
+import { errorText, isAbort } from "../../lib/api";
 import { canBind, isBound, type ChannelDetail } from "../../lib/channels";
 import { connectorState, connectorTone, type ConnectorTone } from "../../lib/connectors";
 import { shownPages, signInAsked, takeSignIn } from "../../lib/extension-auth";
@@ -18,8 +18,9 @@ import {
   setExtensionAutoUpgrade, setExtensionEnabled, setupSecret, stateLine,
   type ExtensionField, type ExtensionSecret, type JsonObject,
 } from "../../lib/extensions";
-import { otherManager, pinManagerAt, useChosenManager } from "../../lib/manager-choice";
+import { otherManager, useChosenManager } from "../../lib/manager-choice";
 import { useRoster } from "../../lib/managers";
+import { currentAssistant, ownedAssistant } from "../../lib/scoped-assistant-api";
 import { useStore } from "../../lib/store";
 import { Button, cx, Dialog, Loading, toast } from "../../ui/atoms";
 import { ExtensionLogo } from "../../ui/ExtensionLogo";
@@ -27,6 +28,7 @@ import { Icon } from "../../ui/icons";
 import { countsOf, useSubscriptionSummary } from "../../lib/subscriptions";
 import { SubscriptionsEntry } from "../subscriptions/SubscriptionsEntry";
 import { Feishu, Mail, MailInboxSwitch } from "./Connectors";
+import { ChannelLink } from "./Channels";
 import { AuthGroup } from "./ExtensionAuth";
 import { ExtensionInfoAccess } from "./ExtensionInfoAccess";
 import { PackMemberRow, UninstallDialog, useInstalledNames } from "./ExtensionMarket";
@@ -42,6 +44,7 @@ import { Disclosure } from "./ProviderFields";
 import { Group, Row, SettingsHint, Switch } from "./SettingsParts";
 import { useExtensionBinding, useExtensionConfiguration, type ExtensionBinding } from "./integrations/extensionDrafts";
 import { useDetailConnectors } from "./integrations/useDetailConnectors";
+import { useScopedAssistant } from "./integrations/useScopedAssistant";
 import { ChannelBindingBlock, ChannelDeliveryBlock, ChannelStateInline, useChannelController } from "./integrations/ChannelSection";
 import { ConnectorConnectionBlock, connectorHasInbox, ConnectorInboxBlock } from "./integrations/ConnectorSection";
 import {
@@ -82,6 +85,7 @@ export interface IntegrationDetailProps {
   onSettings?: (url: string, manager?: string) => void;
   /** Open a related connector integration (for example larkcli from Feishu Bot). */
   onOpenConnector?: (id: string, manager?: string) => void;
+  onOpenChannel?: (id: string, manager: string) => void;
   /** Open scoped source subscriptions inside unified Integrations instead of leaving Settings. */
   onOpenSources?: (state?: string, manager?: string) => void;
   /**
@@ -216,6 +220,7 @@ export function IntegrationDetail(props: IntegrationDetailProps) {
         onUpgrade={props.onUpgrade}
         onSettings={props.onSettings}
         onOpenSources={props.onOpenSources}
+        onOpenChannel={props.onOpenChannel}
       />
     );
   }
@@ -279,7 +284,7 @@ function FeishuBotCapabilityDetail({
 }) {
   const channelId = projection ? target.channelId ?? null : resolveBuiltinChannelId(target) ?? "feishu";
   const connectorId = projection ? target.connectorId ?? null : "larkcli";
-  useLayoutEffect(() => pinManagerAt(["/bots/feishu", ...(connectorId ? [`/connectors/${enc(connectorId)}`] : [])], manager), [connectorId, manager]);
+  const { client } = useScopedAssistant(manager ? ownedAssistant(manager) : currentAssistant, "service", target.id);
 
   const channelCtl = projectedChannelController(useChannelController(channelId, manager), projection);
   const { connectors: [larkcli], load: loadLarkcli, loading: connectorLoading, error: connectorError, onSaved } =
@@ -289,7 +294,7 @@ function FeishuBotCapabilityDetail({
   const botEditable = !projection || (!!serviceConnection && editableSection(serviceConnection));
   const channelSection = projectedSections(projection, "conversation_and_push", "channel")[0];
   const canDeliver = !projection || (!!channelSection && editableSection(channelSection));
-  const feishuCtl = useFeishuBotController(botEditable || canDeliver, loadLarkcli, channelCtl.load);
+  const feishuCtl = useFeishuBotController(client, botEditable || canDeliver, loadLarkcli, channelCtl.load);
 
   const refreshAll = () => {
     projection?.refresh();
@@ -325,6 +330,8 @@ function FeishuBotCapabilityDetail({
           <FeishuBotConnectionPanel
             ctl={feishuCtl}
             larkcli={larkcli ?? null}
+            bind={channelCtl.bind}
+            credentialsReadOnly={serviceConnection?.credentials_read_only}
             onOpenConnector={(id) => onOpenConnector?.(id, manager)}
           />
         ) : (
@@ -332,6 +339,7 @@ function FeishuBotCapabilityDetail({
             {serviceConnection && <Group><SettingsHint>{t("settings-integrations.projection_read_only")}</SettingsHint></Group>}
             {larkcli && (
               <ConnectorConnectionBlock
+                manager={manager}
                 connector={larkcli}
                 reload={() => loadLarkcli({ fresh: true })}
                 loading={connectorLoading}
@@ -354,7 +362,7 @@ function FeishuBotCapabilityDetail({
       <>
         {showInboxSection && larkcli && (
           <>
-            <ConnectorInboxBlock connector={larkcli} reload={loadLarkcli} onSaved={onSaved} />
+            <ConnectorInboxBlock manager={manager} connector={larkcli} reload={loadLarkcli} onSaved={onSaved} />
             <SubscriptionsEntry
               pick={(l) => l.connector === connectorId}
               scope={{ c: larkcli.id }}
@@ -424,19 +432,6 @@ function BuiltinCapabilityDetail({
   const serviceConnection = projectedSections(projection, "connection", "service")[0];
   const editService = !projection || (!!serviceConnection && editableSection(serviceConnection));
   const editConnector = !projection || projectedSections(projection, "connection", "connector").some(editableSection);
-
-  useLayoutEffect(() => {
-    const prefixes: string[] = [];
-    // The item paths are more specific than the Settings category's assistant pins.
-    if (isMail) prefixes.push("/mail/accounts", "/mail/oauth", "/connectors/mail");
-    if (isLarkGateway) prefixes.push("/lark/status", "/lark/accounts");
-    if (connectorId) {
-      prefixes.push(`/connectors/${enc(connectorId)}`);
-      if (connectorId === "imessage") prefixes.push("/imessage");
-    }
-    if (!prefixes.length) return undefined;
-    return pinManagerAt(prefixes, manager);
-  }, [isMail, isLarkGateway, connectorId, manager]);
 
   const channelCtl = projectedChannelController(useChannelController(channelId, manager), projection);
 
@@ -523,6 +518,7 @@ function BuiltinCapabilityDetail({
             )}
             {connector && (
               <ConnectorConnectionBlock
+                manager={manager}
                 connector={connector}
                 reload={() => loadConnector({ fresh: true })}
                 loading={connectorLoading}
@@ -545,7 +541,7 @@ function BuiltinCapabilityDetail({
       <>
         {isMail && editService && mailHasAccounts && <MailInboxSwitch key={reloadKey} manager={manager} grouped />}
         {connector && connectorHasInbox(connector) && (!projection || projectedSections(projection, "inbox_and_sync", "connector").some(editableSection)) && (
-          <ConnectorInboxBlock connector={connector} reload={loadConnector} onSaved={onSaved} />
+          <ConnectorInboxBlock manager={manager} connector={connector} reload={loadConnector} onSaved={onSaved} />
         )}
         {subscriptionConnectorId && subscriptions && (
           <IntegrationSubscriptions
@@ -600,6 +596,7 @@ type ExtensionCapabilityProps = {
   onUpgrade?: (market: string, id: string, manager?: string) => void;
   onSettings?: (url: string, manager?: string) => void;
   onOpenSources?: (state?: string, manager?: string) => void;
+  onOpenChannel?: (id: string, manager: string) => void;
 };
 
 function ExtensionCapabilityDetail(props: ExtensionCapabilityProps) {
@@ -621,6 +618,7 @@ function ExtensionCapabilityResource({
   onUpgrade,
   onSettings,
   onOpenSources,
+  onOpenChannel,
 }: ExtensionCapabilityProps & { binding: ExtensionBinding }) {
   const id = target.id;
 
@@ -638,8 +636,12 @@ function ExtensionCapabilityResource({
   const [startSignIn] = useState(() => signInAsked(id));
   useEffect(() => void takeSignIn(id), [id]);
 
-  const projectedChannel = projectedSections(projection, "conversation_and_push", "channel")[0];
-  const channelId = projection ? projectedChannel?.ref.id ?? null : target.channelId ?? (detail ? channelOf(detail) : null);
+  const projectedChannels = projectedSections(projection, "conversation_and_push", "channel");
+  const channelId = projection
+    ? (target.channelId ? projectedChannels.find(({ ref }) => ref.id === target.channelId) : projectedChannels[0])?.ref.id ?? null
+    : target.channelId ?? (detail ? channelOf(detail) : null);
+  const channelIds = projection ? projectedChannels.map(({ ref }) => ref.id)
+    : target.channelIds ?? detail?.contributes?.channel ?? [];
   const channelCtl = projectedChannelController(useChannelController(channelId, manager), projection);
 
   const projectedDetail = projection?.detail;
@@ -660,13 +662,6 @@ function ExtensionCapabilityResource({
     lastConnectorRefresh.current = connectorRefreshKey;
     void loadConnectors({ fresh: true });
   }, [connectorRefreshKey, loadConnectors]);
-
-  useLayoutEffect(() => {
-    const ids = new Set([...connectorIds, ...connectors.map((c) => c.id)]);
-    const prefixes = [...ids].map((cid) => `/connectors/${enc(cid)}`);
-    if (ids.has("imessage")) prefixes.push("/imessage");
-    return pinManagerAt(prefixes, manager);
-  }, [manager, connectorIds, connectors]);
 
   const allFields = detail?.form?.fields;
   const editableGroups = useMemo(() => new Set(projectedDetail?.sections
@@ -888,13 +883,14 @@ function ExtensionCapabilityResource({
     connection: hasConnectionSection ? (
       <>
         {showAuth && p.auth && (
-          <AuthGroup id={p.id} auth={p.auth} enabled={p.enabled ?? true} start={startSignIn} onChange={authChanged} />
+          <AuthGroup id={p.id} client={binding.client} auth={p.auth} enabled={p.enabled ?? true} start={startSignIn} onChange={authChanged} />
         )}
         {connectorError && (
           <ConnectorReadError error={connectorError} onRetry={() => void loadConnectors({ fresh: true })} loading={connectorsLoading} />
         )}
         {connectors.map((c) => (
           <ConnectorConnectionBlock
+            manager={manager}
             key={`${c.manager ?? ""}:${c.id}`}
             connector={c}
             reload={() => loadConnectors({ fresh: true })}
@@ -903,7 +899,7 @@ function ExtensionCapabilityResource({
             readOnly={!!projection && !projectedConnections.some((section) => section.ref.id === c.id && editableSection(section))}
           />
         ))}
-        {channelId && <ChannelBindingBlock ctl={channelCtl} />}
+        {channelId && <ChannelBindingBlock key={channelCtl.resourceKey} ctl={channelCtl} />}
         {editable && sections.connection.length > 0 && (
           <SectionFieldGroups
             fields={sections.connection}
@@ -918,7 +914,10 @@ function ExtensionCapabilityResource({
 
     channel: hasChannelSection ? (
       <>
-        {channelId && <ChannelDeliveryBlock ctl={channelCtl} target={target} onSettings={onSettings} />}
+        {onOpenChannel && channelIds.length > 1 && channelIds.filter((id) => id !== channelId).map((id) => (
+          <ChannelLink key={id} id={id} manager={binding.client.managerId} onOpen={() => onOpenChannel(id, binding.client.managerId)} />
+        ))}
+        {channelId && <ChannelDeliveryBlock key={channelCtl.resourceKey} ctl={channelCtl} target={target} onSettings={onSettings} />}
         {editable && sections.channel.length > 0 && (
           <SectionFieldGroups
             fields={sections.channel}
@@ -934,6 +933,7 @@ function ExtensionCapabilityResource({
       <>
         {inboxConnectors.map((c) => (
           <ConnectorInboxBlock
+            manager={manager}
             key={`${c.manager ?? ""}:${c.id}`}
             connector={c}
             reload={loadConnectors}
@@ -1123,7 +1123,7 @@ function ExtensionCapabilityResource({
             ))}
           </Group>
         )}
-        {p.sandbox && <SandboxGroup s={p.sandbox} id={p.id} name={p.name} />}
+        {p.sandbox && <SandboxGroup s={p.sandbox} id={p.id} name={p.name} assistantId={binding.client.managerId} />}
         {!!p.permissions?.length && (
           <Group title={t("settings-extensions.permissions_title")} footer={t("settings-extensions.permissions_footer")}>
             {p.permissions.map((perm) => (
@@ -1166,7 +1166,7 @@ function ExtensionCapabilityResource({
           name={p.name}
           version={p.version}
           pack={p.extension_pack}
-          client={projection ? binding.client : undefined}
+          client={binding.client}
           onClose={() => setRemoving(false)}
           onDone={exit}
         />

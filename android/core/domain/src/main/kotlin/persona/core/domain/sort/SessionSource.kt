@@ -2,6 +2,7 @@ package persona.core.domain.sort
 
 import persona.core.contracts.CoreText.Key
 import persona.core.contracts.CoreText
+import persona.core.contracts.AgentState
 import persona.core.contracts.Session
 import persona.core.contracts.Interaction
 
@@ -15,7 +16,20 @@ import persona.core.contracts.Interaction
 val Session.hasSource: Boolean get() = !sourceKind.isNullOrEmpty()
 val Session.canRead: Boolean get() = !hasSource || capabilities?.read == true
 val Session.canSend: Boolean get() = !isStoppedAgent && (!hasSource || capabilities?.send == true)
-val Session.canInterrupt: Boolean get() = !isStoppedAgent && (!hasSource || capabilities?.interrupt == true)
+/**
+ * Working only because background work (tasks, subagents, workflows, or waiting commands) outlived the foreground turn:
+ * there is no active foreground turn to interrupt or queue behind (aligned with Web #17647 / #17656).
+ */
+fun Session.isBackgroundOnly(): Boolean =
+    agentState == AgentState.Working &&
+        (backgroundWorking == true || backgroundWaiting || view?.reason?.kind == "background")
+
+/** Active foreground turn (not merely background tasks or waiting commands). */
+val Session.isForegroundWorking: Boolean
+    get() = status == "working" && !isBackgroundOnly()
+
+val Session.canInterrupt: Boolean
+    get() = !isStoppedAgent && !isBackgroundOnly() && (!hasSource || capabilities?.interrupt == true)
 val Session.canApprove: Boolean get() = !isStoppedAgent && (!hasSource || capabilities?.approve == true)
 
 /** A desktop Codex async question is answered by sending a message to its owning window. */

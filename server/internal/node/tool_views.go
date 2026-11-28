@@ -303,11 +303,15 @@ func (t *toolViewTracker) hasSession(id string) bool {
 	return t.sessions[id] != nil
 }
 
-func (t *toolViewTracker) attachRaw(sessionID string, raw json.RawMessage, field string, allowBind bool) json.RawMessage {
-	if len(raw) == 0 {
-		return raw
+func (t *toolViewTracker) mayAttachRaw(sessionID string, raw json.RawMessage, allowBind bool) bool {
+	if t == nil || len(raw) == 0 {
+		return false
 	}
-	if !t.hasSession(sessionID) && !bytes.Contains(raw, []byte(`"tool_use"`)) {
+	return t.hasSession(sessionID) || (allowBind && bytes.Contains(raw, []byte(`"tool_use"`)))
+}
+
+func (t *toolViewTracker) attachRaw(sessionID string, raw json.RawMessage, field string, allowBind bool) json.RawMessage {
+	if !t.mayAttachRaw(sessionID, raw, allowBind) {
 		return raw
 	}
 	var obj map[string]json.RawMessage

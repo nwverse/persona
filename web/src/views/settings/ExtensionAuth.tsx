@@ -5,6 +5,7 @@
 // in lib/extension-auth.ts; the QR code is the one the connectors' sign-in draws (LoginSteps.tsx).
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { errorText } from "../../lib/api";
+import type { ScopedAssistantClient } from "../../lib/scoped-assistant-api";
 import { fieldInput } from "../../lib/connectors";
 import {
   authLogout, authStateText, authStep, authStepView, authTone, canSignOut, isPolled, pollAuth, safeLink, signInLabel,
@@ -24,8 +25,9 @@ const fieldClass = "h-8 w-full rounded-control bg-field px-2.5 text-[12.5px] tex
  * The "Sign in" group: the state, "Sign in" ("Sign in again" once signed in to) and "Sign out". `enabled` false: a switched-off extension
  * cannot sign in. `start` opens the dialog once (an install whose next step is to sign in). `onChange` takes the new state.
  */
-export function AuthGroup({ id, auth, enabled, start, onChange }: {
+export function AuthGroup({ id, auth, enabled, start, onChange, client }: {
   id: string;
+  client?: ScopedAssistantClient;
   auth: ExtensionAuth;
   enabled: boolean;
   start?: boolean;
@@ -44,7 +46,7 @@ export function AuthGroup({ id, auth, enabled, start, onChange }: {
   const signOut = async () => {
     setLeaving(true);
     try {
-      onChange(await authLogout(id));
+      onChange(await authLogout(id, client));
       toast(t("settings-extensionauth.signed_out"), "ok");
     } catch (e) {
       toast(t("settings-extensionauth.sign_out_failed", { error: errorText(e) }), "error");
@@ -73,19 +75,19 @@ export function AuthGroup({ id, auth, enabled, start, onChange }: {
           </Button>
         </span>
       </div>
-      {open && <SignInDialog id={id} title={auth.title} onClose={() => setOpen(false)} onDone={() => onChange()} />}
+      {open && <SignInDialog id={id} client={client} title={auth.title} onClose={() => setOpen(false)} onDone={() => onChange()} />}
     </Group>
   );
 }
 
 /** The sign-in, one step at a time; closes itself when the extension says it is done (onDone asks for the new state). */
-export function SignInDialog(props: { id: string; title: string; onClose: () => void; onDone: () => void }) {
-  return <SignInFlow key={props.id} {...props} />;
+export function SignInDialog(props: { id: string; client?: ScopedAssistantClient; title: string; onClose: () => void; onDone: () => void }) {
+  return <SignInFlow key={props.client?.key ?? props.id} {...props} />;
 }
 
 type AuthRun = { busy: boolean };
 
-function SignInFlow({ id, title, onClose, onDone }: Parameters<typeof SignInDialog>[0]) {
+function SignInFlow({ id, title, onClose, onDone, client }: Parameters<typeof SignInDialog>[0]) {
   const [prompt, setPrompt] = useState<AuthPrompt | null>(null);
   const [values, setValues] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(true);
@@ -127,7 +129,7 @@ function SignInFlow({ id, title, onClose, onDone }: Parameters<typeof SignInDial
     owner.busy = true; // Form submission, Next and Restart share synchronous admission before React rerenders.
     setBusy(true);
     try {
-      take(await authStep(id, step, vals), owner);
+      take(await authStep(id, step, vals, client), owner);
     } catch (e) {
       if (run.current === owner) setFailure(errorText(e));
     } finally {
@@ -136,7 +138,7 @@ function SignInFlow({ id, title, onClose, onDone }: Parameters<typeof SignInDial
         setBusy(false);
       }
     }
-  }, [id, take]);
+  }, [client, id, take]);
 
   useLayoutEffect(() => {
     const owner: AuthRun = { busy: false };
@@ -154,7 +156,7 @@ function SignInFlow({ id, title, onClose, onDone }: Parameters<typeof SignInDial
   useEffect(() => {
     const owner = run.current;
     if (!owner || !prompt || !isPolled(prompt)) return;
-    const stop = pollAuth(prompt, (step) => authStep(id, step), (p) => take(p, owner), (e) => {
+    const stop = pollAuth(prompt, (step) => authStep(id, step, undefined, client), (p) => take(p, owner), (e) => {
       if (run.current === owner) setFailure(errorText(e));
     });
     stopPolling.current = stop;
@@ -162,7 +164,7 @@ function SignInFlow({ id, title, onClose, onDone }: Parameters<typeof SignInDial
       stop();
       if (stopPolling.current === stop) stopPolling.current = undefined;
     };
-  }, [prompt, id, take]);
+  }, [prompt, client, id, take]);
 
   const fields = prompt?.fields ?? [];
   const stepUrl = view === "fields" ? safeLink(prompt?.url) : "";
