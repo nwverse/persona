@@ -37,7 +37,7 @@ export struct PhonePairingForm {
   }
 
   private tint(): ResourceColor {
-    return nativeEnvironment.dark ? '#0A84FF' : '#007AFF';
+    return Colors.needsMark;
   }
 
   private ready(): boolean {
@@ -54,7 +54,7 @@ export struct PhonePairingForm {
         Button({ type: ButtonType.Circle }) {
           SymbolGlyph($r('sys.symbol.xmark')).fontSize(this.typeMetric(18, 22) + 'vp').fontColor([Colors.ink])
         }.width(44).height(44).backgroundColor(Colors.sheetControl)
-          .border({ width: 0.5, color: nativeEnvironment.dark ? '#505053' : '#D4D4D7' }).accessibilityText(tr('close'))
+          .border({ width: 0.5, color: Colors.pairControlRim }).accessibilityText(tr('close'))
           .onClick(() => this.onClose()).id('pair.close')
         Blank()
         Stack() {
@@ -64,7 +64,7 @@ export struct PhonePairingForm {
             .backgroundColor(Color.Transparent).enabled(this.ready())
             .onClick(() => this.onConnect()).id('pair.verify')
         }.borderRadius(22).backgroundColor(this.ready() ? this.tint() : Colors.sheetControl)
-          .border({ width: 0.5, color: nativeEnvironment.dark ? '#505053' : '#D4D4D7' })
+          .border({ width: 0.5, color: Colors.pairControlRim })
       }.width('100%')
     }.width('100%').height(76).padding({ left: 16, right: 16 })
   }
@@ -74,7 +74,7 @@ export struct PhonePairingForm {
     Button(tr(isPassword ? 'phone_pair_password' : 'phone_pair_token'), { type: ButtonType.Capsule })
       .layoutWeight(1).height(32).padding({ left: 3, right: 3 })
       .fontSize('13vp').fontWeight(this.password === isPassword ? 600 : 400).fontColor(Colors.ink)
-      .backgroundColor(this.password === isPassword ? (nativeEnvironment.dark ? '#717178' : Color.White) : Color.Transparent)
+      .backgroundColor(this.password === isPassword ? Colors.pairSegmentActive : Color.Transparent)
       .accessibilitySelected(this.password === isPassword)
       .onClick(() => this.onPassword(isPassword)).id(isPassword ? 'pair.mode.password' : 'pair.mode.token')
   }
@@ -85,7 +85,7 @@ export struct PhonePairingForm {
       Row() {
         this.segment(true)
         this.segment(false)
-      }.height(32).borderRadius(16).backgroundColor(nativeEnvironment.dark ? '#3D3D42' : '#EEEEEF')
+      }.height(32).borderRadius(16).backgroundColor(Colors.pairSegmentTrack)
     }.width('100%').padding({ left: 20, right: 20, top: 15, bottom: 14 })
       .borderRadius(24).backgroundColor(Colors.sheetCard)
       .margin({ bottom: 18 })

@@ -164,6 +164,14 @@ func (s *Service) toolTodoGet(ctx context.Context, machine, self string, args js
 	now, loc := time.Now(), s.location(ctx)
 	var b strings.Builder
 	b.WriteString(todoLine(t, now, loc) + "\n")
+	if t.DoneAt == nil {
+		task, err := s.readinessPlan(ctx, t)
+		if err != nil {
+			s.logf("todo %s: read placement wait: %v", t.ID, err)
+		} else if reason := s.placementWaitReason(ctx, &task); reason != "" {
+			fmt.Fprintf(&b, "placement wait: %s\n", reason)
+		}
+	}
 	fmt.Fprintf(&b, "created %s, updated %s\n", t.CreatedAt.In(loc).Format(toolTimeLayout), t.UpdatedAt.In(loc).Format(toolTimeLayout))
 	if brief, ok := s.briefOfTodo(t.ID); ok {
 		fmt.Fprintf(&b, "scope_revision: %s\n", brief.scopeRevision().Format(time.RFC3339Nano))

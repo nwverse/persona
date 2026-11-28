@@ -2,10 +2,17 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {registerHooks,stripTypeScriptTypes} from 'node:module';
 import {readFileSync} from 'node:fs';
+globalThis.$r = (spec) => spec;
 registerHooks({load(url,context,next){
   if(url.endsWith('.ets'))return {format:'module',shortCircuit:true,source:stripTypeScriptTypes(readFileSync(new URL(url),'utf8').replace(/@ObservedV2\s*/g,'').replace(/@Trace\s+/g,''))};
   return next(url,context);
 }});
+const readColorTable = (mode) => new Map(
+  JSON.parse(readFileSync(new URL(`../entry/src/main/resources/${mode}/element/color.json`, import.meta.url), 'utf8')).color.map((e) => [e.name, e.value])
+);
+const lightColors = readColorTable('base');
+const darkColors = readColorTable('dark');
+const resolveColor = (res, dark) => (dark ? darkColors : lightColors).get(String(res).replace('app.color.', ''));
 const {knowledgePriorityTone,knowledgeRelevanceTone,knowledgeInk,knowledgeWash,KnowledgeLandingMenu}=await import('../entry/src/main/ets/models/KnowledgeListPresentation.ets');
 const {relativeActivityDate,phoneDueDate,phoneTodoPlanDate}=await import('../entry/src/main/ets/core/PhoneDate.ts');
 test('compact to-do plan dates retain localized weekdays, 24-hour Chinese times and all-day dates',()=>{
@@ -47,8 +54,10 @@ test('timed and all-day deadlines name the local weekday and show the year only 
 test('priority and relevance have separate tone ranges and the same swatch remains legible on both standard appearances',()=>{
   assert.deepEqual(['P0','P1','P2','P3',''].map(knowledgePriorityTone),['attention','working','blue','secondary','secondary']);
   assert.deepEqual([100,70,69,40,39,0].map(knowledgeRelevanceTone),['attention','attention','working','working','neutral','neutral']);
-  assert.equal(knowledgeInk('attention',false),'#007AFF');assert.equal(knowledgeInk('working',true),'#FFB224');
-  assert.notEqual(knowledgeInk('attention',false),knowledgeInk('blue',false));assert.notEqual(knowledgeWash('neutral',true),knowledgeWash('neutral',false));
+  assert.equal(resolveColor(knowledgeInk('attention',false),false),'#007AFF');
+  assert.equal(resolveColor(knowledgeInk('working',true),true),'#FFB224');
+  assert.notEqual(resolveColor(knowledgeInk('attention',false),false),resolveColor(knowledgeInk('blue',false),false));
+  assert.notEqual(resolveColor(knowledgeWash('neutral',true),true),resolveColor(knowledgeWash('neutral',false),false));
 });
 test('the top bar uses only its actual visible library, validates choices, and retires callbacks after navigation',()=>{
   let current=true,opened=0;const tags=[];
