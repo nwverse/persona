@@ -45,6 +45,10 @@ import { Group, Row, SettingsHint, Switch } from "./SettingsParts";
 import { useExtensionBinding, useExtensionConfiguration, type ExtensionBinding } from "./integrations/extensionDrafts";
 import { useDetailConnectors } from "./integrations/useDetailConnectors";
 import { useScopedAssistant } from "./integrations/useScopedAssistant";
+import {
+  GitHubBuiltinDetail, LarkCLIIntegratedBanner, LarkGatewayDetail,
+  MailBuiltinDetail, PersonaAppDetail,
+} from "./integrations/BuiltinDetails";
 import { ChannelBindingBlock, ChannelDeliveryBlock, ChannelStateInline, useChannelController } from "./integrations/ChannelSection";
 import { ConnectorConnectionBlock, connectorHasInbox, ConnectorInboxBlock } from "./integrations/ConnectorSection";
 import {
@@ -86,6 +90,10 @@ export interface IntegrationDetailProps {
   onSettings?: (url: string, manager?: string) => void;
   /** Open a related connector integration (for example larkcli from Feishu Bot). */
   onOpenConnector?: (id: string, manager?: string) => void;
+  /** Open a related built-in service (for example feishu-bot from standalone larkcli). */
+  onOpenBuiltin?: (id: string, manager?: string) => void;
+  /** Whether the target assistant has `feishu-bot` available (controls the gentle hint on standalone `connector:larkcli`). */
+  hasFeishuBot?: boolean;
   onOpenChannel?: (id: string, manager: string) => void;
   /** Open scoped source subscriptions inside unified Integrations instead of leaving Settings. */
   onOpenSources?: (state?: string, manager?: string) => void;
@@ -264,6 +272,73 @@ export function IntegrationDetail(props: IntegrationDetailProps) {
     );
   }
 
+  const isServiceRef = !projection || projection.detail.item.ref.kind === "service";
+  const isPersonaApp = target.id === "apps" ||
+    (projection?.detail.item.ref.kind === "channel" && projection.detail.item.ref.id === "apps");
+  if (isPersonaApp) {
+    return (
+      <PersonaAppDetail
+        key={resourceKey}
+        resourceKey={resourceKey}
+        target={target}
+        projection={projection}
+        manager={effectiveManager}
+        onBack={props.onBack}
+        onSwitchAssistant={props.onSwitchAssistant}
+        onSettings={props.onSettings}
+        onOpenSources={props.onOpenSources}
+      />
+    );
+  }
+  if (isServiceRef && target.id === "mail") {
+    return (
+      <MailBuiltinDetail
+        key={resourceKey}
+        resourceKey={resourceKey}
+        target={target}
+        projection={projection}
+        manager={effectiveManager}
+        onBack={props.onBack}
+        onSwitchAssistant={props.onSwitchAssistant}
+        onSettings={props.onSettings}
+        onOpenSources={props.onOpenSources}
+      />
+    );
+  }
+  if (isServiceRef && target.id === "lark") {
+    return (
+      <LarkGatewayDetail
+        key={resourceKey}
+        resourceKey={resourceKey}
+        target={target}
+        projection={projection}
+        manager={effectiveManager}
+        onBack={props.onBack}
+        onSwitchAssistant={props.onSwitchAssistant}
+        onSettings={props.onSettings}
+        onOpenSources={props.onOpenSources}
+      />
+    );
+  }
+  const isGitHubBuiltin = target.id === "github" ||
+    target.connectorId === "github" ||
+    (projection?.detail.item.ref.kind === "connector" && projection.detail.item.ref.id === "github");
+  if (isGitHubBuiltin) {
+    return (
+      <GitHubBuiltinDetail
+        key={resourceKey}
+        resourceKey={resourceKey}
+        target={target}
+        projection={projection}
+        manager={effectiveManager}
+        onBack={props.onBack}
+        onSwitchAssistant={props.onSwitchAssistant}
+        onSettings={props.onSettings}
+        onOpenSources={props.onOpenSources}
+      />
+    );
+  }
+
   return (
     <BuiltinCapabilityDetail
       key={resourceKey}
@@ -271,9 +346,11 @@ export function IntegrationDetail(props: IntegrationDetailProps) {
       target={target}
       projection={projection}
       manager={effectiveManager}
+      hasFeishuBot={props.hasFeishuBot ?? larkModule}
       onBack={props.onBack}
       onSwitchAssistant={props.onSwitchAssistant}
       onSettings={props.onSettings}
+      onOpenBuiltin={props.onOpenBuiltin}
       onOpenSources={props.onOpenSources}
     />
   );
@@ -434,18 +511,22 @@ function BuiltinCapabilityDetail({
   target,
   projection,
   manager,
+  hasFeishuBot = false,
   onBack,
   onSwitchAssistant,
   onSettings,
+  onOpenBuiltin,
   onOpenSources,
 }: {
   resourceKey: string;
   target: Extract<IntegrationTarget, { kind: "builtin" }>;
   projection?: ProjectedDetail;
   manager?: string;
+  hasFeishuBot?: boolean;
   onBack?: () => void;
   onSwitchAssistant?: () => void;
   onSettings?: (url: string, manager?: string) => void;
+  onOpenBuiltin?: (id: string, manager?: string) => void;
   onOpenSources?: (state?: string, manager?: string) => void;
 }) {
   const service = !projection || projection.detail.item.ref.kind === "service";
@@ -586,6 +667,24 @@ function BuiltinCapabilityDetail({
     ) : undefined,
   };
 
+  const isStandaloneLarkCLI = target.id === "larkcli" || connectorId === "larkcli";
+  const showLarkCLIBanner = isStandaloneLarkCLI && hasFeishuBot;
+
+  if (channelCtl.detail?.kind === "app") {
+    return (
+      <PersonaAppDetail
+        resourceKey={resourceKey}
+        target={target}
+        projection={projection}
+        manager={manager}
+        onBack={onBack}
+        onSwitchAssistant={onSwitchAssistant}
+        onSettings={onSettings}
+        onOpenSources={onOpenSources}
+      />
+    );
+  }
+
   return (
     <IntegrationDetailShell
       id={target.id}
@@ -603,6 +702,9 @@ function BuiltinCapabilityDetail({
       headerLoading={(connectorLoading || channelCtl.loading) && !connector && !channelCtl.detail}
       headerBody={description ? <p className="text-meta leading-relaxed text-ink-2">{description}</p> : undefined}
       readOnlyNotice={serviceReadOnly ? `${t("settings-integrations.projection_read_only")} · ${t("settings-integrations.read_only_admin_hint")}` : undefined}
+      banner={showLarkCLIBanner ? (
+        <LarkCLIIntegratedBanner manager={manager} onOpenBuiltin={onOpenBuiltin} onSettings={onSettings} />
+      ) : undefined}
       projection={projection}
       slots={slots}
     />
