@@ -8,7 +8,7 @@ import { cardState, requestRoute } from "../lib/card-focus";
 import { interactionAsk } from "../lib/inbox";
 import { interactionKicker } from "../lib/row-line";
 import { answerLines, type Resolution } from "../lib/answered";
-import { approvalReviewMayApply, useApprovalImpactRules } from "../lib/approval-impact-load";
+import { approvalReviewMayApply, approvalRules } from "../lib/approval-impact-load";
 import { useApprovalConfirmation } from "../lib/approval-confirmation";
 import { quickAnswers, withHeld, type HeldRow, type QuickChoice } from "../lib/quick-answers";
 import { cardTapKey } from "../lib/card-tap-key";
@@ -75,7 +75,7 @@ export function Home({ onNewAgent, onToggleSidebar }: { onNewAgent: () => void; 
   const interactions = useMemo(() => userCards(scopedCards), [scopedCards]);
   // the approval rules come with the first card they apply to (lib/approval-impact-load.ts); until then such a row
   // offers no answer in one tap
-  const impactRules = useApprovalImpactRules(checkApprovals && interactions.some(approvalReviewMayApply));
+  const impactRules = approvalRules.useModule(checkApprovals && interactions.some(approvalReviewMayApply));
   const answered = useStore((s) => s.answered);
   // a card answered here moves its agent out of "Stuck" at once, not at the hub's next push (#4286)
   const agentSessions = useScopedAgentSessions();

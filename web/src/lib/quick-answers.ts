@@ -2,7 +2,7 @@
 // permission's "Deny" / "Allow" (not one that has fields to fill in), one single-choice question's options (four at most),
 // a terminal dialog's plain options (one to four, read by the hub too). Every other card opens its chat. The bodies
 // are the chat card's (views/chat/Interactions.tsx sends them through the same resolve).
-import { approvalImpactRules, approvalReviewMayApply } from "./approval-impact-load";
+import { approvalReviewMayApply, approvalRules } from "./approval-impact-load";
 import { confirmationEnabled } from "./approval-confirmation";
 import { t } from "../i18n";
 import type { Resolution } from "./answered";
@@ -35,7 +35,7 @@ export interface QuickChoice {
 /** The approval rules (lib/approval-impact.ts) for a card they may apply to while outward actions are confirmed: null
  *  when they don't, undefined while they load (lib/approval-impact-load.ts). */
 function reviewRules(ix: Interaction) {
-  return confirmationEnabled() && approvalReviewMayApply(ix) ? approvalImpactRules() : null;
+  return confirmationEnabled() && approvalReviewMayApply(ix) ? approvalRules.now() : null;
 }
 
 /** A row's one-tap answers; null when the card needs its chat (a plan, several questions, ticks, typing, a form). None
