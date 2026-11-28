@@ -1104,11 +1104,16 @@ func (s *Service) pushResult(ctx context.Context, n Notification) (NotifyResult,
 func (s *Service) event(ctx context.Context, ev map[string]any) {
 	if kind, _ := ev["type"].(string); conversationContentEvent(kind) {
 		id, _ := ev["conversation"].(string)
-		if err := s.conversationIDAvailable(ctx, id); err != nil {
-			return
-		}
+		s.broadcastConversationEvent(ctx, id, ev)
+		return
 	}
 	s.broadcastEvent(ctx, ev)
+}
+
+func (s *Service) broadcastConversationEvent(ctx context.Context, conversation string, ev any) {
+	if s.conversationIDAvailable(ctx, conversation) == nil {
+		s.broadcastEvent(ctx, ev)
+	}
 }
 
 func (s *Service) broadcastEvent(ctx context.Context, ev any) {

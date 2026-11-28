@@ -1144,7 +1144,7 @@ func (s *Service) reviewDoneTodoLocked(ctx context.Context, id string, close *ta
 	}
 	return &row, func() {
 		if notice != nil {
-			s.event(ctx, map[string]any{"type": "assistant_feed", "conversation": notice.Conversation, "item": FeedItem(*notice)})
+			s.broadcastFeedItem(ctx, notice.Conversation, FeedItem(*notice))
 		}
 		s.todoRowSet(ctx, doneKeys)
 		if before.failedStart() {
