@@ -55,6 +55,18 @@ func settledDigests(t *testing.T, s *Service) {
 	}
 }
 
+// withMainConversation gives s the quiet fixture's main conversation (conv1 on machine server, idle): without one,
+// a digest leaves everything waiting for it and takes nothing.
+func withMainConversation(t *testing.T, s *Service, f *fakeHub) {
+	t.Helper()
+	f.mu.Lock()
+	f.hello.Assistant.MachineID = "server"
+	f.known["conv1"] = true
+	f.mu.Unlock()
+	setSettings(t, s, func(v *Settings) { v.Main = "conv1" })
+	f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
+}
+
 // failingStartTodo is a to-do the main conversation (conv1) supervises, with its failed start signal.
 func failingStartTodo(t *testing.T, s *Service) (Todo, superviseSignal) {
 	t.Helper()
@@ -167,6 +179,28 @@ func TestDigestTakenKeyIsToldAfterARestartOrAPutBack(t *testing.T) {
 			t.Fatalf("after the put-back told %d times:\n%q", len(n), n)
 		}
 	})
+	t.Run("put back by the digest that holds it", func(t *testing.T) {
+		// A digest that puts a signal back before it is done (screened, or its group not known yet) uses restoreDigest:
+		// the signal is untold again at once, so the same key raised meanwhile replaces it in pending.
+		s, _ := newQuietServiceOn(t, &memStore{})
+		setSuperviseTimingsForTest(s, heldSuperviseTimings())
+		_, g := failingStartTodo(t, s)
+		b := &s.supervise
+		b.mu.Lock()
+		b.init()
+		b.taken[g.id()] = g.Key
+		b.mu.Unlock()
+		s.restoreDigest([]superviseSignal{g}, time.Now(), time.Time{})
+		g.Detail = "box 还是离线"
+		s.signal(g)
+		b.mu.Lock()
+		cur, waiting := b.pending[g.id()]
+		taken := b.taken[g.id()]
+		b.mu.Unlock()
+		if !waiting || cur.Detail != g.Detail || taken != "" {
+			t.Fatalf("put back but still taken: %+v (waiting %v, taken %q)", cur, waiting, taken)
+		}
+	})
 	t.Run("handover while taken", func(t *testing.T) {
 		s, _ := newQuietServiceOn(t, &memStore{})
 		todo, _ := failingStartTodo(t, s)
@@ -190,12 +224,18 @@ func TestDigestTakenKeyIsToldAfterARestartOrAPutBack(t *testing.T) {
 		// anything sent: nothing stays taken, and the same key still replaces what waits.
 		s, f, todo, c, _ := mechanicalFixture(t)
 		setSuperviseTimingsForTest(s, heldSuperviseTimings())
+		withMainConversation(t, s, f)
 		c.Status, c.State = proto.StatusWorking, proto.StateWorking
 		c.Loop = &proto.LoopInfo{Kind: "wakeup", NextAt: time.Now().Add(time.Hour)}
 		f.setSessions("box", c)
 		idle := superviseSignal{Todo: todo.ID, Kind: sigIdle, Key: "turn-1", Machine: c.MachineID, Session: c.SessionID}
+		took := 0
+		s.digestTakenHook = func() { took++ } // the flush below runs the digest on this goroutine
 		s.signal(idle)
 		flushSuperviseDigest(context.Background(), s)
+		if took != 1 {
+			t.Fatalf("the digest took its batch %d times, want once", took)
+		}
 		b := &s.supervise
 		b.mu.Lock()
 		_, waiting := b.pending[idle.id()]
@@ -214,6 +254,38 @@ func TestDigestTakenKeyIsToldAfterARestartOrAPutBack(t *testing.T) {
 		}
 		if n := f.notices(); len(n) != 0 {
 			t.Fatalf("a withheld idle was told: %q", n)
+		}
+	})
+	t.Run("handled without a model while taken", func(t *testing.T) {
+		// A digest whose only signal is settled without a model (an evidenced closeout parks the task) tells nothing and
+		// puts nothing back: it returns before marking anything sent, and its own release leaves nothing taken.
+		s, f, task, c, _ := automaticFixture(t, automaticCloseout("deployment rollout-42", "build https://example.org/deployments/rollout-42", nil))
+		setSuperviseTimingsForTest(s, heldSuperviseTimings())
+		withMainConversation(t, s, f)
+		s.supervise.mu.Lock()
+		s.supervise.last = time.Time{} // automaticFixture's holdDigest put the last message an hour ahead
+		s.supervise.mu.Unlock()
+		idle := superviseSignal{Todo: task.ID, Kind: sigIdle, Key: "turn-1", Machine: c.MachineID, Session: c.SessionID}
+		took := 0
+		s.digestTakenHook = func() { took++ } // the flush below runs the digest on this goroutine
+		s.signal(idle)
+		flushSuperviseDigest(context.Background(), s)
+		if took != 1 {
+			t.Fatalf("the digest took its batch %d times, want once", took)
+		}
+		b := &s.supervise
+		b.mu.Lock()
+		_, waiting := b.pending[idle.id()]
+		taken, sent := len(b.taken), b.sent[idle.id()]
+		b.mu.Unlock()
+		if waiting || taken != 0 || sent != "" {
+			t.Fatalf("after the digest settled it: waiting %v, %d taken, sent %q", waiting, taken, sent)
+		}
+		if a := automaticMetadata(t, todoNow(s, task.ID).Supervision); a["count"] != float64(1) {
+			t.Fatalf("the fixture did not park the task without a model: %+v", a)
+		}
+		if n := f.notices(); len(n) != 0 {
+			t.Fatalf("a settled idle was told: %q", n)
 		}
 	})
 }
