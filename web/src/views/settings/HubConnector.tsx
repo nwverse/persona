@@ -836,7 +836,21 @@ export function GitHubSections({ c, reload, hideFeeds = false, client }: { c: Hu
 }
 
 /** GitHub's "Inbox": which CI failures come in, and repositories that bring nothing in (PUT …/github/settings {options}). */
-export function GitHubInbox({ options, onSaved, client }: { client?: ScopedAssistantClient; options: GitHubInboxOptions; onSaved: (c: HubConnector) => void }) {
+export function GitHubInbox({
+  options,
+  onSaved,
+  client,
+  title,
+  extraRows,
+}: {
+  client?: ScopedAssistantClient;
+  options: GitHubInboxOptions;
+  onSaved: (c: HubConnector) => void;
+  /** Optional Group title override (defaults to `settings-hubconnector.inbox`). */
+  title?: string;
+  /** Optional extra rows appended inside the same Group (e.g. Saved repositories in v2). */
+  extraRows?: React.ReactNode;
+}) {
   const [o, setO] = useState(options);
   const [repo, setRepo] = useState("");
   const [error, setError] = useState("");
@@ -862,7 +876,7 @@ export function GitHubInbox({ options, onSaved, client }: { client?: ScopedAssis
     void save({ ...o, muted_repos: [...o.muted_repos, r] });
   };
   return (
-    <Group title={t("settings-hubconnector.inbox")} footer={githubInboxFooter(o)}>
+    <Group title={title ?? t("settings-hubconnector.inbox")} footer={githubInboxFooter(o)}>
       <Row label={t("settings-hubconnector.ci_failures")}>
         {saving && <Spinner />}
         <select value={o.ci} disabled={saving} onChange={(e) => void save({ ...o, ci: e.target.value })} aria-label={t("settings-hubconnector.ci_failures")} className={cx(fieldClass, "w-auto min-w-[140px]")}>
@@ -886,6 +900,7 @@ export function GitHubInbox({ options, onSaved, client }: { client?: ScopedAssis
         <input value={repo} onChange={(e) => setRepo(e.target.value)} placeholder={t("settings-hubconnector.mute_placeholder")} aria-label={t("settings-hubconnector.mute_repo")} spellCheck={false} autoCapitalize="off" className={cx(fieldClass, "font-mono")} />
         <Button type="submit" tone="secondary" icon="plus" disabled={!mutableRepo(repo, o.muted_repos) || saving}>{t("settings-hubconnector.add")}</Button>
       </form>
+      {extraRows}
       {error && <p className="px-4 py-2.5 text-[12px] text-red">{error}</p>}
     </Group>
   );
