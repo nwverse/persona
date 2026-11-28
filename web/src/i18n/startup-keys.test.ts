@@ -7,6 +7,10 @@ import hubSettingsMessages from "./locales/en/settings-hubsettings.json";
 import notifyMessages from "./locales/en/notify.json";
 import assistantViewMessages from "./locales/en/lib-assistant-view.json";
 import assistantCardMessages from "./locales/en/ui-assistantcard.json";
+import engineMessages from "./locales/en/lib-engines.json";
+import workflowMessages from "./locales/en/lib-workflows.json";
+import attachedPhotoMessages from "./locales/en/chat-attachedphotos.json";
+import sidepanelMessages from "./locales/en/sidepanel.json";
 
 describe("startupMatcher", () => {
   const inStartup = startupMatcher(["common", "settings.avatar", "todos.stage_"]);
@@ -80,6 +84,32 @@ describe("startupMatcher", () => {
     const eagerCardKeys = new Set(["cannot_open", "from_card"]);
     for (const key of Object.keys(assistantCardMessages)) {
       expect(configured(`ui-assistantcard.${key}`), key).toBe(eagerCardKeys.has(key));
+    }
+  });
+
+  it("keeps only the cold engine, workflow, attached-photo and side-panel words in startup", () => {
+    const configured = startupMatcher(startup);
+    const catalogs: Record<string, Record<string, string>> = {
+      "lib-engines": engineMessages,
+      "lib-workflows": workflowMessages,
+      "chat-attachedphotos": attachedPhotoMessages,
+      sidepanel: sidepanelMessages,
+    };
+    // Prefix entries deliberately retain conversation_tasks_empty, agents_progress, agent_failed and background too.
+    const eager: Record<string, Set<string>> = {
+      "lib-engines": new Set(),
+      "lib-workflows": new Set([
+        "untitled", "running_in_background", "line_name", "line_more", "agent", "agents_progress", "agent_failed",
+        "phase_untitled", "expand_run", "collapse_run",
+      ]),
+      "chat-attachedphotos": new Set(["photo"]),
+      sidepanel: new Set(["back", "background", "close", "conversation_tasks", "conversation_tasks_empty"]),
+    };
+    for (const [namespace, messages] of Object.entries(catalogs)) {
+      for (const name of Object.keys(messages)) {
+        const key = `${namespace}.${name}`;
+        expect(configured(key), key).toBe(eager[namespace].has(name));
+      }
     }
   });
 });
