@@ -179,9 +179,22 @@ export function layoutColumns(g: SourcesGraph, width: number): GraphLayout {
   return { width: columns[3] + widths[3], height, columns, widths, top, heights: HEIGHTS };
 }
 
-/** The filters of the tree view (a phone-wide page): all, into the Inbox, into the knowledge base, can't read now. */
+/** The filters of the graph and tree views: all, into the Inbox, into the knowledge base, can't read now. */
 export type GraphFilter = "all" | "inbox" | "kb" | "idle";
 
 export function filtered(g: SourcesGraph, f: GraphFilter): GraphSource[] {
   return g.sources.filter((s) => (f === "all" ? true : f === "idle" ? !s.reading : s.to.includes(f)));
+}
+
+/** Projects a SourcesGraph down to only the sources matching `f` and their connected reads, extensions, and destinations. */
+export function filterSourcesGraph(g: SourcesGraph, f: GraphFilter): SourcesGraph {
+  if (f === "all") return g;
+  const sources = filtered(g, f);
+  const readIds = new Set(sources.map((s) => s.read));
+  const reads = g.reads.filter((r) => readIds.has(r.id));
+  const extIds = new Set(reads.map((r) => r.extension));
+  const extensions = g.extensions.filter((e) => extIds.has(e.id));
+  const destIds = new Set(sources.flatMap((s) => s.to));
+  const destinations = g.destinations.filter((d) => destIds.has(d.id));
+  return { extensions, reads, sources, destinations };
 }
