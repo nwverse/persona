@@ -430,7 +430,7 @@ func (s *Service) populateTodoRepoGates(ctx context.Context, list []listedTodo) 
 		if len(bound) == 0 {
 			continue
 		}
-		list[i].RepoGate = aggregateRepoGate(buildRepoGateInputs(list[i].Todo, bound))
+		list[i].RepoGate = projectRepoGate(list[i].Todo, bound)
 	}
 	return reposByTodo
 }

@@ -1489,6 +1489,8 @@ An approved start is remembered across manager restarts and rechecked by the tas
 
 The manager uses the same prerequisite verdict for the to-do view, dependency wakes, the task queues, and the final launch check. A stored `after` mirror follows the live dependency, including reopening. Plain legacy `after` links still notify the supervisor and gate existing workspace queues. If a blocker read fails, the task stays queued for another check. Turning off To-dos v2 keeps an already approved PR wait in force until the existing blocker clears.
 
+Under To-dos v2, a bound target with no active or merged delivery PR contributes to `target_count` and keeps its `missing_pr` state when it holds the gate. The gate then omits `blocking_repo` and `blocking_pr`, and the binding alone leaves the task in its original list section. An active delivery PR reports its specific review, CI or merge state with the responsible repository and PR. Reference repositories contribute only to `reference_count` (#17937).
+
 External PR observations run separately from the supervision tick and reuse recent results. A failed lookup backs off and leaves the blocker in place. The merge train tracks each PR by its canonical URL within its repository's queue. An observed conflict records a wait and can notify the supervisor. The rebase failure count tracks explicit attempt results.
 
 ## The assistant's todo tools
