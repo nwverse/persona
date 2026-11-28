@@ -644,7 +644,7 @@ function ExtensionResourceDetail({ binding, id, manager, onBack: back, headerBac
             </Group>
           )}
 
-          {p.sandbox && <SandboxGroup s={p.sandbox} id={p.id} name={p.name} />}
+          {p.sandbox && <SandboxGroup s={p.sandbox} id={p.id} name={p.name} assistantId={binding.roster || manager ? binding.client.managerId : undefined} />}
 
           {!!p.permissions?.length && (
             <Permissions permissions={p.permissions} />
@@ -683,7 +683,7 @@ function ExtensionResourceDetail({ binding, id, manager, onBack: back, headerBac
 /** "Isolation" (Android ExtensionModelParts sandbox()): whether the sandbox is in effect and why, what went through the
  *  egress proxy, and the last address it blocked said in words, with the way to the admin page where the owner allows it
  *  or switches the sandbox (#5696). Only looked at here: widening what an extension may reach is the owner's, in /admin. */
-export function SandboxGroup({ s, id, name }: { s: ExtensionSandbox; id: string; name: string }) {
+export function SandboxGroup({ s, id, name, assistantId }: { s: ExtensionSandbox; id: string; name: string; assistantId?: string }) {
   const e = s.egress;
   const blocked = e?.denied ?? 0;
   return (
@@ -714,7 +714,7 @@ export function SandboxGroup({ s, id, name }: { s: ExtensionSandbox; id: string;
                 {tRich("settings-extensions.sandbox_blocked_sentence", { name, host: <span className="font-mono text-[12px] select-text">{e.last_denied}</span> })}
               </p>
               {e.denied_at && <p className="mt-0.5 text-[11.5px] text-ink-3">{ago(e.denied_at)}</p>}
-              <Button tone="secondary" icon="external" className="mt-2" onClick={() => window.open(adminNetworkURL(id), "_blank", "noopener")}>
+              <Button tone="secondary" icon="external" className="mt-2" onClick={() => window.open(adminNetworkURL(id, assistantId), "_blank", "noopener")}>
                 {t("settings-extensions.sandbox_go_admin")}
               </Button>
             </div>
@@ -741,8 +741,9 @@ export function Permissions({ permissions }: { permissions: ExtensionPermission[
 }
 
 /** Where the admin page shows an extension's network and isolation (its row opened at that block, #5696). */
-export function adminNetworkURL(id: string): string {
-  return `/admin/extensions?extension=${encodeURIComponent(id)}#network`;
+export function adminNetworkURL(id: string, assistantId?: string): string {
+  const target = assistantId === undefined ? "" : `&assistant=${encodeURIComponent(assistantId)}`;
+  return `/admin/extensions?extension=${encodeURIComponent(id)}${target}#network`;
 }
 
 // ── the form ────────────────────────────────────────────

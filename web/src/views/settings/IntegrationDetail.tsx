@@ -1123,7 +1123,7 @@ function ExtensionCapabilityResource({
             ))}
           </Group>
         )}
-        {p.sandbox && <SandboxGroup s={p.sandbox} id={p.id} name={p.name} />}
+        {p.sandbox && <SandboxGroup s={p.sandbox} id={p.id} name={p.name} assistantId={binding.client.managerId} />}
         {!!p.permissions?.length && (
           <Group title={t("settings-extensions.permissions_title")} footer={t("settings-extensions.permissions_footer")}>
             {p.permissions.map((perm) => (

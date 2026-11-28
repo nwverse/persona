@@ -17,6 +17,8 @@ let host: HTMLDivElement, root: Root;
 let puts: { path: string; body: unknown }[];
 let sent: { method: string; path: string; body?: unknown }[];
 let sandbox: Record<string, unknown>;
+let routingSupported: boolean;
+let routing: { assistant: string | null; path: string; method: string }[];
 const flush = async () => { for (let i = 0; i < 8; i++) await act(async () => { await Promise.resolve(); }); };
 const ext = () => ({ id: "rsshub", name: "RSSHub", source: "installed", status: "running", enabled: true, permissions: [], sandbox });
 const dialog = () => document.querySelector<HTMLElement>('[role="dialog"]');
@@ -32,12 +34,19 @@ beforeEach(() => {
   setCsrf("tok");
   puts = [];
   sent = [];
+  routing = [];
+  routingSupported = true;
   vi.mocked(toast).mockClear();
   const at = new Date(Date.now() - 180_000).toISOString();
   sandbox = { enabled: true, default: true, chosen: false, active: true, owner_allowed: [{ host: "feeds.example.net", port: "8443", at }],
     egress: { allowed: 12, denied: 3, last_denied: "rss.example.org", recent_denied: [{ target: "rss.example.org", count: 2, at }, { target: "img.example.net", count: 1, at }] } };
   setTransport(async (path, init) => {
     const reply = (body: unknown) => new Response(JSON.stringify(body), { status: 200 });
+    const assistant = new Headers(init.headers).get("X-Persona-Manager");
+    routing.push({ path, assistant, method: init.method ?? "GET" });
+    if (routingSupported && assistant === "!") {
+      return Response.json({ code: "invalid_manager" }, { status: 400 });
+    }
     if (init?.method === "POST" && path.includes("/egress/allow")) {
       const body = JSON.parse(String(init.body));
       sent.push({ method: "POST", path, body });
@@ -57,7 +66,10 @@ beforeEach(() => {
       sandbox = { ...sandbox, enabled: body.enabled ?? sandbox.default, chosen: body.enabled !== null };
       return reply(ext());
     }
-    if (path === "/api/v1/admin/extensions") return reply({ can_install: false, extensions: [ext()] });
+    if (path === "/api/v1/admin/extensions") return reply({
+      can_install: false,
+      extensions: [{ ...ext(), ...(assistant === "work" && { description: "Work's extension" }) }],
+    });
     if (path.includes("metrics")) return new Response(JSON.stringify({ error: "not found" }), { status: 404 });
     return reply({ extensions: [], items: [] });
   });
@@ -73,6 +85,34 @@ afterEach(() => {
 });
 
 describe("网络与隔离 (#5696)", () => {
+  it("loads the linked assistant's copy and scopes sandbox, allow, and Undo writes", async () => {
+    await render("?extension=rsshub&assistant=work");
+    expect(host.textContent).toContain("Work's extension");
+    const allow = host.querySelector<HTMLButtonElement>("[data-hosts-blocked] button")!;
+    await act(async () => allow.click());
+    const [, , undo] = vi.mocked(toast).mock.calls.at(-1)!;
+    await act(async () => undo!.run());
+    await act(async () => sandboxSwitch().click());
+    const confirm = [...dialog()!.querySelectorAll("button")].find((b) => b.textContent?.trim() === "关闭沙箱")!;
+    await act(async () => confirm.click());
+    expect(routing.filter((call) => call.assistant !== "!").every((call) => call.assistant === "work")).toBe(true);
+    expect(routing.filter(({ method }) => method !== "GET")).toEqual([
+      { method: "POST", assistant: "work", path: "/api/v1/admin/extensions/rsshub/egress/allow" },
+      { method: "DELETE", assistant: "work", path: "/api/v1/admin/extensions/rsshub/egress/allow?host=rss.example.org" },
+      { method: "PUT", assistant: "work", path: "/api/v1/admin/extensions/rsshub/sandbox" },
+    ]);
+  });
+
+  it("keeps targeted controls unavailable on a Hub that ignores the selector and keeps untargeted Admin usable", async () => {
+    routingSupported = false;
+    await render("?extension=rsshub&assistant=work");
+    expect(sandboxSwitch()).toBeNull();
+    expect(routing.every(({ method, assistant }) => method === "GET" && assistant === "!")).toBe(true);
+    await render();
+    expect(sandboxSwitch()).not.toBeNull();
+    expect(routing.some((call) => call.assistant === null && call.path === "/api/v1/admin/extensions")).toBe(true);
+  });
+
   it("the settings page's link opens the row at its network block, with the counts", async () => {
     await render();
     const block = host.querySelector('[data-extension-network="rsshub"]');
