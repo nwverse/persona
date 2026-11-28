@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -10,9 +10,13 @@ import {
   resolveModelVendorMark,
   type CodingAgentAvatarSession,
 } from "../lib/coding-agent-avatar";
-import { CodingAgentAvatar, HostingEngineBadge } from "./CodingAgentAvatar";
+import { avatarParts, CodingAgentAvatar } from "./CodingAgentAvatar";
+import { HostingEngineBadge } from "./coding-agent-avatar-parts";
 import { AgentDeviceMark } from "../views/chat/ChatView";
 import type { Session } from "../lib/types";
+
+// the tables an avatar draws its mark and badge with come in a chunk of their own (#18057): in before these render
+beforeAll(() => avatarParts.load());
 
 describe("coding-agent-avatar resolvers", () => {
   it("maps model identifiers (including vendor-prefixed gateway IDs) to bundled vendor marks", () => {

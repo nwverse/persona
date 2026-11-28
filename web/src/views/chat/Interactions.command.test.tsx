@@ -26,6 +26,7 @@ import { InteractionCard } from "./Interactions";
 import { getState } from "../../lib/store";
 import { t } from "../../i18n";
 import type { Interaction, Session } from "../../lib/types";
+import { approvalRules } from "../../lib/approval-impact-load";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -70,6 +71,10 @@ afterEach(() => {
   host.remove();
   vi.useRealTimers();
 });
+
+
+// the approval rules a permission row reads come in a chunk of their own (lib/approval-impact-load.ts, #18057)
+beforeAll(() => approvalRules.load());
 
 describe("a command's permission prompt", () => {
   beforeAll(async () => {

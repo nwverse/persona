@@ -352,3 +352,83 @@ describe("ExtensionMarket latest_incompatible_version hints (#17698)", () => {
     expect(button("安装")).toBeUndefined();
   });
 });
+
+describe("ExtensionMarket unified filter pills and installed Open settings loop (#18077)", () => {
+  it("renders high-contrast bg-ink text-surface active filter pills matching Integrations", async () => {
+    catalog.value = { markets: [market("official"), market("team")], extensions: [] } satisfies Catalog;
+    act(() => root.render(<MarketCatalog onBack={() => {}} onOpen={() => {}} onMarkets={() => {}} />));
+    await flush();
+
+    const radios = [...host.querySelectorAll<HTMLButtonElement>('[role="radiogroup"] [role="radio"]')];
+    expect(radios).toHaveLength(3);
+    expect(radios[0]!.getAttribute("aria-checked")).toBe("true");
+    expect(radios[0]!.className).toContain("bg-ink");
+    expect(radios[0]!.className).toContain("text-surface");
+    expect(radios[0]!.className).not.toContain("bg-accent-tint");
+    expect(radios[1]!.className).toContain("bg-surface");
+    expect(radios[1]!.className).toContain("text-ink-2");
+  });
+
+  it("shows Open settings CTA on installed MarketItem when onOpenSettings is provided and omits it for legacy callers or uninstalled items", async () => {
+    const installedItem: CatalogItem = {
+      market: "official",
+      market_name: "官方扩展",
+      id: "steam-v2",
+      rename_from: "steam",
+      name: "Steam",
+      version: "2.0.0",
+      installed: "1.9.0",
+      installed_source: "installed",
+      from_this_market: true,
+      upgradable: true,
+    };
+    const upToDateBuiltin: CatalogItem = {
+      market: "official",
+      market_name: "官方扩展",
+      id: "cua",
+      name: "Computer Use",
+      version: "1.0.0",
+      installed: "1.0.0",
+      installed_source: "builtin",
+      from_this_market: false,
+    };
+    const uninstalledItem: CatalogItem = {
+      market: "official",
+      market_name: "官方扩展",
+      id: "fresh-ext",
+      name: "Fresh Extension",
+      version: "1.0.0",
+    };
+    catalog.value = { markets: [market("official")], extensions: [installedItem, upToDateBuiltin, uninstalledItem] } satisfies Catalog;
+
+    const onOpenSettings = vi.fn();
+
+    // 1. Upgradable installed item: Open settings appears alongside Upgrade and forwards rename_from.
+    act(() => root.render(<MarketItem market="official" id="steam-v2" onBack={() => {}} onInstalled={() => {}} onOpenSettings={onOpenSettings} />));
+    await flush();
+    const openBtn = host.querySelector<HTMLButtonElement>('[data-testid="market-item-open-settings"]')!;
+    expect(openBtn).not.toBeNull();
+    expect(openBtn.textContent).toContain("前往设置");
+    act(() => openBtn.click());
+    expect(onOpenSettings).toHaveBeenCalledWith("steam");
+
+    // 2. Installed up-to-date built-in item (no install/upgrade/uninstall): action bar still mounts for Open settings.
+    onOpenSettings.mockClear();
+    act(() => root.render(<MarketItem market="official" id="cua" onBack={() => {}} onInstalled={() => {}} onOpenSettings={onOpenSettings} />));
+    await flush();
+    const builtinOpenBtn = host.querySelector<HTMLButtonElement>('[data-testid="market-item-open-settings"]')!;
+    expect(builtinOpenBtn).not.toBeNull();
+    act(() => builtinOpenBtn.click());
+    expect(onOpenSettings).toHaveBeenCalledWith("cua");
+
+    // 3. Uninstalled item: Open settings is NOT shown.
+    act(() => root.render(<MarketItem market="official" id="fresh-ext" onBack={() => {}} onInstalled={() => {}} onOpenSettings={onOpenSettings} />));
+    await flush();
+    expect(host.querySelector('[data-testid="market-item-open-settings"]')).toBeNull();
+
+    // 4. Legacy caller (onOpenSettings omitted): Open settings is NOT shown.
+    act(() => root.render(<MarketItem market="official" id="cua" onBack={() => {}} onInstalled={() => {}} />));
+    await flush();
+    expect(host.querySelector('[data-testid="market-item-open-settings"]')).toBeNull();
+  });
+});

@@ -2,26 +2,17 @@
 // Keeps the main model/vendor mark centered, places the hosting engine logo at the bottom-right corner, and reserves
 // the top-right corner for live status or remote-host indicators so none overlap.
 import type { Machine, StatusMarkState } from "../lib/types";
-import {
-  codingAgentAvatarLabel,
-  resolveCodingAgentAvatar,
-  resolveHostingEngine,
-  type CodingAgentAvatarSession,
-  type HostingEngineBadgeInfo,
-  type KnownHostingEngine,
-} from "../lib/coding-agent-avatar";
-import { AgentMark, RemoteSignal } from "./AgentMark";
+import type { CodingAgentAvatarSession } from "../lib/coding-agent-avatar";
+import { codingAgentLetter } from "../lib/coding-agent-letter";
+import { onDemand } from "../lib/on-demand";
+import { AgentMark, agentMarkFile, RemoteSignal } from "./AgentMark";
 import { StatusMark } from "./StatusMark";
 import { cx } from "./atoms";
-import orcaBadge from "./engines/orca.svg?no-inline";
-import herdrBadge from "./engines/herdr.svg?no-inline";
-import herdrCoreBadge from "./engines/herdr-core.svg?no-inline";
-import paseoBadge from "./engines/paseo.svg?no-inline";
-import t3codeBadge from "./engines/t3code.svg?no-inline";
-import cindyBadge from "./engines/cindy.svg?no-inline";
-import ternBadge from "./engines/tern.svg?no-inline";
-import rexBadge from "./engines/rex.svg?no-inline";
-import botmuxBadge from "./engines/botmux.svg?no-inline";
+import { useMarkFailed } from "./mark-file";
+
+/** The vendor and engine tables and the engine badge (ui/coding-agent-avatar-parts.tsx): loaded with the first avatar.
+ *  Until they are in, an avatar draws its letter, then its mark and badge (#18057). */
+export const avatarParts = onDemand(() => import("./coding-agent-avatar-parts"));
 
 export interface CodingAgentAvatarStatus {
   state: StatusMarkState;
@@ -32,23 +23,10 @@ export interface CodingAgentAvatarStatus {
 
 export type CodingAgentAvatarRing = "page" | "canvas" | "surface";
 
-const RING: Record<CodingAgentAvatarRing, [ring: string, bg: string]> = {
+export const AVATAR_RING: Record<CodingAgentAvatarRing, [ring: string, bg: string]> = {
   page: ["ring-page", "bg-page"],
   canvas: ["ring-canvas", "bg-canvas"],
   surface: ["ring-surface", "bg-surface"],
-};
-
-// External ?no-inline SVG badges match AgentMark's asset pattern and keep FIRST_SCREEN_BUDGET flat.
-const BADGES: Record<KnownHostingEngine, string> = {
-  orca: orcaBadge,
-  herdr: herdrBadge,
-  "herdr-core": herdrCoreBadge,
-  paseo: paseoBadge,
-  t3code: t3codeBadge,
-  cindy: cindyBadge,
-  tern: ternBadge,
-  rex: rexBadge,
-  botmux: botmuxBadge,
 };
 
 export interface CodingAgentAvatarProps {
@@ -76,19 +54,22 @@ export function CodingAgentAvatar({
   decorative,
   className,
 }: CodingAgentAvatarProps) {
-  const avatar = resolveCodingAgentAvatar(session);
-  const engine = showEngineBadge ? resolveHostingEngine(session, machine) : null;
-  const label = codingAgentAvatarLabel(avatar, engine);
+  const parts = avatarParts.useModule();
+  const avatar = parts ? parts.resolveCodingAgentAvatar(session) : codingAgentLetter(session);
+  const engine = parts && showEngineBadge ? parts.resolveHostingEngine(session, machine) : null;
+  const label = parts ? parts.codingAgentAvatarLabel(avatar, engine) : avatar.label;
+  // a mark whose file cannot load draws the avatar's letter, as before the tables are in (ui/mark-file.ts)
+  const mark = useMarkFailed(avatar.mark ? agentMarkFile(avatar.mark) : undefined) ? null : avatar.mark;
   const inner = markSize ?? Math.max(12, Math.round(size * 0.56));
   const badge = Math.max(11, Math.min(20, Math.round(size * 0.42)));
   const stBox = size >= 36 ? 14 : 12;
-  const [ringCls, bgCls] = RING[ring];
+  const [ringCls, bgCls] = AVATAR_RING[ring];
   const a11y = decorative ? { "aria-hidden": true as const } : { role: "img" as const, "aria-label": label };
 
   return (
     <span
       title={decorative ? undefined : label}
-      data-coding-agent-avatar={avatar.mark ?? "letter"}
+      data-coding-agent-avatar={mark ?? "letter"}
       data-hosting-engine={engine?.id}
       className={cx("relative inline-flex shrink-0 items-center justify-center select-none text-ink-3", className)}
       style={{ width: size, height: size }}
@@ -97,8 +78,8 @@ export function CodingAgentAvatar({
         {...a11y}
         className="flex size-full items-center justify-center overflow-hidden rounded-full bg-surface text-ink shadow-hairline ring-1 ring-line"
       >
-        {avatar.mark ? (
-          <AgentMark agent={avatar.mark} size={inner} decorative className="text-ink" />
+        {mark ? (
+          <AgentMark agent={mark} size={inner} decorative className="text-ink" />
         ) : (
           <span aria-hidden data-agent-mark="letter" className="font-semibold leading-none text-ink-2" style={{ fontSize: Math.max(9, Math.round(inner * 0.68)) }}>
             {avatar.letter}
@@ -118,40 +99,7 @@ export function CodingAgentAvatar({
 
       {remote && !status && <RemoteSignal size={size} />}
 
-      {engine && <HostingEngineBadge engine={engine} size={badge} ring={ring} decorative className="absolute -right-0.5 -bottom-0.5 z-10" />}
-    </span>
-  );
-}
-
-export function HostingEngineBadge({
-  engine,
-  size = 16,
-  ring = "page",
-  decorative = true,
-  className,
-}: {
-  engine: HostingEngineBadgeInfo;
-  size?: number;
-  ring?: CodingAgentAvatarRing;
-  decorative?: boolean;
-  className?: string;
-}) {
-  const src = engine.kind === "custom" ? undefined : BADGES[engine.kind];
-  const a11y = decorative ? { "aria-hidden": true as const } : { role: "img" as const, "aria-label": engine.name, title: engine.name };
-
-  return (
-    <span
-      {...a11y}
-      data-engine-badge={engine.id}
-      data-engine-kind={engine.kind}
-      className={cx("inline-flex shrink-0 items-center justify-center overflow-hidden rounded-full text-white", size >= 15 ? "ring-2" : "ring-1", RING[ring][0], className)}
-      style={{ width: size, height: size, backgroundColor: src ? undefined : "var(--engine-custom)" }}
-    >
-      {src ? (
-        <img src={src} alt="" aria-hidden width={size} height={size} className="block size-full" />
-      ) : (
-        <span aria-hidden className="font-bold leading-none" style={{ fontSize: Math.max(7, Math.round(size * 0.58)) }}>{engine.letter}</span>
-      )}
+      {parts && engine && <parts.HostingEngineBadge engine={engine} size={badge} ring={ring} decorative className="absolute -right-0.5 -bottom-0.5 z-10" />}
     </span>
   );
 }

@@ -25,13 +25,14 @@ const fieldClass = "h-8 w-full rounded-control bg-field px-2.5 text-[12.5px] tex
  * The "Sign in" group: the state, "Sign in" ("Sign in again" once signed in to) and "Sign out". `enabled` false: a switched-off extension
  * cannot sign in. `start` opens the dialog once (an install whose next step is to sign in). `onChange` takes the new state.
  */
-export function AuthGroup({ id, auth, enabled, start, onChange, client }: {
+export function AuthGroup({ id, auth, enabled, start, onChange, client, hideHeader = false }: {
   id: string;
   client?: ScopedAssistantClient;
   auth: ExtensionAuth;
   enabled: boolean;
   start?: boolean;
   onChange: (a?: ExtensionAuth) => void;
+  hideHeader?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const [leaving, setLeaving] = useState(false);
@@ -55,7 +56,7 @@ export function AuthGroup({ id, auth, enabled, start, onChange, client }: {
     }
   };
   return (
-    <Group title={t("settings-extensionauth.title")} footer={enabled ? auth.description : t("settings-extensionauth.enable_first")}>
+    <Group title={hideHeader ? undefined : t("settings-extensionauth.title")} footer={enabled ? auth.description : t("settings-extensionauth.enable_first")}>
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-2.5">
         <span className="flex min-w-0 flex-1 items-center gap-2">
           <span aria-hidden className={cx("size-1.5 shrink-0 rounded-full", DOT[tone])} />

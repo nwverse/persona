@@ -543,7 +543,7 @@ describe("Integrations server detail", () => {
     await open("ext:larkx");
     expect(host.querySelector('[data-integration-detail] h1')?.textContent).toBe("Server integration");
     expect(section("channel")?.querySelector("[data-channel-routing]")).not.toBeNull();
-    expect(section("extension-settings")?.textContent).not.toContain("Display Alias");
+    expect(section("extension-settings")).toBeNull();
     expect(requests.some((r) => r.url.endsWith("/channels/projected_chat") && r.manager === "assistant")).toBe(true);
     expect(requests.some((r) => /channels\/(larkx_chat|unknown_chat)|\/api\/v1\/connectors(\?|$)/.test(r.url))).toBe(false);
     expect(requests.filter((r) => r.url.startsWith(endpoint)).map((r) => r.manager)).toEqual(["assistant", "assistant"]);
@@ -1274,8 +1274,9 @@ describe("manager-owned integration links", () => {
     };
     await act(async () => root.render(<IntegrationDetail integrationsV2
       target={{ kind: "builtin", id: "feishu-bot", manager: "work" }} projection={projection as never} />));
-    expect(section("connection")!.textContent).toContain(t("settings-integrations.projection_read_only"));
-    expect(section("connection")!.querySelector('[role="switch"]')).toBeNull();
+    expect(host.querySelector("[data-integration-readonly-banner]")?.textContent).toContain(t("settings-integrations.projection_read_only"));
+    expect(section("connection")).toBeNull();
+    expect(host.querySelector('[role="switch"]')).toBeNull();
     expect(requests.some(({ url }) => url.endsWith("/bots/feishu"))).toBe(false);
   });
 
@@ -2390,5 +2391,209 @@ describe("unified capability detail shell (#17762)", () => {
     expect(chosenManager()).toBeNull();
     act(() => switchBtn.click());
     expect(onSwitchAssistant).toHaveBeenCalledOnce();
+  });
+});
+
+describe("L1-L4 declarative detail shell (Phase 3 PR 1, #18077)", () => {
+  it("promotes the extension master switch to the L1 Hero top-right and shows a gentle disabled notice", async () => {
+    await act(async () => root.render(<IntegrationDetail target={{ kind: "extension", id: "larkx" }} />));
+    await flush();
+
+    const hero = host.querySelector("[data-integration-hero]")!;
+    const heroSwitch = hero.querySelector<HTMLButtonElement>(`[data-integration-hero-control] [role="switch"][aria-label="${t("settings-extensions.enable")}"]`)!;
+    expect(heroSwitch).not.toBeNull();
+    expect(heroSwitch.getAttribute("aria-checked")).toBe("true");
+    // No duplicate enable switch buried inside L4 lifecycle.
+    expect(section("management")!.querySelector(`[role="switch"][aria-label="${t("settings-extensions.enable")}"]`)).toBeNull();
+
+    // Toggling off updates the extension and displays a calm notice in Hero.
+    await act(async () => heroSwitch.click());
+    await flush();
+    expect(requests).toContainEqual(expect.objectContaining({ method: "PUT", url: expect.stringContaining("/-/enabled"), body: { enabled: false } }));
+    expect(host.querySelector("[data-extension-disabled-notice]")?.textContent).toContain(t("settings-integrations.extension_disabled_notice"));
+  });
+
+  it("folds 'No setup needed' into the L1 Hero and removes empty configuration cards for zero-config extensions", async () => {
+    currentExt = {
+      id: "arxiv",
+      name: "arXiv",
+      kind: "process",
+      source: "installed",
+      status: "running",
+      version: "1.2.0",
+      enabled: true,
+      origin: "market:official/arxiv",
+      auto_upgrade: true,
+      description: "Search and read arXiv papers.",
+    };
+
+    await act(async () => root.render(<IntegrationDetail target={{ kind: "extension", id: "arxiv" }} />));
+    await flush();
+
+    expect(sectionIds()).toEqual(["management"]);
+    expect(section("extension-settings")).toBeNull();
+    expect(host.textContent).not.toContain(t("settings-extensions.no_configuration"));
+    expect(host.querySelector("[data-integration-hero]")?.textContent).toContain(t("settings-integrations.no_config_inline"));
+    // Market-installed zero-config extension still keeps L4 maintenance and DangerZone uninstall.
+    expect(host.querySelector('[data-disclosure-row="updates"]')).not.toBeNull();
+    expect(host.querySelector("[data-integration-danger]")?.textContent).toContain(t("settings-extensions.uninstall"));
+  });
+
+  it("completely hides disabled Update and Uninstall blocks for built-in extensions and notes Persona updates inside About", async () => {
+    currentExt = {
+      id: "cua",
+      name: "Computer Control",
+      kind: "process",
+      source: "builtin",
+      status: "running",
+      version: "1.0.0",
+      enabled: true,
+      description: "Operate paired computers.",
+    };
+
+    await act(async () => root.render(<IntegrationDetail target={{ kind: "extension", id: "cua" }} />));
+    await flush();
+
+    expect(host.querySelector('[data-disclosure-row="updates"]')).toBeNull();
+    expect(host.querySelector("[data-integration-danger]")).toBeNull();
+    expect(host.textContent).not.toContain(t("settings-extensions.uninstall"));
+    expect(host.textContent).not.toContain(t("settings-extensions.check_updates"));
+
+    const aboutBtn = host.querySelector<HTMLButtonElement>('[data-disclosure-row="about"] > button')!;
+    expect(aboutBtn.getAttribute("aria-expanded")).toBe("false");
+    act(() => aboutBtn.click());
+    expect(aboutBtn.getAttribute("aria-expanded")).toBe("true");
+    expect(host.querySelector('[data-disclosure-content="about"]')?.textContent).toContain(t("settings-extensions.builtin_updates"));
+  });
+
+  it("folds L4 maintenance rows with live summaries and auto-opens on sandbox blocks or available updates", async () => {
+    servedRoster = { ...ROSTER, managers: ROSTER.managers.map((m) => ({ ...m, extension_info_access_scoped: true })) };
+    setRoster(servedRoster);
+    grants.assistant = { extension: currentExt.id, trust: "third_party", categories: ["finance"] };
+    currentExt = {
+      ...structuredClone(COMPOSITE_EXTENSION),
+      sandbox: {
+        enabled: true,
+        active: true,
+        egress: { allowed: 4, denied: 0 },
+      },
+    };
+
+    await act(async () => root.render(<IntegrationDetail target={{ kind: "extension", id: "larkx" }} />));
+    await flush();
+
+    // Healthy state: Info access, Sandbox, Updates, and About all start collapsed inside one L4 card.
+    const maintenance = host.querySelector("[data-integration-maintenance]")!;
+    expect(maintenance).not.toBeNull();
+    const infoAccessBtn = maintenance.querySelector<HTMLButtonElement>('[data-disclosure-row="info-access"] > button')!;
+    const sandboxBtn = maintenance.querySelector<HTMLButtonElement>('[data-disclosure-row="sandbox"] > button')!;
+    const updatesBtn = maintenance.querySelector<HTMLButtonElement>('[data-disclosure-row="updates"] > button')!;
+    const aboutBtn = maintenance.querySelector<HTMLButtonElement>('[data-disclosure-row="about"] > button')!;
+
+    expect(infoAccessBtn.getAttribute("aria-expanded")).toBe("false");
+    expect(infoAccessBtn.textContent).toContain(t("settings-integrations.info_access_summary_count", { count: 1 }));
+    expect(sandboxBtn.getAttribute("aria-expanded")).toBe("false");
+    expect(sandboxBtn.textContent).toContain(t("settings-integrations.sandbox_no_blocks"));
+    expect(updatesBtn.getAttribute("aria-expanded")).toBe("false");
+    expect(updatesBtn.textContent).toContain("v2.1.0");
+    expect(updatesBtn.textContent).toContain(t("settings-integrations.updates_auto_on"));
+    expect(aboutBtn.getAttribute("aria-expanded")).toBe("false");
+    expect(aboutBtn.textContent).toContain(t("settings-integrations.permissions_count", { count: 1 }));
+
+    // Abnormal state: sandbox block + available update auto-open with highlight badges.
+    currentExt = {
+      ...structuredClone(COMPOSITE_EXTENSION),
+      sandbox: {
+        enabled: true,
+        active: true,
+        egress: { allowed: 4, denied: 2, last_denied: "blocked.example.com" },
+      },
+      upgrade: {
+        id: "larkx",
+        market: "official",
+        from: "2.1.0",
+        to: "2.2.0",
+        state: "available",
+      },
+    };
+    act(() => root.render(null));
+    await act(async () => root.render(<IntegrationDetail target={{ kind: "extension", id: "larkx" }} />));
+    await flush();
+
+    const blockedSandboxBtn = host.querySelector<HTMLButtonElement>('[data-disclosure-row="sandbox"] > button')!;
+    const availableUpdatesBtn = host.querySelector<HTMLButtonElement>('[data-disclosure-row="updates"] > button')!;
+    expect(blockedSandboxBtn.getAttribute("aria-expanded")).toBe("true");
+    expect(blockedSandboxBtn.textContent).toContain(t("settings-extensions.sandbox_blocked_count", { count: 2 }));
+    expect(availableUpdatesBtn.getAttribute("aria-expanded")).toBe("true");
+    expect(availableUpdatesBtn.textContent).toContain(t("settings-integrations.updates_available_badge", { version: "2.2.0" }));
+  });
+
+  it("consolidates cross-assistant context above Hero and read-only reason once beneath Hero without empty cards", async () => {
+    currentExt = {
+      id: "managed-ext",
+      name: "Managed Extension",
+      kind: "process",
+      source: "hub.json",
+      read_only: true,
+      status: "running",
+      version: "1.0.0",
+      enabled: true,
+    };
+    const onSwitchAssistant = vi.fn();
+
+    await act(async () => root.render(
+      <IntegrationDetail
+        integrationsV2
+        target={{ kind: "extension", id: "managed-ext", manager: "work" }}
+        onSwitchAssistant={onSwitchAssistant}
+      />,
+    ));
+    await flush();
+
+    const crossBanner = host.querySelector('[data-integration-cross-assistant="work"]')!;
+    const hero = host.querySelector("[data-integration-hero]")!;
+    const roBanner = host.querySelector("[data-integration-readonly-banner]")!;
+
+    expect(crossBanner).not.toBeNull();
+    expect(roBanner).not.toBeNull();
+    // Cross-assistant banner precedes Hero; Read-only banner immediately follows Hero.
+    expect(crossBanner.compareDocumentPosition(hero) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(hero.compareDocumentPosition(roBanner) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(roBanner.textContent).toContain(t("settings-extensions.read_only"));
+    expect(roBanner.textContent).toContain(t("settings-integrations.open_admin"));
+    // No empty extension-settings section and no greyed-out DangerZone for hub.json extensions.
+    expect(section("extension-settings")).toBeNull();
+    expect(host.querySelector("[data-integration-danger]")).toBeNull();
+  });
+
+  it("avoids duplicate sub-headings under SectionHeading and exposes actionable Hero CTAs for missing secrets or sign-in", async () => {
+    currentExt = {
+      id: "tool-with-secret",
+      name: "Tool With Secret",
+      kind: "process",
+      source: "installed",
+      status: "needs_setup",
+      version: "1.0.0",
+      enabled: true,
+      origin: "market:official/tool-with-secret",
+      needs_setup: ["API Key"],
+      secrets: [{ name: "api_key", title: "API Key", required: true, set: false }],
+      form: { fields: [{ name: "base_url", type: "string", title: "Base URL" }] },
+      config: {},
+    };
+
+    await act(async () => root.render(<IntegrationDetail target={{ kind: "extension", id: "tool-with-secret" }} />));
+    await flush();
+
+    // No redundant "Settings" Group h2 right below the "Extension settings" SectionHeading h2.
+    const extSection = section("extension-settings")!;
+    const headings = [...extSection.querySelectorAll("h2")].map((h) => h.textContent);
+    expect(headings).toEqual([t("settings-integrations.section_extension_settings"), t("settings-extensions.secrets_title")]);
+
+    // Clicking the Hero action CTA opens SecretDialog directly.
+    const setupBtn = host.querySelector<HTMLButtonElement>("[data-extension-needs-setup] button")!;
+    expect(setupBtn.textContent).toContain("API Key");
+    act(() => setupBtn.click());
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain("API Key");
   });
 });

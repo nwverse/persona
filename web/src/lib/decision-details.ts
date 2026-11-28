@@ -1,4 +1,4 @@
-import { isCommandPrompt } from "./command-ask";
+import { isCommandPrompt } from "./command-prompt";
 import type { Interaction, Item } from "./types";
 
 export function blockedDecisionSkip(ix: Interaction): "terminal" | "terminal_chat" | "permission" | "plan" | undefined {

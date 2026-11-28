@@ -74,6 +74,8 @@ export function projectedCatalogItem(item: IntegrationCatalogItem): IntegrationI
     key: JSON.stringify([manager, ref.kind, id]),
     kind: ref.kind === "extension" ? "extension" : sourceState ? "source" : "builtin",
     builtinExtension: origin === "builtin_extension",
+    availabilityState: availability.state,
+    relationshipIssue: item.relationship_issue,
     statusText: status.text,
     tone: status.tone,
     subtitle,

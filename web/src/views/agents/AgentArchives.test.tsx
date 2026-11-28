@@ -4,7 +4,7 @@
 // chat once the hub has archives.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Session } from "../../lib/types";
 
 const hub = vi.hoisted(() => ({
@@ -56,6 +56,7 @@ vi.mock("../../ui/atoms", async (original) => ({ ...(await original<typeof impor
 import { AgentArchives, filterArchived } from "./AgentArchives";
 import { agentRowMenuItems } from "../AgentMenus";
 import { t } from "../../i18n";
+import { avatarParts } from "../../ui/CodingAgentAvatar";
 
 vi.hoisted(() => {
   const g = globalThis as Record<string, unknown>;
@@ -107,6 +108,10 @@ function search(value: string) {
     input.dispatchEvent(new Event("input", { bubbles: true }));
   });
 }
+
+
+// an avatar draws its letter until its tables are in (ui/CodingAgentAvatar.tsx, #18057): in before the rows render
+beforeAll(() => avatarParts.load());
 
 describe("Archived agents", () => {
   it("lists the archived agents newest first and restores one", async () => {

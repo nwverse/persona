@@ -18,7 +18,6 @@ import {
   setShortcutEnabled,
   setShortcutsOn,
   canonChord,
-  checkBinding,
   chordOfEvent,
   chordParts,
   dispatchKey,
@@ -43,6 +42,7 @@ import {
   type Dispatchable,
   type KeyEventLike,
 } from "./shortcuts";
+import { checkBinding, SHORTCUTS as CATALOG_SHORTCUTS } from "./shortcut-catalog";
 
 const key = (k: string, mods: Partial<Pick<KeyEventLike, "ctrlKey" | "metaKey" | "altKey" | "shiftKey">> = {}, extra: Partial<KeyEventLike> = {}): KeyEventLike => ({
   key: k,
@@ -160,7 +160,7 @@ describe("the registry", () => {
   it("has a Chinese label, a valid default chord and a scope for every command, each id and chord once", () => {
     const ids = new Set<string>();
     const chords = new Set<string>();
-    for (const s of SHORTCUTS) {
+    for (const s of CATALOG_SHORTCUTS) {
       expect(s.label).toMatch(/[一-鿿]/);
       expect(parseChord(s.chord), s.id).not.toBeNull();
       expect(canonChord(s.chord)).toBe(s.chord);
@@ -206,9 +206,9 @@ describe("the registry", () => {
 
 describe("reserved chords", () => {
   it("keeps the browser's, the text fields' and (on Windows / Linux) the terminal's", () => {
-    expect(reservedWhy("Mod+T", "other")).toBe("已被浏览器占用");
-    expect(reservedWhy("Mod+Shift+N", "mac")).toBe("已被浏览器占用");
-    expect(reservedWhy("Mod+C", "other")).toBe("已被文本编辑功能占用");
+    expect(reservedWhy("Mod+T", "other")).toBe("browser");
+    expect(reservedWhy("Mod+Shift+N", "mac")).toBe("browser");
+    expect(reservedWhy("Mod+C", "other")).toBe("editing");
     expect(reservedWhy("Mod+Enter", "mac")).not.toBeNull();
     expect(reservedWhy("Mod+W", "other")).not.toBeNull();
     expect(reservedWhy("Mod+Q", "mac")).not.toBeNull();
@@ -216,11 +216,11 @@ describe("reserved chords", () => {
   it("is platform-aware: ⌘Q is the Mac's, Ctrl+Q is free; ⌃D is the terminal's only off the Mac", () => {
     expect(reservedWhy("Mod+Q", "other")).toBeNull();
     expect(reservedWhy("Mod+M", "other")).toBeNull();
-    expect(reservedWhy("Mod+Z", "mac")).toBe("已被文本编辑功能占用");
+    expect(reservedWhy("Mod+Z", "mac")).toBe("editing");
   });
   it("covers a whole digits chord when one of its nine is reserved", () => {
     expect(reservedWhy("Mod+1-9", "other")).toBeNull();
-    expect(reservedWhy("Mod+0", "other")).toBe("已被浏览器占用");
+    expect(reservedWhy("Mod+0", "other")).toBe("browser");
   });
 });
 
@@ -677,7 +677,7 @@ describe("clearing, turning off and the switch for all", () => {
 describe("opening Persona (#5581)", () => {
   afterEach(() => resetAllBindings());
   it("is a global command on Mod+Alt+P, free of the reserved chords and the other commands on both platforms", () => {
-    const def = SHORTCUTS.find((s) => s.id === "persona")!;
+    const def = CATALOG_SHORTCUTS.find((s) => s.id === "persona")!;
     expect(def).toMatchObject({ chord: "Mod+Alt+P", scope: "global", label: "打开 Persona" });
     expect(def.overlay).toBeFalsy();
     for (const p of ["mac", "other"] as const) expect(reservedWhy(def.chord, p)).toBeNull();

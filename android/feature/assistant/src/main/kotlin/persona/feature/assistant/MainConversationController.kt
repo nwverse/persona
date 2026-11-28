@@ -2,7 +2,11 @@ package persona.feature.assistant
 
 import android.content.res.Resources
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
@@ -82,6 +86,10 @@ internal class MainConversationController(
         compaction = compaction.observe(run)
     }
 
+    fun expireAskedCompaction(key: SessionKey?, current: SessionCompaction?) {
+        if (compactionKey == key) compaction = compaction.expireAsked(current)
+    }
+
     fun compact(active: SessionKey?, snapshot: AssistantSnapshot, shownCompaction: SessionCompaction?) {
         val key = active ?: return
         val api = management ?: return
@@ -92,6 +100,8 @@ internal class MainConversationController(
         scope.launch {
             try {
                 api.compactConversation(key)
+                // Summary rows omit `compaction`; pull complete assistant rows immediately so running/done converges.
+                assistantAttempt { repository.refresh() }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
@@ -184,7 +194,27 @@ internal fun rememberMainConversationController(
     val controller = remember(management, repository, sender, resources, feedback, toast, owner, active) {
         MainConversationController(management, repository, sender, scope, resources, feedback, toast, owner, active)
     }
+    val currentCompaction by rememberUpdatedState(shownCompaction)
     LaunchedEffect(active.value, shownCompaction) { controller.observeCompaction(active.value, shownCompaction) }
+    LaunchedEffect(controller.compaction.awaitingConfirmation, active.value) {
+        val key = active.value ?: return@LaunchedEffect
+        if (!controller.compaction.awaitingConfirmation) return@LaunchedEffect
+        delay(CompactionRequestPollMillis)
+        assistantAttempt { repository.refresh() }
+        delay((CompactionRequestGraceMillis - CompactionRequestPollMillis).coerceAtLeast(0L))
+        assistantAttempt { repository.refresh() }
+        controller.expireAskedCompaction(key, currentCompaction)
+    }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(lifecycle, repository) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME && currentCompaction?.running == true) {
+                scope.launch { assistantAttempt { repository.refresh() } }
+            }
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
+    }
     LaunchedEffect(controller.compaction.line) {
         if (controller.compaction.line == CompactionLine.Done) {
             delay(CompactionDoneMillis)
