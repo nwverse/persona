@@ -344,25 +344,6 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			return "", err
 		}
 	}
-	if verdict == reviewAccepted && !withdraw {
-		scope := ""
-		if a.FollowUpTodoID != "" {
-			scope = a.DeferredScope // the linked to-do is checked inside the write boundary below
-		}
-		if err := s.closeoutFollowUpError(ctx, t, scope); err != nil {
-			return "", err
-		}
-	}
-	if verdict == reviewAccepted && a.UserCheck && t.DoneAt != nil {
-		if t.Supervision != nil && a.Outcome != outcomeCannot {
-			if err := completeReviewCriteriaError(t.Supervision.DoneWhen, a.Checks); err != nil {
-				return "", err
-			}
-		}
-		if err := s.reopenTodo(ctx, t.ID); err != nil {
-			return "", err
-		}
-	}
 	// An explicit main acceptance records its verdict even for a legacy task without a ledger: accepted prerequisites
 	// use that durable receipt to release their dependents. user_check likewise persists the owner's personal verification.
 	// Dispatch-time topology is decided where the task is created, and nonterminal reviews still require an existing
