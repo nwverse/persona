@@ -51,10 +51,10 @@ func voiceLike(version string, rt *extension.Runtime, pkg, events bool) *extensi
 		Engines: extension.Engines{ExtensionProtocol: extension.Protocol}, Runtime: rt, ActivationEvents: []string{extension.OnStartup},
 		Permissions:   extension.Permissions{HubAPI: true},
 		Contributes:   map[string]json.RawMessage{"voice": voice, transcriptionPoint: transcription},
-		Configuration: json.RawMessage(voiceConfig),
-		Secrets:       []extension.SecretSpec{{Name: voiceSecretKey, Title: "API Key"}}}
+		Configuration: voiceConfigSchema(),
+		Secrets:       []extension.SecretSpec{{Name: voiceSecretKey, Title: "API Key"}, {Name: voiceTTSSecretKey, Title: "TTS API Key"}}}
 	if pkg {
-		m.Permissions = extension.Permissions{Hub: slices.Clone(voicePackageScopes), Network: []string{"config:url:http"}}
+		m.Permissions = extension.Permissions{Hub: slices.Clone(voicePackageScopes), Network: []string{"config:url:http", "config:tts_url:http"}}
 		m.Secrets[0].Required = true
 		m.Configuration = voicePackageConfig()
 	}
@@ -66,12 +66,14 @@ func voiceLike(version string, rt *extension.Runtime, pkg, events bool) *extensi
 }
 
 // voicePackageConfig is the built-in's settings form as the package declares it: the same keys, patterns and
-// defaults, with the address a "format": "uri" field, which a config:url network entry needs (Parse refuses it
-// otherwise). Every address the built-in's pattern allows is one, so the built-in's saved settings still pass.
+// defaults, with both addresses (url, tts_url) "format": "uri" fields, which a config:<field> network entry needs
+// (Parse refuses it otherwise). Every address the built-in's patterns allow is one, so its saved settings still pass.
 func voicePackageConfig() json.RawMessage {
 	var schema map[string]any
-	_ = json.Unmarshal([]byte(voiceConfig), &schema)
-	schema["properties"].(map[string]any)["url"].(map[string]any)["format"] = "uri"
+	_ = json.Unmarshal(voiceConfigSchema(), &schema)
+	for _, field := range []string{"url", "tts_url"} {
+		schema["properties"].(map[string]any)[field].(map[string]any)["format"] = "uri"
+	}
 	b, _ := json.Marshal(schema)
 	return b
 }
@@ -512,12 +514,27 @@ func TestVoiceProviderKeyFollowsTheAddress(t *testing.T) {
 			if cleared != tc.follows || keySet() == tc.follows {
 				t.Fatalf("another host: cleared %v, key set %v (%v)", cleared, keySet(), out)
 			}
+			// The TTS key (#17881) follows its own address the same way.
+			if err := reg.SetConfig(ctx, voiceExtensionID, json.RawMessage(`{"url":"wss://b.example.com/v1/live","tts_url":"https://tts-a.example.com/v1"}`), "test"); err != nil {
+				t.Fatal(err)
+			}
+			if err := reg.SetSecret(ctx, voiceExtensionID, voiceTTSSecretKey, "sk-test-tts", "test"); err != nil {
+				t.Fatal(err)
+			}
+			if err := reg.SetConfig(ctx, voiceExtensionID, json.RawMessage(`{"url":"wss://b.example.com/v1/live","tts_url":"https://tts-b.example.com/v1"}`), "test"); err != nil {
+				t.Fatal(err)
+			}
+			if ttsSet := reg.SecretsSet(ctx, reg.Get(voiceExtensionID))[voiceTTSSecretKey]; ttsSet == tc.follows {
+				t.Fatalf("another TTS host: the TTS key set %v", ttsSet)
+			}
 			if err := reg.SetConfig(ctx, voiceExtensionID, json.RawMessage(`{}`), "test"); err != nil {
 				t.Fatal(err)
 			}
-			err := reg.SetSecret(ctx, voiceExtensionID, voiceSecretKey, "sk-test-voice", "test")
-			if refused := errors.As(err, new(keyNeedsURLError)); refused != tc.follows || !refused && err != nil {
-				t.Fatalf("a key without an address: %v", err)
+			for _, name := range []string{voiceSecretKey, voiceTTSSecretKey} {
+				err := reg.SetSecret(ctx, voiceExtensionID, name, "sk-test-voice", "test")
+				if refused := errors.As(err, new(keyNeedsURLError)); refused != tc.follows || !refused && err != nil {
+					t.Fatalf("%s without an address: %v", name, err)
+				}
 			}
 			if !tc.follows {
 				return
