@@ -66,7 +66,7 @@ export function IntegrationHero({
             {badge && <Pill>{badge}</Pill>}
           </div>
           {status && (
-            <div className="mt-0.5 flex min-w-0 flex-wrap items-center gap-1.5 text-label text-ink-3">
+            <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-label text-ink-3">
               {status}
             </div>
           )}
