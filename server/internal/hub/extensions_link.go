@@ -412,6 +412,16 @@ func (h *Hub) emitToExtensions(owner, event string, params any) {
 	_ = h.notifyBus(owner, extwire.EventEmit, extwire.Emit{Event: event, Params: raw})
 }
 
+// emitToExtensionsContext is emitToExtensions that gives up once ctx ends, while the event still waits for the
+// connection's writer: nothing of it is written then (notifyBusContext). An event whose write has begun is written.
+func (h *Hub) emitToExtensionsContext(ctx context.Context, owner, event string, params any) {
+	raw, err := json.Marshal(params)
+	if err != nil {
+		return
+	}
+	_ = h.notifyBusContext(ctx, owner, extwire.EventEmit, extwire.Emit{Event: event, Params: raw})
+}
+
 // ---- the routes ----
 
 // extensionRoutesRelayed relays the apps' requests on the manager's routes.

@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"slices"
@@ -11,9 +12,11 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // agentEar is what a manager's extensions were sent, as the hub's extensions.emit carried it.
@@ -507,6 +510,267 @@ func TestAgentChangedWaitingIsNotSentToAFormerManager(t *testing.T) {
 		t.Fatalf("the manager the computer went to was sent %q", got)
 	}
 	earA.want(t, "the former manager's extensions, of what changed after the move")
+}
+
+// agentHeldBus is a manager's bus connection whose transport the test holds: the first line with hold in it stays in
+// Write until unhold, as on a connection the manager has stopped reading; everything written is kept.
+type agentHeldBus struct {
+	peer    *rpc.Peer
+	hold    []byte
+	once    sync.Once
+	entered chan struct{} // closed when the held line is in Write
+	release chan struct{}
+	unheld  sync.Once
+	mu      sync.Mutex
+	buf     bytes.Buffer
+}
+
+func (w *agentHeldBus) Write(p []byte) (int, error) {
+	if bytes.Contains(p, w.hold) {
+		w.once.Do(func() { close(w.entered); <-w.release })
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.Write(p)
+}
+
+func (w *agentHeldBus) unhold() { w.unheld.Do(func() { close(w.release) }) }
+
+// written is every line that reached the transport so far.
+func (w *agentHeldBus) written() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.String()
+}
+
+// holdBus puts a held connection in manager f's place in the hub's roster, until the test ends: what the hub sends
+// f goes through the hub's own rpc.Peer writer into the test's transport.
+func holdBus(t *testing.T, h *Hub, f *guardManager, hold string) *agentHeldBus {
+	t.Helper()
+	w := &agentHeldBus{hold: []byte(hold), entered: make(chan struct{}), release: make(chan struct{})}
+	w.peer = rpc.New("h", w)
+	h.bus.mu.Lock()
+	original := h.bus.current[f.id]
+	h.bus.current[f.id] = &busConn{peer: w.peer}
+	h.bus.mu.Unlock()
+	t.Cleanup(func() {
+		w.unhold()
+		w.peer.Close(nil)
+		h.bus.mu.Lock()
+		h.bus.current[f.id] = original
+		h.bus.mu.Unlock()
+	})
+	return w
+}
+
+// occupy holds the connection's writer with a line of the test's own, as a write to a manager that does not read
+// does; done gets its result once the writer is let go.
+func (w *agentHeldBus) occupy(t *testing.T) (done chan error) {
+	t.Helper()
+	done = make(chan error, 1)
+	go func() { done <- w.peer.Notify(string(w.hold), map[string]any{}) }()
+	select {
+	case <-w.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the writer was not taken")
+	}
+	return done
+}
+
+// agentWaitsForWriter waits until the event of k has been taken out of the backlog, has passed its check and waits
+// for the held connection's writer, with nothing of it written.
+func agentWaitsForWriter(t *testing.T, h *Hub, w *agentHeldBus, k agentKey) {
+	t.Helper()
+	q := &h.agentChanges
+	eventually(t, 5*time.Second, "the event to wait for the connection's writer", func() bool {
+		q.mu.Lock()
+		defer q.mu.Unlock()
+		return q.stop != nil && q.sending == k && w.peer.WriteWaiters() > 0
+	})
+	if got := w.written(); got != "" {
+		t.Fatalf("something reached the transport while its writer was held: %s", got)
+	}
+}
+
+// agentSendOver waits until nothing is being sent or waits to be: the drain ended, and no send waits for the writer.
+func agentSendOver(t *testing.T, h *Hub, w *agentHeldBus, what string) {
+	t.Helper()
+	q := &h.agentChanges
+	eventually(t, 5*time.Second, what, func() bool {
+		q.mu.Lock()
+		defer q.mu.Unlock()
+		return !q.running && len(q.pending) == 0 && q.stop == nil && w.peer.WriteWaiters() == 0
+	})
+}
+
+func agentEventsIn(written string) (lines []string) {
+	for _, l := range strings.Split(written, "\n") {
+		if strings.Contains(l, `"event":"agent.changed"`) {
+			lines = append(lines, l)
+		}
+	}
+	return lines
+}
+
+// The boundary of what is taken back (agent_changed.go): an event the hub has not begun to write is withdrawn. Here
+// the event was taken out of the backlog and passed its check, and waits for the connection's writer behind another
+// line; its session then becomes a space's conversation, or leaves the list. Its send gives up while the writer is
+// still held, and nothing of it reaches the transport once the writer is free. The connection itself still works: a
+// later change of a session the extensions are shown is written.
+func TestAgentChangedWaitingForTheWriterIsWithdrawnOnceTheSessionIsHidden(t *testing.T) {
+	for name, hide := range map[string]func(s3, s4 proto.Session) []proto.Session{
+		"a space's conversation": func(s3, s4 proto.Session) []proto.Session { s3.Space = "health"; return []proto.Session{s3, s4} },
+		"in a space's directory": func(s3, s4 proto.Session) []proto.Session {
+			s3.Cwd = identity.HealthDir("/home/me")
+			return []proto.Session{s3, s4}
+		},
+		"gone from the list": func(_, s4 proto.Session) []proto.Session { return []proto.Session{s4} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			h, a, _ := pathsHub(t, quiet, quiet)
+			ear := agentEarOf(h, a)
+			s3, s4 := proto.Session{SessionID: "s3", Status: proto.StatusIdle}, proto.Session{SessionID: "s4", Status: proto.StatusIdle}
+			maSessions(h, s3, s4)
+			ear.next(t)
+
+			w := holdBus(t, h, a, "test.writer-held")
+			held := w.occupy(t)
+			s3.Status = proto.StatusWorking
+			maSessions(h, s3, s4)
+			agentWaitsForWriter(t, h, w, agentKey{a.id, "ma", "s3"})
+
+			maSessions(h, hide(s3, s4)...)
+			if !h.sessionHiddenFromExtensions("ma", "s3") {
+				t.Fatal("the session is not hidden")
+			}
+			agentSendOver(t, h, w, "the send to give up while the writer is still held")
+			if got := w.written(); got != "" {
+				t.Fatalf("the transport got %s", got)
+			}
+			w.unhold()
+			if err := <-held; err != nil {
+				t.Fatal(err)
+			}
+			s4.Status = proto.StatusWorking
+			maSessions(h, hide(s3, s4)...)
+			eventually(t, 5*time.Second, "the next event on the same connection", func() bool { return len(agentEventsIn(w.written())) > 0 })
+			agentSendOver(t, h, w, "the sends to end")
+			want := `{"event":"extensions.emit","params":{"event":"agent.changed","params":{"machine_id":"ma","session_id":"s4"}}}`
+			if got := agentEventsIn(w.written()); !slices.Equal(got, []string{want}) {
+				t.Fatalf("the transport got %q, want only %s", got, want)
+			}
+		})
+	}
+}
+
+// The same boundary when the computer goes to another manager: the event noted for the manager it leaves waits for
+// that manager's writer, the computer moves, and nothing of the event reaches the manager it left. (A manager whose
+// connection has stalled is, for the move, one that cannot be asked: the hub's roster no longer has it, while the
+// send under way still holds the connection it was given.)
+func TestAgentChangedWaitingForTheWriterIsWithdrawnOnceTheComputerMoves(t *testing.T) {
+	h, a, b := pathsHub(t, quiet, quiet)
+	earA, earB := agentEarOf(h, a), agentEarOf(h, b)
+	maSessions(h, proto.Session{SessionID: "s3", Status: proto.StatusIdle})
+	earA.next(t)
+	earB.next(t)
+
+	w := holdBus(t, h, a, "test.writer-held")
+	held := w.occupy(t)
+	maSessions(h, proto.Session{SessionID: "s3", Status: proto.StatusWorking})
+	agentWaitsForWriter(t, h, w, agentKey{a.id, "ma", "s3"})
+
+	h.bus.mu.Lock()
+	stalled := h.bus.current[a.id]
+	delete(h.bus.current, a.id)
+	h.bus.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if _, err := h.moveMachine(ctx, "ma", b.id); err != nil {
+		t.Fatal(err)
+	}
+	if h.machineOwner("ma") != b.id {
+		t.Fatal("the computer did not move")
+	}
+	agentSendOver(t, h, w, "the send to give up while the writer is still held")
+	if got := w.written(); got != "" {
+		t.Fatalf("the transport of the manager the computer left got %s", got)
+	}
+	h.bus.mu.Lock()
+	h.bus.current[a.id] = stalled
+	h.bus.mu.Unlock()
+	w.unhold()
+	if err := <-held; err != nil {
+		t.Fatal(err)
+	}
+	// What changes on the computer now is B's extensions' to hear; A's connection, working again, gets none of it.
+	maSessions(h, proto.Session{SessionID: "s3", Status: proto.StatusIdle, State: proto.StateUnread})
+	if got := earB.next(t); len(got) == 0 || slices.ContainsFunc(got, func(p string) bool { return !strings.Contains(p, `"machine_id":"ma","session_id":"s3"`) }) {
+		t.Fatalf("the manager the computer went to was sent %q", got)
+	}
+	agentSendOver(t, h, w, "the sends to end")
+	if got := agentEventsIn(w.written()); len(got) != 0 {
+		t.Fatalf("the transport of the manager the computer left got %q", got)
+	}
+}
+
+// The other side of the boundary: an event the hub has begun to write is delivered. Its line is in the transport's
+// Write when its session becomes a space's conversation; the line is written to its end. The change it reports
+// happened while the session was still shown.
+func TestAgentChangedBegunIsDelivered(t *testing.T) {
+	h, a, _ := pathsHub(t, quiet, quiet)
+	ear := agentEarOf(h, a)
+	maSessions(h, proto.Session{SessionID: "s3", Status: proto.StatusIdle})
+	ear.next(t)
+
+	w := holdBus(t, h, a, `"agent.changed"`)
+	maSessions(h, proto.Session{SessionID: "s3", Status: proto.StatusWorking})
+	select {
+	case <-w.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the event's line was not written")
+	}
+	maSessions(h, proto.Session{SessionID: "s3", Status: proto.StatusWorking, Space: "health"})
+	if !h.sessionHiddenFromExtensions("ma", "s3") {
+		t.Fatal("the session is not hidden")
+	}
+	w.unhold()
+	agentSendOver(t, h, w, "the send to end")
+	want := `{"event":"extensions.emit","params":{"event":"agent.changed","params":{"machine_id":"ma","session_id":"s3"}}}`
+	if got := agentEventsIn(w.written()); !slices.Equal(got, []string{want}) {
+		t.Fatalf("the transport got %q, want %s", got, want)
+	}
+}
+
+// What the boundary above rests on: the bus between the hub and a manager is never framed (rpc lanes), so a line
+// waits for one writer and is checked against its context when the writer is free (rpc.Peer.NotifyContext). A
+// manager that asks for lanes is refused. If the bus is ever framed, the withdrawal of a line already queued for the
+// frame writer has to be looked at again (agent_changed.go).
+func TestTheManagerBusIsNotFramed(t *testing.T) {
+	h, srv, _ := newBusHub(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	ws, err := bus.Dial(ctx, srv.URL, busToken(t, h, assistantwire.AssistantID, assistantwire.AssistantID), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ws.CloseNow() })
+	conn := bus.NewConn(ctx, ws)
+	peer := rpc.New("g", conn)
+	peer.EnableLanes(nil, nil)
+	go func() { _ = peer.Serve(ctx, conn) }()
+	cctx, cc := context.WithTimeout(ctx, 5*time.Second)
+	defer cc()
+	if err := peer.Call(cctx, busHello, map[string]any{"id": assistantwire.AssistantID}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := peer.UpgradeLanes(cctx); err == nil {
+		t.Fatal("the hub framed its bus connection to a manager: agent.changed's withdrawal assumes one writer a line")
+	}
+	if c := h.busConnOf(assistantwire.AssistantID); c == nil {
+		t.Fatal("the manager is not connected")
+	} else if err := c.peer.NotifyContext(cctx, "test.after-refusal", map[string]any{}); err != nil {
+		t.Fatalf("the connection after the refusal: %v", err)
+	}
 }
 
 // The backlog holds one event a session: changes of a session that is waiting to be sent are folded into the one

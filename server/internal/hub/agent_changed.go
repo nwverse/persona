@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"context"
 	"slices"
 	"sync"
 
@@ -12,12 +13,24 @@ import (
 // the session again through the routes its scopes open. The hub sends it from what it is told anyway (the manager's
 // session list, its cards, a node's Stop hook): it starts no watch on the computer and reads no transcript.
 //
-// Whether the extensions are shown the session, and whose it is, are checked twice. Where the change is noted, in the
-// caller's own turn, with the hub's own rules (extension_private.go). And again as it is sent, since a change may wait
-// behind a slow manager: an event waiting is withdrawn when its session leaves the list or becomes a space's
-// (agentChanges.rows) or its computer goes to another manager (machineHandedOver), and the one being sent is checked
-// against the list the apps got last and the computer's manager now (agentStillTold). The goroutine that sends reads
-// the backlog's own record of that list, never a computer's sessions, which the session list's writers hold.
+// Whether the extensions are shown the session, and whose it is, are checked where the change is noted, in the
+// caller's own turn, with the hub's own rules (extension_private.go). A change may then wait behind a slow manager,
+// so the boundary of what is taken back is this:
+//
+//	An event the hub has not begun to write is withdrawn when its session becomes hidden, leaves the list or its
+//	computer goes to another manager. An event the hub has begun to write to the manager's connection is delivered:
+//	the change it reports happened while the session was still shown.
+//
+// Three things hold it. An event still in the backlog is taken out of it (agentChanges.rows, machineHandedOver). The
+// one taken out to be sent is checked against the list the apps got last and the computer's manager now
+// (agentStillTold). And while that one waits for the connection's writer its send is cancelled by the same withdrawal
+// (agentChanges.stop, notifyBusContext): the writer checks once more after it is free, and a line it has begun is
+// written to its end. The bus between the hub and a manager is never framed (only a node's connection is,
+// rpc.Peer.EnableLanes), so the writer is the one line at a time of rpc.Peer. What the manager does with a delivered
+// event, on its way to the extension's process, is in transit and not taken back.
+//
+// The goroutine that sends reads the backlog's own record of the list, never a computer's sessions, which the session
+// list's writers hold.
 
 // eventAgentChanged is the topic (extension.EventTopics; it needs agents.read, extension.EventScopes).
 const eventAgentChanged = "agent.changed"
@@ -87,6 +100,12 @@ type agentChanges struct {
 	pending map[agentKey]bool
 	order   []agentKey // pending's keys, first changed first
 	running bool       // a drain is under way
+	// sending is the event taken out of the backlog whose send is under way, sendCtx what its send goes by and stop
+	// what ends sendCtx: a withdrawal that names sending calls it, and the send gives up unless the write has begun.
+	// stop is nil while none is being sent.
+	sending agentKey
+	sendCtx context.Context
+	stop    context.CancelFunc
 }
 
 type agentSeen struct {
@@ -136,7 +155,7 @@ func (q *agentChanges) rows(machine string, list []proto.Session) (changed []age
 			}
 		}
 	}
-	if len(q.pending) > 0 {
+	if len(q.pending) > 0 || q.stop != nil {
 		q.withdrawLocked(func(k agentKey) bool {
 			if k.machine != machine {
 				return false
@@ -148,7 +167,9 @@ func (q *agentChanges) rows(machine string, list []proto.Session) (changed []age
 	return changed
 }
 
-// withdrawLocked takes the events waiting that gone names out of the backlog: they are not sent. q.mu is held.
+// withdrawLocked takes the events waiting that gone names out of the backlog: they are not sent. The one being sent,
+// if gone names it, is stopped: its send gives up unless its write has begun (stop only ends a context: it never
+// waits, and takes no lock). q.mu is held.
 func (q *agentChanges) withdrawLocked(gone func(agentKey) bool) {
 	n := len(q.pending)
 	for k := range q.pending {
@@ -158,6 +179,9 @@ func (q *agentChanges) withdrawLocked(gone func(agentKey) bool) {
 	}
 	if len(q.pending) != n {
 		q.order = slices.DeleteFunc(q.order, func(k agentKey) bool { _, waiting := q.pending[k]; return !waiting })
+	}
+	if q.stop != nil && gone(q.sending) {
+		q.stop()
 	}
 }
 
@@ -202,7 +226,8 @@ func (q *agentChanges) mark(k agentKey, ended bool) (start bool) {
 
 // drain sends the backlog, the session that changed first first, until it is empty. A change marked while one is
 // being sent is sent after it. send is called with no lock held: it checks once more that the event is still its
-// receiver's to hear (sendAgentChanged) and may wait on the bus.
+// receiver's to hear (sendAgentChanged) and may wait on the bus. The event is noted as the one being sent as it is
+// taken out, under the same lock, so no withdrawal can fall between the backlog and the send.
 func (q *agentChanges) drain(send func(k agentKey, ended bool)) {
 	for {
 		q.mu.Lock()
@@ -215,11 +240,31 @@ func (q *agentChanges) drain(send func(k agentKey, ended bool)) {
 		q.order = q.order[1:]
 		ended, waiting := q.pending[k]
 		delete(q.pending, k)
-		q.mu.Unlock()
 		if waiting {
-			send(k, ended)
+			q.sending = k
+			q.sendCtx, q.stop = context.WithCancel(context.Background())
 		}
+		q.mu.Unlock()
+		if !waiting {
+			continue
+		}
+		send(k, ended)
+		q.mu.Lock()
+		q.stop()
+		q.sending, q.sendCtx, q.stop = agentKey{}, nil, nil
+		q.mu.Unlock()
 	}
+}
+
+// sendContext is what the send of k goes by: ended by a withdrawal that names k while it is the one being sent. Sent
+// by anything but the drain (a test), k has none to be withdrawn by.
+func (q *agentChanges) sendContext(k agentKey) context.Context {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.stop != nil && q.sending == k {
+		return q.sendCtx
+	}
+	return context.Background()
 }
 
 // agentChanged tells manager owner's extensions that session sid of computer machine changed, soon: the caller is
@@ -263,12 +308,14 @@ func (h *Hub) agentCardChanged(ix proto.Interaction) {
 }
 
 // sendAgentChanged sends one event to the extensions of the manager it was noted for, and only that manager's
-// (emitToExtensions), unless it is no longer theirs to hear (agentStillTold): it may have waited.
+// (emitToExtensionsContext), unless it is no longer theirs to hear (agentStillTold): it may have waited. If it is
+// withdrawn while it waits for the connection's writer, it is not written (sendContext).
 func (h *Hub) sendAgentChanged(k agentKey, ended bool) {
+	ctx := h.agentChanges.sendContext(k)
 	if !h.agentStillTold(k) {
 		return
 	}
-	h.emitToExtensions(k.owner, eventAgentChanged, agentChanged{MachineID: k.machine, SessionID: k.session, Ended: ended})
+	h.emitToExtensionsContext(ctx, k.owner, eventAgentChanged, agentChanged{MachineID: k.machine, SessionID: k.session, Ended: ended})
 }
 
 // agentStillTold checks an event as it is sent: its session is still one the extensions are shown (agentChanges.shown)
