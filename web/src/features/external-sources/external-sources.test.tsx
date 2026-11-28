@@ -363,7 +363,7 @@ describe("external sources in Settings", () => {
     expect(host.querySelector("[data-connected-work-count]")?.textContent).toBe("18 items");
     expect(button("Show 10 more", host)).toBeTruthy();
     expect(button("Show fewer", host)).toBeUndefined();
-    expect(host.textContent).not.toContain("Show completed");
+    expect(host.textContent).not.toContain("Show finished work");
 
     await click("Show 10 more", host);
     expect(host.querySelectorAll("[data-external-source-settings] ul li")).toHaveLength(15);
@@ -418,7 +418,7 @@ describe("external sources in Settings", () => {
     expect(host.querySelector("[data-connected-work-count]")?.textContent).toBe("2 items");
   });
 
-  it("toggles completed to-dos on demand, renders Completed pill, and handles 0-open empty state", async () => {
+  it("uses include_done on older Hubs, labels legacy completed to-dos, and handles the 0-open state", async () => {
     const issue = (n: string): ExternalRef => ({ ...repositoryRef, item: { kind: "issue", id: n } });
     const summaryCalls: URLSearchParams[] = [];
     const openRows: BindingMatch[] = [
@@ -452,19 +452,19 @@ describe("external sources in Settings", () => {
     expect(summaryCalls[0].has("include_done")).toBe(false);
     expect(host.querySelector("[data-connected-work-count]")?.textContent).toBe("2 active");
     expect(host.textContent).not.toContain("Ship server summary API");
-    expect(button("Show completed (3)", host)).toBeTruthy();
+    expect(button("Show finished work (3)", host)).toBeTruthy();
 
-    await click("Show completed (3)", host);
+    await click("Show finished work (3)", host);
     await wait(() => expect(host.textContent).toContain("Ship server summary API"));
     expect(summaryCalls[1].get("include_done")).toBe("true");
     expect(host.querySelector("[data-connected-work-count]")?.textContent).toBe("5 items");
     expect(host.querySelectorAll("[data-external-source-settings] li[data-completed='true']")).toHaveLength(3);
     expect(host.textContent).toContain("Completed");
-    expect(button("Hide completed", host)).toBeTruthy();
+    expect(button("Hide finished work", host)).toBeTruthy();
 
-    await click("Hide completed", host);
+    await click("Hide finished work", host);
     await wait(() => expect(host.textContent).not.toContain("Ship server summary API"));
-    expect(summaryCalls[2].has("include_done")).toBe(false);
+    expect(summaryCalls).toHaveLength(2);
     expect(host.querySelector("[data-connected-work-count]")?.textContent).toBe("2 active");
 
     // 0 active items + N omitted completed items (even with hideEmptyFlows: true)
@@ -472,10 +472,57 @@ describe("external sources in Settings", () => {
     await render(<ExternalSourceSettings manager={assistant} provider="lark" copy={{ hideEmptyFlows: true }} />);
     await wait(() => expect(host.querySelector("[data-connected-work-empty-active]")).toBeTruthy());
     expect(host.textContent).toContain("No active connected work.");
-    expect(button("Show completed (3)", host)).toBeTruthy();
-    await click("Show completed (3)", host);
+    expect(button("Show finished work (3)", host)).toBeTruthy();
+    await click("Show finished work (3)", host);
     await wait(() => expect(host.textContent).toContain("Ship server summary API"));
     expect(host.querySelectorAll("[data-external-source-settings] li[data-completed='true']")).toHaveLength(3);
+  });
+
+  it("fetches finished work independently, keeps the open rows during failure and shows cancelled work past the open limit", async () => {
+    const makeRow = (i: number): BindingMatch => ({
+      external_ref: { ...repositoryRef, item: { kind: "issue", id: String(i) } },
+      target_kind: "todo", target_id: `todo-${i}`, target_title: `Open task ${i}`,
+      source: "repository_link", repository_role: "delivery",
+    });
+    const active = Array.from({ length: 19 }, (_, i) => makeRow(i + 1));
+    const closed = [
+      { ...makeRow(20), target_title: "Sent the update", target_status: "completed" },
+      { ...makeRow(21), target_title: "Cancelled the old plan", target_status: "cancelled", target_done: true },
+    ];
+    let closedResponse: (response: Response) => void = () => {};
+    const requests: { query: string; manager: string | null }[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (address: string, options: RequestInit) => {
+      const url = new URL(address, "https://app.example.test");
+      if (!url.pathname.endsWith("/external-source-bindings/summary")) return ok({});
+      requests.push({ query: url.search, manager: new Headers(options.headers).get("X-Persona-Manager") });
+      if (url.searchParams.has("done_only")) return new Promise((resolve) => { closedResponse = resolve; });
+      return ok({ bindings: active, total_count: 19, omitted_done_count: 2, done_only_supported: true });
+    }));
+    await render(<ExternalSourceSettings manager="other-assistant" provider="github" channel="work" />);
+    await wait(() => expect(host.textContent).toContain("Open task 1"));
+    await click("Show 10 more", host);
+    expect(host.querySelectorAll("[data-external-source-settings] ul li")).toHaveLength(15);
+    await click("Show finished work (2)", host);
+    expect(requests).toEqual([
+      { query: "?provider=github&channel=work", manager: "other-assistant" },
+      { query: "?provider=github&channel=work&done_only=true", manager: "other-assistant" },
+    ]);
+    expect(host.querySelectorAll("[data-external-source-settings] ul li")).toHaveLength(15);
+    expect(button("Hide finished work", host)).toBeTruthy();
+    await act(async () => closedResponse(Response.json({ code: "unavailable" }, { status: 503 })));
+    expect(host.querySelectorAll("[data-external-source-settings] ul li")).toHaveLength(15);
+    expect(button("Hide finished work", host)).toBeTruthy();
+    await click("Retry", host);
+    await act(async () => closedResponse(ok({ bindings: closed, total_count: 2, done_only_supported: true }) as Response));
+    await wait(() => expect(host.textContent).toContain("Cancelled the old plan"));
+    expect(host.querySelector("[data-target-status=completed]")?.textContent).toContain("Completed");
+    expect(host.querySelector("[data-target-status=cancelled]")?.textContent).toContain("Cancelled");
+    expect(host.querySelector("[data-target-status=cancelled]")?.textContent).not.toContain("Completed");
+    expect(host.querySelector("[data-connected-work-count]")?.textContent).toBe("21 items");
+    await click("Hide finished work", host);
+    expect(host.textContent).not.toContain("Cancelled the old plan");
+    expect(host.querySelectorAll("[data-external-source-settings] ul li")).toHaveLength(15);
+    expect(requests).toHaveLength(3);
   });
 
   it("resets expansion and include_done state when switching manager or provider", async () => {
@@ -512,7 +559,7 @@ describe("external sources in Settings", () => {
     await wait(() => expect(host.querySelectorAll("[data-external-source-settings] ul li")).toHaveLength(5));
     await click("Show 2 more", host);
     expect(host.querySelectorAll("[data-external-source-settings] ul li")).toHaveLength(7);
-    await click("Show completed (2)", host);
+    await click("Show finished work (2)", host);
     await wait(() => expect(host.querySelectorAll("[data-external-source-settings] ul li")).toHaveLength(9));
     expect(summaryRequests.at(-1)).toEqual({ manager: null, provider: "github", includeDone: "true" });
 
@@ -526,7 +573,7 @@ describe("external sources in Settings", () => {
 
     // Expand again, then switch manager and verify reset + manager-scoped links.
     await click("Show 2 more", host);
-    await click("Show completed (2)", host);
+    await click("Show finished work (2)", host);
     await wait(() => expect(host.querySelectorAll("[data-external-source-settings] ul li")).toHaveLength(9));
 
     await render(<ExternalSourceSettings manager="other-assistant" provider="lark" />);
