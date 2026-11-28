@@ -508,6 +508,40 @@ func (e *Engine) searchFiles() *searchOrder {
 	return o
 }
 
+// searchFileTier orders profile files scanned by Engine.Search so distilled summaries (projects, topics, recordings,
+// docs, meetings, events, people) are always searched before high-volume chat profiles and metadata.
+func searchFileTier(rel string) int {
+	slash := filepath.ToSlash(rel)
+	kind, _, _ := strings.Cut(slash, "/")
+	base := 50
+	switch kind {
+	case KindProject:
+		base = 0
+	case KindTopic:
+		base = 10
+	case KindRecording:
+		base = 20
+	case KindDoc, KindMeeting, KindEvent:
+		base = 30
+	case KindPerson:
+		base = 40
+	case KindChat:
+		base = 50
+	default:
+		base = 60
+	}
+	switch {
+	case strings.HasSuffix(slash, "/summary.md"), strings.HasSuffix(slash, "/minutes.md"), strings.HasSuffix(slash, "/"+recapMarkdown):
+		return base + 0
+	case strings.HasSuffix(slash, "/log.md"):
+		return base + 1
+	case strings.HasSuffix(slash, "/meta.json"):
+		return base + 2
+	default:
+		return base + 3
+	}
+}
+
 // sortHits puts what says most first: the profile, the timeline, messages, then metadata (a tag, a member's name).
 func sortHits(h []Found) []Found {
 	rank := func(f Found) int {
