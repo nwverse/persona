@@ -1,24 +1,33 @@
-// The settings' chord checks for the lazy Settings › Shortcuts page, with the localized names it shares with the palette
-// and help (lib/shortcut-labels.ts, re-exported here). The eager dispatcher in shortcuts.ts keeps only ids, chords and
-// flags, so these words load when one of those surfaces opens.
+// Localized shortcut names and validation messages for the lazy help and settings surfaces; the palette's command names
+// and scope headings are lib/shortcut-labels.ts, re-exported here. The eager dispatcher in shortcuts.ts keeps only ids,
+// chords and flags, so these words load when one of those surfaces opens.
 import { t } from "../i18n";
-import { commandLabel, shortcutDef } from "./shortcut-labels";
+import { commandLabel, SHORTCUTS } from "./shortcut-labels";
 import {
   chordText,
   conflictOf,
   currentPlatform,
   DIGITS,
   formatChord,
+  LOCAL_SHORTCUTS as STRUCTURAL_LOCAL_SHORTCUTS,
   modName,
   parseChord,
   reservedWhy,
   type Bindings,
   type Check,
   type Chord,
+  type LabeledLocalShortcut,
   type Platform,
 } from "./shortcuts";
 
-export { LOCAL_SHORTCUTS, SCOPE_LABEL, SHORTCUTS, shortcutDef } from "./shortcut-labels";
+export { SCOPE_LABEL, SHORTCUTS } from "./shortcut-labels";
+export const shortcutDef = (id: string) => SHORTCUTS.find((s) => s.id === id);
+
+export const LOCAL_SHORTCUTS: readonly LabeledLocalShortcut[] = STRUCTURAL_LOCAL_SHORTCUTS.map((shortcut) => ({
+  ...shortcut,
+  label: t(`lib-shortcuts.local_${shortcut.id.replaceAll("-", "_")}`),
+  ...(shortcut.id === "terminal-find" ? { note: t("lib-shortcuts.local_terminal_find_note") } : {}),
+}));
 
 /**
  * Whether `pressed` can be the chord of command `id`. `pressed` is what the user pressed (a Chord with `mod`); the
