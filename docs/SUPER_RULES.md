@@ -70,3 +70,6 @@ Rule 4 defines the audiences of Assistant and Agents and the simplicity required
    process startup or model output. Keep receipt, delivery and execution distinct; expose waiting and failure, preserve
    recoverable drafts, and reconcile local state with authoritative outcomes. Make the work itself faster too, and
    verify feedback latency separately from execution latency.
+
+6. **User input message list quick scrolling and selection** follows [the interaction contract](interaction/user-input-navigation.md).
+   Changes to this interaction require updating the contract first and repository-owner review.
