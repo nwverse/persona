@@ -20,8 +20,10 @@ import type { UIColor, UIImageSource, UIRowAction, UIRowControl, UISpark, UITile
 import { HEALTH_INTAKE_UI } from "./health-intake-ui";
 import { SUBSCRIPTIONS_UI } from "./subscriptions-ui";
 import type { SceneCamera, SceneLabel, ScenePin, SceneShape } from "./extension-wire";
+import { TONES, toneOf, type UITone } from "./extension-ui-slots";
 
 export { isHttps };
+export * from "./extension-ui-slots";
 
 /**
  * The UI version the web draws (context.ui_version): all of 13, including a code's navigate (CodeViews.tsx), the map
@@ -29,8 +31,6 @@ export { isHttps };
  * (ViewBody8.tsx) and a tile's gauge (ViewBody9.tsx).
  */
 export const UI_VERSION = 13;
-
-export type UITone = "neutral" | "positive" | "caution" | "danger";
 
 export interface UIAction {
   id: string;
@@ -432,37 +432,6 @@ export interface UIReview {
   value?: string;
 }
 
-/** Where an extension draws (GET /api/v1/extensions/-/ui, and an extension detail's `ui`). */
-export interface UIPlace {
-  extension: string;
-  /** The extension's name (UI version 2). */
-  extension_name?: string;
-  id: string;
-  title: string;
-  placement: "plugin_page" | "launcher_section" | "nav_page" | "overview_card" | "machine_section" | "inbox_item" | string;
-  /** compact (a card) or full (a page, a section). */
-  size?: "compact" | "full" | string;
-  /** A nav_page's icon, from UI_ICONS (the row icons). */
-  icon?: string;
-  /** The page (nav_page or plugin_page of the same extension) an overview_card opens. */
-  opens?: string;
-  /** On a nav_page's entry; updated by the plugin_ui event. */
-  badge?: UIBadge | null;
-  /** The connector whose inbox items an inbox_item draws (the items' `source`). */
-  connector?: string;
-  /** The sidebar group a nav_page goes in unless the user put it elsewhere (#9071), its title in the app's language. */
-  group?: { id: string; title: string };
-  /** A nav_page's icon color (a named Color), drawn only with Colored sidebar icons (#10822); colorOf reads it. */
-  icon_color?: string;
-  /** Optional versioned URL of the installed extension's bundled brand icon (`assets/icon.png`), when present (#17983). */
-  icon_url?: string;
-}
-
-export interface UIBadge {
-  text: string;
-  tone?: UITone;
-}
-
 /** What a button's press answered: a new view, a word, a link; nothing at all: draw again. */
 export interface UIActionResult {
   view?: UIView;
@@ -520,25 +489,6 @@ export function uiContext(context?: UIContext): UIContextSent {
 
 // ── the hub ─────────────────────────────────────────────
 
-/** The extensions' places of a placement; no placement: every slot's but launcher sections' (nav, overview, machines).
- *  Asks with `pages_overview=1` when Overview cards are in scope so Dashboards watch cards (`-pages`, `g_<hex>`) are
- *  listed for Overview (docs/assistant/dashboards.md "Overview (web)").
- *  `manager`: whose extensions (several managers, docs/assistant/managers.md "Clients"); none: the default's. */
-export function uiPlaces(placement: string, launcher?: string, machine?: string, manager?: string): Promise<UIPlace[]> {
-  const q = new URLSearchParams(placement ? { placement } : {});
-  if (!placement || placement === "overview_card") q.set("pages_overview", "1");
-  if (launcher) q.set("launcher", launcher);
-  if (machine) q.set("machine", machine);
-  return api<{ ui?: UIPlace[] }>(`${extRoot()}/-/ui${q.size ? `?${q}` : ""}`, { headers: itemHeaders(manager) }).then((r) => (Array.isArray(r.ui) ? r.ui.map(placeOf) : []));
-}
-
-/** A place as either kind of hub lists it: the extension's id and name under the new keys (an older hub says plugin,
- *  plugin_name). */
-export function placeOf(u: UIPlace & { plugin?: string; plugin_name?: string }): UIPlace {
-  const { plugin, plugin_name, ...rest } = u;
-  return { ...rest, extension: u.extension ?? plugin ?? "", ...((u.extension_name ?? plugin_name) ? { extension_name: u.extension_name ?? plugin_name } : {}) };
-}
-
 // The manager's own pages are drawn and pressed like an extension's page under a reserved id (ids never start with "-"):
 // where each is asked. The health pages (#13176) name the health space, which stays the default manager's whichever
 // assistant the Persona page shows (lib/manager-choice.ts `managerHeaderFor` adds none to a request with `space=`).
@@ -552,11 +502,6 @@ export const isReservedUI = (extension: string): boolean => Object.hasOwn(RESERV
  *  HTTP only and never open the native UI stream, the reserved ids above and those asked at the extensions' own path
  *  alike (Dashboards' `-pages`, #15017; the hub answers the stream's open for them with `negotiation`). */
 export const httpOnlyUI = (extension: string): boolean => extension.startsWith("-");
-/** Dashboards' reserved id (#15017): the pages the assistant keeps, listed among the extensions' places and drawn at
- *  their path (/api/v1/extensions/-pages/-/ui/{index|pg_…}) by the default manager. */
-export const PAGES_UI = "-pages";
-/** The Dashboards place itself, the list of pages; every other id of `-pages` is one page (`pg_` and 16 hex). */
-export const PAGES_INDEX = "index";
 /** The hello feature of a hub whose default manager has Dashboards: Settings › Assistant shows their switch. */
 export const ASSISTANT_PAGES_FEATURE = "assistant_pages";
 export const uiPath = (extension: string, ui: string) =>
@@ -591,11 +536,6 @@ export const actUI = (extension: string, ui: string, action: string, opts: {
 export const isUnsupported = (e: unknown) => e instanceof ApiError && e.status === 404 && e.code === "unsupported";
 
 // ── reading a view ──────────────────────────────────────
-
-const TONES: readonly string[] = ["neutral", "positive", "caution", "danger"];
-
-/** A tone the web knows, else neutral. */
-export const toneOf = (t?: string): UITone => (t && TONES.includes(t) ? (t as UITone) : "neutral");
 
 /** A ratio as a percentage the bar can draw: 0…100, whatever the extension sent. */
 export function percent(ratio?: number): number {
@@ -746,26 +686,6 @@ export function pushPage(stack: readonly UIPage[], push: UIPush, ui: string): UI
   const out = [...stack, page];
   return out.length > MAX_STACK ? [...out.slice(0, MAX_STACK - 1), page] : out;
 }
-
-/** The icons UI version 6 adds (docs/extensions/extensions.md "UI version 6"), on a row, a metric, a tile, a row action and a nav_page. */
-export const NEW_ICONS_6 = [
-  "home", "sofa", "light", "power", "fan", "thermometer", "droplet", "lock", "unlock", "door", "window", "camera", "video", "play",
-  "pause", "stop", "speaker", "music", "tv", "plug", "battery", "bolt", "sun", "moon", "cloud", "rain", "snow", "wind", "leaf", "car",
-  "location", "robot", "wifi", "shield", "trend_up", "trend_down", "wallet", "bank", "heart", "plus", "minus", "trash", "edit",
-  "refresh", "share", "info",
-] as const;
-
-/** The fixed icons a row may have (docs/extensions/extensions.md "Declarative UI"): each app draws its own; unknown ones are left out. */
-export const ROW_ICONS = [
-  "extension", "plugin", "chart", "gauge", "list", "bell", "doc", "calendar", "money", "person", "chat", "mail", "link", "folder",
-  "star", "check", "warning", "clock", "tag", "search", "settings", "branch", "commit", "code", "pull_request", "merge", "file",
-  // UI version 6: the home's and the markets' meanings
-  ...NEW_ICONS_6,
-] as const;
-export type RowIcon = (typeof ROW_ICONS)[number];
-
-/** A row's icon the web knows; undefined (no icon) for any other. */
-export const rowIcon = (name?: string): RowIcon | undefined => ((ROW_ICONS as readonly string[]).includes(name ?? "") ? (name as RowIcon) : undefined);
 
 /** Only https pictures load (no credentials go with them). */
 export const imageURL = (url?: string): string | undefined => (url && isHttps(url) ? url : undefined);
@@ -1217,50 +1137,6 @@ export function refreshDelay(view: UIView | null | undefined): number {
   const s = view?.refresh_after;
   if (typeof s !== "number" || !Number.isFinite(s) || s <= 0) return 0;
   return Math.min(86400, Math.max(30, s)) * 1000;
-}
-
-// ── slots ───────────────────────────────────────────────
-
-/** A nav_page's icons (docs/extensions/extensions.md "UI slots"): a row's whole set, the schema's NavIcon (#16281), and `map`;
- *  each app draws its own. `plugin` is `extension` under its name before #1844 (the hub still sends it). */
-export const UI_ICONS = [...ROW_ICONS, "map"] as const;
-export type UIIcon = (typeof UI_ICONS)[number];
-
-/** An icon the web knows, else extension. */
-export const uiIcon = (name?: string): UIIcon => ((UI_ICONS as readonly string[]).includes(name ?? "") ? (name as UIIcon) : "extension");
-
-/** The slots the web draws, besides an extension's own pages in its settings. */
-export const SLOTS = ["nav_page", "overview_card", "machine_section", "inbox_item"] as const;
-export type SlotName = (typeof SLOTS)[number];
-
-/** The places of one placement, in the hub's order; a placement the web does not know is never asked for. */
-export const placesOf = (list: readonly UIPlace[], placement: SlotName) => list.filter((u) => u.placement === placement);
-
-/**
- * The extension page that draws an inbox item's body (inbox_item): the one whose connector brought the item in (its
- * `source`). None: the item's own detail.
- */
-export const inboxItemPlace = (list: readonly UIPlace[], source?: string): UIPlace | undefined =>
-  source ? list.find((u) => u.placement === "inbox_item" && !!u.connector && u.connector === source) : undefined;
-
-/** The plugin_ui event: a nav_page's badge changed (null clears it). */
-export interface BadgeEvent {
-  extension: string;
-  id: string;
-  badge?: UIBadge | null;
-}
-
-/** The list with one badge changed; the same list when nothing did. */
-export function applyBadge(list: UIPlace[], ev: BadgeEvent): UIPlace[] {
-  const badge = ev.badge && typeof ev.badge.text === "string" && ev.badge.text ? { text: ev.badge.text, ...(ev.badge.tone ? { tone: ev.badge.tone } : {}) } : null;
-  let changed = false;
-  const out = list.map((u) => {
-    if (u.extension !== ev.extension || u.id !== ev.id) return u;
-    if ((u.badge?.text ?? "") === (badge?.text ?? "") && (u.badge?.tone ?? "") === (badge?.tone ?? "")) return u;
-    changed = true;
-    return { ...u, badge };
-  });
-  return changed ? out : list;
 }
 
 // ── charts ──────────────────────────────────────────────
