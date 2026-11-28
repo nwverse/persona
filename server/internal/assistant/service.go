@@ -447,6 +447,9 @@ type Service struct {
 	// editWriteHook, when set, runs as any edit (editTodo) is about to take todos.writing, after pieceWriteHook: tests
 	// use it to change the to-do in between (a DELETE racing the edit).
 	editWriteHook func(id string)
+	// todoItemCopyHook, when set, runs in GET /api/v1/todos/{id} and GET /api/v1/todos/{id}/timeline right before copying
+	// the to-do, after todoScoped has passed (tests: a health link added in between).
+	todoItemCopyHook func(id string)
 	// acceptSweepHook, when set, runs in the acceptance sweeps' unlocked window, after a todo is read (tests).
 	acceptSweepHook func(id string)
 	// deadlineDefaultHook, when set, runs in the deadline sweep after it found no owner choice on its way for decision

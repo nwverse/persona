@@ -179,16 +179,17 @@ func (s *Service) viewedTodoRuns(ctx context.Context, id string, extension bool)
 		if extension {
 			// The requested row passed todoScoped. Its direction can also come from another row, so
 			// apply the extension's list visibility rules to the graph before resolving that field.
-			list, _, err = s.extensionRows(ctx, list, p)
+			visible, _, err := s.extensionRows(ctx, list, p)
 			if err != nil {
 				return listedTodo{}, nil, false, err
 			}
-			i = slices.IndexFunc(list, func(t listedTodo) bool { return t.ID == id })
-			if i == -1 {
-				return listedTodo{}, nil, false, nil
+			if vi := slices.IndexFunc(visible, func(t listedTodo) bool { return t.ID == id }); vi != -1 {
+				s.populateTodoEffectiveDirections(visible, s.todoDirectionLabels(ctx, cfg))
+				list, i = visible, vi
 			}
+		} else {
+			s.populateTodoEffectiveDirections(list, s.todoDirectionLabels(ctx, cfg))
 		}
-		s.populateTodoEffectiveDirections(list, s.todoDirectionLabels(ctx, cfg))
 	}
 	t := list[i]
 	t.Todo = s.withBrief(t.Todo)
@@ -213,6 +214,9 @@ func (s *Service) todoViewRoutes() {
 			apierr.WriteCode(w, http.StatusNotFound, "todo_not_found", i18n.Err("assistant-todos.not_found"))
 			return
 		}
+		if f := s.todoItemCopyHook; f != nil {
+			f(id)
+		}
 		ext := r.Header.Get(RoleHeader) == roleExtension
 		t, sessions, found, err := s.viewedTodoRuns(r.Context(), id, ext)
 		switch {
@@ -228,6 +232,9 @@ func (s *Service) todoViewRoutes() {
 			}
 			// Its runs' sessions as its view read them: the timeline asks no computer again.
 			item := todoItem{Todo: raw, TodoItemDetail: s.todoItemDetail(r.Context(), t.Todo, raw, sessions, ext)}
+			if ext && !s.extensionTodoAllowed(r.Context(), w, id, &t.Todo, sessionsReadMap(sessions)) {
+				return
+			}
 			if !ext {
 				item.Handoff = s.latestTodoContextHandoff(r.Context(), t.ID)
 			}

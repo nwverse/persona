@@ -1357,13 +1357,22 @@ func (s *Service) todoRoutes() {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
+		ext := r.Header.Get(RoleHeader) == roleExtension
 		pieces, err := pieceArgs(in.PartOf, in.After)
 		if err == nil && pieces.set() && cur.isConcern() {
 			err = errors.New("a concern is no piece of a request")
 		}
 		var links db.TodoEdit
 		if err == nil {
-			links, err = s.checkPieces(id, pieces)
+			if ext {
+				var handled bool
+				links, err, handled = s.checkPiecesForExtension(r.Context(), w, id, pieces)
+				if handled {
+					return
+				}
+			} else {
+				links, err = s.checkPieces(id, pieces)
+			}
 		}
 		if err != nil {
 			apierr.Write(w, http.StatusBadRequest, err)
@@ -1395,10 +1404,22 @@ func (s *Service) todoRoutes() {
 			} else if hold := (*taskCloseHoldError)(nil); errors.As(err, &hold) {
 				apierr.WriteCode(w, http.StatusConflict, "todo_close_active", i18n.Err("assistant-todos.close_not_confirmed"))
 			} else if pe := (*pieceError)(nil); errors.As(err, &pe) {
+				if ext {
+					_, sanitized, handled := s.checkPiecesForExtension(ctx, w, id, pieces)
+					if handled {
+						return
+					}
+					if sanitized != nil {
+						err = sanitized
+					}
+				}
 				apierr.Write(w, http.StatusBadRequest, err) // another write changed the request since it was checked
 			} else {
 				apierr.Write(w, http.StatusInternalServerError, err)
 			}
+			return
+		}
+		if ext && !s.extensionTodoAllowed(ctx, w, id, &resTodo, nil) {
 			return
 		}
 		apierr.WriteJSON(w, map[string]any{"todo": resTodo})
