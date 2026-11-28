@@ -15,6 +15,13 @@ import SwiftUI
         didSet { UserDefaults.standard.set(!agentsInMessages, forKey: Self.agentsOffKey) }
     }
 
+    /// Settings › Lark › Coding Agents in Messages: opt-in (off by default) switch that lists active (non-archived)
+    /// coding Agents alongside Lark chats and AI assistants in Messages (`LarkAgentFeed`).
+    static let codingAgentsKey = "integrations.lark.messagesCodingAgents"
+    var codingAgentsInMessages = UserDefaults.standard.bool(forKey: codingAgentsKey) {
+        didSet { UserDefaults.standard.set(codingAgentsInMessages, forKey: Self.codingAgentsKey) }
+    }
+
     /// The Messages page is there: switched on, and the hub has Feishu chats (`LarkFeatures`, the Lark extension).
     /// The switch keeps its value while the hub has none, so the page comes back with the plugin.
     var shows: Bool { enabled && AppModel.shared.larkFeatures.chats }

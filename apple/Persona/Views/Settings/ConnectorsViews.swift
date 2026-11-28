@@ -593,6 +593,10 @@ struct FeishuConnectorView: View {
                                   comment: "Settings switch: list personal AI assistants with the Lark chats on the Messages page"),
                            isOn: $larkHome.agentsInMessages)
                     .accessibilityIdentifier("feishu-home-agents")
+                    Toggle(String(localized: "lark.messages.codingAgentsToggle", defaultValue: "Coding Agents in Messages",
+                                  comment: "Settings switch: list active coding Agents with the Lark chats on the Messages page"),
+                           isOn: $larkHome.codingAgentsInMessages)
+                    .accessibilityIdentifier("feishu-home-coding-agents")
                 }
             } footer: {
                 Text("Adds a Messages entry on Home to browse all direct and group chats. It shares accounts and chat history with the Inbox.")
