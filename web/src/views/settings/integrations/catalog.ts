@@ -7,7 +7,12 @@ import { connectorSummary, connectorTone, storesData, type HubConnector } from "
 import { listAuthNote } from "../../../lib/extension-auth";
 import { channelOf, extensionState, extensionTone, type HubExtension } from "../../../lib/extensions";
 import { botSummary, botTone, type FeishuBotStatus } from "../../../lib/feishu-bot";
-import type { IntegrationOrigin, IntegrationRef } from "../../../lib/integrations-projection-wire";
+import type {
+  IntegrationOrigin,
+  IntegrationRef,
+  IntegrationRelationshipIssue,
+  IntegrationState,
+} from "../../../lib/integrations-projection-wire";
 import { defaultManager, sameManager } from "../../../lib/manager-choice";
 import {
   isPushSubscription,
@@ -20,7 +25,15 @@ import { integrationManager, type IntegrationFilter, type IntegrationsRoute, typ
 import type { IntegrationTarget } from "./model";
 
 export type IntegrationCapability = "channels" | "data" | "tools";
+export type IntegrationListFilter = IntegrationFilter | "attention";
+export type IntegrationAttentionGroup = "attention" | "in_use" | "off_and_builtin";
 export type IntegrationTone = "green" | "orange" | "red" | "idle";
+
+export interface IntegrationAttentionGroups {
+  attention: IntegrationItem[];
+  inUse: IntegrationItem[];
+  offAndBuiltin: IntegrationItem[];
+}
 
 /** What an item's badge and subtitle say about its subscriptions' alerts, worked out here from the hub's subscriptions.
  * Not the wire's `IntegrationSubscriptionAlert` (`schema/wire/integrations-projection.schema.json`). */
@@ -56,6 +69,8 @@ export interface IntegrationItem {
   subtitle?: string;
   alertTone?: "red" | "orange";
   subscriptionAlert?: SubscriptionAlertSummary;
+  availabilityState?: IntegrationState;
+  relationshipIssue?: IntegrationRelationshipIssue;
   channel?: Channel;
   connector?: HubConnector;
   extension?: HubExtension;
@@ -263,10 +278,21 @@ export function buildIntegrationCatalog(input: IntegrationCatalogInput): Integra
     const needs = ext.needs_setup?.length
       ? t("settings-extensions.needs_setup", { items: formatList(ext.needs_setup, NARROW_LIST) })
       : "";
+    const sandboxDenied = ext.sandbox?.egress?.denied ?? 0;
+    const sandboxBlockedCount = sandboxDenied > 0 ? sandboxDenied : (ext.sandbox?.egress?.recent_denied?.length ?? 0);
+    const sandboxNote = sandboxBlockedCount > 0
+      ? t("settings-integrations.sandbox_blocked", { count: sandboxBlockedCount })
+      : "";
     const statusText = `${extensionState(ext)}${listAuthNote(ext.auth)}${ext.upgrade?.state === "needs_permission" ? t("settings-extensions.upgrade_pending") : ""}`;
     const errorNote = ext.error || (primaryChannel?.state === "error" ? primaryChannel.error : undefined) || (primaryConnector?.status === "error" ? primaryConnector.error : undefined);
-    const subtitle = errorNote || needs || primaryChannel?.account?.name || primaryConnector?.account || ext.description;
-    const alertTone: "red" | "orange" | undefined = errorNote ? "red" : needs ? "orange" : undefined;
+    const subtitle = errorNote || needs || sandboxNote || primaryChannel?.account?.name || primaryConnector?.account || ext.description;
+    const authNeedsAttention = ext.auth?.state === "expired" ||
+      (ext.status !== "disabled" && ext.enabled !== false && ext.auth?.state === "signed_out");
+    const alertTone: "red" | "orange" | undefined = errorNote
+      ? "red"
+      : (needs || sandboxBlockedCount > 0 || ext.upgrade?.state === "needs_permission" || authNeedsAttention || tone === "orange")
+        ? "orange"
+        : undefined;
 
     const builtinExtension = ext.source === "builtin";
     return attachSubscriptions(
@@ -385,7 +411,7 @@ export function buildIntegrationCatalog(input: IntegrationCatalogInput): Integra
           tone,
           statusText,
           subtitle,
-          alertTone: tone === "red" ? "red" : undefined,
+          alertTone: tone === "red" ? "red" : tone === "orange" ? "orange" : undefined,
           channel: feishuChannel,
           connector: larkcliConnector,
           view: { kind: "builtin", id: "feishu-bot" },
@@ -471,7 +497,7 @@ export function buildIntegrationCatalog(input: IntegrationCatalogInput): Integra
           tone,
           statusText: connectorSummary(c),
           subtitle: c.error || (matchedChannel ? channelSubtitle(matchedChannel) : c.account),
-          alertTone: tone === "red" ? "red" : undefined,
+          alertTone: tone === "red" ? "red" : tone === "orange" ? "orange" : undefined,
           channel: matchedChannel,
           connector: c,
           view: { kind: "builtin", id: c.id },
@@ -566,9 +592,119 @@ export function buildIntegrationCatalog(input: IntegrationCatalogInput): Integra
   return [...builtinItems, ...builtinExtensionItems, ...pushSourceItems, ...installedExtensionItems];
 }
 
-/** Filters items by the active capability filter chip. */
-export function filterIntegrationItems(items: readonly IntegrationItem[], filter: IntegrationFilter): IntegrationItem[] {
+function hasSandboxAlert(item: IntegrationItem): boolean {
+  const egress = item.extension?.sandbox?.egress;
+  return Boolean(egress && ((egress.denied ?? 0) > 0 || (egress.recent_denied?.length ?? 0) > 0));
+}
+
+/** True for always-available read-only system capabilities (such as Persona Apps) that sit with off/built-in rows. */
+export function isSystemReadOnlyBuiltin(item: IntegrationItem): boolean {
+  if (item.channel?.kind === "app") return true;
+  if (item.ref?.kind === "channel" && item.ref.id === "apps") return true;
+  if (item.availabilityState === "read_only") return true;
+  return false;
+}
+
+/** Highest operational alert severity across the item's own state, sandbox denials, auth expiry, and subscription alerts. */
+export function effectiveAlertTone(item: IntegrationItem): "red" | "orange" | undefined {
+  if (item.alertTone === "red" || item.tone === "red" || item.subscriptionAlert?.tone === "red") return "red";
+  if (
+    item.alertTone === "orange" ||
+    item.tone === "orange" ||
+    item.subscriptionAlert?.tone === "orange" ||
+    item.relationshipIssue !== undefined ||
+    hasSandboxAlert(item) ||
+    item.extension?.upgrade?.state === "needs_permission" ||
+    item.extension?.auth?.state === "expired" ||
+    (item.extension?.status !== "disabled" && item.extension?.enabled !== false && item.extension?.auth?.state === "signed_out")
+  ) {
+    return "orange";
+  }
+  return undefined;
+}
+
+/** Classifies an integration into operational attention groups: Needs attention -> In use -> Off & built-in. */
+export function classifyIntegrationAttention(item: IntegrationItem): IntegrationAttentionGroup {
+  if (effectiveAlertTone(item) !== undefined) return "attention";
+  if (isSystemReadOnlyBuiltin(item)) return "off_and_builtin";
+  if (item.extension?.enabled === false || item.availabilityState === "disabled") return "off_and_builtin";
+  if (item.tone === "green") return "in_use";
+  return "off_and_builtin";
+}
+
+function capabilityPriority(item: IntegrationItem): number {
+  if (item.capabilities.includes("channels")) return 0;
+  if (item.capabilities.includes("data")) return 1;
+  return 2;
+}
+
+function originPriority(item: IntegrationItem): number {
+  if (item.kind === "builtin" || item.origin === "builtin_service") return 0;
+  if (item.builtinExtension || item.origin === "builtin_extension") return 1;
+  if (item.kind === "extension") return 2;
+  return 3;
+}
+
+/** Groups and prioritizes items by operational attention (Needs attention -> In use -> Off & built-in). */
+export function groupIntegrationItems(items: readonly IntegrationItem[]): IntegrationAttentionGroups {
+  const indexed = items.map((item, index) => ({ item, index, group: classifyIntegrationAttention(item) }));
+
+  const attention = indexed
+    .filter((entry) => entry.group === "attention")
+    .sort((a, b) => {
+      const aRed = effectiveAlertTone(a.item) === "red" ? 0 : 1;
+      const bRed = effectiveAlertTone(b.item) === "red" ? 0 : 1;
+      if (aRed !== bRed) return aRed - bRed;
+
+      const aSubRank = a.item.subscriptionAlert ? ALERT_RANK[a.item.subscriptionAlert.state] : -1;
+      const bSubRank = b.item.subscriptionAlert ? ALERT_RANK[b.item.subscriptionAlert.state] : -1;
+      if (aSubRank !== bSubRank) return bSubRank - aSubRank;
+
+      const aSubCount = a.item.subscriptionAlert?.count ?? 0;
+      const bSubCount = b.item.subscriptionAlert?.count ?? 0;
+      if (aSubCount !== bSubCount) return bSubCount - aSubCount;
+
+      const capDiff = capabilityPriority(a.item) - capabilityPriority(b.item);
+      if (capDiff !== 0) return capDiff;
+
+      return a.index - b.index;
+    })
+    .map((entry) => entry.item);
+
+  const inUse = indexed
+    .filter((entry) => entry.group === "in_use")
+    .sort((a, b) => {
+      const capDiff = capabilityPriority(a.item) - capabilityPriority(b.item);
+      if (capDiff !== 0) return capDiff;
+
+      const originDiff = originPriority(a.item) - originPriority(b.item);
+      if (originDiff !== 0) return originDiff;
+
+      return a.index - b.index;
+    })
+    .map((entry) => entry.item);
+
+  const offAndBuiltin = indexed
+    .filter((entry) => entry.group === "off_and_builtin")
+    .sort((a, b) => {
+      const aSystem = isSystemReadOnlyBuiltin(a.item) ? 1 : 0;
+      const bSystem = isSystemReadOnlyBuiltin(b.item) ? 1 : 0;
+      if (aSystem !== bSystem) return aSystem - bSystem;
+
+      const capDiff = capabilityPriority(a.item) - capabilityPriority(b.item);
+      if (capDiff !== 0) return capDiff;
+
+      return a.index - b.index;
+    })
+    .map((entry) => entry.item);
+
+  return { attention, inUse, offAndBuiltin };
+}
+
+/** Filters items by the active capability or attention filter chip. */
+export function filterIntegrationItems(items: readonly IntegrationItem[], filter: IntegrationListFilter): IntegrationItem[] {
   if (filter === "all") return [...items];
+  if (filter === "attention") return items.filter((it) => classifyIntegrationAttention(it) === "attention");
   return items.filter((it) => it.capabilities.includes(filter));
 }
 
