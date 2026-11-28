@@ -475,7 +475,7 @@ function SourceChatHeader({ source, conversation, account }: {
     <div className="hidden shrink-0 items-center gap-3 border-b border-line px-4 py-2.5 @4xl:flex sm:px-6">
       <SourceAvatar sourceId={source.id} name={conversation?.name || source.name} row={conversation ?? {}} account={account} size={28} />
       <div className="min-w-0 flex-1">
-        <p className="truncate text-[13.5px] font-semibold text-ink">{conversation?.name || source.name}</p>
+        <p className="truncate text-meta font-semibold text-ink">{conversation?.name || source.name}</p>
         <p className="truncate text-submeta text-ink-3">{subtitle}</p>
       </div>
     </div>
@@ -703,7 +703,7 @@ function ChatList({
               <Chip key={a.id} on={a.id === activeSourceStore.state.account} onClick={() => activeSourceStore.selectAccount(a.id)} title={a.tenant}>
                 <span className="inline-flex items-center gap-1.5">
                   {a.name || a.id}
-                  {(a.unread ?? 0) > 0 && <span className="text-[11px] tabular-nums opacity-70">{(a.unread ?? 0) > 99 ? "99+" : a.unread}</span>}
+                  {(a.unread ?? 0) > 0 && <span className="text-submeta tabular-nums opacity-70">{(a.unread ?? 0) > 99 ? "99+" : a.unread}</span>}
                 </span>
               </Chip>
             ))}
@@ -942,7 +942,7 @@ const MessagingRow = memo(function MessagingRow({
       <SourceAvatar sourceId={source.id} name={c.name} row={c} account={account} size={40} />
       <span className="min-w-0 flex-1">
         <span className="flex min-w-0 items-center gap-1.5">
-          <span className={cx("truncate text-[13.5px]", b.count || b.dot ? "font-semibold text-ink" : "font-medium text-ink")}>{c.name}</span>
+          <span className={cx("truncate text-meta", b.count || b.dot ? "font-semibold text-ink" : "font-medium text-ink")}>{c.name}</span>
           {showSourceBadge && (
             <span className="shrink-0 rounded-full bg-field px-1.5 text-submeta leading-[16px] font-medium whitespace-nowrap text-ink-3">{source.name}</span>
           )}
@@ -1076,7 +1076,7 @@ const ChatRow = memo(function ChatRow({ c, selected, time, account }: { c: LarkC
       <LarkAvatar name={c.name} size={40} avatarURL={c.avatar_url} avatar={c.avatar} account={account} />
       <span className="min-w-0 flex-1">
         <span className="flex min-w-0 items-center gap-1.5">
-          <span className={cx("truncate text-[13.5px]", b.count || b.dot ? "font-semibold text-ink" : "font-medium text-ink")}>{c.name}</span>
+          <span className={cx("truncate text-meta", b.count || b.dot ? "font-semibold text-ink" : "font-medium text-ink")}>{c.name}</span>
           {c.is_group && <Icon name="layers" size={11} className="shrink-0 text-ink-3" />}
           {c.muted && <Icon name="bellOff" size={11} className="shrink-0 text-ink-3" />}
           <span className="flex-1" />
