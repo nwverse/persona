@@ -16,17 +16,32 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// The voice program on an extension's token (#17851, #16264): the scopes it runs on, every hub route it calls and the
-// scope each needs, and the routes that stay closed to every extension. A package asks for voiceScopes in
-// permissions.hub instead of the hub's full token; what follows from that is pinned below.
+// The voice program as a marketplace package, on an extension's token (#17851, #16264): the scopes the package runs
+// on, the hub routes it calls and the scope each needs, and the routes that stay closed to every extension. The
+// package asks for voiceScopes in permissions.hub instead of the hub's full token; what follows from that is pinned
+// below.
+//
+// This is the package's list, not the built-in's. The built-in in this tree (server/internal/modules/voice) runs on
+// the hub's own token and calls four more kinds of route, which no scope opens and the package does without:
+//   - GET /api/v1/ws (hublink.go), its wake-up: the package is told of changes by an extension event instead
+//     (agent.changed, the other part of #17851);
+//   - GET /api/v1/recordings/{id}/live (hub.go meetingRoom): the package tells a meeting's room by its session row,
+//     origin "meeting" and origin_ref the recording;
+//   - GET /api/v1/channels (hub.go channels): the package names the built-in channels itself;
+//   - POST /api/v1/machines/{mid}/files/mkdir and …/files/write (archive.go), a call's archive: the first package
+//     version writes none, and a hub with an archive computer set keeps the built-in (#16264).
+//
+// They stay closed on purpose (closedToExtensions, closedFamilies; the channel list has no scope either), and
+// TestVoiceProgramOnAnExtensionsToken checks that a token of voiceScopes is refused on each.
 
-// voiceScopes are the scopes the voice program runs on, each one covered by the old full grant too
+// voiceScopes are the scopes the voice package runs on, each one covered by the old full grant too
 // (extension.InEveryScope), so a built-in handing over to a package asks for nothing more.
 var voiceScopes = []string{extwire.ScopeKBRead, extwire.ScopeAgentsRead, extwire.ScopeAgentsControl,
 	extwire.ScopeMachinesRead, extwire.ScopeAssistantAsk}
 
-// voiceRoutes are the hub routes the voice program calls (server/internal/modules/voice/hub.go), a request of each as
-// it sends it, and the scope the route needs.
+// voiceRoutes are the hub routes the voice package calls: those of the built-in's (server/internal/modules/voice/hub.go)
+// that a scope opens, the four kinds above left out. A request of each as the program sends it, and the scope the
+// route needs.
 var voiceRoutes = []struct {
 	pattern, scope string
 	method, path   string
@@ -108,7 +123,7 @@ func closedRoutes(patterns []string) []string {
 	return slices.Compact(out)
 }
 
-// Each route the voice program calls is registered and needs one of its five scopes, nothing else; the five are all
+// Each route the voice package calls is registered and needs one of its five scopes, nothing else; the five are all
 // it needs, and each is in the old full grant.
 func TestVoiceRoutesNeedOnlyTheVoiceScopes(t *testing.T) {
 	patterns := routePatterns(t)
@@ -217,8 +232,8 @@ func voiceHub(t *testing.T) (*Hub, string, *guardManager, *guardManager) {
 	return h, srv.URL, a, b
 }
 
-// The voice program's requests with a token of voiceScopes: every route it calls lets it in, the routes closed to
-// extensions and the ones it no longer calls refuse it with permission_denied, and what it sees and does is an
+// The voice package's requests with a token of voiceScopes: every route it calls lets it in, the routes closed to
+// extensions, those the built-in still calls among them, refuse it with permission_denied, and what it sees and does is an
 // extension's, not the owner's: no conversation of a space, no private card, a meeting's room by its session row, and
 // a message that is not the owner's own input.
 func TestVoiceProgramOnAnExtensionsToken(t *testing.T) {
