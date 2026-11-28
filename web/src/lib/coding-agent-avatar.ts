@@ -55,25 +55,23 @@ export function resolveModelVendorMark(model: string | undefined | null): ModelV
 
 export function resolveCodingAgentAvatar(s: CodingAgentAvatarSession): CodingAgentAvatarIdentity {
   const { agent, label } = sessionAgent(s);
-  const rawAgent = (s.agent ?? "").trim().toLowerCase();
   const id = markId(agent, label);
   const marked = isMarked(id);
   const vendor = resolveModelVendorMark(s.model);
   const explicit = agentName(agent, label?.trim() || (marked ? t(`agent-mark.${id}`) : undefined));
   const model = s.model?.trim() || undefined;
 
-  if (marked && id !== "claude" && id !== "codex") {
+  // Known Agent/harness identity always wins so switching models never changes the session icon (Principle 5).
+  // Only fall back to model vendor when the Agent itself is unrecognized (or bare Paseo without a branded launcher/label).
+  if (marked && (agent !== "paseo" || isMarked(markId(s.launcher, label)))) {
     return { mark: id, letter: agentLetter(explicit), label: explicit, model };
   }
   if (vendor) {
-    const out = marked && id === vendor.id ? explicit : vendor.label;
-    return { mark: vendor.id, letter: agentLetter(out), label: out, model };
+    return { mark: vendor.id, letter: agentLetter(vendor.label), label: vendor.label, model };
   }
-  if (marked && (rawAgent !== "paseo" || isMarked(markId(s.launcher, label)))) {
-    return { mark: id, letter: agentLetter(explicit), label: explicit, model };
-  }
-  const src = label?.trim() || (rawAgent && rawAgent !== "paseo" ? agentId(rawAgent) : "") || s.launcher?.trim() || model || explicit;
-  return { mark: null, letter: agentLetter(src), label: label?.trim() || explicit, model };
+  const fallbackLabel = label?.trim() || (agent !== "paseo" ? explicit : "Agent");
+  const src = label?.trim() || (agent !== "paseo" ? agentId(agent) : "") || s.launcher?.trim() || model || fallbackLabel;
+  return { mark: null, letter: agentLetter(src), label: fallbackLabel, model };
 }
 
 export function resolveHostingEngine(
