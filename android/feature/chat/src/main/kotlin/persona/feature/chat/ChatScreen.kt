@@ -276,7 +276,6 @@ private fun ChatPage(
         heldChatMessages(undelivered, snapshot.items, pageRequests.messages)
     }
     val messages = held.outbox
-    var undeliveredEdits by flags.undeliveredEdits
     val keptMessages = rememberChatPageKeptMessages(session, renderStyle, snapshot.items, messages, flags.undeliveredEdits)
     val composerDeliveries by pageRequests.composerDeliveries
     val linkContextsState = rememberSaveable(stateSaver = ChatLinkContextsSaver) { mutableStateOf(emptyList<ChatLinkContext>()) }
@@ -331,38 +330,9 @@ private fun ChatPage(
     var sendingId by interactionController.sendingId
     fun removed(message: OutboxMessage) = interactionController.removed(message)
     fun deliveryAction(message: OutboxMessage, action: DeliveryAction) = interactionController.deliveryAction(message, action)
-    fun undeliveredAction(message: UndeliveredMessage, action: DeliveryAction) {
-        val service = chrome.actions ?: return
-        val target = session ?: return
-        if (message.id in undeliveredBusy) return
-        val before = undeliveredEdits[message.id]?.before ?: message
-        undeliveredBusy = undeliveredBusy + message.id
-        scope.launch {
-            try {
-                when (action) {
-                    DeliveryAction.Retry -> {
-                        service.retryUndelivered(target, message.id)
-                        undeliveredEdits = undeliveredEdits + (message.id to UndeliveredEdit(before, message.copy(
-                            state = "waiting", attempts = 0, nextAt = null, error = null)))
-                    }
-                    DeliveryAction.Delete -> {
-                        service.deleteUndelivered(target, message.id)
-                        undeliveredEdits = undeliveredEdits + (message.id to UndeliveredEdit(before, null))
-                    }
-                    else -> return@launch
-                }
-            } catch (e: CancellationException) { throw e }
-            catch (e: Exception) {
-                if (feedback?.failure(e) != true)
-                    notice = res.getString(R.string.chat_undelivered_action_failed, operationFeedback(e).text.resolve(res))
-            } finally {
-                // Summary rows omit undelivered. Reload the complete row even when rev and receipts are unchanged.
-                try { pageSession.refreshDetail() } catch (e: CancellationException) { throw e } catch (_: Exception) { }
-                try { sessions.refresh() } catch (e: CancellationException) { throw e } catch (_: Exception) { }
-                undeliveredBusy = undeliveredBusy - message.id
-            }
-        }
-    }
+    fun undeliveredAction(message: UndeliveredMessage, action: DeliveryAction) = runUndeliveredAction(
+        session, chrome.actions, message, action, scope, res, feedback, flags.undeliveredBusy, flags.undeliveredEdits,
+        pageSession.refreshDetail, sessions::refresh) { notice = it }
     var stackOverlay by flags.stackOverlay
     val overlay = stackOverlay
     val terminalHelpState = flags.terminalHelp
@@ -896,7 +866,8 @@ private fun ChatPage(
                             return@footer
                         }
                         ChatFooterColumn(trayFooterBudget, Modifier.onSizeChanged { footerHeight = it.height }) {
-                            if (renderStyle == ChatRenderStyle.Assistant && (status.submitting || status.processing ||
+                            if (renderStyle == ChatRenderStyle.Assistant && (status.submitting ||
+                                    (status.processing && keptMessages.none { it.hasDeliveryReason }) ||
                                     (status.unconfirmed && sendReceipts.isNotEmpty()))) StatusLine(status)
                             if (renderStyle != ChatRenderStyle.Assistant) ChatSessionStatusLine(status, session, snapshot.turnDurationSeconds, projection.turns.lastOrNull()?.toolCount ?: 0,
                                 onDetails = { statusSheet = true }, terminal = terminal, draftSaveError = statusBindings.draftSaveError,
@@ -1069,6 +1040,9 @@ private fun ChatPage(
                                     ChatQueueStrip(session, chrome.actions, composer, { notice = it }, sessions::refresh,
                                         imageLimits = imageLimits,
                                         onRestoreContexts = { restored -> linkContexts = restored.fold(linkContexts, ::withQuote) })
+                                if (renderStyle == ChatRenderStyle.Assistant || session?.assistant == true) ChatDeliveryBanner(
+                                    keptMessages, undeliveredBusy, canSend, if (readOnly || chrome.actions == null) null else ::undeliveredAction,
+                                    Modifier.padding(horizontal = Tokens.Space.m))
                                 if (embedded && assistantChat) LocalMainChatGuidance.current?.invoke()
                                 val offlineHint = if (agentChat) offlineAgentPlaceholder(session, machine, heldActions != null) else null
                                 LargeWindowComposer(key, composer, session?.isForegroundWorking == true && !(agentChat && machine?.online == false),

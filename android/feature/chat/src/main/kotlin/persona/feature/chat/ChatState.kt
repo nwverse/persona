@@ -472,7 +472,10 @@ internal fun chatStatusState(
     submitting = (submittingId != null && receipts.none { it.clientMessageId == submittingId && it.state != "sending" }) ||
         receipts.any { it.state == "sending" } ||
         messages.any { message -> message.state == DeliveryState.Sending && receipts.none { it.clientMessageId == message.clientMessageId && it.state != "sending" } },
-    processing = receipts.any { it.processing },
+    processing = run {
+        val undeliveredIds = session?.undelivered.orEmpty().mapTo(HashSet()) { it.id.lowercase() }
+        receipts.any { it.processing && it.clientMessageId.lowercase() !in undeliveredIds }
+    },
     answering = answering,
     unconfirmed = operationUnknown || messages.any { it.state.resultUnknown } || receipts.any { it.state == "unknown" },
     pendingRequests = requests.size,

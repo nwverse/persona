@@ -665,9 +665,10 @@ internal fun rememberChatPageSession(key: SessionKey, chrome: ChatChromeBindings
         }
     }
     val refreshLatest by rememberUpdatedState(refreshDetail)
+    val observeComplete = trackSwitch || (!readOnly && renderStyle == ChatRenderStyle.Assistant && exact)
     val listed = remember(listedSessions, key) { listedSessions.firstOrNull { it.key == key && it.waiting == null } }
     LaunchedEffect(details, trackSwitch, exact, listed) {
-        if (trackSwitch && !exact && listed != null) details.pushed(listed)
+        if (trackSwitch && !exact && listed != null) details.pushed(listed, trackSwitch = true)
     }
     LaunchedEffect(details, row?.key, row?.waiting != null, row?.rev, exact, trackSwitch, keptReceipts) {
         try { refreshLatest() }
@@ -675,18 +676,18 @@ internal fun rememberChatPageSession(key: SessionKey, chrome: ChatChromeBindings
         catch (_: Exception) { /* Until a complete read arrives, keep what the chat last saw. */ }
     }
     val connection = chrome.connection
-    LaunchedEffect(details, connection, key, trackSwitch, exact) {
-        if (!trackSwitch || connection == null) return@LaunchedEffect
+    LaunchedEffect(details, connection, key, observeComplete, trackSwitch, exact) {
+        if (!observeComplete || connection == null) return@LaunchedEffect
         coroutineScope {
             val reads = Channel<Unit>(Channel.CONFLATED)
             launch {
                 connection.events.collect { event ->
                     when (event) {
                         is SessionsListEvent -> if (exact) reads.trySend(Unit)
-                        is SessionRowEvent -> details.pushed(event.session)
+                        is SessionRowEvent -> details.pushed(event.session, trackSwitch = trackSwitch)
                         is SessionsEvent -> event.sessions.firstOrNull { it.sessionId == key.sessionId &&
                             event.machineId == key.machineId }
-                            ?.let { details.pushed(it.copy(machineId = key.machineId)) }
+                            ?.let { details.pushed(it.copy(machineId = key.machineId), trackSwitch = trackSwitch) }
                         else -> Unit
                     }
                 }
