@@ -92,3 +92,33 @@ func TestPeerEntityResourcesAndArbitraryLinks(t *testing.T) {
 		t.Fatalf("expected dangling links cleaned up, got %d %s", w.Code, w.Body.String())
 	}
 }
+
+func TestAttachSessionStartLinksAutoIDsDoNotCollide(t *testing.T) {
+	s := newTestService(t, newFakeHub())
+	parent := proto.SessionEntityRef("devbox", "root")
+	const n = 40
+	seen := make(map[proto.EntityLinkID]bool, n)
+	for i := range n {
+		child := proto.SessionEntityRef("mac", "s-"+string(rune('a'+i/26))+string(rune('a'+i%26)))
+		created, err := s.attachSessionStartLinks(t.Context(), child, []proto.EntityLinkInput{
+			{Peer: parent, Direction: "from", Relation: proto.EntityLinkParent},
+		})
+		if err != nil {
+			t.Fatalf("call %d: %v", i, err)
+		}
+		if len(created) != 1 {
+			t.Fatalf("call %d: expected 1 link, got %d", i, len(created))
+		}
+		if seen[created[0].ID] {
+			t.Fatalf("call %d: duplicate auto-generated link ID %q", i, created[0].ID)
+		}
+		seen[created[0].ID] = true
+	}
+	view, err := s.listEntityLinks(t.Context(), string(parent), "", "", string(proto.EntityLinkParent))
+	if err != nil {
+		t.Fatalf("listEntityLinks: %v", err)
+	}
+	if len(view.Links) != n {
+		t.Fatalf("expected %d persisted parent links without overwrites, got %d", n, len(view.Links))
+	}
+}

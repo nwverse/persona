@@ -3,6 +3,8 @@ package assistant
 import (
 	"cmp"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
@@ -399,6 +401,14 @@ func (s *Service) deleteEntityLink(ctx context.Context, rawID string) (int64, er
 	return rev, nil
 }
 
+func newAutoEntityLinkID() proto.EntityLinkID {
+	var b [12]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		return proto.EntityLinkID("lnk-" + hex.EncodeToString(b[:]))
+	}
+	return proto.EntityLinkID(fmt.Sprintf("lnk-%x", time.Now().UTC().UnixNano()))
+}
+
 // attachSessionStartLinks persists initial peer links requested on POST /api/v1/sessions.
 func (s *Service) attachSessionStartLinks(ctx context.Context, sessRef proto.EntityRef, inputs []proto.EntityLinkInput) ([]proto.EntityLink, error) {
 	if len(inputs) == 0 {
@@ -409,7 +419,7 @@ func (s *Service) attachSessionStartLinks(ctx context.Context, sessRef proto.Ent
 		return nil, err
 	}
 	var created []proto.EntityLink
-	for idx, inp := range inputs {
+	for _, inp := range inputs {
 		peer, err := proto.ValidateEntityRef(inp.Peer)
 		if err != nil {
 			return created, err
@@ -424,7 +434,7 @@ func (s *Service) attachSessionStartLinks(ctx context.Context, sessRef proto.Ent
 		}
 		lid := inp.ID
 		if lid == "" {
-			lid = proto.EntityLinkID(fmt.Sprintf("lnk-%x-%d", time.Now().UTC().UnixNano()&0xffffff, idx))
+			lid = newAutoEntityLinkID()
 		}
 		saved, _, err := s.upsertEntityLink(ctx, proto.EntityLink{
 			ID:       lid,
