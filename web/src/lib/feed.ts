@@ -536,7 +536,7 @@ async function readFeedPages(conversation: string) {
   const headers = itemHeaders(owner);
   for (let n = 0; n < FEED_PAGES; n++) {
     const readingAt = feedRevision;
-    const query = cursor ? `?cursor=${enc(cursor)}` : `?paginate=1${last ? `&since=${enc(last)}` : ""}`;
+    const query = cursor ? `?cursor=${enc(cursor)}&snapshot=0` : `?paginate=1${last ? `&since=${enc(last)}` : ""}`;
     const res = await api<{ items: FeedItem[]; next_cursor?: string; plans?: Record<string, TaskPlan>; pending_plan_ids?: string[]; task_cards?: TaskCardMetadata[] | null; views?: Record<string, AssistantView>; view_actions?: Record<string, ViewAction>; view_blocks?: string[] }>(endpoint + query, { headers });
     if (scope !== conversationDeletionScope() || deletedConversationID(conversation)) return;
     if (!st.feeds[conversation]) set({ feeds: { ...st.feeds, [conversation]: [] } });
@@ -560,8 +560,8 @@ async function readFeedPages(conversation: string) {
     }
     received(items.filter((it) => (itemRevisions.get(feedKey(it)) ?? 0) <= readingAt), res.plans ? Object.fromEntries(Object.entries(res.plans).filter(([id]) => (planRevisions.get(id) ?? 0) <= readingAt)) : undefined);
     if (res.task_cards?.length) set({ taskCards: { ...st.taskCards, [conversation]: upsertTaskCards(st.taskCards[conversation] ?? [], res.task_cards) } });
-    // the cards' snapshot comes whole with every page: what an event missed comes back here
-    applySnapshot(conversation, res);
+    // Page 1 carries the full cards snapshot; continuation pages opt out via snapshot=0 while legacy hubs still merge cleanly.
+    if (res.views || res.view_actions || res.view_blocks) applySnapshot(conversation, res);
     if (typeof res.next_cursor === "string") {
       if (!res.next_cursor || res.next_cursor === cursor || !items.length) break;
       cursor = res.next_cursor;

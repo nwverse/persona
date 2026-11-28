@@ -1339,6 +1339,10 @@ func (s *Service) taskRoutes() {
 			apierr.Write(w, http.StatusBadRequest, errFeedCursor)
 			return
 		}
+		// Continuation pages may opt out of repeating the conversation-wide snapshot (views, view_actions,
+		// view_blocks, and main pending plans) that page 1 already delivered. Honored only with cursor so
+		// first-page reads and legacy clients without snapshot=0 stay unchanged.
+		skipSnapshot := query.Has("cursor") && query.Get("snapshot") == "0"
 		ext := r.Header.Get(RoleHeader) == roleExtension
 		if ext && s.feedHiddenFromExtension(r.Context(), r.PathValue("id")) { // feed_scope.go
 			apierr.Write(w, http.StatusNotFound, errNoSuchConversation)
@@ -1364,7 +1368,7 @@ func (s *Service) taskRoutes() {
 		var pendingIDs []string
 		// Main watches pending plans from every conversation of this manager. Extension
 		// tokens retain their existing conversation-only feed and visibility rules.
-		if !ext && r.PathValue("id") == s.settings(r.Context()).Main {
+		if !skipSnapshot && !ext && r.PathValue("id") == s.settings(r.Context()).Main {
 			pending, readErr := s.mainPendingPlans(r.Context())
 			if readErr != nil {
 				apierr.Write(w, http.StatusServiceUnavailable, readErr)
@@ -1392,21 +1396,6 @@ func (s *Service) taskRoutes() {
 		if items == nil {
 			items = []FeedItem{}
 		}
-		views, err := s.conversationViews(r.Context(), r.PathValue("id"))
-		if err != nil {
-			apierr.Write(w, http.StatusServiceUnavailable, err)
-			return
-		}
-		actions, err := s.conversationViewActions(r.Context(), r.PathValue("id"))
-		if err != nil {
-			apierr.Write(w, http.StatusServiceUnavailable, err)
-			return
-		}
-		blocks, err := s.conversationViewBlockKeys(r.Context(), r.PathValue("id"))
-		if err != nil {
-			apierr.Write(w, http.StatusServiceUnavailable, err)
-			return
-		}
 		cards, cardErr := s.taskCards(r.Context(), items, plans)
 		if cardErr != nil {
 			s.logf("feed: task card projection: %v", cardErr)
@@ -1414,7 +1403,27 @@ func (s *Service) taskRoutes() {
 		if shown != nil && cards != nil {
 			cards = slices.DeleteFunc(cards, func(c TaskCard) bool { return !shown(c) })
 		}
-		out := map[string]any{"items": items, "plans": plans, "task_cards": cards, "views": views, "view_actions": actions, "view_blocks": blocks}
+		out := map[string]any{"items": items, "plans": plans, "task_cards": cards}
+		if !skipSnapshot {
+			views, err := s.conversationViews(r.Context(), r.PathValue("id"))
+			if err != nil {
+				apierr.Write(w, http.StatusServiceUnavailable, err)
+				return
+			}
+			actions, err := s.conversationViewActions(r.Context(), r.PathValue("id"))
+			if err != nil {
+				apierr.Write(w, http.StatusServiceUnavailable, err)
+				return
+			}
+			blocks, err := s.conversationViewBlockKeys(r.Context(), r.PathValue("id"))
+			if err != nil {
+				apierr.Write(w, http.StatusServiceUnavailable, err)
+				return
+			}
+			out["views"] = views
+			out["view_actions"] = actions
+			out["view_blocks"] = blocks
+		}
 		if pendingIDs != nil {
 			out["pending_plan_ids"] = pendingIDs
 		}
