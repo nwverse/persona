@@ -113,8 +113,7 @@ import { useFoldSearch } from "./useFoldSearch";
 import { DeleteSessionDialog, preloadSessionDialogs, RenameDialog, RenameSpaceDialog, renameTitle, SessionInfoDialog } from "./SessionDialogs";
 import { PermissionPicker, usePlanMode } from "./PermissionPicker";
 import { permissionsCommand } from "../../lib/permissions-command";
-import { archiveCloseItems, closeItems } from "../AgentMenus";
-import { groupAgentMenu } from "../agent-menu-layout";
+import { agentMenuLayout, archiveCloseItems, closeItems } from "../AgentMenus";
 import { ChatSidebarButton } from "../ShellSwitch";
 import { appArchiveDeps, offerSessionDelete, restoreAgent, useArchived } from "../../lib/agent-archives";
 import { UltracodeLostNote } from "./Ultracode";
@@ -3646,7 +3645,10 @@ export const Header = memo(function Header({
       ]
     : tasksItem;
   const panelItems = chrome?.items ?? [];
-  const sessionItems = isAgentMenu ? groupAgentMenu(own) : own;
+  // a single Agent's menu is laid out by views/agent-menu-layout.ts, which comes with its first opening (#18057): the menu
+  // opens once it is in, never in the order before it. Grouped or not, it has items exactly when `own` has.
+  const menuLayout = agentMenuLayout.useModule(isAgentMenu && Boolean(menu.anchor));
+  const sessionItems = isAgentMenu && menuLayout ? menuLayout.groupAgentMenu(own) : own;
   const items = panelItems.length && sessionItems.length
     ? [...panelItems, { ...sessionItems[0], divider: true }, ...sessionItems.slice(1)]
     : [...panelItems, ...sessionItems];
@@ -3793,7 +3795,7 @@ export const Header = memo(function Header({
       {chrome?.page && <IconButton icon="chat" label={t("chat-chatview.open_agent_page")} onClick={openAgentPage} />}
       {chrome && <IconButton icon="x" label={t("sidepanel.close")} onClick={chrome.onClose} />}
       </div>
-      {menu.anchor && <Menu anchor={menu.anchor} onClose={menu.close} align={menuAlign} items={items} />}
+      {menu.anchor && (menuLayout || !isAgentMenu) && <Menu anchor={menu.anchor} onClose={menu.close} align={menuAlign} items={items} />}
       {tabs.anchor && (
         <Menu
           anchor={tabs.anchor}

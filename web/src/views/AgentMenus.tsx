@@ -14,7 +14,6 @@ import { unlinkAgentFromTodo } from "../lib/todos";
 import type { Session } from "../lib/types";
 import { nodeActions, sessionNode, type NodeActionDeps } from "../lib/node-actions";
 import { copyText, Menu, toast, type MenuItem } from "../ui/atoms";
-import { groupAgentMenu } from "./agent-menu-layout";
 import type { MenuAt } from "../ui/menu-model";
 import type { NodeMenuProps } from "./NodeMenu";
 import { preloadSessionDialogs } from "./chat/SessionDialogs";
@@ -22,6 +21,7 @@ import { t } from "../i18n";
 import { lazy, Suspense, useEffect, type ComponentType } from "react";
 import type { SpaceMenuProps } from "./SpaceMenu";
 import { lazyDialog } from "./LazyOverlay";
+import { onDemand } from "../lib/on-demand";
 
 export type NoticeTone = "ok" | "error" | "info";
 export interface ArchiveCloseActions {
@@ -53,6 +53,10 @@ export interface MarkSeenDialogProps {
   list: Session[] | null; release?: Session[]; onClose: () => void; onDone?: () => void;
   onMarkSeen?: (sessions: Session[]) => void | Promise<void>; onNotice?: (message: string, tone: NoticeTone) => void;
 }
+
+/** How a single Agent's menu is laid out (views/agent-menu-layout.ts): loaded when such a menu first opens, so it is
+ *  not on every first screen (#18057). The row's menu and the chat's ⋯ open once it is in. */
+export const agentMenuLayout = onDemand(() => import("./agent-menu-layout"));
 
 const isPromiseLike = (v: unknown): v is PromiseLike<unknown> => Boolean(v) && typeof (v as PromiseLike<unknown>).then === "function";
 const LazyMarkSeenDialog = lazyDialog((): Promise<ComponentType<MarkSeenDialogProps & { open: boolean }>> => import("./MarkSeenDialog").then((m) => m.MarkSeenDialogBody));
@@ -176,12 +180,14 @@ function AgentRowMenuView({ s, anchor, at, onClose, pinned, muted, features, onl
   const shouldPreload = preloadDialogs ?? (nodeItems === undefined && nodeDeps === undefined);
   // its Rename… and Delete… open dialogs from a chunk of their own: on its way while the pointer moves to them (#10382)
   useEffect(() => { if (shouldPreload) preloadSessionDialogs(); }, [shouldPreload]);
+  const single = nodeItems !== undefined || nodeDeps !== undefined;
+  const layout = agentMenuLayout.useModule(single);
   const before = agentRowMenuItems(s, { pinned, muted, features, ...o });
   const place = at ?? { anchor };
   const menuKey = `${s.machine_id}/${s.session_id}`;
-  if (nodeItems !== undefined || nodeDeps !== undefined) {
-    const own = nodeItems ?? nodeActions(sessionNode(s, online), nodeDeps!, { omit: ["node-copy-path", "node-rename"] });
-    const items = groupAgentMenu(before, own);
+  if (single) {
+    if (!layout) return null;
+    const items = layout.groupAgentMenu(before, nodeItems ?? nodeActions(sessionNode(s, online), nodeDeps!, { omit: ["node-copy-path", "node-rename"] }));
     return <Menu key={menuKey} anchor={place.anchor ?? null} point={place.point} onClose={onClose} align="right" width={224} headerAsWritten items={items} />;
   }
   return <NodeMenu key={menuKey} node={sessionNode(s, online)} at={place} onClose={onClose} before={before} omit={["node-copy-path", "node-rename"]} />;
