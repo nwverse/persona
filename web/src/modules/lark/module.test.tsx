@@ -89,9 +89,12 @@ describe("the lark module", () => {
     expect(pages).toContain(MESSAGES());
     expect(pages.indexOf(MESSAGES())).toBe(pages.indexOf(t("sidebar.nav_inbox")) + 1);
     expect(host.querySelector('a[href="/messages"]')).not.toBeNull();
-    // a hub that does not read Lark (features named, `lark` not among them) takes it away again
+    // Messages stays visible even on a hub that has no Lark extension (`lark` absent from features)
     setState({ features: ["starred_messages"], loaded: true });
     await sidebar();
+    expect(links()).toContain(MESSAGES());
+    act(() => setLarkHome(false));
+    await flush();
     expect(links()).not.toContain(MESSAGES());
     expect(chunk).not.toHaveBeenCalled();
     expect(catalog).not.toHaveBeenCalled();
@@ -112,12 +115,12 @@ describe("the lark module", () => {
     expect(page.loaded).toBe(1);
   });
 
-  it("draws its row in the Lark connector's section without the page's chunk", async () => {
+  it("draws its shortcut row in the Lark connector's section without the page's chunk", async () => {
     registerModule(counted());
     act(() => root.render(<SettingsRows place="connectors.lark" />));
     await vi.waitFor(async () => {
       await flush();
-      expect(host.textContent).toContain(t("lark-homeswitch.label"));
+      expect(host.textContent).toContain(t("lark-homeswitch.moved_label"));
     }, { timeout: 10_000 });
     expect(chunk).toHaveBeenCalledTimes(1);
     expect(page.loaded).toBe(0);

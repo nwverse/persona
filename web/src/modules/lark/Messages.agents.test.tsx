@@ -48,6 +48,7 @@ const load = async () => {
     ...(await import("./Messages")),
     ...(await import("./LarkHomeSwitch")),
     ...(await import("./mix")),
+    ...(await import("../../views/settings/MessagesSettings")),
     ...(await import("../../lib/agents")),
     store: await import("../../lib/store"),
     i18n: await import("../../i18n"),
@@ -223,10 +224,11 @@ describe("coding Agents on the Messages page (opt-in)", () => {
       pins: { spaces: [], sessions: [] },
     });
 
-    await act(async () => root.render(<m.LarkHomeSwitch />));
-    expect(host.textContent).toContain(m.i18n.t("lark-homeswitch.mix_label"));
-    expect(host.textContent).toContain(m.i18n.t("lark-homeswitch.coding_mix_label"));
-    const codingSwitch = host.querySelector<HTMLButtonElement>(`button[aria-label="${m.i18n.t("lark-homeswitch.coding_mix_label")}"]`)!;
+    await act(async () => root.render(<m.MessagesSettings />));
+    await flush();
+    expect(host.textContent).toContain(m.i18n.t("settings-messages.mix_label"));
+    expect(host.textContent).toContain(m.i18n.t("settings-messages.coding_mix_label"));
+    const codingSwitch = host.querySelector<HTMLButtonElement>(`button[aria-label="${m.i18n.t("settings-messages.coding_mix_label")}"]`)!;
     expect(codingSwitch.getAttribute("aria-checked")).toBe("false");
 
     await act(async () => root.render(<m.Messages onToggleSidebar={() => {}} />));

@@ -8,8 +8,8 @@ Build on Persona's native Inbox, hub authentication, chat page, outbox and live 
 
 ## Entry point
 
-Reuse **Settings → Connectors → Lark**, and while the account is connected add a **Show Messages on Home** switch, off by default.
-When on, the top of the iPhone home screen shows **Assistant / Agents / Messages**; when off, it goes back to the original two pages. The setting is stored on the device and survives restarts.
+**Settings → Messages** (independent of any single connector) holds **Show Messages on Home / in sidebar** (off by default), individual switches for every discovered `contributes.messaging` source, **Show AI assistants in Messages** (on by default), and **Show coding Agents in Messages** (off by default). Legacy **Settings → Connectors → Lark** keeps a shortcut link to **Settings → Messages** and migrates previously saved browser/device keys (`lark.homeMessages`, `lark.messagesAgents`, `lark.messagesCodingAgents` on web; `integrations.lark.*` on Apple) to the vendor-neutral `messages.*` keys.
+When on, the top of the iPhone home screen shows **Assistant / Agents / Messages** (even when no Lark extension is installed); when off, it goes back to the original two pages. The setting is stored on the device and survives restarts.
 The regular-width iPad gets a matching **Messages** tab; it shares the hub's Lark account, so no second sign-in is needed.
 On the retired native Mac, the same switch added a **Messages** section above the Inbox in the sidebar: chat list on the left, chat on the right (#3162, [mac.md](../archive/apple/mac.md), "Main window").
 

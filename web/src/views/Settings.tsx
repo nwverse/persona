@@ -172,8 +172,9 @@ const Integrations = lazyPage(() => import("./settings/Integrations").then((m) =
 const SourcesUI = lazyPage(() => import("./subscriptions/SourcesUI").then((m) => m.SourcesUI));
 // Labs and the shared configuration form load on first use.
 const LabsSettings = lazyPage(() => import("./settings/Labs").then((m) => m.LabsSettings));
+const MessagesSettings = lazyPage(() => import("./settings/MessagesSettings").then((m) => m.MessagesSettings));
 const ModuleFeaturesForm = lazyPage(() => import("./settings/configuration/ConfigurationForm").then((m) => m.ConfigurationForm));
-const TAB_PAGES: Partial<Record<Tab, { preload: () => Promise<unknown> }>> = { extensions: Extensions, connectors: Connectors, integrations: Integrations, sources: SourcesUI };
+const TAB_PAGES: Partial<Record<Tab, { preload: () => Promise<unknown> }>> = { extensions: Extensions, connectors: Connectors, integrations: Integrations, sources: SourcesUI, messaging: MessagesSettings };
 // a failed load is not kept (lazyPage): opening the page asks again, and PageBoundary shows the failure then
 const preloadTab = (k: Tab) => void TAB_PAGES[k]?.preload().catch(() => {});
 
@@ -556,6 +557,7 @@ export function Settings({ onToggleSidebar }: { onToggleSidebar: () => void }) {
               style={{ animation: `fade-up 320ms ${EASE} both` }}
             >
               {tab === "general" && <General onModel={() => pick("models", "translate", "model-config")} />}
+              {tab === "messaging" && <Suspense fallback={<Loading />}><MessagesSettings /></Suspense>}
               {tab === "advanced" && <Advanced onPick={pick} />}
               {advancedChild && !phone && (
                 <Button tone="quiet" icon="chevronLeft" aria-label={backLabel} onClick={goBack} className="-ml-2 mb-3">{TAB_INFO.advanced.label}</Button>

@@ -1,19 +1,11 @@
-// The lark module's descriptor (#13404, web half; part of #13434 and #13430; docs/web/web.md "Modules",
-// docs/extensions/lark-migration.md "Entry point"): the Messages page (every Feishu chat in one list, `/messages`), its
-// sidebar entry right after Inbox, and the "Show messages on home" row in Settings › Connectors › Lark. Its code and its
-// strings (lark-*.json) load when the page or that row first draws; the page's own code when the page opens.
-//
-// Its hub flag is `module.lark` (the hub flag rule, core/module-host.ts): off only on a hub that publishes module flags
-// without it, so an older hub keeps it on as before. Settings › Labs › Features turns it off in a browser. Off: no
-// entry, no row, `/messages` is an unknown address, and neither its chunk nor its strings are requested. The Inbox's
-// Feishu chat view (views/inbox/LarkThread.tsx) is core and stays.
-//
-// The entry shows, as before, only while this browser turned the switch on and the hub reads Feishu (feature `lark`).
+// The Messages module descriptor: routes `/messages`, registers its sidebar entry right after Inbox,
+// and keeps a shortcut row in Settings › Connectors › Lark pointing to the independent Settings › Messages page.
+// Its sidebar visibility is controlled solely by the browser's Settings › Messages switch (`messages.home`),
+// without requiring any specific connector extension to be installed or connected.
 import { byLanguage, t, type CatalogModule } from "../../i18n";
 import { moduleFeature } from "../../core/module-flags";
 import type { ModuleDescriptor } from "../../core/module-host";
-import { larkOn, subscribe } from "../../lib/store";
-import { getLarkHome, larkHomeShown } from "./home";
+import { getMessagesHome, messagesHomeShown } from "../../lib/messages-home";
 
 export const lark: ModuleDescriptor = {
   id: "lark",
@@ -24,15 +16,8 @@ export const lark: ModuleDescriptor = {
   navItems: [{
     key: "messages", path: "/messages", icon: "chat", label: () => t("sidebar.nav_messages"), color: "green", after: "inbox",
     shown: {
-      get: () => getLarkHome() && larkOn(),
-      subscribe: (l) => {
-        const offHome = larkHomeShown.subscribe(l);
-        const offStore = subscribe(l);
-        return () => {
-          offHome();
-          offStore();
-        };
-      },
+      get: () => getMessagesHome(),
+      subscribe: (l) => messagesHomeShown.subscribe(l),
     },
   }],
   settingsRows: ["connectors.lark"],

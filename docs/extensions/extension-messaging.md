@@ -52,13 +52,37 @@ assistant tools and knowledge-base archiving stay with connectors / `assistant`.
 | `links` | Links to these hosts tapped in the App are handed to this source: `opens` is `document` (document reader, needs `documents`), `post` (post, needs `posts`) or `ui:<id>` (a full-page UI of the same extension, with the link in `context.item.url`); `paths?` can further restrict by path prefix. **The first match in list order wins** (put specific ones first). `document` and `post` hand the whole link to the extension: `GET documents?url=<link>`, `GET posts/<escaped link>` (see "10") |
 
 Requirements: `runtime.http` (endpoints go to the extension's HTTP side, as with `api`), and `activation_events` includes `on_startup` (needed for live push).
-One extension can contribute several sources (for example, a work account and a personal account on two separate systems); the v1 App shows only the first enabled source; a multi-source entry comes later.
+One extension can contribute several sources, and multiple extensions can each contribute messaging sources; the Messages tab discovers every enabled source from `GET /api/v1/messaging`, lets users toggle each source individually in **Settings › Messages**, and interleaves their conversations alongside personal AI assistants and optional coding Agents.
 
-## 3. Capabilities (`capabilities`)
+## 3. Capabilities (`capabilities`) and Minimal Profile
+
+Any third-party messaging, direct-message, or community-chat extension can plug into Persona's **Messages** tab without implementing heavy features. Only three read routes are required for the **Minimal Profile**:
+
+- `GET /api/v1/messaging/{source}/status`
+- `GET /api/v1/messaging/{source}/conversations`
+- `GET /api/v1/messaging/{source}/conversations/{id}/messages`
+
+Every other route is capability-gated: clients do not call optional endpoints or render unsupported controls when the matching capability is absent.
+
+```json
+"contributes": {
+  "messaging": [{
+    "id": "community_dm",
+    "name": "Community DM",
+    "icon": "chat",
+    "capabilities": ["read_only"]
+  }]
+}
+```
+
+For Go extensions, `sdk/go/ext` provides `ext.MessagingProvider` (the three minimal methods) plus optional interfaces (`ext.MessagingSender`, `ext.MessagingReadReporter`, `ext.MessagingPinnedProvider`, `ext.MessagingAccountsProvider`, `ext.MessagingIdentityProvider`, `ext.MessagingMediaProvider`), `ext.MessagingCapabilities`, `ext.MessagingHandler`, and `ext.MountMessaging`. Unimplemented optional routes return HTTP `501` with `{"code": "unsupported"}`.
 
 | Capability | Enables |
 | --- | --- |
-| `accounts` | Several accounts under one source: `GET accounts`, every endpoint takes `account`, account switcher at the top of the list |
+| `send` | Sending text messages: `POST conversations/{id}/messages`. For backward compatibility, existing v1 sources that omit `send` and `read_only` but declare legacy write capabilities (`mentions`, `attachments`, `attachment_replies`, `reactions`, `chat_pins`) or `composer_modes` continue to allow sending; minimal sources that omit `send` are rendered read-only. |
+| `read` | Reporting read position: `POST conversations/{id}/read`. Minimal sources without `read` never receive read-report POSTs. |
+| `read_only` | Explicitly marks the source as read-only: clients hide the composer and show a read-only notice even if other capabilities are listed. |
+| `accounts` | Several accounts under one source: `GET accounts`, `GET me`, every endpoint takes `account`, account switcher at the top of the list |
 | `pinned` | Pinned conversations: `GET pinned`, pinned bar at the top of the list |
 | `mentions` | @-mentions in the composer: `GET conversations/{id}/members` |
 | `attachments` | Sending images and files |
@@ -250,10 +274,10 @@ The App draws it natively, with tapping comments and commenting on selected text
 
 ## 11. Entry points in the App
 
-- When `GET /api/v1/messaging` has a source (and the user has not turned it off in settings), the tab bar / shell gets one more entry, with the source's name and icon; with no source there is none. The old **Show Messages on Home** switch migrates to "Show <source name>".
-- Under **Settings › Connectors**, the row of the connector matching the source leads to `settings_ui` (a declarative page) and the account list.
+- **Independent Messages settings**: **Settings › Messages** (device/browser-local, independent of any single connector) controls **Show Messages on Home / in sidebar** (off by default), individual on/off switches for every source discovered from `GET /api/v1/messaging` (on by default), **Show AI assistants in Messages** (on by default), and **Show coding Agents in Messages** (off by default). Turning on **Messages** works even when no connector extension is installed: enabled messaging sources, personal AI assistants, and coding Agents are interleaved by recent activity, and an empty state links back to **Settings › Messages** when nothing is active.
+- Under **Settings › Connectors**, a connector matching a source leads to `settings_ui` (a declarative page) and any account list; the Messages home switches live in **Settings › Messages**.
 - Tapped links listed in `links` are handed to the source (document reader, post, or the extension's full-page UI).
-- The App no longer contains any source's name, error codes, event types or paths; cache, drafts and outbox are split into directories by `source`.
+- Generic multi-source views route each conversation by `source.id` (e.g. `/messages/source/<source>/<id>` on web, `LarkConversation.sourceID` on Apple), gate actions by `capabilities`, and isolate caches, drafts, and outbox entries by `source`.
 
 ## 12. Versions and compatibility
 

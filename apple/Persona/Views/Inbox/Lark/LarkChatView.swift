@@ -171,13 +171,25 @@ struct LarkChatView: View {
 
     private var chatAPI: APIClient? {
         guard let chatLink, model.link(chatLink.group) === chatLink else { return nil }
-        return Self.client(model.api(chatLink.group), manager: manager, account: conversation.account)
+        return Self.client(model.api(chatLink.group), manager: manager, account: conversation.account, source: conversation.sourceID)
     }
 
-    /// The chat's client from its group's: every request the page makes, the summary's too, names the chat's manager and
-    /// account. With no manager it names none, whichever manager the Persona page shows.
-    static func client(_ api: APIClient?, manager: String?, account: Int?) -> APIClient? {
-        api?.manager(manager).lark(account)
+    /// Capabilities of the active `contributes.messaging` source (nil for legacy `/api/v1/lark`).
+    private var sourceCapabilities: MessagingCapabilities? {
+        chatAPI?.messagingCapabilities
+    }
+
+    private var isReadOnlySource: Bool { sourceCapabilities?.isReadOnly == true }
+    private var supportsPins: Bool { sourceCapabilities?.hasChatPins != false }
+    private var supportsReactions: Bool { sourceCapabilities?.hasReactions != false }
+    private var supportsAttachments: Bool { sourceCapabilities?.hasAttachments != false }
+    private var supportsMentions: Bool { sourceCapabilities?.hasMentions != false }
+    private var supportsReadReceipts: Bool { sourceCapabilities?.hasReadReceipts != false }
+
+    /// The chat's client from its group's: every request the page makes, the summary's too, names the chat's manager,
+    /// account, and explicit messaging source when present.
+    static func client(_ api: APIClient?, manager: String?, account: Int?, source: String? = nil) -> APIClient? {
+        api?.manager(manager).lark(account).messaging(source)
     }
 
     /// What the chat's messages may show (recalls, edit history): the default's from the hub link, a named manager's
@@ -196,10 +208,10 @@ struct LarkChatView: View {
     /// out: through it the closure would hold this page, whose state holds the closure. A function of its own, not in
     /// `.task`: a closure in `body`'s modifier chain is type-checked with the whole chain (Xcode 26.0, docs/lessons/ios.md).
     private func bindTopicReplies() {
-        let link = chatLink ?? model.hub, app = model, account = conversation.account, manager = self.manager
+        let link = chatLink ?? model.hub, app = model, account = conversation.account, manager = self.manager, source = conversation.sourceID
         topicReplies.fetch = { id, limit in
             guard let link, app.link(link.group) === link,
-                  let api = Self.client(app.api(link.group), manager: manager, account: account) else { throw CancellationError() }
+                  let api = Self.client(app.api(link.group), manager: manager, account: account, source: source) else { throw CancellationError() }
             return try await api.larkThread(id, limit: limit).messages
         }
     }
@@ -232,12 +244,21 @@ struct LarkChatView: View {
     private var openingAnchor: UnitPoint { Self.debugTop || opensAtMessage ? .top : .bottom }
     private static func opensAtMessage(_ c: LarkConversation) -> Bool { c.focus != nil || (c.isTopic != true && c.unread > 0) }
 
+    private var subtitleText: String {
+        let sourceTitle: String = if let name = conversation.sourceName, !name.isEmpty {
+            name
+        } else {
+            isTopic ? String(localized: "Lark Topic Group") : String(localized: "Lark [Inbox Event Views 7e4419]")
+        }
+        return [sourceTitle, conversation.accountName].compactMap { $0 }.joined(separator: " · ")
+    }
+
     var body: some View {
         chatContent
         .background(pageBackground)
         .themedPage()
         .navigationTitle(conversation.name)
-        .navigationSubtitleWhenSupported([isTopic ? String(localized: "Lark Topic Group") : String(localized: "Lark [Inbox Event Views 7e4419]"), conversation.accountName].compactMap { $0 }.joined(separator: " · "))
+        .navigationSubtitleWhenSupported(subtitleText)
         .navigationBarTitleDisplayMode(.inline)
         // Keep the bar's material during push/pop instead of resolving its scroll-edge state after arrival.
         .toolbarBackground(.bar, for: .navigationBar)
@@ -247,17 +268,21 @@ struct LarkChatView: View {
             if shell != nil {
                 ToolbarItem(placement: .topBarTrailing) {
                     Menu {
-                        Button(action: openPins) { Label("Pinned Messages", systemImage: Theme.Icon.pin) }
-                            .accessibilityIdentifier("lark.pins.open")
+                        if supportsPins {
+                            Button(action: openPins) { Label("Pinned Messages", systemImage: Theme.Icon.pin) }
+                                .accessibilityIdentifier("lark.pins.open")
+                        }
                         Button { Task { await askPersona() } } label: { Label("Summarize with Persona", systemImage: Theme.Icon.ai) }
                     } label: { ThemedIcon(Theme.Icon.moreMenu) }
                         .accessibilityLabel("More")
                         .accessibilityIdentifier("lark.chat.more")
                 }
             } else {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button(action: openPins) { Label("Pinned Messages", systemImage: Theme.Icon.pin) }
-                        .accessibilityIdentifier("lark.pins.open")
+                if supportsPins {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button(action: openPins) { Label("Pinned Messages", systemImage: Theme.Icon.pin) }
+                            .accessibilityIdentifier("lark.pins.open")
+                    }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button { Task { await askPersona() } } label: { Label("Summarize with Persona", systemImage: Theme.Icon.ai) }
@@ -290,7 +315,7 @@ struct LarkChatView: View {
             if attachments.isEmpty { attachments = await LarkAttachmentFixture.load(config: chatAPI?.config) }
             if let quote = LarkAttachmentFixture.quote(config: chatAPI?.config, in: pager.messages) { replyTo = quote }
             #endif
-            if let api = chatAPI, (try? await outbox.checkAccount(using: api)) != nil {
+            if !isReadOnlySource, let api = chatAPI, (try? await outbox.checkAccount(using: api)) != nil {
                 try? await outbox.settle(pager.messages)
                 await outbox.verifyAcknowledged(using: api, feed: conversation.id)
             }
@@ -394,7 +419,7 @@ struct LarkChatView: View {
                                            },
                                            localAttachment: row.outgoing?.attachment,
                                            readState: row.outgoing == nil ? receiptStates[m.id] : nil)
-                                .environment(\.larkReact, row.outgoing == nil ? reactHere : nil) // not in Feishu yet: nothing to react to
+                                .environment(\.larkReact, row.outgoing == nil && supportsReactions ? reactHere : nil) // not in source yet or unsupported: nothing to react to
                                 .background { if historyAnchor == m.id { historyAnchorReport(m.id) } }
                                 .padding(.top, LarkChatLayout.gap(grouped: grouped))
                         }
@@ -466,13 +491,13 @@ struct LarkChatView: View {
         .environment(\.larkOpenFile, { url, name in fileRequest = (url, name) })
         .environment(\.larkRefresh, { Task { await refreshLatest() } })
         .environment(\.larkOpenProfile, { person = $0 })
-        .environment(\.larkReact, reactHere)
+        .environment(\.larkReact, supportsReactions ? reactHere : nil)
         .environment(\.larkJump, { id in jump(to: id) })
-        .environment(\.larkReply, LarkReplyHandler(inTopicGroup: isTopic) { m in
+        .environment(\.larkReply, isReadOnlySource ? nil : LarkReplyHandler(inTopicGroup: isTopic) { m in
             replyTo = LarkReply.quote(m)
             composerFocused = true
         })
-        .environment(\.larkAddPin, outbox.identity != nil && !changingPin && !pinNeedsRecheck ? { addingPin = $0 } : nil)
+        .environment(\.larkAddPin, supportsPins && outbox.identity != nil && !changingPin && !pinNeedsRecheck ? { addingPin = $0 } : nil)
         .modifier(LarkPinPresentation(pins: pinsModel, show: $showPins, target: $pinTarget, thread: $pinThread,
             adding: $addingPin, conversation: conversation, display: display?.policy ?? .hidden, api: chatAPI,
             finish: finishPinNavigation, add: addPin))
@@ -505,30 +530,49 @@ struct LarkChatView: View {
             if let id = debugPost { LarkMomentsPostView(postID: id, manager: manager) }
         }
         .safeAreaInset(edge: .bottom) {
-            VStack(spacing: Theme.Space.s) {
-                if legacyDraft != nil {
-                    HStack(spacing: Theme.Space.s) {
-                        Text("Found an older draft").font(Theme.Font.label).foregroundStyle(.secondary)
-                        Button("Unhide [Lark Chat View e0534b]") { confirmLegacyDraft = true }.lineLimit(1)
-                    }
-                    .padding(.horizontal, Theme.Space.m).padding(.vertical, Theme.Space.s)
-                    .frame(maxWidth: .infinity).background(barBackground)
+            if isReadOnlySource {
+                HStack(spacing: Theme.Space.s) {
+                    Image(systemName: Theme.Icon.locked)
+                        .font(Theme.Font.caption)
+                        .foregroundStyle(.secondary)
+                    Text(String(localized: "messages.chat.readOnlyNotice",
+                                defaultValue: "This messaging source is read-only. You can browse conversations and history here.",
+                                comment: "Footer notice in a conversation from a read-only messaging source"))
+                        .font(Theme.Font.label)
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 0)
                 }
-                if let problem = accountProblem ?? outbox.preparationProblem {
-                    HStack(spacing: Theme.Space.s) {
-                        Text(problem).font(Theme.Font.label).foregroundStyle(.secondary)
-                        if outbox.canRecover {
-                            Button("Restore Input") { confirmDraftRecovery = true }.lineLimit(1)
-                        } else {
-                            Button("Retry [Components b8784c]") { Task { await restoreDraft() } }.lineLimit(1)
+                .padding(.horizontal, Theme.Space.page)
+                .padding(.vertical, Theme.Space.m)
+                .frame(maxWidth: .infinity)
+                .background(barBackground.ignoresSafeArea(edges: .bottom))
+                .accessibilityIdentifier("messages-readonly-notice")
+            } else {
+                VStack(spacing: Theme.Space.s) {
+                    if legacyDraft != nil {
+                        HStack(spacing: Theme.Space.s) {
+                            Text("Found an older draft").font(Theme.Font.label).foregroundStyle(.secondary)
+                            Button("Unhide [Lark Chat View e0534b]") { confirmLegacyDraft = true }.lineLimit(1)
                         }
+                        .padding(.horizontal, Theme.Space.m).padding(.vertical, Theme.Space.s)
+                        .frame(maxWidth: .infinity).background(barBackground)
                     }
-                    .padding(.horizontal, Theme.Space.m)
-                    .padding(.vertical, Theme.Space.s)
-                    .frame(maxWidth: .infinity)
-                    .background(barBackground)
+                    if let problem = accountProblem ?? outbox.preparationProblem {
+                        HStack(spacing: Theme.Space.s) {
+                            Text(problem).font(Theme.Font.label).foregroundStyle(.secondary)
+                            if outbox.canRecover {
+                                Button("Restore Input") { confirmDraftRecovery = true }.lineLimit(1)
+                            } else {
+                                Button("Retry [Components b8784c]") { Task { await restoreDraft() } }.lineLimit(1)
+                            }
+                        }
+                        .padding(.horizontal, Theme.Space.m)
+                        .padding(.vertical, Theme.Space.s)
+                        .frame(maxWidth: .infinity)
+                        .background(barBackground)
+                    }
+                    composer
                 }
-                composer
             }
         }
         .accessibleConfirmationDialog("Start Over?", isPresented: $confirmDraftRecovery, titleVisibility: .visible, hasCancel: true) {
@@ -616,9 +660,9 @@ struct LarkChatView: View {
             LarkComposer(placeholder: isTopic ? String(localized: "Post a topic") : String(localized: "Replying to \(conversation.name)"), text: $text, focused: $composerFocused,
                          replyTo: replyTo, cancelReply: { replyTo = nil },
                          attachmentPicker: { pickAttachment(photo: $0) },
-                         canAddAttachments: encryptionDraft == nil && attachments.count < LarkAttachment.selectionLimit,
+                         canAddAttachments: supportsAttachments && encryptionDraft == nil && attachments.count < LarkAttachment.selectionLimit,
                          hasAttachments: !attachments.isEmpty, preparingAttachment: preparingAttachment,
-                          mentionFeed: encryptionDraft == nil && conversation.isGroup ? conversation.id : nil,
+                          mentionFeed: supportsMentions && encryptionDraft == nil && conversation.isGroup ? conversation.id : nil,
                           me: pager.messages.last(where: \.isMine)?.senderID, mentions: $mentions, send: send)
                 .disabled(!messageComposer && encryptionDraft != nil)
         }
@@ -715,6 +759,8 @@ struct LarkChatView: View {
         case .empty:
             if isTopic {
                 EmptyStateView(symbol: Theme.Icon.feishuChats, title: String(localized: "No topics yet"), message: String(localized: "Post the first topic below."))
+            } else if isReadOnlySource {
+                EmptyStateView(symbol: Theme.Icon.feishuChats, title: String(localized: "No messages yet"), message: String(localized: "messages.chat.readOnlyEmpty", defaultValue: "Messages from this source will show up here.", comment: "Empty state detail in a read-only messaging conversation"))
             } else {
                 EmptyStateView(symbol: Theme.Icon.feishuChats, title: String(localized: "No messages yet"), message: String(localized: "The first message you send will show up here."))
             }
@@ -903,16 +949,18 @@ struct LarkChatView: View {
     }
 
     private func requestHistory(retry: Bool = false, why: String = "retry") {
+        let resolvedAccount = outbox.identity?.account ?? (isReadOnlySource ? (conversation.sourceID ?? "") : nil)
         guard historyVisible, scenePhase == .active, landed, pager.hasOlder,
               retry || ((historyHold.nearTop ?? nearHistory) && !isTopic && !historyHold.settling), !outbox.invalidated,
-              let account = outbox.identity?.account, let link = chatLink, let api = chatAPI,
+              let account = resolvedAccount, let link = chatLink, let api = chatAPI,
               let request = history.begin(cursor: pager.olderRequest, retry: retry) else { return }
         Self.historyLog.notice("older page before \(request.cursor, privacy: .public) on \(why, privacy: .public): \(historyHold.describe, privacy: .public)")
+        let readOnly = isReadOnlySource
         historyTask = Task {
             do {
                 let page = try await api.larkOlderMessages(conversation.id, before: request.cursor, account: account, topic: isTopic)
                 guard !Task.isCancelled, historyVisible, model.link(link.group) === link,
-                      outbox.identity?.account == account, !outbox.invalidated else { return }
+                      (readOnly || outbox.identity?.account == account), !outbox.invalidated else { return }
                 // Rows added above keep the visible ones where they are (LarkHistoryHold); a topic group's
                 // list keeps its own anchor, as before.
                 if !isTopic { await holdHistoryAnchor() }
@@ -1080,7 +1128,7 @@ struct LarkChatView: View {
     /// One request at a time, no sooner than LarkReadReceipts.minGap after the last; rows that come on screen
     /// together go in one request.
     private func askReceipts() {
-        guard book.receiptTask == nil, let wait = book.receipts.wait(now: .now), let api = chatAPI else { return }
+        guard supportsReadReceipts, book.receiptTask == nil, let wait = book.receipts.wait(now: .now), let api = chatAPI else { return }
         let feed = conversation.id
         let book = book
         book.receiptTask = Task {
@@ -1110,6 +1158,11 @@ struct LarkChatView: View {
     }
 
     private func restoreDraft() async {
+        if isReadOnlySource {
+            draftLoaded = true
+            accountProblem = nil
+            return
+        }
         guard let link = chatLink, let api = chatAPI else { return }
         await LarkChatOutbox.waitForCleanup()
         guard model.link(link.group) === link else { return }

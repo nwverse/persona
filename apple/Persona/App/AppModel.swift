@@ -3649,9 +3649,10 @@ final class AppModel {
             guard link(group)?.api.messagingSource == nil else { break }
             larkChanged(feedIDs, settingsChanged: settingsChanged, account: account, isHub: isHub, group: group)
         case .messaging(let source, let conversations, let settingsChanged, let account):
-            // An account the Feishu screens cannot name (their accounts are numbers) is no account of theirs, and not the
-            // hub's own either.
-            guard link(group)?.api.messagingSource == source, account.map({ Int($0) != nil }) ?? true else { break }
+            // Accept realtime changes from any registered `contributes.messaging` source on this hub.
+            let knownSources = link(group)?.messagingSources ?? []
+            let matchesSource = link(group)?.api.messagingSource == source || knownSources.contains { $0.id == source }
+            guard matchesSource else { break }
             larkChanged(conversations, settingsChanged: settingsChanged, account: account.flatMap { Int($0) }, isHub: isHub, group: group)
         case .agents(let ids):
             if isHub { PersonalAgentSync.shared.received(ids) }
