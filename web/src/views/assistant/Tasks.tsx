@@ -317,8 +317,8 @@ export function PlanCard({ plan }: { plan: TaskPlan }) {
   const editedPlan = { ...plan, tasks: plan.tasks.map((task, i) => workspaceChoice[i] === undefined ? task : { ...task, workspace: workspaceChoice[i], workspace_resolved: undefined }) };
   const scope = rememberScope(rememberTasks(editedPlan), machines);
   const rememberStart = remember && scope !== "";
-  // offered where "Start these directly" is: a plan of only read-only tasks starts without asking anyway
-  const schedule = scope ? planSchedule(plan) : null;
+  // A hard start gate withdraws only tasks.trust; the scheduled task's independent grant still covers every writable task.
+  const schedule = rememberScope(editedPlan.tasks, machines) ? planSchedule(plan) : null;
   const grant = Boolean(schedule) && scheduleGrant;
   const startEdits = () => {
     const edits = planUltracodeToSend(plan, ultracode, ultracodeBlockedNow) ?? plan.tasks.map(() => ({}));

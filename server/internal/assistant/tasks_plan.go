@@ -120,6 +120,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		t.WorkspaceResolved, t.ReservedTodoID, t.WorkspaceInferred = nil, "", false
 		t.OwnerStarted = false // the hub's: only the owner's Start on the card sets it (startPlan)
 		t.MemoryTopic = nil    // the hub's: the plan's own confirmation decision sets it (below)
+		t.ConfirmOutbound = nil
 		t.RequestGate, t.Queue = "", nil
 		t.CloseTabOnAccept, t.TerminalTarget, t.TerminalCleanup = false, taskTerminalTarget{}, ""
 		t.TerminalAuthorized = false
@@ -475,6 +476,12 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 			for i := range a.Tasks {
 				a.Tasks[i].MemoryTopic = slices.Clone(u.Categories)
 			}
+		}
+		// Keep the exact outbound wait, including u.Known=false with no categories. Reads must not invoke the model again
+		// just to decide whether the card's trust offer could remove this gate.
+		confirmOutbound := policy.ConfirmOutbound
+		for i := range a.Tasks {
+			a.Tasks[i].ConfirmOutbound = &confirmOutbound
 		}
 	}
 	var round Task

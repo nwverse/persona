@@ -114,11 +114,20 @@ func (s *Service) planStartPresentation(ctx context.Context, p *TaskPlan) *assis
 		return nil
 	}
 	orchestrates := s.isLeader(ctx, p.Conversation) || (s.isMain(ctx, p.Conversation) && !s.mainPlansWait)
+	outbound := s.trackPolicy(ctx, p.Space).ConfirmOutbound || slices.ContainsFunc(p.Tasks, func(task PlanTask) bool {
+		return len(task.MemoryTopic) > 0
+	})
+	legacy := false
+	for _, task := range p.Tasks {
+		if task.ConfirmOutbound == nil {
+			legacy = true
+		} else if *task.ConfirmOutbound {
+			outbound = true
+		}
+	}
 	reason := assistantwire.PlanStartReasonStartAuthorization
 	switch {
-	case s.trackPolicy(ctx, p.Space).ConfirmOutbound || slices.ContainsFunc(p.Tasks, func(task PlanTask) bool {
-		return len(task.MemoryTopic) > 0
-	}):
+	case outbound:
 		reason = assistantwire.PlanStartReasonOutboundConfirmation
 	case planOwnerStep(p.Tasks) != "":
 		reason = assistantwire.PlanStartReasonOwnerStep
@@ -126,6 +135,10 @@ func (s *Service) planStartPresentation(ctx context.Context, p *TaskPlan) *assis
 		reason = assistantwire.PlanStartReasonRequestGate
 	case slices.ContainsFunc(p.Tasks, func(task PlanTask) bool { return task.continuationNeedsOwner(orchestrates) }):
 		reason = assistantwire.PlanStartReasonContinuation
+	case legacy:
+		// An old plan without the decision cannot be classified without calling the tagging model on every read. Keep its
+		// previous client behavior rather than claiming a known gate or a useful trust offer.
+		return nil
 	}
 	start := &assistantwire.PlanStartView{Reason: reason}
 	if reason != assistantwire.PlanStartReasonStartAuthorization {

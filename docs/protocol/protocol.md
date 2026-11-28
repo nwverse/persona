@@ -5975,8 +5975,11 @@ in plan order (a task without `todo_id` did not start and has no link); no extra
 // start is PlanStartView from schema/wire/plan-start.schema.json. reason is outbound_confirmation, owner_step, request_gate,
 // continuation or start_authorization. remember contains zero-based writable task indexes not covered by tasks.trust and is
 // present only for start_authorization; empty or omitted means no trust offer. Other or unknown reasons offer no remembered rule.
-// The field is computed on every open-plan read/event and never stored. Settled plans omit it. Its absence on an open plan means
-// an older hub, so a new client keeps the legacy behavior; older clients ignore the additive field.
+// The field is computed on every open-plan direct read, paginated or ordinary feed read and live event, and is never stored.
+// Settled plans omit it. Each task's optional confirm_outbound boolean is the hub-owned exit-policy decision recorded when the
+// plan is made; it preserves an outbound wait even when unknown information use has no memory_topic. Its absence marks a legacy
+// plan whose decision cannot be reconstructed without another model call. Such a legacy plan, like one from an older hub, omits
+// an otherwise ambiguous start field and a new client keeps the legacy behavior; older clients ignore both additive fields.
 
 // RuleSuggestion (#4929, unified-entry.md "A rule after the same answer three times"): the line a card carries once the owner gave
 // the same answer to its kind of card for the same scope 3 times within 14 days. Optional on TaskPlan (`suggestion`), on a to-do's

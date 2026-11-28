@@ -29,6 +29,15 @@ final class PlanStartUITests: XCTestCase {
         return false
     }
 
+    @MainActor private func revealBelow(_ element: XCUIElement) -> Bool {
+        for _ in 0..<6 where !element.isHittable {
+            let from = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.75))
+            let to = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.55))
+            from.press(forDuration: 0.1, thenDragTo: to)
+        }
+        return element.isHittable
+    }
+
     @MainActor private func shot(_ name: String) {
         let screenshot = app.screenshot()
         let attachment = XCTAttachment(screenshot: screenshot)
@@ -62,32 +71,42 @@ final class PlanStartUITests: XCTestCase {
                 app.launchArguments += ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
             }
             app.launchPinned()
+            HomeScreen.dismissIconNote()
             let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
             let allow = springboard.buttons.matching(NSPredicate(format: "label IN %@", ["Allow", "允许"])).firstMatch
             if allow.waitForExistence(timeout: 3) { allow.tap() }
 
             let title = app.descendants(matching: .any)["处理 PR #42 的 review 意见"]
-            XCTAssertTrue(title.waitForExistence(timeout: 60), "the open plan never rendered")
+            for _ in 0..<12 where !title.isHittable { app.swipeDown() } // large text can leave the plan outside the lazy list
+            XCTAssertTrue(title.waitForExistence(timeout: 10), "the open plan never rendered")
+            XCTAssertTrue(title.isHittable, "the open plan never entered the viewport")
+            HomeScreen.dismissIconNote()
             let trust = app.buttons["这些目录及子目录以后直接开"]
             let startButton = app.buttons.matching(NSPredicate(format: "label == %@", "开始")).firstMatch
             XCTAssertTrue(startButton.waitForExistence(timeout: 20), "withholding trust must not withhold Start")
             if offered {
                 XCTAssertTrue(trust.waitForExistence(timeout: 10), "the server's uncovered task index was not offered")
+                XCTAssertTrue(revealBelow(trust), "the offered trust control never entered the viewport")
             } else {
                 XCTAssertFalse(trust.waitForExistence(timeout: 2), "a hard gate still offered an ineffective trust rule")
             }
+            if look == "dark" && size == "largest" && offered {
+                trust.tap() // select it before bringing Start into view; both need not fit at the largest text size
+            }
+            XCTAssertTrue(revealBelow(startButton), "the plan's Start must be reachable before capture")
+            if size == "largest" {
+                let from = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.65))
+                let to = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.62))
+                from.press(forDuration: 0.1, thenDragTo: to) // keep the floating jump button away from the plan's actions
+                XCTAssertTrue(startButton.isHittable)
+            }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.8)) // capture the settled scroll position, not an animation frame
             shot((offered ? "plan-start-offered-" : "plan-start-withheld-") + look + "-" + size)
 
             if look != "dark" || size != "largest" {
                 app.terminate()  // keep the same open plan for the next appearance
                 continue
             }
-            if offered {
-                for _ in 0..<6 where !trust.isHittable { app.swipeUp() }
-                XCTAssertTrue(trust.isHittable)
-                trust.tap()
-            }
-            XCTAssertTrue(startButton.isHittable)
             startButton.tap()
             XCTAssertTrue(wait {
                 let log = try self.object(hub, "/mock/plan-starts")

@@ -105,6 +105,15 @@ describe("the plan card's schedule grant", () => {
     expect(body()).toEqual({ tasks: undefined, remember: true, schedule_grant: true });
   });
 
+  it("keeps a scheduled plan's grant independent of a hard start gate", async () => {
+    await render(plan([scheduled()], { reason: "owner_step" }));
+    expect(checkboxes()).toHaveLength(1);
+    expect(host.textContent).not.toContain("今后直接启动");
+    await act(async () => grantBox()!.click());
+    await start();
+    expect(body()).toEqual({ tasks: undefined, remember: false, schedule_grant: true });
+  });
+
   it("does not submit a remembered choice withdrawn by a refreshed plan", async () => {
     await render(plan([task()], { reason: "start_authorization", remember: [0] }));
     await act(async () => checkboxes()[0].click());
