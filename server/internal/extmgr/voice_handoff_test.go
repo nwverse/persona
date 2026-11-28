@@ -585,16 +585,18 @@ func TestGatewayChangeDoesNotRestartInstalledVoice(t *testing.T) {
 		return hp != nil && hp.proc != nil && hp.healthy(ctx) && !h.extensions.isVoice(h.extensions.reg.Get(voiceExtensionID))
 	})
 	hp := h.extensions.get(voiceExtensionID)
-	gen := hp.proc.Generation()
+	// The registry calls its OnChange (ps.changed) before SetSecret returns, and the restart it would decide on
+	// (ps.apply) drops the running entry and stops its program in that same call: a restart, were there one, has
+	// happened by the time SetSecret returns, so the check below needs no wait.
 	if err := h.extensions.reg.SetSecret(ctx, "quota-relay", gatewaySecretKey, "gw-api-key-123456", "test"); err != nil {
 		t.Fatal(err)
 	}
 	if h.extensions.voiceGatewaySpec(ctx) == nil {
 		t.Fatal("the gateway gives no upstream")
 	}
-	time.Sleep(300 * time.Millisecond) // a restart, were there one, has begun by now
-	if now := h.extensions.get(voiceExtensionID); now != hp || hp.proc.Generation() != gen {
-		t.Fatalf("the package was restarted (generation %d → %d)", gen, hp.proc.Generation())
+	// The same entry, its program still answering (a stopped program's socket does not): not restarted.
+	if now := h.extensions.get(voiceExtensionID); now != hp || !hp.healthy(ctx) {
+		t.Fatalf("the package was restarted (entry replaced %v)", now != hp)
 	}
 }
 
