@@ -433,7 +433,8 @@ func (s *Service) workAnswerCommit(ctx context.Context, id string, r proto.Resol
 		return true, nil
 	}
 	ix, ok := s.work.cards[id]
-	delete(s.work.cards, id)
+	// Keep the card in snapshots while delivery is in flight. With synchronous
+	// owner delivery, withdrawing it would cancel its still-pending answer waiter.
 	if !ok { // read back but not up again yet (its machine was away): its turn's work still has it
 		for _, e := range s.work.entries {
 			if e.InteractionID == id {

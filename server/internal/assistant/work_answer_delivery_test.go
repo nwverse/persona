@@ -204,3 +204,37 @@ func TestWorkAnswerLegacyUncertainNeverQueuesRetry(t *testing.T) {
 		t.Fatal("uncertain legacy answer scheduled for another send")
 	}
 }
+
+func TestWorkAnswerDeliverySnapshotKeepsInflightCard(t *testing.T) {
+	ft, h, ix := workAnswerDeliveryFixture(t)
+	entered, release := make(chan struct{}), make(chan struct{})
+	var unblock sync.Once
+	defer unblock.Do(func() { close(release) })
+	ft.f.onSend = func(*fakeHub, map[string]any) { close(entered); <-release }
+	done := make(chan int, 1)
+	go func() { done <- resolveWorkAnswerBus(t, ft, ix, true, "Blue") }()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("delivery did not start")
+	}
+	cards := ft.s.workCards()
+	if len(cards) != 1 || cards[0].ID != ix.ID {
+		t.Fatalf("in-flight snapshot withdrew its answer waiter: %+v", cards)
+	}
+	ft.s.askOnPhone(cards)
+	unblock.Do(func() { close(release) })
+	select {
+	case code := <-done:
+		if code != http.StatusOK {
+			t.Fatalf("resolve %d", code)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("delivery did not finish")
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.ids) != 1 {
+		t.Fatalf("snapshot duplicated answer: %v", h.ids)
+	}
+}
