@@ -638,6 +638,8 @@ extension Theme {
         static let messages = "bubble.left.and.bubble.right"
         /// Backward-compatible alias for connector-specific callers (the inbox's Lark filter, knowledge base's Session).
         static let feishuChats = messages
+        /// Live Agent speed / service tier icon (synced with spec/icons/meanings.json and Android PersonaIcons.speed).
+        static let speed = "bolt.fill"
         /// The mail accounts (Manage Accounts).
         static let mailAccounts = "envelope.badge"
         /// A chat app's bot the user talks to Persona through (Settings › Connectors › Lark Bot).

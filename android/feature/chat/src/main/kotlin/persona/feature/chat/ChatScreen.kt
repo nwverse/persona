@@ -361,7 +361,7 @@ private fun ChatPage(
     // live one (it folds and opens as while it runs), but nothing is at work, so its line reads "Waiting for you" with no
     // clock, as the header does (web goes by the same state).
     val waitingOnYou = turnWaitsOnYou(session, key, requests)
-    val pageProjection = rememberChatPageProjection(snapshot.items, live, openWork, timeline,
+    val pageProjection = rememberChatPageProjection(snapshot, session, key, requests, live, openWork, timeline,
         projectionVersionState.intValue, flags.projectedFrom)
     val projectedFrom by flags.projectedFrom
     val projection = pageProjection.projection
@@ -451,7 +451,7 @@ private fun ChatPage(
     // for this: a reply drawn as plain text and then as Markdown grows after the list was placed, and in the reversed
     // list that pushes the question off the top (the newest reply is the one that keeps its place).
     val pageFolds = rememberChatPageFolds(key, onTerminal, renderStyle, readOnly, canTerminal, pairingLoader, loader,
-        onResumeInTerminal)
+        onResumeInTerminal, snapshot.history)
     var markdownReadyFor by pageFolds.markdownReadyFor
     val markdownSplit = pageFolds.markdownSplit
     var folding by pageFolds.folding
@@ -479,7 +479,7 @@ private fun ChatPage(
         if (!timeline.freezeChanged(frozenItems)) return
         timelineVersionState.intValue++
         if (currentProjectedFrom !== currentSnapshotItems ||
-            !timeline.matchesLastProjection(currentSnapshotItems, currentLive, currentOpenWork)
+            !timeline.matchesLastProjection(currentSnapshotItems, currentLive, currentOpenWork, pageProjection.currentEmptyGuards.value)
         ) {
             projectionVersionState.intValue++
         }
@@ -488,7 +488,7 @@ private fun ChatPage(
         if (!timeline.followChanged()) return
         timelineVersionState.intValue++
         if (currentProjectedFrom !== currentSnapshotItems ||
-            !timeline.matchesLastProjection(currentSnapshotItems, currentLive, currentOpenWork)
+            !timeline.matchesLastProjection(currentSnapshotItems, currentLive, currentOpenWork, pageProjection.currentEmptyGuards.value)
         ) {
             projectionVersionState.intValue++
         }
@@ -500,17 +500,18 @@ private fun ChatPage(
     fun expand(item: Item) {
         val fold = item.fold ?: return
         if (item.id in folding) return
+        val startedHistory = pageFolds.history.value
         folding = folding + item.id; foldErrors = foldErrors - item.id
         scope.launch {
             try {
-                val page = repository.expandFold(key, item.seq, fold.throughSeq)
-                require(page.isNotEmpty() && page.none { it.kind == "fold" })
-                timeline.unfold(item, page)
-                timelineVersionState.intValue++
-                projectionVersionState.intValue++
-            } catch (e: CancellationException) { throw e }
-            catch (_: Exception) { foldErrors = foldErrors + (item.id to res.getString(R.string.chat_screen_fold_failed)) }
-            finally { folding = folding - item.id }
+                val outcome = fetchFoldItems { repository.expandFold(key, item.seq, fold.throughSeq) }
+                val latestHistory = pageFolds.history.value
+                if (startedHistory != null && latestHistory != null && latestHistory != startedHistory) return@launch
+                when (outcome) {
+                    is FoldExpandOutcome.Loaded -> { timeline.unfold(item, outcome.items); timelineVersionState.intValue++; projectionVersionState.intValue++ }
+                    FoldExpandOutcome.Failed -> foldErrors = foldErrors + (item.id to res.getString(R.string.chat_screen_fold_failed))
+                }
+            } finally { folding = folding - item.id }
         }
     }
     fun toggle(id: String) {
@@ -571,7 +572,7 @@ private fun ChatPage(
     val subagentFolds = pageSubagents.subagentFolds
     val workflowCards = pageSubagents.workflowCards
     val messageActions = rememberChatRowActionPreparation(key, repository, chrome, scope, renderStyle, session,
-        projection, readOnly, canSend, session?.isForegroundWorking == true || messages.isNotEmpty(), currentItems, messageMenuState) { send(it) }
+        projection, readOnly, canSend, session?.isForegroundWorking == true || messages.isNotEmpty(), currentItems, messageMenuState, pageProjection.emptyGuards, snapshot.ended, snapshot.replaced) { send(it) }
     val messageMenu = messageMenuState
     val viewerState = messageActions.viewer
     var viewer by viewerState
@@ -1030,8 +1031,7 @@ private fun ChatPage(
                                 val claudeCommands = session?.canTypeClaudeCommands == true
                                 // Brief and Board's "Mode" sheet: a permission mode, an effort or a model to change (a
                                 // listed model needs the computer's launcher lists), or the modes a provider lists (#8261).
-                                val modeSheet = session != null && (session.canChangeModes || session.canChangeEffortOnly ||
-                                    session.canSwitchListedModes || (chrome.worktrees != null && SessionModes.listsModels(session)))
+                                val modeSheet = SessionModes.hasModeSheet(session, chrome.worktrees != null)
                                 // Persona's queue: its own messages, then those relayed from elsewhere, under its entries and right
                                 // above the composer, as iOS's footer has it (every style: it is behaviour; each draws its own strip, #4339 C6).
                                 if (renderStyle == ChatRenderStyle.Assistant && SlashCommand.mainSuggestions(composer.value.text,

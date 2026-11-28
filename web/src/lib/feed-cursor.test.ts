@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getFeedState, loadFeed, type FeedItem } from "./feed";
+import { conversationCards, resetCards } from "./assistant-views";
 import { noteConversation, chooseManager, resetManagerChoice } from "./manager-choice";
 import { messageWaits } from "./assistant-entries";
 import { reset } from "./store";
@@ -13,6 +14,7 @@ const ok = (body: unknown) => ({ ok: true, status: 200, headers: new Headers(), 
 beforeEach(() => {
   reset();
   resetManagerChoice();
+  resetCards();
   Object.assign(getFeedState(), { feeds: {}, later: {}, busy: {} });
   localStorage.setItem("persona.token", "demo");
 });
@@ -35,7 +37,9 @@ describe("feed snapshot cursors", () => {
     expect(urls).toHaveLength(2);
     expect(urls[0].searchParams.get("paginate")).toBe("1");
     expect(urls[0].searchParams.get("since")).toBe(previous.at);
+    expect(urls[0].searchParams.has("snapshot")).toBe(false);
     expect(urls[1].searchParams.get("cursor")).toBe("demo/opaque+cursor=");
+    expect(urls[1].searchParams.get("snapshot")).toBe("0");
     expect(urls[1].searchParams.has("since")).toBe(false);
     const feed = getFeedState().feeds[conversation];
     expect(feed).toHaveLength(502);
@@ -72,5 +76,44 @@ describe("feed snapshot cursors", () => {
     }));
     await loadFeed(conversation);
     expect(owners).toEqual(["demo-page-owner", "demo-page-owner"]);
+  });
+
+  it("preserves page-1 views and pending plans when continuation pages omit snapshots via snapshot=0", async () => {
+    const t0 = Date.parse("2026-11-12T10:00:00Z");
+    const urls: URL[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      const u = new URL(url, "http://example.test");
+      if (!u.pathname.endsWith("/feed")) return ok({});
+      urls.push(u);
+      if (!u.searchParams.has("cursor")) {
+        return ok({
+          items: [card("demo-snap-1", t0)],
+          plans: { "plan-open-1": { id: "plan-open-1", conversation: "other-chat", state: "open", tasks: [] } },
+          pending_plan_ids: ["plan-open-1"],
+          views: { "view-1": { id: "view-1", conversation, version: 1, kind: "card", body: {} } },
+          view_blocks: ["block-1/0"],
+          next_cursor: "snap-cursor-1",
+        });
+      }
+      // Continuation page omits views, view_actions, view_blocks, and pending_plan_ids.
+      return ok({
+        items: [card("demo-snap-2", t0 + 1000)],
+        plans: { "plan-page-2": { id: "plan-page-2", conversation, state: "started", tasks: [] } },
+        next_cursor: "",
+      });
+    }));
+
+    await loadFeed(conversation);
+
+    expect(urls).toHaveLength(2);
+    expect(urls[0].searchParams.get("snapshot")).toBeNull();
+    expect(urls[1].searchParams.get("snapshot")).toBe("0");
+    const state = getFeedState();
+    expect(state.feeds[conversation]?.map((i) => i.id)).toEqual(["demo-snap-1", "demo-snap-2"]);
+    expect(state.plans["plan-open-1"]).toBeDefined();
+    expect(state.plans["plan-page-2"]).toBeDefined();
+    const views = conversationCards(conversation);
+    expect(views?.views["view-1"]?.version).toBe(1);
+    expect(views?.blocks["block-1/0"]).toBe(true);
   });
 });

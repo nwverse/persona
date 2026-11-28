@@ -105,5 +105,13 @@
   "flows_count_active": "{count} 项进行中",
   "flows_count_total_other": "{count} 项",
   "repository_link": "仓库关联",
-  "source_details": "来源详情"
+  "source_details": "来源详情",
+  "summary_inherit_default": "跟随 Persona 默认",
+  "summary_digest_interval": "转发摘要（每 {minutes} 分钟）",
+  "summary_custom_filter": "自定义筛选",
+  "summary_loading": "正在读取默认策略…",
+  "summary_unavailable": "点击查看或编辑默认策略",
+  "rules_section": "全局转发规则",
+  "audit_section": "审计与记录",
+  "finished_section": "已完成与已取消"
 }

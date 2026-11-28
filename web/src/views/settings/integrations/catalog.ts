@@ -519,7 +519,8 @@ export function buildIntegrationCatalog(input: IntegrationCatalogInput): Integra
   for (const ch of installedChannels) {
     if (claimedChannels.has(ch.id)) continue;
     claimedChannels.add(ch.id);
-    const tone = channelTone(ch);
+    const isApp = ch.kind === "app";
+    const tone: IntegrationTone = isApp ? (ch.state === "error" ? "red" : "green") : channelTone(ch);
     builtinItems.push({
       key: `channel:${owner ?? ""}:${ch.id}`,
       kind: "builtin",
@@ -529,8 +530,8 @@ export function buildIntegrationCatalog(input: IntegrationCatalogInput): Integra
       manager: owner,
       capabilities: ["channels"],
       tone,
-      statusText: ch.kind === "app" ? t("settings-integrations.status_connected") : channelStateText(ch),
-      subtitle: channelSubtitle(ch),
+      statusText: isApp && ch.state !== "error" ? t("settings-integrations.status_default_available") : channelStateText(ch),
+      subtitle: channelSubtitle(ch) || (isApp ? t("settings-integrations.persona_auto_subtitle") : ""),
       alertTone: ch.state === "error" ? "red" : undefined,
       channel: ch,
       view: { kind: "channel", id: ch.id },

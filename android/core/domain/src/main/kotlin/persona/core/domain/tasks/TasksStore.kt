@@ -625,12 +625,18 @@ class TasksStore(
             val page = reader.read(since, cursor)
             val heldCards = result.taskCards
             val pageCards = page.taskCards
-            result = page.copy(items = result.items + page.items, plans = result.plans + page.plans,
+            result = page.copy(
+                items = result.items + page.items,
+                plans = result.plans + page.plans,
+                views = result.views + page.views,
+                viewActions = result.viewActions + page.viewActions,
+                viewBlocks = if (page.viewBlocks.isEmpty()) result.viewBlocks else (result.viewBlocks + page.viewBlocks).distinct(),
                 taskCards = when {
                     heldCards == null -> pageCards
                     pageCards == null -> heldCards
                     else -> heldCards + pageCards
-                })
+                },
+            )
             val next = page.nextCursor
             if (next.isNullOrEmpty()) return result // Missing: an older hub; empty: explicit EOF, even on a full page.
             check(seen.add(next)) { "Repeated feed cursor" }

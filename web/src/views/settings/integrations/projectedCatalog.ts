@@ -1,5 +1,5 @@
 import { t } from "../../../i18n";
-import type { IntegrationAvailability, IntegrationCatalogItem, IntegrationKind, IntegrationSourceAvailability } from "../../../lib/integrations-projection-wire";
+import type { IntegrationAvailability, IntegrationCatalogItem, IntegrationKind, IntegrationRef, IntegrationSourceAvailability } from "../../../lib/integrations-projection-wire";
 import { subscriptionSourceState } from "../../../lib/subscriptions";
 import type { IntegrationView } from "../integrations-route";
 import type { IntegrationItem, IntegrationTone } from "./catalog";
@@ -10,7 +10,17 @@ export const capabilityLabel = {
   tools: "settings-integrations.cap_tools",
 };
 
-export function projectionStatus({ state, reason }: IntegrationAvailability): { text: string; tone: IntegrationTone } {
+export function isPersonaAppRef(ref?: Pick<IntegrationRef, "kind" | "id">): boolean {
+  return ref?.kind === "channel" && ref.id === "apps";
+}
+
+export function projectionStatus(
+  { state, reason }: IntegrationAvailability,
+  ref?: Pick<IntegrationRef, "kind" | "id">,
+): { text: string; tone: IntegrationTone } {
+  if (isPersonaAppRef(ref) && (state === "read_only" || state === "available")) {
+    return { text: t("settings-integrations.status_default_available"), tone: "green" };
+  }
   switch (state) {
     case "available": return { text: t("settings-integrations.projection_available"), tone: "green" };
     case "needs_setup": return { text: t("settings-integrations.status_not_configured"), tone: "orange" };
@@ -51,11 +61,12 @@ export function projectedCatalogItem(item: IntegrationCatalogItem): IntegrationI
   const view: IntegrationView = kind === "push_source" || kind === "subscription" ? { kind: "source", state: subscriptionSourceState(id) }
     : { kind: kind === "service" ? "builtin" : kind, id };
   const sourceState = view.kind === "source" ? view.state : undefined;
-  const status = projectionStatus(availability);
+  const status = projectionStatus(availability, ref);
   const subjectProblems = capability_availability?.filter((cap) => cap.availability.state !== "available") ?? [];
-  const subtitle = subjectProblems.map(({ capability, availability }) => t("settings-integrations.projection_capability_status", {
+  const problemSubtitle = subjectProblems.map(({ capability, availability }) => t("settings-integrations.projection_capability_status", {
     capability: t(capabilityLabel[capability]), status: projectionStatus(availability).text,
   })).join(" · ");
+  const subtitle = problemSubtitle || (isPersonaAppRef(ref) ? t("settings-integrations.persona_auto_subtitle") : "");
   const failedCapability = subjectProblems.some(({ availability }) => availability.state === "unavailable");
   const alert = item.subscription_alert;
   let subscriptionAlert: IntegrationItem["subscriptionAlert"];

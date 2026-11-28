@@ -1579,10 +1579,12 @@ describe("Settings navigation collapse and bidirectional redirects under integra
     await flush();
     const byText = (text: string) => [...document.querySelectorAll("button")].find(b => b.textContent?.includes(text))!;
     expect(host.querySelector("[data-integrations-view-switch]")).toBeNull();
-    expect(host.querySelectorAll(`[role="radiogroup"][aria-label="${t("subscriptions.view")}"]`)).toHaveLength(1);
+    expect(host.querySelectorAll(`[role="tablist"][aria-label="${t("subscriptions.flow_tabs")}"]`)).toHaveLength(1);
+    expect(host.querySelectorAll(`[role="radiogroup"][aria-label="${t("subscriptions.view")}"]`)).toHaveLength(0);
     await act(async () => vi.dynamicImportSettled());
     await act(async () => byText("Team Wiki Updates").click());
     await act(async () => byText(t("subscriptions.graph_open")).click());
+    await flush();
     expect(host.querySelector("[data-mock-extension-ui]")?.getAttribute("data-state")).toBe(subscriptionSourceState("sub_larkx_rate"));
     expect(byText(t("subscriptions.view_graph"))).toBeUndefined();
     await act(async () => {
@@ -1751,7 +1753,7 @@ describe("Settings navigation collapse and bidirectional redirects under integra
       expect(host.querySelector('[data-integrations-list-header] [data-testid="integrations-market-entry"]')).not.toBeNull();
 
       // Switching to the Data Flow view exits split-pane into wide single scroll, keeps Market button,
-      // and lazily renders SourcesGraph + untouched InboxForwardSetting.
+      // and lazily renders IntegrationsFlow with underline secondary tabs (Flow overview / Rules & connected work / All subscription sources).
       const dataFlowBtn = [...host.querySelectorAll<HTMLButtonElement>('[data-integrations-view-switch] [role="radio"]')].find(
         (b) => b.textContent?.includes(t("settings-integrations.view_sources")),
       )!;
@@ -1759,23 +1761,18 @@ describe("Settings navigation collapse and bidirectional redirects under integra
       await flush();
       expect(location.search).toContain("integration=-sources");
       expect(host.querySelector("[data-integrations-sources-view]")).not.toBeNull();
+      expect(host.querySelector("[data-integrations-flow]")).not.toBeNull();
+      expect(host.querySelector('[data-flow-tabs] [role="tab"]')).not.toBeNull();
+      // Only the top-bar Integrations | Data flow Segmented exists — no nested List | Relationships Segmented.
+      expect(host.querySelectorAll("[data-integrations-flow] .seg-thumb")).toHaveLength(0);
       const dataFlowRegion = host.querySelector<HTMLElement>('[role="region"]')!;
       expect(dataFlowRegion.hasAttribute("data-integrations-split-host")).toBe(false);
       expect(dataFlowRegion.classList.contains("overflow-y-auto")).toBe(true);
       expect(host.querySelector('[data-testid="integrations-market-entry"]')).not.toBeNull();
 
-      // SourcesGraph renders source nodes AND InboxForwardSetting switch is mounted untouched.
+      // Tab 1 (Flow overview) renders SourcesGraph nodes cleanly.
       expect(host.textContent).toContain("My iPhone Notifications");
       expect(host.textContent).toContain("Team Wiki Updates");
-      expect(host.querySelector("[data-integrations-sources-view] [data-external-source-settings]")).not.toBeNull();
-      const forwardSwitch = host.querySelector<HTMLButtonElement>(
-        `[role="switch"][aria-label="${t("settings-assistantsettings.inbox_todo_forward")}"]`,
-      )!;
-      expect(forwardSwitch).not.toBeNull();
-      expect(forwardSwitch.getAttribute("aria-checked")).toBe("false");
-      await act(async () => forwardSwitch.click());
-      await flush();
-      expect(forwardSwitch.getAttribute("aria-checked")).toBe("true");
 
       // Clicking a source node in SourcesGraph -> "Open Settings" drills into that source's page and returns smoothly.
       const sourceNodeBtn = [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
@@ -1802,6 +1799,27 @@ describe("Settings navigation collapse and bidirectional redirects under integra
       });
       await flush();
       expect(host.textContent).toContain("My iPhone Notifications");
+
+      // Tab 2 (Rules & connected work) renders InboxForwardSetting, PolicySummaryRow, ConnectedWorkGroup, and Audit & records ("Records sent as you").
+      await act(async () => host.querySelector<HTMLButtonElement>('[data-flow-tab="rules"]')!.click());
+      await flush();
+      expect(host.querySelector("[data-integrations-sources-view] [data-external-source-settings]")).not.toBeNull();
+      expect(host.querySelector("[data-policy-summary-row]")).not.toBeNull();
+      const forwardSwitch = host.querySelector<HTMLButtonElement>(
+        `[role="switch"][aria-label="${t("settings-assistantsettings.inbox_todo_forward")}"]`,
+      )!;
+      expect(forwardSwitch).not.toBeNull();
+      expect(forwardSwitch.getAttribute("aria-checked")).toBe("false");
+      await act(async () => forwardSwitch.click());
+      await flush();
+      expect(forwardSwitch.getAttribute("aria-checked")).toBe("true");
+      expect(host.querySelector('[data-settings-row="flow-sent-entry"]')).not.toBeNull();
+
+      // Tab 3 (All subscription sources) embeds the declarative list without a second Segmented.
+      await act(async () => host.querySelector<HTMLButtonElement>('[data-flow-tab="sources"]')!.click());
+      await flush();
+      expect(host.querySelector('[data-flow-panel="sources"] [data-mock-extension-ui][data-extension="-subscriptions"]')).not.toBeNull();
+      expect(host.querySelectorAll('[data-flow-panel="sources"] .seg-thumb')).toHaveLength(0);
 
       // Switching back to "Integrations" returns to the list view cleanly.
       const listViewBtn = [...host.querySelectorAll<HTMLButtonElement>('[data-integrations-view-switch] [role="radio"]')].find(
@@ -2169,13 +2187,20 @@ describe("assistant isolation across integration routes", () => {
     history.replaceState(null, "", v2 ? "/settings?tab=integrations&integration=-sources%40work" : "/settings?tab=sources&manager=work");
     await act(async () => root.render(<Settings onToggleSidebar={() => {}} />));
     await flush();
+    if (v2) {
+      await act(async () => host.querySelector<HTMLButtonElement>('[data-flow-tab="rules"]')!.click());
+      await flush();
+    }
     expect(headersFor("/assistant", "GET").length).toBeGreaterThan(0);
     expect(new Set(headersFor("/assistant", "GET"))).toEqual(new Set(["work"]));
     const toggle = host.querySelector<HTMLButtonElement>('[data-settings-group="inbox-todo-forward"] [role="switch"]')!;
     await act(async () => toggle.click());
     expect(headersFor("/assistant", "PUT")).toEqual(["work"]);
     expect(toggle.getAttribute("aria-checked")).toBe("true");
-    if (v2) await clickOption('[data-settings-group="inbox-sources"]', t("subscriptions.view_list"));
+    if (v2) {
+      await act(async () => host.querySelector<HTMLButtonElement>('[data-flow-tab="sources"]')!.click());
+      await flush();
+    }
     expect(headersFor("/subscriptions/-/ui", "POST")).toEqual(["work"]);
     expect(host.textContent).toContain("Sources for work");
     if (!v2) await clickOption('[data-settings-group="inbox-sources"]', t("subscriptions.view_graph"));

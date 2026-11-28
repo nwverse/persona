@@ -2675,6 +2675,25 @@ contains no storage error, target, tool name, arguments, policy or credential.
 
 Layer / preview and push-layer integration are follow-up work, not part of this contract.
 
+## MCP tool visibility
+
+`GET /api/v1/assistant/tool-visibility` reads the selected manager's policy and `PUT` replaces the complete
+`tool_visibility` document. Both use full credentials. See
+[MCP tool visibility for operators](../assistant/assistant.md#mcp-tool-visibility-for-operators) for policy syntax.
+
+On `mcp.tools`, a node can send `with_visibility: true` to receive `tool_visibility` with its list or revision
+reply. The decision carries a mode (`open`, `check`, `unattributed` or `fail_closed`) and the effective allowlist and denylist when
+applicable. `visibility_only: true` returns the call decision without building a catalog. The manager advertises this
+contract in `node.info`'s `manager_features` as `tool_visibility`. Nodes reuse an attributed `open` reply while its
+connection and discovery epoch stay current. They recheck `check` and `fail_closed` before local execution.
+Registration without a session ID yields schemas without a reusable call decision.
+
+Before replacing the stored policy the manager sends `mcp.visibility.invalidate {}` to connected nodes. Each reply
+acknowledges that the local discovery epoch has advanced. Responses started in an earlier epoch are discarded.
+The manager holds discovery closed during invalidation and publication. A resumed node transport also drops its
+cached decisions. Manager hello and `manager.updated` refresh policy behind the same invalidation boundary, and
+the extension manager's hello omits the policy document.
+
 ## External source bindings
 
 Owners can opt into connecting external updates to directions and to-dos. These routes use full credentials and the
@@ -6758,8 +6777,9 @@ every device of theirs follows it.
   own while there was no record (a hub or manager without the route, a new default manager) PUTs it when the answer has none.
 - `pages` is the sidebar's arrangement (#9071 groups, #13798 More), as the web keeps it (`web/src/lib/sidebar-pages.ts`):
   `{"order": [<page>], "shown": [<page>], "hidden": [<page>], "more"?: boolean, "groups"?: [{"id", "title"?}], "assign"?: {<page>: <group id>}, "removed"?: [<group id>]}`.
-  `order` is the user's order; `shown` / `hidden` the pages switched into the sidebar or put under More; `more: false` hides
-  the More entry itself without changing those page choices (absent or true leaves it visible); `groups` the groups in
+  `order` is the user's order; `shown` / `hidden` the pages switched into the sidebar or put under More; `more` is a
+  legacy field from older Web clients that could hide the More entry itself. Current Web accepts and ignores it, showing
+  More whenever it holds a page; `groups` the groups in
   their order, where `""` is the built-in **Pages**, `u:<id>` a group the user made (a title is required) and any other id an
   extension's `nav_page` group (`docs/extensions/extensions.md` "UI slots"; a title renames it); `assign` the group a page was moved
   to; `removed` the extensions' groups the user removed. The manager checks only the shape (at most 256 keys a list and 256 moves,
