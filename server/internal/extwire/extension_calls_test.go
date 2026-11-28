@@ -52,6 +52,12 @@ func TestExtensionCallsWire(t *testing.T) {
 		`{"contribution":"provider"}`, `{"env":{"EXAMPLE_REGION":"example","EXAMPLE_USER":"me@example.com"}}`)
 	checkMethodWire[extwire.AssistantSummaryParams, extwire.AssistantSummaryResult](t, extwire.AssistantSummaryMethod, "assistant.summary",
 		`{"contribution":"provider","summary":"Title \u0026 details\nNext line"}`, `{"summary":"Rewritten title"}`)
+	checkMethodWire[extwire.ProviderModelsParams, extwire.ProviderModelsResult](t, extwire.ProviderModelsMethod, "provider.models",
+		`{"contribution":"provider"}`, `{"models":[{"id":"model-1","name":"Example Model"},{"id":"model-2"}]}`)
+	checkMethodWire[extwire.UpgradePrepareParams, extwire.UpgradeCheckResult](t, extwire.UpgradePrepareMethod, "upgrade.prepare",
+		`{"data_dir":"/tmp/example-extension","from":"1.0.0","to":"2.0.0"}`, `{"ok":false,"error":"busy"}`)
+	checkMethodWire[buswire.None, extwire.UpgradeCheckResult](t, extwire.UpgradeHealthMethod, "upgrade.health",
+		`{}`, `{"ok":true}`)
 }
 
 func TestAssistantCallsOmitEmptyContribution(t *testing.T) {
@@ -59,6 +65,66 @@ func TestAssistantCallsOmitEmptyContribution(t *testing.T) {
 		`{}`, `{"env":{}}`)
 	checkMethodWire[extwire.AssistantSummaryParams, extwire.AssistantSummaryResult](t, extwire.AssistantSummaryMethod, "assistant.summary",
 		`{"summary":""}`, `{"summary":""}`)
+}
+
+func TestProviderModelsOmitsEmptyContribution(t *testing.T) {
+	checkMethodWire[extwire.ProviderModelsParams, extwire.ProviderModelsResult](t, extwire.ProviderModelsMethod, "provider.models",
+		`{}`, `{"models":[]}`)
+}
+
+func TestUpgradeCheckResultWire(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		wire    string
+		outcome extwire.UpgradeCheckOutcome
+		detail  string
+	}{
+		{"accepted", `{"ok":true}`, extwire.UpgradeCheckOK, ""},
+		{"rejected with detail", `{"ok":false,"error":"busy"}`, extwire.UpgradeCheckRejected, "busy"},
+		{"rejected without detail", `{"ok":false}`, extwire.UpgradeCheckRejected, ""},
+		{"rejected with empty detail", `{"ok":false,"error":""}`, extwire.UpgradeCheckRejected, ""},
+		{"omitted", `{}`, extwire.UpgradeCheckUnset, ""},
+		{"null with detail", `{"ok":null,"error":"ignored"}`, extwire.UpgradeCheckUnset, "ignored"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var got extwire.UpgradeCheckResult
+			if err := json.Unmarshal([]byte(tt.wire), &got); err != nil {
+				t.Fatal(err)
+			}
+			if got.Outcome != tt.outcome || !got.Outcome.Valid() || got.Detail != tt.detail {
+				t.Errorf("outcome = %v, detail = %q, want %v and %q", got.Outcome, got.Detail, tt.outcome, tt.detail)
+			}
+			if want := tt.outcome == extwire.UpgradeCheckRejected; got.Rejected() != want {
+				t.Errorf("Rejected() = %v, want %v", got.Rejected(), want)
+			}
+			roundTrip, err := json.Marshal(got)
+			if err != nil || string(roundTrip) != tt.wire {
+				t.Errorf("wire = %s, %v, want %s", roundTrip, err, tt.wire)
+			}
+		})
+	}
+}
+
+func TestUpgradeCheckResultRejectsInvalidValues(t *testing.T) {
+	for _, tt := range []struct {
+		wire string
+		want string
+	}{
+		{`{"ok":"false"}`, "json: cannot unmarshal string into Go struct field .ok of type bool"},
+		{`{"ok":false,"error":42}`, "json: cannot unmarshal number into Go struct field .error of type string"},
+	} {
+		var result extwire.UpgradeCheckResult
+		if err := json.Unmarshal([]byte(tt.wire), &result); err == nil || err.Error() != tt.want {
+			t.Errorf("decode %s: got %v, want %q", tt.wire, err, tt.want)
+		}
+	}
+	outcome := extwire.UpgradeCheckOutcome(255)
+	if outcome.Valid() {
+		t.Errorf("unknown outcome %v is valid", outcome)
+	}
+	if _, err := json.Marshal(extwire.UpgradeCheckResult{Outcome: outcome}); err == nil {
+		t.Error("marshaled an unknown outcome")
+	}
 }
 
 func TestUIPageCallsIgnoreAcknowledgmentBody(t *testing.T) {

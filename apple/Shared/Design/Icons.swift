@@ -897,7 +897,7 @@ extension Theme {
     nonisolated enum Brand {
         static let claude = "brand-claude"
         static let openAI = "brand-openai"
-        /// TRAE's mark (Simple Icons' trae.svg), paired light/dark green original artwork.
+        /// TRAE's mark (Simple Icons' trae.svg), a template image: it takes the foreground color.
         static let trae = "brand-trae"
         static let opencode = "brand-opencode"
         static let pi = "brand-pi"

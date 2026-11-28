@@ -3,6 +3,7 @@
 // path a selection lights up are worked out here, so the view only draws them.
 import { useEffect, useState } from "react";
 import { api } from "./api";
+import type { ScopedAssistantClient } from "./scoped-assistant-api";
 import { onHubEvent } from "./store";
 
 export interface GraphBadge {
@@ -62,14 +63,14 @@ export interface SourcesGraph {
 
 /** The graph, read now and again whenever a subscription changes (at most once a second). null before the first
  *  answer; error after a failed one (what was shown stays). */
-export function useSourcesGraph(): { graph: SourcesGraph | null; error: string } {
+export function useSourcesGraph(client?: ScopedAssistantClient): { graph: SourcesGraph | null; error: string } {
   const [graph, setGraph] = useState<SourcesGraph | null>(null);
   const [error, setError] = useState("");
   useEffect(() => {
     let alive = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const load = () =>
-      api<SourcesGraph>("/subscriptions/-/graph").then(
+      (client?.request ?? api)<SourcesGraph>("/subscriptions/-/graph").then(
         (g) => {
           if (!alive) return;
           setGraph({ extensions: g.extensions ?? [], reads: g.reads ?? [], sources: g.sources ?? [], destinations: g.destinations ?? [] });
@@ -87,7 +88,7 @@ export function useSourcesGraph(): { graph: SourcesGraph | null; error: string }
       clearTimeout(timer);
       off();
     };
-  }, []);
+  }, [client]);
   return { graph, error };
 }
 

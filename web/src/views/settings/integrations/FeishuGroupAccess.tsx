@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 import { t } from "../../../i18n";
 import { errorText } from "../../../lib/api";
 import type { FeishuBotStatus } from "../../../lib/feishu-bot";
+import type { ScopedAssistantClient } from "../../../lib/scoped-assistant-api";
 import {
   allowRequest, blockRequest, groupAccess, GroupAccess, GroupAccessMode, GroupAccessPolicy, GroupRequest, hasMember, hourlyChoices, isGroupAccessConflict,
   modeDetail, updateGroupAccess, usableTools, withMember, withMode, withoutMember, withTool,
@@ -13,7 +14,7 @@ import { Group, Row, settingsInputClass, Switch } from "../SettingsParts";
 
 type Save = (change: (p: GroupAccessPolicy) => GroupAccessPolicy) => Promise<boolean>;
 
-export function FeishuGroupAccess({ status, saving }: { status: FeishuBotStatus; saving: boolean }) {
+export function FeishuGroupAccess({ status, saving, client }: { status: FeishuBotStatus; saving: boolean; client?: ScopedAssistantClient }) {
   const [access, setAccess] = useState<GroupAccess | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -26,7 +27,7 @@ export function FeishuGroupAccess({ status, saving }: { status: FeishuBotStatus;
       return;
     }
     let live = true;
-    groupAccess().then(
+    groupAccess(client).then(
       (next) => {
         if (live) setAccess(next);
       },
@@ -37,22 +38,22 @@ export function FeishuGroupAccess({ status, saving }: { status: FeishuBotStatus;
     return () => {
       live = false;
     };
-  }, [paired, pairedAt]);
+  }, [client, paired, pairedAt]);
 
   const reload = useCallback(async () => {
     try {
-      setAccess(await groupAccess());
+      setAccess(await groupAccess(client));
     } catch (e) {
       setError(t("settings-feishubot.group_access_load_failed", { error: errorText(e) }));
     }
-  }, []);
+  }, [client]);
 
   // Every change is read-modify-write of the whole policy at the revision on screen; a stale revision reloads once.
   const save: Save = async (change) => {
     if (!access || busy) return false;
     setBusy(true);
     try {
-      const next = await updateGroupAccess(access.revision, usableTools(change(access.policy), access.available_tools));
+      const next = await updateGroupAccess(access.revision, usableTools(change(access.policy), access.available_tools), client);
       setAccess(next);
       setError("");
       return true;

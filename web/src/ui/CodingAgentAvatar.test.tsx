@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vitest";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
   codingAgentAvatarLabel,
@@ -215,5 +217,21 @@ describe("CodingAgentAvatar & HostingEngineBadge rendering", () => {
     expect(html).toContain('data-engine-badge="paseo"');
     expect(html).toContain("data-agent-remote");
     expect(html).toContain("Antigravity CLI · Paseo");
+  });
+
+  it("ships compact monochrome cutout marks for Orca, Herdr, Herdr App, T3 Code, and Paseo as external mask SVGs", () => {
+    const readEngine = (name: string) => readFileSync(fileURLToPath(new URL(`./engines/${name}.svg`, import.meta.url)), "utf8");
+    const orca = readEngine("orca");
+    const herdr = readEngine("herdr");
+    const herdrCore = readEngine("herdr-core");
+    const t3 = readEngine("t3code");
+    const paseo = readEngine("paseo");
+    for (const svg of [orca, herdr, herdrCore, t3, paseo]) {
+      expect(svg).toContain("<path ");
+      expect(svg).toContain("#000");
+      expect(svg).not.toContain("<circle");
+      expect(svg.length).toBeLessThan(4096);
+    }
+    expect(herdr).not.toBe(herdrCore);
   });
 });

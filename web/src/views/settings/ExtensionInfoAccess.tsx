@@ -7,11 +7,14 @@ import { t } from "../../i18n";
 import { ApiError, errorText, isAbort } from "../../lib/api";
 import { unsupported, type ManagerList } from "../../lib/managers";
 import { currentScopedAssistantRoster, ownedAssistant, verifyScopedAssistantRoster, type ScopedAssistantClient } from "../../lib/scoped-assistant-api";
-import { extensionInfoAccessMode, listScopedExtensionTrust, setScopedExtensionTrust } from "../../lib/scoped-extension-trust";
-import { INFO_CATEGORIES, trustOf, type ExtensionTrust } from "../../lib/tracks";
+import {
+  extensionInfoAccessMode, extensionTrustConflictCurrent, isExtensionTrustConflict, readScopedExtensionTrust,
+  setScopedExtensionTrust, type ScopedExtensionTrust,
+} from "../../lib/scoped-extension-trust";
+import { INFO_CATEGORIES, type ExtensionTrust } from "../../lib/tracks";
 import { Loading, Switch, toast } from "../../ui/atoms";
 import { categoryLabel } from "../spaces/labels";
-import { Group, Row, RowFailed } from "./SettingsParts";
+import { Group, Row, RowFailed, SettingsHint } from "./SettingsParts";
 import { useScopedAssistant } from "./integrations/useScopedAssistant";
 
 type Props = { client: ScopedAssistantClient; extension: string; editable?: boolean };
@@ -42,10 +45,11 @@ function GrantScope({ roster, observed, ...props }: Props & { roster: ManagerLis
 type AccessState =
   | { kind: "loading" | "unsupported" | "unconfirmed" }
   | { kind: "failed"; error: unknown }
-  | { kind: "confirmed" | "saving"; trust: ExtensionTrust };
+  | { kind: "confirmed" | "saving"; trust: ScopedExtensionTrust };
 
 function GrantCard({ extension, editable = true, client, scoped }: Props & { scoped: boolean }) {
   const [state, setState] = useState<AccessState>({ kind: "loading" });
+  const [conflicted, setConflicted] = useState(false);
   const latest = useRef(state);
   const sequence = useRef(0);
   const update = useCallback((next: AccessState) => {
@@ -56,9 +60,9 @@ function GrantCard({ extension, editable = true, client, scoped }: Props & { sco
     const request = ++sequence.current;
     if (!keepSaving) update({ kind: "loading" });
     try {
-      const items = await listScopedExtensionTrust(client);
+      const trust = await readScopedExtensionTrust(client, extension);
       if (request !== sequence.current) return;
-      update(items ? { kind: "confirmed", trust: trustOf(items, extension) } : { kind: scoped ? "unconfirmed" : "unsupported" });
+      update(trust ? { kind: "confirmed", trust } : { kind: scoped ? "unconfirmed" : "unsupported" });
     } catch (error) {
       if (request !== sequence.current) return;
       if (!scoped && unsupported(error)) update({ kind: "unsupported" });
@@ -83,18 +87,26 @@ function GrantCard({ extension, editable = true, client, scoped }: Props & { sco
     const previous = latest.current;
     if (!editable || previous.kind !== "confirmed" || previous !== state) return;
     const request = ++sequence.current;
+    setConflicted(false);
     update({ kind: "saving", trust: next });
     try {
-      await setScopedExtensionTrust(client, extension, next);
+      await setScopedExtensionTrust(client, extension, next, previous.trust.revision);
     } catch (error) {
-      if (request === sequence.current) {
-        update({ kind: "saving", trust: previous.trust });
-        if (!isAbort(error)) toast(t("settings-extensioninfoaccess.save_failed", { error: errorText(error) }), "error");
+      if (request !== sequence.current) return;
+      if (isExtensionTrustConflict(error)) {
+        setConflicted(true);
+        const current = extensionTrustConflictCurrent(error, extension);
+        if (current) {
+          update({ kind: "confirmed", trust: current });
+          return;
+        }
+      } else if (!isAbort(error)) {
+        toast(t("settings-extensioninfoaccess.save_failed", { error: errorText(error) }), "error");
       }
-    } finally {
-      // A failed response can leave the write's outcome unknown. Recheck before enabling edits again.
-      if (request === sequence.current) void load(true);
+      update({ kind: "saving", trust: previous.trust });
     }
+    // A response without a usable current grant still needs verification before enabling edits.
+    if (request === sequence.current) void load(true);
   };
 
   if (state.kind === "unsupported") return null;
@@ -104,6 +116,7 @@ function GrantCard({ extension, editable = true, client, scoped }: Props & { sco
   return (
     <div data-extension-info-access>
       <Group title={t("settings-extensioninfoaccess.title")} footer={trust ? t(owner ? "settings-extensioninfoaccess.owner_footer" : "settings-extensioninfoaccess.footer") : undefined}>
+        {conflicted && <SettingsHint alert>{t("settings-extensioninfoaccess.conflict_review")}</SettingsHint>}
         {state.kind === "loading" && <Row label={<Loading />} />}
         {(state.kind === "failed" || state.kind === "unconfirmed") && (
           <RowFailed

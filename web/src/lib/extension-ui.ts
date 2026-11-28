@@ -9,8 +9,11 @@ import { parse as parseRoute, type Route } from "./router";
 // inbox_item (docs/extensions/extensions.md "Inbox items") draws the body of an inbox item from the extension's own connector.
 import { api, ApiError, enc } from "./api";
 import { itemHeaders } from "./manager-choice";
+import type { ScopedAssistantClient } from "./scoped-assistant-api";
 import { extRoot } from "./extension-api";
-import { areaBands, colorOf, hue, imageLoadable, readV6 } from "./extension-ui-v6";
+import { colorOf } from "./extension-ui-colors";
+import { imageLoadable } from "./extension-ui-v6";
+import { readV6 } from "./extension-ui-v6-read";
 import { isHttps, isObject, readAction, readPush } from "./extension-ui-read";
 import { decodeSettingsPrefill } from "./settings-prefill";
 import { t } from "../i18n";
@@ -19,8 +22,11 @@ import type { UIColor, UIImageSource, UIRowAction, UIRowControl, UISpark, UITile
 import { HEALTH_INTAKE_UI } from "./health-intake-ui";
 import { SUBSCRIPTIONS_UI } from "./subscriptions-ui";
 import type { SceneCamera, SceneLabel, ScenePin, SceneShape } from "./extension-wire";
+import type { UITone } from "./extension-ui-slots";
+import { TONES, toneOf } from "./extension-ui-presentation";
 
-export { isHttps };
+export * from "./extension-ui-slots";
+export * from "./extension-ui-presentation";
 
 /**
  * The UI version the web draws (context.ui_version): all of 13, including a code's navigate (CodeViews.tsx), the map
@@ -28,8 +34,6 @@ export { isHttps };
  * (ViewBody8.tsx) and a tile's gauge (ViewBody9.tsx).
  */
 export const UI_VERSION = 13;
-
-export type UITone = "neutral" | "positive" | "caution" | "danger";
 
 export interface UIAction {
   id: string;
@@ -431,37 +435,6 @@ export interface UIReview {
   value?: string;
 }
 
-/** Where an extension draws (GET /api/v1/extensions/-/ui, and an extension detail's `ui`). */
-export interface UIPlace {
-  extension: string;
-  /** The extension's name (UI version 2). */
-  extension_name?: string;
-  id: string;
-  title: string;
-  placement: "plugin_page" | "launcher_section" | "nav_page" | "overview_card" | "machine_section" | "inbox_item" | string;
-  /** compact (a card) or full (a page, a section). */
-  size?: "compact" | "full" | string;
-  /** A nav_page's icon, from UI_ICONS (the row icons). */
-  icon?: string;
-  /** The page (nav_page or plugin_page of the same extension) an overview_card opens. */
-  opens?: string;
-  /** On a nav_page's entry; updated by the plugin_ui event. */
-  badge?: UIBadge | null;
-  /** The connector whose inbox items an inbox_item draws (the items' `source`). */
-  connector?: string;
-  /** The sidebar group a nav_page goes in unless the user put it elsewhere (#9071), its title in the app's language. */
-  group?: { id: string; title: string };
-  /** A nav_page's icon color (a named Color), drawn only with Colored sidebar icons (#10822); colorOf reads it. */
-  icon_color?: string;
-  /** Optional versioned URL of the installed extension's bundled brand icon (`assets/icon.png`), when present (#17983). */
-  icon_url?: string;
-}
-
-export interface UIBadge {
-  text: string;
-  tone?: UITone;
-}
-
 /** What a button's press answered: a new view, a word, a link; nothing at all: draw again. */
 export interface UIActionResult {
   view?: UIView;
@@ -519,25 +492,6 @@ export function uiContext(context?: UIContext): UIContextSent {
 
 // ── the hub ─────────────────────────────────────────────
 
-/** The extensions' places of a placement; no placement: every slot's but launcher sections' (nav, overview, machines).
- *  Asks with `pages_overview=1` when Overview cards are in scope so Dashboards watch cards (`-pages`, `g_<hex>`) are
- *  listed for Overview (docs/assistant/dashboards.md "Overview (web)").
- *  `manager`: whose extensions (several managers, docs/assistant/managers.md "Clients"); none: the default's. */
-export function uiPlaces(placement: string, launcher?: string, machine?: string, manager?: string): Promise<UIPlace[]> {
-  const q = new URLSearchParams(placement ? { placement } : {});
-  if (!placement || placement === "overview_card") q.set("pages_overview", "1");
-  if (launcher) q.set("launcher", launcher);
-  if (machine) q.set("machine", machine);
-  return api<{ ui?: UIPlace[] }>(`${extRoot()}/-/ui${q.size ? `?${q}` : ""}`, { headers: itemHeaders(manager) }).then((r) => (Array.isArray(r.ui) ? r.ui.map(placeOf) : []));
-}
-
-/** A place as either kind of hub lists it: the extension's id and name under the new keys (an older hub says plugin,
- *  plugin_name). */
-export function placeOf(u: UIPlace & { plugin?: string; plugin_name?: string }): UIPlace {
-  const { plugin, plugin_name, ...rest } = u;
-  return { ...rest, extension: u.extension ?? plugin ?? "", ...((u.extension_name ?? plugin_name) ? { extension_name: u.extension_name ?? plugin_name } : {}) };
-}
-
 // The manager's own pages are drawn and pressed like an extension's page under a reserved id (ids never start with "-"):
 // where each is asked. The health pages (#13176) name the health space, which stays the default manager's whichever
 // assistant the Persona page shows (lib/manager-choice.ts `managerHeaderFor` adds none to a request with `space=`).
@@ -551,28 +505,27 @@ export const isReservedUI = (extension: string): boolean => Object.hasOwn(RESERV
  *  HTTP only and never open the native UI stream, the reserved ids above and those asked at the extensions' own path
  *  alike (Dashboards' `-pages`, #15017; the hub answers the stream's open for them with `negotiation`). */
 export const httpOnlyUI = (extension: string): boolean => extension.startsWith("-");
-/** Dashboards' reserved id (#15017): the pages the assistant keeps, listed among the extensions' places and drawn at
- *  their path (/api/v1/extensions/-pages/-/ui/{index|pg_…}) by the default manager. */
-export const PAGES_UI = "-pages";
-/** The Dashboards place itself, the list of pages; every other id of `-pages` is one page (`pg_` and 16 hex). */
-export const PAGES_INDEX = "index";
 /** The hello feature of a hub whose default manager has Dashboards: Settings › Assistant shows their switch. */
 export const ASSISTANT_PAGES_FEATURE = "assistant_pages";
 export const uiPath = (extension: string, ui: string) =>
   (isReservedUI(extension) ? RESERVED_UI_PATHS[extension] : undefined) ?? `${extRoot()}/${enc(extension)}/-/ui/${enc(ui)}`;
 
-/** Draws the view (no action). A view that does not read at all is an error; unknown items are left out. `manager`:
- *  whose extension it is (another manager's inbox item, or computer); none: the default's. */
-export const renderUI = (extension: string, ui: string, context?: UIContext, state?: string, manager?: string) =>
-  api<{ view: unknown }>(uiPath(extension, ui), { method: "POST", json: { context: uiContext(context), ...(state ? { state } : {}) }, headers: itemHeaders(manager) }).then((r) => readView(r.view));
+/** Draws the view (no action). A view that does not read at all is an error; unknown items are left out. */
+function requestUI<T>(path: string, json: unknown, manager?: string, client?: ScopedAssistantClient) {
+  const mutation = { method: "POST", json } as const;
+  return client ? client.request<T>(path, mutation) : api<T>(path, { ...mutation, headers: itemHeaders(manager) });
+}
+
+export const renderUI = (extension: string, ui: string, context?: UIContext, state?: string, manager?: string, client?: ScopedAssistantClient) =>
+  requestUI<{ view: unknown }>(uiPath(extension, ui), { context: uiContext(context), ...(state ? { state } : {}) }, manager, client).then((r) => readView(r.view));
 
 /** A press of a button (or a row): the action's id, the view's state, and the fields' values when it submits. */
-export const actUI = (extension: string, ui: string, action: string, opts: { context?: UIContext; state?: string; values?: Record<string, string>; manager?: string } = {}) =>
-  api<UIActionResult>(uiPath(extension, ui), {
-    method: "POST",
-    json: { context: uiContext(opts.context), ...(opts.state ? { state: opts.state } : {}), action, ...(opts.values ? { values: opts.values } : {}) },
-    headers: itemHeaders(opts.manager),
-  }).then((r) => ({
+export const actUI = (extension: string, ui: string, action: string, opts: {
+  context?: UIContext; state?: string; values?: Record<string, string>; manager?: string; client?: ScopedAssistantClient;
+} = {}) =>
+  requestUI<UIActionResult>(uiPath(extension, ui), {
+    context: uiContext(opts.context), ...(opts.state ? { state: opts.state } : {}), action, ...(opts.values ? { values: opts.values } : {}),
+  }, opts.manager, opts.client).then((r) => ({
     ...r,
     view: r.view ? readView(r.view) : undefined,
     // UI version 5: components in place, read as a view's are
@@ -586,17 +539,6 @@ export const actUI = (extension: string, ui: string, action: string, opts: { con
 export const isUnsupported = (e: unknown) => e instanceof ApiError && e.status === 404 && e.code === "unsupported";
 
 // ── reading a view ──────────────────────────────────────
-
-const TONES: readonly string[] = ["neutral", "positive", "caution", "danger"];
-
-/** A tone the web knows, else neutral. */
-export const toneOf = (t?: string): UITone => (t && TONES.includes(t) ? (t as UITone) : "neutral");
-
-/** A ratio as a percentage the bar can draw: 0…100, whatever the extension sent. */
-export function percent(ratio?: number): number {
-  if (typeof ratio !== "number" || !Number.isFinite(ratio)) return 0;
-  return Math.round(Math.min(1, Math.max(0, ratio)) * 1000) / 10;
-}
 
 /** The fields of a view, by name, as they start: what the extension filled in (never a secret's), toggles "true" / "false". */
 export function fieldValues(view: UIView | null | undefined): Record<string, string> {
@@ -623,28 +565,6 @@ export function submitValues(view: UIView | null | undefined, values: Record<str
   const start = fieldValues(view);
   const out: Record<string, string> = {};
   for (const k of Object.keys(start)) out[k] = values[k] ?? start[k];
-  return out;
-}
-
-/** A number field typed into that does not read as a number. */
-export function numberProblem(text: string): string {
-  const s = text.trim();
-  return s && !Number.isFinite(Number(s)) ? t("lib-extension-ui.not_a_number") : "";
-}
-
-/** How a section lays out: metrics side by side, buttons in one row, everything else on its own line. */
-export type UIBlock = { kind: "metrics"; items: UIItem[] } | { kind: "buttons"; items: UIItem[] } | { kind: "item"; item: UIItem };
-
-export function blocks(items: UIItem[]): UIBlock[] {
-  const out: UIBlock[] = [];
-  for (const it of items) {
-    const last = out[out.length - 1];
-    if (it.type === "metric" || it.type === "button") {
-      const kind = it.type === "metric" ? "metrics" : "buttons";
-      if (last && last.kind === kind) last.items.push(it);
-      else out.push({ kind, items: [it] });
-    } else out.push({ kind: "item", item: it });
-  }
   return out;
 }
 
@@ -740,43 +660,6 @@ export function pushPage(stack: readonly UIPage[], push: UIPush, ui: string): UI
   const page: UIPage = { ui: push.ui || ui, ...(push.state !== undefined ? { state: push.state } : {}), ...(push.title ? { title: push.title } : {}) };
   const out = [...stack, page];
   return out.length > MAX_STACK ? [...out.slice(0, MAX_STACK - 1), page] : out;
-}
-
-/** The icons UI version 6 adds (docs/extensions/extensions.md "UI version 6"), on a row, a metric, a tile, a row action and a nav_page. */
-export const NEW_ICONS_6 = [
-  "home", "sofa", "light", "power", "fan", "thermometer", "droplet", "lock", "unlock", "door", "window", "camera", "video", "play",
-  "pause", "stop", "speaker", "music", "tv", "plug", "battery", "bolt", "sun", "moon", "cloud", "rain", "snow", "wind", "leaf", "car",
-  "location", "robot", "wifi", "shield", "trend_up", "trend_down", "wallet", "bank", "heart", "plus", "minus", "trash", "edit",
-  "refresh", "share", "info",
-] as const;
-
-/** The fixed icons a row may have (docs/extensions/extensions.md "Declarative UI"): each app draws its own; unknown ones are left out. */
-export const ROW_ICONS = [
-  "extension", "plugin", "chart", "gauge", "list", "bell", "doc", "calendar", "money", "person", "chat", "mail", "link", "folder",
-  "star", "check", "warning", "clock", "tag", "search", "settings", "branch", "commit", "code", "pull_request", "merge", "file",
-  // UI version 6: the home's and the markets' meanings
-  ...NEW_ICONS_6,
-] as const;
-export type RowIcon = (typeof ROW_ICONS)[number];
-
-/** A row's icon the web knows; undefined (no icon) for any other. */
-export const rowIcon = (name?: string): RowIcon | undefined => ((ROW_ICONS as readonly string[]).includes(name ?? "") ? (name as RowIcon) : undefined);
-
-/** Only https pictures load (no credentials go with them). */
-export const imageURL = (url?: string): string | undefined => (url && isHttps(url) ? url : undefined);
-
-/** The one or two letters a picture falls back on: the extension's, else the first letter of the title. */
-export function initials(text?: string, title?: string): string {
-  const t = (text ?? "").trim();
-  if (t) return Array.from(t).slice(0, 2).join("");
-  const first = Array.from((title ?? "").trim())[0];
-  return first ? first.toUpperCase() : "";
-}
-
-/** A table's cells, as many as it has columns (missing ones blank, extra ones dropped), at most 100 rows. */
-export function tableRows(item: UIItem): string[][] {
-  const n = item.columns?.length ?? 0;
-  return (item.rows ?? []).slice(0, 100).map((r) => Array.from({ length: n }, (_, i) => (typeof r[i] === "string" ? r[i] : r[i] == null ? "" : String(r[i]))));
 }
 
 /**
@@ -1212,226 +1095,4 @@ export function refreshDelay(view: UIView | null | undefined): number {
   const s = view?.refresh_after;
   if (typeof s !== "number" || !Number.isFinite(s) || s <= 0) return 0;
   return Math.min(86400, Math.max(30, s)) * 1000;
-}
-
-// ── slots ───────────────────────────────────────────────
-
-/** A nav_page's icons (docs/extensions/extensions.md "UI slots"): a row's whole set, the schema's NavIcon (#16281), and `map`;
- *  each app draws its own. `plugin` is `extension` under its name before #1844 (the hub still sends it). */
-export const UI_ICONS = [...ROW_ICONS, "map"] as const;
-export type UIIcon = (typeof UI_ICONS)[number];
-
-/** An icon the web knows, else extension. */
-export const uiIcon = (name?: string): UIIcon => ((UI_ICONS as readonly string[]).includes(name ?? "") ? (name as UIIcon) : "extension");
-
-/** The slots the web draws, besides an extension's own pages in its settings. */
-export const SLOTS = ["nav_page", "overview_card", "machine_section", "inbox_item"] as const;
-export type SlotName = (typeof SLOTS)[number];
-
-/** The places of one placement, in the hub's order; a placement the web does not know is never asked for. */
-export const placesOf = (list: readonly UIPlace[], placement: SlotName) => list.filter((u) => u.placement === placement);
-
-/**
- * The extension page that draws an inbox item's body (inbox_item): the one whose connector brought the item in (its
- * `source`). None: the item's own detail.
- */
-export const inboxItemPlace = (list: readonly UIPlace[], source?: string): UIPlace | undefined =>
-  source ? list.find((u) => u.placement === "inbox_item" && !!u.connector && u.connector === source) : undefined;
-
-/** The plugin_ui event: a nav_page's badge changed (null clears it). */
-export interface BadgeEvent {
-  extension: string;
-  id: string;
-  badge?: UIBadge | null;
-}
-
-/** The list with one badge changed; the same list when nothing did. */
-export function applyBadge(list: UIPlace[], ev: BadgeEvent): UIPlace[] {
-  const badge = ev.badge && typeof ev.badge.text === "string" && ev.badge.text ? { text: ev.badge.text, ...(ev.badge.tone ? { tone: ev.badge.tone } : {}) } : null;
-  let changed = false;
-  const out = list.map((u) => {
-    if (u.extension !== ev.extension || u.id !== ev.id) return u;
-    if ((u.badge?.text ?? "") === (badge?.text ?? "") && (u.badge?.tone ?? "") === (badge?.tone ?? "")) return u;
-    changed = true;
-    return { ...u, badge };
-  });
-  return changed ? out : list;
-}
-
-// ── charts ──────────────────────────────────────────────
-
-/** A number written short: 950, 1.2K, 3.4M, 2B; small ones with at most two decimals. */
-export function compactNumber(v: number): string {
-  if (!Number.isFinite(v)) return "—";
-  const a = Math.abs(v);
-  const sign = v < 0 ? "-" : "";
-  const short = (x: number) => {
-    const d = x >= 100 ? 0 : x >= 10 ? 1 : 2;
-    return String(Number(x.toFixed(d)));
-  };
-  // a value that rounds up into the next unit is written in it (999,950 → 1M, not 1000K)
-  for (const [n, u] of [[1e12, "T"], [1e9, "B"], [1e6, "M"], [1e3, "K"]] as const) {
-    if (a >= n * 0.9995) return sign + short(a / n) + u;
-  }
-  return sign + short(a);
-}
-
-/** A point's value as the chart writes it: the extension's display, else a short number with the unit. */
-export const pointText = (p: ChartPoint, unit?: string) => p.display || `${compactNumber(p.value)}${unit ? ` ${unit}` : ""}`;
-
-/** A linear scale from a domain to a range. */
-export const linear = (d0: number, d1: number, r0: number, r1: number) => (v: number) => (d1 === d0 ? (r0 + r1) / 2 : r0 + ((v - d0) / (d1 - d0)) * (r1 - r0));
-
-/**
- * Round ticks around the values, zero always in (bars grow from it): the axis's bottom, top and its ticks. `zero`
- * false (UI version 6: a candlestick's prices): only around the values.
- */
-export function niceTicks(min: number, max: number, count = 4, zero = true): { lo: number; hi: number; ticks: number[] } {
-  let lo = zero ? Math.min(0, min) : min;
-  let hi = zero ? Math.max(0, max) : max;
-  if (!Number.isFinite(lo) || !Number.isFinite(hi)) return { lo: 0, hi: 1, ticks: [0, 1] };
-  if (hi === lo) hi = lo + 1;
-  const raw = (hi - lo) / Math.max(1, count);
-  const mag = 10 ** Math.floor(Math.log10(raw));
-  const step = ([1, 2, 2.5, 5, 10].find((m) => m * mag >= raw - 1e-12) ?? 10) * mag;
-  lo = Math.floor(lo / step + 1e-9) * step;
-  hi = Math.ceil(hi / step - 1e-9) * step;
-  const ticks: number[] = [];
-  for (let v = lo; v <= hi + step / 2; v += step) ticks.push(Number(v.toPrecision(12)));
-  return { lo, hi, ticks };
-}
-
-/** Each label's span of the bar (or point) at a label; stacked: positives on positives, negatives under negatives. */
-export interface BarSpan {
-  series: number;
-  from: number;
-  to: number;
-  /** The outermost of its stack (or any grouped bar): its free end is rounded. */
-  end: boolean;
-}
-
-export function barSpans(series: ChartSeries[], stacked: boolean): BarSpan[][] {
-  const n = series[0]?.points.length ?? 0;
-  const out: BarSpan[][] = [];
-  for (let i = 0; i < n; i++) {
-    const col: BarSpan[] = [];
-    let up = 0;
-    let down = 0;
-    series.forEach((s, k) => {
-      const v = s.points[i]?.value ?? 0;
-      if (!stacked) col.push({ series: k, from: 0, to: v, end: true });
-      else if (v >= 0) col.push({ series: k, from: up, to: (up += v), end: false });
-      else col.push({ series: k, from: down, to: (down += v), end: false });
-    });
-    if (stacked) {
-      // the last non-empty span on each side carries the rounded end
-      const top = col.filter((b) => b.to > b.from).pop();
-      const bottom = col.filter((b) => b.to < b.from).pop();
-      if (top) top.end = true;
-      if (bottom) bottom.end = true;
-    }
-    out.push(col);
-  }
-  return out;
-}
-
-/** The lowest and highest a chart reaches (stacked: the sums). */
-export function chartExtent(series: ChartSeries[], kind: string, stacked: boolean): [number, number] {
-  const vals =
-    kind === "bar" && stacked
-      ? barSpans(series, true).flatMap((c) => c.map((b) => b.to))
-      : kind === "area" && stacked
-        ? areaBands(series, true).flatMap((s) => s.map((b) => b.to))
-        : series.flatMap((s) => s.points.map((p) => p.value));
-  return vals.length ? [Math.min(...vals), Math.max(...vals)] : [0, 1];
-}
-
-/** About how wide a label is drawn, in px: CJK one em, the rest about 0.6 em. */
-export function labelWidth(text: string, px: number): number {
-  let w = 0;
-  for (const ch of text) w += /[\u2e80-\u9fff\uac00-\ud7af\uff00-\uffef]/.test(ch) ? px : px * 0.6;
-  return w;
-}
-
-/**
- * The labels to write under a chart so none overlap: every k-th (the smallest k that fits), the last one too when it
- * fits (else it takes the place of the one before). `xs` are their centers; the first and last are drawn flush with the
- * edges of [0, width].
- */
-export function thinLabels(labels: string[], xs: number[], width: number, px = 10.5, gap = 8): number[] {
-  const n = labels.length;
-  if (!n) return [];
-  const span = (i: number): [number, number] => {
-    const w = labelWidth(labels[i], px);
-    const a = Math.min(Math.max(0, xs[i] - w / 2), Math.max(0, width - w));
-    return [a, a + w];
-  };
-  const fits = (list: number[]) => list.every((i, j) => j === 0 || span(list[j - 1])[1] + gap <= span(i)[0]);
-  for (let k = 1; k <= n; k++) {
-    const list: number[] = [];
-    for (let i = 0; i < n; i += k) list.push(i);
-    if (!fits(list)) continue;
-    if (list[list.length - 1] !== n - 1) {
-      const withLast = [...list, n - 1];
-      if (fits(withLast)) return withLast;
-      const swapped = [...list.slice(0, -1), n - 1];
-      if (fits(swapped)) return swapped;
-    }
-    return list;
-  }
-  return [n - 1];
-}
-
-/** A compact chart writes only the first and the last label, when both fit; else the last. */
-export function edgeLabels(labels: string[], width: number, px = 10.5, gap = 8): number[] {
-  const n = labels.length;
-  if (n <= 1) return n ? [0] : [];
-  return labelWidth(labels[0], px) + labelWidth(labels[n - 1], px) + gap <= width ? [0, n - 1] : [n - 1];
-}
-
-const TONE_COLOR: Record<UITone, string> = { neutral: "var(--ink-3)", positive: "var(--green)", caution: "var(--orange)", danger: "var(--red)" };
-
-/**
- * The colors of a chart's series: a tone is its role color (an unknown one neutral); the rest take the web's series
- * colors in order (the first the main one), counted among the series without a tone.
- */
-export function seriesColors(series: ChartSeries[]): string[] {
-  let slot = 0;
-  // UI version 6: a named color is the web's token of it (an unknown one takes the next of the palette)
-  return series.map((s) => (colorOf(s.color) ? hue(s.color) : s.tone ? TONE_COLOR[toneOf(s.tone)] : `var(--series-${(slot++ % 4) + 1})`));
-}
-
-/**
- * The colors of a donut's or a pie's slices: the series' named color for the first, then the palette (the series colors
- * and then the named hues, so eight slices never repeat).
- */
-export function sliceColors(n: number): string[] {
-  const more = ["teal", "amber", "indigo", "orange"];
-  return Array.from({ length: n }, (_, i) => (i < 4 ? `var(--series-${i + 1})` : `var(--hue-${more[(i - 4) % more.length]})`));
-}
-
-/** One segment of a single category's horizontal share bar: its series index, value and share of the total (0…1). */
-export interface SharePart {
-  series: number;
-  value: number;
-  ratio: number;
-}
-
-/**
- * Whether a stacked bar chart is one category's shares — every series holds exactly one point, all values finite and
- * non-negative and the total positive. A persona-card stacked_bar is always this shape (a single day's parts), so it
- * reads as a horizontal segmented bar rather than a lone column; a chart with two or more categories stays columns for
- * the comparison. The same rule on every app (docs/extensions/extensions.md "New items" chart; issue #5386).
- */
-export function stackedShare(item: Pick<UIItem, "kind" | "stacked" | "series">): SharePart[] | null {
-  const series = item.series ?? [];
-  if (item.kind !== "bar" || !item.stacked || series.length === 0) return null;
-  if (series.some((s) => s.points.length !== 1)) return null;
-  const values = series.map((s) => s.points[0].value);
-  if (values.some((v) => !Number.isFinite(v) || v < 0)) return null;
-  const total = values.reduce((a, b) => a + b, 0);
-  if (total <= 0) return null;
-  const scale = Number.isFinite(total) ? 1 : Math.max(...values);
-  const scaledTotal = values.reduce((a, b) => a + b / scale, 0);
-  return values.map((value, i) => ({ series: i, value, ratio: value / scale / scaledTotal }));
 }

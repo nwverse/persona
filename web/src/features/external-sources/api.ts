@@ -16,6 +16,7 @@ export interface ExternalRef {
 }
 
 export type TargetKind = "direction" | "todo";
+export type ExternalTargetStatus = "open" | "completed" | "cancelled";
 export type ForwardMode = "off" | "realtime" | "digest" | "on_demand";
 export type ActionRole = "owner" | "fyi";
 export type NewItemPolicy = "ask_owner" | "auto_todo";
@@ -48,6 +49,7 @@ export type BindingMatch = ExternalTarget & {
   external_ref: ExternalRef;
   target_title?: string;
   target_done?: boolean;
+  target_status?: ExternalTargetStatus;
 } & (
   | { source: "explicit"; binding_id: string }
   | { source: "repository_link"; repository_role: "delivery" | "reference" }
@@ -57,6 +59,7 @@ export interface ExternalBindingSummary {
   bindings: BindingMatch[];
   omitted_done_count?: number;
   total_count?: number;
+  done_only_supported?: boolean;
 }
 
 export interface NormalizedBindingSummary {
@@ -64,6 +67,7 @@ export interface NormalizedBindingSummary {
   omittedDoneCount: number;
   totalCount: number;
   hasServerCounts: boolean;
+  doneOnlySupported: boolean;
 }
 
 type LookupMatch = BindingMatch | (ExternalTarget & { external_ref: ExternalRef; source: "lark_topic" });
@@ -146,6 +150,20 @@ function summaryRepoKey(binding: BindingMatch): string {
   ]);
 }
 
+export function externalBindingSummaryKey(binding: BindingMatch): string {
+  return binding.source === "explicit" ? `explicit:${binding.binding_id}` : `repo:${summaryRepoKey(binding)}`;
+}
+
+export function externalTargetStatus(binding: BindingMatch): ExternalTargetStatus | "unknown" | undefined {
+  switch (binding.target_status) {
+    case "open":
+    case "completed":
+    case "cancelled": return binding.target_status;
+    case undefined: return binding.target_done ? "completed" : undefined;
+    default: return "unknown";
+  }
+}
+
 /**
  * Deduplicates repository-link projections for the same `(external_ref, target_kind, target_id)` (preferring
  * `delivery` over `reference`, keeping distinct targets and explicit bindings separate) and normalizes optional
@@ -177,6 +195,7 @@ export function normalizeExternalBindingSummary(raw?: ExternalBindingSummary): N
         ...binding,
         target_title: binding.target_title?.trim() ? binding.target_title : existing.target_title,
         target_done: binding.target_done ?? existing.target_done,
+        target_status: binding.target_status ?? existing.target_status,
       };
     }
   }
@@ -190,7 +209,7 @@ export function normalizeExternalBindingSummary(raw?: ExternalBindingSummary): N
   const hasServerCounts = serverTotal !== undefined || raw?.omitted_done_count !== undefined;
   const totalCount = serverTotal !== undefined && bindings.length === rawBindings.length ? serverTotal : bindings.length;
 
-  return { bindings, omittedDoneCount, totalCount, hasServerCounts };
+  return { bindings, omittedDoneCount, totalCount, hasServerCounts, doneOnlySupported: raw?.done_only_supported === true };
 }
 
 export function externalBindingSummary(
@@ -198,15 +217,32 @@ export function externalBindingSummary(
   provider?: string,
   channel?: string,
   signal?: AbortSignal,
-  includeDone?: boolean,
+  range: "active" | "all" | "finished" = "active",
 ) {
   return api<ExternalBindingSummary>(withQuery(`${BINDINGS}/summary`, {
     provider,
     channel,
-    include_done: includeDone ? "true" : undefined,
+    include_done: range === "all" ? "true" : undefined,
+    done_only: range === "finished" ? "true" : undefined,
   }), {
     headers: ownerHeaders(manager), signal,
   });
+}
+
+/** Fetch finished work on demand. Older summary routes only offer their combined list. */
+export async function externalFinishedBindingSummary(
+  manager: string, provider?: string, channel?: string, signal?: AbortSignal, doneOnlySupported = true,
+) {
+  if (doneOnlySupported) {
+    const finished = await externalBindingSummary(manager, provider, channel, signal, "finished");
+    if (finished.done_only_supported === true) return normalizeExternalBindingSummary(finished);
+  }
+  const summary = normalizeExternalBindingSummary(await externalBindingSummary(manager, provider, channel, signal, "all"));
+  const bindings = summary.bindings.filter((binding) => {
+    const status = externalTargetStatus(binding);
+    return status === "completed" || status === "cancelled";
+  });
+  return { ...summary, bindings, totalCount: bindings.length };
 }
 
 export function readExternalPolicy(manager: string, ref: ExternalRef, signal?: AbortSignal) {

@@ -119,6 +119,7 @@ describe("another manager's extension page", () => {
     act(() => root.render(<Extensions open="example-wechat@m-1" onOpen={() => {}} onChannel={onChannel} onConnector={onConnector} />));
     await flush();
     expect(calls.find((c) => /example-wechat\/-\/\?entry_lists=1$/.test(c.url))?.header).toBe("m-1");
+    expect(calls.find((c) => c.url.endsWith("/connectors"))?.header).toBe("m-1");
     expect(calls.some((c) => c.url.includes("/external-source-bindings/summary") && c.header === "m-1")).toBe(true);
     // m-1's copy (inbox on), not the default's (off)
     const sw = host.querySelector<HTMLButtonElement>('[role="switch"][aria-label="加入收件箱"]')!;
@@ -167,10 +168,10 @@ describe("another manager's extension page", () => {
     expect(calls.filter((c) => c.url.endsWith("/assistant/extension-trust")).map((c) => c.header)).toEqual(["assistant"]);
     const detail = calls.find((c) => /example-wechat\/-\/\?entry_lists=1$/.test(c.url));
     expect(detail?.header).toBe("assistant");
-    expect(calls.filter((c) => c !== detail && !c.url.endsWith("/managers") && !c.url.endsWith("/assistant/extension-trust")).every((c) => !c.header)).toBe(true);
+    expect(calls.find((c) => c.url.endsWith("/connectors"))?.header).toBe("assistant");
   });
 
-  it("pins the default assistant on external-source reads even when another assistant is chosen", async () => {
+  it("targets the default assistant on external-source reads even when another assistant is chosen", async () => {
     setRoster(ROSTER);
     act(() => chooseManager("m-1"));
     await import("../../features/external-sources/ExternalSourceSettings");
@@ -262,7 +263,8 @@ describe("another manager's connector and channel pages", () => {
     await flush();
     expect(host.textContent).toContain("work@example.com");
     expect(host.textContent).not.toContain("home@example.com");
-    expect(managerHeaderFor("/connectors/wechat/settings")).toBe("m-1");
+    expect(calls.some((c) => c.url.endsWith("/connectors") && c.header === "m-1")).toBe(true);
+    expect(managerHeaderFor("/connectors/wechat/settings")).toBeUndefined();
     act(() => root.render(<Connectors open="wechat" onOpen={() => {}} />));
     await flush();
     expect(host.textContent).toContain("home@example.com");
@@ -286,7 +288,8 @@ describe("a page opened by an address that names no assistant, or another one", 
     await flush();
     expect(host.textContent).toContain("work@example.com");
     expect(host.textContent).not.toContain("home@example.com");
-    expect(managerHeaderFor("/connectors/wechat/settings")).toBe("m-1");
+    expect(calls.some((c) => c.url.endsWith("/connectors") && c.header === "m-1")).toBe(true);
+    expect(managerHeaderFor("/connectors/wechat/settings")).toBeUndefined();
     act(() => root.render(<ChannelPage id="wechat" onBack={() => {}} onSettings={() => {}} />));
     await act(async () => vi.dynamicImportSettled());
     await flush();

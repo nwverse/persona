@@ -3,16 +3,6 @@
     {
       "filename": "trae.svg",
       "idiom": "universal"
-    },
-    {
-      "appearances": [
-        {
-          "appearance": "luminosity",
-          "value": "dark"
-        }
-      ],
-      "filename": "trae-dark.svg",
-      "idiom": "universal"
     }
   ],
   "info": {
@@ -21,6 +11,6 @@
   },
   "properties": {
     "preserves-vector-representation": true,
-    "template-rendering-intent": "original"
+    "template-rendering-intent": "template"
   }
 }

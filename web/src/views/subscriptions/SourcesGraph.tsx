@@ -28,8 +28,13 @@ import { ROW_ICON } from "../extensions/ViewBody";
 const LINK = "color-mix(in srgb, var(--ink-3) 45%, transparent)";
 const LINK_IDLE = "var(--line-strong)";
 
-export function SourcesGraphView({ assistant, onOpen, onAsk }: { assistant: string; onOpen: (state: string) => void; onAsk: (text: string) => void }) {
-  const { graph, error } = useSourcesGraph();
+export function SourcesGraphView({ assistant, onOpen, onAsk, client }: {
+  assistant: string;
+  onOpen: (state: string) => void;
+  onAsk: (text: string) => void;
+  client: Parameters<typeof useSourcesGraph>[0];
+}) {
+  const { graph, error } = useSourcesGraph(client);
   const box = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(0);
   const [pick, setPick] = useState<GraphPick>(null);

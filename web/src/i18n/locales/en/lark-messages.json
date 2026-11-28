@@ -35,8 +35,10 @@
   "pin_agent": "Pin",
   "unpin_agent": "Unpin",
   "kind_agent": "AI assistant",
+  "kind_coding": "Coding Agent",
   "filter_label": "Show",
   "filter_all": "All",
   "filter_lark": "Lark",
-  "filter_agents": "AI assistants"
+  "filter_agents": "AI assistants",
+  "filter_coding": "Coding Agents"
 }

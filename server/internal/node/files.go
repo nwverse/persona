@@ -303,6 +303,8 @@ type PathStat struct {
 	Path string `json:"path"` // as asked
 	Kind string `json:"kind"` // with detail also "link": a symlink whose target is not there (LinkBroken)
 	Size int64  `json:"size,omitempty"`
+	// MissingConfirmed distinguishes a filesystem result from a timeout or a hidden path.
+	MissingConfirmed bool `json:"missing_confirmed,omitempty"`
 
 	// With detail (the Info sheet, files_info.go): permission bits as chmod takes them, owner and group names (numbers
 	// when unknown), the times the system keeps, a folder's item count, and for a symlink what it says, the real path
@@ -387,6 +389,8 @@ func (n *Node) statPath(asked, cwd string) PathStat {
 		s.Kind, s.Size = "file", st.Size()
 	case errors.Is(err, fs.ErrPermission):
 		s.Kind = "denied"
+	case errors.Is(err, fs.ErrNotExist):
+		s.MissingConfirmed = true
 	}
 	return s
 }
