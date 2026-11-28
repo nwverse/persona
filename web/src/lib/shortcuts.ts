@@ -213,7 +213,7 @@ export interface ShortcutDef {
   icon?: IconName;
 }
 
-/** A command with its localized name, supplied by shortcut-catalog.ts to the lazy UI. */
+/** A command with its localized name, supplied by shortcut-labels.ts to the lazy UI. */
 export type LabeledShortcutDef = ShortcutDef & { label: string };
 
 /**

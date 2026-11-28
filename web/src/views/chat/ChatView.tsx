@@ -113,8 +113,7 @@ import { useFoldSearch } from "./useFoldSearch";
 import { DeleteSessionDialog, preloadSessionDialogs, RenameDialog, RenameSpaceDialog, renameTitle, SessionInfoDialog } from "./SessionDialogs";
 import { PermissionPicker, usePlanMode } from "./PermissionPicker";
 import { permissionsCommand } from "../../lib/permissions-command";
-import { archiveCloseItems, closeItems } from "../AgentMenus";
-import { groupAgentMenu } from "../agent-menu-layout";
+import { agentMenuLayout, archiveCloseItems, closeItems } from "../AgentMenus";
 import { ChatSidebarButton } from "../ShellSwitch";
 import { appArchiveDeps, offerSessionDelete, restoreAgent, useArchived } from "../../lib/agent-archives";
 import { UltracodeLostNote } from "./Ultracode";
@@ -151,8 +150,7 @@ import { displayLines, getFeedState, loadedFrom, loadFeed, loadToday, sendRouted
 import { splitBackgroundActivity } from "../../lib/quiet-activity";
 import { CardConversation } from "../../ui/AssistantCard";
 import { sessionMarkName } from "../../ui/AgentMark";
-import { CodingAgentAvatar } from "../../ui/CodingAgentAvatar";
-import { codingAgentAvatarLabel, resolveCodingAgentAvatar, resolveHostingEngine } from "../../lib/coding-agent-avatar";
+import { avatarParts, CodingAgentAvatar } from "../../ui/CodingAgentAvatar";
 import { sessionAgentName } from "../../lib/agent-kind";
 import { AssistantActionBar, DayLine, FeedLineView, QuickResultCard, RouteChip } from "../assistant/Tasks";
 import { groupAssistantLines, HandoffFeedRun, HandoffGroupStateContext } from "../assistant/Handoff";
@@ -3647,7 +3645,10 @@ export const Header = memo(function Header({
       ]
     : tasksItem;
   const panelItems = chrome?.items ?? [];
-  const sessionItems = isAgentMenu ? groupAgentMenu(own) : own;
+  // a single Agent's menu is laid out by views/agent-menu-layout.ts, which comes with its first opening (#18057): the menu
+  // opens once it is in, never in the order before it. Grouped or not, it has items exactly when `own` has.
+  const menuLayout = agentMenuLayout.useModule(isAgentMenu && Boolean(menu.anchor));
+  const sessionItems = isAgentMenu && menuLayout ? menuLayout.groupAgentMenu(own) : own;
   const items = panelItems.length && sessionItems.length
     ? [...panelItems, { ...sessionItems[0], divider: true }, ...sessionItems.slice(1)]
     : [...panelItems, ...sessionItems];
@@ -3794,7 +3795,7 @@ export const Header = memo(function Header({
       {chrome?.page && <IconButton icon="chat" label={t("chat-chatview.open_agent_page")} onClick={openAgentPage} />}
       {chrome && <IconButton icon="x" label={t("sidepanel.close")} onClick={chrome.onClose} />}
       </div>
-      {menu.anchor && <Menu anchor={menu.anchor} onClose={menu.close} align={menuAlign} items={items} />}
+      {menu.anchor && (menuLayout || !isAgentMenu) && <Menu anchor={menu.anchor} onClose={menu.close} align={menuAlign} items={items} />}
       {tabs.anchor && (
         <Menu
           anchor={tabs.anchor}
@@ -3824,8 +3825,10 @@ export const Header = memo(function Header({
 export function AgentDeviceMark({ session, machineName }: { session: Session; machineName: string }) {
   const offline = useStore((s) => s.machines.find((m) => m.id === session.machine_id)?.online === false);
   const where = t(offline ? "chat-chatview.agent_device_offline" : "chat-chatview.agent_device", { device: machineName });
-  const engine = resolveHostingEngine(session);
-  const agent = engine ? codingAgentAvatarLabel(resolveCodingAgentAvatar(session), engine) : sessionMarkName(session);
+  // the engine's name comes with the avatar's tables (ui/CodingAgentAvatar.tsx avatarParts); until then the Agent's own
+  const parts = avatarParts.useModule();
+  const engine = parts?.resolveHostingEngine(session);
+  const agent = parts && engine ? parts.codingAgentAvatarLabel(parts.resolveCodingAgentAvatar(session), engine) : sessionMarkName(session);
   const title = engine ? `${agent} · ${where}` : where;
   // the hover is cindy's sentence (with model/engine prefix when a host is present); the spoken name names all three
   return (

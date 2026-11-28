@@ -130,7 +130,7 @@ export interface AppCommandInput {
   run: (id: string, digit?: number) => void;
   /** The machines, in the order ⌘1–9 counts them. */
   machines: { id: string; name: string }[];
-  /** Localized commands and scope headings, supplied by the lazy palette's shortcut-catalog.ts. */
+  /** Localized commands and scope headings, supplied by the lazy palette's shortcut-labels.ts. */
   shortcuts: readonly LabeledShortcutDef[];
   scopeLabels: Readonly<Record<ShortcutScope, string>>;
   /** Commands that have no shortcut ("New agent…"). */

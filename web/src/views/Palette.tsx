@@ -28,7 +28,7 @@ import { composing } from "../lib/send-history";
 import { useAgentSessions } from "../lib/sessions";
 import { PALETTE_RECENT_CHATS, shownChats, useRecentChats } from "../lib/recent-chats";
 import { chordParts, handlerOf, runShortcut, useBindings, type Bindings } from "../lib/shortcuts";
-import { SCOPE_LABEL, SHORTCUTS } from "../lib/shortcut-catalog";
+import { SCOPE_LABEL, SHORTCUTS } from "../lib/shortcut-labels";
 import { useStore } from "../lib/store";
 import { buildTerminalTree, type PanesResponse } from "../lib/terminals";
 import { NO_PINS, type AgentPins } from "../lib/pins";
