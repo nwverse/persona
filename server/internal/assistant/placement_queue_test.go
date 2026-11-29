@@ -3,6 +3,7 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +16,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -483,7 +486,7 @@ func TestPlacementAssignEnforcesHardConstraintsAdmissionAndCAS(t *testing.T) {
 		e.f.nodes = map[string]nodeAnswer{}
 	}
 	e.f.nodes["fs.stat"] = func(_ string, _ json.RawMessage) (any, error) {
-		return map[string]any{"stats": []map[string]string{{"path": "/home/linux/repo", "kind": "missing"}}}, nil
+		return directoryStats("/home/linux/repo", "missing"), nil
 	}
 	e.f.mu.Unlock()
 	rec = e.doReq(http.MethodPost, "/api/v1/assistant/placement/"+todoID+"/assign", roleExtension, "sched-ext", `{"machine":"linux-idle","reason":"try missing dir","version":1}`)
@@ -1460,4 +1463,103 @@ func TestPlacementAssignUnhealthyDefaultLauncherNamesResolvedLauncher(t *testing
 	if starts := taskStartMachines(e.f.fakeHub); len(starts) != 0 {
 		t.Fatalf("refused assignment must not start an agent: %v", starts)
 	}
+}
+
+func TestTaskPlanRejectsConfirmedMissingDirectoryBeforeSaving(t *testing.T) {
+	for _, tc := range []struct {
+		name, machine               string
+		online                      map[string]bool
+		kind                        string
+		confirmed, rpcFails, refuse bool
+	}{
+		{name: "explicit", machine: "linux-idle", online: map[string]bool{"linux-idle": true, "hub-1": true}, kind: "missing", confirmed: true, refuse: true},
+		{name: "unique online with offline alternatives", online: map[string]bool{"linux-idle": true}, kind: "missing", confirmed: true, refuse: true},
+		{name: "another online candidate", online: map[string]bool{"linux-idle": true, "hub-1": true}, kind: "missing", confirmed: true},
+		{name: "only hub online", online: map[string]bool{"hub-1": true}, kind: "missing", confirmed: true, refuse: true},
+		{name: "offline candidates", online: map[string]bool{}, kind: "missing", confirmed: true},
+		{name: "legacy or timed out stat", online: map[string]bool{"linux-idle": true}, kind: "missing"},
+		{name: "connection failed after discovery", online: map[string]bool{"linux-idle": true}, rpcFails: true},
+		{name: "permission denied", online: map[string]bool{"linux-idle": true}, kind: "denied"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newPlacementTestEnv(t)
+			e.setDevicesOnline(tc.online)
+			e.f.nodes = map[string]nodeAnswer{"fs.stat": func(_ string, raw json.RawMessage) (any, error) {
+				if tc.rpcFails {
+					return nil, errors.New("connection closed")
+				}
+				return map[string]any{"stats": []map[string]any{{
+					"path": statRequestPath(t, raw), "kind": tc.kind, "missing_confirmed": tc.confirmed,
+				}}}, nil
+			}}
+			args := fmt.Sprintf(`{"tasks":[{"title":"Check directory","prompt":"Check the files","cwd":"~/repo",
+				"machine":%q,"workspace":"none","readonly":true,"user_requested":true,"goal":"Check directory"}]}`, tc.machine)
+			result, err := e.s.toolTaskPlan(t.Context(), "conv_pub", json.RawMessage(args))
+			if !tc.refuse {
+				if err != nil {
+					t.Fatal(err)
+				}
+				plan, err := e.s.loadPlan(t.Context(), extractPlanID(t, result))
+				if err != nil || plan.Tasks[0].Queue == nil || plan.Tasks[0].Queue.Key != pendingPlacementQueueKey {
+					t.Fatalf("retryable task did not queue: %#v, %v", plan, err)
+				}
+				return
+			}
+			var msg *i18n.Message
+			if !errors.As(err, &msg) || msg.Key != "assistant-tasks.placement_directory_missing" ||
+				msg.Args["machine"] == "" || msg.Args["directory"] == "" {
+				t.Fatalf("task_plan = %q, %v; want a missing directory with the machine and path", result, err)
+			}
+			plans, err := e.store.TaskPlansQueued(t.Context(), time.Time{})
+			if err != nil || len(plans) != 0 || len(e.s.todosOf(t.Context(), "*")) != 0 || len(e.placementEvents()) != 0 {
+				t.Fatalf("rejected plan left persisted work: plans=%d, err=%v", len(plans), err)
+			}
+		})
+	}
+}
+
+func TestPendingPlacementProjectsLatestReason(t *testing.T) {
+	e := newPlacementTestEnv(t)
+	ctx := t.Context()
+	e.setDevicesOnline(map[string]bool{})
+	result, err := e.s.toolTaskPlan(ctx, "conv_pub", json.RawMessage(`{"tasks":[{"title":"Queued directory check",
+		"prompt":"Check the files","cwd":"~/repo","workspace":"none","readonly":true,"user_requested":true,
+		"goal":"Check directory","placement_constraints":{"candidate_machines":["linux-idle"]}}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	planID := extractPlanID(t, result)
+	assertWait := func(detail string) {
+		t.Helper()
+		plan, err := e.s.loadPlan(ctx, planID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		task := plan.Tasks[0]
+		if task.Queue == nil || !strings.Contains(task.Queue.Reason, detail) {
+			t.Fatalf("persisted wait = %+v; want %q", task.Queue, detail)
+		}
+		cards, err := e.s.taskCards(ctx, []FeedItem{{Kind: feedPlan, Ref: planID}}, map[string]*TaskPlan{planID: plan})
+		if err != nil || len(cards) != 1 || cards[0].State != "waiting" || cards[0].Reason != task.Queue.Reason {
+			t.Errorf("task card = %+v, %v; want waiting with %q", cards, err, task.Queue.Reason)
+		}
+		got, err := e.s.toolTodo(ctx, "hub-1", "conv_pub", "todo_get", json.RawMessage(fmt.Sprintf(`{"id":%q}`, task.TodoID)))
+		if err != nil || !strings.Contains(got, task.Queue.Reason) {
+			t.Errorf("todo_get = %q, %v; want %q", got, err, task.Queue.Reason)
+		}
+		snapshot := prompts.RenderSnapshot(prompts.Snapshot{Tasks: e.s.snapshotTasks(ctx, "")})
+		if !strings.Contains(snapshot, task.Queue.Reason) {
+			t.Errorf("snapshot does not contain %q: %s", task.Queue.Reason, snapshot)
+		}
+	}
+	assertWait(i18n.T(e.s.lang(ctx), "assistant-tasks.placement_waiting"))
+	e.s.sweepPendingPlacement(ctx)
+	assertWait("Linux Idle: " + i18n.T(e.s.lang(ctx), "assistant-tasks.placement_hit_offline"))
+	e.setDevicesOnline(map[string]bool{"linux-idle": true})
+	e.f.nodes = map[string]nodeAnswer{"fs.stat": func(_ string, raw json.RawMessage) (any, error) {
+		return directoryStats(statRequestPath(t, raw), "missing"), nil
+	}}
+	e.advance(pendingPlacementRetryInterval)
+	e.s.sweepPendingPlacement(ctx)
+	assertWait("Linux Idle: " + i18n.T(e.s.lang(ctx), "assistant-tasks.placement_hit_directory_missing"))
 }

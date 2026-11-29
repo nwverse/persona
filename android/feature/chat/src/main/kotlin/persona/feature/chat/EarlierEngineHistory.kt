@@ -15,6 +15,8 @@ import androidx.compose.ui.res.stringResource
 import coil3.ImageLoader
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -177,10 +179,12 @@ internal class EarlierEngineHistory(private val repository: ChatRepository) {
         try {
             val items = repository.loadRange(window.session, item.seq, fold.throughSeq)
             if (started != generation(window.session)) return
-            check(items.any { it.id == fold.throughId } && items.none { it.kind == "fold" })
+            val matched = if (fold.throughId.isNotEmpty()) items.any { it.id == fold.throughId } else items.isNotEmpty()
+            check(matched && items.none { it.kind == "fold" })
             folds = folds + (key to items)
         } catch (cancelled: CancellationException) {
-            throw cancelled
+            if (!currentCoroutineContext().isActive) throw cancelled
+            if (started == generation(window.session)) failedFolds = failedFolds + key
         } catch (_: Exception) {
             if (started == generation(window.session)) failedFolds = failedFolds + key
         } finally {
@@ -208,7 +212,7 @@ internal fun earlierEngineLines(
         } ?: listOf(item.asLineItem())
     }
     val openWork = open.filter { it.window == window }.mapTo(mutableSetOf()) { it.item }
-    val lines = chatLines(rows, LineOptions(openWork = openWork)).lines
+    val lines = chatLines(rows, LineOptions(openWork = openWork, stale = true)).lines
     val marked = EngineChanges.mark(if (showModelChanges) ModelChanges.mark(lines) else lines)
     marked.asReversed().map { EarlierEngineLine(window, it) }
 }

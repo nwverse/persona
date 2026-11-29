@@ -250,10 +250,14 @@ func (t *turnTTFTTracker) annotate(id string, items []proto.Item, allowBind bool
 	return changed
 }
 
+func (t *turnTTFTTracker) mayAnnotateRaw(id string, raw json.RawMessage) bool {
+	return t != nil && len(raw) > 0 && t.has(id)
+}
+
 // annotateRaw patches the items array in a raw runtime session.items payload only when session id
 // has tracked TTFT state, keeping the fast path zero-overhead.
 func (t *turnTTFTTracker) annotateRaw(id string, raw json.RawMessage, field string, allowBind bool) json.RawMessage {
-	if !t.has(id) || len(raw) == 0 {
+	if !t.mayAnnotateRaw(id, raw) {
 		return raw
 	}
 	var obj map[string]json.RawMessage

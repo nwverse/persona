@@ -3,33 +3,26 @@ package assistant
 import (
 	"context"
 	"slices"
-	"strings"
 
 	"github.com/nwverse/persona/server/internal/channel"
 )
 
-type channelAdmissionKey struct {
-	channel, thread string
-	generation      uint64
-}
-
 type channelAdmission struct {
-	key        channelAdmissionKey
-	prev, done chan struct{}
+	binding     threadBindingRef
+	reservation threadBindingReservation
 }
 
-// admitChannelMessage claims the message, captures its binding generation and reserves its position atomically.
+// admitChannelMessage claims the message, selects its topic and reserves its position under the book lock.
 // No node or channel RPC runs under the book lock. Reserve before persisting the claim so a later command cannot
 // overtake a durable receipt. A failed write rolls both changes back for redelivery.
 func (s *Service) admitChannelMessage(ctx context.Context, id string, m channel.Message) (*channelAdmission, error) {
-	v2 := s.integrationsV2On(ctx)
-	var v channel.View
-	if v2 {
-		var err error
-		v, _, err = s.pluginChannelNow(ctx, id)
-		if err != nil {
-			return nil, err
-		}
+	v2, err := s.integrationsV2On(ctx)
+	if err != nil {
+		return nil, err
+	}
+	v, _, err := s.pluginChannelNow(ctx, id)
+	if err != nil {
+		return nil, err
 	}
 	c := &s.chans
 	c.mu.Lock()
@@ -42,23 +35,11 @@ func (s *Service) admitChannelMessage(ctx context.Context, id string, m channel.
 	if m.ID == "" || slices.Contains(seen, m.ID) {
 		return nil, nil
 	}
-	thread := strings.TrimSpace(m.Thread)
-	if v2 {
-		s.loadChannelsLocked(ctx)
-		if !c.loaded {
-			return nil, errChannelsUnread
-		}
-		thread = channelRouteKey(s.channelPrefLocked(id).ThreadMode.Effective(v.Capabilities.Threads), m)
+	binding, err := s.resolveThreadBindingLocked(ctx, id, m, v, v2)
+	if err != nil {
+		return nil, err
 	}
-	a := &channelAdmission{key: channelAdmissionKey{channel: id, thread: thread, generation: c.generation[id]}}
-	// An empty thread is this channel's ordinary route. Its replies fold into the latest
-	// receipt too, even when the earlier message's send RPC takes longer.
-	if c.receiving == nil {
-		c.receiving = map[channelAdmissionKey]chan struct{}{}
-	}
-	a.prev = c.receiving[a.key]
-	a.done = make(chan struct{})
-	c.receiving[a.key] = a.done
+	reservation := c.bindings.reserve(binding)
 	next := append(seen, m.ID)
 	if len(next) > channelSeenKeep {
 		next = next[len(next)-channelSeenKeep:]
@@ -70,40 +51,90 @@ func (s *Service) admitChannelMessage(ctx context.Context, id string, m channel.
 		} else {
 			delete(c.st.Seen, id)
 		}
-		if a.prev == nil {
-			delete(c.receiving, a.key)
-		} else {
-			c.receiving[a.key] = a.prev
-		}
+		c.bindings.rollback(reservation)
 		return nil, err
 	}
-	return a, nil
+	return &channelAdmission{binding: binding, reservation: reservation}, nil
 }
 
-// run keeps one binding generation's ordinary route or thread ordered. A new binding never waits for an old generation's RPC.
-// The routing code still gates destinations on the channel's threads capability.
+// run takes the topic version at the head of its queue so messages after /new use the new generation. An
+// unbound channel starts a new queue and fences work admitted by its previous binding.
 func (a *channelAdmission) run(s *Service, m channel.Message, action string) {
+	c := &s.chans
 	defer func() {
-		c := &s.chans
 		c.mu.Lock()
-		if c.receiving[a.key] == a.done {
-			delete(c.receiving, a.key)
-		}
-		close(a.done)
+		c.bindings.release(a.reservation)
 		c.mu.Unlock()
 	}()
-	if a.prev != nil {
-		<-a.prev
+	a.reservation.wait()
+	binding := a.binding
+	c.mu.Lock()
+	if topic, ok := c.threadTopic(binding); ok {
+		binding.generation = topic.Generation
 	}
-	s.channelReceiveInGeneration(a.key.channel, m, action, a.key.generation)
+	c.mu.Unlock()
+	s.receiveChannelMessage(binding, m, action)
 }
 
-func (s *Service) channelGeneration(id string) uint64 {
-	s.chans.mu.Lock()
-	defer s.chans.mu.Unlock()
-	return s.chans.generation[id]
+// threadBindingIndex owns in-memory queue tails and account generations. The channels book lock protects both.
+type threadBindingIndex struct {
+	generations map[string]uint64
+	pending     map[threadBindingQueueKey]chan struct{}
 }
 
-func (s *Service) channelGenerationCurrent(id string, generation uint64) bool {
-	return s.channelGeneration(id) == generation
+func (i *threadBindingIndex) generation(id string) uint64 { return i.generations[id] }
+
+func (i *threadBindingIndex) invalidate(id string) {
+	if i.generations == nil {
+		i.generations = make(map[string]uint64)
+	}
+	i.generations[id]++
+}
+
+type threadBindingQueueKey struct {
+	channel           string
+	topic             channelTopicID
+	channelGeneration uint64
+}
+
+func (c *channelsBook) topicQueued(channel string, topic channelTopicID) bool {
+	key := threadBindingQueueKey{channel: channel, topic: topic, channelGeneration: c.bindings.generation(channel)}
+	return c.bindings.pending[key] != nil
+}
+
+type threadBindingReservation struct {
+	key        threadBindingQueueKey
+	prev, done chan struct{}
+}
+
+func (i *threadBindingIndex) reserve(r threadBindingRef) threadBindingReservation {
+	if i.pending == nil {
+		i.pending = make(map[threadBindingQueueKey]chan struct{})
+	}
+	key := threadBindingQueueKey{channel: r.channel, topic: r.topic, channelGeneration: r.channelGeneration}
+	q := threadBindingReservation{key: key, prev: i.pending[key], done: make(chan struct{})}
+	i.pending[key] = q.done
+	return q
+}
+
+// rollback runs under the book lock before a later reservation can join this one.
+func (i *threadBindingIndex) rollback(q threadBindingReservation) {
+	if q.prev == nil {
+		delete(i.pending, q.key)
+	} else {
+		i.pending[q.key] = q.prev
+	}
+}
+
+func (q threadBindingReservation) wait() {
+	if q.prev != nil {
+		<-q.prev
+	}
+}
+
+func (i *threadBindingIndex) release(q threadBindingReservation) {
+	if i.pending[q.key] == q.done {
+		delete(i.pending, q.key)
+	}
+	close(q.done)
 }

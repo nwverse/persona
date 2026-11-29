@@ -116,7 +116,9 @@ type Options struct {
 	// UsageExtension asks an extension (contributes.usage) about a launcher's gateway: usage.query, whose answer is the
 	// accounts to draw (usagesource.ExtensionAnswer). The extensions are the manager's, so it owns this; it holds the
 	// launcher's key and sends the extension's requests with it. nil: extension sources cannot be read.
-	UsageExtension func(ctx context.Context, extension, launcher string) (json.RawMessage, error)
+	UsageExtension     func(ctx context.Context, extension, launcher string) (json.RawMessage, error)
+	DirectUsageSources func() []DirectUsageSource
+	DirectUsageQuery   func(context.Context, DirectUsageSource) (json.RawMessage, error)
 	// TailcatKey is the identity file the computers reached over tailcat trust (tunnel.LoadOrCreateHubKey); "": this
 	// machine's data directory's (tunnel.HubKeyPath).
 	TailcatKey string
@@ -164,9 +166,11 @@ type Devices struct {
 	clipboard clipboardSwitches
 	// fileTransfer: the machines the user turned file transfer on for (transfer_settings.go).
 	fileTransfer fileTransferSwitches
-	links        linkSet
-	stopping     atomic.Bool
-	workers      sync.WaitGroup
+	// orcaChats: the machines the user turned "Start new Agents as Orca chats" on for (orca_chat_starts.go).
+	orcaChats orcaChatSwitches
+	links     linkSet
+	stopping  atomic.Bool
+	workers   sync.WaitGroup
 
 	// attention: the assistant's latest "Needs you" summary for Persona Link (attention.go); nil before the first.
 	attention atomic.Pointer[link.Attention]
@@ -231,6 +235,8 @@ func New(o Options) *Devices {
 	d.usageGW.init(usage, d.usageWin.invalidate, d.logf)
 	d.usageWin.balances = d.usageBal.accounts
 	d.usageGW.fetchExtension = o.UsageExtension
+	d.usageGW.discoverDirect = o.DirectUsageSources
+	d.usageGW.fetchDirect = o.DirectUsageQuery
 	d.usageBal.init(o.LauncherBalances, d.usageWin.invalidate, d.logf)
 	return d
 }
@@ -885,6 +891,22 @@ func (d *Devices) List() []Summary {
 	return out
 }
 
+// ConnectedNodeIDs lists the nodes with a live transport, including those that have yet to report sessions.
+func (d *Devices) ConnectedNodeIDs() []string {
+	var ids []string
+	for _, m := range d.machinesNow() {
+		m.mu.Lock()
+		peer, id := m.peer, m.cfg.ID
+		m.mu.Unlock()
+		if peer != nil {
+			if _, live := peer.TransportEpoch(); live {
+				ids = append(ids, id)
+			}
+		}
+	}
+	return ids
+}
+
 // summaryOf is one machine as List has it.
 func (d *Devices) summaryOf(m *Machine) Summary {
 	m.mu.Lock()
@@ -1081,7 +1103,7 @@ func (d *Devices) CallNode(ctx context.Context, id, method string, params json.R
 	}
 	if carriesOwnerInput(method) {
 		var err error
-		params, err = rewriteOwnerInput(params, false)
+		params, err = rewriteOwnerInput(params, method == "session.send" && devicewire.IsOwnerAnswer(ctx))
 		if err != nil {
 			return nil, err
 		}

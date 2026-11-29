@@ -186,4 +186,17 @@
     <string name="assistant_settings_owner_approval_phrases_placeholder">1行に1つの完全一致フレーズ</string>
     <string name="assistant_settings_owner_approval_phrases_caption">返信全体が1つのフレーズと一致する必要があります。空にすると返信承認を無効にし、通常の許可と拒否はそのまま使えます。</string>
     <string name="assistant_settings_owner_approval_save_phrases">フレーズを保存</string>
+    <string name="assistant_settings_auto_supervision_mode">自動の進捗確認メッセージ</string>
+    <string name="assistant_settings_auto_supervision_mode_caption">Persona がタスクについて自動で送るフォローアップメッセージの範囲です。「結果と判断待ちのみ」はタスク実行中の定期確認を省き、完了・停止・失敗・判断が必要なときは引き続きフォローします。タスク、あなた自身の質問、承認はいつでも使えます。変更は新しい出来事から適用されます。</string>
+    <string name="assistant_settings_auto_supervision_mode_all">すべて（既定）</string>
+    <string name="assistant_settings_auto_supervision_mode_outcomes">結果と判断待ちのみ</string>
+    <string name="assistant_settings_auto_supervision_mode_off">オフ</string>
+    <string name="assistant_settings_auto_supervision_mode_unconfirmed">自動の進捗確認メッセージの設定を確認できませんでした。再読み込みして再試行してください。</string>
+    <string name="assistant_settings_standing_memory">すべてのチャットに含めるメモリ</string>
+    <string name="assistant_settings_standing_memory_hint">メモリ拡張の常駐メモリを、Persona が各チャットにどれだけ含めるかを選びます。</string>
+    <string name="assistant_settings_standing_memory_4kb">4 KB（既定）</string>
+    <string name="assistant_settings_standing_memory_8kb">8 KB</string>
+    <string name="assistant_settings_standing_memory_16kb">16 KB</string>
+    <string name="assistant_settings_standing_memory_footer">メモリのテキスト量で数えます。4 KB は 4,096 バイト、8 KB は 8,192 バイト、16 KB は 16,384 バイトで、漢字でおよそ 1,300、2,700、5,400 字です。超えた分は重要なものから残し、残りは含めません。大きくするほど各メッセージの使用量が増えます。次のメッセージから適用されます。</string>
+    <string name="assistant_settings_standing_memory_unconfirmed">ハブが新しい容量を確認できませんでした。再読み込みしてからお試しください。</string>
 </resources>

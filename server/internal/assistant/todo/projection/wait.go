@@ -1,13 +1,17 @@
 package projection
 
 import (
+	"cmp"
 	"fmt"
+	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // Wait is the strongly-typed waiting reason of to-do f at now (#16168): non-nil exactly when the projection places f
@@ -78,6 +82,15 @@ func buildParkedWait(sv *Supervision) *assistantwire.TodoWait {
 			w.Since = utc(rv.At)
 		}
 	}
+	if target := pk.TargetTodo; target != nil &&
+		(w.Kind == assistantwire.TodoWaitKindExternalEvent || w.Kind == assistantwire.TodoWaitKindParked) {
+		prerequisite := PrerequisiteWait(*target)
+		w.Kind, w.WaitingOn, w.HandoffTodoID = prerequisite.Kind, prerequisite.WaitingOn, prerequisite.HandoffTodoID
+		w.Reason = ""
+		if strings.Contains(w.WakeCondition, target.ID.String()) {
+			w.WakeCondition = ""
+		}
+	}
 	return w
 }
 
@@ -107,6 +120,94 @@ func parkedWaitKind(pk *Parked) assistantwire.TodoWaitKind {
 	default:
 		return assistantwire.TodoWaitKindParked
 	}
+}
+
+// runtimeWait reads the structured wait of an open task. A leftover provider deploy wait from before the
+// completion mode was honored has already met a landed contract once its delivery is merged.
+func (r *reading) runtimeWait() *assistantwire.TaskWaitState {
+	f, w := r.f, r.f.WaitState
+	if f.Phase != assistantwire.TaskPhaseWaiting || w == nil || !w.WaitingOn.Valid() ||
+		acceptanceStands(f) || reviewState(f) == reviewPending || reviewState(f) == reviewUserCheck {
+		return nil
+	}
+	if f.ObservedWait && f.CompletionModeNow == assistantwire.CompletionModeLanded &&
+		w.WaitingOn == assistantwire.WaitExternal && w.Target.Kind == assistantwire.WaitTargetPR &&
+		f.Delivery != nil && f.Delivery.State == deliveryMerged {
+		return nil
+	}
+	return w
+}
+
+func buildRuntimeWait(w *assistantwire.TaskWaitState, at time.Time, blockers []assistantwire.TodoActiveBlocker) *assistantwire.TodoWait {
+	ref := strings.TrimSpace(w.Target.Ref)
+	if w.WaitingOn == assistantwire.WaitDependency || w.WaitingOn == assistantwire.WaitExternal {
+		for _, b := range blockers {
+			if b.TargetTitle != "" && strings.TrimSpace(b.TargetRef) == ref {
+				out := PrerequisiteWait(BlockerTodo{ID: wireids.TodoID(ref), Title: b.TargetTitle, Status: b.TargetStatus})
+				out.Until, out.Since = utc(w.Until), utc(at)
+				return &out
+			}
+		}
+	}
+	out := &assistantwire.TodoWait{
+		Kind:      assistantwire.TodoWaitKindExternalEvent,
+		WaitingOn: cmp.Or(firstLine(w.Target.Summary), ref),
+		Reason:    firstLine(w.Reason),
+		Until:     utc(w.Until),
+		Since:     utc(at),
+	}
+	switch w.WaitingOn {
+	case assistantwire.WaitUser:
+		out.Kind = assistantwire.TodoWaitKindPersonReply
+	case assistantwire.WaitDate:
+		out.Kind = assistantwire.TodoWaitKindDate
+		out.WakeAt = out.Until
+	case assistantwire.WaitDependency:
+		if w.Target.Kind == assistantwire.WaitTargetTodo {
+			out.Kind = assistantwire.TodoWaitKindTodoHandoff
+			out.HandoffTodoID = wireids.TodoID(ref)
+			out.WaitingOn = firstLine(w.Target.Summary)
+		}
+	}
+	switch w.Target.Kind {
+	case assistantwire.WaitTargetPR, assistantwire.WaitTargetIssue, assistantwire.WaitTargetChat, assistantwire.WaitTargetURL:
+		if u, err := url.Parse(ref); err == nil && u.Host != "" && u.User == nil && (u.Scheme == "https" || u.Scheme == "http") {
+			out.URL = ref
+		}
+	}
+	if w.Target.Kind == assistantwire.WaitTargetPR {
+		out.WaitingOn = cmp.Or(firstLine(w.Target.Summary), shortPRLabel(out.URL), ref)
+	}
+	return out
+}
+
+// RepoGateWait is Facts.RepoGate for the open delivery PR at prURL holding repository's gate, blocked by blocker ("" when
+// it names none).
+func RepoGateWait(repository, prURL string, blocker assistantwire.TodoWaitPRBlocker) *assistantwire.TodoWait {
+	w := &assistantwire.TodoWait{
+		Kind:      assistantwire.TodoWaitKindPrMerge,
+		WaitingOn: cmp.Or(shortPRLabel(prURL), repository),
+		URL:       prURL,
+	}
+	if blocker != "" {
+		w.PrBlockers = []assistantwire.TodoWaitPRBlocker{blocker}
+	}
+	return w
+}
+
+// PrerequisiteWait uses the same linked to-do kind as a runtime WaitDependency on another to-do.
+func PrerequisiteWait(target BlockerTodo) assistantwire.TodoWait {
+	w := assistantwire.TodoWait{Kind: assistantwire.TodoWaitKindTodoHandoff, WaitingOn: target.Title}
+	if target.Status != "" {
+		w.HandoffTodoID = target.ID
+	}
+	return w
+}
+
+// copyWait is a row's own copy of a wait the facts carry, so the row never shares the facts' value.
+func copyWait(w assistantwire.TodoWait) *assistantwire.TodoWait {
+	w.PrBlockers = slices.Clone(w.PrBlockers)
+	return &w
 }
 
 func buildPRWait(pr PRStatus) *assistantwire.TodoWait {

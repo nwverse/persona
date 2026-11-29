@@ -3,7 +3,7 @@
 // bot, credentials), where its messages go, what it does, a test message to the owner — and, for a market's, the way
 // to install it. Read-only ones (the apps, /agent, voice) say where they are set up.
 import { OwnerMark } from "./OwnerMark";
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { t } from "../../i18n";
 import { errorText } from "../../lib/api";
 import {
@@ -13,16 +13,17 @@ import {
 } from "../../lib/channels";
 import { canSendStep, fieldInput } from "../../lib/connectors";
 import { ConnectorExternalSourceSettings } from "../../features/external-sources/ExternalSourceSettingsEntry";
+import { lazyPage } from "../../lib/lazy-page";
 import { otherManager, ownedSub, useChosenManager } from "../../lib/manager-choice";
 import { isOpenBeside } from "./open-beside";
-import { ago } from "../../lib/format";
+import { ago, safeWebURL } from "../../lib/format";
 import { useStore } from "../../lib/store";
 import { Button, copyText, cx, Dialog, EASE, IconButton, Loading, Spinner, toast } from "../../ui/atoms";
 import { ChannelMark } from "../../ui/ChannelMark";
 import { Icon } from "../../ui/icons";
 import { QRStep, useStepPolling } from "./LoginSteps";
 import { Group, Pill, Row, SettingsHint, Switch } from "./SettingsParts";
-import { useChannelController, type ChannelController } from "./useChannelController";
+import type { ChannelController } from "./useChannelController";
 import { byTime } from "../../lib/times";
 
 const DOT: Record<ChannelTone, string> = { green: "bg-green", red: "bg-red", idle: "bg-line-strong" };
@@ -96,11 +97,12 @@ export function ChannelLink({ id, manager, onOpen }: { id: string; manager?: str
 
 /** `openBeside`: the channel open beside the list (Settings' two columns): its row is marked current, and every row puts
  *  its state under its name, so the narrow column shows the name whole. */
-export function ChannelList({ onOpen, onMarketItem, openBeside }: { onOpen: (id: string) => void; onMarketItem: (market: string, plugin: string) => void; openBeside?: string | null }) {
+export function ChannelList({ onOpen, onMarketItem, openBeside, manager }: { onOpen: (id: string) => void; onMarketItem: (market: string, plugin: string) => void; openBeside?: string | null; manager?: string }) {
   // the current assistant's channels (docs/assistant/managers.md "The current assistant"), asked of it by name (none for
   // the default); a row opens its copy (`<id>@<manager>`)
-  const picked = useChosenManager();
-  const owner = otherManager(picked ?? undefined);
+  const chosen = useChosenManager();
+  const picked = manager ?? chosen;
+  const owner = manager ?? otherManager(chosen ?? undefined);
   const [list, setList] = useState<Channel[] | null>(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
@@ -184,19 +186,23 @@ export function ChannelList({ onOpen, onMarketItem, openBeside }: { onOpen: (id:
 // ── one channel ──────────────────────────────────────────
 
 /** Binding card rendered for editable channels that bind directly (used by ChannelPage and IntegrationDetail). */
-export function ChannelBindingBlock({ ctl, showAccountMark = true }: { ctl: ChannelController; showAccountMark?: boolean }) {
+export function ChannelBindingBlock({ ctl, showAccountMark = true, hideUnbind = false }: {
+  ctl: ChannelController;
+  showAccountMark?: boolean;
+  hideUnbind?: boolean;
+}) {
   const [unbinding, setUnbinding] = useState(false);
   const d = ctl.detail;
   useEffect(() => {
     setUnbinding(false);
-  }, [d?.id]);
+  }, [ctl.resourceKey]);
   if (!d) return null;
   const editable = !d.read_only && d.source !== "market";
   if (!editable) return null;
 
   return (
     <>
-      {canBind(d) && <BindSteps c={d} onDone={ctl.load} />}
+      {canBind(d) && <BindSteps key={ctl.resourceKey} c={d} bind={ctl.bind} onDone={ctl.load} />}
       {isBound(d) && (
         <Group title={t("settings-channels.binding")} footer={t("settings-channels.binding_footer")}>
           <Row label={t("settings-channels.bound_account")}>
@@ -209,81 +215,94 @@ export function ChannelBindingBlock({ ctl, showAccountMark = true }: { ctl: Chan
               d.account?.name ?? t("settings-channels.bound")
             )}
           </Row>
-          <div className="px-4 py-2.5">
-            <Button tone="quiet" icon="logout" onClick={() => setUnbinding(true)} disabled={!!ctl.busy} className="-ml-2 text-red">
-              {t("settings-channels.unbind")}
-            </Button>
-          </div>
+          {!hideUnbind && (
+            <div className="px-4 py-2.5">
+              <Button tone="quiet" icon="logout" onClick={() => setUnbinding(true)} disabled={!!ctl.busy} className="-ml-2 text-red">
+                {t("settings-channels.unbind")}
+              </Button>
+            </div>
+          )}
         </Group>
       )}
-      <Dialog
-        open={unbinding}
-        onClose={() => setUnbinding(false)}
-        title={t("settings-channels.unbind_title", { name: d.name })}
-        footer={
-          <>
-            <Button tone="quiet" onClick={() => setUnbinding(false)}>{t("common.cancel")}</Button>
-            <Button
-              tone="danger"
-              busy={ctl.busy === "unbind"}
-              disabled={!!ctl.busy && ctl.busy !== "unbind"}
-              onClick={() =>
-                void ctl.unbind().then((ok) => {
-                  if (!ok) return;
-                  setUnbinding(false);
-                  toast(t("settings-channels.unbound"), "ok");
-                })
-              }
-            >
-              {t("settings-channels.unbind")}
-            </Button>
-          </>
-        }
-      >
-        <p className="px-5 py-4 text-meta leading-relaxed text-ink-2">{t("settings-channels.unbind_body", { name: d.name })}</p>
-      </Dialog>
+      {!hideUnbind && (
+        <Dialog
+          open={unbinding}
+          onClose={() => setUnbinding(false)}
+          title={t("settings-channels.unbind_title", { name: d.name })}
+          footer={
+            <>
+              <Button tone="quiet" onClick={() => setUnbinding(false)}>{t("common.cancel")}</Button>
+              <Button
+                tone="danger"
+                busy={ctl.busy === "unbind"}
+                disabled={!!ctl.busy && ctl.busy !== "unbind"}
+                onClick={() =>
+                  void ctl.unbind().then((ok) => {
+                    if (!ok) return;
+                    setUnbinding(false);
+                    toast(t("settings-channels.unbound"), "ok");
+                  })
+                }
+              >
+                {t("settings-channels.unbind")}
+              </Button>
+            </>
+          }
+        >
+          <p className="px-5 py-4 text-meta leading-relaxed text-ink-2">{t("settings-channels.unbind_body", { name: d.name })}</p>
+        </Dialog>
+      )}
     </>
   );
 }
 
 /** The default destination and any active routing override. */
-export function ChannelTargetControls({ ctl, onSettings }: { ctl: ChannelController; onSettings?: (url: string) => void }) {
+export function ChannelTargetControls({ ctl, onSettings, embedded = false }: {
+  ctl: ChannelController;
+  onSettings?: (url: string) => void;
+  embedded?: boolean;
+}) {
   const [picking, setPicking] = useState(false);
   const d = ctl.detail;
   useEffect(() => {
     setPicking(false);
-  }, [d?.id]);
+  }, [ctl.resourceKey]);
   if (!d) return null;
 
   const editable = !d.read_only && d.source !== "market";
+  const rows = editable && d.target ? (
+    <>
+      <Row label={t("settings-channels.target_row")} onClick={() => !ctl.busy && setPicking(true)}>
+        <span className="max-w-[220px] truncate">{targetText(d.target)}</span>
+      </Row>
+      {d.target_override && (
+        <SettingsHint>
+          {targetOverrideText(d.target_override)}
+          {d.settings_url && onSettings && (
+            <>
+              {" "}
+              <button
+                type="button"
+                onClick={() => onSettings(d.settings_url!)}
+                className="font-medium whitespace-nowrap text-accent-ink hover:underline"
+              >
+                {d.source === "plugin"
+                  ? t("settings-channels.target_override_extension_settings")
+                  : t("settings-channels.target_override_settings")}
+              </button>
+            </>
+          )}
+        </SettingsHint>
+      )}
+    </>
+  ) : null;
   return (
     <>
-      {editable && d.target && (
+      {rows && (embedded ? rows : (
         <Group title={t("settings-channels.target_title")} footer={t("settings-channels.target_footer")}>
-          <Row label={t("settings-channels.target_row")} onClick={() => !ctl.busy && setPicking(true)}>
-            <span className="max-w-[220px] truncate">{targetText(d.target)}</span>
-          </Row>
-          {d.target_override && (
-            <SettingsHint>
-              {targetOverrideText(d.target_override)}
-              {d.settings_url && onSettings && (
-                <>
-                  {" "}
-                  <button
-                    type="button"
-                    onClick={() => onSettings(d.settings_url!)}
-                    className="font-medium whitespace-nowrap text-accent-ink hover:underline"
-                  >
-                    {d.source === "plugin"
-                      ? t("settings-channels.target_override_extension_settings")
-                      : t("settings-channels.target_override_settings")}
-                  </button>
-                </>
-              )}
-            </SettingsHint>
-          )}
+          {rows}
         </Group>
-      )}
+      ))}
       <TargetPicker
         open={picking}
         current={d.target}
@@ -420,26 +439,38 @@ export function ChannelDeliveryControls({
 /** `manager`: whose channel (another manager's, opened from its extension's page): the page's requests name it while it
  *  is open; none: the current assistant's. */
 /** `headerBack`: the page's top bar has the way back (a phone), so it draws no Back of its own. */
-export function ChannelPage({ id, manager: named, onBack, onSettings, headerBack }: { id: string; manager?: string; onBack: () => void; onSettings: (url: string) => void; headerBack?: boolean }) {
+export type ChannelPageProps = { id: string; manager?: string; onBack: () => void; onSettings: (url: string) => void; headerBack?: boolean };
+
+const ChannelResource = lazyPage(() => import("./ChannelResource").then((m) => m.ChannelResource));
+
+export function ChannelPage({ id, manager: named, ...props }: ChannelPageProps) {
   // a route that names none (written by hand, or before several managers): the current assistant's, as for an extension
-  const manager = named ?? otherManager(useChosenManager() ?? undefined);
-  const ctl = useChannelController(id, manager);
-  const d = ctl.detail;
+  const chosen = useChosenManager();
+  const manager = named ?? otherManager(chosen ?? undefined);
+  return (
+    <Suspense fallback={<ChannelPageContent {...props} manager={manager} ctl={null} />}>
+      <ChannelResource {...props} id={id} manager={manager} />
+    </Suspense>
+  );
+}
+
+export function ChannelPageContent({ ctl, manager, onBack, onSettings, headerBack }: Omit<ChannelPageProps, "id"> & { ctl: ChannelController | null }) {
+  const d = ctl?.detail;
 
   const head = (
     <div className="mb-3 flex items-center gap-2">
       {!headerBack && <Button tone="quiet" icon="chevronLeft" onClick={onBack} className="-ml-2">{t("settings-channels.title")}</Button>}
       <OwnerMark manager={manager} />
       <span className="flex-1" />
-      <IconButton icon="retry" label={t("settings-channels.refresh")} onClick={() => void ctl.load()} />
+      <IconButton icon="retry" label={t("settings-channels.refresh")} onClick={() => void ctl?.load()} />
     </div>
   );
-  if (!d) {
+  if (!ctl || !d) {
     return (
       <>
         {head}
         <Group>
-          <div className="px-4 py-3">{ctl.error ? <p className="text-meta text-red">{t("settings-channels.channel_load_failed", { error: ctl.error })}</p> : <Loading />}</div>
+          <div className="px-4 py-3">{ctl?.error ? <p className="text-meta text-red">{t("settings-channels.channel_load_failed", { error: ctl.error })}</p> : <Loading />}</div>
         </Group>
       </>
     );
@@ -521,17 +552,20 @@ export function TargetPicker({ open, current, onClose, onPick }: { open: boolean
  * Binding `c` a step at a time. The Lark bot's page reuses it to create the bot's app by scanning (#5818), with its own
  * `title`, `footer` and `startLabel` for the first button; everything after the first press is the same steps.
  */
-export function BindSteps({ c, onDone, title, footer: startFooter, startLabel }: {
+export function BindSteps({ c, bind, onDone, title, footer: startFooter, startLabel, autoStart = false }: {
   c: Pick<Channel, "id" | "name" | "bind">;
+  bind?: ChannelController["bind"];
   onDone: () => Promise<void>;
   title?: string;
   footer?: string;
   startLabel?: string;
+  autoStart?: boolean;
 }) {
   const [prompt, setPrompt] = useState<ChannelPrompt | null>(null);
   const [values, setValues] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
   const live = useRef(true);
+  const started = useRef(false);
   useEffect(() => {
     live.current = true;
     return () => void (live.current = false);
@@ -541,7 +575,7 @@ export function BindSteps({ c, onDone, title, footer: startFooter, startLabel }:
   const send = useCallback(async (step: string, vals: Record<string, string>, quiet = false): Promise<boolean> => {
     if (!quiet) setBusy(true);
     try {
-      const p = await bindChannel(c.id, step, vals);
+      const p = await (bind ? bind(step, vals) : bindChannel(c.id, step, vals));
       if (!live.current) return false;
       if (p.done) {
         setPrompt(null);
@@ -561,7 +595,13 @@ export function BindSteps({ c, onDone, title, footer: startFooter, startLabel }:
       if (!quiet && live.current) setBusy(false);
     }
     return false;
-  }, [c.id, c.name, onDone]);
+  }, [bind, c.id, c.name, onDone]);
+
+  useEffect(() => {
+    if (!autoStart || started.current) return;
+    started.current = true;
+    void send("", {});
+  }, [autoStart, send]);
 
   // A QR code or a code on screen: ask again every interval until it is scanned / sent.
   useStepPolling(isPolled(prompt) ? prompt : null, (step) => send(step, {}, true), 3);
@@ -579,6 +619,7 @@ export function BindSteps({ c, onDone, title, footer: startFooter, startLabel }:
     );
   }
   const canSend = canSendStep(prompt, values) && !busy;
+  const promptLink = safeWebURL(prompt.link);
   return (
     <Group title={title ?? bindTitle(c)}>
       {(prompt.hint || prompt.error) && (
@@ -587,15 +628,15 @@ export function BindSteps({ c, onDone, title, footer: startFooter, startLabel }:
           {prompt.error && <p role="alert" className="text-[12px] text-red">{prompt.error}</p>}
         </div>
       )}
-      {prompt.link && (
+      {promptLink && (
         <div className="px-4 pb-2.5 pt-0.5">
           <a
-            href={prompt.link}
+            href={promptLink}
             target="_blank"
             rel="noopener noreferrer"
             className="touch-hit inline-flex items-center gap-1 self-start whitespace-nowrap text-[12.5px] font-medium text-accent hover:underline"
           >
-            {prompt.link_text || prompt.link}
+            {prompt.link_text || promptLink}
             <Icon name="logout" size={12} />
           </a>
         </div>

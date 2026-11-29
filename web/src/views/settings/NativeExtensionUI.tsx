@@ -25,7 +25,7 @@ import { NATIVE_UI_VERSION } from "../../lib/extension-view-cache";
 type Props = Parameters<typeof LegacyExtensionUI>[0];
 type Page = { key: string; ui: string; state?: string; title?: string; legacy?: boolean };
 export function NativeExtensionUI(props: Props & { legacy: (props: Props) => ReactNode; onLegacyFallback?: () => void }) {
-  const [manager, setManager] = useState<string | undefined>(() => confirmedDefaultManager());
+  const [manager, setManager] = useState<string | undefined>(() => props.manager ?? confirmedDefaultManager());
   const [unavailable, setUnavailable] = useState(false);
   const [stack, setStack] = useState<Page[]>(() => [{ key: uuid(), ui: props.ui, state: props.state, title: props.title }]);
   const stackRef = useRef(stack); stackRef.current = stack;
@@ -98,7 +98,15 @@ function ConnectedPage(props: Props & { legacy: (props: Props) => ReactNode; onL
   useEffect(() => {
     if (props.page.legacy) return;
     setFallback(false);
-    const page = appUIStreamPage({ identity, state: props.page.state ?? "", context: { ...uiContext(props.context), locale: currentLanguage(), ui_version: NATIVE_UI_VERSION, stream: { protocol: 1, components: [...NATIVE_STREAM_COMPONENTS] } } }, props.manager,
+    const page = appUIStreamPage({
+      identity, state: props.page.state ?? "",
+      context: {
+        ...uiContext(props.context),
+        // Electron uses the web renderer for protocol 1. HTTP dashboards have a separate desktop context.
+        platform: "web", locale: currentLanguage(), ui_version: NATIVE_UI_VERSION,
+        stream: { protocol: 1, components: [...NATIVE_STREAM_COMPONENTS] },
+      },
+    }, props.manager,
       (result) => {
         if (result.toast) toast(result.toast, "ok");
         if (result.open_url) {

@@ -213,8 +213,24 @@ func topicSummary(t *Topic, points []TopicPoint) string {
 }
 
 // findTopic matches a name against the topics' names and aliases, as projects are matched (normName: case and
-// punctuation do not count).
+// punctuation do not count). A name copied in the shown form ("Name（alias1、alias2）") falls back to displayBases
+// just like FindProject (#5824).
 func (s *Store) findTopic(name string, topics []*Topic) *Topic {
+	if t := findTopicExact(name, topics); t != nil {
+		return t
+	}
+	for _, base := range displayBases(name) {
+		if tooGenericAlias(normName(base)) {
+			break
+		}
+		if t := findTopicExact(base, topics); t != nil {
+			return t
+		}
+	}
+	return nil
+}
+
+func findTopicExact(name string, topics []*Topic) *Topic {
 	key := normName(name)
 	if key == "" {
 		return nil

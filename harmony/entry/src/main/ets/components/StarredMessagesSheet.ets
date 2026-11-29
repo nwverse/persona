@@ -1,5 +1,6 @@
 import { pasteboard } from '@kit.BasicServicesKit';
 import {
+  clipMarkdownPreview,
   filterStarredSnapshots,
   isVerifiedStarSource,
   starSpeakerLabel,
@@ -17,6 +18,7 @@ import { starredStore, StarredStore } from '../models/StarredStore';
 import { toastCenter } from '../models/ToastCenter';
 import { Haptics } from '../platform/Haptics';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
+import { MarkdownText } from './MarkdownText';
 
 /**
  * Secondary sheet showing all starred message snapshots across Assistant & Agent chats,
@@ -54,15 +56,14 @@ export struct StarredMessagesSheet {
   }
 
   private isLongText(text: string): boolean {
-    return text.length > 420 || text.split('\n').length > 6;
+    return clipMarkdownPreview(text).truncated;
   }
 
   private displayText(star: StarredSnapshot): string {
-    if (!this.isLongText(star.text) || this.expandedIds.includes(star.id)) {
+    if (this.expandedIds.includes(star.id)) {
       return star.text;
     }
-    const lines = star.text.split('\n').slice(0, 6).join('\n');
-    return lines.slice(0, 420) + '…';
+    return clipMarkdownPreview(star.text).preview;
   }
 
   private toggleExpanded(id: string): void {
@@ -243,14 +244,15 @@ export struct StarredMessagesSheet {
           .maxLines(1)
       }
 
-      Text(this.displayText(star))
-        .fontSize(Tokens.typeSecondary)
-        .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
-        .lineHeight(Tokens.lineHeightSecondary)
-        .fontColor(Colors.ink)
-        .width('100%')
-        .copyOption(CopyOptions.LocalDevice)
-        .id('starred.snapshot.text.' + star.id)
+      Column() {
+        MarkdownText({
+          text: this.displayText(star),
+          chatReply: false
+        })
+      }
+      .width('100%')
+      .alignItems(HorizontalAlign.Start)
+      .id('starred.snapshot.text.' + star.id)
 
       if (this.isLongText(star.text)) {
         Button(tr(this.expandedIds.includes(star.id) ? 'bubble_show_less' : 'bubble_show_more'), { type: ButtonType.Normal })

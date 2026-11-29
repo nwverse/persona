@@ -1,5 +1,15 @@
 # Lessons: assistant (headless Claude / Codex)
 
+- A channel topic may have two routing keys during a Labs rollback (#17664). Reserve both keys at admission, use the active
+  binding under the other key on a lookup miss, and refresh both known bindings after delivery. A `/new` can supply only one
+  key. Clear the other bindings for the same conversation so the next message starts fresh.
+  Keep the accepted routing reference through queued commands and delivery (#17762). Recomputing it after a Labs switch can
+  make a queued topic reset change the channel's default target. Use a synchronized clock in rollback tests because
+  background snapshots also read the clock, including from managers that have been reloaded.
+
+- A start failure awaiting retry is open for supervision handover even though the stored row has `done_at`
+  (#17273). Use `closedForGood` to distinguish it from completed or cancelled work.
+
 - Node preparation can call back into the hub for settings (#16065). Release the database connection before the RPC
   and use the existing durable start claim and candidate receipt to reconcile it. Recheck the epoch when mapping the
   receipt and keep late candidate identities for cleanup. A batch larger than the pool should exercise a real
@@ -56,6 +66,9 @@
 
 - Threaded extension input needs ordering at admission, before its receipt returns (#12616). Independent receive goroutines can both see an unbound thread and start separate conversations, or restore a binding after a later `/new`. Claim seen, capture the binding generation and reserve the position in one critical section before persisting the receipt; roll the claim and reservation back together if persistence fails. Keep commands, route lookup, start/send and binding ordered without holding the shared state mutex across RPCs. Include the generation in the queue key so rebinding does not wait for an old RPC, and carry that accepted generation through the guarded thread/default binding writes and run creation. A late old response may complete its node request but cannot restore channel state. Keep other keys and unthreaded input independent and remove drained entries. Exercise the public `ChannelReceive` entry: calling the forwarding helper directly does not verify admission.
 - `--allowedTools` and `--disallowedTools` govern approval, not a reliable tool-visibility boundary (#11736). Per-conversation MCP narrowing must filter the actual `sessionMCPTools` response and repeat the same decision at the assistant's call entry (`guardRefusal`). Changing only launch flags can leave stale clients or direct calls with the old tool set; hiding a tool is not a substitute for call admission.
+- A node can rediscover tools as soon as it acknowledges invalidation (#17287). Start the manager's visibility
+  transition before broadcasting invalidations, and resume decisions after publication. Track each discovery's
+  epoch across both policy invalidation and transport resume so an older reply cannot restore its cached grant.
 
 - Automatic-continuation triage and channel mirrors observe the same finished turn concurrently (#11848). The retry wake timestamp is not yet durable when the first mirror runs; gate Feishu and extension mirrors on the session's transient classification and the transient-retry switch instead. Cover several transient attempts, the later terminal error, and delivery with retry disabled.
 
@@ -598,6 +611,12 @@ For an Agent's permission without an open to-do (#16093), use the active relay q
 in the app once its hold ends. Tie the queued message to the card's current route. A queued wake can outlive its card
 or the manager that routed it, so check the route before sending and drop stale wakes even if their target stays offline.
 
+For an internal question that outlives its manager (#17823), restore the task and its worker link before publishing
+the question in the restart fixture. The real store already has that assignment. Capture the relay while its send is
+blocked and again after the queue removal is durable. A pending card gets a fresh wake in both cases. Check the queued
+wake against the current route before looking for an earlier send in the transcript, so the previous route's retry
+timer cannot delay the fresh wake.
+
 ## One `todos` event per write, and nothing that copies every finished task on a timer (#5995)
 
 Every `{"type":"todos"}` makes every app read the whole `GET /api/v1/todos` (about 1 MB at ~500 to-dos), and one step of
@@ -863,6 +882,12 @@ keyed to the event that told of the turn, not to the turn.
 
 When `session.start` never answers, the hub lists the machine and adopts the session its start probably created. The first version guessed from shape: not in the pre-start snapshot, `StartedByPersona`, same launcher and cwd, a fresh sign of life, newest wins. Three rows are indistinguishable by shape: a session the owner started by hand also carries `StartedByPersona` (the app's start path stamps it), and two workspace-none tasks run in the same directory with no workspace claim between them, so each could adopt the other's session — and nothing excluded a session already linked to another open todo. A heuristic over mutable, shared signals (`UpdatedAt`, cwd) cannot identify one specific start. The fix carries the identity instead: the hub generates a v4 UUID and sends it on the existing `session.start` `session_id`, the node starts Claude with `--session-id <id>` on every Claude path (the sync terminal path had been passing an empty id), and adoption matches that exact id first with no other condition. The heuristic is only the fallback for a node too old to honor the field, and even then it skips every session in `todos.activeBySession` and fails closed when the todo book cannot load. Lesson: when an action's result can be lost, make the request carry a unique correlation token and match on that; keep a heuristic only as a version-compatibility fallback, and have it exclude resources already claimed elsewhere rather than merely rank candidates.
 
+## A drifted workspace and its launch require separate checks (#17087)
+
+Retry replays a frozen operation, while a continuation with changed inputs can collide with the previous head. Confirm
+Git drift against the exact Node receipt, then let the Node decide whether its launch has stopped. Replace the manager
+head under the to-do lock and prepare a distinct directory, keeping the old checkout available for inspection.
+
 ## A hidden effective cadence overrides the interval the user configured (#7619)
 
 #3811 gave interval follow-ups in leader conversations a hidden 10-minute cadence while an open supervised todo had an active agent: `nextWithLeaderCadence` derived extra runs from `LastRun` while leaving the stored `At` / `EveryMinutes` on the original rule, and the run copy's `cadenceEvery` made `taskPrompt` print "每 10 分钟". The stored task still showed 30 minutes / 1 hour in `list_followups`, so nothing visible explained why a patrol the user asked for every 30 minutes fired every 10 minutes from its first run, and it became the main chat's biggest token sink. Lesson: a scheduler may have exactly one effective cadence, and it must be the one stored on the task and shown in every view and run prompt; an "accelerate while busy" rule that is invisible to both storage and UI is indistinguishable from a bug. If such a rule is ever wanted again, it must be an explicit, user-visible setting with its own stored field, not a second rule derived inside the scheduler. Keep interval advancement in one place (`runDue` advancing `At` by `EveryMinutes`); tests assert the prompt text states the configured interval even while supervised work is open.
@@ -966,6 +991,14 @@ snapshot. Fixed delays hide this ordering and grow the sleep ratchet; keep bound
   the shell it left. Exercise the setting on and off, including input arriving during terminal inspection.
 
 - A terminal task review must commit its closure before publishing review effects (#6819). Activity can arrive after the initial guard, while another writer holds the ledger or task lock, or during a database write. Validate on a private ledger, save the ledger and closure in one transaction, and recheck activity immediately before commit so a refusal rolls both back. Only then record the brief result, review feed, decision changes and supervision signals; apply the same boundary to a task leader's review and tasks without a ledger.
+
+## To-do topology writes share the review lock order (#17693)
+
+Reopen, terminal review, guarded park and topology writes take the to-do writer before the supervision writer.
+An idle-close fence waits with both writers free. Reorganize, split and merge validate the graph before any
+side effects, commit the rows and their related records in PostgreSQL, then publish one in-memory batch.
+A split retry uses the existing child identities, and a merge's source closes only after its target's changes.
+Auto-seen checks both the completion and reopen timestamps. A reopen clears the previous round's seen and Undo marks.
 
 ## Reserve a conversation for replacement in the same step as the check that nothing goes in (#7315)
 
@@ -1123,6 +1156,9 @@ Save the hold timestamp and promotion together. Clear the active record at the e
 turn's decision to the delayed push and channel mirror. Reading the conversation's current hold at notification
 time can pick up the next round. A restart test for promotion must show the hold still exists before it checks
 that a silent finish is refused.
+
+A promoted turn can end without reply text. When an accepting review is also the result's first delivery,
+commit its visible conversation notice with the review and closure so a failed write leaves the task open.
 
 ## A wait the Agent names outranks the state the hub guessed (#14899)
 

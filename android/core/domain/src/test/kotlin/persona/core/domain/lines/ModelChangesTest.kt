@@ -32,6 +32,7 @@ class ModelChangesTest {
             line is ChatLine.Row && line.row.type == "reply" -> "answer"
             line is ChatLine.Work -> "work"
             line is ChatLine.UserImages -> "photos"
+            line is ChatLine.EmptyResponse -> "empty"
             else -> "other"
         }
     }
@@ -87,7 +88,7 @@ class ModelChangesTest {
         val second = user()
         val call = tool("glm-5.3")
         val lines = marked(first, opus, second, call, result(call))
-        assertEquals(listOf("user", "answer", "user", "model claude-opus-5-5 → glm-5.3", "work"), kinds(lines))
+        assertEquals(listOf("user", "answer", "user", "model claude-opus-5-5 → glm-5.3", "work", "empty"), kinds(lines))
     }
 
     @Test fun photosSentWithTheMessageStayBeforeTheDivider() {

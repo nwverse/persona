@@ -97,8 +97,9 @@ type BriefRequest struct {
 
 // taskContract is the original contract on a brief or the fields changed by one scope event.
 type taskContract struct {
-	WorkMode       assistantwire.WorkMode       `json:"work_mode,omitempty"`
-	CompletionMode assistantwire.CompletionMode `json:"completion_mode,omitempty"`
+	WorkMode         assistantwire.WorkMode       `json:"work_mode,omitempty"`
+	CompletionMode   assistantwire.CompletionMode `json:"completion_mode,omitempty"`
+	WorkModeDeclared bool                         `json:"work_mode_declared,omitempty"`
 }
 
 func (c taskContract) withDefaultWorkMode(readonly bool) taskContract {
@@ -107,6 +108,8 @@ func (c taskContract) withDefaultWorkMode(readonly bool) taskContract {
 		if readonly {
 			c.WorkMode = assistantwire.WorkModeResearch
 		}
+	} else {
+		c.WorkModeDeclared = true
 	}
 	return c
 }
@@ -262,6 +265,14 @@ type TaskBrief struct {
 	ClockAt             time.Time             `json:"clock_at"`
 	DueAt               time.Time             `json:"due_at"`
 	Overdue             *time.Time            `json:"overdue_at,omitempty"`
+}
+
+// workModeDeclared distinguishes a work mode the supervisor set from the mode inferred from the launch permission.
+// Older briefs already distinguish coordinate and explicit scope changes. An initial execute or research mode with
+// no declaration record could have been the default.
+func (b TaskBrief) workModeDeclared() bool {
+	return b.WorkModeNow.Valid() && (b.WorkModeDeclared || b.WorkMode == assistantwire.WorkModeCoordinate ||
+		slices.ContainsFunc(b.Log, func(e BriefEvent) bool { return e.Kind == briefEventScope && e.WorkMode.Valid() }))
 }
 
 // LineageStep is one to-do of a brief's lineage: who worked on it, from when to when, and why it stopped ("" while it
@@ -721,11 +732,38 @@ func (s *Service) taskLineage(id string) []LineageStep {
 	return s.lineageOf(id, links)
 }
 
-// briefLinks are the brief links read once for a whole list (GET /api/v1/todos): each to-do's brief, and the to-dos on
-// each brief with their links. Reading them for every to-do would read every link n times (#5995).
+// briefLinks are the brief links read once for a whole list (GET /api/v1/todos): each to-do's brief, the to-dos on
+// each brief with their links, and the conversations each brief names. Reading them for every to-do would read every
+// link n times (#5995).
 type briefLinks struct {
-	of map[string]string                   // brief id by to-do id
-	on map[string]map[string]taskBriefLink // the links on a brief, by brief id and to-do id
+	of    map[string]string                   // brief id by to-do id
+	on    map[string]map[string]taskBriefLink // the links on a brief, by brief id and to-do id
+	convs map[string][]string                 // conversations referenced by each brief (record, request, log)
+}
+
+func briefConversationsOf(rec briefRecord, log []BriefEvent) []string {
+	var out []string
+	add := func(c string) {
+		if c != "" && !slices.Contains(out, c) {
+			out = append(out, c)
+		}
+	}
+	addReq := func(r *BriefRequest) {
+		if r == nil {
+			return
+		}
+		add(r.Conversation)
+		for _, v := range r.Via {
+			add(v)
+		}
+	}
+	add(rec.Conversation)
+	addReq(rec.Request)
+	for _, ev := range log {
+		add(ev.By)
+		addReq(ev.Approval)
+	}
+	return out
 }
 
 func (s *Service) briefLinksNow() briefLinks {
@@ -733,7 +771,11 @@ func (s *Service) briefLinksNow() briefLinks {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.init()
-	out := briefLinks{of: make(map[string]string, len(b.links)), on: map[string]map[string]taskBriefLink{}}
+	out := briefLinks{
+		of:    make(map[string]string, len(b.links)),
+		on:    map[string]map[string]taskBriefLink{},
+		convs: map[string][]string{},
+	}
 	for todo, l := range b.links {
 		out.of[todo] = l.Brief
 		if l.Brief == "" {
@@ -743,6 +785,11 @@ func (s *Service) briefLinksNow() briefLinks {
 		if on == nil {
 			on = map[string]taskBriefLink{}
 			out.on[l.Brief] = on
+			if tb := b.briefs[l.Brief]; tb != nil {
+				if cs := briefConversationsOf(tb.rec, tb.st.Log); len(cs) > 0 {
+					out.convs[l.Brief] = cs
+				}
+			}
 		}
 		on[todo] = l
 	}

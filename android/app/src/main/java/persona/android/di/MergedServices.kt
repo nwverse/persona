@@ -4,6 +4,7 @@ import persona.android.AppText
 import persona.android.R
 import persona.core.contracts.*
 import persona.core.contracts.api.*
+import persona.core.domain.engines.HostAbilitiesSnapshot
 import persona.core.hub.HubError
 import persona.core.hub.HubFailure
 import persona.core.hub.HttpTerminalPanes
@@ -244,6 +245,7 @@ internal fun mergedMachineManagement(
         routes.on(machineId) { it.setEngineHosts(machineId, hosts, default) }
     override suspend fun botmux(machineId: String) = routes.on(machineId) { it.botmux(machineId) }
     override suspend fun setBotmux(machineId: String, on: Boolean) = routes.on(machineId) { it.setBotmux(machineId, on) }
+    override suspend fun setOrcaChatStarts(machineId: String, on: Boolean) = routes.on(machineId) { it.setOrcaChatStarts(machineId, on) }
     override suspend fun claudeSettings(machineId: String) = routes.on(machineId) { it.claudeSettings(machineId) }
     override suspend fun setClaudeSetting(machineId: String, key: String, value: kotlinx.serialization.json.JsonElement) =
         routes.on(machineId) { it.setClaudeSetting(machineId, key, value) }
@@ -319,6 +321,10 @@ internal class MergedShellServices(private val stacks: GroupStacks) {
      * Terminal's pane lists and new tabs (docs/integrations/terminal.md "Standalone terminal"): each call goes to the machine's group with its plain
      * id. What comes back names no machine (host-local ids, session ids, `pane:` addresses), so it needs no translating.
      */
+    private val _hostAbilities = MutableStateFlow(HostAbilitiesSnapshot.EMPTY)
+    /** Latest reported host abilities from `GET /machines/{mid}/panes` across all hub groups (#17053). */
+    val hostAbilities: StateFlow<HostAbilitiesSnapshot> = _hostAbilities.asStateFlow()
+
     @OptIn(ExperimentalCoroutinesApi::class)
     val panes: TerminalPanes = object : TerminalPanes {
         override val available: Flow<Boolean> = stacks.stacks.flatMapLatest { list ->
@@ -331,6 +337,7 @@ internal class MergedShellServices(private val stacks: GroupStacks) {
             HttpTerminalPanes.offersNewSpace(stacks.of(machineId)?.connection?.serverFeatures?.value.orEmpty())
         override suspend fun panes(machineId: String) =
             stacks.use(GroupKeys.namespaceOf(machineId)) { HttpTerminalPanes(it.connection).panes(GroupKeys.raw(machineId)) }
+                .also { response -> _hostAbilities.update { it.remember(machineId, response) } }
         override suspend fun newTab(machineId: String, workspaceId: String, kind: String?, cwd: String?) =
             stacks.use(GroupKeys.namespaceOf(machineId)) { HttpTerminalPanes(it.connection).newTab(GroupKeys.raw(machineId), workspaceId, kind, cwd) }
         override suspend fun close(machineId: String, pane: String) =
@@ -509,6 +516,10 @@ internal fun mergedAgentsState(list: List<GroupNames>, states: List<AgentsWiring
         // A computer's catalog workspaces come from the hub that owns it; none when no hub does.
         override suspend fun workspaces(machineId: String) = of(machineId)?.let { creations[it] }?.workspaces(machineId).orEmpty()
         override suspend fun workspaceCatalog(machineId: String) = creation(of(machineId)).workspaceCatalog(machineId)
+        // A computer's worktrees are changed through the hub that owns it.
+        override val worktrees = if (creations.none { it?.worktrees != null }) null else routedWorktreeManagement { machine ->
+            (creation(of(machine)).worktrees ?: throw HubFailure(HubError.NoNetwork)) to machine
+        }
     }
     return AgentsWiringState(
         scope = scope,

@@ -183,6 +183,13 @@ On Linux, a killed or exited process that has not yet been reaped (state `Z` or 
 
 After reconnecting, the hub first confirms the node can read sessions normally, then confirms the target version; confirmation can complete even if the original update task vanished because the hub restarted. If a previous deployment record in Postgres (`node.deploy.<machine id>`) had already been marked `failed` (for example after a late confirmation), confirming the matching target version on reconnect updates that persisted record to `succeeded` and clears the stored error so stale `not_confirmed` failures never resurface across later disconnects or hub restarts. Until it is confirmed online, the client keeps the failed or confirming state and does not treat a successful file transfer as a finished update. A failed update of one node does not trigger a rollback of the whole hub.
 
+## Hot update
+
+The node is moving toward updates that do not wait for its headless conversations to go idle: those conversations will run in runner processes outside the node's process tree, and the node's control plane switches by the in-place exec above. The groundwork is in place:
+
+- Every node reports its process instance in `node.info` (`instance: {id, pid, started_at}`, capability `node_instance_v1`; [protocol.md](../protocol/protocol.md) "Node handshake"), and the machine shows it as `node_instance`. A new `id` after a deploy is evidence that the node process really restarted, even though an exec keeps the pid.
+- The capability names `node_runner_v1` (headless conversations hosted by runners) and `node_hot_update_v1` (switching without waiting for them) are reserved in `server/internal/nodeproto` and are not announced until the node does what they say. Until then deploys follow the drain described above.
+
 ## Verification
 
 - hub: `TestLinkedDeploy*`, `TestUpdateNodesQueuesOfflineLinkedMachine`, covering chunking, resume position, bad confirm positions, no update while busy, becoming busy before commit, target version confirmation, recovery after a hub restart, and offline targets.

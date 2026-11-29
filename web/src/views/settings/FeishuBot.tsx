@@ -8,6 +8,8 @@ import { BindSteps, ChannelLink } from "./Channels";
 import { Disclosure } from "./ProviderFields";
 import { Fragment, useCallback, useEffect, useId, useRef, useState } from "react";
 import { errorText } from "../../lib/api";
+import { bindChannel } from "../../lib/channels";
+import { currentAssistant, ownedAssistant, type ScopedAssistantClient } from "../../lib/scoped-assistant-api";
 import { connectorState, connectorSummary, signsInHere, connectorTone, isEnabled, larkcliOptions, listConnectors, setConnector, type ConnectorTone, type HubConnector } from "../../lib/connectors";
 import { t } from "../../i18n";
 import { ago, safeWebURL } from "../../lib/format";
@@ -22,6 +24,7 @@ import { Icon, type IconName } from "../../ui/icons";
 import { Group, Pill, Row, Switch, settingsInputClass } from "./SettingsParts";
 import { SignInSteps } from "./HubConnector";
 import { LarkSyncSection } from "./LarkSyncSection";
+import { useScopedAssistant } from "./integrations/useScopedAssistant";
 
 export const SOURCE_REPORT_DELAYS = [0, 1, 2, 5, 10, 15, 30, 60];
 
@@ -88,7 +91,7 @@ export const STEPS = [
 ];
 
 /** The bot's state, kept by whoever shows it (the row and its page share one). */
-export function useBot() {
+export function useBot(client?: ScopedAssistantClient, enabled = true) {
   const [status, setStatus] = useState<FeishuBotStatus | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -111,7 +114,7 @@ export function useBot() {
       setLoading(true);
     }
     try {
-      const next = await botStatus();
+      const next = await botStatus(client);
       if (!accept(next, sequence)) return;
       return { status: next, current: () => requests.current.live && requests.current.confirmed === sequence };
     } catch (e) {
@@ -122,18 +125,27 @@ export function useBot() {
     } finally {
       if (feedback && requests.current.live && requests.current.loading === sequence) setLoading(false);
     }
-  }, [accept]);
+  }, [accept, client]);
   const load = useCallback(() => readStatus(true).then(() => {}, () => {}), [readStatus]);
   useEffect(() => {
+    if (!enabled) return;
     requests.current.live = true;
     void load();
     return () => { requests.current.live = false; };
-  }, [load]);
+  }, [enabled, load]);
   return { status, accept, readStatus, loading, error, setError, load };
 }
 
-export function FeishuBot({ onChannel, larkcli, onOpen, manager, onRouteClose }: { manager?: string; onRouteClose?: () => void; onChannel?: (id: string, manager?: string) => void; larkcli?: HubConnector | null; onOpen?: (id: string) => void } = {}) {
-  const bot = useBot();
+type FeishuBotProps = { manager?: string; onRouteClose?: () => void; onChannel?: (id: string, manager?: string) => void; larkcli?: HubConnector | null; onOpen?: (id: string) => void };
+
+export function FeishuBot(props: FeishuBotProps = {}) {
+  const { manager } = props;
+  const { client } = useScopedAssistant(manager ? ownedAssistant(manager) : currentAssistant, "service", "feishu-bot");
+  return <FeishuBotResource key={client.key} {...props} client={client} />;
+}
+
+function FeishuBotResource({ onChannel, larkcli, onOpen, manager, onRouteClose, client }: FeishuBotProps & { client: ScopedAssistantClient }) {
+  const bot = useBot(client);
   const [open, setOpen] = useState(false);
   const tone = botTone(bot.status);
   return (
@@ -161,7 +173,7 @@ export function FeishuBot({ onChannel, larkcli, onOpen, manager, onRouteClose }:
         </Group>
       )}
       {onChannel && <ChannelLink id="feishu" manager={manager} onOpen={onChannel} />}
-      {(open || onRouteClose) && <FeishuBotDialog bot={bot} manager={manager} larkcli={larkcli} onClose={onRouteClose ?? (() => setOpen(false))} onOpen={onOpen} />}
+      {(open || onRouteClose) && <FeishuBotDialog bot={bot} manager={manager} client={client} larkcli={larkcli} onClose={onRouteClose ?? (() => setOpen(false))} onOpen={onOpen} />}
     </>
   );
 }
@@ -184,7 +196,7 @@ function CombinedLarkRow({ bot, connector, onOpen }: { bot: ReturnType<typeof us
   );
 }
 
-function FeishuBotDialog({ bot, manager, larkcli, onClose, onOpen }: { manager?: string; bot: ReturnType<typeof useBot>; larkcli?: HubConnector | null; onClose: () => void; onOpen?: (id: string) => void }) {
+function FeishuBotDialog({ bot, manager, client, larkcli, onClose, onOpen }: { manager?: string; client: ScopedAssistantClient; bot: ReturnType<typeof useBot>; larkcli?: HubConnector | null; onClose: () => void; onOpen?: (id: string) => void }) {
   const { status, accept, readStatus, loading, error, setError, load } = bot;
   const [dialogLarkcli, setDialogLarkcli] = useState<HubConnector | null | undefined>(larkcli);
   const [form, setForm] = useState<BotCredentials>(() => (status ? credentialsOf(status) : { appID: "", appSecret: "", domain: "feishu" }));
@@ -291,7 +303,7 @@ function FeishuBotDialog({ bot, manager, larkcli, onClose, onOpen }: { manager?:
   const test = async () => {
     setSaving(true);
     try {
-      await testBot();
+      await testBot(client);
       toast(t("settings-feishubot.test_sent"), "ok");
       setError("");
     } catch (e) {
@@ -311,6 +323,7 @@ function FeishuBotDialog({ bot, manager, larkcli, onClose, onOpen }: { manager?:
       {noApp && (
         <BindSteps
           c={{ id: "feishu", name: t("settings-feishubot.lark_name"), bind: "fields" }}
+          bind={(step, values) => bindChannel("feishu", step, values, client)}
           title={t("settings-feishubot.create_title")}
           footer={t(dialogLarkcli ? "settings-feishubot.create_footer_shared" : "settings-feishubot.create_footer")}
           startLabel={t("settings-feishubot.create_start")}
@@ -321,6 +334,7 @@ function FeishuBotDialog({ bot, manager, larkcli, onClose, onOpen }: { manager?:
       {dialogLarkcli && (
         <LarkReadSection
           connector={dialogLarkcli}
+          client={client}
           status={status}
           // lark-cli follows the bot's app, and there is none yet, nor one of lark-cli's own: create it above first.
           waitsForApp={noApp && status?.larkcli?.mode === "default" && !status.larkcli.app_id}
@@ -334,7 +348,7 @@ function FeishuBotDialog({ bot, manager, larkcli, onClose, onOpen }: { manager?:
       )}
 
       {/* reading Feishu as you every day, into the knowledge base: absent on a hub without it */}
-      <LarkSyncSection appID={status?.app_id} />
+      <LarkSyncSection appID={status?.app_id} client={client} />
 
       <Group title={dialogLarkcli ? t("settings-feishubot.bot_section") : undefined} footer={t("settings-feishubot.footer")}>
         <div className="flex items-center gap-3 px-4 py-3">
@@ -351,7 +365,7 @@ function FeishuBotDialog({ bot, manager, larkcli, onClose, onOpen }: { manager?:
           {loading || saving ? <Spinner /> : <IconButton icon="retry" label={t("settings-feishubot.recheck")} onClick={() => void load()} />}
         </div>
         <Row label={t("settings-feishubot.enable")}>
-          <Switch on={status?.enabled ?? false} disabled={!status || saving} label={t("settings-feishubot.enable")} onChange={(on) => void run(on ? t("settings-feishubot.enable_failed") : t("settings-feishubot.disable_failed"), () => updateBot({ enabled: on }))} />
+          <Switch on={status?.enabled ?? false} disabled={!status || saving} label={t("settings-feishubot.enable")} onChange={(on) => void run(on ? t("settings-feishubot.enable_failed") : t("settings-feishubot.disable_failed"), () => updateBot({ enabled: on }, client))} />
         </Row>
         {!!status?.last_event_at && <Row label={t("settings-feishubot.last_event")}>{ago(new Date(status.last_event_at * 1000).toISOString())}</Row>}
         {error && <p role="alert" className="px-4 py-2.5 text-[12px] break-words text-red">{error}</p>}
@@ -371,7 +385,7 @@ function FeishuBotDialog({ bot, manager, larkcli, onClose, onOpen }: { manager?:
                   <div className="flex items-center gap-2 bg-red-tint/50 px-4 py-2.5">
                     <span className="min-w-0 flex-1 text-[12px] leading-snug text-ink-2">{t("settings-feishubot.unpair_confirm")}</span>
                     <Button tone="quiet" onClick={() => setConfirmUnpair(false)}>{t("common.cancel")}</Button>
-                    <Button tone="danger" busy={saving} onClick={() => void run(t("settings-feishubot.unpair_failed"), unpairBot, t("settings-feishubot.unpaired")).then((ok) => ok && setConfirmUnpair(false))}>
+                    <Button tone="danger" busy={saving} onClick={() => void run(t("settings-feishubot.unpair_failed"), () => unpairBot(client), t("settings-feishubot.unpaired")).then((ok) => ok && setConfirmUnpair(false))}>
                       {t("settings-feishubot.unpair")}
                     </Button>
                   </div>
@@ -399,14 +413,14 @@ function FeishuBotDialog({ bot, manager, larkcli, onClose, onOpen }: { manager?:
               </div>
             ) : (
               <div className="flex justify-end px-4 py-2.5">
-                <Button tone="accent" icon="link" disabled={saving || !status.enabled} onClick={() => void run(t("settings-feishubot.pair_code_failed"), pairBot)}>
+                <Button tone="accent" icon="link" disabled={saving || !status.enabled} onClick={() => void run(t("settings-feishubot.pair_code_failed"), () => pairBot(client))}>
                   {t("settings-feishubot.pair")}
                 </Button>
               </div>
             )}
           </Group>
 
-          {status.owner && <TopicGroups status={status} saving={saving} save={(topic_chats) => run(t("settings-feishubot.save_failed"), () => updateBot({ topic_chats }))} />}
+          {status.owner && <TopicGroups status={status} saving={saving} save={(topic_chats) => run(t("settings-feishubot.save_failed"), () => updateBot({ topic_chats }, client))} />}
 
           <Group title={t("settings-feishubot.features")} footer={t("settings-feishubot.features_footer")}>
             {FEATURES.filter((f) => (f.key !== "report_steps" && f.key !== "answer_new_card" && f.key !== "topic_cot" && f.key !== "dm_cot" && f.key !== "cot_answer" && f.key !== "read_group" && f.key !== "read_group_direct") || features[f.key] !== undefined).map((f) => {
@@ -429,7 +443,7 @@ function FeishuBotDialog({ bot, manager, larkcli, onClose, onOpen }: { manager?:
                     <div className="text-[13px] text-ink">{f.title}</div>
                     <div className="mt-0.5 text-[11.5px] leading-snug text-ink-3">{f.detail}</div>
                   </div>
-                  <Switch on={features[f.key] ?? false} disabled={saving || off} label={f.title} onChange={(on) => void run(t("settings-feishubot.save_failed"), () => updateBot({ features: featureEdit(features, f.key, on) }))} />
+                  <Switch on={features[f.key] ?? false} disabled={saving || off} label={f.title} onChange={(on) => void run(t("settings-feishubot.save_failed"), () => updateBot({ features: featureEdit(features, f.key, on) }, client))} />
                 </div>
               );
             })}
@@ -443,7 +457,7 @@ function FeishuBotDialog({ bot, manager, larkcli, onClose, onOpen }: { manager?:
                 value={nudgeAfter}
                 disabled={saving}
                 aria-label={t("settings-feishubot.nudge_title")}
-                onChange={(e) => void run(t("settings-feishubot.save_failed"), () => updateBot({ nudge_after: Number(e.target.value) }))}
+                onChange={(e) => void run(t("settings-feishubot.save_failed"), () => updateBot({ nudge_after: Number(e.target.value) }, client))}
                 className={cx(controlClass, "shrink-0")}
               >
                 {nudgeChoices(nudgeAfter).map((m) => (
@@ -460,7 +474,7 @@ function FeishuBotDialog({ bot, manager, larkcli, onClose, onOpen }: { manager?:
                   <div className="text-sm text-ink">{t("settings-feishubot.source_report_full_title")}</div>
                   <div id={fullReplyDetail} className="mt-0.5 text-xs leading-snug text-ink-3">{t("settings-feishubot.source_report_full_detail")}</div>
                 </div>
-                <Switch on={fullReply} disabled={saving} describedBy={fullReplyDetail} label={t("settings-feishubot.source_report_full_title")} onChange={(on) => void run(t("settings-feishubot.save_failed"), () => updateBot({ source_report_full_reply: on }))} />
+                <Switch on={fullReply} disabled={saving} describedBy={fullReplyDetail} label={t("settings-feishubot.source_report_full_title")} onChange={(on) => void run(t("settings-feishubot.save_failed"), () => updateBot({ source_report_full_reply: on }, client))} />
               </div>
             )}
             {reportDelay !== undefined && (
@@ -474,7 +488,7 @@ function FeishuBotDialog({ bot, manager, larkcli, onClose, onOpen }: { manager?:
                   value={reportDelay}
                   disabled={saving}
                   aria-label={t("settings-feishubot.source_report_delay_title")}
-                  onChange={(e) => void run(t("settings-feishubot.save_failed"), () => updateBot({ source_report_delay_minutes: Number(e.target.value) }))}
+                  onChange={(e) => void run(t("settings-feishubot.save_failed"), () => updateBot({ source_report_delay_minutes: Number(e.target.value) }, client))}
                   className={cx(controlClass, "min-h-11 shrink-0")}
                 >
                   {[...new Set([...SOURCE_REPORT_DELAYS, reportDelay])].sort((a, b) => a - b).map((minutes) => (
@@ -535,7 +549,7 @@ function FeishuBotDialog({ bot, manager, larkcli, onClose, onOpen }: { manager?:
             </select>
           </Row>
           <div className="flex justify-end px-4 py-2.5">
-            <Button tone="accent" busy={saving && changed} disabled={!changed || !form.appID.trim() || saving} onClick={() => void run(t("settings-feishubot.save_failed"), () => updateBot(credentialsUpdate(form)), t("settings-feishubot.credentials_saved"), true)}>
+            <Button tone="accent" busy={saving && changed} disabled={!changed || !form.appID.trim() || saving} onClick={() => void run(t("settings-feishubot.save_failed"), () => updateBot(credentialsUpdate(form), client), t("settings-feishubot.credentials_saved"), true)}>
               {t("settings-feishubot.verify_save")}
             </Button>
           </div>
@@ -553,8 +567,9 @@ function FeishuBotDialog({ bot, manager, larkcli, onClose, onOpen }: { manager?:
   );
 }
 
-export function LarkReadSection({ connector, status, waitsForApp, autoStart, reload, onOpen }: {
+export function LarkReadSection({ connector, status, waitsForApp, autoStart, reload, onOpen, client }: {
   connector: HubConnector;
+  client?: ScopedAssistantClient;
   status: FeishuBotStatus | null;
   waitsForApp?: boolean;
   autoStart?: boolean;
@@ -568,7 +583,7 @@ export function LarkReadSection({ connector, status, waitsForApp, autoStart, rel
   const toggle = async (enabled: boolean) => {
     setSwitching(true);
     try {
-      await setConnector(connector.id, { enabled });
+      await setConnector(connector.id, { enabled }, connector.manager, client);
       await reload();
     } catch (e) {
       toast(t("settings-feishubot.error_with", { what: t("settings-feishubot.read_section"), error: errorText(e) }), "error");
@@ -582,7 +597,7 @@ export function LarkReadSection({ connector, status, waitsForApp, autoStart, rel
     if (!owned) return;
     setSwitching(true);
     try {
-      await setConnector(connector.id, { options: { ...owned, owned_all_comments: v } });
+      await setConnector(connector.id, { options: { ...owned, owned_all_comments: v } }, connector.manager, client);
       await reload();
     } catch (e) {
       toast(t("settings-feishubot.error_with", { what: t("settings-hubconnector.lark_docs_owned"), error: errorText(e) }), "error");
@@ -616,7 +631,7 @@ export function LarkReadSection({ connector, status, waitsForApp, autoStart, rel
   const saveProfile = async (choice: string) => {
     setSwitching(true);
     try {
-      await updateBot({ larkcli_profile: choice });
+      await updateBot({ larkcli_profile: choice }, client);
       await reload();
     } catch (e) {
       toast(t("settings-feishubot.error_with", { what: t("settings-feishubot.larkcli_profile_title"), error: errorText(e) }), "error");
@@ -672,7 +687,7 @@ export function LarkReadSection({ connector, status, waitsForApp, autoStart, rel
         <p className="border-t border-line px-4 py-2.5 text-[12.5px] leading-relaxed text-ink-3">{t("settings-feishubot.read_needs_app")}</p>
       ) : signsInHere(connector) && (
         // Signed in: signing in again is a quiet secondary action; otherwise it is what this section is for.
-        <SignInSteps c={connector} reload={reload} autoStart={autoStart} startLabel={t(connector.status === "ok" ? "settings-feishubot.read_reauthorize" : "settings-feishubot.read_authorize")} startTone={connector.status === "ok" ? "quiet" : "accent"} bare />
+        <SignInSteps c={connector} client={client} reload={reload} autoStart={autoStart} startLabel={t(connector.status === "ok" ? "settings-feishubot.read_reauthorize" : "settings-feishubot.read_authorize")} startTone={connector.status === "ok" ? "quiet" : "accent"} bare />
       )}
       {profile && editingProfile && profile.mode !== "config" && (
         <Row label={t("settings-feishubot.larkcli_profile_title")}>
@@ -704,7 +719,13 @@ export function LarkReadSection({ connector, status, waitsForApp, autoStart, rel
 
 
 /** Group policies use the same acknowledged save as the other bot settings. */
-export function TopicGroups({ status, saving, save }: { status: FeishuBotStatus; saving: boolean; save: (groups: BotTopicChat[]) => Promise<boolean> }) {
+export function TopicGroups({ status, saving, save, title, prependRows }: {
+  status: FeishuBotStatus;
+  saving: boolean;
+  save: (groups: BotTopicChat[]) => Promise<boolean>;
+  title?: string;
+  prependRows?: React.ReactNode;
+}) {
   const groups = status.topic_chats ?? [];
   const [adding, setAdding] = useState(false);
   const [chatID, setChatID] = useState("");
@@ -719,7 +740,8 @@ export function TopicGroups({ status, saving, save }: { status: FeishuBotStatus;
     }
   };
   return (
-    <Group title={t("settings-feishubot.topic_groups")} footer={t("settings-feishubot.topic_policy_footer")} anchor="topic-groups">
+    <Group title={title ?? t("settings-feishubot.topic_groups")} footer={t("settings-feishubot.topic_policy_footer")} anchor="topic-groups">
+      {prependRows}
       <Row label={t("settings-feishubot.topic_home")} hint={t("settings-feishubot.topic_home_hint")} wrapHint stackOnNarrow>
         <select aria-label={t("settings-feishubot.topic_home")} className={settingsInputClass} disabled={saving || !groups.length} value={groups.find((g) => g.home)?.chat_id ?? ""}
           onChange={(e) => void save(groups.map((g) => ({ ...g, home: g.chat_id === e.target.value })))}>

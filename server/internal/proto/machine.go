@@ -90,9 +90,17 @@ type Machine struct {
 	// FileTransfer: whether files may be sent to this computer to keep and between it and others (#3065,
 	// docs/protocol/file-transfer.md). Always set by a manager that knows the feature; nil (from an older one) is off.
 	FileTransfer *MachineFileTransfer `json:"file_transfer,omitempty"`
+	// OrcaChatStarts: "Start new Agents as Orca chats" (#17650, docs/integrations/engines.md "Orca chats as New Agent's
+	// default"), on or off, set only while Orca is in the computer's engine set, where it applies; absent otherwise and
+	// from an older manager (the apps then offer no switch). Changed with PUT …/orca-chat-starts.
+	OrcaChatStarts OrcaChatStarts `json:"orca_chat_starts,omitempty"`
 	// ClaudePlugin: the Persona plugin for Claude Code on it, as its node last said (docs/operations/link.md "Claude
 	// Code plugin"); nil from an older node or one that has not checked.
 	ClaudePlugin *ClaudePlugin `json:"claude_plugin,omitempty"`
+	// NodeInstance: the node process the manager talks to now (NodeInfo.Instance), while the machine is online; nil
+	// while offline, from an older node and from an older manager. A new id after a deploy says the node really
+	// restarted.
+	NodeInstance *NodeInstance `json:"node_instance,omitempty"`
 	// Hub mesh (docs/server/mesh.md): the hub that connects to this machine (its owner), its name, the machine's own id
 	// (~/.persona/machine-uid, empty for an old node or one never reached) and how the hub the client talks to gets
 	// there. A hub without peers fills them in for its own machines too.
@@ -103,6 +111,27 @@ type Machine struct {
 	// Paths: every way the center has to this computer (docs/archive/operations/plan-hub-center.md 5), when there is more than one or it
 	// is a member hub's; the machine detail and the admin page show them.
 	Paths []MachinePath `json:"paths,omitempty"`
+}
+
+// OrcaChatStarts is Machine.OrcaChatStarts, a closed set: the switch "Start new Agents as Orca chats" on a computer
+// where it applies. The zero value is absent: Orca is not in the computer's engine set, or the manager is older. A
+// client reads a value it does not know as absent (no switch), so a later state is never shown as on or off.
+type OrcaChatStarts string
+
+const (
+	OrcaChatStartsOn  OrcaChatStarts = "on"
+	OrcaChatStartsOff OrcaChatStarts = "off"
+)
+
+// Valid: one of the set (absent is not).
+func (s OrcaChatStarts) Valid() bool { return s == OrcaChatStartsOn || s == OrcaChatStartsOff }
+
+// OrcaChatStartsOf is the switch's state where it applies.
+func OrcaChatStartsOf(on bool) OrcaChatStarts {
+	if on {
+		return OrcaChatStartsOn
+	}
+	return OrcaChatStartsOff
 }
 
 // MachineRoute is how the center reaches a machine now (docs/archive/operations/plan-hub-center.md 5): via one of its own ways (local |
@@ -241,6 +270,27 @@ type NodeInfo struct {
 	// ClaudePlugin is the Persona plugin for Claude Code there (claudeplugin.go): nil from older nodes and from a
 	// node that has not checked yet.
 	ClaudePlugin *ClaudePlugin `json:"claude_plugin,omitempty"`
+	// Instance is the node process answering now (capability node_instance_v1, docs/protocol/protocol.md "Node
+	// handshake"): a new id every time the process starts, so a manager tells a restarted or exec'd node (same PID,
+	// maybe the same version) from the one it talked to before. Older nodes leave it out.
+	Instance *NodeInstance `json:"instance,omitempty"`
+}
+
+// NodeInstance names one run of a node process. ID is a random UUIDv4 made when the process starts (an in-place exec
+// that keeps the PID makes a new one); PID is the operating system's process id; StartedAt is when this process image
+// started, in UTC. It identifies the process only: nothing about the node's state rides on it.
+type NodeInstance struct {
+	ID        NodeInstanceID `json:"id"`
+	PID       int            `json:"pid"`
+	StartedAt time.Time      `json:"started_at"`
+}
+
+// NodeInstanceID is NodeInstance.ID: a UUIDv4 naming one run of a node process, never another kind of id.
+type NodeInstanceID string
+
+// Valid: an id, a positive PID and a start time are all there (a node that sends less is read as not reporting one).
+func (i *NodeInstance) Valid() bool {
+	return i != nil && i.ID != "" && i.PID > 0 && !i.StartedAt.IsZero()
 }
 
 // System is what a machine is: OS, hardware, since when it runs (sysmon; docs/server/machines.md). Read once when the node

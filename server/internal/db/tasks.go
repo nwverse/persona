@@ -113,6 +113,17 @@ func (d *DB) TaskPlansQueued(ctx context.Context, since time.Time) ([]TaskPlanRo
 	return scanTaskPlans(rows)
 }
 
+// TaskPlansQueuedForTodo reads the started plans with a queue for this exact execution binding.
+func (d *DB) TaskPlansQueuedForTodo(ctx context.Context, todoID string) ([]TaskPlanRow, error) {
+	rows, err := d.pool.Query(ctx, `SELECT id, conversation, tasks, state, created_at, updated_at FROM task_plans
+		WHERE state = 'started' AND jsonb_path_exists(tasks, '$[*] ? (@.todo_id == $id && exists(@.queue))',
+			jsonb_build_object('id', $1::text))`, todoID)
+	if err != nil {
+		return nil, err
+	}
+	return scanTaskPlans(rows)
+}
+
 func scanTaskPlans(rows pgx.Rows) ([]TaskPlanRow, error) {
 	defer rows.Close()
 	var out []TaskPlanRow
@@ -227,11 +238,6 @@ func (d *DB) AppendDraftFeed(ctx context.Context, f FeedRow) (bool, error) {
 }
 
 func (d *DB) appendDraftFeed(ctx context.Context, f FeedRow, deduplicate bool) (bool, error) {
-	body := []byte(f.Body)
-	if len(body) == 0 {
-		body = []byte("{}")
-	}
-	// sent_at mirrors body.sent_at (0390) so that Feed finds the sent cards by index.
 	inserted := false
 	err := pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
 		if err := lockFeedRef(ctx, tx, f.Kind, f.Ref); err != nil {
@@ -244,20 +250,33 @@ func (d *DB) appendDraftFeed(ctx context.Context, f FeedRow, deduplicate bool) (
 				AND body->>'todo_id' = $2::jsonb->>'todo_id'
 				AND COALESCE(body->>'message_version', '') = COALESCE($2::jsonb->>'message_version', '')
 				AND (COALESCE($2::jsonb->>'progress_version', '') = ''
-					OR body->>'progress_version' = $2::jsonb->>'progress_version'))`, f.Ref, body).Scan(&ignored); err != nil {
+					OR body->>'progress_version' = $2::jsonb->>'progress_version'))`, f.Ref, feedBody(f)).Scan(&ignored); err != nil {
 				return err
 			}
 			if ignored {
 				return nil
 			}
 		}
-		_, err := tx.Exec(ctx, `INSERT INTO assistant_feed (id, conversation, at, kind, ref, body, sent_at)
-			VALUES ($1, $2, $3, $4, $5, $6, ($6::jsonb->>'sent_at')::timestamptz)`,
-			f.ID, f.Conversation, f.At, f.Kind, f.Ref, body)
+		err := insertFeed(ctx, tx, f)
 		inserted = err == nil
 		return err
 	})
 	return inserted && err == nil, err
+}
+
+func feedBody(f FeedRow) []byte {
+	if len(f.Body) == 0 {
+		return []byte("{}")
+	}
+	return f.Body
+}
+
+func insertFeed(ctx context.Context, tx pgx.Tx, f FeedRow) error {
+	// sent_at mirrors body.sent_at (0390) so that Feed finds the sent cards by index.
+	_, err := tx.Exec(ctx, `INSERT INTO assistant_feed (id, conversation, at, kind, ref, body, sent_at)
+		VALUES ($1, $2, $3, $4, $5, $6, ($6::jsonb->>'sent_at')::timestamptz)`,
+		f.ID, f.Conversation, f.At, f.Kind, f.Ref, feedBody(f))
+	return err
 }
 
 // Feed lists a conversation's items after since (zero: from the start), oldest first, at most limit, and the

@@ -7,7 +7,13 @@ import { connectorSummary, connectorTone, storesData, type HubConnector } from "
 import { listAuthNote } from "../../../lib/extension-auth";
 import { channelOf, extensionState, extensionTone, type HubExtension } from "../../../lib/extensions";
 import { botSummary, botTone, type FeishuBotStatus } from "../../../lib/feishu-bot";
-import { defaultManager, otherManager, sameManager } from "../../../lib/manager-choice";
+import type {
+  IntegrationOrigin,
+  IntegrationRef,
+  IntegrationRelationshipIssue,
+  IntegrationState,
+} from "../../../lib/integrations-projection-wire";
+import { defaultManager, sameManager } from "../../../lib/manager-choice";
 import {
   isPushSubscription,
   isSubscriptionAlertState,
@@ -15,13 +21,23 @@ import {
   type HubSubscription,
   type SubscriptionAlertState,
 } from "../../../lib/subscriptions";
-import { formatIntegrationsSub, parseIntegrationsSub, type IntegrationFilter, type IntegrationsRoute } from "../integrations-route";
+import { integrationManager, type IntegrationFilter, type IntegrationsRoute, type IntegrationView } from "../integrations-route";
 import type { IntegrationTarget } from "./model";
 
 export type IntegrationCapability = "channels" | "data" | "tools";
+export type IntegrationListFilter = IntegrationFilter | "attention";
+export type IntegrationAttentionGroup = "attention" | "in_use" | "off_and_builtin";
 export type IntegrationTone = "green" | "orange" | "red" | "idle";
 
-export interface IntegrationSubscriptionAlert {
+export interface IntegrationAttentionGroups {
+  attention: IntegrationItem[];
+  inUse: IntegrationItem[];
+  offAndBuiltin: IntegrationItem[];
+}
+
+/** What an item's badge and subtitle say about its subscriptions' alerts, worked out here from the hub's subscriptions.
+ * Not the wire's `IntegrationSubscriptionAlert` (`schema/wire/integrations-projection.schema.json`). */
+export interface SubscriptionAlertSummary {
   count: number;
   tone: "red" | "orange";
   state: SubscriptionAlertState;
@@ -38,7 +54,11 @@ export interface LarkGatewaySummary {
 
 export interface IntegrationItem {
   key: string;
+  ref?: IntegrationRef;
+  origin?: IntegrationOrigin;
   kind: "builtin" | "extension" | "source";
+  /** True when an `extension` item ships built into Persona (`extension.source === "builtin"`). */
+  builtinExtension?: boolean;
   id: string;
   name: string;
   description?: string;
@@ -48,15 +68,16 @@ export interface IntegrationItem {
   statusText: string;
   subtitle?: string;
   alertTone?: "red" | "orange";
-  subscriptionAlert?: IntegrationSubscriptionAlert;
+  subscriptionAlert?: SubscriptionAlertSummary;
+  availabilityState?: IntegrationState;
+  relationshipIssue?: IntegrationRelationshipIssue;
   channel?: Channel;
   connector?: HubConnector;
   extension?: HubExtension;
   subscription?: HubSubscription;
   /** Encoded declarative UI state passed to SourcesUI for standalone push sources. */
   sourceState?: string;
-  /** Canonical `?integration=` sub-value for opening this item. */
-  sub: string;
+  view: IntegrationView;
   /** Target passed to `<IntegrationDetail />` (absent for standalone push sources opened in SourcesUI). */
   target?: IntegrationTarget;
 }
@@ -140,7 +161,7 @@ function subscriptionAlertLabel(state: SubscriptionAlertState): string {
   }
 }
 
-function buildSubscriptionAlert(subs: readonly HubSubscription[]): IntegrationSubscriptionAlert | undefined {
+function buildSubscriptionAlert(subs: readonly HubSubscription[]): SubscriptionAlertSummary | undefined {
   const alerts = subs.filter((s): s is HubSubscription & { state: SubscriptionAlertState } => isSubscriptionAlertState(s.state));
   if (!alerts.length) return undefined;
   const sorted = [...alerts].sort((a, b) => ALERT_RANK[b.state] - ALERT_RANK[a.state]);
@@ -243,6 +264,7 @@ export function buildIntegrationCatalog(input: IntegrationCatalogInput): Integra
     const primaryChannel = matchedChannels[0];
     const primaryConnector = matchedConnectors[0];
     const channelId = primaryChannel?.id ?? channelOf(ext) ?? undefined;
+    const channelIds = [...new Set([...contribChannels, ...matchedChannels.map((ch) => ch.id)])];
     const connectorId = primaryConnector?.id ?? contribConnectors[0] ?? undefined;
 
     const capabilities = classifyExtensionCapabilities(ext, primaryChannel, matchedConnectors);
@@ -256,16 +278,28 @@ export function buildIntegrationCatalog(input: IntegrationCatalogInput): Integra
     const needs = ext.needs_setup?.length
       ? t("settings-extensions.needs_setup", { items: formatList(ext.needs_setup, NARROW_LIST) })
       : "";
+    const sandboxDenied = ext.sandbox?.egress?.denied ?? 0;
+    const sandboxBlockedCount = sandboxDenied > 0 ? sandboxDenied : (ext.sandbox?.egress?.recent_denied?.length ?? 0);
+    const sandboxNote = sandboxBlockedCount > 0
+      ? t("settings-integrations.sandbox_blocked", { count: sandboxBlockedCount })
+      : "";
     const statusText = `${extensionState(ext)}${listAuthNote(ext.auth)}${ext.upgrade?.state === "needs_permission" ? t("settings-extensions.upgrade_pending") : ""}`;
     const errorNote = ext.error || (primaryChannel?.state === "error" ? primaryChannel.error : undefined) || (primaryConnector?.status === "error" ? primaryConnector.error : undefined);
-    const subtitle = errorNote || needs || primaryChannel?.account?.name || primaryConnector?.account || ext.description;
-    const alertTone: "red" | "orange" | undefined = errorNote ? "red" : needs ? "orange" : undefined;
+    const subtitle = errorNote || needs || sandboxNote || primaryChannel?.account?.name || primaryConnector?.account || ext.description;
+    const authNeedsAttention = ext.auth?.state === "expired" ||
+      (ext.status !== "disabled" && ext.enabled !== false && ext.auth?.state === "signed_out");
+    const alertTone: "red" | "orange" | undefined = errorNote
+      ? "red"
+      : (needs || sandboxBlockedCount > 0 || ext.upgrade?.state === "needs_permission" || authNeedsAttention || tone === "orange")
+        ? "orange"
+        : undefined;
 
-    const sub = formatIntegrationsSub({ kind: "extension", id: ext.id, manager: extManager }) ?? `ext:${ext.id}`;
+    const builtinExtension = ext.source === "builtin";
     return attachSubscriptions(
       {
         key: `ext:${extManager ?? ""}:${ext.id}`,
         kind: "extension",
+        ...(builtinExtension ? { builtinExtension: true } : {}),
         id: ext.id,
         name: ext.name,
         description: ext.description,
@@ -278,12 +312,13 @@ export function buildIntegrationCatalog(input: IntegrationCatalogInput): Integra
         channel: primaryChannel,
         connector: primaryConnector,
         extension: ext,
-        sub,
+        view: { kind: "extension", id: ext.id },
         target: {
           kind: "extension",
           id: ext.id,
           name: ext.name,
           ...(channelId ? { channelId } : {}),
+          ...(channelIds.length > 0 && { channelIds }),
           ...(connectorId ? { connectorId } : {}),
           ...(extManager ? { manager: extManager } : {}),
         },
@@ -299,14 +334,13 @@ export function buildIntegrationCatalog(input: IntegrationCatalogInput): Integra
   claimedConnectors.add("mail");
   if (input.hasMail) {
     const mailSubs = claimSubscriptions((s) => !isPushSubscription(s) && s.connector === "mail");
-    const accounts = input.mailAccounts ?? null;
+    const accounts = input.mailAccounts;
     const hasError = accounts?.some((a) => a.status === "error") || mailConnector?.status === "error";
     const connected = (accounts && accounts.length > 0 && !hasError) || mailConnector?.status === "ok";
-    const tone: IntegrationTone = hasError ? "red" : connected ? "green" : "idle";
-    const statusText = accounts
+    const tone: IntegrationTone = accounts === null ? "idle" : hasError ? "red" : connected ? "green" : "idle";
+    const statusText = accounts === null ? t("settings-connectors.status_unknown") : accounts
       ? (accounts.length > 0 ? mailSummary([...accounts]) : t("settings-integrations.status_not_configured"))
       : (mailConnector ? connectorSummary(mailConnector) : t("settings-integrations.status_not_configured"));
-    const sub = formatIntegrationsSub({ kind: "builtin", id: "mail", manager: owner }) ?? "builtin:mail";
     builtinItems.push(
       attachSubscriptions(
         {
@@ -320,9 +354,9 @@ export function buildIntegrationCatalog(input: IntegrationCatalogInput): Integra
           tone,
           statusText,
           subtitle: t("settings-integrations.mail_description"),
-          alertTone: hasError ? "red" : undefined,
+          alertTone: tone === "red" ? "red" : undefined,
           connector: mailConnector,
-          sub,
+          view: { kind: "builtin", id: "mail" },
           target: {
             kind: "builtin",
             id: "mail",
@@ -356,7 +390,7 @@ export function buildIntegrationCatalog(input: IntegrationCatalogInput): Integra
         ? channelStateText(feishuChannel)
         : larkcliConnector
           ? connectorSummary(larkcliConnector)
-          : t("settings-integrations.status_not_configured");
+          : t("settings-connectors.status_unknown");
     const name = bot?.bot_name || feishuChannel?.name || t("settings-feishubot.title");
     const description = t("settings-integrations.feishu_bot_description");
     const subtitle = (feishuChannel?.state === "error" && feishuChannel.error)
@@ -364,7 +398,6 @@ export function buildIntegrationCatalog(input: IntegrationCatalogInput): Integra
       || feishuChannel?.account?.name
       || description;
     const caps: IntegrationCapability[] = larkcliConnector ? ["channels", "data"] : ["channels"];
-    const sub = formatIntegrationsSub({ kind: "builtin", id: "feishu-bot", manager: owner }) ?? "builtin:feishu-bot";
     builtinItems.push(
       attachSubscriptions(
         {
@@ -378,10 +411,10 @@ export function buildIntegrationCatalog(input: IntegrationCatalogInput): Integra
           tone,
           statusText,
           subtitle,
-          alertTone: tone === "red" ? "red" : undefined,
+          alertTone: tone === "red" ? "red" : tone === "orange" ? "orange" : undefined,
           channel: feishuChannel,
           connector: larkcliConnector,
-          sub,
+          view: { kind: "builtin", id: "feishu-bot" },
           target: {
             kind: "builtin",
             id: "feishu-bot",
@@ -401,14 +434,13 @@ export function buildIntegrationCatalog(input: IntegrationCatalogInput): Integra
   if (input.hasLark) {
     claimedConnectors.add("lark");
     const larkSubs = claimSubscriptions((s) => !isPushSubscription(s) && s.connector === "lark");
-    const ls = input.larkStatus ?? null;
-    const tone: IntegrationTone = ls
+    const ls = input.larkStatus;
+    const tone: IntegrationTone = ls === null ? "idle" : ls
       ? (ls.error ? "red" : ls.connected ? "green" : "idle")
       : (larkConnector ? connectorTone(larkConnector) : "idle");
-    const statusText = ls
+    const statusText = ls === null ? t("settings-connectors.status_unknown") : ls
       ? (ls.error ? t("settings-integrations.status_error") : ls.connected ? t("settings-integrations.status_connected") : t("settings-integrations.status_not_configured"))
       : (larkConnector ? connectorSummary(larkConnector) : t("settings-integrations.status_not_configured"));
-    const sub = formatIntegrationsSub({ kind: "builtin", id: "lark", manager: owner }) ?? "builtin:lark";
     builtinItems.push(
       attachSubscriptions(
         {
@@ -424,7 +456,7 @@ export function buildIntegrationCatalog(input: IntegrationCatalogInput): Integra
           subtitle: ls?.error || ls?.name || t("settings-integrations.lark_gateway_description"),
           alertTone: ls?.error ? "red" : undefined,
           connector: larkConnector,
-          sub,
+          view: { kind: "builtin", id: "lark" },
           target: {
             kind: "builtin",
             id: "lark",
@@ -453,7 +485,6 @@ export function buildIntegrationCatalog(input: IntegrationCatalogInput): Integra
     if (!caps.length) caps.push("data");
 
     const tone = worstTone(connectorTone(c), ...(matchedChannel ? [channelTone(matchedChannel)] : []));
-    const sub = formatIntegrationsSub({ kind: "builtin", id: c.id, manager: cManager }) ?? `builtin:${c.id}`;
     builtinItems.push(
       attachSubscriptions(
         {
@@ -466,10 +497,10 @@ export function buildIntegrationCatalog(input: IntegrationCatalogInput): Integra
           tone,
           statusText: connectorSummary(c),
           subtitle: c.error || (matchedChannel ? channelSubtitle(matchedChannel) : c.account),
-          alertTone: tone === "red" ? "red" : undefined,
+          alertTone: tone === "red" ? "red" : tone === "orange" ? "orange" : undefined,
           channel: matchedChannel,
           connector: c,
-          sub,
+          view: { kind: "builtin", id: c.id },
           target: {
             kind: "builtin",
             id: c.id,
@@ -488,8 +519,8 @@ export function buildIntegrationCatalog(input: IntegrationCatalogInput): Integra
   for (const ch of installedChannels) {
     if (claimedChannels.has(ch.id)) continue;
     claimedChannels.add(ch.id);
-    const sub = formatIntegrationsSub({ kind: "channel", id: ch.id, manager: owner }) ?? `channel:${ch.id}`;
-    const tone = channelTone(ch);
+    const isApp = ch.kind === "app";
+    const tone: IntegrationTone = isApp ? (ch.state === "error" ? "red" : "green") : channelTone(ch);
     builtinItems.push({
       key: `channel:${owner ?? ""}:${ch.id}`,
       kind: "builtin",
@@ -499,11 +530,11 @@ export function buildIntegrationCatalog(input: IntegrationCatalogInput): Integra
       manager: owner,
       capabilities: ["channels"],
       tone,
-      statusText: ch.kind === "app" ? t("settings-integrations.status_connected") : channelStateText(ch),
-      subtitle: channelSubtitle(ch),
+      statusText: isApp && ch.state !== "error" ? t("settings-integrations.status_default_available") : channelStateText(ch),
+      subtitle: channelSubtitle(ch) || (isApp ? t("settings-integrations.persona_auto_subtitle") : ""),
       alertTone: ch.state === "error" ? "red" : undefined,
       channel: ch,
-      sub,
+      view: { kind: "channel", id: ch.id },
       target: {
         kind: "builtin",
         id: ch.id,
@@ -537,9 +568,6 @@ export function buildIntegrationCatalog(input: IntegrationCatalogInput): Integra
       : s.source_name
         ? t("settings-integrations.push_source_device_hint", { device: s.source_name })
         : description;
-    const sub =
-      formatIntegrationsSub({ kind: "sources", state: sourceState, manager: owner }) ??
-      `-sources/${encodeURIComponent(sourceState)}`;
     pushSourceItems.push({
       key: `source:${owner ?? ""}:${s.id}`,
       kind: "source",
@@ -555,16 +583,129 @@ export function buildIntegrationCatalog(input: IntegrationCatalogInput): Integra
       subscriptionAlert: alert,
       subscription: s,
       sourceState,
-      sub,
+      view: { kind: "source", state: sourceState },
     });
   }
 
-  return [...builtinItems, ...pushSourceItems, ...extensionItems];
+  const builtinExtensionItems = extensionItems.filter((it) => it.builtinExtension);
+  const installedExtensionItems = extensionItems.filter((it) => !it.builtinExtension);
+
+  return [...builtinItems, ...builtinExtensionItems, ...pushSourceItems, ...installedExtensionItems];
 }
 
-/** Filters items by the active capability filter chip. */
-export function filterIntegrationItems(items: readonly IntegrationItem[], filter: IntegrationFilter): IntegrationItem[] {
+function hasSandboxAlert(item: IntegrationItem): boolean {
+  const egress = item.extension?.sandbox?.egress;
+  return Boolean(egress && ((egress.denied ?? 0) > 0 || (egress.recent_denied?.length ?? 0) > 0));
+}
+
+/** True for always-available read-only system capabilities (such as Persona Apps) that sit with off/built-in rows. */
+export function isSystemReadOnlyBuiltin(item: IntegrationItem): boolean {
+  if (item.channel?.kind === "app") return true;
+  if (item.ref?.kind === "channel" && item.ref.id === "apps") return true;
+  if (item.availabilityState === "read_only") return true;
+  return false;
+}
+
+/** Highest operational alert severity across the item's own state, sandbox denials, auth expiry, and subscription alerts. */
+export function effectiveAlertTone(item: IntegrationItem): "red" | "orange" | undefined {
+  if (item.alertTone === "red" || item.tone === "red" || item.subscriptionAlert?.tone === "red") return "red";
+  if (
+    item.alertTone === "orange" ||
+    item.tone === "orange" ||
+    item.subscriptionAlert?.tone === "orange" ||
+    item.relationshipIssue !== undefined ||
+    hasSandboxAlert(item) ||
+    item.extension?.upgrade?.state === "needs_permission" ||
+    item.extension?.auth?.state === "expired" ||
+    (item.extension?.status !== "disabled" && item.extension?.enabled !== false && item.extension?.auth?.state === "signed_out")
+  ) {
+    return "orange";
+  }
+  return undefined;
+}
+
+/** Classifies an integration into operational attention groups: Needs attention -> In use -> Off & built-in. */
+export function classifyIntegrationAttention(item: IntegrationItem): IntegrationAttentionGroup {
+  if (effectiveAlertTone(item) !== undefined) return "attention";
+  if (isSystemReadOnlyBuiltin(item)) return "off_and_builtin";
+  if (item.extension?.enabled === false || item.availabilityState === "disabled") return "off_and_builtin";
+  if (item.tone === "green") return "in_use";
+  return "off_and_builtin";
+}
+
+function capabilityPriority(item: IntegrationItem): number {
+  if (item.capabilities.includes("channels")) return 0;
+  if (item.capabilities.includes("data")) return 1;
+  return 2;
+}
+
+function originPriority(item: IntegrationItem): number {
+  if (item.kind === "builtin" || item.origin === "builtin_service") return 0;
+  if (item.builtinExtension || item.origin === "builtin_extension") return 1;
+  if (item.kind === "extension") return 2;
+  return 3;
+}
+
+/** Groups and prioritizes items by operational attention (Needs attention -> In use -> Off & built-in). */
+export function groupIntegrationItems(items: readonly IntegrationItem[]): IntegrationAttentionGroups {
+  const indexed = items.map((item, index) => ({ item, index, group: classifyIntegrationAttention(item) }));
+
+  const attention = indexed
+    .filter((entry) => entry.group === "attention")
+    .sort((a, b) => {
+      const aRed = effectiveAlertTone(a.item) === "red" ? 0 : 1;
+      const bRed = effectiveAlertTone(b.item) === "red" ? 0 : 1;
+      if (aRed !== bRed) return aRed - bRed;
+
+      const aSubRank = a.item.subscriptionAlert ? ALERT_RANK[a.item.subscriptionAlert.state] : -1;
+      const bSubRank = b.item.subscriptionAlert ? ALERT_RANK[b.item.subscriptionAlert.state] : -1;
+      if (aSubRank !== bSubRank) return bSubRank - aSubRank;
+
+      const aSubCount = a.item.subscriptionAlert?.count ?? 0;
+      const bSubCount = b.item.subscriptionAlert?.count ?? 0;
+      if (aSubCount !== bSubCount) return bSubCount - aSubCount;
+
+      const capDiff = capabilityPriority(a.item) - capabilityPriority(b.item);
+      if (capDiff !== 0) return capDiff;
+
+      return a.index - b.index;
+    })
+    .map((entry) => entry.item);
+
+  const inUse = indexed
+    .filter((entry) => entry.group === "in_use")
+    .sort((a, b) => {
+      const capDiff = capabilityPriority(a.item) - capabilityPriority(b.item);
+      if (capDiff !== 0) return capDiff;
+
+      const originDiff = originPriority(a.item) - originPriority(b.item);
+      if (originDiff !== 0) return originDiff;
+
+      return a.index - b.index;
+    })
+    .map((entry) => entry.item);
+
+  const offAndBuiltin = indexed
+    .filter((entry) => entry.group === "off_and_builtin")
+    .sort((a, b) => {
+      const aSystem = isSystemReadOnlyBuiltin(a.item) ? 1 : 0;
+      const bSystem = isSystemReadOnlyBuiltin(b.item) ? 1 : 0;
+      if (aSystem !== bSystem) return aSystem - bSystem;
+
+      const capDiff = capabilityPriority(a.item) - capabilityPriority(b.item);
+      if (capDiff !== 0) return capDiff;
+
+      return a.index - b.index;
+    })
+    .map((entry) => entry.item);
+
+  return { attention, inUse, offAndBuiltin };
+}
+
+/** Filters items by the active capability or attention filter chip. */
+export function filterIntegrationItems(items: readonly IntegrationItem[], filter: IntegrationListFilter): IntegrationItem[] {
   if (filter === "all") return [...items];
+  if (filter === "attention") return items.filter((it) => classifyIntegrationAttention(it) === "attention");
   return items.filter((it) => it.capabilities.includes(filter));
 }
 
@@ -572,65 +713,63 @@ export function filterIntegrationItems(items: readonly IntegrationItem[], filter
 export function resolveIntegrationTarget(
   route: IntegrationsRoute,
   items: readonly IntegrationItem[],
-  pickedManager: string | null | undefined,
+  currentManager: string | null | undefined,
 ): IntegrationTarget | null {
-  const effective = (named?: string) => named ?? otherManager(pickedManager ?? undefined);
+  const { view } = route;
+  const manager = integrationManager(route.scope);
+  const targetManager = manager ?? currentManager ?? undefined;
 
-  if (route.kind === "extension") {
-    const targetManager = effective(route.manager);
-    const matched = items.find((it) => it.kind === "extension" && it.id === route.id && sameManager(it.manager, targetManager));
+  if (view.kind === "extension") {
+    const matched = items.find((it) => it.kind === "extension" && it.id === view.id && sameManager(it.manager, targetManager));
     return matched?.target ?? {
       kind: "extension",
-      id: route.id,
-      ...(route.manager ? { manager: route.manager } : {}),
+      id: view.id,
+      ...(manager ? { manager } : {}),
     };
   }
 
-  if (route.kind === "builtin") {
-    const targetManager = effective(route.manager);
-    const matched = items.find((it) => it.kind === "builtin" && it.id === route.id && sameManager(it.manager, targetManager));
+  if (view.kind === "builtin") {
+    const matched = items.find((it) => it.kind === "builtin" && it.id === view.id && sameManager(it.manager, targetManager));
     return matched?.target ?? {
       kind: "builtin",
-      id: route.id,
-      ...(route.manager ? { manager: route.manager } : {}),
+      id: view.id,
+      ...(manager ? { manager } : {}),
     };
   }
 
-  if (route.kind === "channel") {
-    const targetManager = effective(route.manager);
-    const matched = items.find((it) => it.channel?.id === route.id && sameManager(it.manager, targetManager));
-    if (matched?.target) return matched.target;
+  if (view.kind === "channel") {
+    const matched = items.find((it) => includesChannel(it, view.id) && sameManager(it.manager, targetManager));
+    if (matched?.target) return { ...matched.target, channelId: view.id };
     return {
       kind: "builtin",
-      id: route.id,
-      channelId: route.id,
+      id: view.id,
+      channelId: view.id,
       connectorId: null,
-      ...(route.manager ? { manager: route.manager } : {}),
+      ...(manager ? { manager } : {}),
     };
   }
 
-  if (route.kind === "connector") {
-    const targetManager = effective(route.manager);
+  if (view.kind === "connector") {
     // Keep larkcli openable directly as its own connector detail when navigated via connector:larkcli.
-    if (route.id === "larkcli") {
+    if (view.id === "larkcli") {
       return {
         kind: "builtin",
         id: "larkcli",
         connectorId: "larkcli",
-        ...(route.manager ? { manager: route.manager } : {}),
+        ...(manager ? { manager } : {}),
       };
     }
     const matched = items.find(
       (it) =>
-        (it.connector?.id === route.id || it.extension?.contributes?.connectors?.includes(route.id)) &&
+        (it.connector?.id === view.id || it.extension?.contributes?.connectors?.includes(view.id)) &&
         sameManager(it.manager, targetManager),
     );
     if (matched?.target) return matched.target;
     return {
       kind: "builtin",
-      id: route.id,
-      connectorId: route.id,
-      ...(route.manager ? { manager: route.manager } : {}),
+      id: view.id,
+      connectorId: view.id,
+      ...(manager ? { manager } : {}),
     };
   }
 
@@ -648,45 +787,44 @@ function matchesSourceState(item: IntegrationItem, rawState: string): boolean {
   }
 }
 
-/** Finds the standalone push source item represented by a `kind: "sources"` detail route, if present. */
+function includesChannel(item: IntegrationItem, id: string): boolean {
+  return item.channel?.id === id || item.target?.channelId === id ||
+    (item.target?.kind === "extension" && !!item.target.channelIds?.includes(id));
+}
+
+/** Finds the standalone push source for this view, if the directory has it. */
 export function resolveSourceItem(
   route: IntegrationsRoute,
   items: readonly IntegrationItem[],
-  pickedManager: string | null | undefined,
+  currentManager: string | null | undefined,
 ): IntegrationItem | null {
-  if (route.kind !== "sources" || !route.state) return null;
-  const targetManager = route.manager ?? otherManager(pickedManager ?? undefined);
-  return items.find((it) => matchesSourceState(it, route.state!) && sameManager(it.manager, targetManager)) ?? null;
+  const { view } = route;
+  if (view.kind !== "source") return null;
+  const manager = integrationManager(route.scope) ?? currentManager ?? undefined;
+  return items.find((it) => matchesSourceState(it, view.state) && sameManager(it.manager, manager)) ?? null;
 }
 
-/** Whether `openSub` currently points to `item` (including via legacy channel/connector redirects and push sources). */
+/** Whether this view names the row, including legacy channel and connector links. */
 export function isIntegrationRowSelected(
-  openSub: string | null | undefined,
+  route: IntegrationsRoute,
   item: IntegrationItem,
-  pickedManager: string | null | undefined,
+  currentManager: string | null | undefined,
 ): boolean {
-  if (!openSub) return false;
-  const route = parseIntegrationsSub(openSub);
-  const effective = (named?: string) => named ?? otherManager(pickedManager ?? undefined);
-
-  if (route.kind === "extension") {
-    return item.kind === "extension" && item.id === route.id && sameManager(effective(route.manager), item.manager);
+  const { view } = route;
+  const manager = integrationManager(route.scope) ?? currentManager ?? undefined;
+  if (!sameManager(manager, item.manager)) return false;
+  switch (view.kind) {
+    case "builtin":
+    case "extension":
+      return item.kind === view.kind && item.id === view.id;
+    case "channel":
+      return includesChannel(item, view.id);
+    case "connector":
+      return view.id !== "larkcli" &&
+        (item.connector?.id === view.id || !!item.extension?.contributes?.connectors?.includes(view.id));
+    case "source":
+      return matchesSourceState(item, view.state);
+    default:
+      return false;
   }
-  if (route.kind === "builtin") {
-    return item.kind === "builtin" && item.id === route.id && sameManager(effective(route.manager), item.manager);
-  }
-  if (route.kind === "channel") {
-    return item.channel?.id === route.id && sameManager(effective(route.manager), item.manager);
-  }
-  if (route.kind === "connector") {
-    if (route.id === "larkcli") return false;
-    return (
-      (item.connector?.id === route.id || !!item.extension?.contributes?.connectors?.includes(route.id)) &&
-      sameManager(effective(route.manager), item.manager)
-    );
-  }
-  if (route.kind === "sources" && route.state) {
-    return matchesSourceState(item, route.state) && sameManager(effective(route.manager), item.manager);
-  }
-  return false;
 }

@@ -6,12 +6,14 @@ import {
   type ConnectorTone, type HubConnector,
 } from "../../../lib/connectors";
 import { ago } from "../../../lib/format";
+import { currentAssistant, ownedAssistant } from "../../../lib/scoped-assistant-api";
 import { Button, cx } from "../../../ui/atoms";
 import {
   DataGroup, FeedsGroup, GitHubInbox, GitHubSections, IMessageSections,
   LarkCLIDocuments, LarkCLITriage, SignInSteps, SwitchGroup, useActions,
 } from "../HubConnector";
 import { Group, Row, SettingsHint } from "../SettingsParts";
+import { useScopedAssistant } from "./useScopedAssistant";
 
 const DOT: Record<ConnectorTone, string> = {
   green: "bg-green",
@@ -20,25 +22,53 @@ const DOT: Record<ConnectorTone, string> = {
   idle: "bg-line-strong",
 };
 
+/** Whether to show the hub-side `manager.json` credential hint for a connector block. */
+export function showHubSideNote(c: HubConnector, authManagedByHost = false): boolean {
+  return !authManagedByHost && c.id !== "imessage" && !signsInHere(c) && !undescribed(c);
+}
+
 /** Connection status, sign-in, fix guide, and sign-out/delete-data for one hub connector. */
 export function ConnectorConnectionBlock({
   connector: c,
+  manager,
   reload,
   loading = false,
   showStatusCard = true,
+  hideStatusHeader = false,
+  authManagedByHost = false,
+  hideDanger = false,
+  hideEnableSwitch = false,
+  hideSignIn = false,
+  readOnly = false,
 }: {
   connector: HubConnector;
+  manager?: string;
   reload: () => Promise<void>;
   loading?: boolean;
   showStatusCard?: boolean;
+  hideStatusHeader?: boolean;
+  readOnly?: boolean;
+  /**
+   * True when the host integration already renders interactive top-level authentication UI
+   * (such as an extension's `AuthGroup`) in the same connection section, so the hub-side
+   * `manager.json` credential hint is suppressed.
+   */
+  authManagedByHost?: boolean;
+  /** Omit inline sign-out / delete-data cards when the host moves destructive actions into L4 DangerZone. */
+  hideDanger?: boolean;
+  /** Omit the redundant connector enable switch when governed by the extension's L1 master switch. */
+  hideEnableSwitch?: boolean;
+  /** Suppress duplicate connector SignInSteps when the Hero already shows the host sign-in CTA. */
+  hideSignIn?: boolean;
 }) {
-  const a = useActions(c.id, reload);
+  const { client } = useScopedAssistant(manager ? ownedAssistant(manager) : currentAssistant, "connector", c.id);
+  const a = useActions(c.id, reload, client);
   const rateLimited = c.status === "rate_limited";
 
   return (
     <>
       {showStatusCard && (
-        <Group title={t("settings-integrations.connector_status_title")}>
+        <Group title={hideStatusHeader ? undefined : t("settings-integrations.connector_status_title")}>
           <Row label={c.account || c.name}>
             <span className="flex items-center gap-1.5 text-label text-ink-2">
               <span aria-hidden className={cx("size-1.5 shrink-0 rounded-full", DOT[connectorTone(c)])} />
@@ -51,27 +81,33 @@ export function ConnectorConnectionBlock({
         </Group>
       )}
 
-      {c.id !== "imessage" && !signsInHere(c) && !undescribed(c) && (
+      {!showStatusCard && c.error && (
+        <Group>
+          <SettingsHint alert={!rateLimited}>{c.error}</SettingsHint>
+        </Group>
+      )}
+
+      {!readOnly && showHubSideNote(c, authManagedByHost) && (
         <p className="-mt-3 mb-5 px-1 text-submeta leading-relaxed text-ink-3">
           {t("settings-hubconnector.hub_side_note")}
         </p>
       )}
 
-      {c.id === "imessage" && <IMessageSections />}
+      {!readOnly && c.id === "imessage" && <IMessageSections client={client} hideDelete={hideDanger} />}
 
-      {c.id === "github" && signsInHere(c) && <GitHubSections c={c} reload={reload} hideFeeds />}
+      {!readOnly && c.id === "github" && signsInHere(c) && <GitHubSections c={c} reload={reload} hideFeeds client={client} />}
 
-      {c.id !== "github" && (signsInHere(c) || undescribed(c)) && (
+      {!readOnly && c.id !== "github" && (signsInHere(c) || undescribed(c)) && (
         <>
-          <SwitchGroup c={c} a={a} />
+          {!(hideEnableSwitch && isEnabled(c)) && <SwitchGroup c={c} a={a} />}
           {isEnabled(c) && !isSignedIn(c) && (signsInHere(c) ? (
-            <SignInSteps c={c} reload={reload} footer={signInFooter(c)} />
+            !hideSignIn && <SignInSteps c={c} reload={reload} footer={signInFooter(c)} client={client} />
           ) : (
             <Group>
               <p className="px-4 py-3 text-meta text-ink-3">{t("settings-hubconnector.starting", { name: c.name })}</p>
             </Group>
           ))}
-          <DataGroup c={c} a={a} logout />
+          {!hideDanger && <DataGroup c={c} a={a} logout={!authManagedByHost} />}
         </>
       )}
 
@@ -105,23 +141,28 @@ export function connectorHasInbox(c: HubConnector): boolean {
 /** Inbox & Sync controls (archive/inbox switches, GitHub inbox options, lark-cli triage & documents). */
 export function ConnectorInboxBlock({
   connector: c,
+  manager,
   reload,
   onSaved,
+  hideDelete = false,
 }: {
   connector: HubConnector;
+  manager?: string;
   reload: () => Promise<void>;
   onSaved: (next: HubConnector) => void;
+  hideDelete?: boolean;
 }) {
-  const a = useActions(c.id, reload);
+  const { client } = useScopedAssistant(manager ? ownedAssistant(manager) : currentAssistant, "connector", c.id);
+  const a = useActions(c.id, reload, client);
   const gh = c.id === "github" ? githubOptions(c.options) : null;
   const lc = c.id === "larkcli" ? larkcliOptions(c.options) : null;
 
   return (
     <>
-      <FeedsGroup c={c} a={a} />
-      {gh && <GitHubInbox key={JSON.stringify(c.options)} options={gh} onSaved={onSaved} />}
-      {lc && <LarkCLITriage key={`t:${JSON.stringify(c.options)}`} options={lc} onSaved={onSaved} />}
-      {lc && <LarkCLIDocuments key={JSON.stringify(c.options)} options={lc} onSaved={onSaved} />}
+      <FeedsGroup c={c} a={a} hideDelete={hideDelete} />
+      {gh && <GitHubInbox key={JSON.stringify(c.options)} options={gh} onSaved={onSaved} client={client} />}
+      {lc && <LarkCLITriage key={`t:${JSON.stringify(c.options)}`} options={lc} onSaved={onSaved} client={client} />}
+      {lc && <LarkCLIDocuments key={JSON.stringify(c.options)} options={lc} onSaved={onSaved} client={client} />}
     </>
   );
 }

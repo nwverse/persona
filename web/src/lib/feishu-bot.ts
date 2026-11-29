@@ -2,6 +2,7 @@
 // code sent to the bot from Feishu, and what the bot may do. Pure helpers here; the page is views/settings/FeishuBot.tsx.
 import { t } from "../i18n";
 import { api } from "./api";
+import type { ScopedAssistantClient } from "./scoped-assistant-api";
 
 export interface BotFeatures {
   main: boolean;
@@ -118,11 +119,12 @@ export function nudgeLabel(minutes: number): string {
   return minutes % 60 === 0 ? t("lib-feishu-bot.nudge_hours", { hours: minutes / 60 }) : t("lib-feishu-bot.nudge_minutes", { minutes });
 }
 
-export const botStatus = () => api<FeishuBotStatus>("/bots/feishu");
-export const updateBot = (u: FeishuBotUpdate) => api<FeishuBotStatus>("/bots/feishu", { method: "PUT", json: u });
-export const pairBot = () => api<FeishuBotStatus>("/bots/feishu/pair", { method: "POST" });
-export const unpairBot = () => api<FeishuBotStatus>("/bots/feishu/owner", { method: "DELETE" });
-export const testBot = () => api<{ ok: boolean }>("/bots/feishu/test", { method: "POST" });
+export const botStatus = (client?: ScopedAssistantClient) => (client?.request ?? api)<FeishuBotStatus>("/bots/feishu");
+export const updateBot = (u: FeishuBotUpdate, client?: ScopedAssistantClient) =>
+  (client?.request ?? api)<FeishuBotStatus>("/bots/feishu", { method: "PUT", json: u });
+export const pairBot = (client?: ScopedAssistantClient) => (client?.request ?? api)<FeishuBotStatus>("/bots/feishu/pair", { method: "POST" });
+export const unpairBot = (client?: ScopedAssistantClient) => (client?.request ?? api)<FeishuBotStatus>("/bots/feishu/owner", { method: "DELETE" });
+export const testBot = (client?: ScopedAssistantClient) => (client?.request ?? api)<{ ok: boolean }>("/bots/feishu/test", { method: "POST" });
 
 /** The platform picker's choice for what the hub resolved: feishu, lark, or the custom URL itself. */
 export function domainChoice(resolved: string): string {

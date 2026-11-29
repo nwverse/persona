@@ -569,9 +569,21 @@ describe("Assistant Needs you / In progress trays", () => {
     getFeedState().plans[many.id] = many;
     try {
       act(() => root.render(<StrictMode><AssistantActionBar conversation={conversation} /><FeedLineView item={{ id: "many-event", conversation, at, kind: "plan", ref: many.id }} simplified /></StrictMode>));
-      // one card per Agent in plan order, no heading over them (cindy stacks cards)
+      await act(async () => {
+        await vi.dynamicImportSettled();
+        await new Promise((r) => setTimeout(r, 0));
+      });
+      // 3+ cards default to a compact summary group (#17766) while surfacing up to 2 urgent attention cards (failed + needs_you)
       const group = host.querySelector("[data-handoff-cards]")!;
       expect(group.getAttribute("data-handoff-cards")).toBe("4");
+      expect(group.getAttribute("data-handoff-group")).toBe("collapsed");
+      const toggle = group.querySelector<HTMLButtonElement>("[data-handoff-group-toggle]")!;
+      expect(toggle.getAttribute("aria-expanded")).toBe("false");
+      const surfaced = [...group.querySelectorAll<HTMLElement>("[data-handoff-card]")];
+      expect(surfaced.map((el) => el.getAttribute("data-handoff-card"))).toEqual(["tray-plan-many/2", "demo/second"]);
+      // expanding reveals all 4 cards in original plan order with no duplicates
+      act(() => toggle.click());
+      expect(toggle.getAttribute("aria-expanded")).toBe("true");
       const cards = [...group.querySelectorAll<HTMLElement>("[data-handoff-card]")];
       expect(cards.map((el) => [el.tagName, el.getAttribute("data-handoff-card")])).toEqual([["BUTTON", "demo/worker"], ["BUTTON", "demo/second"], ["BUTTON", "demo/third"], ["DIV", "tray-plan-many/2"]]);
       // an Agent that needs you says so on its card; one without a title of its own takes its task's
@@ -1492,7 +1504,7 @@ describe("Assistant Needs you / In progress trays", () => {
     expect(entry("needs").textContent).toBe(label.needs);
 
     // Escalated via ask_escalate (`!delegating`, `delegate` set, hub view `needs_you` / `agent_asks`):
-    // visible, counted, renders CommandScreenCard, and Allow resolves the exact screen card.
+    // visible, counted, renders CommandScreenCard, and confirmation resolves the exact screen card.
     moreInteractions = [{ ...baseScreen, delegating: false, delegate: { reason: "Deleting build output needs owner approval", recommend: "Allow" } }];
     await act(async () => {
       await refresh();
@@ -1521,6 +1533,9 @@ describe("Assistant Needs you / In progress trays", () => {
       await Promise.resolve();
       await Promise.resolve();
     });
+    expect(writes.slice(before)).toEqual([]);
+    const confirm = [...card.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.trim() === t("approval-impact.confirm"))!;
+    await act(async () => confirm.click());
     expect(writes.slice(before)).toEqual([`/api/v1/interactions/${screenID}/resolve`]);
     const call = vi.mocked(fetch).mock.calls.find(([url, init]) => String(url) === `/api/v1/interactions/${screenID}/resolve` && init?.method === "POST");
     expect(JSON.parse(String(call?.[1]?.body))).toEqual({ option: "1" });
@@ -1582,6 +1597,9 @@ describe("Assistant Needs you / In progress trays", () => {
       await Promise.resolve();
       await Promise.resolve();
     });
+    expect(writes.slice(before)).toEqual([]);
+    const confirm = [...card.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.trim() === t("approval-impact.confirm"))!;
+    await act(async () => confirm.click());
     expect(writes.slice(before)).toEqual([`/api/v1/interactions/${permID}/resolve`]);
     const call = vi.mocked(fetch).mock.calls.find(([url, init]) => String(url) === `/api/v1/interactions/${permID}/resolve` && init?.method === "POST");
     expect(JSON.parse(String(call?.[1]?.body))).toEqual({ allow: true });

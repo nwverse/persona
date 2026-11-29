@@ -37,6 +37,12 @@ export function userSourceSentinel(text: string): boolean {
   return metadata.found && !metadata.source;
 }
 
+/** Explicit persisted message-source metadata kind, when present (empty kind indicates user sentinel or malformed block). */
+export function sourceMetadataKind(text: string): { found: boolean; kind?: string } {
+  const metadata = sourceMetadata(text);
+  return { found: metadata.found, kind: metadata.source?.kind };
+}
+
 const unescape = (value: string) => value.replace(/&quot;/g, '"').replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
 
 /** Legacy identity requires the complete leading machine template, including matching sender/reply ids. */
@@ -65,11 +71,12 @@ export function sourceOf(item: Item, injected: Injected | null): MessageSource |
     kind: injected.state === "daily" || injected.state === "interval" ? "patrol" : "followup",
     title: injected.title,
   };
+  if (injected?.kind === "extension_event") return { kind: "extension" };
   return legacyConversationSource(item.text ?? "");
 }
 
 export function sourceLabel(source: MessageSource): string {
-  return source.title?.trim() || t(`chat-messages.source_${["conversation", "patrol", "followup", "supervision", "scheduled_task"].includes(source.kind) ? source.kind : "other"}`);
+  return source.title?.trim() || t(`chat-messages.source_${["conversation", "patrol", "followup", "supervision", "scheduled_task", "extension"].includes(source.kind) ? source.kind : "other"}`);
 }
 
 /** Equal titles alone must not merge different originating conversations. */

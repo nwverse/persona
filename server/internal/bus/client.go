@@ -47,6 +47,8 @@ type Client struct {
 	HelloMethod string
 	HelloParams func() any
 	OnHello     func(result json.RawMessage) error
+	// OnConnecting supplies a connection-specific event handler before the handshake starts.
+	OnConnecting func() rpc.EventHandler
 
 	// OnRequest answers the hub's calls, OnEvent takes its one-way events (nil: calls fail, events are dropped).
 	OnRequest rpc.Handler
@@ -70,8 +72,9 @@ type Client struct {
 	// context (about 0.85 MB) and its largest compressed message. A hub only compresses when it is offered.
 	Uncompressed bool
 
-	// probeOver, probeEvery replace the constants of the same names (tests).
+	// probeOver, probeEvery, maxMessage replace the constants of the same names (tests).
 	probeOver, probeEvery time.Duration
+	maxMessage            int
 
 	mu   sync.Mutex
 	peer *rpc.Peer     // the connection that said its handshake; nil between connections
@@ -83,6 +86,13 @@ func orDefault(d, def time.Duration) time.Duration {
 		return d
 	}
 	return def
+}
+
+func (c *Client) maxMessageBytes() int {
+	if c.maxMessage > 0 {
+		return c.maxMessage
+	}
+	return MaxMessage
 }
 
 func (c *Client) logf(format string, args ...any) {
@@ -238,7 +248,8 @@ func (c *Client) session(ctx context.Context) (helloed bool, err error) {
 		return false, err
 	}
 	defer ws.CloseNow()
-	conn := NewConn(sctx, ws)
+	limit := c.maxMessageBytes()
+	conn := newConn(sctx, ws, int64(limit))
 	go func() {
 		err := Keepalive(sctx, ws, orDefault(c.PingEvery, PingEvery), orDefault(c.PingTimeout, PingTimeout))
 		if sctx.Err() == nil {
@@ -247,7 +258,15 @@ func (c *Client) session(ctx context.Context) (helloed bool, err error) {
 		}
 	}()
 	p := rpc.New("s", conn)
+	p.ReadLimit = limit
+	p.WriteLimit = limit
+	p.OnWriteRejected = func(kind, op string, size, max int) {
+		c.logf("bus: rejected outgoing %s %s: %d bytes (limit %d)", kind, op, size, max)
+	}
 	p.OnRequest, p.OnEvent, p.Cancels = c.OnRequest, c.OnEvent, c.Cancels
+	if c.OnConnecting != nil {
+		p.OnEvent = c.OnConnecting()
+	}
 	served := make(chan error, 1)
 	go func() { served <- p.Serve(sctx, conn) }()
 
