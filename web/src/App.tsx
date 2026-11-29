@@ -62,6 +62,7 @@ import { useSidebarTransition, type MacContourDriver, type SidebarMode } from ".
 import { MacBayTools, MacMainContour } from "./views/MacChrome";
 import { SIDEBAR_LABEL, useShortcuts } from "./lib/use-shortcuts";
 import { Sidebar, SidebarRail } from "./views/Sidebar";
+import { NodePrompt } from "./views/NodePrompt";
 import { SidebarResize } from "./views/SidebarResize";
 import { SidebarRowHoverHost } from "./views/SidebarRowHover";
 import { closePanel, usePanel } from "./lib/panel";
@@ -812,6 +813,7 @@ function Shell() {
       {/* the counts for the desktop app's island at the MacBook notch (#7669), only in a desktop app that has it */}
       {window.personaDesktop?.setIslandState && <DesktopIslandSignals />}
       <TextLookupHost />
+      <NodePrompt />
     </div>
   );
 }

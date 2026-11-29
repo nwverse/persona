@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-// The interface's rename, close and two-choice questions (lib/node-ask.ts): the sidebar's NodePrompt stays on the first
+// The interface's rename, close and two-choice questions (lib/node-ask.ts): the app shell's NodePrompt stays on the first
 // screen, its dialogs come from a chunk of their own (#17142) and still answer each question.
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";

@@ -9,6 +9,7 @@ import { toast } from "../ui/atoms";
 import { api, ApiError, credentialOwner, errorText } from "./api";
 import { getComposerFiles } from "./composer-files";
 import { getComposerImages } from "./composer-images";
+import { hasImageDraft } from "./composer-images-index";
 import { conversationPage } from "./conversation-page";
 import type { ComposerCommand } from "./extension-prompts";
 import { activityOf } from "./format";
@@ -127,11 +128,18 @@ function currentMainClearRisk(sid: string): MainClearRisk {
   const state = getState();
   const mid = state.assistant?.machine_id ?? Object.values(state.sessions).flat().find((row) => row.session_id === sid)?.machine_id;
   const row = mid ? state.sessions[mid]?.find((session) => session.session_id === sid) : undefined;
+  const key = mid ? `${mid}/${sid}` : "";
   return {
     running: Boolean(row && activityOf(row) === "working"),
     pending: (row?.pending_interactions ?? 0) > 0 ||
       state.interactions.some((ix) => ix.session_id === sid && (!mid || ix.machine_id === mid)),
-    attachments: Boolean(mid && (getComposerImages(`${mid}/${sid}`).length > 0 || getComposerFiles(`${mid}/${sid}`).length > 0)),
+    // Images survive a reload on the disk, but their live attachments hydrate only with the composer. The synchronous
+    // presence marker keeps a menu clear from bypassing the confirmation before that hydration starts.
+    attachments: Boolean(mid && (
+      hasImageDraft(key) ||
+      getComposerImages(key).length > 0 ||
+      getComposerFiles(key).length > 0
+    )),
   };
 }
 

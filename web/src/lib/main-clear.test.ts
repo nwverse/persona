@@ -4,9 +4,19 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 const choice = vi.hoisted(() => ({ manager: null as string | null }));
 const navigate = vi.hoisted(() => vi.fn());
 const toast = vi.hoisted(() => vi.fn());
+const drafts = vi.hoisted(() => ({ image: false }));
+const view = vi.hoisted(() => ({ state: null as Record<string, unknown> | null }));
 vi.mock("./manager-choice", async (orig) => ({ ...(await orig<typeof import("./manager-choice")>()), chosenManager: () => choice.manager }));
 vi.mock("./router", async (orig) => ({ ...(await orig<typeof import("./router")>()), navigate }));
 vi.mock("../ui/atoms", () => ({ toast }));
+vi.mock("./composer-images-index", async (orig) => ({
+  ...(await orig<typeof import("./composer-images-index")>()),
+  hasImageDraft: () => drafts.image,
+}));
+vi.mock("./store", async (orig) => {
+  const real = await orig<typeof import("./store")>();
+  return { ...real, getState: () => (view.state ?? real.getState()) as ReturnType<typeof real.getState> };
+});
 import { ApiError } from "./api";
 import { clearMainContext, forgetMainCleared, isClearCommand, mainCleared, mainCommands, mainClearNeedsConfirmation, type ClearDeps } from "./main-clear";
 
@@ -29,6 +39,8 @@ function deps(post: ClearDeps["post"] = () => Promise.resolve({ ok: true, archiv
 afterEach(() => {
   forgetMainCleared();
   choice.manager = null;
+  drafts.image = false;
+  view.state = null;
   navigate.mockClear();
   toast.mockClear();
 });
@@ -100,6 +112,21 @@ describe("clearMainContext", () => {
     d.confirm.mockResolvedValueOnce(true);
     expect(await clearMainContext("c1", d)).toBe(true);
     expect(d.post).toHaveBeenCalledOnce();
+  });
+
+  it("uses the synchronous image marker before a reloaded composer hydrates", async () => {
+    const { d } = deps();
+    drafts.image = true;
+    view.state = { assistant: { machine_id: "m" }, sessions: { m: [] }, interactions: [] };
+    expect(await clearMainContext("main", {
+      post: d.post,
+      refresh: d.refresh,
+      home: d.home,
+      toast: d.toast,
+      confirm: d.confirm,
+    })).toBe(true);
+    expect(d.confirm).toHaveBeenCalledOnce();
+    expect(d.post).toHaveBeenCalledWith("main");
   });
 
   it("another device changed the main conversation: shows what the hub has, says so, and the /clear is used up", async () => {

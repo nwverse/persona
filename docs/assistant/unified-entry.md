@@ -437,8 +437,8 @@ keeps one outage from filling the chat:
 - **Attachments with a route (#18013)**: `POST /assistant/conversations/{id}/route` carries text only. An image or file
   picked while the chip is active therefore opens the in-app choice **Send to Persona** or **Open task chat** instead of
   silently taking the main-chat path. The first clears the route and sends the message and attachments to Persona; the
-  second opens that task and leaves the route and draft in place. Cancelling sends nothing. The rule is the same on Web,
-  iOS, and Android.
+  second opens that task's lead Agent chat (or its detail while it has no Agent yet) and leaves the route and draft in
+  place. Cancelling sends nothing. The rule is the same on Web, iOS, and Android.
 
 ### Messages to agents (#1542)
 

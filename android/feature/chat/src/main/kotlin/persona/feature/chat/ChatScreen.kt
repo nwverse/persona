@@ -623,7 +623,7 @@ private fun ChatPage(
             confirm = res.getString(R.string.chat_tasks_route_attachment_persona) to prompt.sendToPersona,
             dismiss = res.getString(R.string.chat_tasks_route_attachment_task) to {
                 interactionController.routeAttachmentPrompt.value = null
-                taskHost?.sheet?.value = TaskSheet.Task(prompt.todoId)
+                openTaskChatOrDetail(taskHost, prompt.todoId)
             },
         )
     }
