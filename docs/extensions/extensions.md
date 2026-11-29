@@ -1305,7 +1305,9 @@ and the extensions' `agent.needs_you` / `agent.finished` / `agent.changed` event
   `POST /api/v1/interactions/{id}/resolve` and `…/choose` answer 404 as for a card that does not exist, and nothing is forwarded
   to the manager (#12216). The action rule uses the definitive signals (the card's own directory, its listed session's space or
   `private`); a pending card whose session is not currently listed keeps going to its manager, which applies its own scoping.
-  `reanswer` names an answered, not pending, card and is not part of that guard.
+  `POST /api/v1/interactions/{id}/reanswer` names an answered card and is guarded by the manager: for an extension token,
+  a private card, a card of a hidden space (by directory, listed session or noted conversation space) or an unlocated empty-cwd card
+  answers 409 identically to an unknown or non-delegated card without sending to the agent (#12216).
 - **Values typed into a card's fields** (`resolution.values` in the history), and the answer to a card: a `resolve` of a card
   answered already says so (`already`) without its `resolution`.
 - **A to-do that may hold the health space's words, and a to-do's answered cards** (#10941;
