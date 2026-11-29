@@ -111,6 +111,84 @@ class RecoveryValidation(unittest.TestCase):
         webdev.extract_history(self.path, destination)
         self.assertEqual((destination / "root-0/task-workspaces/old").read_text(), "legacy data")
 
+        root = webdev.backup_entries(dict(self.request, backup_id=self.path.name))
+        self.assertNotIn("policy_version", root["backup"])
+        workspace = next(e for e in root["entries"] if e["name"] == "task-workspaces")
+        self.assertTrue(workspace["included"])
+        self.assertEqual(workspace["purpose_key"], "task_workspaces")
+        tree = webdev.backup_entries(dict(self.request, backup_id=self.path.name, path=workspace["path"]))
+        self.assertEqual([e["name"] for e in tree["entries"]], ["old"])
+        self.assertNotIn("legacy data", json.dumps(tree))
+
+    def test_backup_entries_reads_saved_headers_and_reports_artifact_sizes(self):
+        request = dict(self.request, backup_id=self.path.name)
+        with patch.object(tarfile.TarFile, "extractfile", side_effect=AssertionError("inspection read an archived file")), \
+                patch.object(webdev, "digest", side_effect=AssertionError("inspection rehashed a payload")):
+            root = webdev.backup_entries(request)
+            data = webdev.backup_entries(dict(request, path="data"))
+        self.assertEqual(root["backup"], {
+            "id": self.path.name, "version": self.manifest["from_version"], "commit": self.manifest["from_commit"],
+            "build": self.manifest["from_build"], "created_at": self.manifest["created_at"],
+            "updated_at": self.manifest["from_updated_at"], "policy_version": webdev.BACKUP_POLICY_VERSION,
+        })
+        entries = {e["name"]: e for e in root["entries"]}
+        for name in ("program-personad.gz", "node-linux-arm64.gz"):
+            self.assertEqual(entries[name]["kind"], "program")
+            self.assertEqual(entries[name]["size"], (self.path / name).stat().st_size)
+        self.assertEqual(entries["Hub database"]["size"], (self.path / "database-0.dump").stat().st_size)
+        self.assertEqual((entries["data"]["file_count"], entries["data"]["size"]), (1, len("synthetic history")))
+        self.assertEqual(entries["secret.key"]["purpose_key"], "hub_secret_key")
+        self.assertEqual(data["entries"][0]["purpose_key"], "knowledge_base")
+        self.assertEqual(data["parent"], "")
+        self.assertEqual(data["breadcrumbs"], [{"name": "data", "path": "data"}])
+        self.assertEqual([e["name"] for e in data["entries"]], ["history.txt"])
+        for secret in ("effective-databases.json", "fixture-key", "synthetic history",
+                       self.request["hub_database"], str(self.path.parent), str(self.root)):
+            self.assertNotIn(secret, json.dumps((root, data)))
+
+    def test_backup_entries_maps_manifest_roots_without_exposing_locations(self):
+        external = self.root / "private-source-location"
+        self.manifest["roots"].insert(0, str(external))
+        self.archive([("root-0", "directory", ""), ("root-0/file", "file", "saved extra"),
+                      ("root-1", "directory", ""), ("root-1/hub.json", "file", "{}"),
+                      ("root-1/data", "directory", ""), ("root-1/data/note", "file", "saved note")])
+        for runtime in (self.request["runtime"], str(self.root / "relocated-runtime")):
+            with self.subTest(runtime=runtime):
+                config = {"backup": {"directory": str(self.path.parent)}}
+                request = dict(self.request, runtime=runtime, backup_id=self.path.name, config=config)
+                tree = webdev.backup_entries(request)
+                self.assertNotIn(external.name, json.dumps(tree))
+                extra = next(e for e in tree["entries"] if e["purpose_key"] == "saved_extra_root")
+                self.assertEqual(extra["file_count"], 1)
+                self.assertEqual([e["name"] for e in webdev.backup_entries(dict(request, path=extra["path"]))["entries"]], ["file"])
+                self.assertEqual([e["name"] for e in webdev.backup_entries(dict(request, path="data"))["entries"]], ["note"])
+
+    def test_backup_entries_rejects_unsafe_bookmarks_and_linked_snapshot_files(self):
+        request = dict(self.request, backup_id=self.path.name)
+        for path in ("/data", "../data", "data/../web", "data//history.txt", "data/.", "data/",
+                     "data\\history.txt", "data/\x00", "hub.json"):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                webdev.backup_entries(dict(request, path=path))
+        for ident in ("", "../" + self.path.name, self.path.name + "/manifest.json", "not-a-snapshot"):
+            with self.subTest(id=ident), self.assertRaises(ValueError):
+                webdev.backup_entries(dict(request, backup_id=ident))
+        for name in ("manifest.json", "files.tar.gz", "database-0.dump"):
+            with self.subTest(name=name):
+                file = self.path / name
+                outside = self.root / name
+                file.rename(outside)
+                file.symlink_to(outside)
+                try:
+                    with self.assertRaises(ValueError):
+                        webdev.backup_entries(request)
+                finally:
+                    file.unlink()
+                    outside.rename(file)
+        link = self.path.with_name("snapshot-20261112000000000000-" + "c" * 12)
+        link.symlink_to(self.path)
+        with self.assertRaises(ValueError):
+            webdev.backup_entries(dict(request, backup_id=link.name))
+
     def test_staged_native_hash_is_checked_after_compressed_checksum(self):
         work = self.root / "prepare"
         work.mkdir()
@@ -172,6 +250,8 @@ class RecoveryValidation(unittest.TestCase):
             with self.subTest(case=i):
                 self.archive(normal + attack)
                 with self.assertRaises(ValueError): webdev.verify(self.path)
+                with self.assertRaises(ValueError):
+                    webdev.backup_entries(dict(self.request, backup_id=self.path.name))
                 destination = self.root / f"recover-{i}"
                 with self.assertRaises(ValueError): webdev.extract_history(self.path, destination)
                 self.assertFalse(destination.exists())

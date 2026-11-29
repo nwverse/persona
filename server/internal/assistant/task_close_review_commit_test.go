@@ -60,6 +60,9 @@ func TestTaskReviewLateOwnerActivityCommitsNothing(t *testing.T) {
 					if reviewer == "no ledger" && boundary == "ledger" {
 						continue
 					}
+					if reviewer == "conversation" && verdict == reviewCancelled && activity == "view" {
+						continue // an open page alone does not hold this cancellation (TestMainConversationCancelIgnoresAnOpenPage)
+					}
 					t.Run(strings.Join([]string{reviewer, verdict, activity, boundary}, "/"), func(t *testing.T) {
 						ctx := context.Background()
 						var s *Service
@@ -237,6 +240,14 @@ func TestTaskReviewActivityDuringDatabaseWriteRollsBack(t *testing.T) {
 			_, err := runJSON(t, s, "conv1", "task_review", map[string]any{
 				"todo_id": todo.ID, "verdict": verdict, "checks": checks,
 			})
+			if verdict == reviewCancelled {
+				// The commit-time recheck applies the same exemption as the first check: an open page alone does not
+				// hold a cancellation from the supervising conversation (taskCloseExempt.viewers).
+				if err != nil || todoNow(s, todo.ID).DoneAt == nil {
+					t.Fatalf("a page opened during the write held the cancellation: %v", err)
+				}
+				return
+			}
 			if err == nil || !strings.Contains(err.Error(), "cannot be closed") {
 				t.Fatalf("activity during the transaction did not refuse the review: %v", err)
 			}

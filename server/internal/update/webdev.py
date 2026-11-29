@@ -533,13 +533,19 @@ def absolute_metadata_path(value):
             "\x00" not in value and ".." not in PurePosixPath(value).parts)
 
 
-def read_manifest(path):
-    if path.is_symlink() or not path.is_dir() or not NAME.fullmatch(path.name):
+def read_manifest(path, *, directory=None):
+    if not NAME.fullmatch(path.name):
         raise ValueError("not an owned snapshot directory")
-    file = path / "manifest.json"
-    if file.is_symlink():
-        raise ValueError("linked snapshot manifest")
-    m = json.loads(file.read_text())
+    if directory is None:
+        if path.is_symlink() or not path.is_dir():
+            raise ValueError("not an owned snapshot directory")
+        file = path / "manifest.json"
+        if file.is_symlink():
+            raise ValueError("linked snapshot manifest")
+        m = json.loads(file.read_text())
+    else:
+        with browse_file(directory, "manifest.json") as stream:
+            m = json.load(stream)
     keys = {"owner", "id", "commit", "from_version", "from_commit", "from_build", "from_updated_at",
             "created_at", "platform", "roots", "databases", "programs", "nodes", "files"}
     policy_keys = {"backup_policy_version", "backup_scope"}
@@ -786,7 +792,11 @@ def backup_version(path):
     m = read_manifest(path)
     if not m["from_commit"] or not m["from_version"] or not m["from_build"] or not m["platform"]:
         raise ValueError("snapshot has no installable program version")
-    return {"id": path.name, "version": m["from_version"], "build": m["from_build"],
+    return backup_version_metadata(m)
+
+
+def backup_version_metadata(m):
+    return {"id": m["id"], "version": m["from_version"], "build": m["from_build"],
             "commit": m["from_commit"], "updated_at": m.get("from_updated_at", ""),
             "created_at": m["created_at"]}
 
@@ -867,47 +877,70 @@ def active_previous_web(runtime):
     return None
 
 
-def inventory(request):
+def manager_configurations(runtime, inspect):
+    root = runtime / "managers"
+    if not inspect:
+        for file in sorted(root.glob("*/manager.json")):
+            yield file.parent, json.loads(file.read_text())
+        return
+    if not os.path.lexists(root):
+        return
+    with browse_directory(root) as directory, os.scandir(directory) as children:
+        names = sorted(child.name for child in children if child.is_dir(follow_symlinks=False))
+    for name in names:
+        with browse_directory(root, (name,)) as manager_dir:
+            try:
+                with browse_file(manager_dir, "manager.json") as stream:
+                    yield root / name, json.load(stream)
+            except FileNotFoundError:
+                continue  # A Manager directory without configuration selects no backup sources.
+
+
+def inventory(request, *, inspect=False):
     runtime = Path(request["runtime"]).resolve(strict=True)
-    hub = json.loads((runtime / "hub.json").read_text())
-    databases = [request.get("hub_database") or hub["database_url"]]
+    hub_database = request.get("hub_database")
+    if not inspect:
+        hub = json.loads((runtime / "hub.json").read_text())
+        hub_database = hub_database or hub["database_url"]
+    elif not hub_database:
+        with browse_directory(runtime) as directory, browse_file(directory, "hub.json") as stream:
+            hub_database = json.load(stream)["database_url"]
+    databases = {hub_database: "hub_database"}
     configured_roots = []
     # The default tree stays a knowledge base for filtering purposes even if
     # the built-in Manager uses a different configured location today.
     kb_roots = {runtime / "data"}
     # Include every local manager, not just the built-in one. Missing/malformed
     # configuration is an error rather than silently omitting its history.
-    manager_root = runtime / "managers"
-    if manager_root.exists():
-        for file in sorted(manager_root.glob("*/manager.json")):
-            manager = json.loads(file.read_text())
-            database = manager.get("database_url")
-            if file.parent.name == "assistant":
-                if not manager.get("moved_to_own_database", {}).get("at"):
-                    database = None  # Its live tables are still in the Hub database.
-                elif manager.get("database_name"):
-                    # Match provisionOwn: a named database on the effective Hub
-                    # server takes precedence over a previously saved URL.
-                    url = urlsplit(databases[0])
-                    database = urlunsplit(url._replace(path="/" + manager["database_name"]))
-            if database:
-                databases.append(database)
-            kb = manager.get("kb_dir")
-            if kb:
-                kb = Path(kb).expanduser()
-                resolved_kb = (file.parent / kb).resolve(strict=True)
-                configured_roots.append(resolved_kb)
-                kb_roots.add(resolved_kb)
-            elif file.parent.name != "assistant":
-                kb_roots.add(file.parent / "data")
+    for folder, manager in manager_configurations(runtime, inspect):
+        database = manager.get("database_url")
+        if folder.name == "assistant":
+            if not manager.get("moved_to_own_database", {}).get("at"):
+                database = None  # Its live tables are still in the Hub database.
+            elif manager.get("database_name"):
+                # Match provisionOwn: a named database on the effective Hub
+                # server takes precedence over a previously saved URL.
+                url = urlsplit(hub_database)
+                database = urlunsplit(url._replace(path="/" + manager["database_name"]))
+        if database:
+            databases.setdefault(database, "manager_database")
+        kb = manager.get("kb_dir")
+        if kb:
+            kb = Path(kb).expanduser()
+            resolved_kb = (folder / kb).resolve(strict=True)
+            configured_roots.append(resolved_kb)
+            kb_roots.add(resolved_kb)
+        elif folder.name != "assistant":
+            kb_roots.add(folder / "data")
     backup = request["config"]["backup"]
     configured_roots.extend(Path(p).expanduser().resolve(strict=True) for p in backup.get("extra_roots", []))
-    databases += backup.get("extra_databases", [])
+    for database in backup.get("extra_databases", []):
+        databases.setdefault(database, "extra_database")
     # Contained roots are already archived, and duplicate databases are dumped once.
     roots = sorted({runtime, *configured_roots}, key=lambda p: (len(p.parts), str(p)))
     roots = tuple(p for i, p in enumerate(roots) if not any(p.is_relative_to(q) for q in roots[:i]))
     scope = HistoryScope(roots, runtime, frozenset(kb_roots), tuple(configured_roots), active_previous_web(runtime))
-    return scope, list(dict.fromkeys(databases))
+    return scope, databases
 
 
 class ConninfoOption(ctypes.Structure):
@@ -1062,6 +1095,343 @@ def history_entries(scope, excluded, declared):
         yield from walk(root, f"root-{i}", True)
 
 
+# Browse paths use relative POSIX components. A leading @ reserves a logical
+# root for artifacts and configured folders. Double it for a real root name.
+def browse_parts(value):
+    if value == "":
+        return ()
+    try:
+        return archive_path(value).parts
+    except ValueError as exc:
+        raise ValueError("invalid backup browse path") from exc
+
+
+def runtime_browse_parts(parts):
+    if parts and parts[0].startswith("@"):
+        return ("@" + parts[0], *parts[1:])
+    return parts
+
+
+@contextlib.contextmanager
+def browse_directory(root, parts=()):
+    # Pin each directory before opening its children. A path check followed
+    # by a pathname-based list could follow a link swapped in after the check.
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open("/", flags)
+    try:
+        for name in (*root.parts[1:], *parts):
+            try:
+                child = os.open(name, flags, dir_fd=fd)
+            except OSError as exc:
+                raise ValueError("backup browse path is not an available directory") from exc
+            os.close(fd)
+            fd = child
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def artifact_size(directory, name):
+    info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("backup metadata or artifact is not a regular file")
+    return info.st_size
+
+
+@contextlib.contextmanager
+def browse_file(directory, name):
+    artifact_size(directory, name)
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("backup metadata or artifact is not a regular file")
+        yield stream
+
+
+BROWSE_RULES = {
+    scope: tuple((spec, tuple(spec.path.removesuffix("/").split("/"))) for spec in RUNTIME_PATH_SPECS if spec.scope == scope)
+    for scope in ("runtime", "knowledge")
+}
+KB_SPEC = next(spec for spec in RUNTIME_PATH_SPECS if spec.path == "data/")
+CONFIGURED_KB_SPEC = KB_SPEC._replace(
+    purpose_key="configured_knowledge_base",
+    purpose="A knowledge base selected in the local Manager configuration.",
+)
+ACTIVE_WEB_SPEC = next(spec for spec in RUNTIME_PATH_SPECS if spec.path == "web/")
+EXTRA_ROOT_SPEC = RuntimePathSpec("", "state", True, True, "extra_root", "A folder explicitly selected for upgrade recovery.")
+SAVED_EXTRA_ROOT_SPEC = RuntimePathSpec("", "state", True, True, "saved_extra_root", "Files saved from an additional backup location.")
+UNDECLARED_SPEC = RuntimePathSpec("", "excluded", False, False, "undeclared", "Undeclared runtime paths are excluded by default.")
+STORE_SPEC = RuntimePathSpec("", "excluded", False, False, "backup_store", "Saved snapshots are kept separately from the next backup.")
+SPECIAL_FILE_SPEC = RuntimePathSpec("", "excluded", False, False, "special_file", "Special files such as sockets and pipes are excluded.")
+
+
+def browse_rule(parts, scope, skip_previous_web=False):
+    matches = (
+        (spec, pattern) for spec, pattern in BROWSE_RULES[scope]
+        if len(pattern) <= len(parts) and matches_any(parts, (pattern,))
+        and (not spec.backup or spec.path.endswith("/") or len(pattern) == len(parts))
+        and (not skip_previous_web or spec.path != PREVIOUS_WEB)
+    )
+    # At the same depth, a separately declared file wins over a wildcard
+    # exclusion. For example, docker/db-password is selected despite docker/*.
+    return max(matches, key=lambda match: (len(match[1]), match[0].backup), default=(None, ()))[0]
+
+
+def descendant_rule(parts, scope, included):
+    return next(
+        (spec for spec, pattern in BROWSE_RULES[scope]
+         if spec.backup == included and len(pattern) > len(parts) and matches_any(parts, (pattern,))),
+        None,
+    )
+
+
+def live_browse_policy(scope, store, path, kind):
+    if path.is_relative_to(store):
+        return STORE_SPEC, False
+    runtime_parts = path.relative_to(scope.runtime).parts if path.is_relative_to(scope.runtime) else None
+    # A broad extra root containing the runtime still uses the registry inside
+    # the runtime. An explicitly selected subtree of the runtime can add scope.
+    configured = tuple(root for root in scope.configured_roots if root != scope.runtime
+                       and (runtime_parts is None or root.is_relative_to(scope.runtime)))
+    requested = configured if scope.web_target is None else (*configured, scope.web_target)
+    previous_web = scope.runtime / PREVIOUS_WEB
+    selected_previous_web = any(root.is_relative_to(previous_web) and
+                                (path.is_relative_to(root) or root.is_relative_to(path)) for root in requested)
+    rule = browse_rule(runtime_parts, "runtime", selected_previous_web) if runtime_parts is not None else None
+    kb_parts = [path.relative_to(root).parts for root in sorted(scope.knowledge_roots) if path.is_relative_to(root)]
+    excluded = next((spec for parts in kb_parts if (spec := browse_rule(parts, "knowledge")) is not None), None)
+    if excluded or (rule and not rule.backup):
+        return excluded or rule, False
+    if kind == "dir" and rule and not rule.path.endswith("/"):
+        return rule._replace(backup=False, category="excluded"), False
+
+    spec = rule
+    if scope.web_target is not None and path.is_relative_to(scope.web_target):
+        spec = spec or ACTIVE_WEB_SPEC
+    if any(path.is_relative_to(root) for root in configured):
+        spec = spec or (CONFIGURED_KB_SPEC if kb_parts else EXTRA_ROOT_SPEC)
+    partial = False
+    if spec is None and kind == "dir":
+        nested = descendant_rule(runtime_parts, "runtime", True) if runtime_parts is not None else None
+        container = next((root for root in requested if root.is_relative_to(path)), None)
+        if nested or container is not None:
+            reason = ACTIVE_WEB_SPEC if container is not None and container == scope.web_target else EXTRA_ROOT_SPEC
+            spec = RuntimePathSpec("", (nested or reason).category, True, True, "declared_parent",
+                                   "Only the selected files and folders here are backed up.")
+            partial = True
+    if kind == "special":
+        return SPECIAL_FILE_SPEC, False
+    if not spec:
+        return UNDECLARED_SPEC, False
+    nested = kind == "dir" and (
+        partial or store.is_relative_to(path)
+        or (runtime_parts is not None and descendant_rule(runtime_parts, "runtime", False) is not None)
+        or any(descendant_rule(parts, "knowledge", False) for parts in kb_parts)
+        or any(root != path and root.is_relative_to(path) for root in scope.knowledge_roots)
+        or (path != scope.runtime and scope.runtime.is_relative_to(path))
+    )
+    return spec, bool(nested)
+
+
+def browse_entry(parts, name, kind, spec, *, has_children=False, has_nested_exclusions=False, **metrics):
+    return {"name": name, "path": "/".join(parts), "kind": kind, "included": spec.backup,
+            "hub_version_coupled": spec.hub_version_coupled, "category": spec.category,
+            "purpose_key": spec.purpose_key, "purpose": spec.purpose, "has_children": has_children,
+            "has_nested_exclusions": has_nested_exclusions, **metrics}
+
+
+def browse_tree(parts, entries, root_labels):
+    breadcrumbs = []
+    for i, component in enumerate(parts):
+        name = component
+        if i == 0:
+            name = root_labels.get(component, component[1:] if component.startswith("@@") else component)
+        breadcrumbs.append({"name": name, "path": "/".join(parts[:i + 1])})
+    entries.sort(key=lambda entry: (entry["kind"] != "dir", entry["name"].casefold(), entry["name"], entry["path"]))
+    return {"path": "/".join(parts), "parent": "/".join(parts[:-1]), "breadcrumbs": breadcrumbs, "entries": entries}
+
+
+DATABASE_PURPOSES = {
+    "hub_database": ("Hub database", "Hub settings and data needed to recover from database migrations."),
+    "manager_database": ("Local Manager database", "Assistant data stored in a separate Manager database."),
+    "extra_database": ("Extra database", "A database explicitly selected for upgrade recovery."),
+    "saved_database": ("Additional database", "A separate database dump saved with this backup."),
+}
+PROGRAM_PURPOSES = {
+    "personad": ("Persona program", "hub_program", "The installed Persona program used for Hub recovery."),
+    "persona-hub": ("Hub program", "hub_program", "The installed Hub program used for rollback."),
+    "persona-manager": ("Manager program", "manager_program", "The installed Manager program used for rollback."),
+}
+
+
+def database_entry(index, role, **metrics):
+    name, purpose = DATABASE_PURPOSES[role]
+    spec = RuntimePathSpec("", "databases", True, True, role, purpose)
+    return browse_entry((f"@database-{index}.dump",), name, "database", spec, **metrics)
+
+
+def program_entry(field, name, *, artifact=None, **metrics):
+    if field == "nodes":
+        filename = f"node-{name}.gz"
+        label, key, purpose = f"Node package ({name})", "node_package", "Matching Node program for this platform."
+    else:
+        filename = f"program-{name}.gz"
+        label, key, purpose = PROGRAM_PURPOSES[name]
+    spec = RuntimePathSpec("", "programs", True, True, key, purpose)
+    return browse_entry(("@" + filename,), artifact or label, "program", spec, **metrics)
+
+
+def live_browse_roots(scope):
+    roots = {}
+    for i, path in enumerate(sorted(set(scope.configured_roots)), 1):
+        if path.is_relative_to(scope.runtime):
+            continue
+        if not path.is_dir():
+            raise ValueError("configured backup root is not a directory")
+        if path in scope.knowledge_roots:
+            roots[f"@kb-{i}"] = (path, f"Knowledge base {i}")
+        else:
+            roots[f"@extra-{i}"] = (path, f"Additional backup folder {i}")
+    return roots
+
+
+def backup_scope(request):
+    parts = browse_parts(request.get("path", ""))
+    scope, databases = inventory(request, inspect=True)
+    store = backup_store(request).resolve()
+    refuse_store_around_roots(scope, store)
+    roots = live_browse_roots(scope)
+    labels = {name: root[1] for name, root in roots.items()}
+    base, relative = scope.runtime, parts
+    if parts and parts[0].startswith("@"):
+        if parts[0].startswith("@@"):
+            relative = (parts[0][1:], *parts[1:])
+        elif parts[0] in roots:
+            base, relative = roots[parts[0]][0], parts[1:]
+        else:
+            raise ValueError("unknown backup browse root")
+    entries = []
+    folder = base.joinpath(*relative)
+    with browse_directory(base, relative) as directory, os.scandir(directory) as children:
+        for child in children:
+            try:
+                browse_parts(child.name)
+                info = child.stat(follow_symlinks=False)
+            except (ValueError, FileNotFoundError):
+                continue  # Unusable names or entries removed during the listing.
+            kind = ("dir" if stat.S_ISDIR(info.st_mode) else "file" if stat.S_ISREG(info.st_mode)
+                    else "symlink" if stat.S_ISLNK(info.st_mode) else "special")
+            spec, nested = live_browse_policy(scope, store, folder / child.name, kind)
+            child_parts = (*parts, child.name) if parts else runtime_browse_parts((child.name,))
+            metrics = {"size": info.st_size} if kind == "file" else {}
+            entries.append(browse_entry(child_parts, child.name, "file" if kind == "special" else kind, spec,
+                                        has_children=kind == "dir", has_nested_exclusions=nested, **metrics))
+    if not parts:
+        entries.extend(database_entry(i, role) for i, role in enumerate(databases.values()))
+        entries.extend(program_entry(field, name) for field, name, _ in recovery_program_paths(request))
+        for ident, (path, name) in roots.items():
+            spec, nested = live_browse_policy(scope, store, path, "dir")
+            entries.append(browse_entry((ident,), name, "dir", spec,
+                                        has_children=True, has_nested_exclusions=nested))
+    return {"policy_version": BACKUP_POLICY_VERSION, **browse_tree(parts, entries, labels)}
+
+
+def archived_runtime(request, roots, members):
+    # Use the saved root inventory to identify the runtime. For a backup moved
+    # to another installation, use its shallowest unique Hub config header.
+    runtime = PurePosixPath(str(Path(request["runtime"]).resolve()))
+    for i, root in enumerate(map(PurePosixPath, roots)):
+        if runtime.is_relative_to(root):
+            candidate = (f"root-{i}", *runtime.relative_to(root).parts)
+            if any(member.isdir() and member.name == "/".join(candidate) for member in members):
+                return candidate
+    configs = [tuple(member.name.split("/")[:-1]) for member in members
+               if member.isfile() and member.name.endswith("/hub.json")]
+    if configs:
+        shallowest = min(map(len, configs))
+        candidates = [path for path in configs if len(path) == shallowest]
+        if len(candidates) == 1:
+            return candidates[0]
+    return ("root-0",) if len(roots) == 1 else ()
+
+
+def archived_browse_spec(parts, runtime):
+    if not runtime or parts[:len(runtime)] != runtime:
+        return SAVED_EXTRA_ROOT_SPEC
+    relative = parts[len(runtime):]
+    kb = relative[1:] if relative[:1] == ("data",) else None
+    if relative[:1] == ("managers",) and relative[2:3] == ("data",):
+        kb = relative[3:]
+    spec = browse_rule(kb, "knowledge") if kb is not None else None
+    spec = spec or browse_rule(relative, "runtime")
+    if spec is None:
+        spec = UNDECLARED_SPEC._replace(purpose="This path was saved in the snapshot and is undeclared in the current backup policy.")
+    # Legacy backups can contain paths excluded by today's policy.
+    return spec._replace(backup=True)
+
+
+def archived_browse_tree(parts, members, roots, runtime):
+    aliases = {f"root-{i}": f"@saved-root-{i + 1}" for i in range(len(roots))}
+    labels = {alias: f"Additional saved folder {i}" for i, alias in enumerate(aliases.values(), 1)}
+    selected_dir = not parts
+    children, sizes, counts, nonempty = {}, defaultdict(int), defaultdict(int), set()
+    for member in members:
+        physical = tuple(member.name.split("/"))
+        root, tail = physical[:1], physical[1:]
+        logical = runtime_browse_parts(tail) if root == runtime else (aliases[root[0]], *tail)
+        if logical == parts and member.isdir():
+            selected_dir = True
+        if logical[:len(parts)] != parts or len(logical) <= len(parts):
+            continue
+        child = logical[len(parts)]
+        if len(logical) == len(parts) + 1:
+            children[child] = member, physical
+        else:
+            nonempty.add(child)
+            if member.isfile():
+                sizes[child] += member.size
+                counts[child] += 1
+    if not selected_dir:
+        raise ValueError("backup browse path is not an archived directory")
+    entries = []
+    for child, (member, physical) in children.items():
+        kind = "dir" if member.isdir() else "symlink" if member.issym() else "file"
+        name = labels.get(child, physical[-1]) if not parts else physical[-1]
+        metrics = {"size": sizes[child], "file_count": counts[child]} if kind == "dir" else {}
+        if kind == "file":
+            metrics["size"] = member.size
+        entries.append(browse_entry((*parts, child), name, kind, archived_browse_spec(physical, runtime),
+                                    has_children=child in nonempty, **metrics))
+    return entries, labels
+
+
+def backup_entries(request):
+    parts = browse_parts(request.get("path", ""))
+    ident = request.get("backup_id")
+    if not isinstance(ident, str) or not NAME.fullmatch(ident):
+        raise ValueError("invalid snapshot ID")
+    store = backup_store(request)
+    with browse_directory(store.parent.resolve(), (store.name, ident)) as directory:
+        manifest = read_manifest(store / ident, directory=directory)
+        roots = manifest["roots"]
+        with browse_file(directory, "files.tar.gz") as stream, tarfile.open(fileobj=stream, mode="r:gz") as archive:
+            members = history_members(archive, roots)
+        runtime = archived_runtime(request, roots, members)
+        entries, labels = archived_browse_tree(parts, members, roots, runtime)
+        if not parts:
+            for field in ("programs", "nodes"):
+                for name, info in manifest[field].items():
+                    artifact = info["file"]
+                    entries.append(program_entry(field, name, artifact=artifact, size=artifact_size(directory, artifact)))
+            entries.extend(database_entry(i, "saved_database" if i else "hub_database",
+                                          size=artifact_size(directory, f"database-{i}.dump"))
+                           for i in range(manifest["databases"]))
+    backup = backup_version_metadata(manifest)
+    if "backup_policy_version" in manifest:
+        backup["policy_version"] = manifest["backup_policy_version"]
+    return {"backup": backup, **browse_tree(parts, entries, labels)}
+
+
 class HistoryReader:
     def __init__(self, source, progress):
         self.source, self.progress = source, progress
@@ -1161,7 +1531,8 @@ def archive_history(scope, excluded, target, progress):
 def backup_preflight(request):
     backup = request["config"]["backup"]
     builtin = backup.get("builtin") is True
-    scope, databases = inventory(request)
+    scope, database_roles = inventory(request)
+    databases = list(database_roles)
     database_envs = [database_environment(database) for database in databases]
     # The Hub pauses its own writers and says so (builtin); otherwise the
     # configured hooks must pause every writer this snapshot includes.
@@ -1312,7 +1683,7 @@ def snapshot(request, progress=None):
                     # A writer could have changed a configured root since preflight.
                     # Decide exclusions against the configuration we actually archive.
                     paused_scope, paused_databases = inventory(request)
-                    if paused_scope.roots != scope.roots or paused_databases != databases:
+                    if paused_scope.roots != scope.roots or list(paused_databases) != databases:
                         raise ValueError("backup inventory changed while pausing writers")
                     scope = paused_scope
                     refuse_store_around_roots(scope, resolved_store)
@@ -1422,7 +1793,8 @@ def main():
     signal.signal(signal.SIGTERM, interrupt)
     operation = request["operation"]
     action = {"resolve": resolve, "build": build, "preflight": preflight, "backup": snapshot,
-              "backups": backups, "prepare_backup": prepare_backup}[operation]
+              "backups": backups, "backup_scope": backup_scope, "backup_entries": backup_entries,
+              "prepare_backup": prepare_backup}[operation]
     phase = {"build": "building", "backup": "backing_up", "prepare_backup": "applying_backup"}.get(operation)
     fd = request.get("progress_fd")
     try:
