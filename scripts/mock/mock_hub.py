@@ -22299,8 +22299,9 @@ def mock_files(p, q):
     if what in ("file", "fs"):
         home, path = mock_abs(mid, arg("path"), arg("cwd"))
         rel = mock_rel(home, path)
-        if rel is None: return {"error": "open %s: no such file or directory" % path}, 502
-        if MOCK_LINKS.get(rel, ("", ""))[1] is None: return {"error": "open %s: no such file or directory" % path}, 502
+        # Not there (or a link to nothing): the node's not_found, which the hub answers 404 (#18227).
+        if rel is None or MOCK_LINKS.get(rel, ("", ""))[1] is None:
+            return {"error": "lstat %s: no such file or directory" % path, "code": "not_found", "retryable": False}, 404
         rel = link_real(rel)
         is_dir = rel == "" or rel.endswith("/")
         if what == "fs":
@@ -22709,6 +22710,31 @@ def lazy_images(items):
         return items
     return [dict(x, image=dict(x["image"], data="", lazy=True, size=len(x["image"]["data"]) * 3 // 4))
             if (x.get("image") or {}).get("data") else x for x in items]
+
+
+# MOCK_SENT_SHAPES=1: the blog conversation ends with three photos you sent one after another, each with a line of its
+# own (one square thumbnail per message): a very tall made-up page, a very wide banner, then a square diagram (#18234,
+# SentPhotoHitAreaTests: a thumbnail takes taps only inside its own tile). Each has a color of its own at its middle
+# (teal, blue, orange), which is what the viewer shows at the middle of the screen, so a test can tell which one opened.
+SENT_SHAPE_COLORS = {"tall": (13, 148, 136), "wide": (37, 99, 235), "square": (234, 88, 12)}
+if os.environ.get("MOCK_SENT_SHAPES"):
+    _white, _ink = (255, 255, 255), (30, 41, 59)
+    _sent_tall = mock_shot(1000, 4800, SENT_SHAPE_COLORS["tall"], _ink,
+                           [(0.08, y, 0.92, y + 0.03, _white) for y in (0.05, 0.12, 0.19, 0.26, 0.33, 0.41, 0.56, 0.63, 0.7, 0.77, 0.84, 0.91)],
+                           bar_h=0.02)
+    _sent_wide = mock_shot(4800, 1000, SENT_SHAPE_COLORS["wide"], _ink,
+                           [(0.0, 0.8, 1, 1, (22, 163, 74)), (0.88, 0.12, 0.92, 0.3, (250, 204, 21))] +
+                           [(x, 0.35, x + 0.03, 0.8, _white) for x in (0.06, 0.18, 0.3, 0.42, 0.55, 0.67, 0.79)], bar_h=0.06)
+    _sent_square = mock_shot(1932, 1932, SENT_SHAPE_COLORS["square"], _ink,
+                             _cards(0.12, 0.36, 3, _white) + _cards(0.64, 0.88, 2, _white) + [(0.06, 0.42, 0.3, 0.58, _white)],
+                             bar_h=0.06)
+    _sent = []
+    for _n, (_pic, _w, _h, _words) in enumerate(((_sent_tall, 1000, 4800, "首页的整页长截图"), (_sent_wide, 4800, 1000, "顶部横幅"),
+                                                  (_sent_square, 1932, 1932, "架构图"))):
+        # The text first: a message's photos are the image items after its text (`ChatLines.segments`), drawn above it.
+        _sent += [it("user", "text", 3 - _n, text=_words),
+                  it("user", "image", 3 - _n, image={"mime": "image/png", "data": _pic, "width": _w, "height": _h})]
+    ITEMS[BLOG] = ITEMS[BLOG] + _sent + [it("assistant", "text", 0, text="三张图都收到了：长截图是首页整页，横幅放在顶部，架构图我放进文档。")]
 
 if os.environ.get("MOCK_TURN_IMAGES"):
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -27946,7 +27972,7 @@ class H(BaseHTTPRequestHandler):
             return
         if p.startswith("/api/v1/machines/") and p.endswith("/file") and FILES:
             f = file_read(q.get("path", [""])[0], q.get("cwd", [""])[0], int(q.get("offset", ["0"])[0] or 0), q.get("stream", [""])[0] == "1")
-            if not f: return self.send_json({"error": "stat %s: no such file or directory" % q.get("path", [""])[0]}, 404)
+            if not f: return self.send_json({"error": "stat %s: no such file or directory" % q.get("path", [""])[0], "code": "not_found", "retryable": False}, 404)
             return self.send_json(file_streamed(f, q))
         # Personal Agent entry fixtures expose setup and sessions consistently, with live availability changes.
         if p == "/api/v1/agents":

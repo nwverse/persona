@@ -235,6 +235,9 @@ type Service struct {
 	logicalInputClock func() time.Time
 	// retryNow is the clock a due retry checks the task's time against (retryStillDue; nil: time.Now, tests set it).
 	retryNow func() time.Time
+	// failureNoticeNow is the clock failure-notice settlement and backoff read (schedule_failure_notices.go; nil:
+	// time.Now, tests set it).
+	failureNoticeNow func() time.Time
 	// machineNow is the clock collectMachineSnapshots checks sample freshness and silent-node age against (nil: time.Now, tests set it).
 	machineNow func() time.Time
 
@@ -1107,16 +1110,11 @@ func (s *Service) pushResult(ctx context.Context, n Notification) (NotifyResult,
 func (s *Service) event(ctx context.Context, ev map[string]any) {
 	if kind, _ := ev["type"].(string); conversationContentEvent(kind) {
 		id, _ := ev["conversation"].(string)
-		s.broadcastConversationEvent(ctx, id, ev)
-		return
+		if s.conversationIDAvailable(ctx, id) != nil {
+			return // a deleted conversation's content goes to nobody
+		}
 	}
 	s.broadcastEvent(ctx, ev)
-}
-
-func (s *Service) broadcastConversationEvent(ctx context.Context, conversation string, ev any) {
-	if s.conversationIDAvailable(ctx, conversation) == nil {
-		s.broadcastEvent(ctx, ev)
-	}
 }
 
 func (s *Service) broadcastEvent(ctx context.Context, ev any) {

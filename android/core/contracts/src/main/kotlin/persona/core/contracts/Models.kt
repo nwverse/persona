@@ -682,6 +682,8 @@ data class Session(
      */
     @SerialName("bypass_pending") val bypassPending: Boolean = false,
     @SerialName("assistant") val assistant: Boolean = false,
+    /** The hub says the session matches an Agent directory hide rule. Older hubs leave this out. */
+    @SerialName("hidden_by_directory") val hiddenByDirectory: Boolean = false,
     /** An assistant conversation put away (POST /api/v1/assistant/conversations/{id}/archive): kept, not listed. */
     @SerialName("archived") val archived: Boolean = false,
     /** User-defined labels; null on an older hub and where the hub omits an empty set. */
@@ -1483,6 +1485,8 @@ data class Interaction(
         }
     /** Only questions are delegated; a direct answer while this is true still wins. */
     val isDelegating: Boolean get() = kind == "question" && delegating
+    /** A non-question card held by a task's supervisor (`delegating: true`): not the owner's until escalated (#17453). */
+    val isSupervisorHeld: Boolean get() = delegating && kind != "question"
     /** A supported following mode; absent, plan and unknown values keep the legacy approval choices (#3784). */
     val recordedPlanThen: String?
         get() = when (planThen) {

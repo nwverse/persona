@@ -413,6 +413,24 @@ later without sending.
 - `TestModelRetryProcessRestart` uses a disposable PostgreSQL database and separate test processes for Assistant and managed Agents: pending sends, delivery before acknowledgement, unknown delivery, process exit during sending, repeated concurrent due events and Stop followed by restart. `TestSendOnceProcessRestart` separately exercises production hub send guards with a fake RPC node. These probes do not exercise a real model provider or app UI.
 - The manager logs the attempt and delay when scheduling and sending. An attempt count is diagnostic only, never a reason to ask the user to continue.
 
+### Runtime step desync
+
+- Antigravity CLI 1.5.19 can end a turn with `agent executor error: expected pending tool step at index N, got status CORTEX_STEP_STATUS_CANCELED`
+  when another agy process revives the running conversation and cancels its queued tool steps (#18239; #18233 removed the
+  companion's own catalog refresh as a trigger). Those steps never ran, but the word `CANCELED` is permanent for
+  `modelretry.Permanent`, so without more the conversation stopped until the owner wrote again.
+- The Antigravity companion (`integrations/antigravity/lib/errors.js`) marks the error `turn_error_kind: "transient"` with
+  `turn_error_code: "runtime_step_desync"` only when all of these hold: the native error step's short error matches those exact
+  words, it follows the turn's last user input, and the companion did not cancel or interrupt the turn itself. It appends the
+  names of the cancelled tool steps, never their arguments: `(not run: name, name)`.
+- `turnErrorTransient` accepts the structured code (with transient kind and the runtime's words) ahead of the permanent-word
+  check; the same words without the code stay permanent, and the generic permanent words are unchanged. Readiness ignores the
+  code: nothing about the model's setup is wrong.
+- The manager continues such a turn once per input with `agents/runtime_step_desync_continue` (it names the tools that did not
+  run and asks the Agent to check what completed before redoing anything), marked `auto-continue` like every hub continuation.
+  A second desync with no input in between stops with the error shown (`runtime_step_desync_stopped`); earlier transient errors of
+  another kind do not use up the one continue.
+
 ### Usage limits: continue at the reset
 
 A subscription's usage limit gets no backoff "Continue" (each would be refused at once): Persona continues the work about a minute after the limit resets, unless the CLI goes on by itself ("Usage limits" below).

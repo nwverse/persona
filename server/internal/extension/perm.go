@@ -60,7 +60,7 @@ var hostPattern = lazyre.New(`^(\*\.)?([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)*[a-
 func (p Permissions) validate() error {
 	var errs []error
 	if p.Browser != nil {
-		if err := p.Browser.validate(p.Hub); err != nil {
+		if err := validateBrowser(p.Browser, p.Hub); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -88,7 +88,7 @@ func (p Permissions) validate() error {
 func (p Permissions) normalized() Permissions {
 	out := p
 	if p.Browser != nil {
-		out.Browser = p.Browser.normalized()
+		out.Browser = normalizedBrowser(p.Browser)
 	}
 	out.Network = slices.Compact(slices.Sorted(slices.Values(p.Network)))
 	out.Hub = slices.Compact(slices.Sorted(slices.Values(p.Hub)))

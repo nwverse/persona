@@ -1376,6 +1376,8 @@ Before a turn is allowed to finish, node's bounded transient recovery may keep i
 (`Retried`, no further push on repeat failure). Retry uses the task **then** in the table, not the startup copy (before #2313, users followed failure push and disabled / deleted it,
 yet it silently reran the old prompt 3 minutes later): deleted tasks don't retry, disabled repeating tasks don't retry, once follow-ups disabled on due still retry, edited prompts use new text.
 
+**One failure notice per error (#17289).** A repeating task's consecutive failures are kept in history exactly as before, but the generic failure push is coalesced by a normalized error fingerprint. Volatile request IDs, timestamps, long numeric or hexadecimal IDs, durations, case and whitespace do not make a new error; model IDs and meaningful status codes do. The first failure alerts only after its supervisor relay is durably kept or the hub accepts the push. Later failures with the same fingerprint are recorded without another push while that alert was covered; a changed fingerprint alerts again with the previous fingerprint's run count and the total consecutive count; the first genuinely completed success after an alerted sequence sends one recovery notice with the total. Outcomes settle by run start, so an out-of-order watcher cannot duplicate an alert or announce a recovery before an earlier run ended; a watcher that reaches the existing 30-minute bound is abandoned and is not a success. The counters and pending deliveries live in the optional `assistant.failure_notices` setting, separate from `assistant.runs`; a storage failure or crash prefers another delivery over silence, so it can duplicate a notice. A 10-second sweeper retries definite delivery failures and owed recoveries with capped exponential backoff, one attempt per sweep and at most eight attempts, even when no later run happens. One-off follow-ups, manual runs, unknown delivery, page routines and Facts/Report briefings keep their existing paths; busy and readiness skips are not failures and do not end a sequence.
+
 ### Task execution context
 
 The web task editor's **Advanced**, before the prompt, is an advanced group for people who need a task to use
@@ -3082,10 +3084,19 @@ input's acceptance or refusal settles them. A late preparation failure cannot re
 `in_doubt`; reconciliation continues from the activated state. The existing history loop and session-list changes wake
 queued items after a restart.
 
+The handoff summary never holds a switch up: `summarizeLogicalHandoff` makes one call to the knowledge-processing model
+within `logicalSummaryTimeout` (20 seconds). When that model is paused, not set up, fails, returns nothing or does not
+answer in time, the switch goes on at once with the recent turns, the earlier summary if any, and the handoff marked
+partial, so the new session is told some history is missing. Waiting out a paused model used to keep switches
+`preparing` for hours while their conversations refused every message.
+
 A switch that has not activated its target (`preparing`, `prepared`, or a preparation whose receipt stays unknown,
-`in_doubt` at the expected epoch) is bounded (#15317). Its retries keep the latest failure on the operation; 30 minutes
+`in_doubt` at the expected epoch) is bounded (#15317). Its retries keep the latest failure on the operation; 5 minutes
 after the operation started (`logicalSwitchPrepareLimit`, counted from its creation, so retries and restarts do not
-extend it) the sweep rejects it through the ordinary `rejected` outcome. The source stays active at the same epoch, a
+extend it) the sweep rejects it through the ordinary `rejected` outcome, and writes one notice into the main
+conversation (and into the switched conversation when that is another one) saying the switch was rolled back and the
+conversation takes messages again (`logicalSwitchExpiredNotice`). Thirty minutes, the earlier limit, let a stuck switch
+keep a conversation unreachable with nobody told. The source stays active at the same epoch, a
 prepared target is abandoned and closed, the source's node is told it is not retired, and a batch item waiting on it
 becomes `refused` with a reason naming the phase and the last error. The cancel shares the conversation's row lock and
 epoch fence with activation, so an activation that wins is left alone. Activated switches, first-turn delivery and

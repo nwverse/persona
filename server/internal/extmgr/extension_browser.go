@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -45,13 +46,9 @@ type BrowserBackend interface {
 	Run(ctx context.Context, extID string, p wire.BrowserRunParams, policy BrowserSitePolicy) (wire.BrowserRunResult, error)
 }
 
-// BrowserSitePolicy is what an extension's browser.run may navigate to. Sites are canonical exact HTTPS origins.
-// Legacy is the one-release compatibility behavior for a browser.run grant with no permissions.browser declaration:
-// it allows today's all-site behavior, and the grant page warns about it.
-type BrowserSitePolicy struct {
-	Sites  []string
-	Legacy bool
-}
+// BrowserSitePolicy is what an extension's browser.run may navigate to (extwire.BrowserSitePolicy, the contract a
+// backend implements against).
+type BrowserSitePolicy = extwire.BrowserSitePolicy
 
 type browserRegistry struct {
 	mu       sync.RWMutex
@@ -242,10 +239,12 @@ func (ps *extensions) extensionBrowserCall(ctx context.Context, id, method strin
 		if ext := ps.reg.Get(id); ext != nil && ext.Full != nil && ext.Full.Permissions.Browser != nil {
 			policy = BrowserSitePolicy{Sites: slices.Clone(ext.Full.Permissions.Browser.Sites)}
 		}
-		if !policy.Legacy && backendName != DefaultBrowserBackend {
-			return nil, &rpc.Error{
-				Code:    extension.CodeBrowserSiteGuardUnavailable,
-				Message: "browser.run: backend " + backendName + " cannot enforce permissions.browser.sites",
+		if !policy.Legacy {
+			if _, guarded := b.(*egoBrowserBackend); !guarded {
+				return nil, &rpc.Error{
+					Code:    extension.CodeBrowserSiteGuardUnavailable,
+					Message: "browser.run: backend " + backendName + " cannot enforce permissions.browser.sites",
+				}
 			}
 		}
 		return b.Run(ctx, id, p, policy)
