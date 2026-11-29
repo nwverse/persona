@@ -4,20 +4,30 @@
 Builds personad, persona-hub, persona-manager, persona-node and persona-link from a checkout
 (default: this one) with server/build-tags.txt, starts a disposable postgres:18-alpine container
 and an isolated hub + built-in manager on free loopback ports with a clean environment and its own
-hub.json and token, pairs three nodes (alpha, beta, gamma) in separate isolated homes without
-systemd, sets gamma's trust to work at run time, and starts target loopback services for beta
-(an unprivileged sshd with ephemeral keys, an HTTP server with a known file, and an unexposed TCP
-listener).
+hub.json and token, pairs three nodes (alpha, beta, gamma as trust=work) in separate isolated homes
+without systemd, starts target loopback services for beta (an unprivileged sshd with ephemeral keys,
+an HTTP server with a known file, and an unexposed TCP listener), and verifies:
+
+- beta exposes its sshd and HTTP ports (`persona-node net expose`) and alpha lists them (`net ls`);
+- ssh-proxy (ssh command execution and scp file transfer to beta.persona);
+- forward (`persona-node net forward` + HTTP GET of the known file);
+- socks (`persona-node net socks` + `curl --socks5-hostname` to beta.persona);
+- refusals with their codes: unexposed port (`net_not_exposed`), local SOCKS5 refusals for IPv4/IPv6
+  and non-.persona names (no manager audit row), work computer both ways (`net_work`), pending
+  computer both ways (`net_pending`), and offline target (`net_offline`);
+- live tunnel cuts with measured timings when beta becomes trust=work at run time (`cut`/`net_work`)
+  and when beta's link credential is revoked (`cut`/`net_credential_revoked`);
+- audit rows via `GET /api/v1/net/audit` and `persona-node net audit` on alpha.
 
 Nothing of this computer's own hub, node, Persona Link or ~/.persona is read or touched; every
 process started by the script is stopped by its own PID in finally (also on Ctrl-C and timeout).
 Every wait has a timeout, and the script ends with one verdict line: PASS, FAIL or TIMEOUT.
 
     python3 scripts/ci/net-e2e.py [--checkout <dir>] [--work <dir>] [--bindir <dir>]
-        [--keep] [--timeout <seconds>]
+        [--harness-only] [--keep] [--timeout <seconds>]
 
-Needs Go, Docker (DOCKER names another client), OpenSSH (/usr/sbin/sshd, ssh, ssh-keygen),
-and Python 3.9+.
+Needs Go, Docker (DOCKER names another client), OpenSSH (/usr/sbin/sshd, ssh, scp, ssh-keygen),
+curl, and Python 3.9+.
 """
 import argparse
 import getpass
@@ -26,16 +36,19 @@ import json
 import os
 import re
 import secrets
+import select
 import shutil
 import signal
 import socket
 import socketserver
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -43,6 +56,15 @@ ROOT = Path(__file__).resolve().parents[2]
 DOCKER = os.environ.get("DOCKER", "docker")
 POSTGRES_IMAGE = "postgres:18-alpine"
 PROGRAMS = ("personad", "persona-hub", "persona-manager", "persona-node", "persona-link")
+
+# RFC 1928 SOCKS5 constants used by the raw local-refusal probes.
+SOCKS5_VER = 0x05
+SOCKS5_CMD_CONNECT = 0x01
+SOCKS5_ATYP_IPV4 = 0x01
+SOCKS5_ATYP_DOMAIN = 0x03
+SOCKS5_ATYP_IPV6 = 0x04
+SOCKS5_REP_NOT_ALLOWED = 0x02
+SOCKS5_REP_ADDR_NOT_SUPP = 0x08
 
 
 class Failed(Exception):
@@ -246,6 +268,44 @@ def build_programs(checkout, bindir, tmp_dir, deadline):
         check((bindir / p).is_file(), f"missing built binary {bindir / p}")
 
 
+def recv_exact(sock, n):
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise EOFError(f"short SOCKS5 read: got {len(buf)} of {n} bytes")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def socks5_connect_reply(proxy_port, atyp, dst_bytes, dst_port, cmd=SOCKS5_CMD_CONNECT, timeout=10):
+    """Perform an RFC 1928 no-auth SOCKS5 handshake and return the reply code byte."""
+    with socket.create_connection(("127.0.0.1", proxy_port), timeout=timeout) as sock:
+        sock.settimeout(timeout)
+        sock.sendall(bytes([SOCKS5_VER, 1, 0x00]))
+        greet = recv_exact(sock, 2)
+        check(greet == b"\x05\x00", f"unexpected SOCKS5 greeting reply: {greet!r}")
+        req = struct.pack("!BBBB", SOCKS5_VER, cmd, 0x00, atyp) + dst_bytes + struct.pack("!H", dst_port)
+        sock.sendall(req)
+        hdr = recv_exact(sock, 4)
+        check(hdr[0] == SOCKS5_VER, f"unexpected SOCKS5 reply version: {hdr!r}")
+        rep = hdr[1]
+        rep_atyp = hdr[3]
+        if rep_atyp == SOCKS5_ATYP_IPV4:
+            recv_exact(sock, 4 + 2)
+        elif rep_atyp == SOCKS5_ATYP_IPV6:
+            recv_exact(sock, 16 + 2)
+        elif rep_atyp == SOCKS5_ATYP_DOMAIN:
+            dlen = recv_exact(sock, 1)[0]
+            recv_exact(sock, dlen + 2)
+        return rep
+
+
+def socks5_domain_bytes(name):
+    raw = name.encode("ascii")
+    return bytes([len(raw)]) + raw
+
+
 class DisposablePostgres:
     def __init__(self, name):
         self.name = name
@@ -405,14 +465,37 @@ class DisposableHub:
         check(url.startswith("persona://link?"), f"unexpected pair link for {machine_id}: {url!r}")
         return url
 
+    def create_device_token(self, name="net-e2e-device", kind="phone"):
+        status, body = self.api("POST", "/api/v1/auth/tokens", body={"name": name, "kind": kind})
+        check(status == 200, f"create device token: HTTP {status} {body[:300]}")
+        tok = json.loads(body).get("token", "")
+        check(tok.startswith("jd_"), f"unexpected device token response: {body[:200]}")
+        return tok
+
+    def pair_link_pending(self, machine_id, device_token):
+        """Add a link computer through a full device token so it starts in trust=pending."""
+        status, body = self.api(
+            "POST",
+            "/api/v1/auth/pair-codes",
+            body={"add": {"id": machine_id, "name": machine_id}},
+            token=device_token,
+        )
+        check(status == 200, f"pending pair-code for {machine_id}: HTTP {status} {body[:300]}")
+        data = json.loads(body)
+        check(data.get("trust") == "pending", f"expected trust=pending for {machine_id}, got {data.get('trust')!r}")
+        url = data.get("pair_url", "")
+        check(url.startswith("persona://link?"), f"unexpected pending pair_url for {machine_id}: {url!r}")
+        return url
+
     def confirm_machine(self, machine_id):
         status, body = self.api("POST", f"/api/v1/machines/{machine_id}/confirm", body={})
         check(status == 200, f"confirm {machine_id}: HTTP {status} {body[:300]}")
 
-    def disable_herdr_autostart(self, machine_id):
+    def disable_herdr_autostart(self, machine_id, allow_fail=False):
         """Turn off herdr_autostart so disposable e2e nodes never spawn detached herdr daemons."""
         status, body = self.api("PUT", f"/api/v1/machines/{machine_id}/herdr", body={"autostart": False})
-        check(status == 200, f"disable herdr autostart for {machine_id}: HTTP {status} {body[:300]}")
+        if not allow_fail:
+            check(status == 200, f"disable herdr autostart for {machine_id}: HTTP {status} {body[:300]}")
 
     def machines(self):
         status, body = self.api("GET", "/api/v1/machines")
@@ -438,6 +521,38 @@ class DisposableHub:
             probe,
             interval=0.5,
         )
+
+    def find_active_link_token_id(self, machine_id):
+        status, body = self.api("GET", "/api/v1/auth/tokens")
+        check(status == 200, f"GET /api/v1/auth/tokens: HTTP {status} {body[:300]}")
+        tokens = json.loads(body).get("tokens") or []
+        for t in tokens:
+            if t.get("kind") == "link" and t.get("machine_id") == machine_id and not t.get("revoked_at"):
+                return t["id"]
+        raise Failed(f"no active link token found for {machine_id!r}")
+
+    def revoke_token(self, token_id):
+        status, body = self.api("DELETE", f"/api/v1/auth/tokens/{token_id}")
+        check(status == 200, f"DELETE /api/v1/auth/tokens/{token_id}: HTTP {status} {body[:300]}")
+
+    def net_audit(self, machine="", limit=200):
+        qs = {"limit": str(limit)}
+        if machine:
+            qs["machine"] = machine
+        path = "/api/v1/net/audit?" + urllib.parse.urlencode(qs)
+        status, body = self.api("GET", path)
+        check(status == 200, f"GET {path}: HTTP {status} {body[:300]}")
+        data = json.loads(body)
+        rows = data.get("rows")
+        check(isinstance(rows, list), f"GET {path}: expected rows list, got {body[:300]}")
+        return rows
+
+    def wait_net_audit(self, what, predicate, deadline, machine="", limit=200, timeout=15):
+        def probe():
+            rows = self.net_audit(machine=machine, limit=limit)
+            return predicate(rows)
+
+        return wait_for(what, deadline.remaining(timeout), probe, interval=0.2)
 
     def set_machine_trust(self, machine_id, trust, deadline):
         """Set machines[].trust (e.g. 'work' or '') in the manager's own list and trigger a live handover.
@@ -558,13 +673,48 @@ class IsolatedNode:
             stderr=subprocess.STDOUT,
             start_new_session=True,
         )
-        # Brief liveness check so an immediate startup failure surfaces quickly.
         time.sleep(0.2)
         check(self.link_proc.poll() is None, f"persona-link ({self.id}) exited ({self.link_proc.returncode})")
 
     def start(self, deadline):
         self.start_node(deadline)
         self.start_link(deadline)
+
+    def run_net(self, args, deadline, timeout=30):
+        cmd = [str(self.bindir / "persona-node"), "net", *args]
+        return run(cmd, deadline.remaining(timeout), cwd=self.work, env=self.env(), stdin=subprocess.DEVNULL)
+
+    def start_net_bg(self, args, log_path):
+        log_f = open(log_path, "w")
+        proc = subprocess.Popen(
+            [str(self.bindir / "persona-node"), "net", *args],
+            cwd=self.work,
+            env=self.env(),
+            stdin=subprocess.DEVNULL,
+            stdout=log_f,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        return proc, log_f
+
+    def wait_net_ls_ports(self, target_id, want_ports, deadline, absent_ids=(), timeout=20):
+        want_str = ",".join(str(p) for p in sorted(want_ports)) if want_ports else "-"
+
+        def probe():
+            r = self.run_net(["ls"], deadline, timeout=15)
+            if r.returncode != 0:
+                return None
+            rows = parse_table(r.stdout)
+            for absent in absent_ids:
+                if any(row.get("ID") == absent for row in rows):
+                    raise Failed(f"net ls from {self.id} unexpectedly listed {absent!r}:\n{r.stdout}")
+            for row in rows:
+                if row.get("ID") == target_id and row.get("ONLINE") == "yes" and row.get("PORTS") == want_str:
+                    return r.stdout
+            return None
+
+        return wait_for(f"net ls on {self.id} showing {target_id} ports={want_str}",
+                        deadline.remaining(timeout), probe, interval=0.3)
 
     def stop_node(self):
         try:
@@ -587,6 +737,20 @@ class IsolatedNode:
     def stop(self):
         self.stop_link()
         self.stop_node()
+
+
+def parse_table(text):
+    """Parse tabwriter-aligned CLI tables (header row + whitespace-separated columns)."""
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return []
+    headers = lines[0].split()
+    out = []
+    for ln in lines[1:]:
+        parts = ln.split(None, len(headers) - 1)
+        row = {h: (parts[i] if i < len(parts) else "") for i, h in enumerate(headers)}
+        out.append(row)
+    return out
 
 
 class TargetServices:
@@ -627,7 +791,6 @@ class TargetServices:
         authorized.chmod(0o600)
 
         host_pub = (host_key.with_suffix(".pub")).read_text().strip()
-        # Accept both direct loopback and *.persona virtual hostnames for this run's sshd port.
         self.known_hosts.write_text(
             f"[127.0.0.1]:{self.ssh_port} {host_pub}\n"
             f"[beta.persona]:{self.ssh_port} {host_pub}\n"
@@ -656,7 +819,7 @@ class TargetServices:
         check(bool(sshd_bin), "sshd binary not found (/usr/sbin/sshd)")
         self._sshd_log_f = open(self.sshd_log, "w")
         sshd_env = {
-            "PATH": os.environ.get("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"),
+            "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
             "HOME": str(self.work / "sshd-home"),
             "TMPDIR": str(self.tmp_dir),
             "LANG": "C.UTF-8",
@@ -709,7 +872,6 @@ class TargetServices:
 
     def verify_local(self, deadline):
         """Sanity-check all three target services directly on 127.0.0.1."""
-        # 1. Direct ssh login
         user = getpass.getuser()
         r = run(
             [
@@ -730,12 +892,10 @@ class TargetServices:
         check(r.returncode == 0 and r.stdout.strip() == "ssh-local-ok",
               f"direct ssh check failed (exit {r.returncode}): {(r.stderr or r.stdout).strip()[:400]}")
 
-        # 2. Direct HTTP GET
         with urllib.request.urlopen(f"http://127.0.0.1:{self.http_port}/{self.http_filename}", timeout=10) as resp:
             got = resp.read().decode("utf-8")
             check(resp.status == 200 and got == self.http_body, f"direct HTTP mismatch: status={resp.status} body={got!r}")
 
-        # 3. Direct unexposed TCP listener
         with socket.create_connection(("127.0.0.1", self.unexposed_port), timeout=5) as s:
             s.settimeout(5)
             got = s.recv(64)
@@ -763,9 +923,396 @@ class TargetServices:
                 self._sshd_log_f = None
 
 
+def write_alpha_ssh_config(work, bindir, services):
+    cfg_path = work / "alpha-ssh-config"
+    user = getpass.getuser()
+    cfg_path.write_text(
+        "Host *.persona\n"
+        f"    ProxyCommand {bindir / 'persona-node'} net ssh-proxy %h %p\n"
+        f"    User {user}\n"
+        f"    IdentityFile {services.client_key}\n"
+        "    IdentitiesOnly yes\n"
+        f"    UserKnownHostsFile {services.known_hosts}\n"
+        "    StrictHostKeyChecking yes\n"
+        "    BatchMode yes\n"
+        "    ConnectTimeout 20\n"
+    )
+    cfg_path.chmod(0o600)
+    return cfg_path
+
+
+def start_live_ssh_tunnel(alpha_node, ssh_config, ssh_port, work, deadline, bg_procs):
+    """Open a long-lived ssh session through ssh-proxy and wait until remote stdout prints TUNNEL_READY.
+
+    The remote command runs `echo TUNNEL_READY; exec cat` while Python holds stdin open, so when the
+    manager cuts the tunnel both ssh and the remote cat exit immediately with no orphan sleep process.
+    """
+    proc = subprocess.Popen(
+        [
+            "ssh",
+            "-T",
+            "-F", str(ssh_config),
+            "-p", str(ssh_port),
+            "beta.persona",
+            "echo TUNNEL_READY; exec cat",
+        ],
+        cwd=work,
+        env=alpha_node.env(),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    bg_procs.append(("live-ssh", proc, None))
+    end = time.monotonic() + deadline.remaining(25)
+    while time.monotonic() < end:
+        if proc.poll() is not None:
+            err = proc.stderr.read() if proc.stderr else ""
+            out = proc.stdout.read() if proc.stdout else ""
+            raise Failed(f"live ssh tunnel exited early ({proc.returncode}): {(err or out).strip()[:400]}")
+        ready, _, _ = select.select([proc.stdout], [], [], 0.2)
+        if ready:
+            line = proc.stdout.readline()
+            if line.strip() == "TUNNEL_READY":
+                return proc
+            if line == "":
+                err = proc.stderr.read() if proc.stderr else ""
+                raise Failed(f"live ssh tunnel closed stdout before ready: {err.strip()[:400]}")
+    raise TimedOut("live ssh tunnel TUNNEL_READY")
+
+
+def close_live_proc_pipes(proc):
+    for stream in (proc.stdin, proc.stdout, proc.stderr):
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+
+def assert_refusal_stderr(res, expected_code, what):
+    combined = (res.stderr or "") + (res.stdout or "")
+    check(res.returncode == 1, f"{what}: expected exit 1, got {res.returncode} ({combined.strip()[:300]})")
+    check(f"({expected_code})" in res.stderr,
+          f"{what}: expected ({expected_code}) in stderr, got: {res.stderr.strip()[:300]!r}")
+    return res.stderr.strip().splitlines()[-1]
+
+
+def run_phase_b_checks(rep, hub, pg, nodes, services, bindir, work, tmp_dir, reserved, deadline, bg_procs):
+    alpha = nodes["alpha"]
+    beta = nodes["beta"]
+    gamma = nodes["gamma"]
+    ssh_port = services.ssh_port
+    http_port = services.http_port
+    unexposed_port = services.unexposed_port
+
+    # 1. beta exposes sshd and HTTP ports; alpha sees them in `net ls` (and never gamma).
+    r = beta.run_net(["expose", str(ssh_port), str(http_port)], deadline)
+    check(r.returncode == 0, f"beta net expose failed (exit {r.returncode}): {(r.stderr or r.stdout).strip()[:400]}")
+    exposed_lines = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
+    want_sorted = [str(p) for p in sorted((ssh_port, http_port))]
+    check(exposed_lines == want_sorted, f"beta net expose stdout={exposed_lines!r}, want {want_sorted!r}")
+    alpha.wait_net_ls_ports("beta", (ssh_port, http_port), deadline, absent_ids=("gamma",))
+    rep.record("expose and net ls", True, f"beta exposed {','.join(want_sorted)}; gamma omitted from alpha net ls")
+
+    # 2. ssh-proxy: ssh login + command, and scp file transfer.
+    ssh_cfg = write_alpha_ssh_config(work, bindir, services)
+    r = run(
+        ["ssh", "-F", str(ssh_cfg), "-p", str(ssh_port), "beta.persona", "echo ssh-proxy-ok"],
+        deadline.remaining(30),
+        cwd=work,
+        env=alpha.env(),
+        stdin=subprocess.DEVNULL,
+    )
+    check(r.returncode == 0 and r.stdout.strip() == "ssh-proxy-ok",
+          f"ssh-proxy login failed (exit {r.returncode}): stdout={r.stdout!r} stderr={r.stderr.strip()[:400]!r}")
+    rep.record("ssh-proxy ssh", True, f"beta.persona:{ssh_port} -> ssh-proxy-ok")
+
+    scp_src = work / "scp-src.bin"
+    scp_dst = work / "scp-dst.bin"
+    scp_payload = (f"persona-scp-{secrets.token_hex(16)}\n" * 64).encode("utf-8")
+    scp_src.write_bytes(scp_payload)
+    r = run(
+        ["scp", "-F", str(ssh_cfg), "-P", str(ssh_port), str(scp_src), f"beta.persona:{scp_dst}"],
+        deadline.remaining(30),
+        cwd=work,
+        env=alpha.env(),
+        stdin=subprocess.DEVNULL,
+    )
+    check(r.returncode == 0 and scp_dst.is_file() and scp_dst.read_bytes() == scp_payload,
+          f"ssh-proxy scp failed (exit {r.returncode}): {(r.stderr or r.stdout).strip()[:400]}")
+    rep.record("ssh-proxy scp", True, f"copied {len(scp_payload)} bytes to beta.persona:{ssh_port}")
+
+    # 3. forward: `persona-node net forward beta:<http> --listen 127.0.0.1:<free>` + HTTP GET.
+    fwd_port = pick_free_port(reserved)
+    fwd_log = work / "forward.log"
+    fwd_proc, fwd_log_f = alpha.start_net_bg(["forward", f"beta:{http_port}", "--listen", f"127.0.0.1:{fwd_port}"], fwd_log)
+    bg_procs.append(("net-forward", fwd_proc, fwd_log_f))
+    try:
+        wait_for(
+            "net forward listening",
+            deadline.remaining(15),
+            lambda: (check(fwd_proc.poll() is None, f"net forward exited ({fwd_proc.returncode}): {fwd_log.read_text()[-400:]}"),
+                     "listening on " in fwd_log.read_text())[1],
+            interval=0.1,
+        )
+        with urllib.request.urlopen(f"http://127.0.0.1:{fwd_port}/{services.http_filename}", timeout=15) as resp:
+            got = resp.read().decode("utf-8")
+            check(resp.status == 200 and got == services.http_body,
+                  f"forward HTTP GET mismatch: status={resp.status} body={got!r}")
+        rep.record("forward", True, f"127.0.0.1:{fwd_port} -> beta:{http_port}/{services.http_filename} ({len(got)} bytes)")
+    finally:
+        stop_proc_group(fwd_proc, "net-forward", timeout=10)
+        fwd_log_f.close()
+
+    # 4. socks: `persona-node net socks --listen 127.0.0.1:<free>` + curl --socks5-hostname.
+    socks_port = pick_free_port(reserved)
+    socks_log = work / "socks.log"
+    socks_proc, socks_log_f = alpha.start_net_bg(["socks", "--listen", f"127.0.0.1:{socks_port}"], socks_log)
+    bg_procs.append(("net-socks", socks_proc, socks_log_f))
+    try:
+        wait_for(
+            "net socks listening",
+            deadline.remaining(15),
+            lambda: (check(socks_proc.poll() is None, f"net socks exited ({socks_proc.returncode}): {socks_log.read_text()[-400:]}"),
+                     "listening on " in socks_log.read_text())[1],
+            interval=0.1,
+        )
+        r = run(
+            [
+                "curl", "-fsS", "--max-time", "20",
+                "--socks5-hostname", f"127.0.0.1:{socks_port}",
+                f"http://beta.persona:{http_port}/{services.http_filename}",
+            ],
+            deadline.remaining(30),
+            cwd=work,
+            env=alpha.env(),
+        )
+        check(r.returncode == 0 and r.stdout == services.http_body,
+              f"socks curl failed (exit {r.returncode}): stdout={r.stdout!r} stderr={r.stderr.strip()[:400]!r}")
+        rep.record("socks", True, f"curl --socks5-hostname beta.persona:{http_port}/{services.http_filename} ({len(r.stdout)} bytes)")
+
+        # 5a. Refusal: unexposed port (via ssh-proxy stderr and via socks reply 0x02).
+        r = alpha.run_net(["ssh-proxy", "beta", str(unexposed_port)], deadline)
+        msg_unexp = assert_refusal_stderr(r, "net_not_exposed", "unexposed port (ssh-proxy)")
+        rep_unexp = socks5_connect_reply(socks_port, SOCKS5_ATYP_DOMAIN, socks5_domain_bytes("beta.persona"), unexposed_port)
+        check(rep_unexp == SOCKS5_REP_NOT_ALLOWED,
+              f"socks unexposed port reply=0x{rep_unexp:02x}, want 0x{SOCKS5_REP_NOT_ALLOWED:02x}")
+        rep.record("refusal net_not_exposed", True, f"stderr={msg_unexp!r}; socks reply=0x{rep_unexp:02x}")
+
+        # 5b. Local SOCKS5 refusals: 127.0.0.1, IPv4, IPv6, non-.persona domain (never reaches manager).
+        audit_before = len(hub.net_audit(limit=500))
+        rep_lo_v4 = socks5_connect_reply(socks_port, SOCKS5_ATYP_IPV4, socket.inet_aton("127.0.0.1"), http_port)
+        check(rep_lo_v4 == SOCKS5_REP_ADDR_NOT_SUPP, f"socks 127.0.0.1 IPv4 reply=0x{rep_lo_v4:02x}, want 0x08")
+        rep_ip_v4 = socks5_connect_reply(socks_port, SOCKS5_ATYP_IPV4, socket.inet_aton("192.0.2.1"), 80)
+        check(rep_ip_v4 == SOCKS5_REP_ADDR_NOT_SUPP, f"socks 192.0.2.1 IPv4 reply=0x{rep_ip_v4:02x}, want 0x08")
+        rep_ip_v6 = socks5_connect_reply(socks_port, SOCKS5_ATYP_IPV6, socket.inet_pton(socket.AF_INET6, "::1"), 80)
+        check(rep_ip_v6 == SOCKS5_REP_ADDR_NOT_SUPP, f"socks ::1 IPv6 reply=0x{rep_ip_v6:02x}, want 0x08")
+        rep_lo_dom = socks5_connect_reply(socks_port, SOCKS5_ATYP_DOMAIN, socks5_domain_bytes("127.0.0.1"), http_port)
+        check(rep_lo_dom == SOCKS5_REP_NOT_ALLOWED, f"socks '127.0.0.1' domain reply=0x{rep_lo_dom:02x}, want 0x02")
+        rep_ext = socks5_connect_reply(socks_port, SOCKS5_ATYP_DOMAIN, socks5_domain_bytes("example.com"), 80)
+        check(rep_ext == SOCKS5_REP_NOT_ALLOWED, f"socks example.com reply=0x{rep_ext:02x}, want 0x02")
+        audit_after = len(hub.net_audit(limit=500))
+        check(audit_after == audit_before,
+              f"local SOCKS refusals should not reach manager: audit count {audit_before} -> {audit_after}")
+        rep.record("refusal socks local", True,
+                   "127.0.0.1=0x08/0x02, 192.0.2.1=0x08, ::1=0x08, example.com=0x02, 0 manager audit rows")
+    finally:
+        stop_proc_group(socks_proc, "net-socks", timeout=10)
+        socks_log_f.close()
+
+    # 5c. Refusal: work computer both directions (gamma -> beta and alpha -> gamma).
+    r_g2b = gamma.run_net(["ssh-proxy", "beta", str(http_port)], deadline)
+    assert_refusal_stderr(r_g2b, "net_work", "work initiator gamma -> beta")
+    r_a2g = alpha.run_net(["ssh-proxy", "gamma", str(http_port)], deadline)
+    assert_refusal_stderr(r_a2g, "net_work", "work target alpha -> gamma")
+    r_gls = gamma.run_net(["ls"], deadline)
+    assert_refusal_stderr(r_gls, "net_work", "work net ls on gamma")
+    rep.record("refusal net_work both directions", True, "gamma->beta (net_work), alpha->gamma (net_work), gamma net ls (net_work)")
+
+    # 5d. Refusal: pending computer both directions (delta -> beta and alpha -> delta).
+    dev_tok = hub.create_device_token(name="net-e2e-phone", kind="phone")
+    delta_pair = hub.pair_link_pending("delta", dev_tok)
+    delta = IsolatedNode("delta", bindir, work, tmp_dir)
+    nodes["delta"] = delta
+    delta.pair(delta_pair, deadline)
+    hub.disable_herdr_autostart("delta", allow_fail=True)
+    delta.start(deadline)
+    hub.wait_machine_online("delta", deadline, want_online=True, want_trust="pending", timeout=60)
+    r_d2b = delta.run_net(["ssh-proxy", "beta", str(http_port)], deadline)
+    assert_refusal_stderr(r_d2b, "net_pending", "pending initiator delta -> beta")
+    r_a2d = alpha.run_net(["ssh-proxy", "delta", str(http_port)], deadline)
+    assert_refusal_stderr(r_a2d, "net_pending", "pending target alpha -> delta")
+    rep.record("refusal net_pending both directions", True, "delta->beta (net_pending), alpha->delta (net_pending)")
+
+    # 5e. Refusal: offline target (stop beta's node by PID -> net_offline, then start again).
+    beta.stop_node()
+    hub.wait_machine_online("beta", deadline, want_online=False, timeout=30)
+    r_off = alpha.run_net(["ssh-proxy", "beta", str(http_port)], deadline)
+    assert_refusal_stderr(r_off, "net_offline", "offline target alpha -> beta")
+    beta.start_node(deadline)
+    hub.wait_machine_online("beta", deadline, want_online=True, timeout=60)
+    alpha.wait_net_ls_ports("beta", (ssh_port, http_port), deadline, absent_ids=("gamma", "delta"))
+    rep.record("refusal net_offline", True, "alpha->beta refused (net_offline) while stopped, recovered online")
+
+    # 6a. Live cut: open long-lived tunnel to beta, make beta trust=work at run time, measure cut time.
+    live_work = start_live_ssh_tunnel(alpha, ssh_cfg, ssh_port, work, deadline, bg_procs)
+    try:
+        open_work = hub.wait_net_audit(
+            "open audit row for beta->work live tunnel",
+            lambda rows: next((r for r in rows if r.get("from_machine") == "alpha" and r.get("to_machine") == "beta"
+                               and r.get("port") == ssh_port and r.get("state") == "open"), None),
+            deadline,
+            machine="beta",
+            timeout=15,
+        )
+        tun_work_id = open_work["id"]
+        t0 = time.monotonic()
+        hub.set_machine_trust("beta", "work", deadline)
+        try:
+            rc = live_work.wait(timeout=deadline.remaining(15))
+        except subprocess.TimeoutExpired:
+            raise TimedOut("live ssh tunnel did not close when beta became trust=work")
+        cut_work_s = time.monotonic() - t0
+    finally:
+        close_live_proc_pipes(live_work)
+        stop_proc_group(live_work, "live-ssh-work", timeout=5)
+    check(rc != 0, f"expected non-zero ssh exit when cut by trust=work, got {rc}")
+    check(cut_work_s < 10.0, f"trust=work live cut took {cut_work_s:.2f}s (want < 10s)")
+    cut_work_row = hub.wait_net_audit(
+        f"audit row {tun_work_id} cut/net_work",
+        lambda rows: next((r for r in rows if r.get("id") == tun_work_id and r.get("state") != "open"), None),
+        deadline,
+        machine="beta",
+        timeout=10,
+    )
+    check(
+        cut_work_row.get("state") == "cut"
+        and (cut_work_row.get("failure") or {}).get("code") == "net_work"
+        and bool(cut_work_row.get("ended_at")),
+        f"unexpected audit row for beta->work cut: {cut_work_row}",
+    )
+    rep.record("cut live tunnel on beta -> trust=work", True,
+               f"ended in {cut_work_s:.2f}s, state=cut, code=net_work, bytes={cut_work_row.get('bytes_out')}/{cut_work_row.get('bytes_in')}")
+
+    # Restore beta to personal and wait for it to reconnect and re-report its exposed ports.
+    hub.set_machine_trust("beta", "", deadline)
+    hub.wait_reported_trust(pg, "beta", "", deadline, timeout=30)
+    hub.wait_machine_online("beta", deadline, want_online=True, timeout=60)
+    alpha.wait_net_ls_ports("beta", (ssh_port, http_port), deadline, absent_ids=("gamma", "delta"))
+
+    # 6b. Live cut: revoke beta's link credential through the hub's API, measure cut time.
+    beta_tok_id = hub.find_active_link_token_id("beta")
+    live_rev = start_live_ssh_tunnel(alpha, ssh_cfg, ssh_port, work, deadline, bg_procs)
+    try:
+        open_rev = hub.wait_net_audit(
+            "open audit row for beta credential revoke live tunnel",
+            lambda rows: next((r for r in rows if r.get("id") != tun_work_id and r.get("from_machine") == "alpha"
+                               and r.get("to_machine") == "beta" and r.get("port") == ssh_port
+                               and r.get("state") == "open"), None),
+            deadline,
+            machine="beta",
+            timeout=15,
+        )
+        tun_rev_id = open_rev["id"]
+        t0 = time.monotonic()
+        hub.revoke_token(beta_tok_id)
+        try:
+            rc = live_rev.wait(timeout=deadline.remaining(15))
+        except subprocess.TimeoutExpired:
+            raise TimedOut("live ssh tunnel did not close when beta link credential was revoked")
+        cut_rev_s = time.monotonic() - t0
+    finally:
+        close_live_proc_pipes(live_rev)
+        stop_proc_group(live_rev, "live-ssh-revoke", timeout=5)
+    check(rc != 0, f"expected non-zero ssh exit when cut by credential revocation, got {rc}")
+    check(cut_rev_s < 10.0, f"credential revoke live cut took {cut_rev_s:.2f}s (want < 10s)")
+    cut_rev_row = hub.wait_net_audit(
+        f"audit row {tun_rev_id} cut/net_credential_revoked",
+        lambda rows: next((r for r in rows if r.get("id") == tun_rev_id and r.get("state") != "open"), None),
+        deadline,
+        machine="beta",
+        timeout=10,
+    )
+    check(
+        cut_rev_row.get("state") == "cut"
+        and (cut_rev_row.get("failure") or {}).get("code") == "net_credential_revoked"
+        and bool(cut_rev_row.get("ended_at")),
+        f"unexpected audit row for credential revoke cut: {cut_rev_row}",
+    )
+    rep.record("cut live tunnel on beta credential revoke", True,
+               f"ended in {cut_rev_s:.2f}s, state=cut, code=net_credential_revoked, bytes={cut_rev_row.get('bytes_out')}/{cut_rev_row.get('bytes_in')}")
+
+    # 7. Audit verification: GET /api/v1/net/audit and `persona-node net audit` on alpha.
+    rows = hub.wait_net_audit(
+        "all audit rows closed",
+        lambda rs: rs if rs and not any(r.get("state") == "open" for r in rs) else None,
+        deadline,
+        limit=500,
+        timeout=10,
+    )
+
+    def has_row(**want):
+        code = want.pop("code", None)
+        need_bytes = want.pop("need_bytes", False)
+        matched = []
+        for r in rows:
+            if any(r.get(k) != v for k, v in want.items()):
+                continue
+            if code is not None and (r.get("failure") or {}).get("code") != code:
+                continue
+            if not r.get("started_at") or not r.get("ended_at"):
+                continue
+            if need_bytes and not (r.get("bytes_out", 0) > 0 and r.get("bytes_in", 0) > 0):
+                continue
+            matched.append(r)
+        return matched
+
+    ssh_done = has_row(from_machine="alpha", to_machine="beta", port=ssh_port, via="ssh-proxy", state="done", need_bytes=True)
+    check(len(ssh_done) >= 2, f"expected >=2 done ssh-proxy rows with bytes & times, got {len(ssh_done)}: {ssh_done}")
+    fwd_done = has_row(from_machine="alpha", to_machine="beta", port=http_port, via="forward", state="done", need_bytes=True)
+    check(len(fwd_done) >= 1, f"expected >=1 done forward row with bytes & times, got {fwd_done}")
+    socks_done = has_row(from_machine="alpha", to_machine="beta", port=http_port, via="socks", state="done", need_bytes=True)
+    check(len(socks_done) >= 1, f"expected >=1 done socks row with bytes & times, got {socks_done}")
+
+    expected_refusals = [
+        ("net_not_exposed", dict(from_machine="alpha", to_machine="beta", port=unexposed_port, state="refused", code="net_not_exposed")),
+        ("net_work gamma->beta", dict(from_machine="gamma", to_machine="beta", port=http_port, state="refused", code="net_work")),
+        ("net_work alpha->gamma", dict(from_machine="alpha", to_machine="gamma", port=http_port, state="refused", code="net_work")),
+        ("net_pending delta->beta", dict(from_machine="delta", to_machine="beta", port=http_port, state="refused", code="net_pending")),
+        ("net_pending alpha->delta", dict(from_machine="alpha", to_machine="delta", port=http_port, state="refused", code="net_pending")),
+        ("net_offline alpha->beta", dict(from_machine="alpha", to_machine="beta", port=http_port, state="refused", code="net_offline")),
+    ]
+    for label, crit in expected_refusals:
+        check(bool(has_row(**crit)), f"missing audit refusal row for {label}; rows={json.dumps(rows)[:1000]}")
+
+    check(bool(has_row(id=tun_work_id, state="cut", code="net_work", need_bytes=True)),
+          f"missing cut/net_work audit row {tun_work_id} with bytes & times")
+    check(bool(has_row(id=tun_rev_id, state="cut", code="net_credential_revoked", need_bytes=True)),
+          f"missing cut/net_credential_revoked audit row {tun_rev_id} with bytes & times")
+    rep.record("audit GET /api/v1/net/audit", True,
+               f"{len(rows)} rows total: done(ssh={len(ssh_done)},fwd={len(fwd_done)},socks={len(socks_done)}), 6 refusals, 2 cuts")
+
+    # `persona-node net audit` on alpha shows only alpha's own rows.
+    r_aud = alpha.run_net(["audit", "--limit", "100"], deadline)
+    check(r_aud.returncode == 0, f"alpha net audit failed (exit {r_aud.returncode}): {(r_aud.stderr or r_aud.stdout).strip()[:400]}")
+    aud_rows = parse_table(r_aud.stdout)
+    check(len(aud_rows) >= 10, f"expected >=10 rows in alpha net audit, got {len(aud_rows)}:\n{r_aud.stdout}")
+    for row in aud_rows:
+        check(row.get("FROM") == "alpha" or row.get("TO") == "alpha",
+              f"alpha net audit leaked non-alpha row: {row}")
+    for needle in ("ssh-proxy", "forward", "socks", "net_not_exposed", "net_work", "net_pending", "net_offline", "net_credential_revoked"):
+        check(needle in r_aud.stdout, f"alpha net audit missing {needle!r}:\n{r_aud.stdout}")
+    rep.record("audit persona-node net audit on alpha", True, f"{len(aud_rows)} own rows, no gamma->beta or delta->beta leakage")
+
+
 def tail_logs(work):
-    for name in ("hub.log", "beta-sshd.log", "node-alpha.log", "link-alpha.log",
-                 "node-beta.log", "link-beta.log", "node-gamma.log", "link-gamma.log"):
+    for name in ("hub.log", "beta-sshd.log", "forward.log", "socks.log",
+                 "node-alpha.log", "link-alpha.log",
+                 "node-beta.log", "link-beta.log",
+                 "node-gamma.log", "link-gamma.log",
+                 "node-delta.log", "link-delta.log"):
         p = work / name
         if p.is_file():
             text = p.read_text(errors="replace").strip()
@@ -780,6 +1327,8 @@ def main():
                     help="work directory (created if missing, removed on exit unless --keep; default: mkdtemp under TMPDIR)")
     ap.add_argument("--bindir", type=Path, default=None,
                     help="use pre-built binaries from this directory instead of running go build")
+    ap.add_argument("--harness-only", action="store_true",
+                    help="run only the harness bring-up and teardown (skip tunnel checks)")
     ap.add_argument("--keep", action="store_true", help="keep the work directory (logs, isolated homes) after teardown")
     ap.add_argument("--timeout", type=int, default=900, help="overall timeout in seconds (default: 900)")
     args = ap.parse_args()
@@ -813,6 +1362,7 @@ def main():
     hub = None
     nodes = {}
     services = None
+    bg_procs = []
     rep = Reporter()
     verdict = "FAIL"
     detail = ""
@@ -873,6 +1423,9 @@ def main():
         rep.record("beta loopback target services", True,
                    f"sshd=127.0.0.1:{ssh_port} http=127.0.0.1:{beta_http_port} unexposed=127.0.0.1:{unexposed_port}")
 
+        if not args.harness_only:
+            run_phase_b_checks(rep, hub, pg, nodes, services, bindir, work, tmp_dir, reserved, deadline, bg_procs)
+
         verdict = "PASS" if rep.failed == 0 else "FAIL"
     except TimedOut as e:
         verdict = "TIMEOUT"
@@ -895,6 +1448,17 @@ def main():
         tail_logs(work)
     finally:
         signal.alarm(0)
+        for name, proc, log_f in reversed(bg_procs):
+            try:
+                close_live_proc_pipes(proc)
+                stop_proc_group(proc, name, timeout=10)
+            except Exception as e:
+                print(f"cleanup warning ({name}): {e}", file=sys.stderr)
+            if log_f is not None:
+                try:
+                    log_f.close()
+                except OSError:
+                    pass
         if services is not None:
             try:
                 services.stop()
