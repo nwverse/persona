@@ -174,9 +174,10 @@ export function fieldsHaveError(
   errors: Record<string, string>,
   problems: Record<string, string>,
 ): boolean {
-  const roots = new Set(fields.map(({ name }) => name));
-  return Object.keys({ ...errors, ...problems }).some((key) =>
-    (errors[key] || problems[key]) && roots.has(fieldErrorPath(key).split(/[.\[]/, 1)[0]));
+  const paths = Object.keys({ ...errors, ...problems })
+    .filter((key) => errors[key] || problems[key])
+    .map(fieldErrorPath);
+  return fields.some(({ name }) => paths.some((path) => path === name || path.startsWith(`${name}.`) || path.startsWith(`${name}[`)));
 }
 
 /**

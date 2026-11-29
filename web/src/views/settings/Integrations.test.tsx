@@ -2211,6 +2211,8 @@ describe("assistant isolation across integration routes", () => {
     expect(headersFor("/subscriptions/-/ui", "POST")).toEqual(["work"]);
     expect(host.textContent).toContain("Sources for work");
     if (!v2) await clickOption('[data-settings-group="inbox-sources"]', t("subscriptions.view_graph"));
+    await act(async () => vi.dynamicImportSettled());
+    await flush();
     expect(headersFor("/subscriptions/-/graph", "GET")).toEqual(["work"]);
     expect(chosenManager()).toBeNull();
   });
