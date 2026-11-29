@@ -1201,8 +1201,10 @@ Agent. Record uncertain delivery against that recipient so a restarted worker do
 
 ## Recovery attempts follow the checkpointed session (#18343)
 
-A to-do can have several live Agents. An automatic resume reserves the exact checkpoint before contacting its
-node. Refund a definite refusal against that same reservation. Keep the reservation when delivery is uncertain.
+A to-do can have several live Agents. An automatic resume records its delivery intent against the exact checkpoint
+before contacting the node. A definite refusal leaves the attempt budget intact. Keep the same delivery identity
+when reconciling an uncertain send after a crash. The causal trace only needs a checkpoint reader (#18464). Seed
+that reader in the trace fixture so it can still assert both recovery events without an execution store.
 
 ## Concern wake receipts follow the delivered evidence (#18343)
 

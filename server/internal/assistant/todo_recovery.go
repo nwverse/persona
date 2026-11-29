@@ -16,7 +16,6 @@ import (
 type todoRecoveryStore interface {
 	todoruntime.RecoveryStore
 	RecordTodoActiveCheckpoint(context.Context, db.TodoRecoveryState) error
-	GetTodoRecoveryState(context.Context, string) (db.TodoRecoveryState, bool, error)
 	ResetTodoRecoveryState(context.Context, string, time.Time) error
 }
 
