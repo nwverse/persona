@@ -343,6 +343,8 @@ P7a types the hub's own core events in Go (`server/internal/proto/hub_events.go`
 `sessions_list`, `interaction` and `interaction_resolved` are structs with a closed `HubEventType` and `wireids` IDs, their
 fields in the alphabetical order of their JSON names so the bytes stay those of the old `map[string]any`
 (`TestHubEventsMatchTheirMapBytes`); `Hub.broadcast` reads a typed event's type and card through `proto.HubEvent`.
+P7b adds `revs`, `conversation_deleted` and `hub_restarting` there, and `fleet` and `hub_update`, whose payloads are the
+hub's own types, in `server/internal/hub/hub_events.go`.
 Generating the clients' decoders from an events schema under schema/wire follows once `Machine`, `Session` and
 `Interaction` have schemas of their own.
 

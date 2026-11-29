@@ -7,7 +7,8 @@ import (
 )
 
 // HubEventType names a WebSocket message the hub sends the apps from its own state (typed core plan P7, #15397). Each
-// constant has its struct below; the hub's hubMessageTypes lists every one (TestHubEventTypesAreHubMessages).
+// constant has its struct, below or (when its payload is the hub's own type) in internal/hub/hub_events.go; the hub's
+// hubMessageTypes lists every one (TestBroadcastTypes).
 type HubEventType string
 
 const (
@@ -16,11 +17,17 @@ const (
 	SessionsListEventType        HubEventType = "sessions_list"
 	InteractionEventType         HubEventType = "interaction"
 	InteractionResolvedEventType HubEventType = "interaction_resolved"
+	RevsEventType                HubEventType = "revs"
+	ConversationDeletedEventType HubEventType = "conversation_deleted"
+	HubRestartingEventType       HubEventType = "hub_restarting"
+	FleetEventType               HubEventType = "fleet"
+	HubUpdateEventType           HubEventType = "hub_update"
 )
 
 // HubEventTypes lists every HubEventType, in a fixed order.
 var HubEventTypes = []HubEventType{
 	MachinesEventType, SessionsEventType, SessionsListEventType, InteractionEventType, InteractionResolvedEventType,
+	RevsEventType, ConversationDeletedEventType, HubRestartingEventType, FleetEventType, HubUpdateEventType,
 }
 
 // Valid reports whether t is one of HubEventTypes.
@@ -115,3 +122,45 @@ func NewInteractionResolvedEvent(ix Interaction) InteractionResolvedEvent {
 }
 
 func (InteractionResolvedEvent) HubEventType() HubEventType { return InteractionResolvedEventType }
+
+// RevsEvent gives every app one machine's new session revisions, so it can pull a session before it is opened.
+type RevsEvent struct {
+	MachineID wireids.MachineID `json:"machine_id"`
+	Revs      map[string]int64  `json:"revs"`
+	Type      HubEventType      `json:"type"`
+}
+
+// NewRevsEvent is the revs message for machine.
+func NewRevsEvent(machine wireids.MachineID, revs map[string]int64) RevsEvent {
+	return RevsEvent{MachineID: machine, Revs: revs, Type: RevsEventType}
+}
+
+func (RevsEvent) HubEventType() HubEventType { return RevsEventType }
+
+// ConversationDeletedEvent says a conversation was deleted; it also stands in for that conversation's events the
+// event log still holds.
+type ConversationDeletedEvent struct {
+	MachineID wireids.MachineID `json:"machine_id"`
+	SessionID wireids.SessionID `json:"session_id"`
+	Type      HubEventType      `json:"type"`
+}
+
+// NewConversationDeletedEvent is the conversation_deleted message for machine's session.
+func NewConversationDeletedEvent(machine wireids.MachineID, session wireids.SessionID) ConversationDeletedEvent {
+	return ConversationDeletedEvent{MachineID: machine, SessionID: session, Type: ConversationDeletedEventType}
+}
+
+func (ConversationDeletedEvent) HubEventType() HubEventType { return ConversationDeletedEventType }
+
+// HubRestartingEvent tells the apps the hub is restarting and roughly when it is back.
+type HubRestartingEvent struct {
+	BackInMS int64        `json:"back_in_ms"`
+	Type     HubEventType `json:"type"`
+}
+
+// NewHubRestartingEvent is the hub_restarting message for a restart expected to take backIn.
+func NewHubRestartingEvent(backIn time.Duration) HubRestartingEvent {
+	return HubRestartingEvent{BackInMS: backIn.Milliseconds(), Type: HubRestartingEventType}
+}
+
+func (HubRestartingEvent) HubEventType() HubEventType { return HubRestartingEventType }

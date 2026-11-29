@@ -34,6 +34,12 @@ func TestHubEventsMatchTheirMapBytes(t *testing.T) {
 			return e
 		}(), map[string]any{"type": "interaction_resolved", "id": "ix-1", "created_at": at, "answer_delivery": "queued",
 			"answered_by": "assistant", "reason": "because", "answers": map[string]string{"q": "a"}}},
+		{"revs", NewRevsEvent("m1", map[string]int64{"s1": 3}),
+			map[string]any{"type": "revs", "machine_id": "m1", "revs": map[string]int64{"s1": 3}}},
+		{"conversation_deleted", NewConversationDeletedEvent("m1", "s1"),
+			map[string]any{"type": "conversation_deleted", "machine_id": "m1", "session_id": "s1"}},
+		{"hub_restarting", NewHubRestartingEvent(3 * time.Second),
+			map[string]any{"type": "hub_restarting", "back_in_ms": int64(3000)}},
 	}
 	for _, tc := range cases {
 		got, err := json.Marshal(tc.typed)
