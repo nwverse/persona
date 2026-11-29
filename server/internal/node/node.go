@@ -215,6 +215,7 @@ type Node struct {
 	idAlias             map[string]paneAlias              // fallback row id -> the session the pane turned out to run (pifamily.go)
 	layouts             map[string]layout                 // host kind -> space / slot names from its last snapshot
 	procs               map[string]*assistantProc         // headless assistant conversations (assistant.go)
+	exitErrors          map[string]assistantExitError     // unexpected mid-turn assistant exits (assistant_turn_failure.go)
 	assistantCategories map[string]sessionCategoriesState // session id -> last manager-attested categories (categories_env.go)
 	titles              map[string]string                 // session id -> title given before its transcript existed (rename.go retitle)
 	spare               *assistantProc                    // warm process waiting for the next new conversation

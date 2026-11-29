@@ -661,6 +661,7 @@ func (n *Node) decorateIn(s *proto.Session, pass *codexListPass) {
 		s.SetEngineHistory(st.EngineHistory) // engine_switch.go
 	}
 	n.decorateModelRecovery(s) // node-owned recovery marker, and the shipped fallback-card projection (#7824)
+	n.decorateAssistantExitError(s)
 	if s.PendingSwitch == nil {
 		s.PendingSwitch = n.unrecordedSwitch(s.SessionID)
 	}

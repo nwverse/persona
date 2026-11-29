@@ -103,6 +103,7 @@ type assistantProc struct {
 	readyOnce    sync.Once
 	shellReadyAt time.Time // guarded by mu; shell init completed, before invoking the launcher
 	stopReason   string    // guarded by mu; a node-initiated startup/control failure
+	unreadErr    error     // guarded by mu; stdout scanner error that forced stopUnreadAssistant
 
 	wmu    sync.Mutex   // one writer on stdin at a time (messages and control requests)
 	reqSeq atomic.Int64 // control request ids
@@ -1280,6 +1281,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			p.model.FromRecovery = fromRecovery
 		}
 		p.mu.Unlock()
+		n.clearAssistantExitError(id)
 		if err := p.cx.deliver(ctx, live, text, images, selected...); err != nil {
 			p.mu.Lock()
 			p.busy = p.cx.turn() != ""
@@ -1368,6 +1370,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			p.model.FromRecovery = fromRecovery
 		}
 		p.mu.Unlock()
+		n.clearAssistantExitError(id)
 		var timeout *assistantControlTimeoutError
 		retryControl := errors.As(controlErr, &timeout)
 		werr := controlErr
@@ -1695,6 +1698,7 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 					first, p.requested = !p.requested, true
 				}
 				p.mu.Unlock()
+				n.clearAssistantExitError(p.id)
 				if first { // what a start costs: the history read from the prompt cache, or written again
 					n.logger.Printf("assistant %s: first request since start: %d tokens in context, %d read from the cache, %d written",
 						p.id[:8], u.Input+u.CacheRead+u.CacheCreate, u.CacheRead, u.CacheCreate)
@@ -1773,6 +1777,7 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 			p.lastActive = time.Now()
 			p.partial.Reset()
 			p.mu.Unlock()
+			n.clearAssistantExitError(p.id)
 			if contextTokens > 0 {
 				n.recordIdleCompactionContext(p.id, contextTokens)
 			}
@@ -1806,6 +1811,11 @@ func stopUnreadAssistant(logger *log.Logger, p *assistantProc, name string, err 
 		return
 	}
 	logger.Printf("assistant %s: stdout read: %v", name, err)
+	p.mu.Lock()
+	if p.unreadErr == nil {
+		p.unreadErr = err
+	}
+	p.mu.Unlock()
 	p.stop()
 }
 

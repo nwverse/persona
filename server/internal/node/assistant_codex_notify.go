@@ -135,6 +135,7 @@ func (c *codexConn) notification(method string, params json.RawMessage) {
 		p.busy = true
 		p.lastActive = time.Now()
 		p.mu.Unlock()
+		n.clearAssistantExitError(p.id)
 		if resumed {
 			n.notifySessions()
 		}
@@ -251,6 +252,7 @@ func (c *codexConn) notification(method string, params json.RawMessage) {
 		manual := p.manual
 		p.manual, p.compacting = false, false
 		p.mu.Unlock()
+		n.clearAssistantExitError(p.id)
 		if manual { // the turn the compaction ran in ended before its item came: done, unless it failed
 			n.compactionEnded(p.id, snippet(failure))
 		}
