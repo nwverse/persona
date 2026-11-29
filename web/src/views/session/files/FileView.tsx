@@ -28,6 +28,7 @@ import { bytes, shortPath, WINDOWS_PATH } from "../../../lib/format";
 import { Button, copyText, cx, IconButton, Loading, toast } from "../../../ui/atoms";
 import { Icon } from "../../../ui/icons";
 import { Markdown, MarkdownFileLinks } from "../../../ui/Markdown";
+import { scrollBehavior } from "../../../ui/stream/motion";
 import { ImageViewer, type ViewerImage } from "../../chat/ImageViewer";
 import { PanelHeader } from "../../../ui/PanelHeader";
 import { TOKEN_CLASS } from "./file-data";
@@ -561,6 +562,15 @@ function CodeView({ doc, file, text, line, lineTo, note, where, source }: { doc:
         <LineBox
           where={`${relativeTo(where.cwd, file.path)}:${rangeLabel(pick.range.from, pick.range.to)}`}
           anchor={pick.anchor}
+          bounds={pick.bounds}
+          onJumpToSource={
+            pick.anchor
+              ? undefined
+              : () => {
+                  const el = scroller.current;
+                  if (el && pick.range) el.scrollTo({ top: Math.max(0, PAD + (pick.range.from - 1) * LH - el.clientHeight / 3), behavior: scrollBehavior() });
+                }
+          }
           onCancel={pick.clear}
           onAdd={(body) => {
             const r = pick.range!;
@@ -574,7 +584,7 @@ function CodeView({ doc, file, text, line, lineTo, note, where, source }: { doc:
   );
 }
 
-const NO_PICK: LinePick = { range: null, anchor: null, sweeping: null, down: () => {}, enter: () => {}, clear: () => {} };
+const NO_PICK: LinePick = { range: null, anchor: null, bounds: null, sweeping: null, down: () => {}, enter: () => {}, clear: () => {} };
 
 function CodeRow({ n, digits, text, tokens, cut, mark, picked, gutter }: { n: number; digits: number; text: string; tokens: Token[]; cut: boolean; mark: boolean; picked: boolean; gutter?: { pick: LinePick; marked?: number } }) {
   const parts: React.ReactNode[] = [];

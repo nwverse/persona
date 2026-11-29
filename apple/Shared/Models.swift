@@ -311,6 +311,7 @@ nonisolated struct DetectedEngine: Codable, Hashable, Identifiable, Sendable {
     var available: Bool
     var version: String?
     var note: String?
+    var state: String? = nil
 }
 
 /// What a Mac can do for the live-screen hardware video channel (#3954, docs/extensions/computer-use.md "Live screen

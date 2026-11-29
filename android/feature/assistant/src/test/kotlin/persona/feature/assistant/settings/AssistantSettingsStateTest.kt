@@ -8,6 +8,8 @@ import persona.core.contracts.api.StandingMemoryBytes
 import persona.core.contracts.api.AgentSkill
 import persona.core.contracts.api.AssistantRefused
 import persona.core.contracts.api.AssistantSkills
+import persona.core.contracts.api.MemoryCard
+import persona.core.contracts.api.MemoryEdit
 import persona.core.contracts.api.MemoryFile
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -42,7 +44,7 @@ class AssistantSettingsStateTest {
                 "2026-10-30T08:00:00Z"),
             MemoryFile("weekly.md", "---\nname: weekly\ntype: \"user\"\n---\n周报先给草稿。", "2026-10-31T09:00:00Z"),
         )
-        val saved = mutableListOf<Pair<String, String>>()
+        val saved = mutableListOf<Pair<String, MemoryEdit>>()
         val deleted = mutableListOf<String>()
         var fail = false
         var updateAnswer: ((AssistantConfigUpdate) -> AssistantConfig)? = null
@@ -86,10 +88,16 @@ class AssistantSettingsStateTest {
             return updateAnswer?.invoke(update) ?: config
         }
         override suspend fun memory(): List<MemoryFile> { check(!fail) { "assistant machine is offline" }; return memory }
-        override suspend fun saveMemory(name: String, content: String) {
+        override suspend fun editMemory(name: String, edit: MemoryEdit): MemoryFile {
             check(!fail) { "write failed" }
-            saved += name to content
-            memory = memory.map { if (it.name == name) it.copy(content = content) else it }
+            saved += name to edit
+            val original = memory.first { it.name == name }
+            val entry = requireNotNull(original.card)
+            val revised = original.copy(card = entry.copy(
+                title = edit.title ?: entry.title, category = edit.category ?: entry.category, body = edit.body ?: entry.body,
+            ))
+            memory = memory.map { if (it.name == name) revised else it }
+            return revised
         }
         override suspend fun deleteMemory(name: String) {
             check(!fail) { "delete failed" }
@@ -552,7 +560,6 @@ class AssistantSettingsStateTest {
         // Newest first, titled from the index, the index itself kept apart.
         assertEquals(listOf("weekly.md", "morning.md"), memory.entries?.map { it.file.name })
         assertEquals(listOf("周报", "早报格式"), memory.entries?.map { it.title })
-        assertEquals("MEMORY.md", memory.index?.name)
         val morning = memory.entries!!.last()
         assertEquals("早报一屏以内", morning.description)
         assertEquals("反馈", morning.typeLabel)
@@ -561,16 +568,27 @@ class AssistantSettingsStateTest {
         assertEquals("from the index line when the front matter has none", "先给草稿", weekly.description)
         assertEquals("用户", weekly.typeLabel)
 
-        val edited = morning.file.content.replace("结论先行", "先说结论")
-        assertTrue(state.saveMemory("morning.md", edited))
-        assertEquals(listOf("morning.md" to edited), api.saved)
-        assertEquals("早报一屏以内，先说结论。", state.state.value.memory.entries!!.first { it.file.name == "morning.md" }.body)
+        assertNull(morning.file.card?.revision)
+        api.memory = api.memory.map { file ->
+            if (file.name == "morning.md") file.copy(content = "", card = MemoryCard(
+                title = morning.title, body = morning.body, category = morning.type, description = morning.description,
+                revision = "before", editMetadata = true,
+            )) else file
+        }
+        state.loadMemory()
+        val edit = MemoryEdit(revision = "before", title = "新的早报格式", body = "早报一屏以内，先说结论。")
+        assertTrue(state.saveMemory("morning.md", edit))
+        assertEquals(listOf("morning.md" to edit), api.saved)
+        val changed = state.state.value.memory.entries!!.first { it.file.name == "morning.md" }
+        assertEquals(edit.body, changed.body)
+        assertEquals(edit.title, changed.title)
+        assertEquals("feedback", changed.type)
         assertEquals("记忆已更新", state.state.value.notice?.shown)
         assertFalse(state.state.value.notice!!.error)
 
         api.fail = true
-        assertFalse(state.saveMemory("morning.md", "won't land"))
-        assertEquals("没保存上，修改的内容还在，请重试。", state.state.value.notice?.shown)
+        assertFalse(state.saveMemory("morning.md", MemoryEdit("before", body = "won't land")))
+        assertEquals("write failed", state.state.value.notice?.shown)
         assertFalse(state.deleteMemory("weekly.md"))
         assertEquals(2, state.state.value.memory.entries?.size)
 
@@ -596,9 +614,9 @@ class AssistantSettingsStateTest {
 
     @Test fun memoryFilesParseWithAndWithoutFrontMatter() {
         val plain = parseMemory(MemoryFile("plain-note.md", "只有正文\n第二行"))
-        assertEquals("plain-note", plain.title)
+        assertEquals("plain note", plain.title)
         assertNull(plain.description)
-        assertNull(plain.typeLabel)
+        assertEquals("未分类", plain.typeLabel)
         assertEquals("只有正文\n第二行", plain.body)
         val unterminated = parseMemory(MemoryFile("open.md", "---\nname: open\n正文"))
         assertEquals("open", unterminated.title)

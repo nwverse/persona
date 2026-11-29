@@ -205,6 +205,16 @@ native-hash check after copying. Malformed metadata is rejected as `ValueError`;
 damaged snapshots stay on disk for manual inspection and are not pruned as verified material.
 Invalid schemas are omitted from listings; payload damage is checked before application.
 
+Two full-credential reads serve the backup browser in Hub settings.
+`GET /api/v1/hub/update/backup-scope?path=...` shows one level of the live runtime, with
+inclusion and purpose from the declared policy. Live folder sizes are omitted.
+`GET /api/v1/hub/update/backups/{id}/entries?path=...` shows the paths actually saved,
+including files retained by older policies. A saved folder's count and byte size describe
+the regular file payloads stored under it, excluding links. Program and database artifacts
+use their stored sizes. Both reads start at the root when the path is empty, and return
+logical paths and breadcrumbs for navigation. Configured and saved external roots use
+logical identifiers. Links are shown as leaves. The endpoints return metadata only.
+
 Source settings accept only the exact values `release`, `beta` and `web-dev`; invalid supplied values
 are rejected before changing any preference or selection. A manual request overtaken while
 probing services is rejected without transferring its interruption consent to the accepted

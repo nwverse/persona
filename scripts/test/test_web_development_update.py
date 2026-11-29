@@ -420,6 +420,156 @@ pathlib.Path({str(resumed)!r}).touch()
             self.assertNotIn("root-0/" + name, names)
         self.assertNotIn("root-0/uploads/snapshots", names)
 
+    def test_backup_scope_browses_one_level_and_explains_effective_rules(self):
+        request = self.history_fixture()
+        runtime = Path(request["runtime"])
+        files = ("extensions/installed/example.json", "extensions/cache/package",
+                 "task-workspaces/task/pack", "new-workspace/note", "docker/db-password",
+                 "docker/unrelated/state", "data/.search/index", "uploads/terminal/paste",
+                 "data/recordings/meeting/attachments/audio/segment", "tls/hub.key")
+        for name in files:
+            file = runtime / name
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text("synthetic private contents")
+        with (runtime / "task-workspaces/task/pack").open("r+b") as stream:
+            stream.truncate(11 * 1024 ** 3)
+        subtree = (runtime / "task-workspaces/task").stat()
+        scandir = os.scandir
+
+        def check_single_level(path):
+            if isinstance(path, int):
+                info = os.fstat(path)
+                self.assertFalse(info.st_dev == subtree.st_dev and info.st_ino == subtree.st_ino,
+                                 "root inspection entered an excluded workspace")
+            return scandir(path)
+
+        def browse(path=""):
+            tree = webdev.backup_scope(dict(request, path=path))
+            self.assertEqual(tree["path"], path)
+            self.assertEqual(tree["policy_version"], webdev.BACKUP_POLICY_VERSION)
+            for secret in ("synthetic private contents", "synthetic history", "fixture-key",
+                           request["hub_database"], str(runtime)):
+                self.assertNotIn(secret, json.dumps(tree))
+            return tree, {e["name"]: e for e in tree["entries"]}
+
+        with patch.object(webdev, "run", side_effect=AssertionError("inspection started a subprocess")), \
+                patch.object(webdev, "history_entries", side_effect=AssertionError("inspection walked the archive scope")):
+            with patch.object(webdev.os, "scandir", check_single_level):
+                tree, root = browse()
+            self.assertEqual(tree["parent"], "")
+            self.assertEqual(tree["breadcrumbs"], [])
+            self.assertEqual(root["hub.json"]["size"], (runtime / "hub.json").stat().st_size)
+            self.assertEqual(root["hub.json"]["purpose_key"], "hub_config")
+            self.assertTrue(root["Hub database"]["included"])
+            self.assertTrue(any(e["kind"] == "program" for e in root.values()))
+            for name in ("data", "extensions", "uploads", "docker"):
+                self.assertTrue(root[name]["included"])
+                self.assertTrue(root[name]["has_nested_exclusions"])
+                self.assertNotIn("size", root[name])
+            self.assertFalse(root["task-workspaces"]["included"])
+            self.assertEqual(root["task-workspaces"]["purpose_key"], "task_workspaces")
+            self.assertEqual(root["new-workspace"]["purpose_key"], "undeclared")
+            self.assertIn("excluded", root["new-workspace"]["purpose"])
+
+            _, extensions = browse("extensions")
+            self.assertEqual(set(extensions), {"cache", "installed"})
+            self.assertFalse(extensions["cache"]["included"])
+            self.assertEqual(extensions["cache"]["purpose_key"], "extension_cache")
+            self.assertTrue(extensions["installed"]["included"])
+            self.assertEqual(extensions["installed"]["purpose_key"], "extensions")
+            self.assertFalse(browse("data")[1][".search"]["included"])
+            tree, meeting = browse("data/recordings/meeting/attachments")
+            self.assertEqual(tree["parent"], "data/recordings/meeting")
+            self.assertEqual(tree["breadcrumbs"][-1], {"name": "attachments", "path": tree["path"]})
+            self.assertEqual(meeting["audio"]["purpose_key"], "meeting_audio")
+            self.assertFalse(browse("uploads")[1]["terminal"]["included"])
+            self.assertTrue(browse("docker")[1]["db-password"]["included"])
+            self.assertFalse(browse("docker")[1]["unrelated"]["included"])
+            self.assertEqual(browse("task-workspaces/task")[1]["pack"]["purpose_key"], "task_workspaces")
+            self.assertFalse(browse("new-workspace")[1]["note"]["included"])
+
+    def test_backup_scope_uses_safe_external_roots_and_database_labels(self):
+        request = self.history_fixture()
+        runtime = Path(request["runtime"])
+        external_kb = self.root / "private-knowledge-location"
+        external_extra = self.root / "private-operator-location"
+        for folder in (external_kb, external_extra, runtime / "@kb-1"):
+            folder.mkdir()
+            (folder / "note").write_text("synthetic private contents")
+        (external_kb / ".search").mkdir()
+        manager = runtime / "managers/local"
+        manager.mkdir(parents=True)
+        (manager / "manager.json").write_text(json.dumps({
+            "database_url": "fixture-manager-connection", "kb_dir": str(external_kb),
+        }))
+        request["config"]["backup"].update(extra_roots=[str(external_extra)],
+                                           extra_databases=["fixture-extra-connection", request["hub_database"]])
+        root = webdev.backup_scope(request)
+        entries = root["entries"]
+        self.assertEqual(len({e["path"] for e in entries}), len(entries))
+        for secret in (str(external_kb), str(external_extra), external_kb.name, external_extra.name,
+                       "fixture-manager-connection", "fixture-extra-connection", request["hub_database"]):
+            self.assertNotIn(secret, json.dumps(root))
+        self.assertEqual({e["name"] for e in entries if e["kind"] == "database"},
+                         {"Hub database", "Local Manager database", "Extra database"})
+        roots = {e["purpose_key"]: e for e in entries if e["path"].startswith("@") and e["included"]}
+        kb = roots["configured_knowledge_base"]
+        kb_tree = webdev.backup_scope(dict(request, path=kb["path"]))
+        self.assertEqual(kb_tree["breadcrumbs"], [{"name": kb["name"], "path": kb["path"]}])
+        kb_entries = {e["name"]: e for e in kb_tree["entries"]}
+        self.assertFalse(kb_entries[".search"]["included"])
+        self.assertTrue(kb_entries["note"]["included"])
+        extra = roots["extra_root"]
+        self.assertTrue(webdev.backup_scope(dict(request, path=extra["path"]))["entries"][0]["included"])
+        local = next(e for e in entries if e["name"] == "@kb-1")
+        self.assertFalse(webdev.backup_scope(dict(request, path=local["path"]))["entries"][0]["included"])
+
+    def test_backup_scope_rejects_unsafe_paths_and_reports_symlinks_as_leaves(self):
+        request = self.history_fixture()
+        runtime = Path(request["runtime"])
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "private-name").touch()
+        (runtime / "data/link").symlink_to(outside)
+        tree = webdev.backup_scope(dict(request, path="data"))
+        link = next(e for e in tree["entries"] if e["name"] == "link")
+        self.assertEqual(link["kind"], "symlink")
+        self.assertFalse(link["has_children"])
+        self.assertNotIn(str(outside), json.dumps(tree))
+        for path in ("../outside", "/data", "data/../web", "data/./sub", "data//sub",
+                     "data/", "data\\sub", "data/\x00", "data/link", "data/link/sub",
+                     "secret.key", "@unconfigured"):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                webdev.backup_scope(dict(request, path=path))
+
+    def test_backup_scope_does_not_discover_roots_through_manager_links(self):
+        request = self.history_fixture()
+        runtime = Path(request["runtime"])
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "manager.json").write_text(json.dumps({"kb_dir": str(outside)}))
+        (runtime / "managers").mkdir()
+        (runtime / "managers/alias").symlink_to(outside)
+        tree = webdev.backup_scope(request)
+        self.assertFalse(any(e["path"].startswith("@kb-") for e in tree["entries"]))
+        (runtime / "managers/alias").unlink()
+        (runtime / "managers/local").mkdir()
+        (runtime / "managers/local/manager.json").symlink_to(outside / "manager.json")
+        with self.assertRaises(ValueError):
+            webdev.backup_scope(request)
+
+    def test_backup_scope_keeps_registry_under_a_broad_extra_root(self):
+        request = self.history_fixture()
+        runtime = Path(request["runtime"])
+        (runtime / "undeclared").mkdir()
+        request["config"]["backup"].update(extra_roots=[str(self.root)])
+        tree = webdev.backup_scope(request)
+        local = next(e for e in tree["entries"] if e["name"] == "undeclared")
+        self.assertFalse(local["included"])
+        extra = next(e for e in tree["entries"] if e["purpose_key"] == "extra_root")
+        alternate = webdev.backup_scope(dict(request, path=f'{extra["path"]}/{runtime.name}'))
+        self.assertFalse(next(e["included"] for e in alternate["entries"] if e["name"] == "undeclared"))
+
     def test_explicit_roots_keep_only_requested_runtime_subtree(self):
         request = self.history_fixture()
         runtime = Path(request["runtime"])

@@ -2282,8 +2282,27 @@ nonisolated struct APIClient: Sendable {
         var name: String
         var content: String
         var updatedAt: Date?
+        var card: MemoryCard?
         var id: String { name }
-        enum CodingKeys: String, CodingKey { case name, content; case updatedAt = "updated_at" }
+        enum CodingKeys: String, CodingKey { case name, content, card; case updatedAt = "updated_at" }
+    }
+    struct MemoryCard: Decodable, Hashable, Sendable {
+        var title: String
+        var category: String?
+        var description: String?
+        var body: String
+        var revision: String?
+        var editMetadata: Bool?
+        enum CodingKeys: String, CodingKey {
+            case title, category, description, body, revision
+            case editMetadata = "edit_metadata"
+        }
+    }
+    struct MemoryEdit: Encodable, Equatable, Sendable {
+        var revision: String
+        var title: String?
+        var category: String?
+        var body: String?
     }
     struct MemoryBody: Decodable { var files: [MemoryFile] }
     /// One report in the health space's reports/ (docs/assistant/health.md「Checkup reports」): an original, its record, or both.
@@ -2330,11 +2349,14 @@ nonisolated struct APIClient: Sendable {
         return try JSON.decoder.decode(AlwaysRevoked.self, from: data).restartRequired ?? false
     }
     /// `space`: nil for the assistant's own memory, `Session.healthSpace` for the health space's (docs/assistant/health.md).
-    func assistantMemory(space: String? = nil) async throws -> [MemoryFile] {
-        try await get("/api/v1/assistant/memory", query: ["space": space ?? ""], as: MemoryBody.self).files
+    func assistantMemory(space: String? = nil, cards: Bool = false) async throws -> [MemoryFile] {
+        var query = ["space": space ?? ""]
+        if cards { query["view"] = "cards" }
+        return try await get("/api/v1/assistant/memory", query: query, as: MemoryBody.self).files
     }
-    func saveMemory(name: String, content: String, space: String? = nil) async throws {
-        _ = try await request("PUT", "/api/v1/assistant/memory/\(name)", query: ["space": space ?? ""], body: ["content": content])
+    func editMemory(name: String, edit: MemoryEdit, space: String? = nil) async throws -> MemoryFile {
+        let data = try await request("PATCH", "/api/v1/assistant/memory/\(name)", query: ["space": space ?? ""], body: edit)
+        return try JSON.decoder.decode(MemoryFile.self, from: data)
     }
     func deleteMemory(name: String, space: String? = nil) async throws {
         _ = try await request("DELETE", "/api/v1/assistant/memory/\(name)", query: ["space": space ?? ""])

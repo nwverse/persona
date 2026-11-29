@@ -3909,8 +3909,8 @@ herdr tab name. Sessions without a named herdr tab use their session title.
 
 ### Named herdr sessions in Settings › Agents (#14898)
 
-**Named herdr sessions** (`web/src/views/settings/HerdrSessions.tsx`), directly
-below **Agent folders** in Settings › Agents, lets the user pick a computer,
+**Show or hide named sessions** (`web/src/views/settings/HerdrSessions.tsx`) opens a collapsed group
+below **Agent folders** in Settings › Agents. The user can pick a computer,
 view detected named herdr sessions (`GET /api/v1/machines/{mid}/herdr/sessions`),
 block or unblock individual sessions, or type a session name to block
 (`PUT /api/v1/machines/{mid}/herdr/sessions/blocked`). Empty by default; works
