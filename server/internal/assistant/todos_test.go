@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -406,7 +407,7 @@ func (f *failingStore) ListTodos(ctx context.Context) ([]db.TodoRow, error) {
 	return f.DB.ListTodos(ctx)
 }
 
-// gatedTodoStore holds the first UpdateTodo or EditTodo after armed is set, once it has committed, until release is
+// gatedTodoStore holds the first write after armed is set, once it has committed, until release is
 // closed: a second device's write can then commit while the first one has not reached memory yet.
 type gatedTodoStore struct {
 	*db.DB
@@ -430,6 +431,13 @@ func (g *gatedTodoStore) EditTodo(ctx context.Context, id string, e db.TodoEdit,
 	row, err := g.DB.EditTodo(ctx, id, e, at)
 	g.hold()
 	return row, err
+}
+
+// Transaction also gates explicit reopen, whose edge and lifecycle changes commit together.
+func (g *gatedTodoStore) Transaction(ctx context.Context, work func(pgx.Tx) error) error {
+	err := g.DB.Transaction(ctx, work)
+	g.hold()
+	return err
 }
 
 // hold holds the first write after armed is set until release is closed.

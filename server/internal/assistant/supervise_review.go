@@ -1167,7 +1167,7 @@ func (s *Service) reviewDoneTodoLocked(ctx context.Context, id string, close *ta
 
 // reviewClose is a review's close of row without the database, the one place it is written: done at at for reason,
 // by the review when it accepted the work and cancelled when not. It only sets those four fields; storing the row and
-// what follows a close stay with its callers (reviewDoneTodoLocked, and mergeTodos closing its source).
+// what follows a close stay with reviewDoneTodoLocked.
 func reviewClose(row *db.TodoRow, reason string, accepted bool, at time.Time) {
 	row.DoneAt, row.DoneBy, row.DoneReason, row.UpdatedAt = &at, db.DoneByReview, reason, at
 	if !accepted {
@@ -1199,16 +1199,10 @@ func (s *Service) afterReviewClose(ctx context.Context, before Todo, row db.Todo
 				s.logf("task %s: reset restart recovery: %v", id, recErr)
 			}
 		}
-		if s.settings(ctx).todosV2On() && accepted && row.DoneAt != nil {
-			if _, blkErr := s.ReconcileTodoBlockers(ctx, id); blkErr != nil {
-				s.logf("task %s: reconcile todos_v2 blockers: %v", id, blkErr)
-			}
-		}
 		if t, ok := s.todoNow(id); ok {
 			// A side conversation's task the main conversation supervised: the planning conversation hears it ended (#4669).
 			go s.taskEndedNotice(context.WithoutCancel(ctx), t, accepted, reason)
 		}
-		s.evaluateTodoAfterDependents(ctx, id)
 	}
 }
 

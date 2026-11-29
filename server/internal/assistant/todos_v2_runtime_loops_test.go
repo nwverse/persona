@@ -216,7 +216,7 @@ func TestTodosV2RuntimeLoopsPRStatusEventAndBlockedByPREndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(active) != 1 || active[0].Kind != todoBlockerKindExternalPR || active[0].TargetRef != prURL1 {
+	if len(active) != 1 || active[0].Kind != todoBlockerKindPRMerged || active[0].TargetRef != prURL1 {
 		t.Fatalf("expected 1 normalized external_pr blocker for %s, got %+v", prURL1, active)
 	}
 	waiterTodoID := active[0].TodoID
@@ -441,7 +441,7 @@ func TestTodosV2RuntimeLoopsBypassWhenFlagOff(t *testing.T) {
 	if _, err := st.UpsertTodoBlocker(ctx, db.TodoBlockerRow{
 		ID:        "blk_off_1",
 		TodoID:    task.ID,
-		Kind:      todoBlockerKindExternalPR,
+		Kind:      todoBlockerKindPRMerged,
 		TargetRef: prURL,
 		State:     db.TodoBlockerStateActive,
 	}); err != nil {

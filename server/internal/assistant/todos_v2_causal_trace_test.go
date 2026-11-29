@@ -195,9 +195,9 @@ func TestTodosV2CausalTrace_EndToEndChronologicalSynthesis(t *testing.T) {
 	if _, err := st.UpsertTodoBlocker(ctx, db.TodoBlockerRow{
 		ID:         "blk_resolved",
 		TodoID:     todo.ID,
-		Kind:       todoBlockerKindExternalPR,
+		Kind:       todoBlockerKindPRMerged,
 		TargetRef:  "https://github.com/org/repo/pull/10",
-		State:      db.TodoBlockerStateResolved,
+		State:      db.TodoBlockerStateSatisfied,
 		Attempts:   2,
 		CreatedAt:  blockerAddedAt,
 		UpdatedAt:  blockerResolvedAt,
@@ -208,7 +208,7 @@ func TestTodosV2CausalTrace_EndToEndChronologicalSynthesis(t *testing.T) {
 	if _, err := st.UpsertTodoBlocker(ctx, db.TodoBlockerRow{
 		ID:         "blk_cancelled",
 		TodoID:     todo.ID,
-		Kind:       todoBlockerKindExternalPR,
+		Kind:       todoBlockerKindPRMerged,
 		TargetRef:  "https://github.com/org/repo/pull/11",
 		State:      db.TodoBlockerStateCancelled,
 		Attempts:   1,

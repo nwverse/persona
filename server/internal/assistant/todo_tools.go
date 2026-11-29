@@ -376,9 +376,9 @@ func (s *Service) toolTodoCreate(ctx context.Context, machine, self string, args
 		plan.DirectionID = &dir
 	}
 	cfg := s.settings(ctx)
-	blockers := todoBlockerBindings{mirrorAfter: cfg.todosV2On()}
+	var blockers todoBlockerBindings
 	if cfg.todosV2On() {
-		blockers.prs, err = parseBlockedByPRURLs(a.BlockedByPR)
+		blockers, err = parseBlockedByPRURLs(a.BlockedByPR)
 		if err != nil {
 			return "", err
 		}
@@ -408,7 +408,7 @@ func (s *Service) toolTodoCreate(ctx context.Context, machine, self string, args
 	row := newPlannedTodo(title, strings.TrimSpace(a.Notes), plan)
 	row.Kind = kind
 	if t, ok := s.openTodoLike(title, kind, plan); ok {
-		if err := checkTodoCreateRetry(ctx, s.todoBlockerDB(), t, row, bindings, blockers); err != nil {
+		if err := checkTodoCreateRetry(ctx, s.listTodoBlockers, t, row, bindings, blockers); err != nil {
 			return "", err
 		}
 		return "Already there, not created again: " + todoLine(t, now, loc), nil
@@ -599,11 +599,6 @@ func (s *Service) toolTodoDone(ctx context.Context, machine, self, name string, 
 	if complete && s.supervisedTaskRecoveryEnabled(ctx) {
 		if recErr := s.ResetSupervisedTaskRecovery(ctx, t.ID); recErr != nil {
 			s.logf("todo %s: reset restart recovery: %v", t.ID, recErr)
-		}
-	}
-	if complete && s.settings(ctx).todosV2On() {
-		if _, blkErr := s.ReconcileTodoBlockers(ctx, t.ID); blkErr != nil {
-			s.logf("todo %s: reconcile todos_v2 blockers: %v", t.ID, blkErr)
 		}
 	}
 	if complete {

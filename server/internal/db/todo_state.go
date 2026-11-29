@@ -77,6 +77,11 @@ func (d *DB) ReadTodoState(ctx context.Context, id string) (TodoStateRow, error)
 	return queryTodoState(ctx, d.pool, id)
 }
 
+// ReadTodoStateTx observes the current state inside the caller's transaction.
+func ReadTodoStateTx(ctx context.Context, tx pgx.Tx, id string) (TodoStateRow, error) {
+	return queryTodoState(ctx, tx, id)
+}
+
 func queryTodoState(ctx context.Context, q queryRower, id string) (TodoStateRow, error) {
 	var row TodoStateRow
 	var currentLifecycle, currentExecution bool
