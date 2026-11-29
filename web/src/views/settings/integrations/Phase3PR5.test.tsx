@@ -28,6 +28,7 @@ import { IntegrationDetail } from "../IntegrationDetail";
 import { LarkSyncSection } from "../LarkSyncSection";
 import { FEISHU_CORE_FEATURE_KEYS } from "./FeishuBotSection";
 import { partitionExtensionSecrets, tierGeneralExtensionFields } from "./model";
+import { toast } from "../../../ui/atoms";
 
 vi.mock("../../../ui/atoms", async (original) => ({
   ...(await original<typeof import("../../../ui/atoms")>()),
@@ -889,16 +890,18 @@ describe("Phase 3 PR 5 — 4. Tool Extensions & iMessage (§3.10)", () => {
     expect(inboxSec.textContent).toContain(t("settings-hubconnector.imessage_ai"));
     expect(inboxSec.textContent).not.toContain(t("settings-hubconnector.imessage_delete"));
 
-    // L4 DangerZone has imessage_delete disabled while ai === true.
+    // L4 DangerZone has imessage_delete disabled while ai === true with an explicit reason hint.
     const danger = section("management")!.querySelector("[data-integration-danger]")!;
+    expect(danger.textContent).toContain(t("settings-hubconnector.imessage_delete_blocked"));
     const delBtn = [...danger.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === t("settings-hubconnector.delete"))!;
     expect(delBtn.disabled).toBe(true);
 
-    // Turn off Hand to Persona -> delete becomes enabled -> opens Dialog -> confirms DELETE /imessage/data.
+    // Turn off Hand to Persona -> delete becomes enabled and blocked hint clears -> opens Dialog -> confirms DELETE /imessage/data.
     const aiSwitch = inboxSec.querySelector<HTMLButtonElement>(`[role="switch"][aria-label="${t("settings-hubconnector.imessage_ai")}"]`)!;
     await act(async () => aiSwitch.click());
     await flush();
     expect(delBtn.disabled).toBe(false);
+    expect(danger.textContent).not.toContain(t("settings-hubconnector.imessage_delete_blocked"));
     act(() => delBtn.click());
     await flush();
     const dialog = document.body.querySelector('[role="dialog"]')!;
@@ -941,5 +944,49 @@ describe("Phase 3 PR 5 — 5. Legacy 4-Page Zero-Regression", () => {
     expect(host.textContent).toContain(t("settings-feishubot.topic_groups"));
     // Legacy LarkSyncSection keeps inline Remove button (not v2 ⋯ menu).
     expect(host.textContent).toContain(t("settings-larksync.remove"));
+  });
+
+  it("surfaces Feishu Bot write failures via toast & inline credential alert and hides 404 PolicySummaryGroup without ghost card", async () => {
+    vi.mocked(toast).mockClear();
+    const fetchBase = fetch;
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/assistant/external-source-policies")) return Promise.resolve(notFound());
+      if (url.includes("/api/v1/subscriptions/summary")) return Promise.resolve(ok({ active: 0, paused: 0, error: 0, total: 0 }));
+      if (url.includes("/api/v1/bots/feishu") && init?.method === "PUT") {
+        return Promise.resolve({
+          ok: false,
+          status: 500,
+          text: async () => JSON.stringify({ error: "Feishu save rejected" }),
+          headers: new Headers(),
+        });
+      }
+      return fetchBase(input, init);
+    }));
+
+    await act(async () => root.render(<IntegrationDetail target={{ kind: "builtin", id: "feishu-bot", manager: "assistant" }} />));
+    await flush();
+
+    // 404 policy + 0 subscriptions -> entire feishu-policy-subs Group self-hides (no 0px ghost card).
+    expect(host.querySelector('[data-settings-group="feishu-policy-subs"]')).toBeNull();
+    // Section heading no longer duplicates "Danger" above DangerZone.
+    const credDangerSec = section("management")!;
+    expect(credDangerSec.querySelector("h2")?.textContent).toBe(t("settings-integrations.feishu_section_credentials_danger"));
+
+    // Expanding credentials, editing App Secret, and clicking Save when PUT fails emits error toast AND shows inline alert inside credentials card.
+    const credToggle = host.querySelector<HTMLButtonElement>('[data-disclosure-row="feishu-credentials"] > button')!;
+    await act(async () => credToggle.click());
+    await flush();
+    const secretInput = host.querySelector<HTMLInputElement>('[data-disclosure-row="feishu-credentials"] input[aria-label="App Secret"]')!;
+    act(() => setInputValue(secretInput, "new-secret-value"));
+    await flush();
+    const saveCredBtn = [...host.querySelectorAll<HTMLButtonElement>('[data-disclosure-row="feishu-credentials"] button')]
+      .find((b) => b.textContent === t("settings-feishubot.verify_save"))!;
+    await act(async () => saveCredBtn.click());
+    await flush();
+
+    expect(vi.mocked(toast)).toHaveBeenCalledWith(expect.stringContaining("Feishu save rejected"), "error");
+    const inlineAlert = host.querySelector('[data-disclosure-row="feishu-credentials"] [role="alert"]');
+    expect(inlineAlert?.textContent).toContain("Feishu save rejected");
   });
 });
