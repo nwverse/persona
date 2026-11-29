@@ -19,7 +19,7 @@ vi.hoisted(() => {
 });
 
 const api = vi.fn(async (_path: string, _init?: unknown): Promise<unknown> => ({}));
-vi.mock("../lib/api", async (orig) => ({
+vi.mock("../../../lib/api", async (orig) => ({
   ...(await orig<typeof import("../../../lib/api")>()),
   api: (path: string, init?: unknown) => api(path, init),
 }));
