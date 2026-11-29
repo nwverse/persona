@@ -135,9 +135,16 @@ func TestMachineHandoffBackgroundJob(t *testing.T) {
 func TestMachineHandoffInterruptedAttemptDoesNotRestartAgent(t *testing.T) {
 	ctx := context.Background()
 	store := scheduleStore(t)
-	e, _, _ := setupHandoffFixture(t, store, "claude", "claude", "acceptEdits", proto.Session{SessionID: "agent01"})
+	e := newThreadEnv(t, store)
+	todo, err := e.s.createTaskTodo(ctx, "Review the notes", "Check the notes for omissions.", "m1", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.s.linkTodoAgent(ctx, todo.ID, "box", "interrupted-agent", todo.Title, "/code/notes", "claude"); err != nil {
+		t.Fatal(err)
+	}
 	in := assistantwire.MachineHandoffRequest{
-		RequestID: randomHex(16), SourceMachineID: "box", TargetMachineID: "server", SessionIds: []wireids.SessionID{"agent01"},
+		RequestID: randomHex(16), SourceMachineID: "box", TargetMachineID: "server", SessionIds: []wireids.SessionID{"interrupted-agent"},
 	}
 	item, _, err := e.s.enqueueMachineHandoff(ctx, in)
 	if err != nil {
