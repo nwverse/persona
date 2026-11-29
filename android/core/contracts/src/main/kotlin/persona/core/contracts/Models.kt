@@ -680,6 +680,8 @@ data class Session(
      */
     @SerialName("bypass_pending") val bypassPending: Boolean = false,
     @SerialName("assistant") val assistant: Boolean = false,
+    /** The hub says the session matches an Agent directory hide rule. Older hubs leave this out. */
+    @SerialName("hidden_by_directory") val hiddenByDirectory: Boolean = false,
     /** An assistant conversation put away (POST /api/v1/assistant/conversations/{id}/archive): kept, not listed. */
     @SerialName("archived") val archived: Boolean = false,
     /** User-defined labels; null on an older hub and where the hub omits an empty set. */
