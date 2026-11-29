@@ -2474,7 +2474,7 @@
   },
   {
     "name": "conversations_switch",
-    "description": "Switch Assistant chats to another launcher/model; preview first unless confirmed. Busy chats queue at turn end without interruption. Execution saves originals and returns a batch ID; `restore_batch_id` restores completed items; `batch_id` reads status.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "description": "Switch Assistant chats' runtime/channel/model (or launcher); preview unless confirmed. Busy chats switch at turn end. Returns a batch ID: `restore_batch_id` restores it, `batch_id` reads status.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
     "input_schema": {
       "type": "object",
       "properties": {
@@ -2488,6 +2488,12 @@
           "uniqueItems": true
         },
         "machine_id": {
+          "type": "string"
+        },
+        "runtime": {
+          "type": "string"
+        },
+        "channel": {
           "type": "string"
         },
         "launcher": {
