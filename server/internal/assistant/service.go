@@ -97,7 +97,6 @@ type Options struct {
 type Service struct {
 	toolVisibility   toolVisibilityBook
 	blockerReconcile todoBlockerReconciler
-	mergeTrain       mergeTrainCoordinator
 	// modules are the feature modules loaded (modules.go); nil, none.
 	modules *kernel.Kernel
 	// moduleSwitch is the same list as the provider seams read it (moduleswitch): recording's and Lark's layers.
@@ -329,9 +328,10 @@ type Service struct {
 	conversationWrites   sync.RWMutex
 
 	modelPicks modelPickBook // model_pick.go
-	// execChannels caches the managed channels for reads (execution_channels.go); lastGood is the conversations'
-	// last known good execution (execution_lastgood.go).
+	// execChannels caches the managed channels for reads (execution_channels.go); execPools caches materialized
+	// execution pools (execution_pools.go); lastGood is the conversations' last known good execution (execution_lastgood.go).
 	execChannels execChannelBook
+	execPools    execPoolBook
 	// lastGood: see execChannels.
 	lastGood lastGoodBook
 	// noBackground: there is no background supervisor whatever the setting says, so the main conversation gets its
@@ -528,8 +528,9 @@ func New(o Options) *Service {
 	s.logicalSwitchRoutes()
 	s.conversationSwitchRoutes()
 	s.modelPickRoutes()
-	s.lastGoodRoutes()  // execution_lastgood.go
-	s.executionRoutes() // execution_routes.go
+	s.lastGoodRoutes()      // execution_lastgood.go
+	s.executionRoutes()     // execution_routes.go
+	s.executionPoolRoutes() // execution_pools_routes.go
 	s.agentArchiveRoutes()
 	s.idleArchiveRoutes()
 	s.agentNamingRoutes()  // agent_naming_request.go
@@ -936,6 +937,22 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 		return beforeNodeWrite(method, err)
 	}
 	p := DeviceCall{Device: device, Method: nodeMethod(method, params), Params: raw}
+	if a, ok := ctx.Value(channelStartKey{}).(channelStartAttempt); ok && method == DeviceAssistantSend {
+		if device != a.machine {
+			return beforeNodeWrite(method, errors.New("the channel start's computer changed"))
+		}
+		if a.epoch != "" {
+			var payload assistantwire.ChannelStartPayload
+			if err := json.Unmarshal(raw, &payload); err != nil {
+				return beforeNodeWrite(method, err)
+			}
+			p.Method = assistantwire.DeviceChannelStart
+			p.Params, err = json.Marshal(assistantwire.ChannelStartRequest{Epoch: a.epoch, ID: a.id, Params: &payload})
+			if err != nil {
+				return beforeNodeWrite(method, err)
+			}
+		}
+	}
 	cctx, cancel, bounded := toolNodeContext(ctx, method) // a model's tool waits for a silent node only so long (tool_node_wait.go)
 	res, err := s.callDevice(cctx, p)
 	if bounded && err != nil && ctx.Err() == nil && errors.Is(context.Cause(cctx), errNodeSilent) {
@@ -1112,6 +1129,15 @@ func (s *Service) event(ctx context.Context, ev map[string]any) {
 		if s.conversationIDAvailable(ctx, id) != nil {
 			return // a deleted conversation's content goes to nobody
 		}
+	}
+	s.broadcastEvent(ctx, ev)
+}
+
+// conversationEvent sends the apps ev, an event with conversation's content, unless that conversation was deleted
+// (the typed form of event's check, #15397 P7).
+func (s *Service) conversationEvent(ctx context.Context, conversation string, ev any) {
+	if s.conversationIDAvailable(ctx, conversation) != nil {
+		return // a deleted conversation's content goes to nobody
 	}
 	s.broadcastEvent(ctx, ev)
 }

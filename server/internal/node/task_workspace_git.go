@@ -397,6 +397,25 @@ func (e *workspaceExecutor) materialize(ctx context.Context, r *taskworkspace.In
 		return "identity_mismatch"
 	}
 	e.journal.Identities[r.Path] = id
+	workspaceWorktreeAdded(r)
+	if code := e.verifyAddedWorktree(ctx, r); code != "" {
+		// Nobody has used this checkout yet. Leaving it behind would make every
+		// retry and every corrected plan for this to-do fail on it.
+		e.discardUnusedWorktree(ctx, r)
+		return code
+	}
+	r.State = "ready"
+	if err = e.save(); err != nil {
+		return "persistence_failed"
+	}
+	return e.inspect(ctx, r)
+}
+
+// workspaceWorktreeAdded runs between `git worktree add` and its verification;
+// tests use it to make the verification fail.
+var workspaceWorktreeAdded = func(*taskworkspace.Instance) {}
+
+func (e *workspaceExecutor) verifyAddedWorktree(ctx context.Context, r *taskworkspace.Instance) string {
 	if code := e.clearBareWorktreeConfig(ctx, r); code != "" {
 		return code
 	}
@@ -407,11 +426,44 @@ func (e *workspaceExecutor) materialize(ctx context.Context, r *taskworkspace.In
 	if err != nil || head != r.ResolvedCommit {
 		return "git_layout_mismatch"
 	}
-	r.State = "ready"
-	if err = e.save(); err != nil {
-		return "persistence_failed"
+	return ""
+}
+
+// discardUnusedWorktree removes a checkout this receipt created and nobody has
+// used: no commit on its task branch and nothing changed in it. It removes the
+// task branch only when Persona created it and it still points at the base
+// commit, and keeps both when anything is uncertain. A removed instance goes
+// back to source_ready, so a retry creates it again. It reports whether the
+// instance is gone.
+func (e *workspaceExecutor) discardUnusedWorktree(ctx context.Context, r *taskworkspace.Instance) bool {
+	if r.ResolvedCommit == "" || !e.sameGitDir(r) || !e.owned(r.Path) || workspaceNoLinks(r.Path) != nil {
+		return false
 	}
-	return e.inspect(ctx, r)
+	if head, err := workspaceReadGit(ctx, r.Path, "rev-parse", "--verify", "HEAD^{commit}"); err != nil || head != r.ResolvedCommit {
+		return false
+	}
+	if status, err := workspaceReadGit(ctx, r.Path, "status", "--porcelain", "--untracked-files=all"); err != nil || status != "" {
+		return false
+	}
+	ref := "refs/heads/" + r.TaskBranch
+	if tip, err := workspaceBranchTip(ctx, r.CommonDir, ref); err != nil || tip != "" && tip != r.ResolvedCommit {
+		return false
+	}
+	if _, err := e.git(ctx, r.CommonDir, "worktree", "remove", "--force", "--", r.Path); err != nil {
+		return false
+	}
+	if _, err := os.Lstat(r.Path); !errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	delete(e.journal.Identities, r.Path)
+	if canDeleteTaskBranch(r) {
+		// The expected old value makes this a no-op if the branch moved meanwhile.
+		_, _ = e.git(ctx, r.CommonDir, "update-ref", "--no-deref", "-d", ref, r.ResolvedCommit)
+	}
+	r.State = "source_ready"
+	r.CurrentHead, r.Dirty = "", false
+	_ = e.save()
+	return true
 }
 
 // When a local bare repository enables extensions.worktreeConfig while keeping
@@ -442,7 +494,8 @@ func (e *workspaceExecutor) clearBareWorktreeConfig(ctx context.Context, r *task
 	if !filepath.IsAbs(common) {
 		common = filepath.Join(r.Path, common)
 	}
-	if filepath.Clean(common) != r.CommonDir {
+	common = filepath.Clean(common)
+	if !workspaceSamePath(common, r.CommonDir) {
 		return "git_layout_mismatch"
 	}
 	dir, err := workspaceReadGit(ctx, r.Path, "rev-parse", "--git-dir")
@@ -453,13 +506,13 @@ func (e *workspaceExecutor) clearBareWorktreeConfig(ctx context.Context, r *task
 		dir = filepath.Join(r.Path, dir)
 	}
 	dir = filepath.Clean(dir)
-	rel, err := filepath.Rel(filepath.Join(r.CommonDir, "worktrees"), dir)
+	rel, err := filepath.Rel(filepath.Join(common, "worktrees"), dir)
 	if err != nil || rel == "." || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) ||
 		workspaceNoLinks(dir) != nil || workspaceNoLinks(filepath.Join(dir, "config.worktree")) != nil {
 		return "git_layout_mismatch"
 	}
 	registered, err := workspaceWorktreeList(ctx, r.CommonDir)
-	if err != nil || !slices.ContainsFunc(registered, func(field string) bool { return strings.TrimSpace(field) == "worktree "+r.Path }) {
+	if err != nil || !workspaceListed(registered, r.Path) {
 		return "git_layout_mismatch"
 	}
 	if _, err := e.git(ctx, r.Path, "config", "--worktree", "core.bare", "false"); err != nil {
@@ -483,7 +536,8 @@ func (e *workspaceExecutor) checkRegistration(ctx context.Context, r *taskworksp
 	if !filepath.IsAbs(common) {
 		common = filepath.Join(r.Path, common)
 	}
-	if filepath.Clean(common) != r.CommonDir {
+	common = filepath.Clean(common)
+	if !workspaceSamePath(common, r.CommonDir) {
 		return "git_layout_mismatch"
 	}
 	dir, err := workspaceReadGit(ctx, r.Path, "rev-parse", "--git-dir")
@@ -494,26 +548,19 @@ func (e *workspaceExecutor) checkRegistration(ctx context.Context, r *taskworksp
 		dir = filepath.Join(r.Path, dir)
 	}
 	dir = filepath.Clean(dir)
-	rel, err := filepath.Rel(filepath.Join(r.CommonDir, "worktrees"), dir)
+	rel, err := filepath.Rel(filepath.Join(common, "worktrees"), dir)
 	if err != nil || rel == "." || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) ||
 		workspaceNoLinks(dir) != nil || workspaceNoLinks(filepath.Join(dir, "config.worktree")) != nil {
 		return "git_layout_mismatch"
 	}
+	// Git reports the top level with the spelling the file system stores, which
+	// differs from the planned one on a case-insensitive volume.
 	top, err := workspaceReadGit(ctx, r.Path, "rev-parse", "--show-toplevel")
-	if err != nil || filepath.Clean(top) != r.Path {
+	if err != nil || !workspaceSamePath(filepath.Clean(top), r.Path) {
 		return "git_layout_mismatch"
 	}
 	registered, err := workspaceWorktreeList(ctx, r.CommonDir)
-	if err != nil {
-		return "git_layout_mismatch"
-	}
-	found := false
-	for _, field := range registered {
-		if strings.TrimSpace(field) == "worktree "+r.Path {
-			found = true
-		}
-	}
-	if !found {
+	if err != nil || !workspaceListed(registered, r.Path) {
 		return "git_layout_mismatch"
 	}
 	if r.Input.Local == nil {
@@ -549,6 +596,15 @@ func (e *workspaceExecutor) inspect(ctx context.Context, r *taskworkspace.Instan
 	r.Dirty = status != ""
 	r.Error = nil
 	return ""
+}
+
+// workspaceListed reports whether `git worktree list --porcelain` names path,
+// in any spelling that is the same directory.
+func workspaceListed(fields []string, path string) bool {
+	return slices.ContainsFunc(fields, func(field string) bool {
+		listed, ok := strings.CutPrefix(strings.TrimSpace(field), "worktree ")
+		return ok && workspaceSamePath(listed, path)
+	})
 }
 
 // A quiet lookup returns status 1 for a missing ref. A command failure must

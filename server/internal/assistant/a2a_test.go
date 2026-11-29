@@ -1301,3 +1301,30 @@ func TestA2ASubagentPersistenceAndVisibilityDecoupling(t *testing.T) {
 		t.Fatalf("A2A subagent could not report completion: %s", resultText(done))
 	}
 }
+
+func TestA2ATurnErrorItemFailsInsteadOfCompleting(t *testing.T) {
+	s, h, st, cfg, parent, child := a2aFixture(t)
+	ctx := t.Context()
+	tk, err := s.a2aStart(ctx, st, cfg, parent, child, "fail-task", "", "Run check.", true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tk = a2aProcessOne(t, s, st, cfg, tk.ID)
+	seq := tk.Events[len(tk.Events)-2].Seq
+	h.setItems(
+		proto.Item{ID: "u1", Role: "user", Kind: proto.KindText, ClientMsgID: a2aDeliveryID(tk.ID, seq), Text: "Run check."},
+		proto.Item{ID: "p1", Role: "assistant", Kind: proto.KindText, Text: "Checking now."},
+		proto.Item{ID: "e1", Role: "assistant", Kind: proto.KindText, IsError: true, Text: "API Error: unexpected status 503 Service Unavailable"},
+		proto.Item{ID: "d1", Role: "system", Kind: "turn_duration"},
+	)
+	setStatus(h.fakeHub, child.Machine, child.Session, proto.StatusDone)
+	tk = a2aProcessOne(t, s, st, cfg, tk.ID)
+	if tk.State != a2aFailed {
+		t.Fatalf("expected A2A task to fail on trailing IsError item, got state=%s events=%+v", tk.State, tk.Events)
+	}
+	for _, ev := range tk.Events {
+		if strings.Contains(ev.Text, "503 Service Unavailable") || strings.Contains(ev.Text, "Checking now.") {
+			t.Fatalf("unexpected reply leaked into A2A failure event: %+v", ev)
+		}
+	}
+}

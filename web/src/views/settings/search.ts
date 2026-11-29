@@ -158,6 +158,8 @@ const SHARED_INDEX: SearchGroup[] = [
   { tab: "models", group: path(t("settings-nav.tab_model_config"), t("settings-modelconfiguration.effort")), hint: words(t("settings-modelconfiguration.model_provider"), t("settings-modelconfiguration.model")), anchor: "settings-model-config" },
   { tab: "models", group: t("execution.runtimes_title"), anchor: "settings-runtimes" },
   { tab: "models", group: t("execution.channels_title"), hint: words(t("execution.channel_base_url"), t("execution.rollback")), anchor: "settings-execution-channels" },
+  { tab: "models", group: t("execution.pools_title"), hint: words(t("execution.pool_defaults_title"), t("execution.pool_slot_chat"), t("execution.pool_slot_background"), t("execution.pool_slot_agent")), anchor: "settings-execution-pools" },
+  { tab: "models", group: t("execution.zones_title"), anchor: "settings-execution-zones" },
   { tab: "models", group: t("settings-modelprofiles.title"), anchor: "model-profiles" },
   { tab: "agents", group: "Claude Code", anchor: "settings-claude" },
   { tab: "agents", group: "Codex", anchor: "settings-codex" },
@@ -262,7 +264,7 @@ export function searchSettings(query: string, integrationsV2 = false, hasInboxSo
   };
   const showSources = integrationsV2 && (hasInboxSources ?? getState().features.includes(INBOX_SOURCES_FEATURE));
   const indexed = integrationsV2 ? UNIFIED_INDEX.filter((g) => {
-    if (g.sub === "-sources") return showSources;
+    if (g.sub === "-sources" || g.sub?.startsWith("-sources:")) return showSources;
     if (g.tab === "persona" && g.anchor === "inbox-todo-forward") return !showSources;
     return true;
   }) : SEARCH_INDEX;

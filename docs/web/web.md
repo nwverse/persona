@@ -604,6 +604,7 @@ use it only on the intranet / VPN, and put an HTTPS reverse proxy in front befor
   Several Agents in the same herdr tab collapse into one row (#2320, `homeTaskGroups` in `lib/herdr-tree.ts`; since #5180 only peers, a tab whose first pane is a shell, as a lead's workers fold into the lead's row): placed under the most urgent state among them, titled with the lead's title (or the first pane's when there is no lead),
   with the latest line of the representative Agent below it (prefixed with the Agent name if it is not the lead). The row end has a status dot per Agent and "N agents" (only dots on narrow screens); clicking opens that tab on the representative pane.
   **Tasks in progress** (#6450, the web side of the Lark bot's `/tasks`, #5432) sits above **Working**: every open to-do, manual ones too, in the Tasks page's order and with its status read the same way (cards answered on the page count at once), each with its stage bar and PR link, a delivery held short of live and then who works on it (#10904): the computer, model and effort of its working Agent, else of the one that moved last ("MacBook · Opus 5.5 · XHigh"), named as that Agent's model pill names them (the model list's name once the pill has read it, else the short form of the id; no effort reported, none said), and "+N" for its other Agents, kept when the line is cut short; until a row of its Agents is read it says how many there are, as before. A concern keeps the same neutral **Concern** tag as its To-dos row beside that status (#3582); six at most, then **See all ›** to the Tasks page; no section without open to-dos.
+  A parent card's subtask count is completed direct children out of all its direct children (#18258). While subtask work continues, **Subtasks working** takes the place of a plain Follow-up or Not started status and ranks as Working. When the last child completes, the parent's own status returns alongside the final count. The card reads the hub's child summary or rolled-up view and uses the loaded child to-dos for older hubs that send neither.
   Each **Unread** row has **Continue** (#6449, the web side of the Lark bot's "reply to the done card", #5438): it opens one line under the row and sends it to that Agent through the chat's outbox (`queueToSession`), so the chat shows the same message. The Agent is the one the row named when the line opened (in a tab of several, the placeholder names it). Sent, the row says so and moves to **Working** with the hub's next push; not sent, the line keeps the text and shows the outbox's reason, and sending it again is the outbox's Retry of that message (a changed line replaces it). Not offered on read-only sessions; an input method's Enter is not a send; Escape closes it and focus returns to the button.
   The representative is the one ranked first, by this group's ordering, among the Agents in that state: for working, the longest-running (timer and sorting follow it); for needs you / done not seen, the newest (time, preview and sorting follow it); ties go to the earlier pane.
   An Agent that already has an interaction card is counted in the cards above and no longer decides which group its tab goes into; when only cards are left, it does not say there is nothing that needs you.
@@ -718,6 +719,7 @@ use it only on the intranet / VPN, and put an HTTPS reverse proxy in front befor
   - **Comments** (#2437, Moshi's "Comment", `lib/comments.ts`, `views/chat/CommentCard.tsx`, `CommentMarks.tsx`, `views/session/files/LineComment.tsx`): comments are not a second quoting system but another kind of entry in the quote bar's list (above), with the same `lib/drafts.ts` storage (`quote:<draft key>`, one per input, surviving reload; single objects saved by older versions are still read) and the same send path. There is still at most one quote (quoting again replaces it), but there can be many comments, numbered in the order added.
     The entire quote/comment list is capped at one quarter of the dynamic viewport height and scrolls internally (#4549), so stacked or long notes leave the conversation visible. Cards keep their full content; opening or adding a comment reveals its note inside that list without moving the conversation. Short quotes retain their natural height. Browser regression: `node web/e2e/composer-quote-overflow.mjs <web origin> <artifact directory> [before|after]` uses invented conversations and intercepts all hub HTTP and WebSocket traffic, including when checking deployed assets.
     - **Selecting text in the chat**: select text in the chat (within one message, across paragraphs is fine) and a small "Comment  C" strip appears below the selection. Click it, or press C (when focus is not in the input), to add a comment card above the input: number, the two selected lines, and a comment box (Enter saves, Shift+Enter adds a line, Esc cancels; Esc on a new card removes it, on an existing card restores the old text; limit 4000 characters, with a counter shown past 3200). While the card exists, those words in the chat are marked with a light blue background and a numbered dot at the end (clicking the dot returns to that card's comment box). The position is recorded as "message id + text offset + the preceding 16 characters" (`lib/comment-marks.ts`), re-measured after the chat re-renders, streams or expands / folds, and follows the content when scrolling (marks are drawn inside the scroll area's own content); if the text changes it searches nearby by the preceding text, and if not found it is not marked. Marks disappear when the card is removed or sent. Clicking the card header returns to those words (scrolls there and flashes).
+    - **Commenting on a reply image** (#5785): open an image in an Assistant or Agent reply and choose **Comment on image**. Save adds the note to the conversation’s comments in the order it was written. The draft keeps the source reply and the image’s original path or URL, even after paging or zooming. Edit or remove it from the comments list. Send delivers the remaining notes together.
     - **Selecting text in the file viewer** (#11039): select text in rendered Markdown, code, or HTML in **Source** to open the floating comment bar (press C to focus it; Enter or ✓ saves, Esc cancels). The rendered HTML frame keeps an opaque origin and offers no comment action. For paged source, choose **Load more** before selecting text on the next page. Saved comments carry the selection and file path, plus the line range for source selections, in the composer's comments chip. On narrow screens saving a comment closes the file panel to return to the composer. Comments from files and chat share the numbering and can be sent together.
     - **Lines in files and Git diffs**: in the line-number gutter of the file viewer (code, source mode) and Git diffs (unstaged / staged / a file in a commit), the number turns into + when the pointer is on a line; click to select one line, hold and drag on line numbers or Shift-click to select several (tap to select one line on touch screens). A comment box appears below the code (titled `path:line · diff name`; Ctrl/⌘+Enter or **Add** puts it above the input, Esc cancels). Lines that already have comments show the card's number instead of the line number. Diff line numbers are the new file's; if only deleted lines are selected they are the old file's and `Side: old` is written. Which input the comment goes to: session panels (files, Git) go to that session's input; a file panel opened from a path in the chat has no session and goes to the most recently used input; read-only sources have no input, so the gutter shows no +. When adding a comment in the **Terminal** view, the hint strip includes **Show chat**.
     - **Sending**: code sent with a message is at most 60 lines (the rest is counted in `Truncated`); the format is in `docs/protocol/protocol.md` ("Quote and comment blocks at the start of messages"). In the user bubble, each comment is a card (number, location or original text, the first three lines of code, the comment); file / diff cards can be clicked to go back to the file or diff. Clicking a card goes back to the spot: files open at those lines (highlighted), diffs open at that line (the hint **That change is no longer in the diff** means the file is no longer among the changes).
@@ -2465,6 +2467,12 @@ Settings and keeps them scoped to the named assistant and hub credential. A fail
 assistant while readable sections remain usable. Older hubs or assistants that lack the announcement use the legacy
 catalog, and existing settings endpoints still handle edits.
 
+Resources opened from Settings use their owning assistant for reads, writes and links derived from the detail. A
+hub with a roster receives the assistant header even for its default assistant. A declarative workbench can ask to open
+its own settings and propose field values. The host builds the settings address from the workbench's binding and keeps
+the proposal as an unsaved draft. The same binding names the assistant in Admin links. Ordinary reads share a pending
+request for the same resource. A refresh after a write or a sign-in change starts a new read and moves pending readers to it.
+
 Built-in services, standalone channels and connectors, installed or built-in extensions, and standalone push or
 subscription sources all compose through one capability-section detail shell (`web/src/views/settings/integrations/DetailShell.tsx`),
 mounted stably by `(manager, kind, id)` across the 740 px split breakpoint so drafts and open disclosures stay intact.
@@ -2474,6 +2482,11 @@ after **Inbox & sync** to match extensions. Single-pane standalone source detail
 entry when Inbox Sources is available while preserving single-source scope. Settings host navigation metadata for the
 Integrations entry (`web/src/views/settings/integrations-registration.ts`) keeps its label, search keywords, visibility,
 route resolution, legacy 4-tab compatibility mapping, and lazy boundary self-contained for future registry adoption.
+
+Mail's projection includes external-source rules even when an account needs attention. A registered Lark Gateway
+supplies its own status and accepts the old connector address. The Mac Messages adapter can appear under its built-in
+extension, where **Hand to Persona** and deletion use the same controls as the Messages connector. An independent
+channel contribution can be paused and resumed in **Chat & delivery** while its extension and connector stay enabled.
 
 Channel and extension editors keep their configuration in tab memory under the bound hub credential, assistant, resource
 kind, and ID (#17762). The split breakpoint and legacy Extensions entry read the same drafts. Saves run in order for a
@@ -3260,6 +3273,48 @@ runtime, channel, model, effort). A hub without the routes (404) keeps the launc
   only what was typed. Writes carry the catalog's revision; a 409 says another change came first and reads the catalog
   again. Delete asks once. **History** lists the last 10 points with **Roll back** each and **Undo last change**. The
   card says a save never stops a running session (new sessions and each running one's next turn use it).
+- **Settings › Models is four pages** (`views/settings/ModelsSettings.tsx`, `views/settings/models-pages.ts`, #18378), one
+  per layer of execution, chosen with one segmented control under the tab's title, each with a line saying what it is for:
+  **Pools** (the defaults, then the pools), **Connections** (model providers, channels), **Computers** (engines, computer
+  groups) and **By use** (model profiles, model configuration). A page is drawn, and read from the hub, when it is
+  first opened; it is then kept, hidden, while the tab is open, so a pool or a group being edited and the provider
+  wizard are as they were left when the person comes back, as on the one long page. Another assistant's pages start over.
+  - Which pages a hub has: Pools once it announces `execution_pools` (and its manager answers the pools route), Computers
+    once it has the execution catalog. Until a hub says it has pools the tab opens on Connections, the provider list first,
+    as before the pages; with pools it opens on Pools. With one page there is no control.
+  - Address: `/settings?tab=models&view=<pools|connections|computers|uses>`; the plain tab opens the hub's first page.
+    Every link from before the pages opens the page that holds what it names: a section's fragment (`#settings-providers`,
+    `#settings-execution-channels`, `#settings-runtimes`, `#settings-model-config`, and the new
+    `#settings-execution-pools`, `#settings-execution-zones`), an open use (`?purpose=<id>`), a provider to add or open
+    (`?add=1`, `?launcher=<name>`; once its dialog closes the address is left at `view=connections`), and a provider
+    import link, which `lib/import-link.ts` now leaves at `view=connections`, without any `purpose`. A fragment wins
+    over a page named beside it; an open use wins over both. A use that closes
+    stays on By use. A Settings search result under Models opens its page first (`modelsPageOfAnchor`; the test
+    checks every Models entry of the index has one). Each page keeps its own scroll position. A link from elsewhere
+    in the app names the section it means, never the plain tab, whose first page differs by hub: `lib/readiness.ts`
+    keeps `PROVIDERS_PATH` and `MODEL_CONFIG_PATH` for "edit a provider" and "the main chat's model".
+  - The tab has no chapters (`SettingsChapter`), so the in-page outline never shows on it: the page control is its
+    outline, and a kept page's chapters would list what is not on screen.
+- **Settings › Models › Pools** (`views/settings/ExecutionPoolsCard.tsx`, anchor `#settings-execution-pools`,
+  chapter `execution-pools`; [execution-pools.md](../assistant/execution-pools.md)): two groups. **Defaults**: the three
+  default slots as rows, each with a line saying what it decides and its select; a select sends only its own slot.
+  **Execution pools**: the pools with their ordered routes (a local sign-in or a gateway), computers and concurrency
+  cap, **Test routing** and the last 10 rollback points. Saving a pool keeps every field of a
+  route the editor does not show (its launcher, effort, speed and permission mode); changing a route's mode, runtime or
+  channel drops its launcher, which the hub names again on save, and clicking the mode a route already has changes
+  nothing. A new pool gets an ID nothing uses (`-2`, `-3` after a name already taken; never `slots`, `rollback` or
+  `resolve`), and a typed ID that exists is refused before anything is sent. Writes carry the loaded revision. With no
+  pool at all, the empty state offers **Add a model provider**, which opens Connections.
+- **Settings › Models › Computers › Computer groups** (`views/settings/TopologyZonesCard.tsx`, anchor
+  `#settings-execution-zones`): the topology zones, out of the pools card and always open. A group lists its computers
+  by name; a new one gets an ID nothing uses. A save replaces the whole document, so it carries the loaded revision and
+  the project routes unchanged, and nothing can be added or deleted until the topology has loaded. Not drawn on a hub
+  that answers 404.
+- **New Agent's execution pool** (`views/NewAgent.tsx`, `lib/new-agent-delivery.ts`): shown when the hub lists
+  computers' pools; **Manual computer & model** stays the default. A start with a pool sends `pool` and the chosen
+  computer as `sticky_machine`; once the form names a folder, workspace or project on that computer it also sends
+  `allowed_machines` with only that computer, so the pool chooses what runs there and never another computer where
+  the folder may not exist.
 - **Read-only aliases in Providers**: a launcher that is a channel's alias carries a "Channel gw · read only" mark; its details hide
   Edit and Delete and point to the channel (**Edit in Channels** opens its editor). A refusal from the hub (400,
   `err_alias_read_only`) comes with the same action.
@@ -3685,7 +3740,7 @@ The defaults add nothing to the page (no attribute, no stylesheet), so the defau
   - Explicit choices precede the theme's fallback stack. Default restores it for that family. Terminals read the code stack when opened and preserve their separate font size and CJK width correction. A retained Full UI feed also reads the stack when another terminal surface attaches.
 - **Recent chats in the sidebar** (`persona.sidebar-recent`, #5146): 5 / 10 / 15 / 25, default 5 (#6228), how many of the latest chats the sidebar's Persona chats › 最近 lists before **Show N more**. iOS and Android list 5 and have no such setting yet. The fold of the 最近 group itself is `fold:recent-chats` (#6228).
 - **Sidebar icons** (`persona.sidebar-icons`, #10822): Monochrome (stores nothing, the default) or Colored (`colored`), a color for each page's icon in the sidebar ("The sidebar's pages", **Icon colors**). Other tabs follow through the `storage` event.
-- **Window style** (`persona.surface-style`, #16607, #16776, #17012, #17112): Default (stores nothing, preserving crisp opaque surfaces) or **Frosted Glass** (`liquid-glass`), an opt-in translucent frosted surface style under Settings › Advanced › Appearance that clears opaque root backgrounds on macOS desktop (`setSurfaceStyle` + `data-desktop-glass`), syncs `persona.theme` via `setThemeSource` so native vibrancy matches light/dark mode, disables document-wide CSS `backdrop-filter` utilities across `<main>`, the split panel `<aside>`, and overlays when `data-desktop-glass` is active, maps the **Glass translucency** slider (`persona.glass-translucency`, `0%–100%`, `step 5%`, default `75%`) 1:1 to sidebar/bezel translucency (`0%` fully opaque to `100%` pure vibrancy) over a subtly translucent flat inset `<main>` workspace aligned with Default's flat card, button, and border tokens (with flat alpha-modulated controls scoped to the frosted sidebar and macOS control bay), and respects `prefers-reduced-transparency`. Other tabs follow through the `storage` event.
+- **Window style** (`persona.surface-style`, #16607, #16776, #17012, #17112, #18377): Default (stores nothing, preserving crisp opaque surfaces, while elevating sidebar `--ink-2` locally for clearer navigation hierarchy) or **Frosted Glass** (`liquid-glass`), an opt-in translucent frosted surface style under Settings › Advanced › Appearance that clears opaque root backgrounds on macOS desktop (`setSurfaceStyle` + `data-desktop-glass`), syncs `persona.theme` via `setThemeSource` so native vibrancy matches light/dark mode, disables document-wide CSS `backdrop-filter` utilities across `<main>`, the split panel `<aside>`, and overlays when `data-desktop-glass` is active, maps the **Glass translucency** slider (`persona.glass-translucency`, `0%–100%`, `step 5%`, default `75%`) smoothly from `0%` fully opaque to `100%` smoked vibrancy (keeping a `38%` `--canvas` contrast backing floor) over a subtly translucent flat inset `<main>` workspace aligned with Default's flat card, button, and border tokens, uses pure-alpha sidebar inks (`--ink`/`--ink-2`/`--ink-3`) and balanced monochrome navigation/bay icons over flat alpha-modulated controls (no bevels), and restores solid tokens under `prefers-reduced-transparency`. Other tabs follow through the `storage` event.
 - **Launcher quota in the sidebar** (`persona.sidebar-usage`, #13493): on by default (stores nothing); off (`0`) stops the sidebar mounting its usage card (`lib/sidebar-usage.ts`, `views/UsageBars.tsx`). Settings › General › Appearance. Other tabs follow through the `storage` event.
 
 ## New versions
@@ -3909,8 +3964,8 @@ herdr tab name. Sessions without a named herdr tab use their session title.
 
 ### Named herdr sessions in Settings › Agents (#14898)
 
-**Named herdr sessions** (`web/src/views/settings/HerdrSessions.tsx`), directly
-below **Agent folders** in Settings › Agents, lets the user pick a computer,
+**Show or hide named sessions** (`web/src/views/settings/HerdrSessions.tsx`) opens a collapsed group
+below **Agent folders** in Settings › Agents. The user can pick a computer,
 view detected named herdr sessions (`GET /api/v1/machines/{mid}/herdr/sessions`),
 block or unblock individual sessions, or type a session name to block
 (`PUT /api/v1/machines/{mid}/herdr/sessions/blocked`). Empty by default; works

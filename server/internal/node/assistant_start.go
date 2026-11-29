@@ -574,7 +574,7 @@ func (n *Node) spawnClaudeWith(id, cwd, launcher string, resume, spare bool, rou
 	go watchAssistantStderr(n.logger, p, stderr)
 	go n.readAssistant(p, stdout)
 	go func() {
-		_ = cmd.Wait()
+		waitErr := cmd.Wait()
 		if cacheProxy != nil {
 			cacheProxy.CloseListener()
 		}
@@ -612,6 +612,7 @@ func (n *Node) spawnClaudeWith(id, cwd, launcher string, resume, spare bool, rou
 			n.finishAssistantRecoveryOnExit(p, recovery)
 			return
 		}
+		n.recordAssistantExitError(id, p, waitErr)
 		n.emitDelta(id, "")
 		n.notifySessions()
 	}()

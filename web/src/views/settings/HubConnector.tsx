@@ -39,6 +39,52 @@ import { ConnectorExternalSourceSettings } from "../../features/external-sources
 const DOT: Record<ConnectorTone, string> = { green: "bg-green", orange: "bg-orange", red: "bg-red", idle: "bg-line-strong" };
 const fieldClass = "h-8 w-full rounded-control bg-field px-2.5 text-[12.5px] text-ink shadow-inset-field outline-none placeholder:text-ink-3 focus:shadow-[inset_0_0_0_1px_var(--accent)] disabled:opacity-60";
 
+/** Optional host context from an owning extension view, used as fallback when an older hub omits `config_source` / `auth_mode`. */
+export interface ConnectorPresentationContext {
+  authManagedByHost?: boolean;
+  hostHasAuth?: boolean;
+  hostExtensionSource?: string;
+  hostReadOnly?: boolean;
+}
+
+function normalizePresentationContext(ctx?: boolean | ConnectorPresentationContext): ConnectorPresentationContext {
+  if (typeof ctx === "boolean") return { authManagedByHost: ctx };
+  return ctx ?? {};
+}
+
+/** Whether `c` has an account/sign-in authentication model (versus running accountless). */
+export function connectorHasAccountAuth(c: HubConnector, ctx?: boolean | ConnectorPresentationContext): boolean {
+  const host = normalizePresentationContext(ctx);
+  if (c.account?.trim()) return true;
+  if (signsInHere(c)) return true;
+  if (host.authManagedByHost || host.hostHasAuth) return true;
+  if (c.status === "not_signed_in") return true;
+  if (c.auth_mode === "account") return true;
+  if (c.auth_mode === "none") return false;
+  return false;
+}
+
+/** Row label for `c.via`: "Signed in via" in an account/sign-in context, else a neutral connection label. */
+export function connectorViaLabel(c: HubConnector, ctx?: boolean | ConnectorPresentationContext): string {
+  return connectorHasAccountAuth(c, ctx)
+    ? t("settings-hubconnector.signed_in_via")
+    : t("settings-hubconnector.connection_via");
+}
+
+/** Whether to show the hub-side `manager.json` sign-in hint (`settings-hubconnector.hub_side_note`). */
+export function showConnectorHubSideNote(c: HubConnector, ctx?: boolean | ConnectorPresentationContext): boolean {
+  const host = normalizePresentationContext(ctx);
+  if (host.authManagedByHost || c.id === "imessage" || signsInHere(c) || undescribed(c)) {
+    return false;
+  }
+  if (c.config_source) {
+    if (c.config_source !== "hub_config") return false;
+  } else if ((host.hostExtensionSource === "installed" || host.hostExtensionSource === "builtin") && !host.hostReadOnly) {
+    return false;
+  }
+  return connectorHasAccountAuth(c, host);
+}
+
 function Mark({ id, size }: { id: string; size: number }) {
   const brand = connectorBrand(id);
   if (brand) {
@@ -222,7 +268,7 @@ function ConnectorResource({ id, manager, onBack, onChannel, client }: Connector
           </div>
           {loading && <Spinner />}
         </div>
-        {c?.via && <InfoRow k={t("settings-hubconnector.signed_in_via")} v={c.via} />}
+        {c?.via && <InfoRow k={connectorViaLabel(c)} v={c.via} />}
         {c?.last_sync && <InfoRow k={t("settings-hubconnector.last_sync")} v={ago(c.last_sync)} />}
         {err && <p className={cx("border-t border-line px-4 py-2.5 text-[12px] break-words select-text", rateLimited ? "text-ink-2" : "text-red")}>{err}</p>}
       </section>
@@ -230,13 +276,13 @@ function ConnectorResource({ id, manager, onBack, onChannel, client }: Connector
       {/* source subscriptions (#2041) are the default manager's */}
       {c && !manager && <SubscriptionsEntry pick={(l) => l.connector === id} scope={{ c: id }} />}
       {c && <ConnectorExternalSourceSettings ids={[id]} manager={manager} />}
-      {c && id !== "imessage" && !signsInHere(c) && !undescribed(c) && (
+      {c && showConnectorHubSideNote(c) && (
         <p className="-mt-4 mb-6 px-1 text-[11.5px] leading-relaxed text-ink-3">{t("settings-hubconnector.hub_side_note")}</p>
       )}
       {c && id === "imessage" && <IMessageSections client={client} />}
 
       {c && id === "github" && signsInHere(c) && <GitHubSections c={c} client={client} reload={reload} />}
-      {c && id !== "github" && (signsInHere(c) || undescribed(c)) && <SignInSections c={c} client={client} reload={reload} />}
+      {c && id !== "github" && id !== "imessage" && (signsInHere(c) || undescribed(c)) && <SignInSections c={c} client={client} reload={reload} />}
 
       {c && c.status !== "ok" && !!c.guide?.length && (
         <Group title={t("settings-hubconnector.fix_title")}>
@@ -462,21 +508,43 @@ export function IMessageSections({ client, hideDelete = false, hideReadOnlyNote 
   hideDelete?: boolean;
   hideReadOnlyNote?: boolean;
 } = {}) {
+  const settings = useIMessageSettings(client);
+  return <IMessageGroups {...settings} hideDelete={hideDelete} hideReadOnlyNote={hideReadOnlyNote} />;
+}
+
+/** Both Settings hosts use the same status, deletion precondition, and Messages-specific operations. */
+export function useIMessageSettings(client?: ScopedAssistantClient, enabled = true, onChanged?: () => void) {
   const [st, setSt] = useState<IMessageStatus | null>(null);
   const [busy, setBusy] = useState<"" | "ai" | "delete">("");
   const [confirm, setConfirm] = useState(false);
   const [deleted, setDeleted] = useState("");
   const [error, setError] = useState("");
+  const reads = useRef(0);
+  const load = useCallback((fresh = false) => {
+    if (!enabled) return;
+    const read = ++reads.current;
+    void imessageStatus(client, fresh).then(
+      (next) => { if (read === reads.current) setSt(next); },
+      () => { if (read === reads.current) setSt(null); },
+    );
+  }, [client, enabled]);
   useEffect(() => {
-    imessageStatus(client).then(setSt, () => setSt(null));
-  }, [client]);
+    load();
+    return () => { reads.current++; };
+  }, [load]);
+
+  const ai = enabled ? st?.ai : undefined;
+  const canDelete = ai === false && !busy;
 
   const setAI = async (on: boolean) => {
+    if (ai === undefined || busy) return;
+    reads.current++;
     setBusy("ai");
     try {
       setSt(await setIMessageAI(on, client));
       setDeleted("");
       setError("");
+      onChanged?.();
     } catch (e) {
       setError(t("settings-hubconnector.imessage_ai_failed", { error: errorText(e) }));
     } finally {
@@ -484,11 +552,13 @@ export function IMessageSections({ client, hideDelete = false, hideReadOnlyNote 
     }
   };
   const remove = async () => {
+    if (!canDelete) return;
     setBusy("delete");
     try {
       setDeleted(deletedLine(await deleteIMessageData(client)));
       setError("");
       setConfirm(false);
+      onChanged?.();
     } catch (e) {
       setError(t("settings-hubconnector.imessage_delete_failed", { error: errorText(e) }));
       setConfirm(false);
@@ -497,21 +567,12 @@ export function IMessageSections({ client, hideDelete = false, hideReadOnlyNote 
     }
   };
 
-  return (
-    <IMessageGroups
-      ai={st?.ai}
-      busy={busy}
-      deleted={deleted}
-      error={error}
-      confirm={confirm}
-      hideDelete={hideDelete}
-      hideReadOnlyNote={hideReadOnlyNote}
-      onAI={(on) => void setAI(on)}
-      onDelete={() => setConfirm(true)}
-      onCancel={() => setConfirm(false)}
-      onConfirm={() => void remove()}
-    />
-  );
+  return { ai, busy, deleted, error, confirm, canDelete, load,
+    onAI: (on: boolean) => void setAI(on),
+    onDelete: () => { if (canDelete) setConfirm(true); },
+    onCancel: () => { if (busy !== "delete") setConfirm(false); },
+    onConfirm: () => void remove(),
+  };
 }
 
 /** The groups as drawn, apart from loading them (for the tests). */
@@ -549,6 +610,7 @@ export function IMessageGroups({ ai, busy, deleted, error, confirm, hideDelete =
               >
                 {t("settings-hubconnector.imessage_delete")}
               </button>
+              {ai && <p className="mt-1 text-submeta text-ink-3">{t("settings-hubconnector.imessage_delete_blocked")}</p>}
             </div>
           )}
           {deleted && <p className="px-4 py-2.5 text-[12px] text-ink-2">{deleted}</p>}

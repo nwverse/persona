@@ -155,8 +155,13 @@ type Meta struct {
 	// ContextCompacted: a compaction came after the latest reply, so the context is not known (ContextTokens 0) until
 	// the next one; the size before it no longer stands (#9207).
 	ContextCompacted bool
-	restartContext   contextRestart
-	restartCodex     tokenuse.CodexTotal
+	// ContextAt is when the Claude reply that set ContextTokens was written: its request last read or wrote the prompt
+	// cache, whose lifetime runs from then (#18249). CacheTTL is that lifetime as the latest main-thread reply that wrote
+	// to the cache reports it (cacheTTLOf); "" while no reply read wrote to it.
+	ContextAt      time.Time
+	CacheTTL       proto.PromptCacheTTL
+	restartContext contextRestart
+	restartCodex   tokenuse.CodexTotal
 	// ContextWindow is the model's context window when the transcript says it (a Codex rollout's token_count carries
 	// model_context_window); 0 for Claude Code, whose transcripts do not (node/contextwindow.go knows by model id).
 	ContextWindow int
@@ -609,6 +614,22 @@ func (m *Meta) endTurn(seq int, at time.Time) {
 	}
 }
 
+// cacheTTLOf is the prompt cache lifetime a Claude reply's usage reports for what its request wrote to the cache: an
+// hour when any of it was written for an hour, else five minutes (cache_creation splits the writes by lifetime), and
+// unreported when the usage has no split (some gateways). "" for a request that wrote nothing: it only read the cache,
+// which keeps the lifetime it had.
+func cacheTTLOf(u *tokenuse.ClaudeUsage) proto.PromptCacheTTL {
+	switch {
+	case u.CacheCreationInputTokens <= 0:
+		return ""
+	case u.CacheCreation == nil:
+		return proto.PromptCacheTTLUnreported
+	case u.CacheCreation.Ephemeral1h > 0:
+		return proto.PromptCacheTTLOneHour
+	}
+	return proto.PromptCacheTTLFiveMinutes
+}
+
 // lineJSON is encoding/json's way of decoding without its check of the whole input before it decodes (its legacy
 // error semantics): the decoder checks each byte as it reads it anyway, so input that is not JSON fails all the same,
 // read once instead of twice. A transcript line is mostly its message, and a message's content was read up to four
@@ -674,7 +695,7 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 		// A gateway's sum of a whole turn is not a context, nor the zeros it reports on the turn's other replies
 		// (usage.go): the last real one stands.
 		if tokens := int(u.InputTokens + u.CacheReadInputTokens + u.CacheCreationInputTokens); tokens > 0 && PlausibleContext(tokens, 0) {
-			meta.ContextTokens, meta.ContextCompacted = tokens, false
+			meta.ContextTokens, meta.ContextCompacted, meta.ContextAt = tokens, false, e.Timestamp
 			if e.ContextBreakdown != nil {
 				meta.ContextStats.SetNative(e.ContextBreakdown)
 			} else {
@@ -682,6 +703,9 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 			}
 		} else if e.ContextBreakdown != nil {
 			meta.ContextStats.SetNative(e.ContextBreakdown)
+		}
+		if ttl := cacheTTLOf(u); ttl != "" {
+			meta.CacheTTL = ttl
 		}
 		meta.observeOutput(e.Message.ID, int(u.OutputTokens))
 	}
