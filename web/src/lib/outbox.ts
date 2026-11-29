@@ -173,11 +173,18 @@ function dialogOpenText(dialog: unknown): string {
   return title ? t("lib-outbox.dialog_open_named", { dialog: title }) : t("lib-outbox.dialog_open");
 }
 
+/** A message refused (409, nothing delivered) because its conversation is moving to another launcher right now (the
+ *  manager's `reason: "switching"`, logical_calls.go logicalSwitchingRefusal): it stays a failed bubble with Retry, and
+ *  says so, never a bare "busy". */
+export const conversationSwitching = (e: unknown): boolean =>
+  e instanceof ApiError && e.status === 409 && e.body.reason === "switching" && e.body.delivered === "none";
+
 /** Why it didn't go, in words. */
 export function failureText(e: unknown): string {
   if (e instanceof ApiError && e.code === "input_draft") return t("lib-outbox.input_draft");
   if (e instanceof ApiError && e.code === "dialog_open") return dialogOpenText(e.body.dialog);
   if (e instanceof ApiError && e.body.delivered === "unknown") return inDoubtReason(e.code, e.body.relay_reason) ?? t("lib-outbox.delivery_unknown");
+  if (conversationSwitching(e)) return t("lib-outbox.conversation_switching");
   return errorText(e);
 }
 

@@ -128,6 +128,9 @@ private fun AssistantSettingsDetails(
     LaunchedEffect(part == SettingsPart.Skills) {
         if (part == SettingsPart.Skills) controller.loadSkills()
     }
+    LaunchedEffect(part == SettingsPart.Memory) {
+        if (part == SettingsPart.Memory) controller.loadMemory()
+    }
     // Captures of a memory file and of the move warning wait for the data they show.
     LaunchedEffect(state.memory.entries, state.places.entries, state.config, machines) {
         if (preview in setOf("memory-file", "memory-edit", "memory-delete") && memoryName == null) state.memory.entries?.firstOrNull()?.let {
@@ -207,7 +210,7 @@ private fun AssistantSettingsDetails(
             onRefresh = { scope.launch { controller.loadMemory() } },
             onOpen = { memoryName = it; part = SettingsPart.MemoryFile })
         SettingsPart.MemoryFile -> MemoryFilePart(shown, memoryName, preview, onBack = { part = SettingsPart.Memory },
-            onSave = { name, content -> controller.saveMemory(name, content) },
+            onSave = controller::saveMemory,
             onDelete = { name -> if (controller.deleteMemory(name)) part = SettingsPart.Memory })
         SettingsPart.Places -> PlacesPart(
             if (preview == "places-empty") shown.copy(places = PlacesState(entries = emptyList())) else shown,
@@ -672,7 +675,7 @@ private fun MemoryPart(
     val entries = memory.entries.orEmpty()
     JListPage(title = stringResource(R.string.assistant_settings_memory), onBack = onBack, refreshing = memory.loading && memory.entries != null, onRefresh = onRefresh) {
         item("intro") {
-            Caption(stringResource(R.string.assistant_settings_memory_intro, machineName))
+            Caption(stringResource(R.string.assistant_settings_memory_intro))
         }
         if (memory.failed) item("failed") {
             JNotice(if (machine != null && !machine.online) stringResource(R.string.assistant_settings_memory_offline, machineName)
@@ -687,19 +690,11 @@ private fun MemoryPart(
         itemsIndexed(entries, key = { _, entry -> entry.file.name }) { index, entry ->
             JGroupItem(GroupPosition.of(index, entries.size)) {
                 JRow(entry.title, subtitle = entry.description ?: entry.body.lineSequence().firstOrNull { it.isNotBlank() }?.trim(),
-                    leadingIcon = PhIcons.Brain, trailing = entry.typeLabel(LocalResources.current)?.let { label -> @Composable { JTag(label) } },
+                    leadingIcon = PhIcons.Brain, trailing = { JTag(entry.typeLabel(LocalResources.current)) },
                     chevron = true, onClick = { onOpen(entry.file.name) })
             }
         }
-        memory.index?.takeIf { entries.isNotEmpty() }?.let { index ->
-            item("index") { JSectionHeader(stringResource(R.string.assistant_settings_memory_index)) }
-            item("index-row") {
-                JGroupItem(GroupPosition.Single) {
-                    JRow(index.name, subtitle = stringResource(R.string.assistant_settings_memory_index_subtitle), leadingIcon = PhIcons.ListChecks,
-                        onClick = { onOpen(index.name) })
-                }
-            }
-        }
+
     }
 }
 
