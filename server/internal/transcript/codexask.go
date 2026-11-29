@@ -41,8 +41,17 @@ type CodexAskQuestion struct {
 
 // CodexAsks follows the open question calls of one rollout, a line at a time.
 type CodexAsks struct {
-	open []CodexAsk
+	open          []CodexAsk
+	expectedReply string
+	replySeen     bool
 }
+
+// ExpectReply observes one matching envelope from subsequent rollout lines.
+func (a *CodexAsks) ExpectReply(message string) {
+	a.expectedReply, a.replySeen = message, false
+}
+
+func (a *CodexAsks) ReplySeen() bool { return a.replySeen }
 
 // Open lists the calls still waiting on an answer, oldest first.
 func (a *CodexAsks) Open() []CodexAsk {
@@ -200,7 +209,11 @@ func (a *CodexAsks) reply(text string) {
 		return
 	}
 	for _, b := range blocks {
-		for _, r := range codexReplies(b[1]) {
+		replies := codexReplies(b[1])
+		if a.expectedReply != "" && CodexReplyMessage(replies) == a.expectedReply {
+			a.replySeen = true
+		}
+		for _, r := range replies {
 			call, index := ParseQuestionItemID(r.QuestionItemID)
 			for i := range a.open {
 				o := &a.open[i]

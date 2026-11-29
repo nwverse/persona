@@ -58,6 +58,8 @@ type pending struct {
 	answeredWith               map[string]string
 	// codex: a card a node listed for a Codex TUI; it lasts as long as the node lists it.
 	codex bool
+	// answerDelivery is guarded by fleet.mu and projected onto copies of ix.
+	answerDelivery string
 	// claimed: an answer was taken for this hook-waited card (resolve). It stays in the map until await or
 	// finishInteraction ends it, but a second answer finds it no longer pending.
 	claimed bool
@@ -1401,6 +1403,25 @@ func (s *Service) resolveActiveAnswer(ctx context.Context, id string, r proto.Re
 		}
 		p = nil // answered a moment ago: the first answer is the one the hook and the history get
 	}
+	if p != nil && p.answerDelivery == proto.AnswerQueued {
+		s.fleet.mu.Unlock()
+		return errCodexAnswerQueued
+	}
+	if p != nil && p.answerDelivery == proto.AnswerUnconfirmed && !r.Dismiss {
+		s.fleet.mu.Unlock()
+		return errCodexAnswerUnconfirmed
+	}
+	if p != nil && p.codex && p.ix.CanQueueAnswer && authorization == nil && !r.Dismiss && !r.Cancel {
+		if err := validateCodexQuestionAnswer(p.ix, r); err != nil {
+			s.fleet.mu.Unlock()
+			return err
+		}
+		p.answerDelivery = proto.AnswerQueued
+		p.stopReminderLocked()
+		s.fleet.mu.Unlock()
+		go s.deliverCodexAnswer(context.WithoutCancel(ctx), p, r, by)
+		return errCodexAnswerQueued
+	}
 	if p != nil && p.local != nil && authorization != nil {
 		s.fleet.mu.Unlock()
 		return fmt.Errorf("standing authorizations require a hook-waited card")
@@ -1676,7 +1697,10 @@ func (s *Service) finished(p *pending) {
 	s.taskPlanApproval()
 	s.fleet.mu.Lock()
 	ix := p.ix
-	done := assistantwire.FleetResolved{ID: ix.ID, CreatedAt: ix.CreatedAt, AnsweredBy: p.answeredBy}
+	done := assistantwire.FleetResolved{ID: ix.ID, CreatedAt: ix.CreatedAt, AnsweredBy: p.answeredBy, AnswerDelivery: p.answerDelivery}
+	if done.AnswerDelivery == proto.AnswerQueued {
+		done.AnswerDelivery = proto.CodexAnswerGone
+	}
 	if done.AnsweredBy != "" {
 		done.Reason, done.Answers = p.answeredReason, p.answeredWith
 	}
@@ -1731,7 +1755,7 @@ func (s *Service) pendingCards() ([]proto.Interaction, map[string]bool) {
 	out := []proto.Interaction{}
 	told := map[string]bool{}
 	for _, p := range s.fleet.interactions {
-		out = append(out, p.ix)
+		out = append(out, p.displayInteraction())
 		if p.told {
 			told[p.ix.ID] = true
 		}
@@ -1795,7 +1819,7 @@ func (s *Service) refreshPendingCards() {
 	replay := make([]proto.Interaction, 0, len(s.fleet.interactions))
 	for _, p := range s.fleet.interactions {
 		if !p.claimed {
-			replay = append(replay, p.ix)
+			replay = append(replay, p.displayInteraction())
 		}
 	}
 	s.fleet.mu.Unlock()
@@ -1818,7 +1842,7 @@ func (s *Service) pendingOf(want map[string]map[string]bool) map[[2]string][]pro
 	snap := make([]proto.Interaction, 0, len(s.fleet.interactions))
 	for _, p := range s.fleet.interactions {
 		if !p.claimed {
-			snap = append(snap, p.ix)
+			snap = append(snap, p.displayInteraction())
 		}
 	}
 	s.fleet.mu.Unlock()
@@ -1968,7 +1992,7 @@ func (s *Service) pendingIx(id string) (proto.Interaction, bool) {
 	s.fleet.mu.Lock()
 	defer s.fleet.mu.Unlock()
 	if p := s.fleet.interactions[id]; p != nil {
-		return p.ix, true
+		return p.displayInteraction(), true
 	}
 	return proto.Interaction{}, false
 }

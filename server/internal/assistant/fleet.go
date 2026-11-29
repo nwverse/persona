@@ -63,6 +63,8 @@ type fleetBook struct {
 	codexAnnounced map[string]time.Time
 	// codexEnded: Codex card id -> when the node stopped listing it (fleet_ix_codex.go)
 	codexEnded map[string]time.Time
+	// An exact occurrence can still be in an in-flight node inventory after its receipt.
+	codexAnswered map[string]time.Time
 	// screenAnswered: screen card id -> when it was answered (fleet_ix_screen.go screenJustAnsweredLocked)
 	screenAnswered map[string]answeredScreen
 	// screenDetached: screen card id -> the card its node's connection ended while it was open (fleet_ix_screen.go
