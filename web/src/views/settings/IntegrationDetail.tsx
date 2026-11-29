@@ -1185,7 +1185,7 @@ function ExtensionCapabilityResource({
   );
   const editableConnectors = connectors.filter((c) => c.id !== "imessage" && (!projection ||
     projectedConnections.some((section) => section.ref.id === c.id && editableSection(section))));
-  const logoutConnectors = showAuth ? [] : editableConnectors.filter((c) => isSignedIn(c) || !!c.via);
+  const logoutConnectors = showAuth ? [] : editableConnectors.filter((c) => signsInHere(c) && (isSignedIn(c) || !!c.via));
   const dataConnectors = editableConnectors.filter((c) => storesData(c));
   const archiveConnectors = editableConnectors.filter((c) => c.archive !== undefined);
   const showUninstall = Boolean(
@@ -1303,6 +1303,9 @@ function ExtensionCapabilityResource({
             showStatusCard={!showAuth}
             hideStatusHeader={connectionBlockCount === 1 && !connectorError}
             authManagedByHost={showAuth}
+            hostHasAuth={Boolean(p.auth)}
+            hostExtensionSource={p.source}
+            hostReadOnly={p.read_only}
             hideDanger
             hideSignIn={showHeroAuthAction}
             readOnly={!!projection && !projectedConnections.some((section) => section.ref.id === c.id && editableSection(section))}

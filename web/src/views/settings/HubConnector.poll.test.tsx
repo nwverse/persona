@@ -99,4 +99,85 @@ describe("a connector's page while it starts", () => {
     expect(errors).not.toHaveBeenCalled();
     errors.mockRestore();
   });
+
+  it("hides hub_side_note and uses neutral connection_via for accountless extensions on legacy ConnectorDetail", async () => {
+    draw("catalog");
+    await answer(0, [{
+      id: "catalog",
+      name: "Catalog",
+      status: "ok",
+      via: "catalog",
+      enabled: true,
+      capabilities: ["status", "tools"],
+      config_source: "extension",
+      auth_mode: "none",
+    }]);
+    expect(text()).toContain("Catalog");
+    expect(text()).toContain("已连接");
+    expect(text()).toContain("连接方式");
+    expect(text()).toContain("catalog");
+    expect(text()).not.toContain("登录方式");
+    expect(text()).not.toContain("manager.json");
+  });
+
+  it("hides hub_side_note while preserving signed_in_via for host-auth extensions on legacy ConnectorDetail", async () => {
+    draw("workspace");
+    await answer(0, [{
+      id: "workspace",
+      name: "Workspace",
+      status: "ok",
+      via: "oauth",
+      enabled: true,
+      capabilities: ["status", "tools"],
+      config_source: "extension",
+      auth_mode: "account",
+    }]);
+    expect(text()).toContain("登录方式");
+    expect(text()).toContain("oauth");
+    expect(text()).not.toContain("manager.json");
+  });
+
+  it("keeps hub_side_note and signed_in_via for manager.json configured connectors on legacy ConnectorDetail", async () => {
+    draw("corpbridge");
+    await answer(0, [{
+      id: "corpbridge",
+      name: "Corp Bridge",
+      status: "ok",
+      via: "config",
+      enabled: true,
+      capabilities: ["status", "tools"],
+      config_source: "hub_config",
+      auth_mode: "account",
+    }]);
+    expect(text()).toContain("登录方式");
+    expect(text()).toContain("config");
+    expect(text()).toContain("manager.json");
+  });
+
+  it("degrades gracefully on legacy ConnectorDetail when an older hub omits config_source and auth_mode", async () => {
+    draw("catalog");
+    await answer(0, [{
+      id: "catalog",
+      name: "Catalog",
+      status: "ok",
+      via: "catalog",
+      enabled: true,
+      capabilities: ["status", "tools"],
+    }]);
+    expect(text()).toContain("连接方式");
+    expect(text()).not.toContain("登录方式");
+    expect(text()).not.toContain("manager.json");
+
+    draw("corpbridge");
+    await answer(1, [{
+      id: "corpbridge",
+      name: "Corp Bridge",
+      status: "not_signed_in",
+      via: "config",
+      enabled: true,
+      capabilities: ["read"],
+    }]);
+    expect(text()).toContain("登录方式");
+    expect(text()).toContain("manager.json");
+  });
 });

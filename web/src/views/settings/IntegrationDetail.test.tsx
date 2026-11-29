@@ -2211,25 +2211,82 @@ describe("extension auth-to-connector sync and host-auth contract (#17803)", () 
     expect(connSection().textContent).toContain("player1");
   });
 
-  it("keeps hub_side_note visible for hub-configured connectors when no top-level interactive auth is present", async () => {
+  it("keeps hub_side_note for manager.json connectors and suppresses it with neutral connection_via for accountless installed extensions", async () => {
+    // Installed extension without manifest auth (both new-hub metadata and older-hub omitted fields):
+    // must NOT show manager.json note, must NOT label via as "Signed in via", and must NOT show connector Sign out in DangerZone.
     currentExt = {
-      id: "hub-managed-ext",
-      name: "Hub Managed Extension",
+      id: "public-catalog-ext",
+      name: "Public Catalog",
       kind: "process",
       source: "installed",
       status: "running",
       version: "1.0.0",
       enabled: true,
-      origin: "market:official/hub-managed-ext",
+      origin: "market:official/public-catalog-ext",
+      contributes: { connectors: ["public_catalog"] },
+    };
+    currentConnectors = [{
+      id: "public_catalog",
+      name: "Public Catalog",
+      status: "ok",
+      via: "public-catalog",
+      enabled: true,
+      capabilities: ["status", "tools"],
+      config_source: "extension",
+      auth_mode: "none",
+    }];
+
+    await act(async () => root.render(<IntegrationDetail target={{ kind: "extension", id: "public-catalog-ext", manager: "assistant" }} />));
+    await flush();
+    expect(section("connection")!.textContent).toContain(t("settings-hubconnector.connection_via"));
+    expect(section("connection")!.textContent).toContain("public-catalog");
+    expect(section("connection")!.textContent).not.toContain(t("settings-hubconnector.signed_in_via"));
+    expect(section("connection")!.textContent).not.toContain(t("settings-hubconnector.hub_side_note"));
+    expect(host.textContent).not.toContain(t("settings-hubconnector.sign_out"));
+
+    // Older hub omitting config_source/auth_mode still suppresses manager.json note and signed_in_via for installed accountless extension.
+    act(() => root.render(null));
+    currentConnectors = [{
+      id: "public_catalog",
+      name: "Public Catalog",
+      status: "ok",
+      via: "public-catalog",
+      enabled: true,
+      capabilities: ["status", "tools"],
+    }];
+    await act(async () => root.render(<IntegrationDetail target={{ kind: "extension", id: "public-catalog-ext", manager: "assistant" }} />));
+    await flush();
+    expect(section("connection")!.textContent).toContain(t("settings-hubconnector.connection_via"));
+    expect(section("connection")!.textContent).not.toContain(t("settings-hubconnector.signed_in_via"));
+    expect(section("connection")!.textContent).not.toContain(t("settings-hubconnector.hub_side_note"));
+
+    // Read-only hub.json extension with account auth keeps hub_side_note and signed_in_via.
+    act(() => root.render(null));
+    currentExt = {
+      id: "hub-managed-ext",
+      name: "Hub Managed Extension",
+      kind: "process",
+      source: "hub.json",
+      read_only: true,
+      status: "running",
+      version: "1.0.0",
+      enabled: true,
       contributes: { connectors: ["hub_managed_conn"] },
     };
-    currentConnectors = [
-      { id: "hub_managed_conn", name: "Hub Managed", status: "not_signed_in", enabled: true, capabilities: ["read"] },
-    ];
-
+    currentConnectors = [{
+      id: "hub_managed_conn",
+      name: "Hub Managed",
+      status: "not_signed_in",
+      via: "manager.json",
+      enabled: true,
+      capabilities: ["read"],
+      config_source: "hub_config",
+      auth_mode: "account",
+    }];
     await act(async () => root.render(<IntegrationDetail target={{ kind: "extension", id: "hub-managed-ext", manager: "assistant" }} />));
     await flush();
     expect(section("connection")!.textContent).toContain(t("settings-hubconnector.hub_side_note"));
+    expect(section("connection")!.textContent).toContain(t("settings-hubconnector.signed_in_via"));
 
     // Standalone built-in hub-configured connector also keeps hub_side_note.
     act(() => root.render(null));
@@ -2238,6 +2295,7 @@ describe("extension auth-to-connector sync and host-auth contract (#17803)", () 
     ));
     await flush();
     expect(section("connection")!.textContent).toContain(t("settings-hubconnector.hub_side_note"));
+    expect(section("connection")!.textContent).toContain(t("settings-hubconnector.signed_in_via"));
   });
 });
 

@@ -14,6 +14,12 @@ import { itemHeaders } from "./manager-choice";
 
 // ── wire types ───────────────────────────────────────────
 
+/** Where a connector is configured, as reported by GET /api/v1/connectors (`connector.Info.ConfigSource`). */
+export type ConnectorConfigSource = "hub_config" | "extension";
+
+/** Whether a connector uses account sign-in or runs accountless (`connector.Info.AuthMode`). */
+export type ConnectorAuthMode = "account" | "none";
+
 /** One of GET /api/v1/connectors (connector.Info). */
 export interface HubConnector {
   id: string;
@@ -44,6 +50,10 @@ export interface HubConnector {
   inbox?: boolean;
   /** Its own settings (GitHub's: GitHubInboxOptions). */
   options?: unknown;
+  /** Where this connector is configured (`"hub_config"` for manager.json, `"extension"` for UI-managed extensions); absent on older hubs. */
+  config_source?: ConnectorConfigSource | (string & {});
+  /** Authentication model (`"account"` for account/sign-in connectors, `"none"` for accountless connectors); absent on older hubs. */
+  auth_mode?: ConnectorAuthMode | (string & {});
 }
 
 export interface PromptField {
