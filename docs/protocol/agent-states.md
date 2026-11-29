@@ -368,7 +368,12 @@ ahead of Unread and Awaiting reply, since done asks nothing of the owner that Ne
 
 Older hubs send no `view` (no `agent_view` in the features) and a hub's older manager may send rows without one. The
 fallback, inferring a view from `state`, `status` and the fields above, is written once, in the Rust core
-(`native/app-core`, `state.rs`) with its TypeScript output for the web, never per client (the plan's 2.4).
+(`native/app-core`, `state.rs`: `legacy_views` for one manager's snapshot, `infer_view` for a session read alone) with
+its TypeScript output for the web, never per client (the plan's 2.4); every `spec/fixtures/agent-view` case replays
+through it. HarmonyOS (P5d) reaches it through the NAPI `coreProjectAgentViews`, and its Agents list asks the core's sort
+for the five-phase mode (`settings.agent_view`): By Status groups Needs you, Error, Working, Done and Idle, every list
+orders by `rank`, and Needs you, the Agents badge and the Projects search count `counted`. The sort's nine legacy
+sections stay for the native iOS and Android replays of `spec/fixtures/sort` until they move to `view`.
 
 ## Spaces / slots (multi-tab collaboration)
 
