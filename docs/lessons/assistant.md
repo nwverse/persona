@@ -1253,3 +1253,9 @@ sentence (`model_refused`, `model_quota`); the rest stay 502. Neither failure le
 the manager's body as bytes, so its request line has no `detail`, and `model_usage` said only `result=error`. Whoever
 turns an error into a status logs it, and a counted failure carries its reason
 (`server/internal/assistant/translate_failure_test.go`).
+
+That reason first went into `model_usage` as the error's whole text, and an HTTP error's text is the upstream's
+response body. The line is written for every purpose, so Agent naming's failed calls logged the provider's body too,
+which its failure logs promise never to show (#7337), and its two tests went red on every run (#18514). A log line
+shared by every purpose has to keep the strictest of their rules: an HTTP failure is logged as its status and the
+gateway's error code (`ai.LogReason`), and a code that is not a short identifier is left out too.
