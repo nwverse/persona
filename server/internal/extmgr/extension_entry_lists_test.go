@@ -107,7 +107,7 @@ func TestExtensionEntryListAPICompatibility(t *testing.T) {
 		t.Fatalf("install: %d %v", code, detail)
 	}
 
-	code, detail = call(t, mux, "PUT", "/api/v1/extensions/example-notes/-/config?entry_lists=1", master,
+	code, detail = putTestExtensionConfig(t, mux, "/api/v1/extensions/example-notes/-/config?entry_lists=1", master,
 		`{"config":{"accounts":[{"name":"One","address":"https://one.example.com"}],"include_shared":true}}`)
 	if code != 200 {
 		t.Fatalf("entry save: %d %v", code, detail)
@@ -221,7 +221,7 @@ func TestExtensionEntryListAPICompatibility(t *testing.T) {
 	}
 
 	// Web adds a second entry; a stale native draft containing only the first must not remove it.
-	code, detail = call(t, mux, "PUT", "/api/v1/extensions/example-notes/-/config?entry_lists=1", master,
+	code, detail = putTestExtensionConfig(t, mux, "/api/v1/extensions/example-notes/-/config?entry_lists=1", master,
 		fmt.Sprintf(`{"config":{"accounts":[{"_id":%q,"name":"One","address":"https://one.example.com"},{"name":"Two","address":"https://two.example.com"}],"include_shared":true}}`, first))
 	if code != 200 {
 		t.Fatalf("second entry: %d %v", code, detail)
@@ -233,8 +233,17 @@ func TestExtensionEntryListAPICompatibility(t *testing.T) {
 	}
 	stale := fmt.Sprintf(`{"config":{"accounts":[{"_id":%q,"name":"One","address":"https://one.example.com"}],"include_shared":false}}`, first)
 	code, legacy = call(t, mux, "PUT", "/api/v1/extensions/example-notes/-/config", master, stale)
-	if code != 200 {
+	if code != 409 || legacy["code"] != "settings_moved" {
 		t.Fatalf("stale native save: %d %v", code, legacy)
+	}
+	current := objectAt(t, legacy, "current")
+	if current["revision"] != detail["revision"] || objectAt(t, current, "config")["include_shared"] != true {
+		t.Fatalf("stale native draft changed saved settings: %v", current)
+	}
+	// A current client without entry-list editing can still save other settings with the revision.
+	code, legacy = putTestExtensionConfig(t, mux, "/api/v1/extensions/example-notes/-/config", master, stale)
+	if code != 200 || objectAt(t, legacy, "config")["include_shared"] != false {
+		t.Fatalf("versioned save without entry-list editing: %d %v", code, legacy)
 	}
 	entries = arrayAt(t, objectAt(t, legacy, "config"), "accounts")
 	if len(entries) != 2 {
@@ -246,7 +255,7 @@ func TestExtensionEntryListAPICompatibility(t *testing.T) {
 	}
 
 	// An immediate machine-style save may preserve entries explicitly without giving up the opted-in response.
-	code, detail = call(t, mux, "PUT", "/api/v1/extensions/example-notes/-/config?entry_lists=1&preserve_entries=1", master, stale)
+	code, detail = putTestExtensionConfig(t, mux, "/api/v1/extensions/example-notes/-/config?entry_lists=1&preserve_entries=1", master, stale)
 	if code != 200 || len(arrayAt(t, objectAt(t, detail, "config"), "accounts")) != 2 || len(arrayAt(t, objectAt(t, detail, "form"), "fields")) != 2 {
 		t.Fatalf("entry-preserving immediate save: %d %v", code, detail)
 	}
@@ -255,7 +264,7 @@ func TestExtensionEntryListAPICompatibility(t *testing.T) {
 		t.Fatalf("entry-preserving immediate save detached secrets: %+v, %v", secrets, err)
 	}
 
-	code, detail = call(t, mux, "PUT", "/api/v1/extensions/example-notes/-/config?entry_lists=1", master,
+	code, detail = putTestExtensionConfig(t, mux, "/api/v1/extensions/example-notes/-/config?entry_lists=1", master,
 		fmt.Sprintf(`{"config":{"accounts":[{"_id":%q,"name":"One","address":"https://one.example.com"}],"include_shared":false}}`, first))
 	if code != 200 {
 		t.Fatalf("remove second: %d %v", code, detail)
@@ -287,7 +296,7 @@ func TestProviderUsersNumberUntitledEntries(t *testing.T) {
 	if code != 200 {
 		t.Fatalf("entry install: %d %v", code, detail)
 	}
-	code, detail = call(t, mux, "PUT", "/api/v1/extensions/example-untitled/-/config?entry_lists=1", master, `{"config":{"accounts":[{},{}]}}`)
+	code, detail = putTestExtensionConfig(t, mux, "/api/v1/extensions/example-untitled/-/config?entry_lists=1", master, `{"config":{"accounts":[{},{}]}}`)
 	if code != 200 {
 		t.Fatalf("untitled entries: %d %v", code, detail)
 	}
