@@ -2180,6 +2180,10 @@ function TodoListView({
           open={decisionQueueOpen}
           items={decisionQueueItems}
           onClose={() => setDecisionQueueOpen(false)}
+          onOpenTodo={(todoId) => {
+            setDecisionQueueOpen(false);
+            openFromList(todoId);
+          }}
           onRefresh={refreshTodos}
         />
       )}
@@ -5239,6 +5243,9 @@ function TodoDetail({
   const [prBlockerError, setPrBlockerError] = useState<string | null>(null);
   const [prBlockerBusy, setPrBlockerBusy] = useState(false);
   const [cancellingBlockerId, setCancellingBlockerId] = useState<string | null>(null);
+  const [answeredAskKey, setAnsweredAskKey] = useState<string | null>(null);
+  const currentAskKey = todo.ask?.asked_at ? `${todo.id}/${todo.ask.asked_at}` : null;
+  const askAnswered = Boolean(currentAskKey && answeredAskKey === currentAskKey);
 
   useEffect(() => {
     setPrBlockerOpen(false);
@@ -5864,8 +5871,17 @@ function TodoDetail({
       )}
 
       {/* What it waits on from the user and how to answer it (#2056) */}
-      {reviewState(todo) === "user_check" ? <VerificationReport todo={todo} lookup={lookup} /> : <TodoAskPanel todo={todo} />}
-      <HeldForBriefing todo={todo} />
+      {reviewState(todo) === "user_check" ? (
+        <VerificationReport todo={todo} lookup={lookup} />
+      ) : (
+        <TodoAskPanel
+          todo={todo}
+          todosV2={todosV2}
+          hideBriefingMark
+          onAnswered={(askedAt) => setAnsweredAskKey(`${todo.id}/${askedAt}`)}
+        />
+      )}
+      {!askAnswered && <HeldForBriefing todo={todo} />}
 
       {/* Single progressive focus banner unifying wait, active blockers, repo gate, and merge train under todos_v2 (#17696, #17938) */}
       {todosV2 === true && (
