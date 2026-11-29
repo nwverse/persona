@@ -59,7 +59,7 @@ internal fun Machine.herdrStopped(state: HerdrState?): Boolean =
  */
 internal data class HerdrFailure(val text: AgentText, val detail: String) {
     companion object {
-        /** The node's own words are read first when the hub localized its summary (#5514); words it does not know show the summary. */
+        /** Match known failures against the node's original wording and the hub's localized summary (#5514). */
         fun of(error: Throwable): HerdrFailure = HerdrFailure(
             sequenceOf(hubOriginal(error), hubMessage(error)).filterNotNull().map(::says)
                 .firstOrNull { it.id != R.string.agents_herdr_why_command } ?: AgentText(R.string.agents_herdr_why_command),

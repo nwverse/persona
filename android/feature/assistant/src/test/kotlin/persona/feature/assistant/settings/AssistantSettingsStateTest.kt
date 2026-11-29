@@ -616,7 +616,7 @@ class AssistantSettingsStateTest {
         val plain = parseMemory(MemoryFile("plain-note.md", "只有正文\n第二行"))
         assertEquals("plain note", plain.title)
         assertNull(plain.description)
-        assertNull(plain.typeLabel)
+        assertEquals("未分类", plain.typeLabel)
         assertEquals("只有正文\n第二行", plain.body)
         val unterminated = parseMemory(MemoryFile("open.md", "---\nname: open\n正文"))
         assertEquals("open", unterminated.title)
