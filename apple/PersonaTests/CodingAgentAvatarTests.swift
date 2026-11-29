@@ -140,6 +140,14 @@ struct CodingAgentAvatarTests {
         #expect(HostingEngine.paseo.displayName == "Paseo")
     }
 
+    @Test func agentIconPrefsExposeExpectedDefaultsAndCases() {
+        #expect(AgentIconPrefs.backdropKey == "persona.agentIconBackdrop")
+        #expect(AgentIconPrefs.showEngineBadgeKey == "persona.agentEngineBadge")
+        #expect(AgentIconPrefs.Backdrop.allCases == [.none, .circle])
+        #expect(AgentIconPrefs.Backdrop(rawValue: "circle") == .circle)
+        #expect(AgentIconPrefs.Backdrop(rawValue: "unknown") == nil)
+    }
+
     @Test func scalesMarkBadgeAndCornerOffsetAcrossSizes() {
         #expect(abs(CodingAgentAvatar.markSide(for: 16) - 16 * 0.92) < 0.01)
         #expect(abs(CodingAgentAvatar.badgeSide(for: 16) - 8) < 0.01)

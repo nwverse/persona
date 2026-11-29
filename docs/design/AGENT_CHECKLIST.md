@@ -14,6 +14,10 @@ Read this before changing a UI, interaction, setting or default. The product pri
   don't count. Android works the same way with its three styles (`docs/android/android-design.md`).
 - **The UI uses only the design system**: font sizes, spacing, radii, sizes, animation, colors, icons and brand marks come from tokens;
   pages never hard-code numbers, system font sizes, SF Symbol names or hex colors. Missing something? Add a token first.
+- **Follow industry conventions and keep identity stable**: design around the user's mental model, not internal implementation;
+  a primary icon or title stably identifies what an entity is rather than mutable configuration or transient state; group related
+  preferences in one predictable home, preserve reversible choice when visual preferences diverge, and align sibling marks optically
+  (`docs/design/PRINCIPLES.md`, principles 4 and 5).
 - **Button text never wraps**: one line (`.lineLimit(1)`, then `.minimumScaleFactor`, shorter text or an icon); what doesn't fit in a row
   of buttons goes into a menu.
 - **Persona Link stands alone**: Persona Link (`persona-link`, the connector's CLI/service) is installed only on computers whose Agents the
