@@ -194,9 +194,10 @@ export function consumeBoardStatusGroups(
         surfacedParent.set(sc.id, todo);
       }
 
-      const serverFoldedCount = entry.folded_count ?? 0;
-      const summary = matchesFilter ? undefined : entry.child_summary ?? todo.child_summary;
-      if (folded.length > 0 || surfaced.length > 0 || (!matchesFilter && (summary?.total || serverFoldedCount))) {
+      const serverFoldedCount = entry.folded_count ?? entry.folded_child_ids?.length ?? 0;
+      // A full child summary is also present when the server leaves the children unfolded.
+      if (folded.length > 0 || surfaced.length > 0 || (!matchesFilter && serverFoldedCount > 0)) {
+        const summary = matchesFilter ? undefined : entry.child_summary ?? todo.child_summary;
         const child = (todo: Todo, blocker: boolean): GoalChildEntry => {
           const section = placement.get(todo.id) ?? (blocker ? "waiting" : sec);
           return { todo, section, done: section === "done" || section === "cancelled", blocker };

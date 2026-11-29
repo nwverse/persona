@@ -158,17 +158,16 @@ export function consumeBoardSidebarTree(
     const state = sidebarNodeState(node.section, node.needs_you_count, nodeSessions);
     const statusLabel = todoLook(todo, status, wait, undefined, now, repoGatePRLook).label;
 
+    const allChildIds = [...(node.child_ids ?? []), ...(node.surfaced_child_ids ?? [])];
+    const total = Math.max(allChildIds.length, node.folded_count + (node.surfaced_child_ids?.length ?? 0));
     const summary = node.child_summary ?? todo.child_summary;
-    let goalProgress = summary?.total ? { done: summary.done, total: summary.total } : undefined;
-    if (!summary) {
-      const allChildIds = [...(node.child_ids ?? []), ...(node.surfaced_child_ids ?? [])];
-      const total = Math.max(allChildIds.length, node.folded_count + (node.surfaced_child_ids?.length ?? 0));
-      const done = allChildIds.filter((cid) => {
+    const goalProgress = total > 0 ? {
+      total: summary?.total ?? total,
+      done: summary?.done ?? allChildIds.filter((cid) => {
         const child = byId.get(cid);
         return child?.done_at || child?.view?.section === "done";
-      }).length;
-      if (total > 0) goalProgress = { done, total };
-    }
+      }).length,
+    } : undefined;
 
     const folded =
       node.section !== "needs_you" &&
