@@ -3,7 +3,7 @@ import { api, errorText, sessionPath } from "./api";
 import type { FeedItem } from "./feed";
 import { activityOf, sessionMenuActions } from "./format";
 import { ownerHeaders } from "./manager-choice";
-import type { MachineHandoffRequest } from "./machine-handoff-wire";
+import { machineHandoffRequestID, type MachineHandoffRequest, type MachineHandoffRequestID } from "./machine-handoff-wire";
 import type { Todo } from "./todos";
 import type { Machine, Session } from "./types";
 
@@ -30,8 +30,9 @@ export function defaultHandoff(agents: readonly Session[]): Session[] {
   return agents.filter((s) => !!s.todo && ["working", "idle", "unread", "offline"].includes(activityOf(s))).slice(0, MACHINE_HANDOFF_LIMIT);
 }
 
-export function newMachineHandoffID(): string {
-  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, "0")).join("");
+export function newMachineHandoffID(): MachineHandoffRequestID {
+  const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, "0")).join("");
+  return machineHandoffRequestID(id);
 }
 
 export function queueMachineHandoff(request: MachineHandoffRequest, manager?: string): Promise<FeedItem> {

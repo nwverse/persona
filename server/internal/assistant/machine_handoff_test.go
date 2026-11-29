@@ -42,7 +42,8 @@ func TestMachineHandoffBackgroundJob(t *testing.T) {
 		return proto.Workspace{Cwd: input.Path, Available: input.Path != "/code/unavailable"}, nil
 	}
 	in := assistantwire.MachineHandoffRequest{
-		RequestID: randomHex(16), SourceMachineID: "box", TargetMachineID: "server", SessionIds: []wireids.SessionID{"agent01", "agent02"},
+		RequestID: assistantwire.MachineHandoffRequestID(randomHex(16)), SourceMachineID: "box", TargetMachineID: "server",
+		SessionIds: []wireids.SessionID{"agent01", "agent02"},
 	}
 	request, err := json.Marshal(in)
 	if err != nil {
@@ -66,12 +67,17 @@ func TestMachineHandoffBackgroundJob(t *testing.T) {
 	if _, _, status := post(roleExtension, request); status != http.StatusForbidden {
 		t.Fatalf("extension status %d", status)
 	}
+	badID := strings.Replace(string(request), in.RequestID.String(), "invalid-request-id", 1)
+	if _, _, status := post("", []byte(badID)); status != http.StatusBadRequest {
+		t.Fatalf("invalid request ID status %d", status)
+	}
 	bad := strings.Replace(string(request), "agent02", "agent01", 1)
 	if _, _, status := post("", []byte(bad)); status != http.StatusBadRequest {
 		t.Fatalf("duplicate Agent status %d", status)
 	}
 	item, job, status := post("", request)
-	if status != http.StatusAccepted || item.Conversation != "m1" || len(job.Items) != 2 || job.State != assistantwire.MachineHandoffStatePending {
+	if status != http.StatusAccepted || item.ID != assistantwire.MachineHandoffFeedKind+"_"+in.RequestID.String() ||
+		item.Conversation != "m1" || len(job.Items) != 2 || job.State != assistantwire.MachineHandoffStatePending {
 		t.Fatalf("queued request: status=%d item=%+v job=%+v", status, item, job)
 	}
 	for _, it := range job.Items {
@@ -144,7 +150,8 @@ func TestMachineHandoffInterruptedAttemptDoesNotRestartAgent(t *testing.T) {
 		t.Fatal(err)
 	}
 	in := assistantwire.MachineHandoffRequest{
-		RequestID: randomHex(16), SourceMachineID: "box", TargetMachineID: "server", SessionIds: []wireids.SessionID{"interrupted-agent"},
+		RequestID: assistantwire.MachineHandoffRequestID(randomHex(16)), SourceMachineID: "box", TargetMachineID: "server",
+		SessionIds: []wireids.SessionID{"interrupted-agent"},
 	}
 	item, _, err := e.s.enqueueMachineHandoff(ctx, in)
 	if err != nil {

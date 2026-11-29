@@ -57,8 +57,17 @@ export function parseMachineHandoffReason(raw: string): MachineHandoffReason | U
   return unknown;
 }
 
+/**
+ * Client-generated identifier for retrying the same machine handoff.
+ */
+export type MachineHandoffRequestID = string & { readonly __brand: "MachineHandoffRequestID" };
+/** A MachineHandoffRequestID from its raw string. */
+export function machineHandoffRequestID(raw: string): MachineHandoffRequestID {
+  return raw as MachineHandoffRequestID;
+}
+
 export interface MachineHandoffRequest {
-  request_id: string;
+  request_id: MachineHandoffRequestID;
   source_machine_id: MachineID;
   target_machine_id: MachineID;
   session_ids: SessionID[];

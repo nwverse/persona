@@ -26,7 +26,7 @@ const (
 	machineHandoffAttempt   = 8 * time.Minute
 )
 
-var machineHandoffRequestID = regexp.MustCompile(`^[a-f0-9]{32}$`)
+var machineHandoffRequestIDPattern = regexp.MustCompile(`^[a-f0-9]{32}$`)
 
 type machineHandoffStore interface {
 	PendingMachineHandoffs(context.Context) ([]db.FeedRow, error)
@@ -36,7 +36,7 @@ type machineHandoffStore interface {
 var _ machineHandoffStore = (*db.DB)(nil)
 
 func validMachineHandoff(a assistantwire.MachineHandoffRequest) bool {
-	if !machineHandoffRequestID.MatchString(a.RequestID) ||
+	if !machineHandoffRequestIDPattern.MatchString(a.RequestID.String()) ||
 		a.SourceMachineID == "" || a.TargetMachineID == "" || a.SourceMachineID == a.TargetMachineID ||
 		len(a.SessionIds) == 0 || len(a.SessionIds) > machineHandoffMaxAgents {
 		return false
@@ -86,7 +86,7 @@ func (s *Service) enqueueMachineHandoff(ctx context.Context, a assistantwire.Mac
 	if _, ok := s.store().(machineHandoffStore); !ok {
 		return FeedItem{}, http.StatusServiceUnavailable, i18n.Err("assistant-machine_handoff.unavailable")
 	}
-	id := assistantwire.MachineHandoffFeedKind + "_" + a.RequestID
+	id := assistantwire.MachineHandoffFeedKind + "_" + a.RequestID.String()
 	if old, status, err := s.replayMachineHandoff(ctx, id, a); old != nil || err != nil {
 		if err != nil {
 			return FeedItem{}, status, err

@@ -80,11 +80,17 @@ func (v MachineHandoffReason) Valid() bool {
 	return false
 }
 
+// MachineHandoffRequestID: client-generated identifier for retrying the same machine handoff.
+type MachineHandoffRequestID string
+
+// String returns the ID as it is on the wire.
+func (v MachineHandoffRequestID) String() string { return string(v) }
+
 type MachineHandoffRequest struct {
-	RequestID       string              `json:"request_id"`
-	SourceMachineID wireids.MachineID   `json:"source_machine_id"`
-	TargetMachineID wireids.MachineID   `json:"target_machine_id"`
-	SessionIds      []wireids.SessionID `json:"session_ids"`
+	RequestID       MachineHandoffRequestID `json:"request_id"`
+	SourceMachineID wireids.MachineID       `json:"source_machine_id"`
+	TargetMachineID wireids.MachineID       `json:"target_machine_id"`
+	SessionIds      []wireids.SessionID     `json:"session_ids"`
 }
 
 type MachineHandoffItem struct {
