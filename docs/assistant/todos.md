@@ -1627,7 +1627,18 @@ Only the main conversation and the ones acting for it (the background supervisor
 ## Design trade-offs and reasons
 
 1. **Not another Lark Tasks or Reminders**: Persona to-dos drive and track Agent workflows, focusing on which Agents share one task and their progress, not complex subtasks, deadlines, priority trees, calendar reminders or multi-party collaboration. The Reminders import (#4009) keeps to that: one way, title, notes and due date only, so a to-do started in Reminders can be handed to an Agent without retyping it; lists, subtasks, sharing and completion stay in Reminders.
-2. **No stored state**: overall state derives entirely from linked Agents' live runtime states (questioning, working, finished unread, etc.). Agent state changes frequently; derivation avoids dual-write consistency problems and large synchronization overhead.
+2. **Lifecycle, execution, and live activity.** The manager stores the lifecycle and execution state as separate
+   values (#18463). The lifecycle says whether the owner can return to the to-do, acknowledge a delivery, or see how it
+   ended. Execution keeps the current attempt, review, or wait. The state machine maps these values to display sections
+   and checks the relevant round and repository revision before accepting a transition. Live Agent activity still comes
+   from the linked sessions.
+
+   During the dual-track rollout, the state store writes the legacy completion, Someday, and receipt fields with the
+   new values in one transaction. It compares each stored axis with the legacy facts that could supersede it, so a
+   legacy manager's edit can replace one axis without discarding the other. Existing list and update routes continue
+   to use the legacy fields until the call sites adopt the state store. The migration adds nullable state and zero
+   epochs so existing rows can be read in place. A legacy reviewed or automatically completed row is delivered until
+   its seen receipt covers that completion. A legacy failed launch stays open even if it has a completion timestamp.
 3. **One active to-do**: `UNIQUE (machine_id, session_id) WHERE released_at IS NULL` ensures each Agent serves only one current to-do at a time. Assigning other work automatically marks the previous task "Previously involved", keeping context and execution goal clear.
 4. **Delivery is not acceptance**: chat-dispatched tasks have explicit requirements and deliverables, so the judge can provide a useful delivery assessment without burdening the owner with progress interpretation. It cannot know whether the result should be accepted and disappear, however, and a wrong close hides work. Since #5732 `done` therefore leaves the task visible for the main conversation's `task_review accepted`; only that review or explicit user completion closes it. This is intentionally different from the legacy model-judged automatic completion.
 5. **A continuation is the same task**: `continues` reuses the original to-do and its immutable brief. At Start, stop and release prior Agents and reopen the to-do in place if closed; planning does not mutate a running Agent or closed task. A failed or unauthorized takeover must not create another to-do; an unreachable prior Agent and legacy open successor duplicates are refused. Plain `todo_id` remains limited to an open to-do without live Agents.
