@@ -1106,16 +1106,11 @@ func (s *Service) pushResult(ctx context.Context, n Notification) (NotifyResult,
 func (s *Service) event(ctx context.Context, ev map[string]any) {
 	if kind, _ := ev["type"].(string); conversationContentEvent(kind) {
 		id, _ := ev["conversation"].(string)
-		s.broadcastConversationEvent(ctx, id, ev)
-		return
+		if s.conversationIDAvailable(ctx, id) != nil {
+			return // a deleted conversation's content goes to nobody
+		}
 	}
 	s.broadcastEvent(ctx, ev)
-}
-
-func (s *Service) broadcastConversationEvent(ctx context.Context, conversation string, ev any) {
-	if s.conversationIDAvailable(ctx, conversation) == nil {
-		s.broadcastEvent(ctx, ev)
-	}
 }
 
 func (s *Service) broadcastEvent(ctx context.Context, ev any) {

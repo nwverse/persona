@@ -665,8 +665,13 @@ func (s *Service) appendFeedItem(ctx context.Context, id string, once bool, conv
 	return it, true, nil
 }
 
+// broadcastFeedItem tells the apps of a feed item, unless its conversation is deleted (as event does). The message is a
+// literal with its event type, so the hub's TestBroadcastTypes reads it.
 func (s *Service) broadcastFeedItem(ctx context.Context, conversation string, item FeedItem) {
-	s.broadcastConversationEvent(ctx, conversation, assistantwire.FeedEvent{
+	if s.conversationIDAvailable(ctx, conversation) != nil {
+		return
+	}
+	s.broadcastEvent(ctx, assistantwire.FeedEvent{
 		Conversation: conversation,
 		Item:         item,
 		Type:         assistantwire.FeedItemChanged,
