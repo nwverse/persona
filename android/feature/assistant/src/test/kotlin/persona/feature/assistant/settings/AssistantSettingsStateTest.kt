@@ -614,7 +614,7 @@ class AssistantSettingsStateTest {
 
     @Test fun memoryFilesParseWithAndWithoutFrontMatter() {
         val plain = parseMemory(MemoryFile("plain-note.md", "只有正文\n第二行"))
-        assertEquals("plain-note", plain.title)
+        assertEquals("plain note", plain.title)
         assertNull(plain.description)
         assertNull(plain.typeLabel)
         assertEquals("只有正文\n第二行", plain.body)
