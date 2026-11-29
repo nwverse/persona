@@ -247,29 +247,15 @@ func (s *Service) startPlanWithRelease(ctx context.Context, id string, edits []P
 		var todo Todo
 		createdWithBlockers := false
 		if t.ReuseTodo != "" {
-			var pred todoPredecessorInfo
-			var hasPred bool
-			if curTodo, ok := s.todoNow(t.ReuseTodo); ok {
-				pred, hasPred = s.todoPredecessor(ctx, curTodo)
-			}
 			// The todo is already there with its own title, notes and task card in the conversation's feed (a Lark topic
 			// opened it): the task runs on it, and nothing is made or shown twice.
-			todo, err = s.takeTodoForTask(ctx, p.ID, p.Conversation, *t)
+			todo, err = s.takeTodoForTask(ctx, p.ID, p.Conversation, t)
 			if err != nil {
 				t.Error = err.Error()
+				s.rejectPlannedHandoff(ctx, t, err)
 				continue
 			}
 			s.applyTodosV2DispatchDefaults(ctx, p.Conversation, supervisors[i], t, &todo)
-			if t.Continues != "" && (t.HandoffOperationID != "" || s.isProviderSwitchContinuation(ctx, todo, t.Machine, t.Launcher)) {
-				if err := s.prepareContinuationHandoff(ctx, t, todo, pred, hasPred); err != nil {
-					t.Error = err.Error()
-					s.releaseTakenTodo(t.ReuseTodo)
-					continue
-				}
-				if t.HandoffID != "" && (t.Permission != "" || t.Readonly) {
-					t.preservePermission = true
-				}
-			}
 			if t.Project != "" && todo.Project != t.Project {
 				if moved, err := s.editTodo(ctx, todo.ID, db.TodoEdit{Project: &t.Project}); err != nil {
 					s.logf("task %s: project: %v", todo.ID, err)
@@ -421,8 +407,12 @@ func (s *Service) startPlanWithRelease(ctx context.Context, id string, edits []P
 			err = errPlanNotOpen
 		}
 		s.logf("plan %s: %v", p.ID, err)
-		if slices.ContainsFunc(p.Tasks, func(task PlanTask) bool { return task.RequestGate != "" }) {
-			for _, task := range p.Tasks {
+		if slices.ContainsFunc(p.Tasks, func(task PlanTask) bool { return task.RequestGate != "" || task.HandoffID != "" }) {
+			for i := range p.Tasks {
+				task := &p.Tasks[i]
+				if task.Error == "" {
+					s.rejectPlannedHandoff(ctx, task, err)
+				}
 				s.releaseTakenTodo(firstNonEmpty(task.ReuseTodo, task.TodoID))
 			}
 			return nil, err
@@ -838,40 +828,35 @@ func legacyAgyPaneID(id string) bool {
 	return strings.HasPrefix(id, "agy-") && !agyCompanionIDRe.MatchString(id)
 }
 
+func (s *Service) claimTodoTakeover(id string) error {
+	s.tasks.mu.Lock()
+	defer s.tasks.mu.Unlock()
+	if s.tasks.reusing[id] {
+		return notReusable(id, "another plan is starting an agent on it")
+	}
+	st, claimed := s.claimTaskStartLocked(id)
+	if !claimed {
+		return notReusable(id, errStartingAgain)
+	}
+	s.tasks.reusing[id], s.tasks.taking[id] = true, st
+	return nil
+}
+
 // takeTodoForTask is the todo a started plan's task runs on (PlanTask.ReuseTodo), checked again now (it may have been
 // closed or taken since the plan was made) and held until the task's agent is linked (releaseTakenTodo). The hold is
 // also the to-do's one start on its way (claimTaskStart, which a Retry and task_retry take too), so a Retry of a failed
 // start and a plan taking it over never both start an agent on it, whichever comes first (#10365). The stopped agents
 // still linked to it are let go first: the new agent is the one working on it, in a new round of the to-do's
 // supervision (startSupervisionRound).
-func (s *Service) takeTodoForTask(ctx context.Context, planID, conversation string, task PlanTask) (Todo, error) {
+func (s *Service) takeTodoForTask(ctx context.Context, planID, conversation string, task *PlanTask) (Todo, error) {
 	id := task.ReuseTodo
-	s.tasks.mu.Lock()
-	if s.tasks.reusing[id] {
-		s.tasks.mu.Unlock()
-		return Todo{}, notReusable(id, "another plan is starting an agent on it")
+	if err := s.claimTodoTakeover(id); err != nil {
+		return Todo{}, err
 	}
-	st, claimed := s.claimTaskStartLocked(id)
-	if !claimed {
-		s.tasks.mu.Unlock()
-		return Todo{}, notReusable(id, errStartingAgain)
-	}
-	s.tasks.reusing[id], s.tasks.taking[id] = true, st
-	s.tasks.mu.Unlock()
 	var stopped []TodoAgent
 	var err error
 	if task.Continues == id {
-		var todo Todo
-		todo, err = s.taskTodoForConversation(conversation, id)
-		if err == nil && (s.planRequestGate(task) != "" || s.requestStartPending(ctx, todo)) {
-			err = i18n.Err("assistant-tasks.request_new_plan")
-		}
-		if err == nil && task.Brief != nil {
-			err = s.checkContinuationScope(&task)
-		}
-		if err == nil {
-			stopped, err = s.stopContinuedTaskAgents(ctx, todo)
-		}
+		stopped, err = s.stopPlannedPredecessor(ctx, conversation, task)
 	} else {
 		stopped, err = s.reusableTodo(ctx, conversation, id, true)
 	}
@@ -1317,6 +1302,11 @@ func (s *Service) queueTodoRun(ctx context.Context, id string, restart bool, exp
 }
 
 // runPlanTaskStart is the shared start body; its caller owns the idle reservation through every return path.
+func taskStartUnconfirmed(err error) bool {
+	var lost startLinkLost
+	return startResultUnknown(err) || errors.As(err, &lost) || nodeMayHaveTaken(err) || errCode(err) == "identity_conflict"
+}
+
 func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTask, retry bool) {
 	t.planID, t.planIndex = planID, i
 	ctx, cancel := context.WithTimeout(context.Background(), t.planStartTimeout())
@@ -1543,9 +1533,7 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 		}
 	}
 	if t.startWithoutReplay() {
-		var remote *rpc.Error
-		if launched || startResultUnknown(err) || errors.As(err, &lost) || nodeMayHaveTaken(err) ||
-			errors.As(err, &remote) && remote.Code == "identity_conflict" {
+		if launched || taskStartUnconfirmed(err) {
 			if t.HandoffID != "" {
 				hctx, hcancel := context.WithTimeout(context.WithoutCancel(ctx), taskFailTimeout)
 				_, _ = s.recordTodoHandoffDelivery(hctx, t.HandoffID, t.Machine, "", "", handoffDeliveryUnknown, err.Error())

@@ -839,25 +839,25 @@ The assistant's snapshot says it on the task's line, and a supervised task's sup
 
 ## Restart auto-resume
 
-`assistant.restart_auto_resume` (also `GET/PUT /api/v1/assistant` `{"restart_auto_resume": true}`) is off by default.
-When on, `server/internal/assistant/restart_auto_resume.go` turns a durable supervised-run checkpoint into one bounded
-resume after a manager boot change or a node restart. Each linked Agent session has its own checkpoint and attempt
-history. Recovery sends to the recorded computer and session. The original single checkpoint remains readable and
-writable by older managers. Additional sessions keep their histories in separate rows.
+The Manager records an active checkpoint for each linked, supervised Agent when `todos_v2` or
+`assistant.restart_auto_resume` is enabled. It can read both the original single checkpoint and separate
+checkpoints for additional sessions. Recovery uses the recorded to-do, computer, session and interruption.
 
-A manager restart is evidence when the checkpoint names another boot epoch. A node restart is evidence only when the
-session is `interrupted`, or is `idle` / `done` with `stop_cause: "restart"`, and its update is newer than the last
-recovery attempt. Both paths fail closed for an offline computer, a closed task, an unmarked, manual, missing or inactive
-Agent, any review / needs-user / parked state, an owner wait, or a concluded task. A working, blocked, needs-you, user
-stopped or otherwise unproven session is not resumed.
+- With `assistant.restart_auto_resume` on, the Manager can resume a session that the computer reports as
+  interrupted or stopped by a restart. It reports a missing session, ambiguous manager-restart evidence, or an
+  exhausted attempt budget to the task's supervisor.
+- With only `todos_v2` on, the Manager reports interruptions to the supervisor and spends no automatic attempts.
+- With both switches off, the recovery sweep is dormant and retains existing checkpoints.
 
-The manager reserves an attempt before sending and refunds it when the node definitely did not take the message.
-A confirmed or unconfirmed delivery keeps the reservation so a sweep cannot replay it for the same restart.
-Attempts are capped at two, with a one-hour cooldown per session. Past the cap, the task's supervisor gets
-the normal `recovered` signal for review instead of another resume. Every resumed, escalated or failed attempt emits a
-structured audit log line with the task, computer, session, attempt and reason; no message content is logged. The resume
-instruction tells the Agent to verify the workspace and delivery state, avoid repeating completed work or uncertain
-external actions, and report blocked rather than guess.
+The opt-in remains off by default and is exposed through `GET/PUT /api/v1/assistant`
+(`{"restart_auto_resume": true}`). Recovery waits for the computer to report its inventory. It skips manual,
+inactive or user-stopped Agents and tasks that are concluded or waiting for review or owner input.
+
+The engine in `server/internal/assistant/todo/runtime/recovery.go` commits an `operation_id` before sending.
+A restarted Manager reuses that identity and checks the recipient's transcript for a matching receipt before
+sending again. A definite refusal spends no attempt. A confirmed or unconfirmed send counts once, with two
+attempts and a one-hour cooldown per session. Supervisor reports use the durable to-do Outbox. Resume instructions
+ask the Agent to verify the current workspace and delivery state before repeating work or any external action.
 
 ## Decision records
 
@@ -2208,9 +2208,12 @@ source lookup or fetch is recorded as `source_fetch_timeout` in its receipt.
 
 ### Auditable context handoff across providers and launchers (#12980)
 
-When a coding Agent cannot continue a to-do on its current provider or launcher (for example Claude Code → Codex, a Claude profile whose config directory lacks the latest transcript, gateway 503s, expired sign-in, or exhausted quota), the Manager builds and persists a deterministic, size-capped `TodoContextHandoff` record in `todo_context_handoffs` (`server/internal/db/todo_context_handoffs.go`, `server/internal/assistant/todo_context_handoff.go`, template `server/internal/prompts/agents/todo_context_handoff.md`).
+When a coding Agent cannot continue a to-do on its current provider or launcher (for example Claude Code → Codex, a Claude profile whose config directory lacks the latest transcript, gateway 503s, expired sign-in, or exhausted quota), the Manager builds and persists a deterministic, size-capped `TodoContextHandoff` record in `todo_context_handoffs` (`server/internal/db/todo_context_handoffs.go`, `server/internal/assistant/todo_context_handoff.go`, `server/internal/assistant/todo_context_snapshot.go`, template `server/internal/prompts/agents/todo_context_handoff.md`).
 
 - **Inputs and auditability (no model call)**: assembled deterministically from the to-do brief (with exact `brief_revision`), effective recorded decisions, bounded predecessor transcript (`session.items`, anchored to `source_ranges`), and a scoped Git workspace snapshot (`git.review` against `HEAD`, labeled with `diff_ref`). Unreadable or truncated sources are labeled explicitly in `missing_sources`. Regeneration creates a new handoff record with `supersedes_id` pointing to the prior artifact while preserving earlier artifacts for audit.
+- **Commit before stopping**: the owner command and plan continuation commit the snapshot before asking the
+  predecessor to stop. They recheck the predecessor, brief and permissions before the stop. The shared task launch
+  uses the saved snapshot and its identity for the first launch. A failed snapshot write leaves the predecessor running.
 - **Prompt order and delivery tracking**: the exact persisted `summary` text is injected as the first context block before the replacement Agent's task prompt. Delivery status is tracked explicitly (`pending` → `accepted` with `target_session` and `delivered_at`, `rejected` on definite startup refusal while preserving recoverable task state, or `unknown` when launch confirmation is lost — unknown deliveries remain pending and are never auto-replayed).
 - **Idempotency and concurrency**: `(todo_id, operation_id)` is unique and combined with the per-to-do single-flight start claim so retrying the same operation or racing two requests cannot start two active workers or inject context twice.
 - **Safety refusal, approval, permission, and quiescence guards**:

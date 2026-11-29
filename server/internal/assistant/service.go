@@ -266,10 +266,9 @@ type Service struct {
 	prepared     map[string]preparedState
 
 	epoch string
-	// todosV2BootEpoch is the stable per-process boot epoch for todos_v2 restart recovery (#16099).
+	// recoveryBootEpoch is the stable per-manager boot epoch for restart recovery (#16099).
 	// Lazily initialized when a zero-value Service{} is constructed in tests.
-	todosV2BootEpoch     atomic.Pointer[string]
-	todosV2RecoverySwept atomic.Bool
+	recoveryBootEpoch atomic.Pointer[string]
 	// born is when this manager started: a background supervisor started before it may be in a profile with no login
 	// (backgroundSignedOut).
 	born  time.Time
@@ -313,7 +312,7 @@ type Service struct {
 	progress         progressBook           // supervise_progress.go
 	preempt          preemptBook            // owner_preempt.go
 	tbriefs          taskBriefBook          // task_brief.go
-	handoffs         todoContextHandoffBook // todo_context_handoff.go
+	handoffs         todoHandoffRecordStore // test store, used only when the manager has no database
 	search           searchIndex            // search_index.go
 
 	deletedConversations conversationDeleteBook // conversation_delete.go
@@ -513,7 +512,7 @@ func New(o Options) *Service {
 		}
 	}
 	bootEpoch := "boot_" + randomHex(8)
-	s.todosV2BootEpoch.Store(&bootEpoch)
+	s.recoveryBootEpoch.Store(&bootEpoch)
 	s.setStore(o.Store)
 	s.inbox.lang = func() i18n.Lang { return s.lang(context.Background()) }
 	s.remoteImages = remoteimage.New(remoteimage.Options{CacheDir: o.RemoteImageCache, Logf: o.Logf, DoH: s.remoteImageDoH})

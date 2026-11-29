@@ -616,7 +616,10 @@ Contexts meet in the application.
 
 Where application modules meet, the seam is an `application seam` package: it exports no field or variable and takes
 no `any`, `interface{}` or map of them, so a wrong port is a compile error, never a nil branch at run time. Hooks
-receive domain values. An exported method on an exported seam struct keeps its receiver's fields private.
+receive domain values. Exported seam structs (and non-alias defined types over local structs) also follow
+`core-field-name` and `core-distinct-shape`: a one-field struct names its field for the type (`ModuleName{moduleName}`
+or `ModuleID{module}`) and no two exported structs share a field list, so callers cannot convert one seam value into
+another across packages. An exported method on an exported seam struct keeps its receiver's fields private.
 For example, a loop name can answer whether it matches a name, and a registry can run its loops. Returning
 the name's text or the registry's loop list lets another module read that state directly.
 The check follows local type definitions and receiver aliases. When build variants declare the same type,
@@ -743,8 +746,8 @@ stated above; #15088 lists the ones known.
 | `core-tag` | no struct tags in a core or the kit | the package |
 | `core-bare-type` | no exported type over a basic, slice, map, array, func or chan type | the package |
 | `core-alias` | no exported alias | the package |
-| `core-field-name` | a one-field struct's field is named for its type | the package |
-| `core-distinct-shape` | no two exported structs of a package share a field list | the package |
+| `core-field-name` | in a core or seam, an exported one-field struct's field is named for its type | the package |
+| `core-distinct-shape` | in a core or seam, no two exported structs (including non-alias defined types over a local struct) share a field list | the package |
 | `core-primitive-field` | a struct with more than one field holds no primitive, a kit type's argument, a name of the package's own and a computing standard-library named primitive type (`sort.StringSlice`, `strings.Builder`, `bytes.Buffer`, …) included | the package |
 | `core-primitive-signature` | primitives, a kit type's argument, a name of the package's own and a computing standard-library named primitive type included, only as `ParseX` parameters, `bool` results and `Wire`'s result | the package |
 | `core-collection` | slices and maps in exported signatures, a kit type's argument, a name of the package's own and a computing standard-library named slice type (`sort.StringSlice`, `bytes.Buffer`, …) included, only as `NewX` and `RestoreX` parameters | the package |

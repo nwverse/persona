@@ -264,6 +264,9 @@ func (g superviseSignal) id() string {
 	if g.Kind == sigPRConflict && g.PRURL != "" {
 		return g.Todo + "|" + g.Kind + "@" + g.PRURL
 	}
+	if g.Kind == sigRecovered && hasTodoDelivery(g) {
+		return g.Todo + "|" + g.Kind + "@" + g.Key
+	}
 	if g.Kind == sigPRMerged {
 		id := g.Todo + "|" + g.Kind + "@" + normalizePRKey(g.PRURL)
 		if g.GenerationKey != "" {
@@ -1474,13 +1477,9 @@ func (s *Service) superviseWatch(ctx context.Context, now time.Time) {
 	groups := allStoppedTaskGroups(tasks)
 	cfg := s.settings(ctx)
 	todosV2 := cfg.todosV2On()
-	autoResume := cfg.restartAutoResumeOn()
-	recoveryOn := todosV2 || autoResume
-	if todosV2 && !autoResume {
-		s.maybeRunStartupRestartRecovery(ctx, lists)
-	}
-	if autoResume {
-		s.runRestartAutoResumeSweep(ctx, now, lists)
+	recoveryOn := todosV2 || cfg.restartAutoResumeOn()
+	if err := s.runRestartRecovery(ctx, cfg, now, lists); err != nil {
+		s.logf("restart recovery: %v", err)
 	}
 	backfilled := 0
 	for _, t := range tasks {
