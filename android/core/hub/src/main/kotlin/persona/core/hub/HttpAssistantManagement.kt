@@ -368,6 +368,8 @@ class HttpAssistantManagement private constructor(
     override suspend fun notes(): AssistantNotes = JsonCodec.decodeFromJsonElement(assistant())
     override suspend fun setNotes(text: String) { assistant("PUT", body = buildJsonObject { put("notes", text) }) }
     override suspend fun memory(): List<MemoryFile> = assistant("GET", "memory").list("files")
+    override suspend fun memoryCards(): List<MemoryFile> =
+        request("GET", listOf("api", "v1", "assistant", "memory"), query = mapOf("view" to "cards")).list("files")
     private fun memoryName(name: String): String {
         require(name.isNotBlank() && name != "." && name != ".." && '/' !in name && '\\' !in name)
         return name
@@ -375,6 +377,13 @@ class HttpAssistantManagement private constructor(
     override suspend fun saveMemory(name: String, content: String) {
         assistant("PUT", "memory", memoryName(name), body = buildJsonObject { put("content", content) })
     }
+    override suspend fun editMemory(name: String, edit: MemoryEdit): MemoryFile =
+        JsonCodec.decodeFromJsonElement(assistant("PATCH", "memory", memoryName(name), body = buildJsonObject {
+            put("revision", edit.revision)
+            edit.title?.let { put("title", it) }
+            edit.category?.let { put("category", it) }
+            edit.body?.let { put("body", it) }
+        }))
     override suspend fun deleteMemory(name: String) { assistant("DELETE", "memory", memoryName(name)) }
     override suspend fun places(): List<SavedPlace> = assistant("GET", "places").list("places")
     private fun placeId(id: String): String {

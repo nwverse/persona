@@ -120,7 +120,9 @@ runs on every failure path, including cancellation; a Hub process that dies mid-
 may leave a staging directory. The next preflight removes it under the backup lock. Snapshot JSON, SQL dumps and file history keep their existing privacy rules.
 
 The host needs Git, Python 3.11+, Node matching `web/package.json`, Go matching `server/go.mod`,
-and compatible `pg_dump`/`pg_restore` tools with access to every included database. Their libpq
+and compatible `pg_dump`/`pg_restore` tools with access to every included database. The Hub runs the helper with `python3` when it is 3.11 or later, otherwise with the newest
+`python3.14` to `python3.11` on its `PATH`, and says so when there is none; a build tool that is
+not on the service's `PATH` is named in the failure. Their libpq
 shared library must be discoverable by Python. The helper parses URI and keyword connections
 with libpq, then passes their explicit fields through libpq environment variables. It does not
 put connection strings or passwords in process arguments or receipts. Invalid connections and
@@ -204,6 +206,16 @@ compressed and native program hashes and history members. Staged programs get an
 native-hash check after copying. Malformed metadata is rejected as `ValueError`; unknown or
 damaged snapshots stay on disk for manual inspection and are not pruned as verified material.
 Invalid schemas are omitted from listings; payload damage is checked before application.
+
+Two full-credential reads serve the backup browser in Hub settings.
+`GET /api/v1/hub/update/backup-scope?path=...` shows one level of the live runtime, with
+inclusion and purpose from the declared policy. Live folder sizes are omitted.
+`GET /api/v1/hub/update/backups/{id}/entries?path=...` shows the paths actually saved,
+including files retained by older policies. A saved folder's count and byte size describe
+the regular file payloads stored under it, excluding links. Program and database artifacts
+use their stored sizes. Both reads start at the root when the path is empty, and return
+logical paths and breadcrumbs for navigation. Configured and saved external roots use
+logical identifiers. Links are shown as leaves. The endpoints return metadata only.
 
 Source settings accept only the exact values `release`, `beta` and `web-dev`; invalid supplied values
 are rejected before changing any preference or selection. A manual request overtaken while

@@ -262,15 +262,17 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		return "", fmt.Errorf("user_check applies to accepted only")
 	}
 	closesTask := verdict == reviewCancelled || verdict == reviewAccepted && !a.UserCheck
-	var untouched SessionRef
+	var exempt taskCloseExempt
 	if closesTask {
-		if activityErr := s.taskCloseActivityError(ctx, t, time.Now()); activityErr != nil {
+		// A cancellation by the supervising conversation is not held by an open page alone (taskCloseExempt.viewers).
+		exempt.viewers = verdict == reviewCancelled && !background
+		if activityErr := s.taskCloseActivityErrorExcept(ctx, t, time.Now(), exempt); activityErr != nil {
 			var hold *taskCloseHoldError
 			runtimeWork := errors.As(activityErr, &hold) && hold.work != nil
 			if !runtimeWork && verdict == reviewCancelled && !background {
-				untouched = s.untouchedDispatch(ctx, t)
+				exempt.untouched = s.untouchedDispatch(ctx, t)
 			}
-			if untouched.SessionID == "" || s.taskCloseSnapshotErrorExcept(t, time.Now(), untouched) != nil {
+			if exempt.untouched.SessionID == "" || s.taskCloseSnapshotErrorExcept(t, time.Now(), exempt) != nil {
 				return "", s.taskCloseToolError(ctx, s.deferTaskReview(ctx, t.ID, activityErr))
 			}
 		}
@@ -307,8 +309,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			return "", err
 		}
 	}
-	// A bare accept still needs to settle any outstanding owner instruction or request. A declared contract with
-	// checked criteria supplies the scope of a bare review; owner verification still checks the review evidence.
+	// A bare accept still needs to settle any outstanding owner instruction or request.
 	// An outcome of cannot and an explicit needs_user withdrawal have their own closure rules.
 	if verdict == reviewAccepted && t.DoneAt == nil && !a.UserCheck {
 		if _, why := s.ownerInstructionBlock(ctx, t); why != "" {
@@ -316,20 +317,8 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 				"done_when with task_scope and re-review, or use accepted with user_check so the owner explicitly confirms the result")
 		}
 	}
-	if verdict == reviewAccepted && a.Outcome != outcomeCannot && !withdraw {
-		reason := strings.TrimSpace(a.Reason)
-		guard := s.bareAcceptGuardError
-		if a.UserCheck {
-			guard = s.acceptEvidenceGuardError
-		}
-		if err := guard(ctx, t, note, reason, checks, a.AlsoDone); err != nil {
-			return "", err
-		}
-		scope := ""
-		if a.FollowUpTodoID != "" {
-			scope = a.DeferredScope // the linked to-do is checked inside the write boundary below
-		}
-		if err := s.closeoutFollowUpError(ctx, t, scope); err != nil {
+	if verdict == reviewAccepted && a.Outcome != outcomeCannot && !withdraw && !a.UserCheck {
+		if err := s.acceptOpenDecisionError(t); err != nil {
 			return "", err
 		}
 	}
@@ -398,7 +387,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		if verdict == reviewCancelled {
 			reason = "取消：" + cmp.Or(clip(oneLine(note), 80), "不做了")
 		}
-		closing = &taskReviewClose{reason: reason, accepted: verdict == reviewAccepted, untouched: untouched, ownerDelivery: ownerDelivery}
+		closing = &taskReviewClose{reason: reason, accepted: verdict == reviewAccepted, exempt: exempt, ownerDelivery: ownerDelivery}
 	}
 	var findingErr error
 	var parkTargetErr error
@@ -686,8 +675,8 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 					// The supervisor took its needs_user back: no conclusion card, no push, no closed report (the owner
 					// was never asked by anyone but the supervisor, and nothing of this is theirs to read).
 					s.dropTaskReport(t.ID)
-				case closed && ownerDelivery != nil:
-					s.dropTaskReport(t.ID) // its result is already in the originating conversation
+				case closed && ownerDelivery.messageID() != "":
+					s.dropTaskReport(t.ID) // the checked reply or the committed notice carries this task's result
 				case closed && ledger && verdict == reviewAccepted:
 					// The conclusion is the one push about it: its card, not a line in the task report (#1226).
 					s.dropTaskReport(t.ID)
@@ -1080,7 +1069,7 @@ func (s *Service) reviewDoneTodoLocked(ctx context.Context, id string, close *ta
 				if !close.ownerDelivery.current(s, t) {
 					return errOwnerResultNeedsReview
 				}
-				return s.taskCloseSnapshotErrorExcept(t, time.Now(), close.untouched)
+				return s.taskCloseSnapshotErrorExcept(t, time.Now(), close.exempt)
 			}
 			if work := s.unconfirmedTaskClose(ctx, t); work != nil {
 				return &taskCloseHoldError{todo: t.ID, work: work}
@@ -1136,7 +1125,7 @@ func (s *Service) reviewDoneTodoLocked(ctx context.Context, id string, close *ta
 				activityErr = errOwnerResultNeedsReview
 				return false
 			}
-			if activityErr = s.taskCloseSnapshotErrorExcept(*t, time.Now(), close.untouched); activityErr != nil {
+			if activityErr = s.taskCloseSnapshotErrorExcept(*t, time.Now(), close.exempt); activityErr != nil {
 				return false
 			}
 		}

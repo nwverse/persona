@@ -570,7 +570,7 @@ func (s *Service) updateSupervision(ctx context.Context, id string, change func(
 type taskReviewClose struct {
 	reason        string
 	accepted      bool
-	untouched     SessionRef
+	exempt        taskCloseExempt
 	ownerDelivery *ownerResultDelivery
 	closed        bool
 	row           *db.TodoRow
