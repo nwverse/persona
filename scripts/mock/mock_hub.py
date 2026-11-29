@@ -22775,6 +22775,34 @@ if os.environ.get("MOCK_TURN_IMAGES"):
             "mcp__persona__computer_state", {"machine": "studio"}, "屏幕上：Safari（首页）、备忘录", 2, (SHOT_SCREEN, 504, 328)) + [
             it("assistant", "text", 1, text="Studio 上开着 Safari（博客首页）和备忘录，备忘录里是一张发布前的检查清单。")]
     ITEMS[BLOG] = ITEMS[BLOG] + _ask  # it() numbers lines in order: appended ones come after
+# MOCK_VIEWER_SHAPES=1: the blog conversation's last turn reads three large made-up pictures, for the image viewer's
+# zoom (#18225, ImageViewerZoomTests): a very tall one, a very wide one, and last a square one whose top half is a
+# diagram and whose bottom half is plain white. Each has a dark band along its top edge and a colored mark in every
+# corner, so a screenshot shows which edges are on screen. `-openViewedImage 3` opens the square one from the turn's
+# strip, with the zoom transition a tap has.
+def _viewer_shape(w, h, bg, blocks):
+    corner = 0.04 * min(w, h) / w, 0.04 * min(w, h) / h
+    marks = [(0, 0, corner[0], corner[1], (220, 38, 38)), (1 - corner[0], 0, 1, corner[1], (37, 99, 235)),
+             (0, 1 - corner[1], corner[0], 1, (22, 163, 74)), (1 - corner[0], 1 - corner[1], 1, 1, (234, 179, 8))]
+    return mock_shot(w, h, bg, (30, 41, 59), blocks + marks, bar_h=0.015 * min(w, h) / h)
+
+
+if os.environ.get("MOCK_VIEWER_SHAPES"):
+    _box = (255, 255, 255)
+    _square = _viewer_shape(1932, 1932, (255, 255, 255), [
+        (0.03, 0.04, 0.97, 0.47, (241, 237, 229))] + _cards(0.07, 0.13, 3, _box, x0=0.06, x1=0.94) + [
+        (0.06, 0.17, 0.94, 0.24, (169, 84, 64))] + _cards(0.28, 0.34, 2, _box, x0=0.06, x1=0.94) + [
+        (0.06, 0.38, 0.94, 0.44, _box), (0.06, 0.48, 0.5, 0.49, (148, 163, 184))])
+    _tall = _viewer_shape(1000, 4800, (250, 250, 250),
+                          [(0.06, 0.03 + i * 0.06, 0.94, 0.07 + i * 0.06, (228, 228, 231) if i % 3 else (20, 184, 166))
+                           for i in range(16)])
+    _wide = _viewer_shape(4800, 1000, (207, 229, 245),
+                          [(0.0, 0.62, 1, 1, (122, 162, 108))] + [(0.05 + i * 0.12, 0.3, 0.1 + i * 0.12, 0.62, (71, 85, 105))
+                                                                  for i in range(8)])
+    _shapes = [it("user", "text", 2, text="这三张图帮我看一下")]
+    for _name, _pic in (("long-page", (_tall, 1000, 4800)), ("banner", (_wide, 4800, 1000)), ("architecture", (_square, 1932, 1932))):
+        _shapes += looked("Read", {"file_path": "/Users/me/code/blog/design/%s.png" % _name}, "", 2, _pic)
+    ITEMS[BLOG] = ITEMS[BLOG] + _shapes + [it("assistant", "text", 1, text="看完了：长图是首页的整页截图，横幅图和架构图都在设计稿里。")]
 # MOCK_RENDER=1: formulas and a diagram (docs/apple/ios.md "Math and diagrams"): the last turn of the release-notes conversation, and the algorithm document fixture.
 RENDER_MD = ("降雨概率按逻辑回归估：$p = \\sigma(w^\\top x + b)$，其中 \\(\\sigma(z) = 1/(1+e^{-z})\\)。损失是交叉熵：\n\n"
              "$$\nL = -\\frac{1}{n}\\sum_{i=1}^{n} \\big[y_i \\log p_i + (1-y_i)\\log(1-p_i)\\big]\n$$\n\n"

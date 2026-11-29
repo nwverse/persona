@@ -137,7 +137,7 @@
   "chat-interactions.always_scope_named",
   "chat-interactions.always_scope_saved",
   "chat-interactions.always_scope_tool",
-  "chat-interactions.answer_pending",
+  "chat-interactions.answer_",
   "chat-interactions.answered",
   "chat-interactions.approve",
   "chat-interactions.clear_field",

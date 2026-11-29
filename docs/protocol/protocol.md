@@ -2506,6 +2506,12 @@ clients' fallbacks are in [counts.md](counts.md); the hub's part is its "The hub
 | Any | `/api/v1/plugins/{id}/-/machines/{mid}/{path…}` | HTTP to the plugin's program on computer `mid` (`node.http`, `docs/extensions/extensions.md` ("Programs that run on computers")), WebSocket too: the hub opens a stream via `plugin.node.dial` and forwards, stripping `Authorization` and `token`; full-access devices only; plugin not enabled on this machine 404, machine offline 409, program not responding 502 |
 | Any | `/api/v1/plugins/{id}/{path…}` | Forwarded as is to the plugin's `/{path…}` (except paths starting with `/-/`) (WebSocket too), stripping `Authorization` and `token`; read-only device 403. The voice plugin's contract is in `docs/extensions/extensions.md` ("Voice") |
 
+For a terminal Codex question (#18265), the client sends the `Prefer: respond-async` header to receive HTTP 202 with
+`{"ok":true,"status":"queued"}`. Older clients receive HTTP 409 with code `answer_queued` and keep the question visible.
+The pending snapshot and card updates carry `answer_delivery` while an answer is queued, needs an action in the terminal,
+or is unconfirmed. The confirmed answer closes the card. If the Agent or question ended before delivery, the resolution
+event carries `answer_delivery: "codex_answer_gone"`.
+
 **Limits on reading files by path** (`file`, `file/download`, `file/thumb`, `file/convert`, `stat`, `fs`; the node's `pathguard.go`): only for authenticated clients (device tokens). Symlinks are resolved one segment at a time and **each segment is checked before it is looked at**, so anything reached through a link is blocked too, and the target is never touched:
 - **iCloud** (any segment containing `Library/Mobile Documents`, case-insensitive): touching it on a locked Mac hangs, so `stat` treats it as nonexistent and reads are refused.
 - **Sensitive files**: the whole directories `.ssh`, `.gnupg`, `.aws`, `.azure`, `.kube`, `.docker`, `.password-store`, `Library/Keychains`, `.local/share/keyrings`, `.config/gcloud`, `.config/gh` under home,

@@ -51,6 +51,10 @@ interface AssistantManagement {
         throw UnsupportedOperationException("Model pick unavailable")
     /** The conversation follows the default again (`DELETE …/conversations/{id}/model`): Follow default, Undo pick. */
     suspend fun clearModelPick(session: SessionKey): Unit = throw UnsupportedOperationException("Model pick unavailable")
+    /** `GET /api/v1/assistant/conversations/{id}/model/last-good`: last turn that ended without an error; null when none or 404. */
+    suspend fun lastGoodModel(session: SessionKey): LastGoodSpec? = null
+    /** `POST /api/v1/assistant/conversations/{id}/model/restore`: restores the last working setup; null on 404. */
+    suspend fun restoreLastGoodModel(session: SessionKey): LastGoodRestore? = null
     /**
      * Logical-conversation segment state for explicit cross-engine / runtime switching
      * (`GET /api/v1/assistant/conversations/{id}/segments?machine_id=...`, feature `assistant_segments`).
