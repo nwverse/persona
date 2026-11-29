@@ -690,11 +690,11 @@ function FailedOutboxRow({ item, i, machine }: { item: ActionableOutbox; i: numb
         title={title}
         tags={rowTags(title, [machine, session.space_name, tabLabel(session)])}
         detail={t(entry.inDoubt ? "home.outbox_uncertain" : "home.outbox_failed", { reason })}
-        pill={<Pill>{t(entry.inDoubt ? "chat-outboxbubbles.check" : "home.not_sent")}</Pill>}
+        pill={!entry.inDoubt || entry.checkFailed ? <Pill>{t(entry.inDoubt ? "chat-outboxbubbles.check" : "home.not_sent")}</Pill> : undefined}
         actions={
           <div className="flex flex-wrap gap-1.5 px-3 pb-2 pl-10.5">
             {entry.inDoubt ? (
-              <Button testId="outbox-check" busy={busy} onClick={() => void run(async () => {
+              entry.checkFailed && <Button testId="outbox-check" busy={busy} onClick={() => void run(async () => {
                 if (await checkOutbox(mid, sid, entry.id) === "unknown") toast(t(heldOnComputer(entry) ? "lib-outbox.still_held" : "lib-outbox.still_unknown"), "info");
               })}>{t("chat-outboxbubbles.check")}</Button>
             ) : (

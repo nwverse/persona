@@ -432,6 +432,7 @@
     <string name="agents_todo_state_needs_you">Needs you</string>
     <string name="agents_todo_state_unread">To review</string>
     <string name="agents_todo_state_working">In progress</string>
+    <string name="agents_todo_state_supervisor_handling">Supervisor handling</string>
     <string name="agents_todo_state_follow_up">Follow up</string>
     <string name="agents_todo_state_not_started">Not started</string>
     <string name="agents_todo_state_pr_conflicts">Merge conflicts</string>

@@ -35,5 +35,13 @@
   "graph_filter_kb": "To Knowledge {count}",
   "graph_filter_idle": "Can't Read {count}",
   "graph_empty": "Nothing brings things into the Inbox or the knowledge base yet.",
-  "graph_failed": "Couldn't read the relationships: {error}"
+  "graph_failed": "Couldn't read the relationships: {error}",
+  "flow_tabs": "Data flow views",
+  "flow_tab_overview": "Flow overview",
+  "flow_tab_rules": "Rules & connected work",
+  "flow_tab_sources": "All subscription sources",
+  "graph_paused": "Paused",
+  "graph_filter_issues": "Issues {count}",
+  "graph_filter_empty": "No sources match this filter.",
+  "graph_filter_reset": "Show all sources"
 }

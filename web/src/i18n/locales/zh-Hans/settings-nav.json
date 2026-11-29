@@ -1,5 +1,6 @@
 {
   "tab_general": "通用",
+  "tab_messaging": "消息",
   "tab_notifications": "通知",
   "tab_models": "模型",
   "tab_providers": "模型供应商",
@@ -18,6 +19,7 @@
   "tab_devices": "设备",
   "tab_hub": "这台 hub",
   "hint_general": "外观、导航和翻译",
+  "hint_messaging": "侧栏入口、消息源、个人 AI 助手与编码 Agent",
   "hint_notifications": "何时弹出通知和播放提示音",
   "hint_shortcuts": "键盘快捷键",
   "hint_advanced": "外观和 Hub 管理",

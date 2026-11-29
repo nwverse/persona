@@ -7,6 +7,8 @@ import persona.feature.assistant.R
 import persona.core.contracts.Machine
 import persona.core.contracts.api.AssistantConfig
 import persona.core.contracts.api.AssistantConfigUpdate
+import persona.core.contracts.api.AutoSupervisionMode
+import persona.core.contracts.api.StandingMemoryBytes
 import persona.core.contracts.api.AssistantManagement
 import persona.core.contracts.api.AssistantRefused
 import persona.core.contracts.api.AssistantSkills
@@ -379,6 +381,57 @@ internal class AssistantSettingsState(
             set { copy(config = updated) }
         }
         if (!ok) set { copy(config = this.config?.copy(mainSupervisesOwnTasks = !on)) }
+    }
+
+    /** Automatic supervision messages (#16475): confirmed by hub echo; older hubs write the boolean switch. */
+    suspend fun setAutoSupervisionMode(mode: AutoSupervisionMode) {
+        val config = state.value.config ?: return
+        val current = config.effectiveSupervisionMode ?: return
+        if (state.value.busy || current == mode || mode !in config.supervisionModeChoices) return
+        val update = if (config.supportsSupervisionOutcomes) {
+            AssistantConfigUpdate(autoSupervisionMode = mode)
+        } else {
+            AssistantConfigUpdate(autoSupervisionMessages = mode != AutoSupervisionMode.Off)
+        }
+        confirmConfigUpdate(update, SettingsText(R.string.assistant_settings_auto_supervision_mode_unconfirmed)) {
+            it.effectiveSupervisionMode == mode
+        }
+    }
+
+    /** Memory extension standing memory budget (#17862): confirmed by hub echo. */
+    suspend fun setStandingMemoryBytes(bytes: StandingMemoryBytes) {
+        val config = state.value.config ?: return
+        val current = config.memoryExtensionStandingBytes ?: return
+        if (state.value.busy || current == bytes || bytes !in StandingMemoryBytes.OPTIONS) return
+        confirmConfigUpdate(
+            AssistantConfigUpdate(memoryExtensionStandingBytes = bytes),
+            SettingsText(R.string.assistant_settings_standing_memory_unconfirmed),
+        ) { it.memoryExtensionStandingBytes == bytes }
+    }
+
+    private suspend fun confirmConfigUpdate(
+        update: AssistantConfigUpdate,
+        unconfirmed: SettingsText,
+        matches: (AssistantConfig) -> Boolean,
+    ) {
+        val config = state.value.config ?: return
+        val revision = configRevision
+        if (state.value.busy) return
+        var confirmed = true
+        val ok = perform(SettingsText(R.string.assistant_settings_save_failed), preferMessage = true) {
+            val updated = api.updateConfig(update)
+            currentCoroutineContext().ensureActive()
+            if (revision != configRevision) return@perform
+            val ownerMatches = config.manager == null || updated.manager == config.manager
+            if (!ownerMatches || !matches(updated)) {
+                confirmed = false
+                return@perform
+            }
+            set { copy(config = updated) }
+        }
+        if (ok && !confirmed && revision == configRevision) {
+            set { copy(notice = SettingsNotice(unconfirmed, error = true)) }
+        }
     }
 
     /**

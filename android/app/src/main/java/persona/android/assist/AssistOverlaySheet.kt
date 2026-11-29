@@ -2138,7 +2138,9 @@ private fun AssistStreamingTranscript(
         verticalArrangement = Arrangement.spacedBy(Tokens.Space.m),
     ) {
         items(turns, key = { it.id }) { turn ->
-            if (turn.fromUser) {
+            if (turn.isEventStrip) {
+                AssistOverlayEventStrip(turn)
+            } else if (turn.fromUser) {
                 Column(
                     Modifier.fillMaxWidth(),
                     horizontalAlignment = Alignment.End,

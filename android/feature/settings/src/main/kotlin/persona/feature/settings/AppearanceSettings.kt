@@ -64,6 +64,8 @@ fun AppearanceSettings(modifier: Modifier = Modifier, agentsDisplay: AgentListDi
     val palette = PersonaTheme.palette
     Column(modifier.fillMaxWidth()) {
         SidebarOptions(store)
+        Spacer(Modifier.height(Tokens.Space.m))
+        NeedsYouAutoOpenOption(store)
         Spacer(Modifier.height(Tokens.Space.l))
         Text(stringResource(R.string.settings_style_intro), style = PersonaTheme.type.callout, color = palette.ink2)
         Spacer(Modifier.height(Tokens.Space.l))
@@ -129,6 +131,22 @@ private fun SidebarOptions(store: AppStyleStore) {
         { store.setSidebar(SidebarLayout.entries[it]) },
         modifier = Modifier.testTag("settings-sidebar-layout"),
     )
+}
+
+@Composable
+private fun NeedsYouAutoOpenOption(store: AppStyleStore) {
+    val autoOpen by store.needsYouAutoOpen.collectAsState()
+    JGroupItem(GroupPosition.Single) {
+        JSwitchRow(
+            title = stringResource(R.string.settings_needs_you_auto_open),
+            checked = autoOpen,
+            onCheckedChange = store::setNeedsYouAutoOpen,
+            modifier = Modifier.testTag("settings-needs-you-auto-open"),
+            subtitle = stringResource(R.string.settings_needs_you_auto_open_hint),
+            subtitleLines = Int.MAX_VALUE,
+            titleLines = 3,
+        )
+    }
 }
 
 /**

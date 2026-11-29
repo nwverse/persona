@@ -240,14 +240,14 @@ class AssistantFeedPagingClipTest {
 
         rule.waitForIdle()
         assertEquals(
-            listOf("u3", "feed-new-note"),
+            listOf("u3", "empty-u3", "feed-new-note"),
             captured.lines.asReversed().map { it.id }.filterNot { it.startsWith("day-") },
         )
 
         rule.runOnIdle { hasOlder = false }
         rule.waitForIdle()
         assertEquals(
-            listOf("feed-old-note", "u3", "feed-new-note"),
+            listOf("feed-old-note", "u3", "empty-u3", "feed-new-note"),
             captured.lines.asReversed().map { it.id }.filterNot { it.startsWith("day-") },
         )
     }

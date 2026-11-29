@@ -1,5 +1,6 @@
 {
   "tab_general": "General",
+  "tab_messaging": "Messages",
   "tab_notifications": "Notifications",
   "tab_models": "Models",
   "tab_providers": "Model providers",
@@ -18,6 +19,7 @@
   "tab_devices": "Devices",
   "tab_hub": "This hub",
   "hint_general": "Appearance, navigation, and translation",
+  "hint_messaging": "Sidebar entry, messaging sources, AI assistants and coding Agents",
   "hint_notifications": "When to notify and play a sound",
   "hint_shortcuts": "Keyboard shortcuts",
   "hint_advanced": "Appearance and hub management",

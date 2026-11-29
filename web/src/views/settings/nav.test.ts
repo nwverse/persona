@@ -89,7 +89,7 @@ describe("settings sidebar groups", () => {
     expect(NAV_GROUPS.map((g) => g.key)).toEqual(["assistant", "device", "hub", "labs"]);
     expect(NAV_GROUPS.map((g) => g.tabs)).toEqual([
       ["models", "persona", "prompts", "integrations", "channels", "connectors", "sources", "extensions", "knowledge", "agents"],
-      ["general", "notifications", "shortcuts", "advanced"],
+      ["general", "messaging", "notifications", "shortcuts", "advanced"],
       ["hub", "avatar"],
       ["labs"],
     ]);
@@ -106,7 +106,9 @@ describe("settings sidebar groups", () => {
   });
 
   it("keeps the default appearance in General and the non-default looks under Advanced (#13398)", () => {
-    expect(NAV_GROUPS.find((g) => g.key === "device")!.tabs).toEqual(["general", "notifications", "shortcuts", "advanced"]);
+    expect(NAV_GROUPS.find((g) => g.key === "device")!.tabs).toEqual(["general", "messaging", "notifications", "shortcuts", "advanced"]);
+    expect(navGroups(true).find((g) => g.key === "device")!.tabs).toContain("messaging");
+    expect(navGroups(false).find((g) => g.key === "device")!.tabs).toContain("messaging");
     expect(settingsHref("advanced", null, false)).toBe("/settings?tab=advanced");
     // the default look (Match system / Light / Dark) and text size stay in General
     expect(searchSettings(t("settings.theme_dark")).groups).toContainEqual(expect.objectContaining({ tab: "general", anchor: "theme" }));

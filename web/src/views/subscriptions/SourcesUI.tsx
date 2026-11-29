@@ -25,7 +25,8 @@ import { useScopedAssistant } from "../settings/integrations/useScopedAssistant"
 const SourcesGraphView = lazyPage(() => import("./SourcesGraph").then((m) => m.SourcesGraphView));
 
 /** `onGraph`: the relationship view is shown or not (the page around it widens for it).
- *  `initialView`: defaults to `"list"` for legacy Settings › Inbox Sources; `"graph"` opens directly on SourcesGraph. */
+ *  `initialView`: defaults to `"list"` for legacy Settings › Inbox Sources; `"graph"` opens directly on SourcesGraph.
+ *  `listOnly`: embeds only the declarative sources list without the inner View switcher or trailing rules/connected work (used by integrations_v2 Data Flow). */
 type SourcesProps = {
   title: string;
   state?: string;
@@ -33,6 +34,7 @@ type SourcesProps = {
   onOpenSource?: (page: string) => void;
   initialView?: "list" | "graph";
   manager?: string;
+  listOnly?: boolean;
 };
 
 export function SourcesUI(props: SourcesProps) {
@@ -51,13 +53,15 @@ function ScopedSourcesUI({
   onGraph,
   onOpenSource,
   initialView = "list",
+  listOnly = false,
   name,
   client,
 }: SourcesProps & { client: ScopedAssistantClient; name: string }) {
   const manager = client.managerId;
   const context = useMemo(() => ({ assistant: name }), [name]);
   // A page opened on one source or extension keeps to it: no switch there.
-  const offered = useInboxSourcesGraphShown() && !state;
+  const graphShown = useInboxSourcesGraphShown();
+  const offered = !listOnly && graphShown && !state;
   const [graph, setGraph] = useState(initialView === "graph");
   const [opened, setOpened] = useState<string | null>(null);
   const [depth, setDepth] = useState(1);
@@ -83,6 +87,7 @@ function ScopedSourcesUI({
     </ExtensionOwnerScope>
   );
   const connectedWork = !state && <ExternalSourceSettingsEntry manager={manager} />;
+  if (listOnly) return <div data-settings-group="inbox-sources">{pages(state)}</div>;
   if (!offered) return <div data-settings-group="inbox-sources">{pages(state)}{!state && <InboxForwardSetting manager={manager} />}{connectedWork}</div>;
   if (graph && opened)
     return (

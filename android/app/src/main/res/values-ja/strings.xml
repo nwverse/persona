@@ -127,6 +127,7 @@
     <string name="app_assist_screen_disabled_by_settings">画面キャプチャオフ</string>
     <string name="app_assist_screen_open_settings">設定</string>
     <string name="app_assist_screen_only_prompt">このスクリーンショットを見てください。</string>
+    <string name="app_assist_event_view_details">イベントの詳細を見る</string>
     <string name="app_assist_replying">Persona が返信中…</string>
     <string name="app_assist_connecting">接続中…</string>
     <string name="app_assist_hub_unpaired_title">先に Persona を接続してください</string>

@@ -828,6 +828,26 @@ A done to-do, one with no Agent or queued start, and one intentionally waiting f
 
 The assistant's snapshot says it on the task's line, and a supervised task's supervisor gets the `orphaned` signal once (`docs/assistant/unified-entry.md`, "Supervision": the supervisor loop's signals). Clients that do not know the field show the to-do as before; showing it on the task card and row is each client's own work: the web (`docs/web/web.md`), Android (`docs/android/android.md`, "Closeout, decisions and tasks nobody works on") and the iOS app (`OrphanedLine`, `docs/apple/ios.md` "Closeout, orphaned tasks and answerable decisions (#3612, #3618, #3804)") do.
 
+## Restart auto-resume
+
+`assistant.restart_auto_resume` (also `GET/PUT /api/v1/assistant` `{"restart_auto_resume": true}`) is off by default.
+When on, `server/internal/assistant/restart_auto_resume.go` turns a durable supervised-run checkpoint into one bounded
+resume after a manager boot change or a node restart. The checkpoint records the acting boot epoch and whether the last
+recovery attempt succeeded; it is written only while a supervised Agent is working.
+
+A manager restart is evidence when the checkpoint names another boot epoch. A node restart is evidence only when the
+session is `interrupted`, or is `idle` / `done` with `stop_cause: "restart"`, and its update is newer than the last
+recovery attempt. Both paths fail closed for an offline computer, a closed task, an unmarked, manual, missing or inactive
+Agent, any review / needs-user / parked state, an owner wait, or a concluded task. A working, blocked, needs-you, user
+stopped or otherwise unproven session is not resumed.
+
+The attempt is recorded durably before the resume is sent, so a crash cannot produce a second automatic send for the
+same restart. Attempts are capped at two, with a one-hour cooldown per task. Past the cap, the task's supervisor gets
+the normal `recovered` signal for review instead of another resume. Every resumed, escalated or failed attempt emits a
+structured audit log line with the task, computer, session, attempt and reason; no message content is logged. The resume
+instruction tells the Agent to verify the workspace and delivery state, avoid repeating completed work or uncertain
+external actions, and report blocked rather than guess.
+
 ## Decision records
 
 A recorded owner decision that could not reach any Agent is handed to the assigned supervisor immediately through the
@@ -912,10 +932,18 @@ completed-task retirement. Change feedback records a new work round before relay
 the old Pass can no longer complete that round. Failed delivery is shown as failed, not as successful rework.
 The same applies to the owner's next message from the task card or directly in its Agent chat. A recorded Pass
 interrupted by a hub restart is completed by the acceptance recovery sweep, not left waiting for a second Pass.
-An accepted review without `user_check` normally completes the task immediately. An open, owner-requested read-only
-task or a task linked to a group Inbox item needs an owner-facing result first. Use personal verification for a result
-or `needs_user` for a decision. A recorded owner option in the current decision round lets the supervisor accept.
-An internal read-only inspection without a group Inbox source can still close on supervisor review.
+An accepted review without `user_check` normally completes the task immediately. For an open, owner-requested
+read-only task, the hub checks for a completed, visible assistant reply in the originating conversation after the
+latest Agent turn. A reply from an older Agent round, folded supervision and a tool receipt with no reply do not
+qualify. During a supervision turn in the originating conversation, the supervisor can put the result in `reason`
+or `note`. The hub promotes the turn and stores the result as an informational conversation notice in the same
+transaction as the review and closure. This lets the task finish even when the turn produces no further reply.
+The notice has no acknowledgement button. Matter-level reporting is tracked in #14415.
+
+Group Inbox tasks still require owner review. Use `user_check: true` for personal verification and `needs_user` for
+a decision. An open personal check or unanswered decision stays in Needs you even after a visible reply. A recorded
+owner option in the current decision round lets the supervisor accept. Internal read-only inspections without a
+group Inbox source can close on supervisor review.
 
 (#2056, `assistant/todo_ask.go`.) A to-do whose result waits for the owner carries that ask on itself, so the apps can show it in the to-do list and take it with one tap, not only the briefing and the Lark card.
 
@@ -1492,6 +1520,10 @@ An owner can set `{"require_accepted_after":true}` on the root to-do with `POST 
 An approved start is remembered across manager restarts and rechecked by the task queue (normally within a minute). After it clears prerequisites, normal capacity checks still apply. A waiting start checks the prerequisites it was approved with as well as any new links; removing a link or turning enforcement off does not waive that approval's prerequisites. To release work with revised prerequisites, cancel the old start and approve a new plan. If the manager loses confirmation of a launch, it does not send it a second time automatically: check the computer. This version does not support direct Retry or a `continues` handoff for gated starts; after a definitive failure, make a new plan on the same to-do and approve it.
 
 The manager uses the same prerequisite verdict for the to-do view, dependency wakes, the task queues, and the final launch check. A stored `after` mirror follows the live dependency, including reopening. Plain legacy `after` links still notify the supervisor and gate existing workspace queues. If a blocker read fails, the task stays queued for another check. Turning off To-dos v2 keeps an already approved PR wait in force until the existing blocker clears.
+
+Under To-dos v2, a bound target with no active or merged delivery PR contributes to `target_count` and keeps its `missing_pr` state when it holds the gate. The gate then omits `blocking_repo` and `blocking_pr`, and the binding alone leaves the task in its original list section. Gates held by an active delivery PR report the review, CI or merge state with the responsible repository and PR. Reference repositories contribute only to `reference_count` (#17937).
+
+An internal prerequisite in `active_blockers` carries its current `target_title` and optional `target_status` (`open`, `done` or `cancelled`). The original `target_ref` remains the edge reference. Two or more open to-dos waiting on the same prerequisite share a `shared_blockers` entry of kind `todo` with its title as `label` and its `target_todo_id` and `target_status` when available. A missing or inaccessible target has a localized label and no status or navigation link. A prerequisite-driven `wait` uses the linked to-do kind `todo_handoff` with the target title in `waiting_on`. Multiple blocker edges to the same prerequisite count as one wait (#17937).
 
 External PR observations run separately from the supervision tick and reuse recent results. A failed lookup backs off and leaves the blocker in place. The merge train tracks each PR by its canonical URL within its repository's queue. An observed conflict records a wait and can notify the supervisor. The rebase failure count tracks explicit attempt results.
 

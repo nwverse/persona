@@ -55,13 +55,11 @@ import { openTodoFromTag, sortTodos, TODO_STATUS_INFO, type TodoStatus } from ".
 import type { Machine, Session } from "../lib/types";
 import { Collapse, cx, EASE, Kbd, Menu, sidebarFoldMotion, useMenu, useNow, type MenuItem } from "../ui/atoms";
 import { StateTally, StatusMark } from "../ui/StatusMark";
-import { NoticeDot } from "../ui/NoticeDot";
 import { Icon } from "../ui/icons";
 import { HubNoticeLine as HubNoticeLineContent } from "./agents/HubNoticeRow";
 import { DeleteSessionDialog, RenameDialog, RenameSpaceDialog } from "./chat/SessionDialogs";
 import { AGENT_ARCHIVES_FEATURE } from "../lib/agent-archives";
 import { AgentRowMenu, MarkSeenDialog as MarkSeenDialogContent, NodeMenu, SpaceMenu } from "./AgentMenus";
-import { NodePrompt as NodePromptContent } from "./NodePrompt";
 import { SidebarUsage as SidebarUsageContent } from "./UsageBars";
 import type { MenuNode } from "../lib/node-actions";
 import type { MenuAt } from "../ui/menu-model";
@@ -129,7 +127,6 @@ export const HerdrNotices = memo(function HerdrNotices() {
 
 // Skip parent pushes with unchanged props; each leaf still receives its own state and subscription updates.
 const HubNoticeLine = memo(HubNoticeLineContent);
-const NodePrompt = memo(NodePromptContent);
 const SidebarUsage = memo(SidebarUsageContent);
 const LinkTodoDialog = memo(lazyDialog(() => import("./LinkTodoDialog").then((m) => m.LinkTodoDialog)));
 const BotmuxModeChip = lazy(() => import("./BotmuxModeChip"));
@@ -584,7 +581,6 @@ export function Sidebar({ route, onSearch, onNewAgent, onNavigate, workspaceActi
       })()}
       {/* subscription rate-limit windows (#2432): nothing is drawn without data */}
       <SidebarUsage />
-      <NodePrompt />
     </aside>
   );
 }
@@ -690,7 +686,6 @@ export function NavGrid({ showHubNotice, pages, more = [], activeKey, go, onNavi
           >
             <span className={cx("relative", active ? "text-ink" : "text-ink-3")} style={p.iconUrl ? undefined : pageIconStyle(p.color, active)}>
               <NavPageIcon icon={p.icon} iconUrl={p.iconUrl} size={17} stroke={1.8} logoClassName="size-[18px] rounded-[4px]" fallbackStyle={p.iconUrl ? pageIconStyle(p.color, active) : undefined} />
-              {p.notice && <NoticeDot className="absolute -top-0.5 -right-1 ring-2 ring-canvas" />}
               {p.badge !== undefined && (
                 <span className={cx("absolute -top-1.5 left-2.5 flex h-4 min-w-4 items-center justify-center whitespace-nowrap rounded-full px-1 text-[10px] font-semibold tabular-nums", BADGE_CLASS[p.badgeTone ?? "accent"])}>{p.badge}</span>
               )}

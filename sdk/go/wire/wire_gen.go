@@ -242,7 +242,8 @@ type SecretSpec struct {
 
 // Permissions: A closed vocabulary: a permission the hub does not know fails the install.
 type Permissions struct {
-	Network []string `json:"network,omitempty"`
+	Browser *BrowserPermission `json:"browser,omitempty"`
+	Network []string           `json:"network,omitempty"`
 	// The old way: the hub's full token. With hub scopes, the scopes win.
 	HubAPI bool `json:"hub_api,omitempty"`
 	// The scopes of the hub's API it calls: its token opens their routes only.
@@ -268,6 +269,13 @@ type Permissions struct {
 	// printed by the Agent's own command) to complete them with the account it is signed in with. Needed by
 	// contributes.auth_relay.
 	AuthRelay bool `json:"auth_relay,omitempty"`
+}
+
+// BrowserPermission: sites the extension may open with browser.run. Exact HTTPS origins only: no user information,
+// path, query, fragment or host wildcard. Hubs normalize the scheme and host to lowercase, drop a trailing slash and
+// the default port 443. This does not grant network access to the extension's own program.
+type BrowserPermission struct {
+	Sites []string `json:"sites"`
 }
 
 // StoragePermission: default-deny installation-scoped business data, separate from credentials. Only declared logical
@@ -1066,18 +1074,20 @@ type RPCError struct {
 
 // Values of ErrorCode.
 const (
-	ErrorCodeNotInitialized   = "not_initialized"
-	ErrorCodeUnknownMethod    = "unknown_method"
-	ErrorCodeWrongProtocol    = "wrong_protocol"
-	ErrorCodeNoCapability     = "no_capability"
-	ErrorCodeNoContribution   = "no_contribution"
-	ErrorCodePermissionDenied = "permission_denied"
-	ErrorCodeTimeout          = "timeout"
-	ErrorCodeUnsupported      = "unsupported"
+	ErrorCodeNotInitialized              = "not_initialized"
+	ErrorCodeUnknownMethod               = "unknown_method"
+	ErrorCodeWrongProtocol               = "wrong_protocol"
+	ErrorCodeNoCapability                = "no_capability"
+	ErrorCodeNoContribution              = "no_contribution"
+	ErrorCodePermissionDenied            = "permission_denied"
+	ErrorCodeBrowserSiteDenied           = "browser_site_denied"
+	ErrorCodeBrowserSiteGuardUnavailable = "browser_site_guard_unavailable"
+	ErrorCodeTimeout                     = "timeout"
+	ErrorCodeUnsupported                 = "unsupported"
 )
 
 // ErrorCodes are the values of ErrorCode, in order.
-var ErrorCodes = []string{"not_initialized", "unknown_method", "wrong_protocol", "no_capability", "no_contribution", "permission_denied", "timeout", "unsupported"}
+var ErrorCodes = []string{"not_initialized", "unknown_method", "wrong_protocol", "no_capability", "no_contribution", "permission_denied", "browser_site_denied", "browser_site_guard_unavailable", "timeout", "unsupported"}
 
 // Method: methods of the base; every other method is <namespace>.<method>, the namespace an extension point's.
 const (
@@ -3093,6 +3103,9 @@ type CardPart struct {
 // MessagingCapability: what a source supports (docs "3. Capabilities"). The apps show only what is supported; an
 // unknown one is ignored.
 const (
+	MessagingCapabilitySend              = "send"
+	MessagingCapabilityRead              = "read"
+	MessagingCapabilityReadOnly          = "read_only"
 	MessagingCapabilityAccounts          = "accounts"
 	MessagingCapabilityPinned            = "pinned"
 	MessagingCapabilityMentions          = "mentions"
@@ -3113,7 +3126,7 @@ const (
 )
 
 // MessagingCapabilities are the values of MessagingCapability, in order.
-var MessagingCapabilities = []string{"accounts", "pinned", "mentions", "attachments", "attachment_replies", "threads", "topics", "reactions", "read_receipts", "chat_pins", "profiles", "url_previews", "documents", "doc_comments", "posts", "edit_history", "translation"}
+var MessagingCapabilities = []string{"send", "read", "read_only", "accounts", "pinned", "mentions", "attachments", "attachment_replies", "threads", "topics", "reactions", "read_receipts", "chat_pins", "profiles", "url_previews", "documents", "doc_comments", "posts", "edit_history", "translation"}
 
 // MessagingComposerMode: A message box mode besides plain (docs "7. Composer modes"): what is sent is handled by the
 // extension (encoded, sealed).
@@ -9013,6 +9026,7 @@ var newDef = map[string]func() any{
 	"NodePermissions":               func() any { return new(NodePermissions) },
 	"SecretSpec":                    func() any { return new(SecretSpec) },
 	"Permissions":                   func() any { return new(Permissions) },
+	"BrowserPermission":             func() any { return new(BrowserPermission) },
 	"StoragePermission":             func() any { return new(StoragePermission) },
 	"Contributes":                   func() any { return new(Contributes) },
 	"SkillItem":                     func() any { return new(SkillItem) },

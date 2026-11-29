@@ -59,8 +59,9 @@ class LinesFixtureTest(private val name: String, private val fixture: FixtureRea
         val frozen = (input["frozen"] as? JsonObject)?.let {
             Frozen(it.number("seq")!!, it.number("part")!!, it.text("live_turn_id"))
         }
+        // Schema v1 shared line fixtures predate EmptyResponse fallback verdicts; keep them suppressed here.
         val options = LineOptions(input.text("live_turn_id"), input.strings("open_work").toSet(), frozen,
-            input["pending_interaction_ids"]?.let { input.strings("pending_interaction_ids") })
+            input["pending_interaction_ids"]?.let { input.strings("pending_interaction_ids") }, stale = true)
         if (input.flag("check_prefixes")) {
             val store = LineStore()
             assertEquals(chatLines(emptyList(), options), store.snapshot(options))
@@ -197,6 +198,7 @@ private class Projection(val tasks: TaskIndex, val menu: List<String?>, val now:
             is ChatLine.ModelChange -> obj("type" to "model_change", "from" to line.from, "to" to line.to)
             is ChatLine.EngineChanged -> obj("type" to "engine_change", "from" to line.change.from, "to" to line.change.to)
             is ChatLine.ModeChange -> obj("type" to "mode_change", "kind" to line.change.kind, "at" to line.change.at)
+            is ChatLine.EmptyResponse -> obj("type" to "empty_response", "user_id" to line.user.id)
         }
         content.forEach { (key, value) -> put(key, value) }
     }

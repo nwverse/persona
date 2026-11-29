@@ -67,7 +67,7 @@ class CompactionsTest {
     /** The summary without its boundary (on an older page) stands in for it; Codex's bare notice is one too. */
     @Test fun aSummaryAloneOrABareNoticeIsADivider() {
         val alone = chatLines(listOf(notice(1, ContinuedNotice), item(2, "text", "继续", "user"))).lines
-        assertEquals(listOf("divider", "user"), (kinds(alone)).zhAny())
+        assertEquals(listOf("divider", "user", "EmptyResponse"), (kinds(alone)).zhAny())
         val codex = chatLines(listOf(item(1, "text", "a", "user"), item(2, "text", "b"), notice(3, CompactedNotice))).lines
         assertEquals(listOf("user", "reply", "divider"), (kinds(codex)).zhAny())
         assertNull(dividers(codex).single().trigger)

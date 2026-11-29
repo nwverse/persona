@@ -782,6 +782,12 @@ Only at iPhone compact width; iPad, open iPhone Duo, Mac and watch remain unchan
 | Chat | User bubbles share Agents-chat colors (`Theme.userBubble` from the interface style, #2647; previously shell-specific neutral gray) |
 | Slow network | Small pill below the top bar (Waiting for network / Connecting…), shared by both pages; the page switch occupies the original title area |
 
+**Clear context and routed attachments (#18013):** the main chat's `+` panel no longer duplicates **Clear context**;
+the `/` list and the avatar/top-bar and sidebar menus keep it. A running turn, waiting cards or unsent attachments first
+show the app's confirmation; success shows an eight-second **Open Chat** action for the archived conversation. The
+`RouteChip` × uses the 44 pt tap-target helper. An attachment with a route opens **Send to Persona** / **Open Chat**
+instead of silently falling back to Persona.
+
 Routing stays unchanged: all navigation still writes `AppModel.selectedTab` (notifications, Siri, hand to Persona, Inbox rows…); the shell treats `.assistant` / `.chats` as its pages,
 `.mail` as "push Inbox on Assistant", `.settings` as "open Settings sheet", then returns to the original page. Foreground page has one source, `ShellState.page`;
 writing `selectedTab` forwards immediately to the shell (not through `onChange`), and switch segments and dragging use it too: see `docs/apple/shell.md`.
@@ -3616,10 +3622,11 @@ name, then the install code sheet of Settings › Assistants) and **Manage Assis
 installing opens its install code: the one this header made while it lasts, else a new one (`ManagersModel.showCode`; the hub
 keeps no code to show again). What the list presents (the name alert, the code sheet, Settings) waits until the popover is
 gone (its `onDisappear`), not for a fixed delay: UIKit refuses a presentation while the popover is still leaving. At the
-accessibility text sizes the header leaves out the face so the name fits, and the list gives way to the screen's width. The
-header and its list appear once a roster is known (read in this run, or kept from the last launch) and the current assistant
-can be shown, including with one installed assistant (an offline one counts, one still installing doesn't). A one-assistant
-roster has no Default chip, and **New Assistant** and **Manage Assistants…** stay below it. On a hub without a roster,
+accessibility text sizes the switcher leaves out the face so the name fits, and the list gives way to the screen's width.
+Once a roster is known (read in this run, or kept from the last launch) and the current assistant can be shown, exactly one
+installed assistant renders `AssistantStaticHeader` as a static title (an offline one counts, one still installing doesn't);
+two or more render the switcher and its list above. With one assistant the roster stays reachable from Settings' Switch,
+where **New Assistant** and **Manage Assistants…** remain available. On a hub without a roster,
 `AppModel.showsAssistantSwitcher` is false and the sidebar keeps the persona's name as its title.
 
 **Hubs in the switcher** (#12594, [multi-hub.md](../protocol/multi-hub.md)): with several groups of hubs the list starts with

@@ -356,6 +356,7 @@ data class ExtensionSecretSpec(
  */
 @Serializable
 data class ExtensionPermissions(
+    val browser: ExtensionBrowserPermission? = null,
     val network: List<String>? = null,
     /**
      * The old way: the hub's full token. With hub scopes, the scopes win.
@@ -398,6 +399,16 @@ data class ExtensionPermissions(
      * contributes.auth_relay.
      */
     @SerialName("auth_relay") val authRelay: Boolean? = null,
+)
+
+/**
+ * Sites the extension may open with browser.run. Exact HTTPS origins only: no user information, path, query, fragment
+ * or host wildcard. Hubs normalize the scheme and host to lowercase, drop a trailing slash and the default port 443.
+ * This does not grant network access to the extension's own program.
+ */
+@Serializable
+data class ExtensionBrowserPermission(
+    val sites: List<String> = emptyList(),
 )
 
 /**
@@ -1553,9 +1564,11 @@ object ExtensionErrorCode {
     const val NO_CAPABILITY = "no_capability"
     const val NO_CONTRIBUTION = "no_contribution"
     const val PERMISSION_DENIED = "permission_denied"
+    const val BROWSER_SITE_DENIED = "browser_site_denied"
+    const val BROWSER_SITE_GUARD_UNAVAILABLE = "browser_site_guard_unavailable"
     const val TIMEOUT = "timeout"
     const val UNSUPPORTED = "unsupported"
-    val ALL = listOf("not_initialized", "unknown_method", "wrong_protocol", "no_capability", "no_contribution", "permission_denied", "timeout", "unsupported")
+    val ALL = listOf("not_initialized", "unknown_method", "wrong_protocol", "no_capability", "no_contribution", "permission_denied", "browser_site_denied", "browser_site_guard_unavailable", "timeout", "unsupported")
 }
 
 /**
@@ -4608,6 +4621,9 @@ data class ExtensionCardPart(
  * What a source supports (docs "3. Capabilities"). The apps show only what is supported; an unknown one is ignored.
  */
 object ExtensionMessagingCapability {
+    const val SEND = "send"
+    const val READ = "read"
+    const val READ_ONLY = "read_only"
     const val ACCOUNTS = "accounts"
     const val PINNED = "pinned"
     const val MENTIONS = "mentions"
@@ -4625,7 +4641,7 @@ object ExtensionMessagingCapability {
     const val POSTS = "posts"
     const val EDIT_HISTORY = "edit_history"
     const val TRANSLATION = "translation"
-    val ALL = listOf("accounts", "pinned", "mentions", "attachments", "attachment_replies", "threads", "topics", "reactions", "read_receipts", "chat_pins", "profiles", "url_previews", "documents", "doc_comments", "posts", "edit_history", "translation")
+    val ALL = listOf("send", "read", "read_only", "accounts", "pinned", "mentions", "attachments", "attachment_replies", "threads", "topics", "reactions", "read_receipts", "chat_pins", "profiles", "url_previews", "documents", "doc_comments", "posts", "edit_history", "translation")
 }
 
 /**

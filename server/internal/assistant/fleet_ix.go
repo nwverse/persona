@@ -1454,6 +1454,20 @@ func (s *Service) resolveActiveAnswer(ctx context.Context, id string, r proto.Re
 	// Everyone told of the answer (the channels, the task feeds) gets its secret fields masked, as the history keeps them;
 	// only the one waiting on the card (p.local, p.done) gets what was typed into them.
 	told := redacted(p.ix, r)
+	workCommitted := false
+	if p.local == nil && p.ix.ToolName == workCardTool && workResolutionSends(p.ix, r) {
+		_, err := s.workAnswerCommit(ctx, id, r, func() error {
+			err := s.writeQuestionOutcome(p.ix, status, by, told)
+			workCommitted = err == nil
+			return err
+		})
+		if err != nil {
+			s.releaseOwnerProposalClaim(p, err, true)
+			s.show(p.ix)
+			s.interactionResolvedSoon(context.Background(), InteractionResolved{Interaction: p.ix, Resolution: told, Status: "failed"})
+			return err
+		}
+	}
 	if p.local != nil {
 		err := p.local(ctx, r)
 		if err != nil {
@@ -1484,6 +1498,8 @@ func (s *Service) resolveActiveAnswer(ctx context.Context, id string, r proto.Re
 		if err := s.persistStandingInteraction(p, told, authorization); err != nil {
 			return err
 		}
+	} else if workCommitted {
+		_ = s.finishQuestionPersistence(p, nil)
 	} else if durableQuestion(p.ix) {
 		if err := s.persistQuestion(p, status, told); err != nil {
 			return err

@@ -20,6 +20,8 @@ import persona.core.contracts.Machine
 import persona.core.contracts.SessionKey
 import persona.core.contracts.api.AssistantConfig
 import persona.core.contracts.api.AssistantManagement
+import persona.core.contracts.api.AutoSupervisionMode
+import persona.core.contracts.api.StandingMemoryBytes
 import persona.core.contracts.api.AssistantPagesFeature
 import persona.core.contracts.api.AssistantRepository
 import persona.core.contracts.api.BackgroundSupervisor
@@ -184,6 +186,8 @@ private fun AssistantSettingsDetails(
             dashboards = { scope.launch { controller.setDashboards(it) } },
             showDashboards = dashboardsShown(LocalHubFeatures.current, owner, LocalManagerRoster.current?.defaultManagerId),
             superviseOwn = { scope.launch { controller.setMainSupervisesOwnTasks(it) } },
+            autoSupervisionMode = { scope.launch { controller.setAutoSupervisionMode(it) } },
+            standingMemory = { scope.launch { controller.setStandingMemoryBytes(it) } },
             closeEndedTerminals = { scope.launch { controller.setCloseEndedTerminals(it) } },
             ownerApproval = { scope.launch { controller.setOwnerReplyApproval(it) } },
             persistentOwnerCards = { scope.launch { controller.setPersistentOwnerActionCards(it) } },
@@ -295,6 +299,8 @@ private fun SettingsHome(
     /** The hub says `assistant_pages` and this page is the default assistant's (#15017): the Dashboards switch shows. */
     showDashboards: Boolean = false,
     superviseOwn: (Boolean) -> Unit = {},
+    autoSupervisionMode: (AutoSupervisionMode) -> Unit = {},
+    standingMemory: (StandingMemoryBytes) -> Unit = {},
     closeEndedTerminals: (Boolean) -> Unit = {},
     ownerApproval: (Boolean) -> Unit = {},
     persistentOwnerCards: (Boolean) -> Unit = {},
@@ -321,6 +327,7 @@ private fun SettingsHome(
     val renameScope = rememberCoroutineScope()
     val config = state.config
     val ready = config != null && !state.busy
+    val ownerReady = ready && (config?.manager == null || config.manager == owner)
     val resources = LocalResources.current
     JListPage(
         title = stringResource(R.string.assistant_settings_title), onBack = onBack, refreshing = state.loading && config != null, onRefresh = onRefresh,
@@ -423,6 +430,13 @@ private fun SettingsHome(
                 Caption(stringResource(R.string.assistant_settings_you_caption, machineName))
             }
 
+            // #17862: standing memory budget for memory extensions; shown only when the hub reports it.
+            config.memoryExtensionStandingBytes?.let { standing ->
+                item("standing-memory") {
+                    AssistantStandingMemorySection(standing, ownerReady, standingMemory)
+                }
+            }
+
             config.mainTasksQuiet?.let { quiet ->
                 item("quiet") { JSectionHeader(stringResource(R.string.assistant_settings_quiet_header)) }
                 rows("quiet", listOf(
@@ -468,21 +482,35 @@ private fun SettingsHome(
                 item("dashboards-caption") { Caption(stringResource(R.string.assistant_settings_dashboards_caption)) }
             }
 
-            // #4927 / #5084: the background supervisor's off switch and its model, shown only by a hub that has it.
-            // The model row is there whichever way the switch is, as Settings › Model configuration lists the use: one
-            // rule for both pages. Its current value is on the page it opens.
-            config.mainSupervisesOwnTasks?.let { own ->
+            // #4927 / #5084 / #16475: task follow-up (main supervises own tasks, automatic supervision mode, background supervisor model).
+            val supervisionMode = config.effectiveSupervisionMode
+            if (config.mainSupervisesOwnTasks != null || supervisionMode != null) {
                 item("supervise") { JSectionHeader(stringResource(R.string.assistant_settings_supervise_header)) }
-                val superviseRows = mutableListOf<@Composable () -> Unit>({
-                    JSwitchRow(stringResource(R.string.assistant_settings_supervise_own), own, superviseOwn,
-                        leadingIcon = PersonaIcons.todo, enabled = !state.busy)
-                })
-                if (supervisorModel != null) superviseRows += {
-                    JRow(stringResource(R.string.assistant_settings_supervise_model),
-                        leadingIcon = PersonaIcons.model, enabled = ready, onClick = supervisorModel)
+                val superviseRows = mutableListOf<@Composable () -> Unit>()
+                config.mainSupervisesOwnTasks?.let { own ->
+                    superviseRows += {
+                        JSwitchRow(stringResource(R.string.assistant_settings_supervise_own), own, superviseOwn,
+                            leadingIcon = PersonaIcons.todo, enabled = !state.busy)
+                    }
+                }
+                if (supervisionMode != null) {
+                    superviseRows += {
+                        AssistantSupervisionModeRow(supervisionMode, config.supervisionModeChoices, ownerReady, autoSupervisionMode)
+                    }
+                }
+                if (config.mainSupervisesOwnTasks != null && supervisorModel != null) {
+                    superviseRows += {
+                        JRow(stringResource(R.string.assistant_settings_supervise_model),
+                            leadingIcon = PersonaIcons.model, enabled = ready, onClick = supervisorModel)
+                    }
                 }
                 rows("supervise", superviseRows)
-                item("supervise-caption") { Caption(stringResource(R.string.assistant_settings_supervise_caption)) }
+                if (config.mainSupervisesOwnTasks != null) {
+                    item("supervise-caption") { Caption(stringResource(R.string.assistant_settings_supervise_caption)) }
+                }
+                if (supervisionMode != null) {
+                    item("supervision-mode-caption") { Caption(stringResource(R.string.assistant_settings_auto_supervision_mode_caption)) }
+                }
             }
 
             // #10355: closing an Agent's terminal when its session ends, off by default; only from a hub that has it.
