@@ -16,8 +16,6 @@ type settingsPrefixStore interface {
 
 // Store is the assistant's durable state in Postgres (internal/db).
 type Store interface {
-	channelAdmissionStore
-
 	// Setting reads key into out; false when it was never written.
 	Setting(ctx context.Context, key string, out any) (bool, error)
 	PutSetting(ctx context.Context, key string, v any) error

@@ -33,6 +33,7 @@ type channelAdmissionPayload struct {
 }
 
 type channelAdmission struct {
+	store       channelAdmissionStore
 	seq         int64
 	reservation threadBindingReservation
 }
@@ -40,8 +41,8 @@ type channelAdmission struct {
 // admitChannelMessage commits the receipt, queue payload and any changed aliases together.
 // Only the route reservation is held in memory while a predecessor is delivering.
 func (s *Service) admitChannelMessage(ctx context.Context, id string, m channel.Message, action string) (*channelAdmission, error) {
-	st := s.store()
-	if st == nil {
+	st, ok := s.store().(channelAdmissionStore)
+	if !ok {
 		return nil, errChannelsUnread
 	}
 	v2, err := s.integrationsV2On(ctx)
@@ -125,7 +126,7 @@ func (s *Service) admitChannelMessage(ctx context.Context, id string, m channel.
 	}
 	c.st = state
 	c.admissions[seq] = struct{}{}
-	return &channelAdmission{seq: seq, reservation: reservation}, nil
+	return &channelAdmission{store: st, seq: seq, reservation: reservation}, nil
 }
 
 func (s *Service) loadChannelAdmissionsLocked(ctx context.Context, st channelAdmissionStore) error {
@@ -145,7 +146,7 @@ func (s *Service) loadChannelAdmissionsLocked(ctx context.Context, st channelAdm
 			continue
 		}
 		ref := threadBindingRef{channel: row.Channel, topic: channelTopicID{value: row.Topic}, channelGeneration: c.bindings.generation(row.Channel)}
-		a := channelAdmission{seq: row.Seq, reservation: c.bindings.reserve(ref)}
+		a := channelAdmission{store: st, seq: row.Seq, reservation: c.bindings.reserve(ref)}
 		c.admissions[row.Seq] = struct{}{}
 		go a.run(s, st)
 	}
@@ -154,8 +155,8 @@ func (s *Service) loadChannelAdmissionsLocked(ctx context.Context, st channelAdm
 }
 
 func (s *Service) recoverChannelAdmissions(ctx context.Context) {
-	st := s.store()
-	if st == nil {
+	st, ok := s.store().(channelAdmissionStore)
+	if !ok {
 		return
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
@@ -169,7 +170,7 @@ func (s *Service) recoverChannelAdmissions(ctx context.Context) {
 	s.sweepChannelAdmissionNotices(ctx, st)
 }
 
-func (a channelAdmission) run(s *Service, st channelAdmissionStore) {
+func (a channelAdmission) run(s *Service) {
 	ctx := s.runCtx()
 	c := &s.chans
 	defer func() {
@@ -185,7 +186,7 @@ func (a channelAdmission) run(s *Service, st channelAdmissionStore) {
 		case <-prev:
 		}
 	}
-	delivery := channelDelivery{store: st, sequence: a.seq, key: a.reservation.key}
+	delivery := channelDelivery{store: a.store, sequence: a.seq, key: a.reservation.key}
 	for ctx.Err() == nil {
 		if err := s.deliverChannelAdmission(ctx, &delivery); err == nil {
 			return

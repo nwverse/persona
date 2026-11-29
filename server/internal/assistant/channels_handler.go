@@ -42,7 +42,7 @@ func (s *Service) ChannelReceive(ctx context.Context, p ChannelReceive) error {
 	if admission == nil {
 		return nil // the provider repeated a receipt
 	}
-	go admission.run(s, s.store())
+	go admission.run(s)
 	return nil
 }
 

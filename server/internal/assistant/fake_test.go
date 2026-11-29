@@ -1246,7 +1246,7 @@ func (m *memStore) failKey(key string, err error) {
 }
 
 // noPlans is a store without the task_plans and assistant_feed tables.
-type noPlans struct{ channelAdmissionStore }
+type noPlans struct{}
 
 func (m *memStore) PutPlacement(ctx context.Context, p db.PlacementRow) error {
 	return m.PutSetting(ctx, "placement."+p.ID, p.Decision)

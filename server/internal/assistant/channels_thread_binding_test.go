@@ -103,7 +103,7 @@ func TestChannelReceiveTopicBridgeRetriesUntilOldQueuesDrain(t *testing.T) {
 	if err := receive(); !errors.As(err, &retry) || retry.Code != CodeTryAgain {
 		t.Fatalf("merge while a formerly independent queue is active = %v, want try_again", err)
 	}
-	held.run(s, store)
+	held.run(s)
 	if err := receive(); err != nil {
 		t.Fatal(err)
 	}

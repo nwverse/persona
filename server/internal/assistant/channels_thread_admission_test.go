@@ -412,6 +412,7 @@ func TestChannelReceiveSameThreadKeyInOtherChannelDoesNotWait(t *testing.T) {
 
 type admissionClaimStore struct {
 	Store
+	channelAdmissionStore
 	once     sync.Once
 	observed chan bool
 	release  chan struct{}
@@ -426,11 +427,12 @@ func (st *admissionClaimStore) InsertChannelAdmission(ctx context.Context, row d
 			<-st.release
 		})
 	}
-	return st.Store.InsertChannelAdmission(ctx, row, settings)
+	return st.channelAdmissionStore.InsertChannelAdmission(ctx, row, settings)
 }
 
 func TestChannelReceiveClaimReservesBeforePersistence(t *testing.T) {
-	st := &admissionClaimStore{Store: &memStore{}, observed: make(chan bool, 1), release: make(chan struct{})}
+	memory := &memStore{}
+	st := &admissionClaimStore{Store: memory, channelAdmissionStore: memory, observed: make(chan bool, 1), release: make(chan struct{})}
 	s, _, h := admissionChannelService(t, true, st)
 	st.s = s
 	var claimRelease, startRelease sync.Once

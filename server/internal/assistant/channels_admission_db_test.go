@@ -220,7 +220,7 @@ func TestPluginChannelReplaysDeliveryCheckpoint(t *testing.T) {
 		t.Run(kind, func(t *testing.T) {
 			dsn := newMigratedDatabase(t, db.ManagerSet)
 			store := openChannelDB(t, dsn)
-			blocked := &blockedChannelSettlement{Store: store, reached: make(chan int64, 1)}
+			blocked := &blockedChannelSettlement{Store: store, channelAdmissionStore: store, reached: make(chan int64, 1)}
 			f, node := newThreadAdmissionHub(true)
 			close(node.release)
 			hub := &channelReceiptTestHub{threadAdmissionHub: node, results: make(map[string]json.RawMessage)}
@@ -285,12 +285,13 @@ func TestPluginChannelReplaysDeliveryCheckpoint(t *testing.T) {
 
 type blockedChannelSettlement struct {
 	Store
+	channelAdmissionStore
 	reached chan int64
 }
 
 func (s *blockedChannelSettlement) UpdateChannelAdmission(ctx context.Context, row db.ChannelAdmission, settings map[string]any) (bool, error) {
 	if row.State != assistantwire.ChannelDelivered {
-		return s.Store.UpdateChannelAdmission(ctx, row, settings)
+		return s.channelAdmissionStore.UpdateChannelAdmission(ctx, row, settings)
 	}
 	s.reached <- row.Seq
 	<-ctx.Done()
@@ -360,7 +361,7 @@ func receiveDBAdmission(t *testing.T, service *Service, m channel.Message) {
 	}
 }
 
-func channelReceipt(t *testing.T, store Store, seq int64) db.ChannelAdmission {
+func channelReceipt(t *testing.T, store channelAdmissionStore, seq int64) db.ChannelAdmission {
 	t.Helper()
 	row, err := store.ChannelAdmission(t.Context(), seq)
 	if err != nil {

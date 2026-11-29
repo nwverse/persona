@@ -401,10 +401,10 @@ func (s *Service) forgetChannelTurns(id string) error {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		var err error
-		if id == channel.Feishu {
-			err = st.PutSetting(ctx, channelsStateKey, state)
+		if queue, ok := st.(channelAdmissionStore); ok && id != channel.Feishu {
+			err = queue.CancelChannelAdmissions(ctx, id, map[string]any{channelsStateKey: state})
 		} else {
-			err = st.CancelChannelAdmissions(ctx, id, map[string]any{channelsStateKey: state})
+			err = st.PutSetting(ctx, channelsStateKey, state)
 		}
 		if err != nil {
 			c.mu.Unlock()
