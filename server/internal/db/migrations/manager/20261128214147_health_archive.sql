@@ -41,7 +41,10 @@ CREATE TABLE IF NOT EXISTS health_archive_samples (
     seq           bigint NOT NULL,
     revision      integer NOT NULL DEFAULT 1,
     type          text NOT NULL,
-    kind          text NOT NULL DEFAULT '',
+    -- The HealthKit class (assistantwire.HealthArchiveSampleKind: quantity, category, workout, correlation,
+    -- electrocardiogram, audiogram, heartbeat_series, state_of_mind, or a later class): the contract keeps no allow-list,
+    -- so the CHECK is HealthArchiveNameValid's form; '' only on a tombstone for a uuid never uploaded.
+    kind          text NOT NULL DEFAULT '' CHECK (kind = '' OR kind ~ '^[A-Za-z][A-Za-z0-9_.]{0,127}$'),
     start_at      timestamptz,
     end_at        timestamptz,
     tz            text NOT NULL DEFAULT '',
@@ -51,9 +54,9 @@ CREATE TABLE IF NOT EXISTS health_archive_samples (
     unit          text NOT NULL DEFAULT '',
     source_id     bigint REFERENCES health_archive_sources (id),
     device_id     bigint REFERENCES health_archive_devices (id),
-    metadata      json,
-    extra         json,
-    associations  json,
+    metadata      json CHECK (json_typeof(metadata) = 'object'),
+    extra         json CHECK (json_typeof(extra) = 'object'),
+    associations  json CHECK (json_typeof(associations) = 'array'),
     content_sha   bytea,
     stream_id     text NOT NULL REFERENCES health_archive_streams (id),
     generation    integer NOT NULL DEFAULT 0,
@@ -73,7 +76,7 @@ CREATE TABLE IF NOT EXISTS health_archive_batches (
     stream_id   text NOT NULL,
     type        text NOT NULL,
     trigger     text NOT NULL DEFAULT '',
-    result      jsonb NOT NULL,
+    result      jsonb NOT NULL CHECK (jsonb_typeof(result) = 'object'),
     received_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS health_archive_batches_received ON health_archive_batches (received_at);
@@ -82,7 +85,8 @@ CREATE INDEX IF NOT EXISTS health_archive_batches_received ON health_archive_bat
 CREATE TABLE IF NOT EXISTS health_archive_progress (
     stream_id     text NOT NULL REFERENCES health_archive_streams (id),
     type          text NOT NULL,
-    kind          text NOT NULL DEFAULT '',
+    -- The type's HealthKit class, in HealthArchiveNameValid's form (see health_archive_samples.kind).
+    kind          text NOT NULL DEFAULT '' CHECK (kind = '' OR kind ~ '^[A-Za-z][A-Za-z0-9_.]{0,127}$'),
     phase         text NOT NULL CHECK (phase IN ('backfill', 'incremental')),
     generation    integer NOT NULL DEFAULT 0,
     anchor        text NOT NULL DEFAULT '',
