@@ -318,10 +318,6 @@ func (s *Service) placePlanStart(ctx context.Context, t *PlanTask, own startPick
 	if assistantWorkspace(m, t.Cwd) {
 		return Device{}, i18n.Err("rpc-errors.agent_assistant_workspace")
 	}
-	if err := s.leaderOnWorkMachine(t, m); err != nil {
-		placementOf(ctx).hit(m.ID, "leader_work_machine", nil)
-		return Device{}, err
-	}
 	if !m.Reachable {
 		placementOf(ctx).hit(m.ID, "offline", nil)
 		return Device{}, machineOffline(m.Name)
@@ -351,9 +347,6 @@ func (s *Service) placePlanStart(ctx context.Context, t *PlanTask, own startPick
 		m, ok = s.machineByName(ctx, t.Machine)
 		if !ok {
 			return Device{}, fmt.Errorf("unknown machine %q", t.Machine)
-		}
-		if err := s.leaderOnWorkMachine(t, m); err != nil {
-			return Device{}, err
 		}
 		if !m.Reachable {
 			return Device{}, machineOffline(m.Name)

@@ -1266,19 +1266,14 @@ place on the list: it is held while open only, as every opened row was before.
   badge and the Live Activity, which only know the hub's state.
 - **Clear Seen (N)**: a By Status section holding such rows has a text button between its title and its chevron
   (`FoldButton`'s `accessory`: a button of its own, the fold keeps the rest of the header), N the rows it lets go.
-- **When they go**: pull to refresh (on the web, reload), Clear Seen, a quick filter chosen (again), another computer, hub or assistant, a
-  new launch. Going to the background is none of these: the visit lasts however long the app was away, until one of
-  them. Mark All as Seen (a section's, a space's or a repository's) takes its rows at once, those already read there
-  too: a batch says the user is done with them. A row that works, needs the user or finishes unseen again goes where
-  its state puts it.
-- **The choice**: Settings › Appearance & Display › Agents List Layout › Seen Agents (on the web, Settings › General ›
-  Agent preferences › Seen Agents), **Stay Until Refresh** (the
-  default) or **Leave When the Chat Closes**, the behavior before #12514 (only the open row holds, #2213). It is this
-  device's: a list behavior, not the assistant's (4.1.1). The first time a read row stays, a neutral `NoticeBanner` at
-  the list's foot says so once, with **Change in Settings** (the page opens at the choice) and its ✕ (Principle 1: the
-  changed default is said, and the old one is a tap away); its words say what happens, not that it changed, so they
-  hold on a new install too. It floats over the list (`floatingFooter(over:shown:)`,
-  3.12), not in it: put in at the list's top while the chat was open over it, it moved the rows on the way back.
+- **When they go**: refresh, Clear Seen, choosing a quick filter again, changing the computer, hub or assistant, or
+  launching again clears the held rows. Web goes back to the regular groupings when you navigate to a different page
+  (#18021). A panel, a view change, or resolving a link to the same Agent's pane keeps the visit. Hover still freezes activity ordering.
+  Going to the background keeps the visit. Mark All as Seen clears the rows it acts on, including the read rows.
+  A row that resumes work, needs the user or finishes unseen goes where its state puts it.
+- **The native choice**: Settings › Appearance & Display › Agents List Layout › Seen Agents offers **Stay Until
+  Refresh** or **Leave When the Chat Closes**. The one-time floating notice explains the setting and opens it.
+  Web keeps rows for the current page automatically and still offers **Clear Seen (N)** for clearing them immediately.
 
 Why: one concept had two rules. The Unread filter kept a read row (`kept`) and the Assistant tray's Finished entry keeps
 a read task (#10922), but By Status moved it to the folded Seen section as soon as the chat was left, also on a tapped
@@ -1925,6 +1920,7 @@ machine path.
 | List read failure (web) | `ListError` (`web/src/ui/ListError.tsx`): a red `role="alert"` line saying what could not be read and why, with **Retry** under it, in place of the rows; the paged session lists and the sidebar's Agents list (its complete list, and By to-do's unread to-dos) draw it, so a failed read never leaves a list blank or on "Loading…" |
 | Persistent notice | `NoticeBanner` |
 | A short server-driven process (web) | `Steps` (`web/src/ui/Steps.tsx`): one line per step, the current one with a spinner and `aria-current="step"`, done ones ticked green, a stop crossed red, the rest numbered and quiet. The step comes from what the hub pushes, never a local timer. Used by the alert sheet's Redeploy and by **Switch to Persona Link** on the machine detail and the admin Machines row (#10662: confirmation dialog, "Starting…" at once, then the steps, then the result in plain words; nothing shown for an older hub) |
+| Moving work in the background (web, #18021) | The Machines alert sheet confirms the computers and selected Agents. One main-chat disclosure shows progress counts and opens to the outcome and next action for each Agent. The row keeps its place and whether it is open as results arrive. |
 | A short server-driven process (Apple) | `MachineLinkSwitchView`: the web's step vocabulary (one line per step, the current one with a spinner and a spoken **Current step**, done ones ticked, a stop crossed red), driven only by the hub's phase. **Switch to Persona Link** on the advanced computer detail (#10671) uses the shared `.accessibleConfirmationDialog`: the confirmation stays a dialog through xxxLarge and becomes a system alert above it, with both actions reachable. It keeps one app-lifetime start per computer across remounts, and **Check Status** after an uncertain answer refreshes the authoritative list without starting work. The unchanged hub state may offer Start again, but only another explicit confirmation posts; settled attempts expire after two minutes as on web. A running switch's disconnect suppresses the ordinary offline error and Reconnect; confirmed and unconfirmed SSH rollback are different messages |
 | A short server-driven process (Android) | `StepProgress` (`StepProgress.kt`): the same completed / current / pending vocabulary, driven only by the hub's phase. **Switch to Persona Link** on the advanced computer detail confirms before one start, stores "Starting…" immediately, then follows machine-list snapshots through checking, installing and connecting to success, SSH rollback or a recoverable warning; a changed hub phase outranks that local placeholder. An uncertain answer is read back from the computer's own hub, never automatically posted again; a failed or cancelled uncertain read leaves **Check status** instead of another start, and Reconnect stays closed while that answer is unresolved. An accepted active phase older than the hub's terminal-record window also becomes **Check status**, never perpetual progress or a timer-enabled retry; only a successful owning-hub read clears it. Attempts are keyed to the pairing generation so a replacement hub cannot inherit them. Older hubs add no card (#10671) |
 | Transient result | `Toast` shown by `ToastCapsule` (`apple/Persona/DesignSystem/Toasts.swift:7`) |

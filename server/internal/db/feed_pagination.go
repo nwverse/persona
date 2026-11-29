@@ -28,6 +28,11 @@ func (d *DB) FeedPage(ctx context.Context, conversation string, since, until, af
 		WHERE p.conversation = $1 AND f.kind = 'plan' AND f.at <= $2
 		AND p.updated_at > $2 AND p.updated_at <= $3 AND (f.at, f.id) > ($4, $5)
 		ORDER BY f.at, f.id LIMIT $6)
+		UNION ALL
+		(SELECT id, conversation, at, kind, ref, body FROM assistant_feed
+		WHERE conversation = $1 AND kind = 'machine_handoff' AND at <= $2
+		AND updated_at > $2 AND updated_at <= $3 AND (at, id) > ($4, $5)
+		ORDER BY at, id LIMIT $6)
 		ORDER BY at, id LIMIT $6`
 	rows, err := d.pool.Query(ctx, q, conversation, since, until, afterAt, afterID, limit)
 	if err != nil {

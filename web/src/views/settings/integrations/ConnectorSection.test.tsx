@@ -159,4 +159,37 @@ describe("ConnectorConnectionBlock", () => {
     expect(host.textContent).not.toContain(t("settings-hubconnector.signed_in_via"));
     expect(host.textContent).not.toContain(t("settings-hubconnector.hub_side_note"));
   });
+
+  it("renders starting connectors calmly with no alert, guide, or premature sign-in form", () => {
+    const startingConnector: HubConnector = {
+      id: "extchat",
+      name: "Extension Chat",
+      status: "starting",
+      error: "Preparing runtime environment, may take a couple of minutes.",
+      guide: ["Check logs"],
+      enabled: true,
+      capabilities: ["status", "login"],
+    };
+    act(() => {
+      root.render(
+        <ConnectorConnectionBlock
+          manager="assistant"
+          connector={startingConnector}
+          reload={vi.fn(async () => {})}
+        />,
+      );
+    });
+
+    expect(host.textContent).toContain(t("lib-connectors.state_starting"));
+    expect(host.textContent).toContain("Preparing runtime environment, may take a couple of minutes.");
+    expect(host.querySelector(".bg-line-strong")).not.toBeNull();
+    expect(host.querySelector(".bg-red")).toBeNull();
+    expect(host.querySelector(".text-red")).toBeNull();
+    expect(host.querySelector('[role="alert"]')).toBeNull();
+    expect(host.textContent).not.toContain(t("settings-hubconnector.fix_title"));
+    expect(host.textContent).not.toContain("Check logs");
+    expect(Array.from(host.querySelectorAll("button")).map((b) => b.textContent?.trim())).not.toContain(t("settings-hubconnector.sign_in"));
+    expect(host.textContent).not.toContain(t("lib-connectors.sign_in_footer"));
+    expect(host.textContent).not.toContain(t("settings-hubconnector.starting", { name: "Extension Chat" }));
+  });
 });
