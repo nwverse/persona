@@ -1,9 +1,12 @@
 package db
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -11,6 +14,19 @@ import (
 
 // ErrTodoRepositoryRevision means delivery must be checked against the current repository links.
 var ErrTodoRepositoryRevision = errors.New("todo repository links changed during delivery verification; retry the review")
+
+// ErrTodoDeliveryChanged means the stage or completion contract changed after verification.
+var ErrTodoDeliveryChanged = errors.New("todo delivery changed during verification; retry the review")
+
+const TodoStagesKey = "assistant.todo_stages"
+
+type TodoReviewStage struct {
+	PR  string   `json:"pr,omitempty"`
+	PRs []string `json:"prs,omitempty"`
+}
+
+// ErrTodoSupervisionChanged means the caller's copy of the supervision round has been superseded.
+var ErrTodoSupervisionChanged = fmt.Errorf("%w: supervision ledger changed", ErrTodoStateConflict)
 
 // TodoSupervisionRow is a supervised task's ledger (#3124): its supervisor (the conversation that handed it out),
 // what done means, how long it should take, and its review: State "" while it goes on, then pending_review, accepted,
@@ -116,6 +132,14 @@ func (d *DB) ListTodoSupervision(ctx context.Context) ([]TodoSupervisionRow, err
 type TodoSupervisionGuard struct {
 	Run         *TodoRun
 	AnswerAskID string
+	PriorAt     *time.Time
+}
+
+func (e todoStateEdit) checkSupervision(prior *time.Time) error {
+	if prior != nil && !cmp.Or(e.row.supervisionUpdatedAt, &time.Time{}).Equal(prior.Truncate(time.Microsecond)) {
+		return ErrTodoSupervisionChanged
+	}
+	return nil
 }
 
 // PutTodoSupervision commits a ledger change and any execution transition it describes together.
@@ -126,6 +150,9 @@ func (d *DB) PutTodoSupervision(ctx context.Context, r TodoSupervisionRow) error
 			return err
 		}
 		if err := edit.checkRun(r.StateGuard.Run); err != nil {
+			return err
+		}
+		if err := edit.checkSupervision(r.StateGuard.PriorAt); err != nil {
 			return err
 		}
 		var change TodoStateRecord
@@ -203,9 +230,40 @@ func putTodoSupervision(ctx context.Context, q execer, r TodoSupervisionRow) err
 
 // TodoReviewGuard binds acceptance to the execution and delivery evidence the reviewer checked.
 type TodoReviewGuard struct {
-	Run          *TodoRun
-	RepoRevision *int64
-	OwnerPassAt  *time.Time
+	Run                *TodoRun
+	RepoRevision       *int64
+	OwnerPassAt        *time.Time
+	PriorSupervisionAt *time.Time
+	Stage              *TodoReviewStage
+	CheckCompletion    func(TaskBriefRow) error
+}
+
+func (g TodoReviewGuard) checkDelivery(ctx context.Context, tx pgx.Tx, id string) error {
+	if g.Stage != nil {
+		// Lock the legacy book even when no stage has been written yet.
+		if _, err := tx.Exec(ctx, `INSERT INTO settings (key, value) VALUES ($1, '{}'::jsonb) ON CONFLICT (key) DO NOTHING`, TodoStagesKey); err != nil {
+			return err
+		}
+		var stage TodoReviewStage
+		if err := tx.QueryRow(ctx, `SELECT COALESCE(value->$2::text, '{}'::jsonb) FROM settings WHERE key = $1 FOR SHARE`, TodoStagesKey, id).Scan(&stage); err != nil {
+			return err
+		}
+		if stage.PR != g.Stage.PR || !slices.Equal(stage.PRs, g.Stage.PRs) {
+			return ErrTodoDeliveryChanged
+		}
+	}
+	if g.CheckCompletion != nil {
+		// A new brief link takes a foreign-key lock on the already locked todo.
+		// Lock existing links and their brief state through the final closure.
+		var brief TaskBriefRow
+		err := tx.QueryRow(ctx, `SELECT b.brief, b.state FROM task_brief_todos l JOIN task_briefs b ON b.id = l.brief_id
+			WHERE l.todo_id = $1 FOR SHARE OF l, b`, id).Scan(&brief.Brief, &brief.State)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		return g.CheckCompletion(brief)
+	}
+	return nil
 }
 
 // ReviewDoneTodo delivers an accepted task or cancels it. An ordinary close or a concern is left alone.
@@ -251,8 +309,14 @@ func reviewDoneTodo(ctx context.Context, tx pgx.Tx, id, reason string, accepted 
 	if err := edit.checkRun(expected.Run); err != nil {
 		return nil, false, err
 	}
+	if err := edit.checkSupervision(expected.PriorSupervisionAt); err != nil {
+		return nil, false, err
+	}
 	if expected.RepoRevision != nil && edit.record.RepoRevision != *expected.RepoRevision {
 		return nil, false, ErrTodoRepositoryRevision
+	}
+	if err := expected.checkDelivery(ctx, tx, id); err != nil {
+		return nil, false, err
 	}
 	if edit.completed() || cur.Kind == KindConcern {
 		if ledger != nil {

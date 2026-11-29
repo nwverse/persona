@@ -445,7 +445,7 @@ func (s *Service) loadTodosLocked(ctx context.Context) error {
 		for _, r := range rows {
 			if t, ok := tmap[r.TodoID]; ok {
 				t.Supervision = supervisionFromRow(r)
-				t.resetReopenedUserCheck()
+				t.resetReopenedUserCheck(time.Time{})
 			}
 		}
 	}
@@ -1843,7 +1843,7 @@ func (s *Service) setTodoRowLocked(id string, row db.TodoRow, guard func(*Todo) 
 	t.DoneAt = row.DoneAt
 	t.StartError = row.StartError
 	t.DoneBy, t.DoneReason, t.ReopenedAt = row.DoneBy, row.DoneReason, row.ReopenedAt
-	t.resetReopenedUserCheck()
+	t.resetReopenedUserCheck(row.UpdatedAt)
 	if reopened {
 		t.Check = nil // the work it judged is over (task_check.go)
 	}

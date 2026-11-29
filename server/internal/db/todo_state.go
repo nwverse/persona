@@ -55,6 +55,7 @@ type TodoStateRow struct {
 
 	id, rowVersion, supervisionVersion string
 	revision, repoRevision             int64
+	supervisionUpdatedAt               *time.Time
 }
 
 // todoStateBasis compares just the facts from which an axis derives. For example, a retitle or a read receipt
@@ -80,7 +81,7 @@ func queryTodoState(ctx context.Context, q queryRower, id string) (TodoStateRow,
 	var row TodoStateRow
 	var currentLifecycle, currentExecution bool
 	v, legacy := &row.State, &row.Legacy
-	err := q.QueryRow(ctx, `SELECT t.id, t.xmin::text, t.state_revision, COALESCE(s.xmin::text, ''),
+	err := q.QueryRow(ctx, `SELECT t.id, t.xmin::text, t.state_revision, COALESCE(s.xmin::text, ''), s.updated_at,
 		COALESCE(r.revision, 0), COALESCE(t.state_legacy_basis->0 = basis.value->0, false),
 		COALESCE(t.state_legacy_basis->1 = basis.value->1, false),
 		COALESCE(t.lifecycle, ''), COALESCE(t.close_reason, ''), COALESCE(t.execution_state, ''),
@@ -96,7 +97,7 @@ func queryTodoState(ctx context.Context, q queryRower, id string) (TodoStateRow,
 	LEFT JOIN todo_repository_sets r ON r.todo_id = t.id
 	CROSS JOIN LATERAL (SELECT `+todoStateBasis+` AS value) basis
 	WHERE t.id = $1`, id).Scan(
-		&row.id, &row.rowVersion, &row.revision, &row.supervisionVersion, &row.repoRevision,
+		&row.id, &row.rowVersion, &row.revision, &row.supervisionVersion, &row.supervisionUpdatedAt, &row.repoRevision,
 		&currentLifecycle, &currentExecution, &v.Lifecycle, &v.CloseReason, &v.ExecutionState,
 		&v.AskID, &v.WaitActor, &v.CanWait, &v.WaitSource, &v.WaitReference, &v.Wake, &v.WakeAt,
 		&v.ReopenEpoch, &v.RunEpoch, &legacy.DoneAt, &legacy.SomedayUntil, &legacy.SeenAt, &legacy.ReopenedAt,

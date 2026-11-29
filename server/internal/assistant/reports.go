@@ -413,7 +413,7 @@ func (st todoStage) otherPRFacts() []TodoPRStatus {
 	return out
 }
 
-const reportStagesKey = "assistant.todo_stages"
+const reportStagesKey = db.TodoStagesKey
 
 // empty: st keeps nothing (its row can go).
 func (st todoStage) empty() bool {

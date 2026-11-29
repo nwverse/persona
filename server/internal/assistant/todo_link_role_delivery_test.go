@@ -2,6 +2,7 @@ package assistant
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -99,6 +101,44 @@ func TestAcceptanceRejectsRepositoryLinksChangedDuringVerification(t *testing.T)
 			s.deploy.forge = forge
 			if _, err := acceptReview(s, todo.ID, nil); err != nil {
 				t.Fatalf("acceptance with fresh verification: %v", err)
+			}
+		})
+	}
+}
+
+func TestAcceptanceRejectsPersistedDeliveryChangesDuringVerification(t *testing.T) {
+	for _, change := range []string{"legacy stage", "completion mode"} {
+		t.Run(change, func(t *testing.T) {
+			ctx := t.Context()
+			s, todo, forge := linkRoleTask(t)
+			st := s.store().(*repositorystore.Store)
+			s.setTaskStage(ctx, todo.ID, "review", ownDeliveryPR)
+			brief, ok := s.committedBriefOfTodo(todo.ID)
+			if !ok {
+				t.Fatal("the task has no saved brief")
+			}
+			forge.merged = true
+			var changed bool
+			s.deploy.forge = scopeChangeForge{forge, func() {
+				var err error
+				if change == "legacy stage" {
+					err = st.PutSetting(ctx, reportStagesKey, map[string]todoStage{todo.ID: {PR: foreignPR, PRs: []string{ownDeliveryPR}}})
+					changed = err == nil
+				} else {
+					at := time.Now().UTC()
+					log := append(brief.Log, BriefEvent{Kind: briefEventScope, At: at, taskContract: taskContract{CompletionMode: assistantwire.CompletionModeVerified}})
+					raw, _ := json.Marshal(briefState{Log: log})
+					changed, err = st.PutTaskBriefState(ctx, brief.ID, raw, at)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+			}}
+			if _, err := acceptReview(s, todo.ID, nil); !changed || !errors.Is(err, db.ErrTodoDeliveryChanged) {
+				t.Fatalf("review used stale %s: changed=%t, error=%v", change, changed, err)
+			}
+			if row, err := st.GetTodo(ctx, todo.ID); err != nil || row.DoneAt != nil {
+				t.Fatalf("stale verification closed the task: %+v, %v", row, err)
 			}
 		})
 	}

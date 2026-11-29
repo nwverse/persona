@@ -437,12 +437,12 @@ func (s *Service) acceptTryAsDismissalLocked(ctx context.Context, id, card strin
 		if ownerCheck {
 			closed := false
 			if t.DoneAt == nil {
-				var revision *int64
+				var delivery *reviewDelivery
 				if review := triageLatestReview(t.Supervision); review != nil {
-					revision = review.DeliveryRevision
+					delivery = review.VerifiedDelivery
 				}
 				close := &taskReviewClose{reason: acceptedNote(s.botLang(ctx), &cp), accepted: true,
-					expected: db.TodoReviewGuard{RepoRevision: revision, OwnerPassAt: &cp.AskedAt}}
+					expected: delivery.guard(db.TodoReviewGuard{OwnerPassAt: &cp.AskedAt})}
 				row, err := s.commitReviewedTodo(ctx, id, close, nil, true)
 				closed = row != nil
 				if err != nil {

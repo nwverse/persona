@@ -3,6 +3,7 @@ package assistant
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
 )
@@ -47,16 +49,46 @@ func (s *Service) deliveryGateForMode(ctx context.Context, mode assistantwire.Co
 	}
 }
 
-// acceptedDeliveryError refuses accepting task t while its delivery gate (off / merged / live) is not satisfied;
-// nil when nothing holds it. note, when set, is what the reply adds about a delivery that could not be checked.
-func (s *Service) acceptedDeliveryError(ctx context.Context, t Todo, link, outcome string) (note string, repoRevision *int64, err error) {
+// reviewDelivery identifies the delivery inputs used outside the closure transaction.
+type reviewDelivery struct {
+	RepoRevision   *int64                       `json:"repo_revision,omitempty"`
+	Stage          *db.TodoReviewStage          `json:"stage,omitempty"`
+	CompletionMode assistantwire.CompletionMode `json:"completion_mode,omitempty"`
+}
+
+func (p *reviewDelivery) guard(g db.TodoReviewGuard) db.TodoReviewGuard {
+	if p != nil {
+		g.RepoRevision, g.Stage, g.CheckCompletion = p.RepoRevision, p.Stage, p.checkCompletion
+	}
+	return g
+}
+
+func (p *reviewDelivery) checkCompletion(row db.TaskBriefRow) error {
+	var brief taskBrief
+	if len(row.Brief) > 0 {
+		if err := json.Unmarshal(row.Brief, &brief.rec); err != nil {
+			return err
+		}
+		if err := json.Unmarshal(row.State, &brief.st); err != nil {
+			return err
+		}
+	}
+	if brief.contract().CompletionMode != p.CompletionMode {
+		return db.ErrTodoDeliveryChanged
+	}
+	return nil
+}
+
+// acceptedDeliveryError checks the delivery gate and returns the evidence the closure must still observe.
+func (s *Service) acceptedDeliveryError(ctx context.Context, t Todo, link, outcome string) (note string, proof *reviewDelivery, err error) {
 	if outcome == outcomeCannot || t.DoneAt != nil {
 		return "", nil, nil
 	}
 	brief, _ := s.committedBriefOfTodo(t.ID)
+	proof = &reviewDelivery{CompletionMode: brief.CompletionModeNow}
 	gate := s.deliveryGateForMode(ctx, brief.CompletionModeNow)
 	if gate == deliveryGateOff {
-		return "", nil, nil
+		return "", proof, nil
 	}
 	pr := t.PRURL
 	explicitLinkPR := ciPRURL.MatchString(link) || otherReviewLink(link)
@@ -155,10 +187,14 @@ func (s *Service) acceptedDeliveryError(ctx context.Context, t Todo, link, outco
 		}
 	}
 
-	if current, _ := s.committedBriefOfTodo(t.ID); current.CompletionModeNow != brief.CompletionModeNow {
-		return "", nil, fmt.Errorf("task %s changed its completion mode during delivery verification. Read its current brief and retry the review", t.ID)
+	if s.todoDB() == nil {
+		if current, _ := s.committedBriefOfTodo(t.ID); current.CompletionModeNow != brief.CompletionModeNow {
+			return "", nil, fmt.Errorf("task %s changed its completion mode during delivery verification. Read its current brief and retry the review", t.ID)
+		}
 	}
-	return strings.Join(notes, ""), repoRevision, nil
+	proof.RepoRevision = repoRevision
+	proof.Stage = &db.TodoReviewStage{PR: t.PRURL, PRs: slices.Clone(t.PRs)}
+	return strings.Join(notes, ""), proof, nil
 }
 
 // checkGitHubPRDelivery checks one GitHub PR against gate ("merged" or "live").

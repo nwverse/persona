@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"time"
@@ -151,8 +152,8 @@ type TaskReview struct {
 	// "Please verify" waits for them instead of being passed by the supervisor (acceptance_supervisor.go, #3240).
 	UserCheck bool   `json:"user_check,omitempty"`
 	Link      string `json:"link,omitempty"` // Deliverable named by the supervisor for owner verification.
-	// DeliveryRevision keeps the checked link set when acceptance is deferred to the owner's Pass.
-	DeliveryRevision *int64 `json:"delivery_revision,omitempty"`
+	// VerifiedDelivery keeps the checked delivery when acceptance is deferred to the owner's Pass.
+	VerifiedDelivery *reviewDelivery `json:"verified_delivery,omitempty"`
 	// UnconfirmedOwnerInstructions records the number of linked sessions with an owner instruction outside the last assignment.
 	UnconfirmedOwnerInstructions int `json:"unconfirmed_owner_instructions,omitempty"`
 	// DeferredScope and FollowUpTodoID record what an accepted review handed back or assigned separately.
@@ -337,7 +338,7 @@ func (v *Supervision) state(t Todo) string {
 
 // resetReopenedUserCheck mirrors the store's reopen and also reads rows written before the ledger reset was atomic.
 // A review written after the reopen starts a fresh check.
-func (t *Todo) resetReopenedUserCheck() {
+func (t *Todo) resetReopenedUserCheck(resetAt time.Time) {
 	v := t.Supervision
 	if t.DoneAt != nil || t.ReopenedAt == nil || v == nil || v.State != reviewUserCheck {
 		return
@@ -350,7 +351,7 @@ func (t *Todo) resetReopenedUserCheck() {
 		t.Supervision = v.clone()
 		t.Supervision.State = ""
 		t.Supervision.PendingSince = nil
-		t.Supervision.UpdatedAt = maxTime(v.UpdatedAt, *t.ReopenedAt)
+		t.Supervision.UpdatedAt = maxTime(v.UpdatedAt, resetAt)
 	}
 }
 
@@ -477,7 +478,8 @@ func (v *Supervision) row(todoID string) db.TodoSupervisionRow {
 	}
 	return db.TodoSupervisionRow{TodoID: todoID, InvestigationFindings: investigation, Supervisor: v.Supervisor, SupervisorSource: v.SupervisorSource, DoneWhen: v.DoneWhen, Criteria: v.Criteria, ExpectMinutes: v.ExpectMinutes,
 		State: v.State, Round: v.Round, Reviews: raw, AutoReview: auto, Waits: waits, OwnerWork: ownerWork,
-		PendingSince: v.PendingSince, CardlessToldAt: v.CardlessToldAt, FollowedUpAt: v.FollowedUpAt, UpdatedAt: v.UpdatedAt}
+		PendingSince: v.PendingSince, CardlessToldAt: v.CardlessToldAt, FollowedUpAt: v.FollowedUpAt, UpdatedAt: v.UpdatedAt,
+		StateGuard: db.TodoSupervisionGuard{PriorAt: &v.UpdatedAt}}
 }
 
 // cleanDoneWhen is a task's criteria as kept: trimmed, no empty or repeated ones, at most 6 of at most 200 characters.
@@ -648,6 +650,7 @@ func (s *Service) updateSupervisionGuardedLockedAt(ctx context.Context, id strin
 	if guard != nil && !guard(t) {
 		return *v, false, nil
 	}
+	priorAt := v.UpdatedAt
 	before := v.State
 	var parkedAt time.Time
 	if p := v.parking(); p != nil {
@@ -679,9 +682,13 @@ func (s *Service) updateSupervisionGuardedLockedAt(ctx context.Context, id strin
 	}
 	if closing != nil && !t.isConcern() {
 		var err error
+		closing.expected.PriorSupervisionAt = &priorAt
 		closing.row, closing.after, err = s.reviewDoneTodoLocked(ctx, id, closing, v, false)
 		closing.closed = closing.row != nil
 		if err != nil {
+			if errors.Is(err, db.ErrTodoSupervisionChanged) {
+				s.refreshTodoSupervision(ctx, id)
+			}
 			return Supervision{}, false, err
 		}
 		if closing.closed {
@@ -693,7 +700,11 @@ func (s *Service) updateSupervisionGuardedLockedAt(ctx context.Context, id strin
 		if len(guards) > 0 {
 			row.StateGuard = guards[0]
 		}
+		row.StateGuard.PriorAt = &priorAt
 		if err := st.PutTodoSupervision(ctx, row); err != nil {
+			if errors.Is(err, db.ErrTodoSupervisionChanged) {
+				s.refreshTodoSupervision(ctx, id)
+			}
 			return Supervision{}, false, err
 		}
 	}
@@ -708,6 +719,32 @@ func (s *Service) updateSupervisionGuardedLockedAt(ctx context.Context, id strin
 	s.todos.mu.Unlock()
 	s.todosChanged(ctx)
 	return *v, true, nil
+}
+
+// refreshTodoSupervision lets a retry use the ledger a concurrent manager committed. The ledger writer is held.
+func (s *Service) refreshTodoSupervision(ctx context.Context, id string) {
+	rows, err := s.supervisionDB().ListTodoSupervision(ctx)
+	if err != nil {
+		s.logf("task %s: reload supervision: %v", id, err)
+		return
+	}
+	for _, row := range rows {
+		if row.TodoID != id {
+			continue
+		}
+		next := supervisionFromRow(row)
+		s.todos.mu.Lock()
+		if cur := s.todos.todos[id]; cur != nil {
+			if cur.Supervision != nil {
+				next.Progress = cur.Supervision.clone().Progress
+			}
+			cur.Supervision = next
+			cur.resetReopenedUserCheck(time.Time{})
+		}
+		s.todos.mu.Unlock()
+		s.todosChanged(ctx)
+		return
+	}
 }
 
 // noteProgress keeps p as supervised task id's progress (in memory, no ledger write: see Supervision.Progress) and
