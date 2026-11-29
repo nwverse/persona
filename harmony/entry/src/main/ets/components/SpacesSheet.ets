@@ -108,6 +108,7 @@ export struct SpacesSheet {
   @Local private editorSaveErrorKind: SpaceMdErrorKind | '' = '';
   @Local private editorSaveDetail: string = '';
   @Local private editorSaving: boolean = false;
+  @Local private editorSerial: number = 0;
 
   // Create Space form state
   @Local private createTitle: string = '';
@@ -123,9 +124,17 @@ export struct SpacesSheet {
   private listRevision: number = 0;
   private detailRevision: number = 0;
   private editorRevision: number = 0;
+  private editorSaveSeq: number = 0;
+  private archiveSeq: number = 0;
+  private createSeq: number = 0;
+  private lastScope: string = '';
 
   aboutToAppear(): void {
     this.mounted = true;
+    this.editorSaving = false;
+    this.archiving = false;
+    this.createBusy = false;
+    this.lastScope = this.model.scope();
     void this.loadTracks();
   }
 
@@ -134,10 +143,33 @@ export struct SpacesSheet {
     this.listRevision++;
     this.detailRevision++;
     this.editorRevision++;
+    this.editorSaveSeq++;
+    this.archiveSeq++;
+    this.createSeq++;
   }
 
   @Monitor('model', 'model.connected', 'model.profile')
   onModelChanged(): void {
+    const scope = this.model.scope();
+    this.editorSaveSeq++;
+    this.archiveSeq++;
+    this.createSeq++;
+    this.editorSaving = false;
+    this.archiving = false;
+    this.createBusy = false;
+    if (scope !== this.lastScope) {
+      this.lastScope = scope;
+      this.selectedSlug = '';
+      this.mode = 'list';
+      this.allTracks = [];
+      this.spaceConversations = [];
+      this.spaceMd = undefined;
+      this.editorMd = undefined;
+      this.editorParts = [];
+      this.editorEditable = [];
+      this.editorEdits = {};
+      this.loadError = '';
+    }
     void this.loadTracks();
   }
 
@@ -273,23 +305,26 @@ export struct SpacesSheet {
       const res = await owner.repo().call(spaceMdPath(slug));
       if (!current()) return;
       const md = parseSpaceMdResponse(res);
-      this.applyLoadedEditorMd(md);
+      this.applyLoadedEditorMd(md, true);
     } catch (err) {
       if (!current()) return;
       const status = err instanceof HttpFailure ? err.status : 0;
       const kind = classifySpaceMdError(status);
       this.editorReadError = tr(spaceMdErrorKey(kind));
     } finally {
-      if (current()) this.editorLoading = false;
+      if (this.mounted && rev === this.editorRevision) this.editorLoading = false;
     }
   }
 
-  private applyLoadedEditorMd(md: SpaceMd): void {
+  private applyLoadedEditorMd(md: SpaceMd, bumpSerial: boolean = false): void {
     this.editorMd = md;
     const shape = editableSpaceParts(splitSpaceMarkdown(md.content));
     this.editorParts = shape.parts;
     this.editorEditable = shape.editable;
     this.editorEdits = {};
+    if (bumpSerial) {
+      this.editorSerial++;
+    }
   }
 
   private editorPartText(idx: number): string {
@@ -328,6 +363,8 @@ export struct SpacesSheet {
     const generation = owner.connectionGeneration();
     const scope = owner.scope();
     const slug = this.selectedSlug;
+    const seq = ++this.editorSaveSeq;
+    const admit = (): boolean => this.mounted && seq === this.editorSaveSeq && owner === this.model && owner.owns(generation, scope);
     this.editorSaving = true;
     this.editorSaveErrorKind = '';
     this.editorSaveDetail = '';
@@ -337,23 +374,23 @@ export struct SpacesSheet {
         'PUT',
         buildSaveSpaceMdPayload(nextContent, md.digest),
         '',
-        () => owner === this.model && owner.owns(generation, scope)
+        admit
       );
-      if (!this.mounted || owner !== this.model || !owner.owns(generation, scope)) return;
+      if (!admit()) return;
       const saved = parseSpaceMdResponse(res);
       this.spaceMd = saved;
-      this.applyLoadedEditorMd(saved);
+      this.applyLoadedEditorMd(saved, true);
       Haptics.success();
       toastCenter.success(tr('space_md_saved_toast'));
       this.mode = 'home';
     } catch (err) {
-      if (!this.mounted || owner !== this.model || !owner.owns(generation, scope)) return;
+      if (!admit()) return;
       const status = err instanceof HttpFailure ? err.status : 0;
       this.editorSaveErrorKind = classifySpaceMdError(status);
       this.editorSaveDetail = (err as Error).message || '';
       Haptics.error();
     } finally {
-      if (this.mounted && owner === this.model && owner.owns(generation, scope)) {
+      if (this.mounted && seq === this.editorSaveSeq) {
         this.editorSaving = false;
       }
     }
@@ -385,6 +422,8 @@ export struct SpacesSheet {
     if (this.archiving) return;
     const generation = owner.connectionGeneration();
     const scope = owner.scope();
+    const seq = ++this.archiveSeq;
+    const admit = (): boolean => this.mounted && seq === this.archiveSeq && owner === this.model && owner.owns(generation, scope);
     this.archiving = true;
     try {
       const res = await owner.repo().call(
@@ -392,9 +431,9 @@ export struct SpacesSheet {
         'PUT',
         buildArchiveTrackPayload(track.revision, true),
         '',
-        () => owner === this.model && owner.owns(generation, scope)
+        admit
       );
-      if (!this.mounted || owner !== this.model || !owner.owns(generation, scope)) return;
+      if (!admit()) return;
       const updated = parseTrackResponseFallback(res, track);
       this.allTracks = this.allTracks.map((item: AssistantTrack) => item.slug === updated.slug ? updated : item);
       Haptics.success();
@@ -402,11 +441,11 @@ export struct SpacesSheet {
       this.selectedSlug = '';
       this.mode = 'list';
     } catch (err) {
-      if (!this.mounted || owner !== this.model || !owner.owns(generation, scope)) return;
+      if (!admit()) return;
       Haptics.error();
       toastCenter.error(trError((err as Error).message || 'failed'));
     } finally {
-      if (this.mounted && owner === this.model && owner.owns(generation, scope)) {
+      if (this.mounted && seq === this.archiveSeq) {
         this.archiving = false;
       }
     }
@@ -452,6 +491,8 @@ export struct SpacesSheet {
     if (!cleanTitle || this.createBusy) return;
     const generation = owner.connectionGeneration();
     const scope = owner.scope();
+    const seq = ++this.createSeq;
+    const admit = (): boolean => this.mounted && seq === this.createSeq && owner === this.model && owner.owns(generation, scope);
     this.createBusy = true;
     this.createError = '';
     const taken = this.allTracks.map((t: AssistantTrack) => t.slug);
@@ -472,9 +513,9 @@ export struct SpacesSheet {
             'POST',
             body,
             '',
-            () => owner === this.model && owner.owns(generation, scope)
+            admit
           );
-          if (!this.mounted || owner !== this.model || !owner.owns(generation, scope)) return;
+          if (!admit()) return;
           const created = parseTrackResponseFallback(res, {
             slug,
             kind: this.createKind,
@@ -493,6 +534,7 @@ export struct SpacesSheet {
           this.openSpaceHome(created.slug);
           return;
         } catch (err) {
+          if (!admit()) return;
           const status = err instanceof HttpFailure ? err.status : 0;
           if (status === 409 && attempt === 0) {
             taken.push(slug);
@@ -508,7 +550,7 @@ export struct SpacesSheet {
         }
       }
     } finally {
-      if (this.mounted && owner === this.model && owner.owns(generation, scope)) {
+      if (this.mounted && seq === this.createSeq) {
         this.createBusy = false;
       }
     }
@@ -1014,7 +1056,7 @@ export struct SpacesSheet {
                 .onChange((val: string) => this.setEditorPartText(idx, val))
                 .id('spaces.md.field.' + String(idx))
             }
-          }, (_part: SpaceMarkdownPart, idx: number) => String(idx))
+          }, (_part: SpaceMarkdownPart, idx: number) => (this.editorMd?.digest || '') + ':' + String(this.editorSerial) + ':' + String(idx))
         }
 
         if (this.editorSaveErrorKind) {

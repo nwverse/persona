@@ -278,3 +278,59 @@ test('Wave 10 wiring: QuickCommandPalette, SettingsDirectory, MachineDirectory, 
     assert.match(indexSrc, new RegExp(symbol), `Index.ets missing ${symbol}`);
   }
 });
+
+test('Wave 10 review fixes: modal guard, multi-hub storage routing, dirty phrase preservation, busy-flag seqs, and editorSerial ForEach key', () => {
+  const indexSrc = readEts('pages/Index.ets');
+  const modalGuard = indexSrc.slice(
+    indexSrc.indexOf('private hasCompetingModalOverlay()'),
+    indexSrc.indexOf('private openQuickPalette()')
+  );
+  for (const flag of [
+    'spacesSheetShown',
+    'directionsSheetShown',
+    'pushInterceptsSheetShown',
+    'ownerApprovalSheetShown',
+    'storageUsageSheetShown'
+  ]) {
+    assert.match(modalGuard, new RegExp(`this\\.${flag}`), `hasCompetingModalOverlay missing ${flag}`);
+  }
+  assert.match(indexSrc, /initialMachine:\s*this\.storageUsageRow/);
+
+  // Multi-hub machine identity & owner resolution
+  const hubAMac = { id: 'mac-1', group: 'hub-a', manager: 'mgr-a', title: 'Hub A Mac' };
+  const hubBMac = { id: 'mac-1', group: 'hub-b', manager: 'mgr-b', title: 'Hub B Mac' };
+  const hubCBox = { id: 'linux-2', group: 'hub-c', manager: 'mgr-c', title: 'Hub C Linux' };
+  const uniqueIdx = storage.uniqueStorageMachineIndices([hubAMac, hubAMac, hubBMac, hubCBox]);
+  assert.deepEqual(uniqueIdx, [0, 2, 3]);
+  const targetIdx = storage.resolveStorageTargetIndex([hubAMac, hubBMac, hubCBox], hubBMac, '', 'mac-1');
+  assert.equal(targetIdx, 1);
+  assert.equal(storage.storageMachineKey(hubBMac) !== storage.storageMachineKey(hubAMac), true);
+
+  const storageSheet = readEts('components/StorageUsageSheet.ets');
+  assert.match(storageSheet, /@Param initialMachine:\s*ResourceRow \| undefined = undefined;/);
+  assert.match(storageSheet, /this\.model\.directoryOwnerFor\(row\)/);
+  assert.doesNotMatch(storageSheet, /r\.group === profile\.id/);
+
+  // OwnerApproval dirty phrase preservation & saveSeq reset
+  assert.equal(push.isApprovalPhrasesDirty('  发 \n  同意 ', ['发', '同意']), false);
+  assert.equal(push.isApprovalPhrasesDirty('发\nAgree', ['发', '同意']), true);
+  assert.equal(push.reconcileApprovalPhraseDraft('unsaved\nphrase', true, ['发', '同意']), 'unsaved\nphrase');
+  assert.equal(push.reconcileApprovalPhraseDraft('', false, ['发', '同意']), '发\n同意');
+
+  const approvalSheet = readEts('components/OwnerApprovalSheet.ets');
+  assert.match(approvalSheet, /phrasesDirty/);
+  assert.match(approvalSheet, /saveSeq/);
+  assert.match(approvalSheet, /owner\.approval\.reset/);
+
+  // SpacesSheet busy-flag seq guards & editorSerial ForEach key
+  const spacesSheet = readEts('components/SpacesSheet.ets');
+  assert.match(spacesSheet, /editorSaveSeq/);
+  assert.match(spacesSheet, /archiveSeq/);
+  assert.match(spacesSheet, /createSeq/);
+  assert.match(spacesSheet, /editorSerial/);
+  assert.match(spacesSheet, /\(this\.editorMd\?\.digest \|\| ''\) \+ ':' \+ String\(this\.editorSerial\) \+ ':' \+ String\(idx\)/);
+
+  // PushInterceptsSheet toggleSeq reset
+  const pushSheet = readEts('components/PushInterceptsSheet.ets');
+  assert.match(pushSheet, /toggleSeq/);
+});

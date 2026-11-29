@@ -73,6 +73,13 @@ export interface StorageBreadcrumb {
   readonly path: string;
 }
 
+export interface StorageMachineRef {
+  readonly id: string;
+  readonly group: string;
+  readonly manager: string;
+  readonly title: string;
+}
+
 export interface StorageUsageErrorInfo {
   readonly kind: StorageUsageErrorKind;
   readonly retryable: boolean;
@@ -360,4 +367,52 @@ export function buildStorageBreadcrumbs(
     crumbs.push({ label: seg, path: acc });
   }
   return crumbs;
+}
+
+export function storageMachineKey(machine: StorageMachineRef | undefined | null): string {
+  if (!machine) return '';
+  return JSON.stringify([machine.group || '', machine.manager || '', machine.id || '']);
+}
+
+export function uniqueStorageMachineIndices(machines: readonly StorageMachineRef[]): number[] {
+  const seen = new Set<string>();
+  const indices: number[] = [];
+  for (let i = 0; i < machines.length; i++) {
+    const m = machines[i];
+    if (!m.id) continue;
+    const key = storageMachineKey(m);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    indices.push(i);
+  }
+  return indices;
+}
+
+export function resolveStorageTargetIndex(
+  machines: readonly StorageMachineRef[],
+  initialRow: StorageMachineRef | undefined | null,
+  selectedKey: string,
+  mainMachineId: string
+): number {
+  if (initialRow && initialRow.id) {
+    if (initialRow.group || initialRow.manager) {
+      const exact = machines.findIndex((m: StorageMachineRef) =>
+        m.id === initialRow.id &&
+        (!initialRow.group || m.group === initialRow.group) &&
+        (!initialRow.manager || m.manager === initialRow.manager)
+      );
+      if (exact >= 0) return exact;
+    }
+    const byId = machines.findIndex((m: StorageMachineRef) => m.id === initialRow.id);
+    if (byId >= 0) return byId;
+  }
+  if (selectedKey) {
+    const existing = machines.findIndex((m: StorageMachineRef) => storageMachineKey(m) === selectedKey);
+    if (existing >= 0) return existing;
+  }
+  if (mainMachineId) {
+    const main = machines.findIndex((m: StorageMachineRef) => m.id === mainMachineId);
+    if (main >= 0) return main;
+  }
+  return machines.length > 0 ? 0 : -1;
 }

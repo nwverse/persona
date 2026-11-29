@@ -7,11 +7,13 @@ import {
   assistantSettingsPath,
   buildOwnerApprovalPhrasesPayload,
   buildOwnerApprovalSwitchPayload,
+  isApprovalPhrasesDirty,
   OWNER_APPROVAL_MAX_PHRASES,
   OwnerApprovalConfig,
   parseApprovalPhrasesText,
   parseOwnerApprovalConfig,
   phrasesEqual,
+  reconcileApprovalPhraseDraft,
   validateApprovalPhrases,
   verifyOwnerApprovalPhrasesResponse,
   verifyOwnerApprovalSwitchResponse
@@ -32,23 +34,43 @@ export struct OwnerApprovalSheet {
   @Local private loading: boolean = true;
   @Local private saving: boolean = false;
   @Local private phraseText: string = '';
+  @Local private phrasesDirty: boolean = false;
   @Local private failureMessage: string = '';
 
   private mounted: boolean = false;
   private revision: number = 0;
+  private saveSeq: number = 0;
+  private lastScope: string = '';
+  private lastSavedPhrases: string[] = [];
 
   aboutToAppear(): void {
     this.mounted = true;
+    this.saving = false;
+    this.phrasesDirty = false;
+    this.lastSavedPhrases = [];
+    this.lastScope = this.model.scope();
     void this.loadSettings();
   }
 
   aboutToDisappear(): void {
     this.mounted = false;
     this.revision++;
+    this.saveSeq++;
   }
 
   @Monitor('model', 'model.connected', 'model.profile')
   onModelChanged(): void {
+    const scope = this.model.scope();
+    this.saveSeq++;
+    this.saving = false;
+    if (scope !== this.lastScope) {
+      this.lastScope = scope;
+      this.config = undefined;
+      this.phrasesDirty = false;
+      this.lastSavedPhrases = [];
+      this.phraseText = '';
+      this.failureMessage = '';
+    }
     void this.loadSettings();
   }
 
@@ -64,6 +86,13 @@ export struct OwnerApprovalSheet {
   private isPhrasesChanged(): boolean {
     if (!this.config) return false;
     return !phrasesEqual(this.parsedPhrases, this.config.owner_reply_approval_phrases);
+  }
+
+  private resetPhrasesDraft(): void {
+    Haptics.selection();
+    this.phraseText = this.lastSavedPhrases.join('\n');
+    this.phrasesDirty = false;
+    this.failureMessage = '';
   }
 
   private async loadSettings(): Promise<void> {
@@ -90,12 +119,13 @@ export struct OwnerApprovalSheet {
       }
       this.supported = true;
       this.config = parsed;
-      this.phraseText = parsed.owner_reply_approval_phrases.join('\n');
+      this.lastSavedPhrases = parsed.owner_reply_approval_phrases.slice();
+      this.phraseText = reconcileApprovalPhraseDraft(this.phraseText, this.phrasesDirty, this.lastSavedPhrases);
     } catch (err) {
       if (!current()) return;
       this.failureMessage = trError((err as Error).message || 'failed');
     } finally {
-      if (current()) this.loading = false;
+      if (this.mounted && rev === this.revision) this.loading = false;
     }
   }
 
@@ -108,7 +138,8 @@ export struct OwnerApprovalSheet {
 
     const generation = owner.connectionGeneration();
     const scope = owner.scope();
-    const admit = (): boolean => this.mounted && owner === this.model && owner.owns(generation, scope);
+    const seq = ++this.saveSeq;
+    const admit = (): boolean => this.mounted && seq === this.saveSeq && owner === this.model && owner.owns(generation, scope);
     this.saving = true;
     this.failureMessage = '';
     this.config = {
@@ -139,7 +170,8 @@ export struct OwnerApprovalSheet {
         throw new Error('owner_approval_not_confirmed');
       }
       this.config = persisted;
-      this.phraseText = persisted.owner_reply_approval_phrases.join('\n');
+      this.lastSavedPhrases = persisted.owner_reply_approval_phrases.slice();
+      this.phraseText = reconcileApprovalPhraseDraft(this.phraseText, this.phrasesDirty, this.lastSavedPhrases);
       Haptics.success();
     } catch (err) {
       if (!admit()) return;
@@ -148,7 +180,7 @@ export struct OwnerApprovalSheet {
       Haptics.error();
       toastCenter.error(this.failureMessage);
     } finally {
-      if (admit()) this.saving = false;
+      if (this.mounted && seq === this.saveSeq) this.saving = false;
     }
   }
 
@@ -166,7 +198,8 @@ export struct OwnerApprovalSheet {
 
     const generation = owner.connectionGeneration();
     const scope = owner.scope();
-    const admit = (): boolean => this.mounted && owner === this.model && owner.owns(generation, scope);
+    const seq = ++this.saveSeq;
+    const admit = (): boolean => this.mounted && seq === this.saveSeq && owner === this.model && owner.owns(generation, scope);
     this.saving = true;
     this.failureMessage = '';
 
@@ -190,6 +223,8 @@ export struct OwnerApprovalSheet {
         throw new Error('owner_approval_phrases_not_confirmed');
       }
       this.config = persisted;
+      this.lastSavedPhrases = persisted.owner_reply_approval_phrases.slice();
+      this.phrasesDirty = false;
       this.phraseText = persisted.owner_reply_approval_phrases.join('\n');
       Haptics.success();
       toastCenter.success(tr('owner_approval_saved_toast'));
@@ -200,7 +235,7 @@ export struct OwnerApprovalSheet {
       Haptics.error();
       toastCenter.error(this.failureMessage);
     } finally {
-      if (admit()) this.saving = false;
+      if (this.mounted && seq === this.saveSeq) this.saving = false;
     }
   }
 
@@ -317,7 +352,10 @@ export struct OwnerApprovalSheet {
                 .borderRadius(PhoneStyle.cardRadius)
                 .padding(Tokens.spaceM)
                 .enabled(!this.saving)
-                .onChange((val: string) => { this.phraseText = val; })
+                .onChange((val: string) => {
+                  this.phraseText = val;
+                  this.phrasesDirty = isApprovalPhrasesDirty(val, this.lastSavedPhrases);
+                })
                 .id('owner.approval.phrases')
 
               Text(tr('owner_approval_phrases_footer'))
@@ -339,16 +377,31 @@ export struct OwnerApprovalSheet {
                 .id('owner.approval.error')
             }
 
-            Button(tr('owner_approval_save_phrases'), { type: ButtonType.Capsule })
-              .width('100%')
-              .constraintSize({ minHeight: Tokens.controlBar })
-              .fontSize(Tokens.typeBody)
-              .fontWeight(FontWeight.Medium)
-              .fontColor(Colors.onAction)
-              .backgroundColor(!this.saving && this.isPhrasesChanged() && !this.phrasesValidationError() ? Colors.action : Colors.control)
-              .enabled(!this.saving && this.isPhrasesChanged() && !this.phrasesValidationError())
-              .onClick(() => { void this.savePhrases(); })
-              .id('owner.approval.save')
+            Row({ space: Tokens.spaceS }) {
+              if (this.phrasesDirty) {
+                Button(tr('discard'), { type: ButtonType.Capsule })
+                  .constraintSize({ minWidth: 96, minHeight: Tokens.controlBar })
+                  .padding({ left: Tokens.spaceL, right: Tokens.spaceL })
+                  .fontSize(Tokens.typeBody)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(Colors.secondary)
+                  .backgroundColor(Colors.control)
+                  .enabled(!this.saving)
+                  .onClick(() => this.resetPhrasesDraft())
+                  .id('owner.approval.reset')
+              }
+              Button(tr('owner_approval_save_phrases'), { type: ButtonType.Capsule })
+                .layoutWeight(1)
+                .constraintSize({ minHeight: Tokens.controlBar })
+                .fontSize(Tokens.typeBody)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(Colors.onAction)
+                .backgroundColor(!this.saving && this.isPhrasesChanged() && !this.phrasesValidationError() ? Colors.action : Colors.control)
+                .enabled(!this.saving && this.isPhrasesChanged() && !this.phrasesValidationError())
+                .onClick(() => { void this.savePhrases(); })
+                .id('owner.approval.save')
+            }
+            .width('100%')
           }
           .width('100%')
           .padding({ left: Tokens.spaceL, right: Tokens.spaceL, top: Tokens.spaceM, bottom: Tokens.spaceXl })

@@ -356,3 +356,18 @@ export function verifyOwnerApprovalPhrasesResponse(
   if (!response.supported || response.manager !== expectedManager) return false;
   return phrasesEqual(response.owner_reply_approval_phrases, expectedPhrases);
 }
+
+export function isApprovalPhrasesDirty(
+  draftText: string,
+  savedPhrases: readonly string[]
+): boolean {
+  return !phrasesEqual(parseApprovalPhrasesText(draftText), savedPhrases);
+}
+
+export function reconcileApprovalPhraseDraft(
+  currentDraftText: string,
+  dirty: boolean,
+  serverPhrases: readonly string[]
+): string {
+  return dirty ? currentDraftText : serverPhrases.join('\n');
+}

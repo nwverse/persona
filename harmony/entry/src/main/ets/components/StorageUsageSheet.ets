@@ -11,7 +11,9 @@ import {
   classifyStorageUsageError,
   formatStorageBytes,
   parseStorageUsageReport,
+  resolveStorageTargetIndex,
   StorageBreadcrumb,
+  StorageMachineRef,
   StorageUsageCategory,
   StorageUsageChildBar,
   StorageUsageErrorInfo,
@@ -19,8 +21,10 @@ import {
   StorageUsageReport,
   storageCategoryLabelKey,
   storageFixedNameKey,
+  storageMachineKey,
   storageNodeFallbackName,
-  storageUsagePath
+  storageUsagePath,
+  uniqueStorageMachineIndices
 } from '../core/StorageUsageMap';
 import { ClientModel } from '../models/ClientModel';
 import { ResourceRow } from '../models/Wire';
@@ -34,11 +38,12 @@ const MAX_SCAN_POLLS = 15;
 @ComponentV2
 export struct StorageUsageSheet {
   @Require @Param model: ClientModel;
-  @Param initialMachineId: string = '';
+  @Param initialMachine: ResourceRow | undefined = undefined;
   @Event onClose: () => void = () => {};
 
   @Local private env: NativeEnvironment = nativeEnvironment;
   @Local private selectedMachineId: string = '';
+  @Local private selectedMachineKey: string = '';
   @Local private currentPath: string = '';
   @Local private report: StorageUsageReport | undefined = undefined;
   @Local private loading: boolean = false;
@@ -49,9 +54,11 @@ export struct StorageUsageSheet {
   private revision: number = 0;
   private pollTimer: number = -1;
   private pollCount: number = 0;
+  private lastScope: string = '';
 
   aboutToAppear(): void {
     this.mounted = true;
+    this.lastScope = this.model.scope();
     this.syncDefaultMachine();
     if (this.selectedMachineId) {
       void this.loadUsage('', false);
@@ -64,8 +71,17 @@ export struct StorageUsageSheet {
     this.clearPoll();
   }
 
-  @Monitor('model', 'model.connected', 'model.profile', 'initialMachineId')
+  @Monitor('model', 'model.connected', 'model.profile', 'initialMachine')
   onContextChanged(): void {
+    const scope = this.model.scope();
+    if (scope !== this.lastScope) {
+      this.lastScope = scope;
+      this.report = undefined;
+      this.currentPath = '';
+      this.errorInfo = undefined;
+      this.loading = false;
+      this.scanning = false;
+    }
     this.syncDefaultMachine();
     if (this.selectedMachineId) {
       void this.loadUsage(this.currentPath, false);
@@ -79,33 +95,57 @@ export struct StorageUsageSheet {
     }
   }
 
+  private toRef(row: ResourceRow): StorageMachineRef {
+    return {
+      id: row.id,
+      group: row.group || this.model.profile.id,
+      manager: row.manager || '',
+      title: row.title || row.id
+    };
+  }
+
   private machineOptions(): ResourceRow[] {
-    const list = this.model.directoryMachines.length > 0 ? this.model.directoryMachines : this.model.machines;
-    const profile = this.model.profile;
-    return list.filter((r: ResourceRow) =>
-      (!r.group || r.group === profile.id) && (!profile.manager || !r.manager || r.manager === profile.manager)
-    );
+    const base = this.model.directoryMachines.length > 0 ? this.model.directoryMachines : this.model.machines;
+    const pool = this.initialMachine && !base.some((r: ResourceRow) =>
+      storageMachineKey(this.toRef(r)) === storageMachineKey(this.toRef(this.initialMachine!))
+    ) ? [this.initialMachine].concat(base) : base;
+    const refs = pool.map((r: ResourceRow) => this.toRef(r));
+    const indices = uniqueStorageMachineIndices(refs);
+    return indices.map((idx: number) => pool[idx]);
   }
 
   private syncDefaultMachine(): void {
     const options = this.machineOptions();
-    if (this.initialMachineId) {
-      this.selectedMachineId = this.initialMachineId;
-      return;
-    }
-    if (!options.some((r: ResourceRow) => r.id === this.selectedMachineId)) {
-      this.selectedMachineId = options[0]?.id || this.model.mainMachineId || '';
+    const refs = options.map((r: ResourceRow) => this.toRef(r));
+    const initRef = this.initialMachine ? this.toRef(this.initialMachine) : undefined;
+    const idx = resolveStorageTargetIndex(refs, initRef, this.selectedMachineKey, this.model.mainMachineId);
+    if (idx >= 0 && options[idx]) {
+      this.selectedMachineId = options[idx].id;
+      this.selectedMachineKey = storageMachineKey(refs[idx]);
+    } else if (this.initialMachine) {
+      this.selectedMachineId = this.initialMachine.id;
+      this.selectedMachineKey = storageMachineKey(this.toRef(this.initialMachine));
+    } else {
+      this.selectedMachineId = '';
+      this.selectedMachineKey = '';
     }
   }
 
+  private selectedMachineRow(): ResourceRow | undefined {
+    const options = this.machineOptions();
+    const byKey = options.find((r: ResourceRow) => storageMachineKey(this.toRef(r)) === this.selectedMachineKey);
+    return byKey || this.initialMachine || options.find((r: ResourceRow) => r.id === this.selectedMachineId);
+  }
+
   private selectedMachineName(): string {
-    const row = this.machineOptions().find((r: ResourceRow) => r.id === this.selectedMachineId);
+    const row = this.selectedMachineRow();
     return row?.title || this.model.machineName(this.selectedMachineId) || this.selectedMachineId;
   }
 
   private ownerForMachine(): ClientModel {
-    const row = this.machineOptions().find((r: ResourceRow) => r.id === this.selectedMachineId);
-    return (row ? this.model.directoryOwnerFor(row) : undefined) || this.model;
+    const row = this.selectedMachineRow();
+    if (!row) return this.model;
+    return this.model.directoryOwnerFor(row) || this.model;
   }
 
   private async loadUsage(path: string, rescan: boolean, isPoll: boolean = false): Promise<void> {
@@ -219,19 +259,21 @@ export struct StorageUsageSheet {
               .constraintSize({ minHeight: Tokens.controlBar })
               .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
               .fontSize(Tokens.typeCaption)
-              .fontWeight(row.id === this.selectedMachineId ? FontWeight.Bold : FontWeight.Medium)
-              .fontColor(row.id === this.selectedMachineId ? Colors.link : Colors.secondary)
-              .backgroundColor(row.id === this.selectedMachineId ? Colors.needsWash : Colors.control)
+              .fontWeight(storageMachineKey(this.toRef(row)) === this.selectedMachineKey ? FontWeight.Bold : FontWeight.Medium)
+              .fontColor(storageMachineKey(this.toRef(row)) === this.selectedMachineKey ? Colors.link : Colors.secondary)
+              .backgroundColor(storageMachineKey(this.toRef(row)) === this.selectedMachineKey ? Colors.needsWash : Colors.control)
               .onClick(() => {
-                if (row.id !== this.selectedMachineId) {
+                const nextKey = storageMachineKey(this.toRef(row));
+                if (nextKey !== this.selectedMachineKey) {
                   Haptics.selection();
                   this.selectedMachineId = row.id;
+                  this.selectedMachineKey = nextKey;
                   this.report = undefined;
                   void this.loadUsage('', false);
                 }
               })
               .id('storage.map.machine.' + row.id)
-          }, (row: ResourceRow) => row.key())
+          }, (row: ResourceRow) => storageMachineKey(this.toRef(row)))
         }
         .padding({ left: Tokens.spaceL, right: Tokens.spaceL, top: Tokens.spaceS })
       }

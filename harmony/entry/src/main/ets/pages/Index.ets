@@ -265,7 +265,7 @@ struct Index {
   @Local private pushInterceptsSheetShown: boolean = false;
   @Local private ownerApprovalSheetShown: boolean = false;
   @Local private storageUsageSheetShown: boolean = false;
-  @Local private storageUsageMachineId: string = '';
+  @Local private storageUsageRow: ResourceRow | undefined = undefined;
   @Local private forkSessionTarget: string = '';
   private directionPermissionsTarget:string='';
   private pairingSettingsOwner:string='';
@@ -1172,6 +1172,11 @@ struct Index {
       this.standingAuthSheetShown ||
       this.fullSearchSheetShown ||
       this.autoChatsSheetShown ||
+      this.spacesSheetShown ||
+      this.directionsSheetShown ||
+      this.pushInterceptsSheetShown ||
+      this.ownerApprovalSheetShown ||
+      this.storageUsageSheetShown ||
       this.tokenUsageOpen ||
       !!this.messageLift.current;
   }
@@ -1258,7 +1263,7 @@ struct Index {
     } else if (id === 'action:open_owner_approval') {
       this.ownerApprovalSheetShown = true;
     } else if (id === 'action:open_storage_map') {
-      this.storageUsageMachineId = '';
+      this.storageUsageRow = undefined;
       this.storageUsageSheetShown = true;
     }
   }
@@ -1601,7 +1606,7 @@ struct Index {
         selectedAccentInk: deviceLookSelectedFilterInk(this.look.palette(this.model.style), this.environment.dark) }) {
         StorageUsageSheet({
           model: this.model,
-          initialMachineId: this.storageUsageMachineId,
+          initialMachine: this.storageUsageRow,
           onClose: () => { this.storageUsageSheetShown = false; }
         })
       }
@@ -3189,7 +3194,7 @@ struct Index {
       onStorageMap:(row:ResourceRow) => {
         this.phoneSettingsShown = false;
         this.spacesShown = false;
-        this.storageUsageMachineId = row.id;
+        this.storageUsageRow = row;
         this.storageUsageSheetShown = true;
       }})
   }
@@ -4353,7 +4358,7 @@ struct Index {
           onManage:() => this.pushPlace('machine_settings',''),
           onSession:(row:ResourceRow) => this.openFrom(name,param,row),
           onStorageMap:(row:ResourceRow) => {
-            this.storageUsageMachineId = row.id;
+            this.storageUsageRow = row;
             this.storageUsageSheetShown = true;
           }})
       } else if (name === 'machine_settings') {

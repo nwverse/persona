@@ -49,10 +49,14 @@ export struct PushInterceptsSheet {
 
   private mounted: boolean = false;
   private revision: number = 0;
+  private toggleSeq: number = 0;
+  private lastScope: string = '';
   private timer: number = -1;
 
   aboutToAppear(): void {
     this.mounted = true;
+    this.togglingMode = false;
+    this.lastScope = this.model.scope();
     void this.refreshAll();
     this.scheduleAutoRefresh();
   }
@@ -60,11 +64,21 @@ export struct PushInterceptsSheet {
   aboutToDisappear(): void {
     this.mounted = false;
     this.revision++;
+    this.toggleSeq++;
     this.clearTimer();
   }
 
   @Monitor('model', 'model.connected', 'model.profile')
   onModelChanged(): void {
+    const scope = this.model.scope();
+    this.toggleSeq++;
+    this.togglingMode = false;
+    if (scope !== this.lastScope) {
+      this.lastScope = scope;
+      this.groups = { p1: [], p2: [], total: 0 };
+      this.failed = false;
+      this.failureMessage = '';
+    }
     void this.refreshAll();
   }
 
@@ -142,6 +156,8 @@ export struct PushInterceptsSheet {
     }
     const generation = owner.connectionGeneration();
     const scope = owner.scope();
+    const seq = ++this.toggleSeq;
+    const admit = (): boolean => this.mounted && seq === this.toggleSeq && owner === this.model && owner.owns(generation, scope);
     const previous = this.lnModeEnabled;
     this.togglingMode = true;
     this.lnModeEnabled = nextEnabled;
@@ -151,9 +167,9 @@ export struct PushInterceptsSheet {
         'PUT',
         buildLnModePayload(nextEnabled),
         '',
-        () => owner === this.model && owner.owns(generation, scope)
+        admit
       );
-      if (!this.mounted || owner !== this.model || !owner.owns(generation, scope)) return;
+      if (!admit()) return;
       const confirmed = parseLnModeResponse(res);
       this.lnModeEnabled = confirmed;
       Haptics.success();
@@ -163,12 +179,12 @@ export struct PushInterceptsSheet {
         this.groups = { p1: [], p2: [], total: 0 };
       }
     } catch (err) {
-      if (!this.mounted || owner !== this.model || !owner.owns(generation, scope)) return;
+      if (!admit()) return;
       this.lnModeEnabled = previous;
       Haptics.error();
       toastCenter.error(trError((err as Error).message || 'failed'));
     } finally {
-      if (this.mounted && owner === this.model && owner.owns(generation, scope)) {
+      if (this.mounted && seq === this.toggleSeq) {
         this.togglingMode = false;
       }
     }
