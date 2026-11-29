@@ -750,3 +750,122 @@ describe("batched external-source policy reads and old-hub fallback", () => {
     expect(batchManagers).toEqual(["work-assistant"]);
   });
 });
+
+describe("server-paginated connected work summary and old-hub fallback", () => {
+  it("fetches initial page with limit/offset, loads next page with dedupe and error retry, supports collapse/re-expand without refetching, and isolates assistant scopes", async () => {
+    const allWork: BindingMatch[] = Array.from({ length: 12 }, (_, i) => ({
+      external_ref: { provider: "github", container: { kind: "repository", id: "example/web" }, item: { kind: "pull_request", id: String(100 + i) } },
+      target_kind: "todo",
+      target_id: `work-${i + 1}`,
+      target_title: `Paginated Task ${i + 1}`,
+      source: "explicit",
+      binding_id: `bind-${i + 1}`,
+    }));
+    const pageRequests: { manager: string | null; limit: string | null; offset: string | null; doneOnly: string | null }[] = [];
+    let failSecondPage = true;
+
+    vi.stubGlobal("fetch", vi.fn(async (address: string, options: RequestInit = {}) => {
+      const url = new URL(address, "https://app.example.test");
+      const path = url.pathname.replace(/^\/api\/v1/, "");
+      const manager = new Headers(options.headers).get("X-Persona-Manager");
+      if (path === "/managers") {
+        return ok({
+          default: "assistant",
+          managers: [
+            { id: "assistant", name: "Home", online: true },
+            { id: "work-assistant", name: "Work", online: true },
+          ],
+        });
+      }
+      if (path === "/mail/accounts") return ok({ accounts: [] });
+      if (path === "/assistant") return ok({ inbox_todo_forward: false });
+      if (path === "/assistant/external-source-policies/batch") {
+        const body = JSON.parse(String(options.body ?? "{}")) as { external_refs: ExternalRef[] };
+        return ok({ policies: body.external_refs.map((ref) => ({ external_ref: ref, policy: {} })) });
+      }
+      if (path === "/assistant/external-source-bindings/summary") {
+        const limitParam = url.searchParams.get("limit");
+        const offsetParam = url.searchParams.get("offset");
+        const doneOnly = url.searchParams.get("done_only");
+        pageRequests.push({ manager, limit: limitParam, offset: offsetParam, doneOnly });
+        if (manager === "assistant") {
+          return ok({
+            bindings: [
+              {
+                external_ref: { provider: "lark", container: { kind: "chat", id: "chat/Home" } },
+                target_kind: "todo",
+                target_id: "home-1",
+                target_title: "Home Only Task",
+                source: "explicit",
+                binding_id: "home-bind-1",
+              },
+            ],
+            total_count: 1,
+            page: { limit: 5, offset: 0, total: 1, has_more: false },
+          });
+        }
+        const limit = Number(limitParam ?? 50);
+        const offset = Number(offsetParam ?? 0);
+        if (offset > 0 && failSecondPage) {
+          failSecondPage = false;
+          return ok({ code: "unavailable", error: "Temporarily unavailable" }, 503);
+        }
+        const slice = allWork.slice(offset, offset + limit);
+        // Include an overlapping item from page 1 on page 2 to verify cross-page deduplication.
+        const withOverlap = offset > 0 ? [allWork[offset - 1]!, ...slice] : slice;
+        return ok({
+          bindings: withOverlap,
+          total_count: withOverlap.length,
+          omitted_done_count: 0,
+          done_only_supported: true,
+          page: {
+            limit,
+            offset,
+            total: allWork.length,
+            has_more: offset + slice.length < allWork.length,
+          },
+        });
+      }
+      return ok({});
+    }));
+
+    await loadRoster();
+    await render(<IntegrationsFlow manager="work-assistant" reloadKey={0} tab="rules" />);
+
+    // Initial request asks for first page (limit=5, offset=0); active badge & header count reflect true page.total (12).
+    await wait(() => {
+      expect(host.querySelectorAll('[data-flow-section="connected-work"] ul li')).toHaveLength(5);
+      expect(host.querySelector("[data-flow-active-count]")?.textContent).toBe("12");
+      expect(host.querySelector("[data-connected-work-count]")?.textContent).toContain("12");
+    });
+    expect(pageRequests).toEqual([{ manager: "work-assistant", limit: "5", offset: "0", doneOnly: null }]);
+
+    // First click on "Show 7 more" hits simulated 503; existing 5 rows remain visible and Retry recovers.
+    await clickButton("Show 7 more", host);
+    await wait(() => expect(findButton("Retry", host.querySelector('[data-flow-section="connected-work"]')!)).toBeTruthy());
+    expect(host.querySelectorAll('[data-flow-section="connected-work"] ul li')).toHaveLength(5);
+
+    await clickButton("Retry", host.querySelector('[data-flow-section="connected-work"]')!);
+    await wait(() => {
+      expect(host.querySelectorAll('[data-flow-section="connected-work"] ul li')).toHaveLength(12);
+    });
+    expect(pageRequests.at(-1)).toEqual({ manager: "work-assistant", limit: "10", offset: "5", doneOnly: null });
+    expect(findButton("Show 7 more", host)).toBeUndefined();
+
+    // Collapse back to 5 rows, then expand again using cached pages without extra server requests.
+    const callsBeforeCollapse = pageRequests.length;
+    await clickButton("Show fewer", host);
+    expect(host.querySelectorAll('[data-flow-section="connected-work"] ul li')).toHaveLength(5);
+    await clickButton("Show 7 more", host);
+    expect(host.querySelectorAll('[data-flow-section="connected-work"] ul li')).toHaveLength(12);
+    expect(pageRequests).toHaveLength(callsBeforeCollapse);
+
+    // Switching to another assistant drops work-assistant's extra pages cleanly with zero cross-assistant leak.
+    await render(<IntegrationsFlow manager="assistant" reloadKey={0} tab="rules" />);
+    await wait(() => {
+      expect(host.textContent).toContain("Home Only Task");
+      expect(host.textContent).not.toContain("Paginated Task 12");
+      expect(host.querySelectorAll('[data-flow-section="connected-work"] ul li')).toHaveLength(1);
+    });
+  });
+});

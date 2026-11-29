@@ -56,11 +56,24 @@ export type BindingMatch = ExternalTarget & {
   | { source: "repository_link"; repository_role: "delivery" | "reference" }
 );
 
+export interface ExternalSummaryPage {
+  limit: number;
+  offset: number;
+  total: number;
+  has_more: boolean;
+}
+
+export interface ExternalSummaryWindow {
+  limit: number;
+  offset?: number;
+}
+
 export interface ExternalBindingSummary {
   bindings: BindingMatch[];
   omitted_done_count?: number;
   total_count?: number;
   done_only_supported?: boolean;
+  page?: ExternalSummaryPage;
 }
 
 export interface NormalizedBindingSummary {
@@ -69,6 +82,9 @@ export interface NormalizedBindingSummary {
   totalCount: number;
   hasServerCounts: boolean;
   doneOnlySupported: boolean;
+  page?: ExternalSummaryPage;
+  rawCount: number;
+  nextOffset: number;
 }
 
 type LookupMatch = BindingMatch | (ExternalTarget & { external_ref: ExternalRef; source: "lark_topic" });
@@ -212,13 +228,30 @@ export function externalTargetStatus(binding: BindingMatch): ExternalTargetStatu
   }
 }
 
+function normalizeSummaryPage(raw?: ExternalSummaryPage): ExternalSummaryPage | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const { limit, offset, total, has_more: hasMore } = raw;
+  if (
+    typeof limit !== "number" || !Number.isFinite(limit) || limit <= 0 ||
+    typeof offset !== "number" || !Number.isFinite(offset) || offset < 0 ||
+    typeof total !== "number" || !Number.isFinite(total) || total < 0 ||
+    typeof hasMore !== "boolean"
+  ) {
+    return undefined;
+  }
+  return {
+    limit: Math.floor(limit),
+    offset: Math.floor(offset),
+    total: Math.floor(total),
+    has_more: hasMore,
+  };
+}
+
 /**
- * Deduplicates repository-link projections for the same `(external_ref, target_kind, target_id)` (preferring
- * `delivery` over `reference`, keeping distinct targets and explicit bindings separate) and normalizes optional
- * summary counters so older hubs without the new fields degrade cleanly.
+ * Deduplicates binding matches across pages or snapshots, keeping explicit bindings distinct by `binding_id`
+ * and preferring `delivery` over `reference` for identical `(external_ref, target_kind, target_id)` repository links.
  */
-export function normalizeExternalBindingSummary(raw?: ExternalBindingSummary): NormalizedBindingSummary {
-  const rawBindings = Array.isArray(raw?.bindings) ? raw.bindings : [];
+export function dedupeExternalBindings(rawBindings: readonly BindingMatch[]): BindingMatch[] {
   const bindings: BindingMatch[] = [];
   const seenExplicit = new Set<string>();
   const repoIndex = new Map<string, number>();
@@ -247,6 +280,18 @@ export function normalizeExternalBindingSummary(raw?: ExternalBindingSummary): N
       };
     }
   }
+  return bindings;
+}
+
+/**
+ * Deduplicates repository-link projections for the same `(external_ref, target_kind, target_id)` (preferring
+ * `delivery` over `reference`, keeping distinct targets and explicit bindings separate) and normalizes optional
+ * summary counters and pagination metadata so older hubs without the new fields degrade cleanly.
+ */
+export function normalizeExternalBindingSummary(raw?: ExternalBindingSummary): NormalizedBindingSummary {
+  const rawBindings = Array.isArray(raw?.bindings) ? raw.bindings : [];
+  const bindings = dedupeExternalBindings(rawBindings);
+  const page = normalizeSummaryPage(raw?.page);
 
   const omittedDoneCount = typeof raw?.omitted_done_count === "number" && Number.isFinite(raw.omitted_done_count) && raw.omitted_done_count > 0
     ? Math.floor(raw.omitted_done_count)
@@ -254,10 +299,23 @@ export function normalizeExternalBindingSummary(raw?: ExternalBindingSummary): N
   const serverTotal = typeof raw?.total_count === "number" && Number.isFinite(raw.total_count) && raw.total_count >= 0
     ? Math.floor(raw.total_count)
     : undefined;
-  const hasServerCounts = serverTotal !== undefined || raw?.omitted_done_count !== undefined;
-  const totalCount = serverTotal !== undefined && bindings.length === rawBindings.length ? serverTotal : bindings.length;
+  const hasServerCounts = page !== undefined || serverTotal !== undefined || raw?.omitted_done_count !== undefined;
+  const totalCount = page
+    ? page.total
+    : serverTotal !== undefined && bindings.length === rawBindings.length
+      ? serverTotal
+      : bindings.length;
 
-  return { bindings, omittedDoneCount, totalCount, hasServerCounts, doneOnlySupported: raw?.done_only_supported === true };
+  return {
+    bindings,
+    omittedDoneCount,
+    totalCount,
+    hasServerCounts,
+    doneOnlySupported: raw?.done_only_supported === true,
+    page,
+    rawCount: rawBindings.length,
+    nextOffset: page ? page.offset + rawBindings.length : bindings.length,
+  };
 }
 
 export function externalBindingSummary(
@@ -266,6 +324,7 @@ export function externalBindingSummary(
   channel?: string,
   signal?: AbortSignal,
   range: "active" | "all" | "finished" = "active",
+  window?: ExternalSummaryWindow,
 ) {
   const client = externalClient(manager, "bindings");
   return client.read<ExternalBindingSummary>(withQuery(`${BINDINGS}/summary`, {
@@ -273,15 +332,22 @@ export function externalBindingSummary(
     channel,
     include_done: range === "all" ? "true" : undefined,
     done_only: range === "finished" ? "true" : undefined,
+    limit: window ? String(window.limit) : undefined,
+    offset: window ? String(window.offset ?? 0) : undefined,
   }), { signal });
 }
 
 /** Fetch finished work on demand. Older summary routes only offer their combined list. */
 export async function externalFinishedBindingSummary(
-  manager: string, provider?: string, channel?: string, signal?: AbortSignal, doneOnlySupported = true,
+  manager: string,
+  provider?: string,
+  channel?: string,
+  signal?: AbortSignal,
+  doneOnlySupported = true,
+  window?: ExternalSummaryWindow,
 ) {
   if (doneOnlySupported) {
-    const finished = await externalBindingSummary(manager, provider, channel, signal, "finished");
+    const finished = await externalBindingSummary(manager, provider, channel, signal, "finished", window);
     if (finished.done_only_supported === true) return normalizeExternalBindingSummary(finished);
   }
   const summary = normalizeExternalBindingSummary(await externalBindingSummary(manager, provider, channel, signal, "all"));
@@ -289,7 +355,7 @@ export async function externalFinishedBindingSummary(
     const status = externalTargetStatus(binding);
     return status === "completed" || status === "cancelled";
   });
-  return { ...summary, bindings, totalCount: bindings.length };
+  return { ...summary, bindings, totalCount: bindings.length, page: undefined, rawCount: bindings.length, nextOffset: bindings.length };
 }
 
 export function readExternalPolicy(manager: string, ref: ExternalRef, signal?: AbortSignal) {
@@ -306,9 +372,16 @@ async function readExternalPoliciesFallback(
   signal?.throwIfAborted();
   const policies: ExternalScopedPolicy[] = [];
   let firstError: unknown;
-  for (const result of settled) {
-    if (result.status === "fulfilled") policies.push(result.value);
-    else if (firstError === undefined) firstError = result.reason;
+  for (let i = 0; i < settled.length; i += 1) {
+    const result = settled[i]!;
+    if (result.status === "fulfilled") {
+      policies.push({
+        external_ref: result.value?.external_ref ?? refs[i]!,
+        policy: result.value?.policy ?? {},
+      });
+    } else if (firstError === undefined) {
+      firstError = result.reason;
+    }
   }
   if (policies.length === 0 && firstError !== undefined) throw firstError;
   return { policies };

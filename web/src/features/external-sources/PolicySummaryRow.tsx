@@ -252,7 +252,7 @@ export function PolicySummaryGroup({
   const policyByKey = useMemo(() => {
     const map = new Map<string, ExternalPolicy>();
     for (const row of batchState.data?.policies ?? []) {
-      map.set(refKey(row.external_ref), row.policy);
+      if (row?.external_ref) map.set(refKey(row.external_ref), row.policy ?? {});
     }
     return map;
   }, [batchState.data]);
