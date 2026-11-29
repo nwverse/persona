@@ -503,7 +503,7 @@ function AssistantModelPanelView({
     [lastGood, exec.catalog],
   );
   const lastGoodBanner = keptSession && lastGood && (Boolean(keptSession.turn_error_code) || !matchesLastGood) ? (
-    <div data-testid="panel-last-good" className="flex items-center gap-2 border-b border-line bg-inset/70 px-3.5 py-2 text-[12px] leading-[1.4] text-ink-2">
+    <div data-testid="panel-last-good" className="flex items-center gap-2 border-b border-line bg-inset/70 px-3.5 py-2 text-label leading-[1.4] text-ink-2">
       <span className="min-w-0 flex-1 truncate">{t("execution.last_good", { setup: lastGoodText || t("execution.model_default") })}</span>
       <button
         type="button"

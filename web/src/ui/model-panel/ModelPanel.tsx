@@ -1006,7 +1006,7 @@ export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, o
                   data-panel-view-toggle
                   disabled={picking}
                   onClick={toggleView}
-                  className="flex shrink-0 items-center gap-1 text-[13px] whitespace-nowrap text-ink-2 transition-colors duration-150 hover:text-ink disabled:opacity-50"
+                  className="flex shrink-0 items-center gap-1 text-meta whitespace-nowrap text-ink-2 transition-colors duration-150 hover:text-ink disabled:opacity-50"
                 >
                   {view === "routes" && <Icon name="chevronLeft" size={13} className="shrink-0" />}
                   <span>{t(view === "models" ? "ui-modelpanel.choose_route" : "ui-modelpanel.back_to_models")}</span>
