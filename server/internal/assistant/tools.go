@@ -1163,6 +1163,15 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 				s.logf("task %s: pre-start failure: %v", task.ID, ferr)
 			}
 		}
+		if startRun != nil {
+			if _, err := s.updateTaskRuntime(sctx, task.ID, func(_ Todo, st *todoStage) (bool, error) {
+				st.CreationRun = startRun
+				return true, nil
+			}); err != nil {
+				failBeforeStart(err.Error())
+				return "", fmt.Errorf("the task start could not be recorded: %w", err)
+			}
+		}
 		// A Claude start also takes the session id the hub picks (node session.start's session_id, used by
 		// --session-id). Together with creation_id, this lets an unanswered start reconcile its own session exactly
 		// instead of guessing from launcher and directory (session_adopt.go). The id is generated once, so an

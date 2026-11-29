@@ -356,13 +356,17 @@ func (d *DB) QueueTodoRun(ctx context.Context, id string, restart bool, expected
 }
 
 // linkTodoRunTx records dispatch in the same transaction as its Agent membership.
-func (d *DB) linkTodoRunTx(ctx context.Context, tx pgx.Tx, id, startError string, linkedAt time.Time, expected *TodoRun) error {
+func (d *DB) linkTodoRunTx(ctx context.Context, tx pgx.Tx, id, startError string, linkedAt time.Time, expected *TodoRun, creation bool) error {
 	edit, err := readTodoStateEdit(ctx, tx, id, d.todoState)
 	if err != nil {
 		return err
 	}
 	if err := edit.checkRun(expected); err != nil {
 		return err
+	}
+	// Legacy creation IDs name the original direct launch and carry no epoch.
+	if creation && expected == nil && (edit.row.Legacy.ReopenedAt != nil || edit.record.RunEpoch > 1) {
+		return ErrTodoRunChanged
 	}
 	switch edit.record.ExecutionState {
 	case "idle", "queued":
