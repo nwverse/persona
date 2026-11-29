@@ -30,7 +30,7 @@ func isExternalSourceTool(name string) bool {
 // The rules can read and affect multiple directions. Only the owner's main
 // conversation, on its configured machine, can discover or call these tools.
 func (s *Service) externalSourceToolCaller(ctx context.Context, machine, session string) bool {
-	if machine == "" || session == "" || s.isWorkMachine(machine) {
+	if machine == "" || session == "" {
 		return false
 	}
 	saved, ok := s.savedSettings(ctx)

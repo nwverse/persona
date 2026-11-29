@@ -20,7 +20,7 @@ import (
 // silently. A wrapper (a function that only passes a start on) is followed to its own callers instead.
 
 // startPrimitives open an assistant conversation; a call with DeviceSessionStart starts an Agent on a node.
-var startPrimitives = []string{"startOn", "start", "startConversationOn", "startConversation", "Start", "startMain", "startSignedIn"}
+var startPrimitives = []string{"startOn", "start", "startConversationOn", "startConversation", "Start", "startMain", "startMainLocked", "startSignedIn"}
 
 // startWrappers pass a start on: their callers are the entry points.
 var startWrappers = map[string]string{
@@ -55,11 +55,12 @@ var supervisedStarts = map[string]string{
 // Agent, the supervisor itself, or work some other part of the hub already follows.
 var startOptOuts = map[string]string{
 	"startBotRun":               "a Lark message (or the owner's /read in a group) opening a conversation: the user's own conversation",
-	"forwardChannelMessage":     "a channel's message opening a conversation: the user's own conversation",
+	"dispatchChannelTurn":       "a plugin channel's message opens the user's own conversation",
 	"request":                   "the hub bus's assistant.start: an app opening a conversation for the user",
 	"startRoutes":               "the apps' POST /api/v1/sessions: the user started it by hand (assistant.agent_tasks makes it a task when on)",
 	"startChatAgent":            "the Lark bot's start card: the user started the Agent by hand in the chat",
 	"sendHandoff":               "the inbox's hand-off into the main conversation: the main conversation is the supervisor",
+	"handoffMain":               "the machine handoff reserves the user's own main conversation on a fresh installation, without a turn: the main conversation is the supervisor",
 	"startInboxAgentAuthorized": "an inbox event's policy-authorized agent: its result is the draft in the inbox, which the user reviews",
 	"runTask":                   "a scheduled task's own conversation: its runs report through notify_user, and the schedule follows them",
 	"runAutoReview":             "an independent reviewer of a supervised task: the review is part of that task's supervision",

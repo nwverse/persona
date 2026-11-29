@@ -2783,6 +2783,8 @@ ASSISTANT_CONFIG = {"machine_id": "server", "launcher": "claude", "timezone": "A
                     "auto_supervision_mode": "all",
                     # Learn from finished tasks (#12295), off by default; a project's lessons: project_lessons_mock.py.
                     "task_lessons": False,
+                    # Memory dreaming (#18472), off by default.
+                    "memory_dreaming": False,
                     # The manager's next-message suggestions (#4644), off by default; MOCK_NEXT_SUGGESTIONS=1 starts on.
                     "next_suggestions": os.environ.get("MOCK_NEXT_SUGGESTIONS") == "1",
                     # Claude chats in interactive Claude Code (#10058), off by default; MOCK_CLAUDE_INTERACTIVE=on starts on,
@@ -2835,9 +2837,11 @@ def assistant_state(space="", archived=False):
            "minutes_days": 0 if cfg["minutes_days"] == 0 or cfg["recording_text_days"] == 0 else max(cfg["minutes_days"], cfg["recording_text_days"]),
            "conversations": [s for s in ASSISTANT if s["machine_id"] == cfg["machine_id"] and s.get("space", "") == space
                              and (archived or not s.get("archived"))]}
+    if machine_alerts.ON and not space:
+        out["machine_handoffs"] = True
     if not os.environ.get("MOCK_LEGACY_HUB"):
         out["integrations_v2"] = MANAGER_INTEGRATIONS_V2.get(MANAGERS["default"], INTEGRATIONS_V2_DEFAULT)
-        out.update(work_guide=MANAGER_WORK_GUIDES.get(MANAGERS["default"], False), agent_tasks=cfg["agent_tasks"], task_lessons=cfg["task_lessons"], close_ended_terminals=cfg["close_ended_terminals"], inbox_signals=cfg["inbox_signals"], archive_closed_days=cfg["archive_closed_days"],
+        out.update(work_guide=MANAGER_WORK_GUIDES.get(MANAGERS["default"], False), agent_tasks=cfg["agent_tasks"], task_lessons=cfg["task_lessons"], memory_dreaming=cfg["memory_dreaming"], close_ended_terminals=cfg["close_ended_terminals"], inbox_signals=cfg["inbox_signals"], archive_closed_days=cfg["archive_closed_days"],
                    idle_close_hours=cfg["idle_close_hours"], kb_topics=cfg["kb_topics"],
                    main_supervises_own_tasks=cfg["main_supervises_own_tasks"], next_suggestions=cfg["next_suggestions"],
                    auto_supervision_mode=cfg["auto_supervision_mode"], auto_supervision_messages=cfg["auto_supervision_mode"] != "off",
@@ -3448,6 +3452,8 @@ if os.environ.get("MOCK_STAGE_DONE") == "1":
          "created_at": ago(hours=1), "updated_at": ago(minutes=5), "stage": "develop", "stage_kind": "general",
          "spaces": [], "agents": []},
     ])
+if machine_alerts.ON:
+    machine_alerts.install_todos(TODOS_INIT, SESSIONS, ASSISTANT_CONFIG["main"])
 TODOS = copy.deepcopy(TODOS_INIT)
 
 _DIRECTION_STATE_ORDER = {"needs_you": 0, "review": 1, "stuck": 2, "working": 3, "planned": 4}
@@ -4893,6 +4899,8 @@ def assistant_for_manager(h):
     if "work_guide" in st:
         st["work_guide"] = MANAGER_WORK_GUIDES.get(mid, False)
         st["integrations_v2"] = MANAGER_INTEGRATIONS_V2.get(mid, INTEGRATIONS_V2_DEFAULT)
+    if "memory_dreaming" in st:
+        st["memory_dreaming"] = MANAGER_MEMORY_DREAMING.get(mid, False)
     return (dict(st, manager=mid, conversations=[], tasks=[], notes=notes, notes_effective=notes), 200)
 
 
@@ -4940,6 +4948,24 @@ MANAGER_INTEGRATIONS_V2 = {}
 INTEGRATIONS_V2_DEFAULT = True
 MANAGER_LABS_LOCK = threading.Lock()
 MANAGER_NOTES = {"m-3fa21c": "这是「工作」管理者：只管工作电脑上的事和工作邮箱。"}
+MANAGER_MEMORY_DREAMING = {}
+
+
+def validate_memory_dreaming_put(h, body):
+    """Matches hub explicitSettingsTarget, role, and boolean type validation for memory_dreaming."""
+    if body.get("memory_dreaming") is None:
+        return None
+    header = h.headers.get("X-Persona-Manager")
+    query = (parse_qs(urlparse(h.path).query).get("manager") or [None])[0]
+    if not (header or query):
+        return ({"error": "Name the assistant this setting is for.", "code": "manager_required"}, 400)
+    if header and query and header != query:
+        return ({"code": "bad_request"}, 400)
+    if is_read_only(h):
+        return ({"error": "only devices with full credentials can do this", "code": "forbidden"}, 403)
+    if type(body["memory_dreaming"]) is not bool:
+        return ({"error": "memory_dreaming must be true or false", "code": "bad_request"}, 400)
+    return None
 
 
 def machine_rename_route(h, method, p, raw):
@@ -12318,8 +12344,6 @@ def _agy_settings():  # Settings › Antigravity Settings: the node's whitelist 
          "options": ["default", "accept-edits", "auto", "plan"], "default": "default", "value": "default"},
         {"key": "toolPermission", "title": "工具权限", "detail": "调用工具或跑命令前要不要问你；选 always-proceed 会自动放行所有权限检查（全部放行）", "type": "enum",
          "options": ["ask", "always-proceed"], "default": "ask", "value": None},
-        {"key": "modelProvider", "title": "模型接入方式", "detail": "oauth 走 Google / Antigravity 登录；填了 GOOGLE_GEMINI_BASE_URL + GEMINI_API_KEY 时选 gemini", "type": "enum",
-         "options": ["oauth", "gemini"], "default": "oauth", "value": None},
         {"key": "showFeedbackSurvey", "title": "显示反馈问卷", "detail": "在终端里偶尔弹出反馈调查", "type": "bool", "default": True, "value": None},
     ]
 
@@ -28636,6 +28660,7 @@ class H(BaseHTTPRequestHandler):
         if providers_route(self, self.command, p, parse_qs(urlparse(self.path).query), self.last_body): return
         if chat_pins_route(self, p, parse_qs(urlparse(self.path).query)): return
         if doctor_route(self, p, "POST"): return
+        if machine_alerts.handoff_route(self, self.command, p, MACHINES, SESSIONS, ASSISTANT_CONFIG["main"], TASK_FEED, broadcast): return
         if self.command == "POST" and machine_alerts.route(self, "POST", MACHINES, SYSTEMS, metric_latest, broadcast): return
         if text_lookup_mock.route(self, self.command, p, {}, self.last_body, broadcast): return
         if history_route(self, p, parse_qs(urlparse(self.path).query)): return
@@ -29940,8 +29965,11 @@ class H(BaseHTTPRequestHandler):
             if other[1] != 200: return self.send_json(*other)
             body = json.loads(self.last_body or b"{}")
             if error := update_labs(self, body): return self.send_json(*error)
+            if error := validate_memory_dreaming_put(self, body): return self.send_json(*error)
             mid = other[0]["manager"]
             if body.get("notes") is not None: MANAGER_NOTES[mid] = body["notes"]
+            if body.get("memory_dreaming") is not None and not os.environ.get("MOCK_LEGACY_HUB"):
+                MANAGER_MEMORY_DREAMING[mid] = body["memory_dreaming"]
             return self.send_json(assistant_for_manager(self)[0])
         if p == "/api/v1/assistant" and self.command == "PUT":  # Settings › Assistant: only the fields sent change
             body = json.loads(self.last_body or b"{}")
@@ -29972,6 +30000,8 @@ class H(BaseHTTPRequestHandler):
             naming = [k for k in ("agent_auto_naming", "agent_auto_naming_max", "agent_auto_naming_interval_hours") if k in body]
             if naming and not self.headers.get("X-Persona-Manager"):
                 return self.send_json({"error": "Name the assistant this setting is for.", "code": "manager_required"}, 400)
+            if error := validate_memory_dreaming_put(self, body):
+                return self.send_json(*error)
             for key, (low, high) in (("agent_auto_naming_max", (1, 1000)), ("agent_auto_naming_interval_hours", (0, 8760))):
                 if key in body and (type(body[key]) is not int or not low <= body[key] <= high):
                     return self.send_json({"error": "%s must be %d–%d" % (key, low, high)}, 400)
@@ -29999,6 +30029,8 @@ class H(BaseHTTPRequestHandler):
                 ASSISTANT_CONFIG["close_ended_terminals"] = body["close_ended_terminals"]
             if isinstance(body.get("task_lessons"), bool):
                 ASSISTANT_CONFIG["task_lessons"] = body["task_lessons"]
+            if isinstance(body.get("memory_dreaming"), bool) and not os.environ.get("MOCK_LEGACY_HUB"):
+                ASSISTANT_CONFIG["memory_dreaming"] = body["memory_dreaming"]
             if isinstance(body.get("inbox_signals"), bool):
                 ASSISTANT_CONFIG["inbox_signals"] = body["inbox_signals"]
             if body.get("auto_supervision_mode") in ("all", "outcomes", "off"):

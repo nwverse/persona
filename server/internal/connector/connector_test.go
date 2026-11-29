@@ -268,11 +268,11 @@ type identStatusFake struct {
 	manifest Manifest
 }
 
-func (f *identStatusFake) ID() string                             { return f.id }
-func (f *identStatusFake) Name() string                           { return f.id }
-func (f *identStatusFake) Status(context.Context) Status          { return f.status }
+func (f *identStatusFake) ID() string                                   { return f.id }
+func (f *identStatusFake) Name() string                                 { return f.id }
+func (f *identStatusFake) Status(context.Context) Status                { return f.status }
 func (f *identStatusFake) ExtensionIdentity() (ExtensionIdentity, bool) { return f.ident, true }
-func (f *identStatusFake) Manifest() Manifest                     { return f.manifest }
+func (f *identStatusFake) Manifest() Manifest                           { return f.manifest }
 
 func TestInfosConfigSourceAndAuthMode(t *testing.T) {
 	r := NewRegistry(nil)

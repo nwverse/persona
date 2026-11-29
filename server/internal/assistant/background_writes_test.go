@@ -3,7 +3,9 @@ package assistant
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"testing/synctest"
@@ -113,8 +115,10 @@ func (st *usageWriteFaultStore) AddModelCall(ctx context.Context, at time.Time, 
 	return st.add(ctx, at, call)
 }
 
+var usageCheckpointModelSequence atomic.Uint64
+
 func TestModelUsageWriteSurvivesCheckpoint(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	run := func(t *testing.T) {
 		st := &usageWriteFaultStore{usageStore: usageStore{downStore: &downStore{memStore: &memStore{}}}}
 		st.add = func(ctx context.Context, at time.Time, call db.ModelCall) error {
 			select {
@@ -125,7 +129,10 @@ func TestModelUsageWriteSurvivesCheckpoint(t *testing.T) {
 			}
 		}
 		s := New(Options{Hub: newFakeHub(), Devices: &runDevs{usage: ai.Usage{InputTokens: 11}}, Store: func() Store { return st }})
-		c := s.countedClient("test", "", "test", ai.Config{ViaMachine: "server", RunLauncher: "codex"})
+		// The process-wide CLI gate keeps a wake channel owned by this bubble.
+		// Give each invocation its own gate key, including repeated runs of the same test name.
+		model := fmt.Sprintf("usage-checkpoint-%d", usageCheckpointModelSequence.Add(1))
+		c := s.countedClient("test", "", "test", ai.Config{ViaMachine: "server", RunLauncher: "codex", Model: model})
 		start := time.Now()
 		if _, err := c.Complete(t.Context(), "", "example", 16); err != nil {
 			t.Fatal(err)
@@ -137,7 +144,11 @@ func TestModelUsageWriteSurvivesCheckpoint(t *testing.T) {
 		if len(st.calls) != 1 || st.calls[0].InputTokens != 11 {
 			t.Fatalf("counted calls: %+v", st.calls)
 		}
-	})
+	}
+
+	// A single test run should catch gate reuse across bubbles.
+	synctest.Test(t, run)
+	synctest.Test(t, run)
 }
 
 func TestWorkEventWriteSurvivesCheckpoint(t *testing.T) {
@@ -205,6 +216,37 @@ func TestConversationRelayRetryWritesLatestSnapshot(t *testing.T) {
 			t.Fatal("relay state was never saved after checkpoint")
 		}
 	})
+}
+
+// A relay save made once the manager's run context has ended (the manager is stopping, or a test stopped its timers
+// that way) is still written, under its own timeout (#18491): it had failed at once with context canceled, losing the
+// queue change.
+func TestConversationRelaySaveAfterRunEnds(t *testing.T) {
+	st := &relayWriteFaultStore{}
+	s := New(Options{Store: func() Store { return st }})
+	s.relays.loaded = true
+	s.relays.roundsFrom = map[string]time.Time{}
+	run, stop := context.WithCancel(t.Context())
+	s.running.Store(&run)
+	stop()
+	var saved []relayState
+	st.put = func(ctx context.Context, state relayState) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > relayWriteTimeout {
+			t.Errorf("relay save without its %s timeout (deadline %v, %v)", relayWriteTimeout, deadline, ok)
+		}
+		saved = append(saved, state)
+		return nil
+	}
+	s.userSpoke("one") // a best-effort save
+	s.relays.mu.Lock()
+	err := s.saveRelayLocked() // the one a supervision queue waits on
+	s.relays.mu.Unlock()
+	if err != nil || len(saved) != 2 || saved[0].Spoke["one"].IsZero() {
+		t.Fatalf("relay saves after the run ended: %v, %d written", err, len(saved))
+	}
 }
 
 func TestConversationRelayRetryStopsOnShutdown(t *testing.T) {

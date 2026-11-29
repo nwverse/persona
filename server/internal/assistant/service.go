@@ -108,11 +108,12 @@ type Service struct {
 	// nodeRecovery tracks node online/boot timestamps to run recovery sweeps after outages or reboots (#14781).
 	nodeRecovery nodeRecoveryBook
 	// sendFanout: whom each conversation woke with conversation_send lately (conversation_fanout.go).
-	sendFanout       sendFanout
-	logical          logicalDeviceState
-	a2aWake          chan struct{}
-	a2aLogicalWrites chan struct{}
-	history          conversationHistoryBook
+	sendFanout         sendFanout
+	logical            logicalDeviceState
+	machineHandoffWake chan struct{}
+	a2aWake            chan struct{}
+	a2aLogicalWrites   chan struct{}
+	history            conversationHistoryBook
 	// agentDirs keeps each computer's hidden Agent folders (hidden_agent_dirs.go); nil: none.
 	agentDirs AgentDirs
 	// projectReview relays owner input and task events to the configured review session (project_review.go); nil: off.
@@ -498,7 +499,7 @@ var _ Handler = (*Service)(nil)
 func New(o Options) *Service {
 	s := &Service{moduleSwitch: moduleswitch.Off(o.ModulesOff...), hub: o.Hub, logf: o.Logf, mux: http.NewServeMux(), epoch: randomHex(8), tasks: newTasksState(), born: time.Now(),
 		devs: o.Devices, trustSrc: o.Trust, agentDirs: o.AgentDirs, herdrSessions: o.HerdrSessions, orcaChats: o.OrcaChats, id: o.ID, build: o.Build, repositoryConfig: o.RepositoryConfig, urgentWake: make(chan struct{}, 1),
-		a2aWake: make(chan struct{}, 1), a2aLogicalWrites: make(chan struct{}, 4)}
+		machineHandoffWake: make(chan struct{}, 1), a2aWake: make(chan struct{}, 1), a2aLogicalWrites: make(chan struct{}, 4)}
 	if o.SpeakerTurnsImport {
 		s.speakerTurnsImport.Store(true)
 	} else if b, ok := o.Hub.(*BusHub); ok && b.speakerTurnsImport {
@@ -527,6 +528,7 @@ func New(o Options) *Service {
 	s.conversationDeleteRoutes()
 	s.logicalSwitchRoutes()
 	s.conversationSwitchRoutes()
+	s.machineHandoffRoutes()
 	s.modelPickRoutes()
 	s.lastGoodRoutes()      // execution_lastgood.go
 	s.executionRoutes()     // execution_routes.go
@@ -937,6 +939,22 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 		return beforeNodeWrite(method, err)
 	}
 	p := DeviceCall{Device: device, Method: nodeMethod(method, params), Params: raw}
+	if a, ok := ctx.Value(channelStartKey{}).(channelStartAttempt); ok && method == DeviceAssistantSend {
+		if device != a.machine {
+			return beforeNodeWrite(method, errors.New("the channel start's computer changed"))
+		}
+		if a.epoch != "" {
+			var payload assistantwire.ChannelStartPayload
+			if err := json.Unmarshal(raw, &payload); err != nil {
+				return beforeNodeWrite(method, err)
+			}
+			p.Method = assistantwire.DeviceChannelStart
+			p.Params, err = json.Marshal(assistantwire.ChannelStartRequest{Epoch: a.epoch, ID: a.id, Params: &payload})
+			if err != nil {
+				return beforeNodeWrite(method, err)
+			}
+		}
+	}
 	cctx, cancel, bounded := toolNodeContext(ctx, method) // a model's tool waits for a silent node only so long (tool_node_wait.go)
 	res, err := s.callDevice(cctx, p)
 	if bounded && err != nil && ctx.Err() == nil && errors.Is(context.Cause(cctx), errNodeSilent) {

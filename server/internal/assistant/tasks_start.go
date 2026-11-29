@@ -36,6 +36,13 @@ type planInvalid struct{ error }
 // itself from now on (scheduleGranting, #8045), each task's kind is added to that schedule's grant; never in the
 // health space.
 func (s *Service) startPlan(ctx context.Context, id string, edits []PlanTask, remember bool) (*TaskPlan, error) {
+	return s.startPlanWithRelease(ctx, id, edits, remember, nil)
+}
+
+func (s *Service) startPlanWithRelease(ctx context.Context, id string, edits []PlanTask, remember bool, release *TaskPlan) (*TaskPlan, error) {
+	// An automatic start and a delayed tap must share one admission and its saved result.
+	s.tasks.planStarts.acquire(id)
+	defer s.tasks.planStarts.release(id)
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return nil, err
 	}
@@ -43,8 +50,17 @@ func (s *Service) startPlan(ctx context.Context, id string, edits []PlanTask, re
 	if err != nil {
 		return nil, err
 	}
+	if ownerStarts(ctx) && p.State == planStarted {
+		return p, nil
+	}
 	if p.State != planOpen {
 		return nil, errPlanNotOpen
+	}
+	if release != nil {
+		if !p.UpdatedAt.Equal(release.UpdatedAt) {
+			return nil, errPlanNotOpen
+		}
+		p.Tasks = release.Tasks
 	}
 	supervisors := make([]string, len(p.Tasks))
 	for i := range p.Tasks {
@@ -102,10 +118,6 @@ func (s *Service) startPlan(ctx context.Context, id string, edits []PlanTask, re
 		}
 		p.Tasks[i].Permission = strings.TrimSpace(p.Tasks[i].Permission)
 		if p.Tasks[i].Machine != "" {
-			if m, ok := s.machineByName(ctx, p.Tasks[i].Machine); ok && p.Tasks[i].Role == roleLeader && s.isWorkMachine(m.ID) {
-				return nil, planInvalid{fmt.Errorf("task %d: role \"leader\" cannot run on %s: a work-trust computer gives its agents only "+
-					"the reporting tools, so it could not supervise workers. Put the task leader on a computer you own", i+1, m.Name)}
-			}
 			if !s.placeTask(ctx, &p.Tasks[i]) {
 				return nil, i18n.Err("assistant-tasks.task_no_machine", i18n.Args{"task": p.Tasks[i].Title, "machine": strconv.Quote(p.Tasks[i].Machine)})
 			}
@@ -200,6 +212,15 @@ func (s *Service) startPlan(ctx context.Context, id string, edits []PlanTask, re
 		return nil, err
 	}
 	if !ok {
+		if ownerStarts(ctx) {
+			current, err := s.loadPlan(ctx, id)
+			if err != nil {
+				return nil, err
+			}
+			if current.State == planStarted {
+				return current, nil
+			}
+		}
 		return nil, errPlanNotOpen
 	}
 	planOwners := map[string]Todo{}
@@ -1853,9 +1874,6 @@ func (s *Service) retryTaskStart(ctx context.Context, todoID string, with retryW
 	m, ok := s.machineByName(ctx, t.Machine)
 	if !ok {
 		return nil, false, i18n.Err("assistant-tasks.no_machine", i18n.Args{"machine": strconv.Quote(t.Machine)})
-	}
-	if err := s.leaderOnWorkMachine(&t, m); err != nil { // a retry of a leader plan saved on a computer that is work-trust now
-		return nil, false, fmt.Errorf("%w; nothing was started", err)
 	}
 	if !m.Reachable {
 		return nil, false, machineOffline(m.Name)

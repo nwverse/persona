@@ -506,8 +506,11 @@ const (
 	relayWriteBackoff = 2 * time.Second
 )
 
+// saveRelayLocked writes the relay queue now, under relayWriteTimeout. The write does not end with the manager's run
+// context: a change made while the manager stops still gets its time instead of failing at once (#18491). The retry of
+// a failed best-effort save (retryRelaySave) does stop with the run.
 func (s *Service) saveRelayLocked() error {
-	return s.writeRelayLocked(s.runCtx())
+	return s.writeRelayLocked(context.WithoutCancel(s.runCtx()))
 }
 
 func (s *Service) saveRelayBestEffortLocked() {
