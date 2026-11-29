@@ -162,6 +162,7 @@ type Machine struct {
 	routeLeases routeLeaseState
 	routeNow    func() time.Time // injectable clock for route lease hold-down tests; nil uses time.Now
 	routeHold   time.Duration    // injectable hold-down for tests; 0 uses defaultRouteSwitchHold
+	lanes       sessionLanes     // per-session message/control/lifecycle write lanes (session_lanes.go, #12604)
 	// herdrAsked: when the node last said whether herdr's server answers (herdr.go, its row).
 	herdrAsked time.Time
 	// herdrInstall: what the node last said of installing herdr (herdr.go).
@@ -1003,6 +1004,7 @@ func (m *Machine) setSessions(list []proto.Session) bool {
 	m.sessionRevision++
 	m.lastSeen = time.Now().UTC()
 	m.mu.Unlock()
+	m.lanes.observeSessions(list)
 	m.sendRouteFences(fences)
 	return annotated
 }

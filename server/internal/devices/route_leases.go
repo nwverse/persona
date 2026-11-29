@@ -199,6 +199,7 @@ func pinMatchesSingleRow(s *proto.Session, pin proto.SessionRouteRef) bool {
 // Caller holds m.mu.
 func (m *Machine) clearRouteLeasesLocked() {
 	m.routeLeases.leases = nil
+	m.lanes.clearExternal()
 }
 
 // reconcileRouteLeasesLocked updates soft leases from list and annotates multi-route rows (and unavailable-pin rows)
@@ -505,6 +506,7 @@ func (d *Devices) SetSessionRoutePin(ctx context.Context, machineID, sessionID s
 		m.sessions = updated
 	}
 	m.mu.Unlock()
+	m.lanes.observeSessions(updated)
 	m.sendRouteFences(fences)
 
 	if d.opts.Store != nil {

@@ -56,7 +56,12 @@ type remoteThread struct {
 	// failure / failureKind: the latest turn failed, as turn/completed said it (status failed, its error, #2185);
 	// cleared when a turn starts. Session.TurnError / TurnErrorKind, before the rollout has it.
 	failure, failureKind string
-	joined               bool
+	// personaTurn / startingPersonaTurn / externalTurn distinguish turns Persona started (turn/start) from turns
+	// started outside Persona (e.g. a desktop app or direct terminal client on the same app-server, #12604).
+	personaTurn         string
+	startingPersonaTurn bool
+	externalTurn        bool
+	joined              bool
 	// provisional marks an in-flight coldResume pre-registration: incoming requests and notifications for the thread
 	// are accepted, while codexOwner does not advertise ownership until thread/resume succeeds.
 	provisional bool
@@ -1100,6 +1105,14 @@ func (c *codexRemote) coldResume(ctx context.Context, id string, src codexSource
 			t.turn = turn.ID
 		}
 	}
+	if t.status == proto.StatusWorking {
+		if !t.startingPersonaTurn && (t.personaTurn == "" || (t.turn != "" && t.turn != t.personaTurn)) {
+			t.externalTurn = true
+		}
+	} else if t.status != proto.StatusBlocked {
+		t.externalTurn = false
+		t.personaTurn = ""
+	}
 	t.revision++
 	c.threads[src.thread] = t
 	c.mu.Unlock()
@@ -1317,11 +1330,25 @@ func (n *Node) sendCodex(ctx context.Context, id, text string, images []proto.Im
 			ID string `json:"id"`
 		} `json:"turn"`
 	}
+	if method == "turn/start" {
+		c.mu.Lock()
+		cur := c.threads[t.id]
+		cur.startingPersonaTurn = true
+		c.threads[t.id] = cur
+		c.mu.Unlock()
+	}
 	err = c.wire.call(ctx, method, params, &reply)
 	var re *codexError
 	if errors.As(err, &re) && (pModel != "" || pEffort != "") {
 		// Codex refused a turn that carried the choice: drop it, so it does not fail every message after this one.
 		n.dropCodexPending(id, c.generation, t.id)
+	}
+	if err != nil && method == "turn/start" {
+		c.mu.Lock()
+		cur := c.threads[t.id]
+		cur.startingPersonaTurn = false
+		c.threads[t.id] = cur
+		c.mu.Unlock()
 	}
 	if conflict := codexWriterConflict(err); conflict != nil {
 		return conflict
@@ -1338,12 +1365,21 @@ func (n *Node) sendCodex(ctx context.Context, id, text string, images []proto.Im
 	if pModel != "" || pEffort != "" {
 		n.codexTurnSettingsTaken(id, c, t.id, pModel, pEffort)
 	}
-	if reply.Turn.ID != "" {
+	if method == "turn/start" || reply.Turn.ID != "" {
 		c.mu.Lock()
 		t = c.threads[t.id]
-		t.turn = reply.Turn.ID
-		t.status = proto.StatusWorking
-		t.revision++
+		if method == "turn/start" {
+			t.startingPersonaTurn = false
+			t.externalTurn = false
+			if reply.Turn.ID != "" {
+				t.personaTurn = reply.Turn.ID
+			}
+		}
+		if reply.Turn.ID != "" {
+			t.turn = reply.Turn.ID
+			t.status = proto.StatusWorking
+			t.revision++
+		}
 		c.threads[t.id] = t
 		c.mu.Unlock()
 	}
@@ -1520,6 +1556,14 @@ func (c *codexRemote) message(m codexMessage) {
 	case "turn/started":
 		t.turn = ev.Turn.ID
 		t.status = proto.StatusWorking
+		if t.startingPersonaTurn || (ev.Turn.ID != "" && ev.Turn.ID == t.personaTurn) {
+			t.externalTurn = false
+			if ev.Turn.ID != "" {
+				t.personaTurn = ev.Turn.ID
+			}
+		} else {
+			t.externalTurn = true
+		}
 		t.failure, t.failureKind = "", ""
 		t.partial = ""
 		t.buffer = nil
@@ -1531,6 +1575,9 @@ func (c *codexRemote) message(m codexMessage) {
 			t.turn = ""
 			t.ended = ev.Turn.ID
 			t.status = proto.StatusDone
+			t.externalTurn = false
+			t.personaTurn = ""
+			t.startingPersonaTurn = false
 			t.failure, t.failureKind = "", ""
 			if ev.Turn.Status == "failed" { // interrupted is the user's Esc, no failure
 				if t.failure, t.failureKind = transcript.CodexTurnError(ev.Turn.Error); t.failure == "" {

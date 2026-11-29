@@ -430,6 +430,9 @@ func (n *Node) codexLoadedSummary(id string) (remoteThread, bool) {
 		if statusRank(t.status) > statusRank(best.status) {
 			best.status = t.status
 		}
+		if t.status == proto.StatusWorking && t.externalTurn {
+			best.externalTurn = true
+		}
 		if best.title == "" {
 			best.title = t.title
 		}

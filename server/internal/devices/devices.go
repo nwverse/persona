@@ -803,7 +803,7 @@ func (d *Devices) callNode(ctx context.Context, p devicewire.NodeCall) (json.Raw
 		}
 		err = m.callWithSnapshot(ctx, p.Method, dial, &out, snapshot)
 	} else {
-		params, routeMeta, err = m.callWithRouteFence(ctx, p.Method, params, func(callParams json.RawMessage) error {
+		params, routeMeta, err = m.callWithSessionLane(ctx, p.Method, params, func(callParams json.RawMessage) error {
 			out = nil
 			return m.callWithSnapshot(ctx, p.Method, callParams, &out, snapshot)
 		})
@@ -1150,7 +1150,7 @@ func (d *Devices) CallNode(ctx context.Context, id, method string, params json.R
 	actor := devicewire.ModeActorOf(ctx)
 	sid, from, to, record := m.modeSetFrom(devicewire.NodeCall{Method: method, Actor: actor}, params)
 	var out json.RawMessage
-	_, routeMeta, err := m.callWithRouteFence(ctx, method, params, func(callParams json.RawMessage) error {
+	_, routeMeta, err := m.callWithSessionLane(ctx, method, params, func(callParams json.RawMessage) error {
 		out = nil
 		return m.call(ctx, method, callParams, &out)
 	})

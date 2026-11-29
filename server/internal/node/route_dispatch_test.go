@@ -322,6 +322,61 @@ func TestCleanRuntimeRouteParamsStripsEpoch(t *testing.T) {
 	}
 }
 
+func TestNodeReportsExternalTurnOnCodexAppServer(t *testing.T) {
+	n := remoteTestNode(t)
+	home := t.TempDir()
+	f, _ := connectRemoteFixture(t, n, home, "as-1", remoteRaw)
+	id := n.registerCodex(home, remoteRaw, "")
+
+	// A turn started by Persona via session.send is NOT external.
+	sendParams, _ := json.Marshal(map[string]any{"session_id": id, "text": "from persona"})
+	if _, err := n.handle(context.Background(), "session.send", sendParams); err != nil {
+		t.Fatalf("persona send failed: %v", err)
+	}
+	if row := listed(t, n)[id]; row.ExternalTurn() {
+		t.Fatalf("persona-started turn reported ExternalTurn=true: %+v", row)
+	}
+
+	// Complete the persona-started turn.
+	f.push(map[string]any{
+		"method": "turn/completed",
+		"params": map[string]any{
+			"threadId": remoteRaw,
+			"turn":     map[string]any{"id": "turn-1", "status": "completed"},
+		},
+	})
+	waitFor(t, "persona turn completed", func() bool {
+		row := listed(t, n)[id]
+		return row.Status == proto.StatusDone && !row.ExternalTurn()
+	})
+
+	// Now an external client starts a turn directly on the app-server (no Persona turn/start).
+	f.push(map[string]any{
+		"method": "turn/started",
+		"params": map[string]any{
+			"threadId": remoteRaw,
+			"turn":     map[string]any{"id": "ext-turn-99"},
+		},
+	})
+	waitFor(t, "external turn reported on listed row", func() bool {
+		row := listed(t, n)[id]
+		return row.Status == proto.StatusWorking && row.ExternalTurn()
+	})
+
+	// When the external turn finishes, ExternalTurn clears.
+	f.push(map[string]any{
+		"method": "turn/completed",
+		"params": map[string]any{
+			"threadId": remoteRaw,
+			"turn":     map[string]any{"id": "ext-turn-99", "status": "completed"},
+		},
+	})
+	waitFor(t, "external turn cleared on completion", func() bool {
+		row := listed(t, n)[id]
+		return row.Status == proto.StatusDone && !row.ExternalTurn()
+	})
+}
+
 func TestRouteDispatchContestedTerminalHosts(t *testing.T) {
 	n, h1, h2, _ := setNode(t)
 	if err := n.refreshHosts(context.Background()); err != nil {
