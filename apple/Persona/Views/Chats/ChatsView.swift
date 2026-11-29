@@ -4805,7 +4805,8 @@ nonisolated struct SlotRow: View, Equatable {
     /// Awaiting Reply spelled out (#5096), as Needs You is: a seen agent's gray dot does not say it waits on the user.
     /// Not for a muted one (it folds with the idle ones), nor where the section already says it.
     var showsReviewWord: Bool {
-        !hideState && (session.awaitsYourReply(muted: muted) || session.showsJustFinished(muted: muted))
+        !hideState && (session.awaitsYourReply(muted: muted) || session.showsJustFinished(muted: muted)
+            || session.agentView.phase == .error) // an error says which: Model error, Interrupted, Usage limit…
     }
     /// Waiting in the Background spelled out (#6045): its clock alone is a small mark. Not where the section
     /// already says it waits.
