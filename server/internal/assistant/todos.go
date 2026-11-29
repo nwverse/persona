@@ -191,7 +191,7 @@ type todoStore interface {
 	RetitleTodo(ctx context.Context, id, from, to string, at time.Time) (*db.TodoRow, bool, error)
 	FailTodo(ctx context.Context, id, startError string, at time.Time, runs ...*db.TodoRun) (*db.TodoRow, error)
 	AutoDoneTodo(ctx context.Context, id, reason string, at, workSince time.Time, guard func() error, runs ...*db.TodoRun) (*db.TodoRow, bool, error)
-	RetryTodo(ctx context.Context, id string, at time.Time, failureAt ...time.Time) (*db.TodoRow, bool, error)
+	RetryTodo(ctx context.Context, id string, at time.Time, failureAt ...time.Time) (*db.TodoRow, *db.TodoRun, error)
 	DeleteTodo(ctx context.Context, id string) error
 	LinkTodoSpace(ctx context.Context, todoID, machineID, space string, linkedAt time.Time, keep db.KeptLinks) (string, error)
 	UnlinkTodoSpace(ctx context.Context, todoID, machineID, space string, keep db.KeptLinks) error
@@ -2422,16 +2422,16 @@ func (s *Service) reopenTodo(ctx context.Context, id string) error {
 
 // reopenFailedTodo reopens a task whose agent did not start, for its start again (retryTask): its error cleared, the
 // same todo; not ok when another assistant sharing the store reopened it first (the todo as it is then).
-func (s *Service) reopenFailedTodo(ctx context.Context, id string, failureAt ...time.Time) (Todo, bool, error) {
+func (s *Service) reopenFailedTodo(ctx context.Context, id string, failureAt ...time.Time) (Todo, *db.TodoRun, bool, error) {
 	cur, ok, err := s.todo(ctx, id)
 	if err != nil {
-		return Todo{}, false, err
+		return Todo{}, nil, false, err
 	}
 	if !ok {
-		return Todo{}, false, db.ErrTodoNotFound
+		return Todo{}, nil, false, db.ErrTodoNotFound
 	}
 	if err := s.lockTodoWritingForSessions(ctx, todoProtectedSessions(cur, nil)); err != nil {
-		return Todo{}, false, err
+		return Todo{}, nil, false, err
 	}
 	now := time.Now().UTC()
 	row := db.TodoRow{ID: cur.ID, Title: cur.Title, Notes: cur.Notes, CreatedAt: cur.CreatedAt, UpdatedAt: now,
@@ -2439,18 +2439,19 @@ func (s *Service) reopenFailedTodo(ctx context.Context, id string, failureAt ...
 	cur.keepPlan(&row)
 	row.SomedayUntil = nil // retried: out of Someday, as db.RetryTodo does on the store
 	row.SeenAt, row.AutoSeenUndone = nil, false
+	var run *db.TodoRun
 	if st := s.todoDB(); st != nil {
-		r, ok, err := st.RetryTodo(ctx, id, now, failureAt...)
+		r, queued, err := st.RetryTodo(ctx, id, now, failureAt...)
 		if err != nil {
 			s.todos.writing.Unlock()
-			return Todo{}, false, err
+			return Todo{}, nil, false, err
 		}
-		if !ok {
+		if r == nil {
 			s.todos.writing.Unlock()
 			cur, _ := s.todoNow(id)
-			return formatTodo(cur), false, nil
+			return formatTodo(cur), nil, false, nil
 		}
-		row = *r
+		row, run = *r, queued
 	}
 	out, doneKeys, applied := s.setTodoRow(id, row, nil)
 	s.todos.writing.Unlock()
@@ -2460,7 +2461,7 @@ func (s *Service) reopenFailedTodo(ctx context.Context, id string, failureAt ...
 	s.resetTodoReadyWake(ctx, id)
 	s.resetParentCloseoutWake(ctx, id)
 	s.resolveCard(taskFailedCardID(id)) // started again: the failure's push is over
-	return out, true, nil
+	return out, run, true, nil
 }
 
 // ---- what the hub asks about them ----

@@ -337,8 +337,8 @@ func TestTodoLifecycleWriters(t *testing.T) {
 		t.Fatalf("v1 launch failure projection = %+v, %v", failed, err)
 	}
 	assertState("open", "", "start_failed", 0, 1)
-	if _, retried, err := d.RetryTodo(ctx, id, at.Add(time.Minute)); err != nil || !retried {
-		t.Fatalf("retry = %v, %v", retried, err)
+	if _, run, err := d.RetryTodo(ctx, id, at.Add(time.Minute)); err != nil || run == nil {
+		t.Fatalf("retry run = %+v, %v", run, err)
 	}
 	assertState("open", "", "queued", 0, 2)
 	at = at.Add(2 * time.Minute)
@@ -381,11 +381,12 @@ func TestTodoExecutionRejectsStaleRunAndAsk(t *testing.T) {
 	if _, err := d.FailTodo(ctx, id, "First launch failed", at, &first); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok, err := d.RetryTodo(ctx, id, at.Add(time.Second), at); err != nil || !ok {
-		t.Fatalf("retry = %v, %v", ok, err)
+	_, retried, err := d.RetryTodo(ctx, id, at.Add(time.Second), at)
+	if err != nil || retried == nil {
+		t.Fatalf("retry run = %+v, %v", retried, err)
 	}
 	current, err := d.ReadTodoRun(ctx, id)
-	if err != nil || current.RunEpoch != first.RunEpoch+1 {
+	if err != nil || current != *retried || current.RunEpoch != first.RunEpoch+1 {
 		t.Fatalf("retry run = %+v, %v", current, err)
 	}
 	if _, err := d.FailTodo(ctx, id, "Late launch failure", at, &first); !errors.Is(err, ErrTodoStateConflict) {

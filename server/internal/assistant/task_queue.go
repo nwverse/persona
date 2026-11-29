@@ -99,6 +99,7 @@ func (s *Service) queueAdmissionRefusal(planID string, i int, t PlanTask, err er
 	if perr := s.patchPlanTask(ctx, planID, i, func(pt *PlanTask) {
 		q := admissionQueueEntry(now, reason, key, retry, pt.Queue)
 		attempt = q.Attempt
+		pt.run = t.run
 		pt.Queue = &q
 		pt.Placement = queuedPlacement(t, &q)
 		pt.Error = ""

@@ -914,7 +914,7 @@ func (s *Service) takeTodoForTask(ctx context.Context, planID, conversation stri
 		// A failed start taken up through todo_id is open again, its error cleared, as a Retry reopens it: the new
 		// agent works on it, and it is not counted closed meanwhile (#10365). Another assistant sharing the store
 		// that reopened it first is starting it again itself: not a second agent.
-		_, reopened, err := s.reopenFailedTodo(ctx, id)
+		_, _, reopened, err := s.reopenFailedTodo(ctx, id)
 		if err == nil && !reopened {
 			err = notReusable(id, errStartingAgain)
 		}
@@ -1297,15 +1297,23 @@ func (s *Service) readTodoRun(ctx context.Context, id string) (*db.TodoRun, erro
 }
 
 func (s *Service) queuePlanTodo(ctx context.Context, t *PlanTask) error {
-	st, ok := s.store().(todoRunStore)
-	if !ok {
-		return nil
-	}
-	run, err := st.QueueTodoRun(ctx, t.TodoID, t.ReuseTodo != "" && t.run == nil, t.run)
+	run, err := s.queueTodoRun(ctx, t.TodoID, t.ReuseTodo != "" && t.run == nil, t.run)
 	if err == nil {
-		t.run = &run
+		t.run = run
 	}
 	return err
+}
+
+func (s *Service) queueTodoRun(ctx context.Context, id string, restart bool, expected *db.TodoRun) (*db.TodoRun, error) {
+	st, ok := s.store().(todoRunStore)
+	if !ok {
+		return nil, nil
+	}
+	run, err := st.QueueTodoRun(ctx, id, restart, expected)
+	if err != nil {
+		return nil, err
+	}
+	return &run, nil
 }
 
 // runPlanTaskStart is the shared start body; its caller owns the idle reservation through every return path.
@@ -1866,7 +1874,7 @@ func (s *Service) retryTaskStart(ctx context.Context, todoID string, with retryW
 			t.LauncherDefaultModel = with.model == ""
 			t.RetryWith = nil
 		}
-		reopened, ok, err := s.reopenFailedTodo(ctx, todoID, *cur.DoneAt)
+		reopened, run, ok, err := s.reopenFailedTodo(ctx, todoID, *cur.DoneAt)
 		if err != nil {
 			return nil, false, err
 		}
@@ -1877,6 +1885,7 @@ func (s *Service) retryTaskStart(ctx context.Context, todoID string, with retryW
 		if !ok {
 			return view, false, nil
 		}
+		t.run = run
 		q := s.pendingPlacementQueueEntry(ctx, p.ID, 1, 0, s.placementNow())
 		q.Retry = true
 		var savedPlacement *placement
@@ -1890,7 +1899,7 @@ func (s *Service) retryTaskStart(ctx context.Context, todoID string, with retryW
 			pt.Error, pt.ErrorCode, pt.ErrorArgs, pt.RetryWith = "", "", nil, nil
 		}); err != nil {
 			s.logf("task %s: retry placement requeue failed (plan %s): %v", todoID, p.ID, err)
-			if ferr := s.failTodo(ctx, todoID, err.Error()); ferr != nil {
+			if ferr := s.failTodo(ctx, todoID, err.Error(), t.run); ferr != nil {
 				s.logf("task %s: retry placement rollback fail: %v", todoID, ferr)
 			}
 			return nil, false, err
@@ -1929,7 +1938,7 @@ func (s *Service) retryTaskStart(ctx context.Context, todoID string, with retryW
 			return nil, false, err
 		}
 	}
-	reopened, ok, err := s.reopenFailedTodo(ctx, todoID, *cur.DoneAt)
+	reopened, run, ok, err := s.reopenFailedTodo(ctx, todoID, *cur.DoneAt)
 	if err != nil {
 		return nil, false, err
 	}
@@ -1940,6 +1949,7 @@ func (s *Service) retryTaskStart(ctx context.Context, todoID string, with retryW
 	if !ok { // another assistant sharing the store reopened it first
 		return view, false, nil
 	}
+	t.run = run
 	// Task i is kept as this retry starts it (t), its error cleared. The plan is read again under its lock, so what its
 	// other tasks recorded since p was read stays.
 	if err := s.patchPlanTask(ctx, p.ID, i, func(pt *PlanTask) {

@@ -265,12 +265,16 @@ func readTodoStateEdit(ctx context.Context, q queryRower, id string, machine Tod
 	return todoStateEdit{row: row, observed: observed, record: observed.Current}, nil
 }
 
-func (e todoStateEdit) write(ctx context.Context, tx pgx.Tx, change TodoStateRecord, answer string, projection TodoStateProjection) error {
+func (e *todoStateEdit) write(ctx context.Context, tx pgx.Tx, change TodoStateRecord, answer string, projection TodoStateProjection) error {
 	next, err := e.observed.Transition(change, answer)
 	if err != nil {
 		return err
 	}
-	return WriteTodoStateTx(ctx, tx, e.row, next, projection)
+	if err := WriteTodoStateTx(ctx, tx, e.row, next, projection); err != nil {
+		return err
+	}
+	e.record = next
+	return nil
 }
 
 func legacyTodo(r *TodoRow) TodoStateLegacy {
@@ -292,8 +296,8 @@ func (e todoStateEdit) completed() bool {
 
 // TodoRun identifies the to-do round and execution attempt a caller observed before starting work.
 type TodoRun struct {
-	ReopenEpoch int64
-	RunEpoch    int64
+	ReopenEpoch int64 `json:"reopen_epoch"`
+	RunEpoch    int64 `json:"run_epoch"`
 }
 
 func (e todoStateEdit) run() TodoRun {
@@ -341,7 +345,7 @@ func (d *DB) QueueTodoRun(ctx context.Context, id string, restart bool, expected
 			TodoStateProjection{Todo: edit.row.Legacy}); err != nil {
 			return err
 		}
-		run.RunEpoch++
+		run = edit.run()
 		return nil
 	})
 	return run, err

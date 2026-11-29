@@ -795,9 +795,8 @@ func (r *TodoRow) projectCompletion(at *time.Time, by, reason, startError string
 	r.DoneAt, r.DoneBy, r.DoneReason, r.StartError = at, by, reason, startError
 }
 
-// RetryTodo clears the v1 failure and queues a new execution attempt.
-// False means that the current execution is no longer waiting for a retry.
-func (d *DB) RetryTodo(ctx context.Context, id string, at time.Time, failureAt ...time.Time) (row *TodoRow, updated bool, err error) {
+// RetryTodo clears the v1 failure and returns the queued run. A nil row means the failure no longer matches.
+func (d *DB) RetryTodo(ctx context.Context, id string, at time.Time, failureAt ...time.Time) (row *TodoRow, run *TodoRun, err error) {
 	err = d.Transaction(ctx, func(tx pgx.Tx) error {
 		cur, edit, err := lockTodoStateEdit(ctx, tx, id, d.todoState)
 		if err != nil {
@@ -816,10 +815,15 @@ func (d *DB) RetryTodo(ctx context.Context, id string, at time.Time, failureAt .
 		if err := edit.write(ctx, tx, change, "", TodoStateProjection{Todo: legacyTodo(cur)}); err != nil {
 			return err
 		}
+		queued := edit.run()
+		run = &queued
 		row = cur
 		return nil
 	})
-	return row, row != nil && err == nil, err
+	if err != nil {
+		return nil, nil, err
+	}
+	return row, run, nil
 }
 
 // AutoDoneTodo delivers a task while the judged work still belongs to the open round. A final guard can roll back
