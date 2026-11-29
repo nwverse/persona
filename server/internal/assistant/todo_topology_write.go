@@ -190,6 +190,7 @@ func (w *todoTopologyWrite) createBoundTodo(ctx context.Context, row db.TodoRow,
 			return err
 		}
 	}
+	w.s.setCreatedDirection(ctx, &row)
 	if err := w.create(ctx, row, repositories); err != nil {
 		return err
 	}

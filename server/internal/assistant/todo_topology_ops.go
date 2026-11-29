@@ -301,7 +301,7 @@ func (s *Service) splitTodo(ctx context.Context, sourceID string, in todoSplitRe
 			}
 			rows[i] = db.TodoRow{
 				ID: childIDs[i], Title: c.Title, Notes: c.Notes, Priority: c.Priority, PartOf: source.ID,
-				After: cleanIDs(after), DirectionID: source.DirectionID, Project: source.Project, ItemType: source.ItemType,
+				After: cleanIDs(after), DirectionID: source.DirectionID, DirectionStored: true, Project: source.Project, ItemType: source.ItemType,
 				CreatedAt: w.at, UpdatedAt: w.at,
 			}
 		}

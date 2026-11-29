@@ -130,9 +130,11 @@ func (d *DB) ListTodoSupervision(ctx context.Context) ([]TodoSupervisionRow, err
 
 // TodoSupervisionGuard binds an asynchronous update or answer to its observed execution.
 type TodoSupervisionGuard struct {
-	Run         *TodoRun
-	AnswerAskID string
-	PriorAt     *time.Time
+	Run              *TodoRun
+	AnswerAskID      string
+	PriorAt          *time.Time
+	DirectionID      *string
+	DirectionIfEmpty bool
 }
 
 func (e todoStateEdit) checkSupervision(prior *time.Time) error {
@@ -166,7 +168,13 @@ func (d *DB) PutTodoSupervision(ctx context.Context, r TodoSupervisionRow) error
 				answer = edit.record.AskID // the supervisor's ledger can explicitly supersede the observed wait
 			}
 		}
-		return edit.write(ctx, tx, change, answer, TodoStateProjection{Todo: edit.row.Legacy, Supervision: &r})
+		if err := edit.write(ctx, tx, change, answer, TodoStateProjection{Todo: edit.row.Legacy, Supervision: &r}); err != nil {
+			return err
+		}
+		if r.StateGuard.DirectionID != nil {
+			_, err = tx.Exec(ctx, `UPDATE todos SET direction_id = $2, direction_stored = true WHERE id = $1 AND (NOT $3 OR direction_id = '')`, r.TodoID, *r.StateGuard.DirectionID, r.StateGuard.DirectionIfEmpty)
+		}
+		return err
 	})
 }
 

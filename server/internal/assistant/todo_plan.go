@@ -43,7 +43,7 @@ func (t *Todo) setPlan(row db.TodoRow) {
 	t.RequireAcceptedAfter = row.RequireAcceptedAfter
 	t.Responsible = cloneResponsible(row.Responsible)
 	t.Audience = row.Audience
-	t.DirectionID = row.DirectionID
+	t.DirectionID, t.directionStored = row.DirectionID, row.DirectionStored
 	t.ItemType = row.ItemType
 }
 
@@ -65,7 +65,7 @@ func (t *Todo) keepPlan(row *db.TodoRow) {
 	row.RequireAcceptedAfter = t.RequireAcceptedAfter
 	row.Responsible = cloneResponsible(t.Responsible)
 	row.Audience = t.Audience
-	row.DirectionID = t.DirectionID
+	row.DirectionID, row.DirectionStored = t.DirectionID, t.directionStored
 	row.ItemType = t.ItemType
 }
 

@@ -405,18 +405,6 @@ func (s *Service) toolTodoCreate(ctx context.Context, machine, self string, args
 		return "", err
 	}
 	plan.PartOf, plan.After = links.PartOf, links.After
-	if cfg.todosV2On() && plan.DirectionID == nil {
-		if callerConv := strings.TrimSpace(self); callerConv != "" && callerConv != cfg.Main && slices.Contains(cfg.Leaders, callerConv) {
-			dir := callerConv
-			plan.DirectionID = &dir
-		} else if plan.PartOf != nil && *plan.PartOf != "" {
-			if parent, ok := s.todoNow(*plan.PartOf); ok {
-				if parentDir := strings.TrimSpace(parent.DirectionID); parentDir != "" {
-					plan.DirectionID = &parentDir
-				}
-			}
-		}
-	}
 	row := newPlannedTodo(title, strings.TrimSpace(a.Notes), plan)
 	row.Kind = kind
 	if t, ok := s.openTodoLike(title, kind, plan); ok {

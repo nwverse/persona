@@ -486,13 +486,8 @@ func (s *Service) startPlanWithRelease(ctx context.Context, id string, edits []P
 	return p, nil
 }
 
-// applyTodosV2DispatchDefaults fills default direction_id and audience for a planned task when todos_v2 is enabled (#15654).
-// It never overwrites an explicit caller value or an existing reused to-do's non-empty value, and is a complete no-op when
-// todos_v2 is off.
+// applyTodosV2DispatchDefaults stores direction at approval and applies the Labs audience default.
 func (s *Service) applyTodosV2DispatchDefaults(ctx context.Context, conversation, supervisor string, t *PlanTask, existing *Todo) {
-	if !s.settings(ctx).todosV2On() {
-		return
-	}
 	effSup := supervisor
 	if effSup == "" {
 		effSup = cmp.Or(t.Supervisor, conversation)
@@ -501,7 +496,7 @@ func (s *Service) applyTodosV2DispatchDefaults(ctx context.Context, conversation
 	if t.DirectionID == "" && (existing == nil || existing.DirectionID == "") && isLeaderSup {
 		t.DirectionID = effSup
 	}
-	if t.Audience == "" && (existing == nil || existing.Audience == "") {
+	if s.settings(ctx).todosV2On() && t.Audience == "" && (existing == nil || existing.Audience == "") {
 		partOf := t.PartOf
 		if partOf == "" && existing != nil {
 			partOf = existing.PartOf

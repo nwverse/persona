@@ -497,13 +497,20 @@ func cleanDoneWhen(list []string) []string {
 // superviseTodo makes todo id a supervised task of conversation supervisor. A persistence failure leaves its in-memory
 // ledger untouched; callers that must not start untracked work check the returned error.
 func (s *Service) superviseTodo(ctx context.Context, id, supervisor string, doneWhen []string, expect int, source ...string) error {
-	_, _, err := s.updateSupervision(ctx, id, func(v *Supervision) bool {
+	change := func(v *Supervision) bool {
 		if len(source) > 0 && !v.assigned() {
 			v.SupervisorSource = source[0]
 		}
 		v.Supervisor, v.DoneWhen, v.ExpectMinutes = supervisor, cleanDoneWhen(doneWhen), max(0, min(expect, 24*60))
 		return true
-	})
+	}
+	var err error
+	if s.isLeader(ctx, supervisor) {
+		_, _, err = s.updateSupervisionGuardedAt(ctx, id, time.Now().UTC(), nil, change,
+			db.TodoSupervisionGuard{DirectionID: &supervisor, DirectionIfEmpty: true})
+	} else {
+		_, _, err = s.updateSupervision(ctx, id, change)
+	}
 	if err != nil {
 		s.logf("task %s: supervision: %v", id, err)
 	}
@@ -620,7 +627,7 @@ func (s *Service) updateSupervisionGuarded(ctx context.Context, id string, guard
 
 // updateSupervisionGuardedAt preserves both the caller's supervision-pass time and the guarded write boundary.
 func (s *Service) updateSupervisionGuardedAt(ctx context.Context, id string, now time.Time, guard func(Todo) bool, change func(*Supervision) bool, guards ...db.TodoSupervisionGuard) (Supervision, bool, error) {
-	if guard != nil {
+	if guard != nil || len(guards) > 0 && guards[0].DirectionID != nil {
 		// Match editTodo's write boundary. The guard, stored receipt and in-memory mirror are one admission relative
 		// to a user close; taking writeMu first would invert the todos.writing → writeMu order used by other writers.
 		s.todos.writing.Lock()
@@ -649,6 +656,10 @@ func (s *Service) updateSupervisionGuardedLockedAt(ctx context.Context, id strin
 	}
 	if guard != nil && !guard(t) {
 		return *v, false, nil
+	}
+	var direction *string
+	if len(guards) > 0 && (!guards[0].DirectionIfEmpty || t.DirectionID == "") {
+		direction = guards[0].DirectionID
 	}
 	priorAt := v.UpdatedAt
 	before := v.State
@@ -700,7 +711,7 @@ func (s *Service) updateSupervisionGuardedLockedAt(ctx context.Context, id strin
 		if len(guards) > 0 {
 			row.StateGuard = guards[0]
 		}
-		row.StateGuard.PriorAt = &priorAt
+		row.StateGuard.PriorAt, row.StateGuard.DirectionID = &priorAt, direction
 		if err := st.PutTodoSupervision(ctx, row); err != nil {
 			if errors.Is(err, db.ErrTodoSupervisionChanged) {
 				s.refreshTodoSupervision(ctx, id)
@@ -713,6 +724,9 @@ func (s *Service) updateSupervisionGuardedLockedAt(ctx context.Context, id strin
 		next := v.clone()
 		if cur.Supervision != nil { // the progress is noteProgress's: a report that came meanwhile stays
 			next.Progress = cur.Supervision.clone().Progress
+		}
+		if direction != nil && (!guards[0].DirectionIfEmpty || cur.DirectionID == "") {
+			cur.DirectionID, cur.directionStored = *direction, true
 		}
 		cur.Supervision = next
 	}

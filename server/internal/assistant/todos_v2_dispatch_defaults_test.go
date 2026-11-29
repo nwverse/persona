@@ -290,8 +290,8 @@ func TestTodosV2DispatchDefaultsAutoSeenEndToEndAndRollback(t *testing.T) {
 	setTodosV2ForTest(t, s, false, true)
 
 	postRollback := dispatchNewTodo(t, s, "lead0001", dispatchTaskArgs("Post-rollback leader task", nil))
-	if postRollback.Audience != "" || postRollback.DirectionID != "" {
-		t.Fatalf("after rollback todos_v2=false must leave defaults empty: audience=%q direction_id=%q",
+	if postRollback.Audience != "" || postRollback.DirectionID != "lead0001" {
+		t.Fatalf("the legacy view must retain direction and leave audience unset: audience=%q direction_id=%q",
 			postRollback.Audience, postRollback.DirectionID)
 	}
 
