@@ -11,6 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -434,7 +435,7 @@ func (s *Service) editTodoWithBlockers(ctx context.Context, id string, e db.Todo
 			s.evaluateParentCloseoutForChild(ctx, id)
 		}
 	}
-	if reopening && row.DoneAt == nil && (cur.DoneAt != nil || e.RestartWork ||
+	if reopening && row.DoneAt == nil && (cur.DoneAt != nil || e.RestartWorkAt != nil ||
 		row.ReopenedAt != nil && (cur.ReopenedAt == nil || !row.ReopenedAt.Equal(*cur.ReopenedAt))) {
 		s.resetTodoReadyWake(ctx, id)
 		s.resetParentCloseoutWake(ctx, id)
@@ -451,7 +452,7 @@ func (s *Service) editTodoAndBlockers(ctx context.Context, id string, edit db.To
 	var row *db.TodoRow
 	err := st.Transaction(ctx, func(tx pgx.Tx) error {
 		var err error
-		row, err = db.EditTodoTx(ctx, tx, id, edit, at)
+		row, err = db.EditTodoTx(ctx, tx, id, edit, at, statestore.Machine{})
 		if err != nil {
 			return err
 		}

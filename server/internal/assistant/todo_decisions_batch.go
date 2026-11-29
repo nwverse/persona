@@ -189,7 +189,7 @@ func (s *Service) answerBatchDecision(ctx context.Context, item batchDecisionIte
 	if t.DoneAt != nil {
 		return db.ErrTodoCompleted
 	}
-	round, err := s.expectedDecisionRound(id, item.ExpectedAskID, item.ExpectedAskedAt)
+	round, err := s.expectedDecisionRound(ctx, id, item.ExpectedAskID, item.ExpectedAskedAt)
 	if err != nil {
 		return err
 	}

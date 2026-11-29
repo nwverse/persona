@@ -16,7 +16,6 @@ import (
 	"weak"
 
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/prompts"
 )
 
 const (
@@ -727,15 +726,8 @@ func (s *Service) queueTodoBlockerWake(ctx context.Context, wake todoBlockerWake
 	if !s.supervisionAllowed(ctx, g) || s.reporterStopped(ctx, todo.Origin) {
 		return true, nil
 	}
-	if !s.signalReplacing(nil, g) && !s.supervisePendingDurably([]superviseSignal{g}) {
-		// A crash or a failed receipt ACK can leave a signal which the digest already told.
-		var history map[string]superviseFingerprint
-		if _, err := s.store().Setting(ctx, superviseDedupKey, &history); err != nil {
-			return false, err
-		}
-		slot, hash := digestFingerprint(prompts.SuperviseEntry{}, g)
-		seen := history[slot]
-		return seen.Hash == hash && seen.Key == "", nil
+	if err := s.enqueueTodoWake(ctx, g); err != nil {
+		return false, err
 	}
 	if h := s.todoBlockerHooks(false); h != nil {
 		h.mu.RLock()

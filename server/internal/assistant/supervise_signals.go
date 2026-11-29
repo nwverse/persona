@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -115,6 +116,7 @@ type superviseSignal struct {
 	MergedPRs      []string               `json:"merged_prs,omitzero"`
 	ClosedChildren *concernClosedChildren `json:"closed_children,omitempty"`
 	PREventID      string                 `json:"pr_event_id,omitempty"` // names a review or comment, including during owner decisions
+	Deliveries     []todoruntime.Key      `json:"todo_deliveries,omitempty"`
 	BlockerPRs     []string               `json:"blocker_prs,omitempty"`
 	MergeTrainTurn *mergeTrainTurnWake    `json:"merge_train_turn,omitempty"`
 	WriteConflict  *writeConflictWake     `json:"write_conflict,omitempty"`
@@ -1154,6 +1156,9 @@ func (s *Service) queueSignalReplacing(old *superviseSignal, g superviseSignal) 
 		if g.Detail == "" && cur.Key == g.Key {
 			g.Detail = cur.Detail // the watch's sight of what an event told already
 		}
+		if len(g.Deliveries) == 0 && cur.Key == g.Key {
+			g.Deliveries = cur.Deliveries
+		}
 		if g.Recipient == "" && cur.Recipient != "" && cur.Key == g.Key &&
 			(g.To == "" || g.To == cur.Recipient) &&
 			(cur.To == "" || g.To == "" || cur.To == g.To) &&
@@ -1457,6 +1462,12 @@ func (s *Service) superviseWatch(ctx context.Context, now time.Time) {
 	s.prunePRMergeWakes(ctx)
 	s.sweepTodoAfterReady(ctx)
 	s.sweepParentCloseout(ctx)
+	if err := s.replayPRStatusClaims(ctx); err != nil {
+		s.logf("PR status: replay observations: %v", err)
+	}
+	if err := s.replayTodoOutbox(ctx); err != nil {
+		s.logf("to-do Outbox: replay: %v", err)
+	}
 	lists := machineSessions{}     // each machine listed once for all the supervised tasks (#3029)
 	history := s.planHistoryOnce() // and the plans read once, when a task's start needs them (start_remedy.go)
 	s.backfillBriefs(ctx, tasks)   // tasks from before briefs get one from what they still have (task_brief.go)

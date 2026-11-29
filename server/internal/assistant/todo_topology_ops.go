@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -560,7 +561,7 @@ func (s *Service) mergeTodos(ctx context.Context, targetID string, in todoMergeR
 
 		// The source remains open unless all the target's changes and the close guard pass.
 		if w.tx != nil {
-			row, closedNow, err := db.ReviewDoneTodoTx(ctx, w.tx, sourceID, reason, false, w.at)
+			row, closedNow, err := db.ReviewDoneTodoTx(ctx, w.tx, sourceID, reason, false, w.at, statestore.Machine{})
 			if err != nil {
 				return err
 			}

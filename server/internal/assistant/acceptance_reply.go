@@ -189,6 +189,13 @@ func (s *Service) acceptReply(ctx context.Context, messageID, text string, media
 		s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.T(l, "assistant-feishu_cards.already_handled"))
 		return true
 	}
+	if decideAsk(&current) {
+		if err := s.checkDecisionID(ctx, id, current); err != nil {
+			s.reviewDismissals.actions.release(id)
+			s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.Localize(err, l))
+			return true
+		}
+	}
 	if current.manualTerminalAnswer(text, t.Agents) {
 		s.reviewDismissals.actions.release(id)
 		s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.T(l, "assistant-reports.manual_terminal_resume"))
@@ -237,12 +244,18 @@ func (s *Service) acceptReply(ctx context.Context, messageID, text string, media
 		// A decision answered in words is made even when its agent cannot take it now: recorded above, its ask is answered,
 		// and its supervisor is told to pass it on. Never resent by the hub, so the agent cannot get it twice.
 		s.answeredInWords(ctx, id, ask.AskedAt)
-		s.decisionNotDelivered(ctx, id, ask.AskedAt, text, err)
+		if _, endErr := s.decisionNotDelivered(ctx, id, ask.AskedAt, text, err); endErr != nil {
+			s.logf("task %s: finish decision: %v", id, endErr)
+			return true
+		}
 		s.chat().Note(ctx, larkhost.Target{}, messageID, withMediaDropped(l, i18n.T(l, "assistant-reports.accept_decided_not_sent", i18n.Args{"error": why}), media))
 		return true
 	}
 	if decideAsk(&ask) {
-		s.userDecided(ctx, id) // decided: its agent's next stop goes back to the supervisor
+		if err := s.userDecided(ctx, id, ask.AskedAt); err != nil {
+			s.logf("task %s: finish decision: %v", id, err)
+			return true
+		}
 	}
 	s.answeredInWords(ctx, id, ask.AskedAt)
 	s.chat().Note(ctx, larkhost.Target{}, messageID, withMediaDropped(l, i18n.T(l, "assistant-reports.accept_sent"), media))
@@ -291,13 +304,15 @@ func acceptSucceeded() acceptResult { return acceptResult{taken: true} }
 
 // decisionNotDelivered finishes a recorded decision whose Agent could not take it. The supervisor gets one handoff per
 // ask round; the hub does not resend it. The caller owns the decision row and the ask's answered marker.
-func (s *Service) decisionNotDelivered(ctx context.Context, id string, askedAt time.Time, choice string, cause error) acceptResult {
+func (s *Service) decisionNotDelivered(ctx context.Context, id string, askedAt time.Time, choice string, cause error) (acceptResult, error) {
 	l := s.botLang(ctx)
-	s.userDecided(ctx, id)
+	if err := s.userDecided(ctx, id, askedAt); err != nil {
+		return acceptResult{}, err
+	}
 	s.signal(superviseSignal{Todo: id, Kind: sigIdle, Key: "undelivered|" + askedAt.UTC().Format(time.RFC3339Nano), Handoff: true,
 		Detail: i18n.T(l, "assistant-reports.decision_not_delivered", i18n.Args{"decision": clip(oneLine(choice), 200),
 			"error": decisionNotDeliveredReason(cause, l)})})
-	return acceptResult{taken: true, undelivered: cause}
+	return acceptResult{taken: true, undelivered: cause}, nil
 }
 
 // acceptTry marks task id verified; result.taken is false when already handled, never asked, or asked before the latest
@@ -370,6 +385,12 @@ func (s *Service) acceptTryAsDismissalLocked(ctx context.Context, id, card strin
 		b.mu.Unlock()
 		return s.answerOutside(ctx, id, asked, outsideAnswer{Option: recommend}, byDefault)
 	}
+	if decideAsk(a) {
+		if err := s.checkDecisionID(ctx, id, *a); err != nil {
+			b.mu.Unlock()
+			return acceptResult{}, err
+		}
+	}
 	if a.manualTerminalRecommendation(t.Agents) {
 		b.mu.Unlock()
 		return acceptResult{}, i18n.Err("assistant-reports.manual_terminal_resume")
@@ -416,8 +437,14 @@ func (s *Service) acceptTryAsDismissalLocked(ctx context.Context, id, card strin
 		if ownerCheck {
 			closed := false
 			if t.DoneAt == nil {
-				var err error
-				closed, err = s.reviewDoneTodoWithSupervision(ctx, id, acceptedNote(s.botLang(ctx), &cp), true, nil, true)
+				var delivery *reviewDelivery
+				if review := triageLatestReview(t.Supervision); review != nil {
+					delivery = review.VerifiedDelivery
+				}
+				close := &taskReviewClose{reason: acceptedNote(s.botLang(ctx), &cp), accepted: true,
+					expected: delivery.guard(db.TodoReviewGuard{OwnerPassAt: &cp.AskedAt})}
+				row, err := s.commitReviewedTodo(ctx, id, close, nil, true)
+				closed = row != nil
 				if err != nil {
 					b.mu.Lock()
 					if a := b.asks[id]; a != nil && a.AskedAt.Equal(cp.AskedAt) {
