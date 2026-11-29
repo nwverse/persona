@@ -18,8 +18,6 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-const memoryCardIndex = "MEMORY.md"
-
 var memoryCardLink = lazyre.New(`\[((?:\\.|[^\\\]])*)\]\([^)]+\)`)
 var memoryCardEscapes = strings.NewReplacer("\\", "\\\\", "[", "\\[", "]", "\\]")
 var memoryCardUnescapes = strings.NewReplacer("\\\\", "\\", "\\[", "[", "\\]", "]")
@@ -170,14 +168,14 @@ func memoryCardFileTitle(name string) string {
 func memoryCards(files []MemoryFile) []MemoryFile {
 	var index string
 	for _, file := range files {
-		if file.Name == memoryCardIndex {
+		if file.Name == memoryIndexName {
 			index = file.Content
 			break
 		}
 	}
 	out := make([]MemoryFile, 0, len(files))
 	for _, file := range files {
-		if file.Name == memoryCardIndex {
+		if file.Name == memoryIndexName {
 			continue
 		}
 		line, _ := memoryIndexLineOf(index, file.Name)
@@ -278,7 +276,7 @@ func (n *memoryCardNote) apply(edit assistantwire.MemoryEdit, card assistantwire
 func memoryCardRefusal(code string) error { return &rpc.Error{Code: code, Message: code} }
 
 func editMemoryCard(dir, name string, edit assistantwire.MemoryEdit) (any, error) {
-	if name == memoryCardIndex || !memoryNameRe.MatchString(name) || edit.Revision == "" {
+	if name == memoryIndexName || !memoryNameRe.MatchString(name) || edit.Revision == "" {
 		return nil, memoryCardRefusal(assistantwire.MemoryEditInvalid)
 	}
 	path := filepath.Join(dir, name)
@@ -297,7 +295,7 @@ func editMemoryCard(dir, name string, edit assistantwire.MemoryEdit) (any, error
 		return nil, err
 	}
 	raw := string(data)
-	indexPath := filepath.Join(dir, memoryCardIndex)
+	indexPath := filepath.Join(dir, memoryIndexName)
 	index, err := readMemoryCardIndex(indexPath)
 	if err != nil {
 		return nil, err

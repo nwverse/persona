@@ -17,7 +17,7 @@ func TestMemoryCardRoundTrip(t *testing.T) {
 	dir := t.TempDir()
 	name := "travel.md"
 	path := filepath.Join(dir, name)
-	indexPath := filepath.Join(dir, memoryCardIndex)
+	indexPath := filepath.Join(dir, memoryIndexName)
 	raw := "\ufeff---\r\n# Keep this comment\r\nname: travel\r\ndescription: >-\r\n  Seat preferences\r\n  for flights\r\nmetadata:\r\n  type: user\r\n  flags: &flags [true, 5, '2026-01-01']\r\nrelated: *flags\r\ncustom: {kept: yes}\r\n---\r\n\r\nWindow seat.\r\n"
 	index := "# Recall\r\n- [Flight seats](./travel.md) — A reminder\r\n- [Other](other.md) — Keep this exactly.\r\n"
 	write := func(path, text string) {
@@ -36,7 +36,7 @@ func TestMemoryCardRoundTrip(t *testing.T) {
 	}
 	write(path, raw)
 	write(indexPath, index)
-	files := memoryCards([]MemoryFile{{Name: memoryCardIndex, Content: index}, {Name: name, Content: raw, regular: true}})
+	files := memoryCards([]MemoryFile{{Name: memoryIndexName, Content: index}, {Name: name, Content: raw, regular: true}})
 	if len(files) != 1 || files[0].Content != "" {
 		t.Fatalf("structured response included storage text: %+v", files)
 	}
@@ -55,7 +55,7 @@ func TestMemoryCardRoundTrip(t *testing.T) {
 		t.Fatalf("body-only edit changed metadata or line endings: %q", rawBodyEdit)
 	}
 
-	title, category := "Seats [outbound]", "project"
+	title, category := "Seats [outbound](window)", "project"
 	result, err = editMemoryCard(dir, name, assistantwire.MemoryEdit{
 		Revision: result.(MemoryFile).Card.Revision, Title: &title, Category: &category,
 	})
@@ -66,9 +66,12 @@ func TestMemoryCardRoundTrip(t *testing.T) {
 	if updated.Title != title || updated.Category != category || updated.Body != body || updated.Revision == card.Revision {
 		t.Fatalf("unexpected saved card: %+v", updated)
 	}
-	wantIndex := strings.Replace(index, "Flight seats", `Seats \[outbound\]`, 1)
+	wantIndex := strings.Replace(index, "Flight seats", `Seats \[outbound\](window)`, 1)
 	if got := read(indexPath); got != wantIndex {
 		t.Fatalf("index = %q, want %q", got, wantIndex)
+	}
+	if line, ok := memoryIndexLineOf(wantIndex, name); !ok || !strings.Contains(line, " — A reminder") {
+		t.Fatalf("could not find the renamed index link: %q", line)
 	}
 	oldNote, newNote := readMemoryCardNote(rawBodyEdit), readMemoryCardNote(read(path))
 	if !strings.Contains(newNote.header, "# Keep this comment") || newNote.body != oldNote.body {
