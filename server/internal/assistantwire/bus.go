@@ -457,6 +457,7 @@ var Routes = []string{
 	"POST /api/v1/assistant/readiness/dismiss",
 	"GET /api/v1/assistant/memory",
 	"PUT /api/v1/assistant/memory/{name}",
+	"PATCH /api/v1/assistant/memory/{name}",
 	"DELETE /api/v1/assistant/memory/{name}",
 	"GET /api/v1/assistant/capabilities",
 	"GET /api/v1/assistant/skills",

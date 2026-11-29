@@ -1,6 +1,6 @@
 // Settings › Assistant (docs/assistant/assistant.md "Profile and avatar", the iOS app's AssistantProfileView / AssistantNotesView /
 // AssistantMemoryView, Android's assistant settings): what Persona does on its own (a line into "Scheduled tasks"), what it knows about you
-// ("About me" = `notes`, saved on "Save" or when leaving; "Memory" = its memory files: read, edit the whole file, delete), and where
+// ("About me" = `notes`, saved on "Save" or when leaving; "Memory" = the memories you can read, edit or delete), and where
 // it runs (read-only here). Its model is Settings › Models › Main chat, not here (#1291).
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { t } from "../../i18n";
@@ -17,18 +17,17 @@ import { ASSISTANT_PAGES_FEATURE } from "../../lib/extension-ui";
 import { ConfigurationManager } from "./ConfigurationManager";
 import { AgentAutoNaming, supportsAgentAutoNaming, type AgentAutoNamingState } from "./AgentAutoNaming";
 import { aboutMeSaves } from "./about-me-saves";
-import { ago } from "../../lib/format";
-import { MEMORY_INDEX, memoryEntries, memoryTypeLabel, memoryTypeTone, parseMemory, type MemoryEntry, type MemoryFile } from "../../lib/memory";
+import { memoryEntries, type MemoryEntry, type MemoryFile } from "../../lib/memory";
 import { navigate } from "../../lib/router";
 import { momentLabel, upcoming, type Task } from "../../lib/routines";
 import { refreshAssistant, useStore } from "../../lib/store";
-import { Button, cx, Dialog, Loading, toast } from "../../ui/atoms";
+import { Button, cx, Loading, toast } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
-import { Markdown } from "../../ui/Markdown";
 import { Group, Pill, Row, settingsInputClass, Switch } from "../settings/SettingsParts";
 import { SkillsGroup } from "./Skills";
 import { lazyPage } from "../../lib/lazy-page";
-import { Tag, textareaClass } from "../assistant/parts";
+import { textareaClass } from "../assistant/parts";
+import { MemoryDialog, MemoryRow } from "./AssistantMemory";
 import { PersonaAvatar, usePersona } from "../assistant/Persona";
 import { TaskTrust } from "./TaskTrust";
 import { DirectionNotes, directionNotesDeps } from "./DirectionNotes";
@@ -190,7 +189,7 @@ function AssistantSettingsForManager({ manager, owner, bare }: { manager: string
   const [tasks, setTasks] = useState<Task[] | null>(null);
   const [files, setFiles] = useState<MemoryFile[] | null>(null);
   const [memoryError, setMemoryError] = useState("");
-  const [open, setOpen] = useState<{ file: MemoryFile; index?: boolean } | null>(null);
+  const [open, setOpen] = useState<MemoryEntry | null>(null);
   const [quietBusy, setQuietBusy] = useState(false);
   const [foldBusy, setFoldBusy] = useState(false);
   const [relayBusy, setRelayBusy] = useState(false);
@@ -510,7 +509,7 @@ function AssistantSettingsForManager({ manager, owner, bare }: { manager: string
 
   const loadMemory = async () => {
     try {
-      const r = await scopedApi<{ files: MemoryFile[]; dir?: string }>("/assistant/memory");
+      const r = await scopedApi<{ files: MemoryFile[] }>("/assistant/memory?view=cards");
       setFiles(r.files ?? []);
       setMemoryError("");
     } catch (e) {
@@ -534,7 +533,6 @@ function AssistantSettingsForManager({ manager, owner, bare }: { manager: string
   const routed = info?.main_machine_id && execution?.machine_id && execution.machine_id !== info.main_machine_id;
   const runtime = routed ? {} : mainRuntimeDetails(info?.main, execution ?? undefined);
   const entries = useMemo(() => memoryEntries(files ?? []), [files]);
-  const index = files?.find((f) => f.name === MEMORY_INDEX);
   const on = tasks?.filter((task) => task.enabled).length ?? 0;
   const next = tasks ? upcoming(tasks, 1)[0] : undefined;
   const deduplicateInboxForward = info?.integrations_v2 === true && hasInboxSources;
@@ -858,17 +856,7 @@ function AssistantSettingsForManager({ manager, owner, bare }: { manager: string
         ) : entries.length === 0 ? (
           <p className="px-4 py-4 text-[12.5px] leading-relaxed text-ink-3">{memoryError ? t("settings-assistantsettings.memory_load_failed", { error: memoryError }) : t("settings-assistantsettings.memory_empty")}</p>
         ) : (
-          entries.map((e) => <MemoryRow key={e.file.name} e={e} onOpen={() => setOpen({ file: e.file })} />)
-        )}
-        {index && entries.length > 0 && (
-          <button type="button" onClick={() => setOpen({ file: index, index: true })} className="flex w-full items-center gap-3 whitespace-nowrap px-4 py-2.5 text-left transition-colors hover:bg-hover">
-            <Icon name="list" size={14} className="shrink-0 text-ink-3" />
-            <span className="min-w-0 flex-1">
-              <span className="block truncate text-[13px] text-ink">{t("settings-assistantsettings.index")}</span>
-              <span className="block truncate text-[11.5px] text-ink-3">{t("settings-assistantsettings.index_hint")}</span>
-            </span>
-            <Icon name="chevronRight" size={12} stroke={2} className="shrink-0 text-ink-3" />
-          </button>
+          entries.map((e) => <MemoryRow key={e.file.name} e={e} onOpen={() => setOpen(e)} />)
         )}
       </Group>
 
@@ -955,9 +943,7 @@ function AssistantSettingsForManager({ manager, owner, bare }: { manager: string
         <MemoryDialog
           scopedApi={scopedApi}
           key={open.file.name}
-          file={open.file}
-          title={open.index ? t("settings-assistantsettings.index") : entries.find((e) => e.file.name === open.file.name)?.title ?? open.file.name}
-          readOnly={open.index}
+          entry={open}
           onClose={() => setOpen(null)}
           onChanged={() => void loadMemory()}
         />
@@ -1135,114 +1121,5 @@ function DaysRow({ field, label, value, tries, disabled, onSave }: { field: Rete
         className={`${settingsInputClass} max-w-20 text-right tabular-nums`} />}
       {field === "recording_days" && <span>{t("settings-assistantsettings.days_unit")}</span>}
     </Row>
-  );
-}
-
-function MemoryRow({ e, onOpen }: { e: MemoryEntry; onOpen: () => void }) {
-  const type = memoryTypeLabel(e.type);
-  return (
-    <button type="button" onClick={onOpen} className="flex w-full items-center gap-3 px-4 py-2.5 text-left transition-colors hover:bg-hover">
-      <span className="min-w-0 flex-1">
-        <span className="flex min-w-0 items-center gap-2">
-          <span className="truncate text-[13px] text-ink">{e.title}</span>
-          {type && <Tag tone={memoryTypeTone(e.type)}>{type}</Tag>}
-        </span>
-        {e.detail && <span className="mt-0.5 block truncate text-[11.5px] text-ink-3">{e.detail}</span>}
-      </span>
-      <span className="shrink-0 text-[11px] text-ink-3">{ago(e.file.updated_at)}</span>
-      <Icon name="chevronRight" size={12} stroke={2} className="shrink-0 text-ink-3" />
-    </button>
-  );
-}
-
-/** One memory rendered; "Edit" opens the whole file (frontmatter included) as text, "Delete" asks first. The index is read-only. */
-function MemoryDialog({ scopedApi, file, title, readOnly, onClose, onChanged }: { scopedApi: typeof api; file: MemoryFile; title: string; readOnly?: boolean; onClose: () => void; onChanged: () => void }) {
-  const [content, setContent] = useState(file.content);
-  const [updated, setUpdated] = useState(file.updated_at);
-  const [editing, setEditing] = useState<string | null>(null);
-  const [confirm, setConfirm] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const parsed = parseMemory(content);
-  const type = memoryTypeLabel(parsed.type);
-
-  const save = async () => {
-    if (editing === null) return;
-    setBusy(true);
-    try {
-      await scopedApi(`/assistant/memory/${enc(file.name)}`, { method: "PUT", json: { content: editing } });
-      setContent(editing);
-      setUpdated(new Date().toISOString());
-      setEditing(null);
-      toast(t("settings-assistantsettings.memory_saved"), "ok");
-      onChanged();
-    } catch (e) {
-      toast(errorText(e), "error");
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const remove = async () => {
-    setBusy(true);
-    try {
-      await scopedApi(`/assistant/memory/${enc(file.name)}`, { method: "DELETE" });
-      toast(t("settings-assistantsettings.deleted", { title }), "ok");
-      onChanged();
-      onClose();
-    } catch (e) {
-      toast(errorText(e), "error");
-      setBusy(false);
-    }
-  };
-
-  const footer = readOnly ? (
-    <Button tone="quiet" onClick={onClose}>{t("settings-assistantsettings.close")}</Button>
-  ) : editing !== null ? (
-    <>
-      <span className="mr-auto min-w-0 truncate font-mono text-[11px] text-ink-3">{file.name}</span>
-      <Button tone="quiet" disabled={busy} onClick={() => setEditing(null)}>{t("common.cancel")}</Button>
-      <Button tone="primary" busy={busy} disabled={editing === content} onClick={() => void save()}>{t("common.save")}</Button>
-    </>
-  ) : confirm ? (
-    <>
-      <span className="mr-auto min-w-0 text-[12px] text-ink-2">{t("settings-assistantsettings.delete_confirm", { title })}</span>
-      <Button tone="quiet" disabled={busy} onClick={() => setConfirm(false)}>{t("common.cancel")}</Button>
-      <Button tone="danger" busy={busy} onClick={() => void remove()}>{t("settings-assistantsettings.delete")}</Button>
-    </>
-  ) : (
-    <>
-      <Button tone="quiet" icon="trash" className="text-red enabled:hover:text-red" onClick={() => setConfirm(true)}>{t("settings-assistantsettings.delete")}</Button>
-      <span className="flex-1" />
-      <Button tone="secondary" icon="pencil" onClick={() => setEditing(content)}>{t("settings-assistantsettings.edit")}</Button>
-    </>
-  );
-
-  return (
-    <Dialog open onClose={() => !busy && onClose()} title={title} width={600} footer={footer}>
-      {editing !== null ? (
-        <textarea
-          className={cx(textareaClass, "min-h-[320px] font-mono text-[12.5px]")}
-          value={editing}
-          autoFocus
-          spellCheck={false}
-          aria-label={t("settings-assistantsettings.edit_label", { name: file.name })}
-          onChange={(e) => setEditing(e.target.value)}
-        />
-      ) : (
-        <div className="-mx-4 max-h-[min(60vh,560px)] overflow-y-auto px-4">
-          {!readOnly && (type || parsed.description || updated) && (
-            <div className="mb-3 border-b border-line pb-3">
-              <div className="flex flex-wrap items-center gap-2">
-                {type && <Tag tone={memoryTypeTone(parsed.type)}>{type}</Tag>}
-                {updated && <span className="text-[11.5px] text-ink-3">{t("settings-assistantsettings.updated", { when: ago(updated) })}</span>}
-              </div>
-              {parsed.description && <p className="mt-1.5 text-[12.5px] text-ink-2">{parsed.description}</p>}
-            </div>
-          )}
-          <Markdown text={(readOnly ? content : parsed.body) || t("settings-assistantsettings.empty_body")} />
-          {!readOnly && <p className="mt-3 font-mono text-[11px] text-ink-3">{file.name}</p>}
-        </div>
-      )}
-    </Dialog>
   );
 }

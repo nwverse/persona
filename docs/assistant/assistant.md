@@ -2767,6 +2767,10 @@ The assistant has one memory, the one the Memory page shows (#9440). Claude Code
 directory, and assistant conversations run in more than one Claude profile ("Claude assistant profile compatibility"
 above), so without this each profile would keep its own.
 
+Settings › Assistant › Memory shows the saved title, category and text of each memory on Web, iOS and Android (#18015).
+Edit those fields in the form or confirm Delete in the detail view. Persona keeps the note's other metadata and its index
+link. If the note changed while the form was open, saving keeps the newer copy and leaves the user's draft available.
+
 - **The directory** (`node/memory.go` `memoryDir`): for the assistant's own directory it is always
   `<the node's default Claude config directory>/projects/<encoded assistant directory>/memory`, whichever directories
   exist. The Memory page, Codex and the other runtimes (`memory_dir`) and dreaming resolve it there.

@@ -267,12 +267,12 @@ class HerdrNoticeTest {
     }
 
     @Test fun theNodesKnownFailuresAreSaidInWords() {
-        assertEquals(AgentText(R.string.agents_herdr_why_exited_code, "2"),
+        assertEquals(AgentText(R.string.agents_herdr_why_exited),
             HerdrFailure.says("herdr server stopped right after starting: exit status 2"))
-        assertEquals(AgentText(R.string.agents_herdr_why_killed, "killed"),
+        assertEquals(AgentText(R.string.agents_herdr_why_exited),
             HerdrFailure.says("herdr server stopped right after starting: signal: killed"))
         assertEquals(AgentText(R.string.agents_herdr_why_not_installed), HerdrFailure.says("herdr is not installed"))
-        assertEquals(AgentText(R.string.agents_herdr_why_silent_for, "15"), HerdrFailure.says("herdr did not answer on sock within 15s"))
+        assertEquals(AgentText(R.string.agents_herdr_why_silent), HerdrFailure.says("herdr did not answer on sock within 15s"))
         assertEquals(AgentText(R.string.agents_herdr_why_old_node), HerdrFailure.says("unknown method herdr.server.start"))
         assertEquals(AgentText(R.string.agents_herdr_why_timeout), HerdrFailure.says("context deadline exceeded"))
         assertEquals(AgentText(R.string.agents_herdr_why_timeout), HerdrFailure.says("Request Timed Out"))

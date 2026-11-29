@@ -111,15 +111,16 @@ describe("HerdrWatch", () => {
 });
 
 describe("herdrFailureText", () => {
-  it("the known failures in words, anything else as it came", () => {
-    expect(herdrFailureText("herdr server stopped right after starting: signal: killed")).toBe("herdr 启动后立即被终止（killed）");
-    expect(herdrFailureText("herdr server stopped right after starting: exited")).toBe("herdr 启动后立即退出");
-    expect(herdrFailureText("herdr is not installed (no herdr command in PATH or the login shell)")).toMatch(/^这台电脑未安装 herdr/);
-    expect(herdrFailureText("herdr did not answer on /tmp/h.sock within 20s")).toBe("herdr 已启动，但在 20 秒内未响应");
-    expect(herdrFailureText("unknown method herdr.server.start")).toContain("版本过旧");
-    expect(herdrFailureText("MacBook: machine is offline")).toBe("这台电脑当前离线");
-    expect(herdrFailureText("context deadline exceeded")).toMatch(/^herdr 启动耗时较长/);
-    expect(herdrFailureText("这台电脑没有 herdr")).toBe("这台电脑没有 herdr");
-    expect(herdrFailure(new Error("boom")).text).toBe("boom");
+  it("uses plain recovery copy and retains raw errors for copying", () => {
+    expect(herdrFailureText("herdr server stopped right after starting: signal: killed")).toBe("服务刚启动就退出了。");
+    expect(herdrFailureText("herdr server stopped right after starting: exited")).toBe("服务刚启动就退出了。");
+    expect(herdrFailureText("herdr is not installed (no herdr command in PATH or the login shell)")).toBe("这台电脑缺少 Agent 服务。");
+    expect(herdrFailureText("herdr did not answer on /tmp/h.sock within 20s")).toBe("Agent 服务启动后没有响应。");
+    expect(herdrFailureText("unknown method herdr.server.start")).toContain("更新");
+    expect(herdrFailureText("MacBook: machine is offline")).toBe("这台电脑已离线。");
+    expect(herdrFailureText("context deadline exceeded")).toContain("比平时长");
+    expect(herdrFailure(new Error("herdr: unexpected error"))).toEqual({
+      text: "无法重启 Agent 服务。请重试。", detail: "herdr: unexpected error",
+    });
   });
 });
