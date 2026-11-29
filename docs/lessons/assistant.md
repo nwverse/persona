@@ -1069,10 +1069,10 @@ same repository as another delivery still cannot claim its PR. Recheck the saved
 role after a forge read so a stage mirror cannot act on a PR switched to reference
 while the poll was in flight.
 
-Before emitting a queue promotion, keep the first open and departure times with the saved PR
-observation (#18342). Refreshing the observation must preserve queue order. A blocker dismissal is
-a departure for that observed head, and a follower that joined after the departure has no promotion
-to recover. Test all three departures after rebuilding a manager from PostgreSQL.
+For PR conflicts, retain the forge observation independently of old queue rows (#18464). The compatibility view
+keeps its first-observed order across refresh and rollback. Exclude retired merge-train receipts before selecting the
+latest blocker receipt per to-do so they cannot displace an explicit blocker wake. Test both facts and receipts after
+reloading PostgreSQL.
 
 ## Manual compaction is not a main-only policy (#10064)
 
