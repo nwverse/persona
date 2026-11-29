@@ -22,6 +22,7 @@ func (st todoStage) hasTaskRuntime() bool { return st.Phase != "" || st.WaitStat
 func (st todoStage) applyRuntime(t *Todo) {
 	t.Phase, t.WaitState, t.runtimeAt = st.Phase, st.WaitState, st.RuntimeAt
 	t.runtimeObservedWait = st.ObservedWait
+	t.mergeTrain = st.MergeTrain
 }
 
 func sameTaskWait(a, b *assistantwire.TaskWaitState) bool {
@@ -159,13 +160,15 @@ func (s *Service) reportedRuntimeDeliveryPR(ctx context.Context, t Todo, machine
 	}
 	for _, row := range rows {
 		for _, saved := range row.Links {
-			if sameReplyPR(saved.CanonicalURL, pr) {
-				if saved.Role == repository.LinkRoleDelivery {
-					return saved.CanonicalURL, nil
-				}
-				if saved.Role == repository.LinkRoleReference {
-					return "", errors.New("delivery_pr is recorded as a reference")
-				}
+			if saved.Kind != "pull_request" || !sameReplyPR(saved.CanonicalURL, pr) {
+				continue
+			}
+			role, _ := repository.NormalizeLinkRole(saved.Role)
+			switch role {
+			case repository.LinkRoleDelivery:
+				return saved.CanonicalURL, nil
+			case repository.LinkRoleReference:
+				return "", errors.New("delivery_pr is recorded as a reference")
 			}
 		}
 	}
@@ -285,8 +288,12 @@ func prNeedsWork(p TodoPRStatus) bool {
 
 // Structured waits for other people, dates and dependencies live independently
 // of delivery. Only evidence about the exact observed dependency can clear it.
-func (st *todoStage) refreshRuntimeFromProviders(at time.Time, checksReason string, mode assistantwire.CompletionMode) {
-	st.refreshRuntimeDelivery(at, mode)
+func (st *todoStage) refreshRuntimeFromProviders(at time.Time, checksReason string, mode assistantwire.CompletionMode, deliveryPending bool) {
+	if !deliveryPending {
+		st.refreshRuntimeDelivery(at, mode)
+	} else if st.Delivery == nil || st.Delivery.State != deliveryPR {
+		st.Delivery = &TodoDelivery{State: deliveryPR, At: at.UTC()}
+	}
 	if !st.Phase.Valid() || at.Before(st.RuntimeAt) {
 		return
 	}

@@ -1,5 +1,6 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import { initI18n } from "../i18n";
+import { waitName } from "./state-labels";
 import {
   selectSlimLine2Badges,
   slimSecondaryCue,
@@ -132,6 +133,16 @@ describe("slimWaitCue & slimSecondaryCue (#17938)", () => {
     expect(slimWaitCue(genericWait, genericWait.wait!).text).toBe("等：上游发布镜像");
   });
 
+  it("uses the shared external wait label when there is no target or reason", async () => {
+    await initI18n("en");
+    try {
+      const wait = { kind: "external_event" } as const;
+      expect(slimWaitCue(baseTodo({ wait }), wait).text).toBe(waitName("external"));
+    } finally {
+      await initI18n("zh-Hans");
+    }
+  });
+
   it("omits duplicate line-1 PR number on wait cues and maps PR blockers concisely across locales", async () => {
     await initI18n("zh-Hans");
     const dupExternal = baseTodo({
@@ -168,6 +179,56 @@ describe("slimWaitCue & slimSecondaryCue (#17938)", () => {
     await initI18n("ja");
     expect(slimWaitCue(dupReview, dupReview.wait!, { line1PrText: "PR #1446" }).text).toBe("レビュー待ち");
     expect(slimWaitCue(dupPrBlocker, dupPrBlocker.wait!, { line1PrText: "PR #1446" }).text).toBe("CI 失敗");
+    await initI18n("zh-Hans");
+  });
+
+  it("aligns PR blocker severity to ci > conflict > changes and shows working progress cue when unblocked (#18345)", async () => {
+    await initI18n("en");
+    const multiBlocker = baseTodo({
+      pr_url: "https://github.com/nwverse/persona/pull/18409",
+      wait: {
+        kind: "pr_merge",
+        waiting_on: "PR #18409",
+        pr_blockers: ["changes_requested", "conflicts", "checks_failing"],
+      },
+    });
+    expect(slimWaitCue(multiBlocker, multiBlocker.wait!, { line1PrText: "PR #18409" })).toMatchObject({
+      tone: "red",
+      text: "CI failed",
+    });
+
+    const conflictAndChanges = baseTodo({
+      pr_url: "https://github.com/nwverse/persona/pull/18409",
+      wait: {
+        kind: "pr_merge",
+        waiting_on: "PR #18409",
+        pr_blockers: ["changes_requested", "conflicts"],
+      },
+    });
+    expect(slimWaitCue(conflictAndChanges, conflictAndChanges.wait!, { line1PrText: "PR #18409" })).toMatchObject({
+      tone: "red",
+      text: "Conflicts",
+    });
+
+    // Unblocked working row shows concise progress cue on line 2
+    const workingCue = slimSecondaryCue(
+      baseTodo(),
+      { urgentLead: "", urgentText: "Running vitest suite", orphaned: false },
+      { effectiveSection: "working", failedOpen: false, held: null, overdue: false },
+    );
+    expect(workingCue).toEqual({
+      tone: "muted",
+      text: "Running vitest suite",
+      testId: "todo-slim-cue",
+    });
+
+    // When overdue due date is already shown on line 1, line 2 does not duplicate it
+    const noDupOverdue = slimSecondaryCue(
+      baseTodo(),
+      { urgentLead: "", urgentText: "", orphaned: false },
+      { effectiveSection: "todo", failedOpen: false, held: null, due: "Nov 1", overdue: true, hideOverdueDue: true },
+    );
+    expect(noDupOverdue).toBeNull();
     await initI18n("zh-Hans");
   });
 });

@@ -43,17 +43,21 @@ import (
 )
 
 type Node struct {
-	cacheWarm     *assistantCachePool
-	agyModelPool  *agyModelRunPool
-	segmentStarts segmentStarts
-	segmentInputs segmentInputs
-	runtimeUsage  runtimeUsageReports
+	cacheWarm           *assistantCachePool
+	agyModelPool        *agyModelRunPool
+	segmentStarts       segmentStarts
+	segmentInputs       segmentInputs
+	runtimeUsage        runtimeUsageReports
+	runtimeItemsFlights runtimeItemsFlightGroup
 	// usageDirs resolves the directories the usage names, while this connection's manager keeps them (usage_dirs.go).
 	usageDirs usageDirsOn
 
 	// Only the manager's initial node.info can negotiate source delivery on this connection.
-	managerInfoOnce sync.Once
-	sourceSend      atomic.Bool
+	managerInfoOnce       sync.Once
+	sourceSend            atomic.Bool
+	managerToolVisibility atomic.Bool
+	managerNetTunnel      atomic.Bool
+	netTunnels            netTunnelState
 
 	// The assistant's one memory (memory_merge.go), both under memoryMu: per project key, the other profiles' notes
 	// already merged, and when a merge that failed is tried again.
@@ -129,6 +133,10 @@ type Node struct {
 	exe          string // this program's file, links followed: what an update replaces ("" in tests: bin)
 	bin          string // the spelling of this program handed to the processes it starts (selfprogram.go)
 	uid          string // the computer's own id (machineuid.go); empty when it could not be read or made
+
+	personaStartedSessionsOnly atomic.Bool
+	sessionListingPending      atomic.Bool
+	sessionConfigReady         chan struct{} // closed once this connection receives its initial session policy
 	// Program is what bin is (nodeproto.ProgramPersonad / ProgramPersonaNode), for node.info; "" says nothing.
 	Program string
 	// Edition is the edition bin was built as (nodeproto.EditionFull when nothing says), for node.info.
@@ -148,9 +156,10 @@ type Node struct {
 	hstart   herdrStarter   // starting herdr's server when it is not running (herdrstart.go)
 	hinstall herdrInstaller // installing herdr when there is none (herdrinstall.go)
 	// engEpoch counts engine switches (n.mu): a refresh applies its result only when no switch happened meanwhile.
-	engEpoch uint64
-	peer     *rpc.Peer
-	logger   *log.Logger
+	engEpoch       uint64
+	peer           *rpc.Peer
+	logger         *log.Logger
+	toolVisibility toolVisibilityCache
 	// hubPersonaContracts is connection-local: Attach makes a fresh Node on each reconnect.
 	hubPersonaContracts atomic.Bool
 	// hubMCPWait gates the opt-in interim local-socket lines on the authenticated hub's advertised feature.
@@ -208,6 +217,7 @@ type Node struct {
 	idAlias             map[string]paneAlias              // fallback row id -> the session the pane turned out to run (pifamily.go)
 	layouts             map[string]layout                 // host kind -> space / slot names from its last snapshot
 	procs               map[string]*assistantProc         // headless assistant conversations (assistant.go)
+	exitErrors          map[string]assistantExitError     // unexpected mid-turn assistant exits (assistant_turn_failure.go)
 	assistantCategories map[string]sessionCategoriesState // session id -> last manager-attested categories (categories_env.go)
 	titles              map[string]string                 // session id -> title given before its transcript existed (rename.go retitle)
 	spare               *assistantProc                    // warm process waiting for the next new conversation
@@ -242,6 +252,7 @@ type Node struct {
 	cdirs               *claudeDirs                       // Claude Code config directories in use (claudedirs.go)
 	cfiles              claudeFiles                       // every claude's sessions/<pid>.json as last parsed (claudefiles.go)
 	agyParses           *lru[string, *agyParsed]          // agy transcripts as far as agyRead parsed them (agyParse, agypane.go)
+	agyReadLocks        [32]sync.Mutex                    // per-conversation striped lock for agyRead (agypane.go), decoupled from pushLock
 	ttft                turnTTFTTracker
 	toolViews           toolViewTracker
 	// profileSeedMu orders a new/empty assistant profile's hook seed across concurrent starts of one launcher.
@@ -255,6 +266,7 @@ type Node struct {
 	usageWin      usageWindowsState // subscription rate-limit windows (usagewindows.go, #2432)
 	machineID     string
 	sends         sentLog           // recent client_msg_ids (sendsafe.go)
+	channelStarts channelStartBook  // receipts for plugin-channel first turns
 	echoes        echoLog           // sends tied to their transcript lines (echo.go)
 	typing        typingLocks       // one send at a time per session (sendsafe_turns.go)
 	recovery      typingLocks       // guarded resumes and user closures; first-message delivery takes typing independently
@@ -587,6 +599,8 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 		n.logger.Printf("write claude config: %v", err)
 	}
 	n.ensureAgyHooks() // agyhooks.go
+	n.sessionConfigReady = make(chan struct{})
+	n.sessionListingPending.Store(true)
 	n.peer = rpc.New("n", w)
 	n.peer.ReadLimit = nodeproto.RPCReadLimit
 	// What the node sends hides the values handed to Agent starts (secretenv.go): every line, as it goes out.
@@ -625,6 +639,8 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 	n.peer.Cancels = map[string]bool{"mcp.call": true, "state.load": true}
 	n.peer.OnRequest = n.handle
 	n.streams = streams.New(n.peer.Notify)
+	n.netTunnels.reset()
+	defer n.netTunnels.reset()
 	defer n.streams.CloseAll()
 	defer n.mfUps.abortAll()
 	defer n.closeFulls()           // none of the web's full herdr clients outlives this hub connection (fullclient.go)
@@ -816,13 +832,16 @@ func (n *Node) fetchState(ctx context.Context) bool {
 	ctx, cancel := context.WithTimeout(ctx, stateLoadTimeout)
 	defer cancel()
 	var res struct {
-		Sessions map[string]sessionState `json:"sessions"`
+		Sessions    map[string]sessionState `json:"sessions"`
+		OlderStarts []string                `json:"older_persona_starts"`
 	}
 	if err := n.peer.Call(ctx, "state.load", map[string]any{}, &res); err != nil {
 		n.logger.Printf("load state from hub: %v", err)
 		return false
 	}
 	n.state.merge(res.Sessions)
+	n.state.rememberOlderStarts(res.OlderStarts)
+	forgetOfflineScan()
 	n.flushSegmentInputs()
 	// What a launcher switch that outlived the last connection wrote since, over what the hub had (switch_share.go).
 	n.switches().receive(n)
@@ -866,7 +885,7 @@ func (n *Node) hubSupportsPersonaContracts() bool { return n.hubPersonaContracts
 
 func (n *Node) handle(ctx context.Context, method string, params json.RawMessage) (result any, resultErr error) {
 	if n.reload != nil {
-		if method == "assistant.send" || method == "assistant.warm" {
+		if method == "assistant.send" || method == "assistant.warm" || method == assistantwire.DeviceChannelStart {
 			if err := n.reload.enterHeadless(); err != nil {
 				return nil, err
 			}
@@ -1442,6 +1461,8 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			var p nodeproto.NodeInfoQuery
 			if json.Unmarshal(params, &p) == nil {
 				n.sourceSend.Store(slices.Contains(p.ManagerFeatures, nodeproto.SourcePermissions))
+				n.managerToolVisibility.Store(slices.Contains(p.ManagerFeatures, nodeproto.ToolVisibility))
+				n.managerNetTunnel.Store(slices.Contains(p.ManagerFeatures, nodeproto.NetTunnel))
 			}
 		})
 		return n.info(ctx), nil
@@ -1496,6 +1517,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			// configuration updates omit it; a full handover without it means an older hub.
 			HubFeatures *[]string `json:"hub_features"`
 			ClaudeDirs  []string  `json:"claude_dirs"`
+			// ClaudeConfigDirs: the configured subset of ClaudeDirs, when the hub names it (claudedirs.go, #17288).
+			// nil is an older hub: temporary roots in its mixed list stay conservatively.
+			ClaudeConfigDirs *[]string `json:"claude_config_dirs"`
 			// ClaudeDirsBlocked: patterns of config directories kept out (claudedirs.go); nil leaves them as they are.
 			ClaudeDirsBlocked *[]string `json:"claude_dirs_blocked"`
 			// AgentDirsBlocked: patterns of working folders whose sessions are kept out (agentdirs.go, #10053); nil
@@ -1511,6 +1535,10 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			// Botmux: list botmux's sessions (hub.json machines[].botmux); nil (a call that says nothing of it, an
 			// older hub) leaves it as it is (useBotmux).
 			Botmux *bool `json:"botmux"`
+			// PersonaStartedSessionsOnly is optional in a partial update; a full handoff without it resets to off.
+			PersonaStartedSessionsOnly *bool `json:"persona_started_sessions_only"`
+			// A live enable carries the provenance that state.load omitted while the filter was off.
+			OlderPersonaStarts []string `json:"older_persona_starts"`
 			// ClaudeStartDir: the CLAUDE_CONFIG_DIR plain `claude` starts with (hub.json machines[].claude_start_dir);
 			// nil (an older hub) leaves it as it is, "" clears it.
 			ClaudeStartDir *string `json:"claude_start_dir"`
@@ -1565,7 +1593,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			n.hubMCPWait.Store(c.HubFeatures != nil && slices.Contains(*c.HubFeatures, nodeproto.MCPWait))
 		}
 		if c.ClaudeDirs != nil || (c.Keep == nil && c.AgyIdleCompaction == nil && c.PendingInteractionSessions == nil && c.BotmuxOwnerUnionID == nil) { // partial updates leave the directories
-			n.setKnownClaudeDirs(c.ClaudeDirs)
+			n.setKnownClaudeDirsWithExplicit(c.ClaudeDirs, c.ClaudeConfigDirs)
 		}
 		if c.ClaudeDirsBlocked != nil {
 			n.setBlockedClaudeDirs(*c.ClaudeDirsBlocked)
@@ -1625,6 +1653,19 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 		if c.PendingInteractionSessions != nil {
 			n.setPendingInteractionSessions(*c.PendingInteractionSessions)
+		}
+		if c.PersonaStartedSessionsOnly != nil || c.MachineID != "" {
+			on := c.PersonaStartedSessionsOnly != nil && *c.PersonaStartedSessionsOnly
+			if len(c.OlderPersonaStarts) > 0 {
+				n.state.rememberOlderStarts(c.OlderPersonaStarts)
+				forgetOfflineScan()
+			}
+			if before := n.personaStartedSessionsOnly.Swap(on); c.MachineID == "" && before != on {
+				n.notifySessionsSoon()
+			}
+		}
+		if c.MachineID != "" {
+			n.sessionConfigReceived()
 		}
 		return map[string]any{"claude_dirs": n.claudeConfigDirs()}, nil
 	case "usage.windows": // subscription rate-limit windows collected on this computer (usagewindows.go, #2432)
@@ -1773,12 +1814,19 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if handoff.UpdateHandoff != nil {
 			n.reload.SetHeadlessPaused(*handoff.UpdateHandoff)
 		}
-		n.configured()          // a hub that lists without engine.use keeps herdr (engine.go)
-		n.useBotmux(true, true) // and one that lists without saying botmux keeps it, as before (hostbotmux.go)
-		n.sent.answering(ctx)   // the manager may take this list as its own: the next push goes whatever it is
+		n.sessionConfigReceived() // an older manager can list without sending node.configure
+		n.configured()            // a hub that lists without engine.use keeps herdr (engine.go)
+		n.useBotmux(true, true)   // and one that lists without saying botmux keeps it, as before (hostbotmux.go)
+		n.sent.answering(ctx)     // the manager may take this list as its own: the next push goes whatever it is
+		if n.personaStartedSessionsOnly.Load() {
+			if err := n.state.loaded(ctx); err != nil {
+				return nil, err
+			}
+		}
 		list := n.sessionList(ctx, true)
 		// update_busy: node.update.commit would refuse now; the manager waits on it before sending a build (node_update_idle).
-		return map[string]any{"sessions": list, "update_busy": updateWouldCut(AssistantsBusy(), list, n.starts.listed(nil))}, nil
+		busy := updateWouldCut(AssistantsBusy(), list, n.starts.listed(nil))
+		return map[string]any{"sessions": n.visibleSessions(list), "update_busy": busy}, nil
 	case "session.start.options":
 		return n.workSessionOptions(ctx, p.Name, p.ConfiguredAgent, p.Host, p.Configured, true)
 	case "session.start", devicewire.MethodStartWorkSession:
@@ -2447,14 +2495,15 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		return n.rewind(ctx, p.SessionID, o)
 	case "codex.answer": // the phone's answer to a Codex question or approval card (codexask.go)
 		var a struct {
-			ID         string           `json:"id"`
-			CreatedAt  time.Time        `json:"created_at"`
-			Resolution proto.Resolution `json:"resolution"`
+			ID            string           `json:"id"`
+			CreatedAt     time.Time        `json:"created_at"`
+			WaitUntilIdle bool             `json:"wait_until_idle"`
+			Resolution    proto.Resolution `json:"resolution"`
 		}
 		if err := json.Unmarshal(params, &a); err != nil {
 			return nil, err
 		}
-		return ok(n.codexAnswerAt(ctx, p.SessionID, a.ID, a.CreatedAt, a.Resolution))
+		return ok(n.codexAnswerAtMode(ctx, p.SessionID, a.ID, a.CreatedAt, a.Resolution, a.WaitUntilIdle))
 	case "assistant.permissions.reset":
 		restart, err := n.resetAssistantPermissions(ctx, p.SessionID)
 		return map[string]any{"ok": err == nil, "restart_required": restart}, err
@@ -2944,7 +2993,8 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if err := json.Unmarshal(params, &in); err != nil {
 			return nil, fmt.Errorf("bad params: %w", err)
 		}
-		return n.readFile(in.Path, in.Cwd, in.Offset, in.Stream)
+		fc, err := n.readFile(in.Path, in.Cwd, in.Offset, in.Stream)
+		return fc, readMissing(err)
 	case "port.dial":
 		return n.portDial(ctx, params)
 	case "screen.dial": // live-screen video channel (#3954): start the capture helper for a signed-in pair (screen.go)
@@ -3004,10 +3054,12 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if err := json.Unmarshal(params, &in); err != nil {
 			return nil, fmt.Errorf("bad params: %w", err)
 		}
+		list := n.listDir
 		if method == methodFsTaskList {
-			return n.listTaskDir(in.Path, in.Cwd)
+			list = n.listTaskDir
 		}
-		return n.listDir(in.Path, in.Cwd)
+		res, err := list(in.Path, in.Cwd)
+		return res, readMissing(err)
 	case methodFsFind: // every file under cwd, for the web palette's file search (files_find.go)
 		var in fsFindParams
 		if err := json.Unmarshal(params, &in); err != nil {
@@ -3418,6 +3470,7 @@ func (n *Node) info(ctx context.Context) proto.NodeInfo {
 		BuiltinPrograms:    builtinProgramsInfo(),
 		Clipboard:          clipshare.Support(),
 		ClaudePlugin:       n.claudePluginStatus(),
+		Instance:           processInstance(),
 	}
 }
 

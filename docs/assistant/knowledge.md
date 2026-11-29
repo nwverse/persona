@@ -136,6 +136,12 @@ Add a named source in the manager's `manager.json` under `kb.remote_folders`. Us
 
 In a private assistant or Agent conversation, ask to search the source by name. The `kb_folder_search` tool lists source names when called without arguments, or searches file names and UTF-8 text for a case-insensitive literal substring. Use a returned relative path with `kb_folder_read`. The tools report an unreachable computer and flag partial results when a search reaches its work limit or a read reaches 64 KiB. Files can change between search and read.
 
+### Share project and topic notes with coding Agents
+
+An Agent on a personal computer that Persona has linked to an open dispatched task can use `kb_agent_search` and `kb_agent_read` to look up notes the owner has shared, including notes from other projects. A fresh archive shares nothing. To publish a note, write a new standalone UTF-8 file named `agent-notes.md` (up to 16 KiB) in the existing `projects/<slug>/` or `topics/<slug>/` entry under the knowledge archive on the manager's computer. Use it for the parts of a project summary, timeline or topic that you would put in a coding Agent's prompt. Review the text and remove private quotes, people's names and source links before publishing. Generated summaries, timelines and topic points can contain those details and stay private by default.
+
+The search matches a literal substring of the shared note or its entry slug. It returns paths for the read tool and indicates when it stopped at its work limit. The tools read the file in place, so updating or deleting it changes subsequent calls. Previously returned text remains in the Agent's transcript. Calls can read only the shared note filenames in the two permitted categories.
+
 Exclusions are case-insensitive. Directory paths are relative to the configured folder with slash separators. Extension exclusions match filename suffixes. The node skips symlink entries and applies its ordinary remote-file protections. The manager keeps no index or archive of these folders. Text returned to a conversation is subject to that conversation's normal history and model processing. Restart the manager after editing this configuration, and reconnect the conversation’s tools if they were already loaded. Removing an entry and restarting revokes subsequent knowledge-folder calls. The tools are off by default and unavailable when the knowledge base is disabled.
 
 ## Why files

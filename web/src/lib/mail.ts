@@ -1,8 +1,23 @@
 // Inbox and Settings reach the live mailbox only through its enabled provider.
 import { useEffect, useState, useSyncExternalStore } from "react";
-import { enabledModules, loadedModule, loadModule, subscribeModules, useModuleStates } from "../core/module-host";
+import { enabledModules, loadedModule, loadModule, subscribeModules, useModuleStates, type ModuleMailboxSettingsProps } from "../core/module-host";
 import type { MailAccount } from "./agent-settings";
 import { itemHeaders, useItemManager } from "./manager-choice";
+
+/** Backward-compatible optional props accepted by MailSettings for integrations_v2 without altering ModuleMailboxSettingsProps. */
+export interface MailSettingsProps extends ModuleMailboxSettingsProps {
+  /** Suppress inline ExternalSourceSettingsEntry when the host renders PolicySummaryRow & ConnectedWorkGroup in its own slots. */
+  hideExternalSources?: boolean;
+  /** Suppress the "+ Add email" header button when the host places it in the L1 Hero control slot. */
+  hideAddInHeader?: boolean;
+  /** Override the Group heading (pass `""` to omit the duplicate "Mail" title in integrations_v2). */
+  groupTitle?: string;
+  /** Controlled open state for the Add Mail dialog (used by integrations_v2 L1 Hero CTA). */
+  addOpen?: boolean;
+  onAddOpenChange?: (open: boolean) => void;
+  /** Reports loaded accounts and read error to the host so Hero status & L2/L3 slots stay in sync without a second request. */
+  onAccountsChange?: (state: { accounts: MailAccount[] | null; error: string }) => void;
+}
 
 export type MailReading = { kind: "full" } | { kind: "stored"; reason: "mail-off" };
 const FULL: MailReading = { kind: "full" };

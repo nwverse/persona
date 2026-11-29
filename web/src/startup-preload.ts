@@ -795,8 +795,8 @@ export async function firstScreenBytes(dir: string, screens: [string, string[]][
   return Promise.all(screens.map(async ([lang, files]): Promise<[string, number]> => [lang, (await Promise.all(files.map(sized))).reduce((sum, n) => sum + n, 0)]));
 }
 
-/** Room under FIRST_SCREEN_BUDGET below which the build warns (firstScreenRoom): about one page's new strings. */
-export const FIRST_SCREEN_LOW_ROOM = 1_024;
+/** Room under FIRST_SCREEN_BUDGET below which the build prints an early, non-blocking warning (firstScreenRoom). */
+export const FIRST_SCREEN_LOW_ROOM = 3_000;
 
 /**
  * The line the build prints under the budget: each language's first screen (firstScreenBytes) and the room left in
@@ -809,7 +809,7 @@ export function firstScreenRoom(bytes: [string, number][], budget = FIRST_SCREEN
   const n = (v: number) => v.toLocaleString("en-US");
   const all = bytes.map(([lang, v]) => `${lang} ${n(v)} B`).join(", ");
   const low = room < FIRST_SCREEN_LOW_ROOM;
-  return { line: `startup-preload: first screen ${all}; ${n(room)} B left under FIRST_SCREEN_BUDGET (${fullest})${low ? ", under FIRST_SCREEN_LOW_ROOM: take bytes off the first screen before adding to it" : ""}`, low };
+  return { line: `startup-preload: first screen ${all}; ${n(room)} B left under FIRST_SCREEN_BUDGET (${fullest})${low ? `, under FIRST_SCREEN_LOW_ROOM (${n(FIRST_SCREEN_LOW_ROOM)} B): take bytes off the first screen before adding to it` : ""}`, low };
 }
 
 /** The build's error when any language's first screen (firstScreenBytes) is over `budget`, else undefined. */
@@ -890,7 +890,10 @@ export function firstScreenOverBudget(bytes: [string, number][], budget = FIRST_
 // And 33 B for Dashboards phase 2 watch rendering (#13020): the idle renderer (ViewBody.tsx) wraps a lone metric's
 // label and detail instead of truncating and caps a row's value at max-w-[45%]. Core-only build on main 9760656350
 // with #13020 sends 46,124 B at idle (23 B over); 10 B of room on top.
-export const IDLE_TIER_BUDGET = 46_134;
+// And 37 B of chunk-hash gzip drift (#18345): no idle-tier source or raw byte size changed (Todos stays intent-loaded;
+// updating lazy locale catalogs changes the modules-standalone chunk hash imported by the 13 idle chunks, measuring
+// 46,135–46,140 B at idle vs 46,134 B). 31 B of room on top of the measured 46,140 B so the next main does not tip it.
+export const IDLE_TIER_BUDGET = 46_171;
 
 const gzip = promisify(gzipCompress);
 

@@ -142,6 +142,7 @@
     <string name="chat_refusal_draft_terminal">电脑上有未发送的草稿，请先到终端处理。手机输入已保留。</string>
     <string name="chat_refusal_draft_clearable">电脑上有未发送的草稿，可以确认后清空并发送。</string>
     <string name="chat_refusal_dialog_open">电脑上的对话框挡住了输入，请先处理下方交互面板或打开终端。</string>
+    <string name="chat_refusal_dialog_open_named">电脑上的对话框「%1$s」挡住了输入，请先处理下方交互面板或打开终端。</string>
     <string name="chat_refusal_clear_and_send">清空并发送</string>
     <string name="chat_refusal_open_terminal">打开终端</string>
     <string name="chat_refusal_edit">编辑</string>

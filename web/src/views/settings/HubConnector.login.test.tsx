@@ -33,7 +33,7 @@ it("reports a failed first device-code request and allows retry", async () => {
     expect(toast).toHaveBeenCalledWith(errorText(failure), "error");
     expect(start.disabled).toBe(false);
     await act(async () => start.click());
-    expect(login.mock.calls).toEqual([["github", "", {}], ["github", "", {}]]);
+    expect(login.mock.calls).toEqual([["github", "", {}, undefined], ["github", "", {}, undefined]]);
     expect(host.textContent).toContain("ABCD-1234");
   } finally {
     act(() => root.unmount());

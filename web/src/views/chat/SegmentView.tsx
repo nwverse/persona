@@ -4,10 +4,11 @@ import { clock } from "../../lib/format";
 import type { stripCloseout as stripCloseoutText } from "../../lib/closeout-text";
 import { useCloseoutReader } from "./closeout-chunks";
 import { getSession, getState, useStore } from "../../lib/store";
+import { BOTMUX_SENTINEL, useBotmuxMode } from "../../lib/botmux-mode";
 import { withChildSessions } from "../../lib/child-cards";
 import { agentStatus, isNestedSubagentStep, nestedSubagentStatus, nestingKey, subagentFor, withNestedSubagents } from "../../lib/tasks";
 import { turnImages } from "../../lib/turn-images";
-import { turnToolViews } from "../../lib/turn-tool-views";
+import { estimateTurnToolViews } from "../../lib/turn-tool-view-estimate";
 import { exchangeSteps, segmentIdentity, isLoopTick, isOwnMessage, toolChip, type Context, type Segment, type UserMessage } from "../../lib/turns";
 import { usageKey } from "../../lib/turn-usage";
 import type { Item } from "../../lib/types";
@@ -59,7 +60,7 @@ const TurnSources = lazy(() => import("./TurnSources").then((m) => ({ default: m
 // botmux sessions as in Lark: only a botmux session's chat needs them
 const BotmuxPart = lazy(() => import("./BotmuxMessages"));
 // Out-of-band tool views (UI v12 route maps, etc.): lazy-loaded only when a turn carries Fold.tool_views or tool_result.tool_views
-const ToolViews = lazy(() => import("./ToolViews").then((m) => ({ default: m.ToolViews })));
+const ToolViews = lazy(() => import("./ToolViews").then((m) => ({ default: m.TurnToolViews })));
 const InlineUserBubble = lazy(() => import("./InlineUserBubble").catch(() => ({ default: ({ render }: { render: () => ReactNode }) => render() })));
 
 /** A message longer than this many lines folds to ten of them (FOLDED), with "Expand" under it (the reference client's UserMessage). */
@@ -307,7 +308,7 @@ export const Answer = memo(function Answer({ item, streaming, mid, sid, fade, st
       <div className={ANSWER} data-answer={live ? "streaming" : true} data-source-fingerprint={item?.source_fingerprint} data-items={item?.id}>
         {/* the cards in it are this item's blocks (ui/AssistantCard.tsx): `<item id>/<n>` */}
         <CardItem.Provider value={item?.id ? { id: item.id, text } : null}>
-          <Markdown text={text} mid={mid} cwd={cwd} streaming={live || undefined} fade={fade || undefined} lineBreaks />
+          <Markdown text={text} mid={mid} cwd={cwd} replyItem={item?.id} streaming={live || undefined} fade={fade || undefined} lineBreaks />
         </CardItem.Provider>
       </div>
       {full.more}
@@ -411,7 +412,12 @@ export const SegmentView = memo(function SegmentView({
   const tail = nodes[cut - 1];
   if (tail?.kind === "step" && tail.step.kind === "text") cut--;
   const latest = nodes.at(-1);
-  const latestItem = latest?.kind === "step" && latest.step.kind === "text" ? latest.step.item : undefined;
+  const lastWords = latest?.kind === "step" && latest.step.kind === "text" ? latest.step.item : undefined;
+  // A decoded botmux exchange (`botmux` is only on a BotMux session's messages) whose last words are only
+  // BOTMUX_NOTHING_TO_SEND said everything in its replies to Lark (BotmuxReplies below): the control line is not drawn.
+  // Raw mode, and any other words, stay as written.
+  const decoded = useBotmuxMode() === "decode";
+  const latestItem = decoded && seg.user?.botmux && streaming === undefined && lastWords?.text?.trim() === BOTMUX_SENTINEL ? undefined : lastWords;
   // The card above the transcript shows this exchange's closeout (#3612): its last words are drawn without the raw
   // block, and not at all when the block was all they said.
   const noCloseout = closeoutSegment === seg.id && streaming === undefined;
@@ -453,9 +459,9 @@ export const SegmentView = memo(function SegmentView({
   const usage = !live && !trace ? usageKey(seg.usage) : undefined;
   const groups = usage ? nodes.filter((n) => n.kind === "group") : [];
   const usageMs = groups.length === 1 ? groups[0].durationMs : undefined;
-  const toolViews = useMemo(() => (trace ? [] : turnToolViews(own, mid, sid)), [trace, own, mid, sid]);
+  const toolViewCount = useMemo(() => trace ? 0 : estimateTurnToolViews(own), [trace, own]);
   const switched = Boolean(seg.engineSwitch);
-  const guess = useMemo(() => (offscreen ? ({ "--seg-est": `${segmentHeight(seg.user, nodes, divided, switched, toolViews.length) + (changes ? 12 + turnChangesHeight(changes) : 0) + (sourced ? 14 + SOURCES_HEIGHT : 0)}px` } as CSSProperties) : undefined), [offscreen, seg.user, nodes, divided, switched, toolViews.length, changes, sourced]);
+  const guess = useMemo(() => (offscreen ? ({ "--seg-est": `${segmentHeight(seg.user, nodes, divided, switched, toolViewCount) + (changes ? 12 + turnChangesHeight(changes) : 0) + (sourced ? 14 + SOURCES_HEIGHT : 0)}px` } as CSSProperties) : undefined), [offscreen, seg.user, nodes, divided, switched, toolViewCount, changes, sourced]);
   // Native browser find can still land on the raw words (content-visibility keeps them searchable); the observer then
   // mounts their rich representation. In-chat search uses `revealed` above and goes straight to the exact item instead.
   // The placeholder holds the section's estimate too: otherwise Chrome caches its shorter raw-text height in
@@ -470,7 +476,7 @@ export const SegmentView = memo(function SegmentView({
       {mounted ? <Fragment>
       {/* the first message the conversation's new engine got (#5054): the switch divider above it, the user's words below */}
       {seg.engineSwitch && <EngineSwitchDivider sw={seg.engineSwitch} id={seg.id} item={switchItem(seg)} mid={mid} sid={sid} />}
-      {trace && seg.user?.rawInput && !seg.user.promptHidden && !seg.user.sourceInTrace ? <RawInjectedInput items={seg.user.rawInput} mid={mid} sid={sid} /> : seg.user && (seg.user.source ? <SourceMessage msg={seg.user} mid={mid} sid={sid} /> : seg.user.injected ? <InjectedHint msg={seg.user} sid={sid} /> : seg.user.botmux ? <Suspense fallback={null}><BotmuxPart msg={seg.user} mid={mid} sid={sid} bubble={(m) => <UserBubble msg={m} mid={mid} sid={sid} />} /></Suspense> : seg.user.parts ? <MergedBubble msg={seg.user} mid={mid} sid={sid} /> : seg.user.from ? <PeerMessage msg={seg.user} /> : isLoopTick(seg.user) ? <LoopTick msg={seg.user} /> : <UserBubble msg={seg.user} mid={mid} sid={sid} />)}
+      {trace && seg.user?.rawInput && !seg.user.promptHidden && !seg.user.sourceInTrace ? <RawInjectedInput items={seg.user.rawInput} mid={mid} sid={sid} /> : seg.user && (seg.user.injected?.kind === "extension_event" ? <InjectedHint msg={seg.user} sid={sid} /> : seg.user.source ? <SourceMessage msg={seg.user} mid={mid} sid={sid} /> : seg.user.injected ? <InjectedHint msg={seg.user} sid={sid} /> : seg.user.botmux ? <Suspense fallback={null}><BotmuxPart msg={seg.user} mid={mid} sid={sid} bubble={(m) => <UserBubble msg={m} mid={mid} sid={sid} />} /></Suspense> : seg.user.parts ? <MergedBubble msg={seg.user} mid={mid} sid={sid} /> : seg.user.from ? <PeerMessage msg={seg.user} /> : isLoopTick(seg.user) ? <LoopTick msg={seg.user} /> : <UserBubble msg={seg.user} mid={mid} sid={sid} />)}
       {/* the reply below came from another model than the one before it (cindy: after the message that started it) */}
       {seg.modelChange && <ModelChangeDivider from={seg.modelChange.from} to={seg.modelChange.to} />}
       {/* Work stays collapsed above the single latest-text slot. */}
@@ -478,7 +484,7 @@ export const SegmentView = memo(function SegmentView({
       <WorkNodes nodes={nodes.slice(0, cut)} p={p} live={live} fade />
       {liveRow}
       {imageStrip}
-      {!trace && toolViews.length > 0 && <Suspense key="tool-views" fallback={null}><ToolViews views={toolViews} /></Suspense>}
+      {toolViewCount > 0 && <Suspense key="tool-views" fallback={null}><ToolViews steps={own} mid={mid} sid={sid} /></Suspense>}
       {!live && <Fragment key="before-words">{beforeWords}</Fragment>}
       {(latestItem || streaming !== undefined) && <Suspense key="latest-text" fallback={null}><LatestAnswer item={streaming === undefined ? latestItem : undefined} streaming={streaming} mid={mid} sid={sid} noCloseout={noCloseout || undefined} done={(!live && !busy) || undefined} cut={(!live && seg.cut) || undefined} usage={usage} usageMs={usageMs} ttftMs={!live && !trace ? seg.ttftMs : undefined} /></Suspense>}
       {own.some(botmuxStep) && <Suspense key="botmux-replies" fallback={null}><BotmuxPart steps={own} mid={mid} /></Suspense>}

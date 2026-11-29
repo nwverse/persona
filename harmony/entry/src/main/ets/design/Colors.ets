@@ -96,6 +96,16 @@ class NativeColors {
   readonly groupedTransparent: ResourceColor = $r('app.color.persona_grouped_transparent');
   readonly canvasFogStart: ResourceColor = $r('app.color.persona_canvas_fog_start');
   readonly canvasFogEnd: ResourceColor = $r('app.color.persona_canvas_fog_end');
+  readonly pairControlRim: ResourceColor = $r('app.color.persona_pair_control_rim');
+  readonly pairSegmentActive: ResourceColor = $r('app.color.persona_pair_segment_active');
+  readonly pairSegmentTrack: ResourceColor = $r('app.color.persona_pair_segment_track');
+  readonly liftScrim: ResourceColor = $r('app.color.persona_lift_scrim');
+  readonly liftShadow: ResourceColor = $r('app.color.persona_lift_shadow');
+  readonly knowledgeNeutral: ResourceColor = $r('app.color.persona_knowledge_neutral');
+  readonly knowledgeAttentionWash: ResourceColor = $r('app.color.persona_knowledge_attention_wash');
+  readonly knowledgeWorkingWash: ResourceColor = $r('app.color.persona_knowledge_working_wash');
+  readonly knowledgeBlueWash: ResourceColor = $r('app.color.persona_knowledge_blue_wash');
+  readonly knowledgeNeutralWash: ResourceColor = $r('app.color.persona_knowledge_neutral_wash');
 }
 
 export const Colors: NativeColors = new NativeColors();

@@ -23,10 +23,10 @@ import { dueMarks, heldRows, liveMarks, newMark, nextDue, seenCopy, settleMarks,
 import { probeEdge } from "./edge-auth";
 import { api, ApiError, CLIENT_FEATURES, CLIENT_PONG_TIMEOUT, CLIENT_PLATFORM, CLIENT_VERSION, errorText, getToken, credentialOwner, invalidateInFlightGets, sessionPath } from "./api";
 import { clientInstance, helloDeviceId } from "./device-id";
-import { currentLanguage } from "../i18n";
+import { currentLanguage, t } from "../i18n";
 import type { AgentMutes } from "./agent-groups";
 import { justFinished } from "./agent-groups";
-import { activityOf } from "./format";
+import { activityOf, sessionCan, sessionMenuActions } from "./format";
 import { timeMs, timeNs } from "./times";
 import { agentKey, NO_PINS, pinsOf, type AgentPins } from "./pins";
 import { holdNotedSeen, recordMarkedSeen, releaseOpenSeen, releaseSeen, resetSeenVisit } from "./seen-rows";
@@ -122,6 +122,9 @@ export interface State {
   closedError: string | null;
   /** Optional server-computed `board` projection tree from GET /todos under todos_v2 (#15800). */
   todoBoard: TodoBoardProjection | null;
+  /** Per-assistant boards from the same response as the rows and the merged board. */
+  boardsByManager?: ReadonlyMap<string, TodoBoardProjection>;
+  /** A scoped read is only used while the hub omits boards_by_manager. */
   scopedTodoBoard?: { manager: string; board: TodoBoardProjection | null };
   todosSupported: boolean;
   todosLoaded: boolean;
@@ -1192,6 +1195,14 @@ function onMessage(msg: Record<string, unknown>) {
       // follow at once (#4331: a sixth leader stayed hidden until a reload); a read already out may predate the change
       void followDirections(true);
       break;
+    case "assistant_settings":
+      if (typeof msg.manager !== "string" || !msg.manager) break;
+      if (!defaultKnown() || fromShownManager(msg)) {
+        assistantAsked.forget();
+        void refreshAssistant({ coalesce: true }).catch(() => {});
+      }
+      void refreshTodos({ invalidate: true });
+      break;
     case "assistant_labs_seen":
       if (Array.isArray(msg.labs_seen) && msg.labs_seen.length <= 64 && msg.labs_seen.every((id) => typeof id === "string")) {
         acceptLabsSeen(messageManager(msg), msg.labs_seen);
@@ -1255,6 +1266,9 @@ function onMessage(msg: Record<string, unknown>) {
       const current = interactionByID(id);
       const endedAt = typeof msg.created_at === "string" ? msg.created_at : undefined;
       if (current && endedAt && laterTime(current.created_at, endedAt)) break;
+      if (current && msg.answer_delivery === "codex_answer_gone") {
+        void import("../ui/atoms").then(({ toast }) => toast(t("chat-interactions.answer_gone"), "error"));
+      }
       if (msg.answered_by === "assistant") answeredForUser(msg);
       changeInteraction(id, null);
       cardWithdrawn(id, endedAt);
@@ -1385,6 +1399,66 @@ export function savePins(pins: AgentPins): Promise<void> {
   return save("pins", "/pins", pins, pinsSaves);
 }
 
+/** Older hubs have no exact lookup. A filtered or grouped list may be the only view with a newer
+ *  row for an open chat. Read its mounted source on demand, without retaining the list's data. */
+type AgentRowSource = () => Session | undefined;
+const mountedAgentRows = new Map<string, Set<AgentRowSource>>();
+
+export function mountAgentRowSource(id: string, read: AgentRowSource): () => void {
+  const sources = mountedAgentRows.get(id) ?? new Set<AgentRowSource>();
+  sources.add(read);
+  mountedAgentRows.set(id, sources);
+  return () => {
+    sources.delete(read);
+    if (!sources.size && mountedAgentRows.get(id) === sources) mountedAgentRows.delete(id);
+  };
+}
+
+/** The menu may have opened on a filtered row outside the retained detail cache. Prefer the
+ *  latest hub state if a list refresh or a push arrived while the menu was open. */
+const seenRowTime = (s: Session) => Math.max(timeMs(s.updated_at), timeMs(s.state_since), timeMs(s.seen_at));
+function currentAgentMenuRows(shown: Session): Session[] {
+  const { machine_id: mid, session_id: sid } = shown;
+  const matches = (row: Session) => row.machine_id === mid && row.session_id === sid;
+  const current = getSession(mid, sid);
+  if (current?.deleted) return [current];
+  // getSession prefers a retained detail even when one of the lists has received a newer row.
+  const listed = runtimeAgents.getSnapshot().rows.find(matches);
+  const summary = state.sessionSummaries.find(matches);
+  const mounted = Array.from(mountedAgentRows.get(runtimeIdentity(shown)) ?? [], (read) => read());
+  return [current, listed, summary, shown, ...mounted].filter((row): row is Session => row !== undefined);
+}
+
+function activityTimeNs(s: Session): bigint {
+  const updated = timeNs(s.updated_at) ?? 0n;
+  const since = timeNs(s.state_since) ?? 0n;
+  return updated > since ? updated : since;
+}
+
+export function canInterruptAgentRow(shown: Session, allowAwaiting = false): boolean {
+  const candidates = currentAgentMenuRows(shown).map((s) => {
+    // A read receipt does not grant control. Compare the activity clocks at full wire precision.
+    return { s, at: activityTimeNs(s) };
+  });
+  const newest = candidates.reduce((latest, row) => row.at > latest ? row.at : latest, 0n);
+  // A conflicting row at the same instant can veto an interrupt.
+  return candidates.every(({ s, at }) => at < newest || (allowAwaiting ? sessionCan(s, "interrupt") : sessionMenuActions(s).includes("stop")));
+}
+
+export function markRowSeen(shown: Session) {
+  const newest = currentAgentMenuRows(shown).map((s) => {
+    const activity = activityTimeNs(s);
+    const receipt = timeNs(s.seen_at) ?? 0n;
+    return { s, at: activity > receipt ? activity : receipt };
+  }).reduce((latest, row) => row.at > latest.at || (row.at === latest.at && !unseen(row.s)) ? row : latest);
+  const s = newest.s;
+  if (s.deleted || !unseen(s)) return;
+  const cached = state.sessions[s.machine_id]?.find((row) => row.session_id === s.session_id);
+  // A newer list summary updates only an existing detail's list fields. Keep paged-only summaries off the detail cache.
+  const updated = cached && (cached === s ? cached : { ...listedOver(cached, s), waiting: cached.waiting });
+  markSingleSeen(s, updated);
+}
+
 /** "Mark all as seen": every finished one of these nobody has seen (Unread, Just finished) is seen now, in one update of the list (iOS AppModel.markSeen). The
  * hub pushes the sessions back as seen; the list does not wait for it, and each waits in the seen outbox until it does. */
 export function markSeen(list: Session[]) {
@@ -1392,7 +1466,6 @@ export function markSeen(list: Session[]) {
   releaseSeen(list.map(agentKey));
   const keys = new Set<string>();
   const retained = new Map(Object.values(state.sessions).flat().map((s) => [runtimeIdentity(s), s]));
-  const changedAt = (s: Session) => Math.max(timeMs(s.updated_at), timeMs(s.state_since), timeMs(s.seen_at));
   const now = new Date().toISOString();
   const changed: Session[] = [];
   const marks: Record<string, SeenMark> = {};
@@ -1403,7 +1476,7 @@ export function markSeen(list: Session[]) {
     // The full-list fallback can supply rows absent from the bounded store. Retain only acted-on rows,
     // and honor a more recent local state (for example, an agent that has started working again).
     const current = retained.get(id);
-    const s = current && changedAt(current) >= changedAt(given) ? current : given;
+    const s = current && seenRowTime(current) >= seenRowTime(given) ? current : given;
     const mark = newMark(s, Date.now(), now);
     if (!mark) continue;
     marks[id] = deliverSeen(s.machine_id, s.session_id, mark);
@@ -1610,6 +1683,14 @@ function changeInteraction(id: string, ix: Interaction | null) {
   set({ interactions });
 }
 
+/** Show an accepted answer immediately, without restoring a card the hub has already closed. */
+export function markCardAnswerQueued(ix: Interaction) {
+  const current = interactionByID(ix.id);
+  if (current && current.created_at === ix.created_at && !current.answer_delivery) {
+    changeInteraction(ix.id, { ...current, answer_delivery: "queued" });
+  }
+}
+
 /** The pending interactions from a snapshot asked for at revision `before`, with what changed since. */
 export function mergeInteractions(snapshot: Interaction[], before: number): Interaction[] {
   const out = new Map(snapshot.filter((i) => !occurrenceCovered(endedHere, i) && !occurrenceCovered(resolvedSeen, i)).map((i) => {
@@ -1778,9 +1859,11 @@ type TodosListAnswer = {
   todos: Todo[];
   shared_blockers?: unknown[];
   board?: TodoBoardProjection;
+  boards_by_manager?: Record<string, unknown>;
   closed_cursors?: Record<string, TodoClosedCursor>;
 };
 
+let todoBoardWire: typeof import("../features/todos/board-wire") | undefined;
 let keptTodos: { owner: string; etag: string; revision: string } | null = null;
 
 function closedCursorsOf(answer: TodosListAnswer): Record<string, TodoClosedCursor> {
@@ -1826,16 +1909,17 @@ async function readTodos(dedupe = false) {
   const notModified = status === 304;
   const etag = (notModified ? kept?.etag : reply?.get("ETag")) ?? "";
   const revision = reply?.get("X-Persona-Todos-Revision") ?? "";
-  const todoBoard = answer?.board ? await import("../features/todos/board-wire").then(
-    (wire) => wire.validTodoBoard(answer.board),
+  const hasBoard = answer?.board || answer?.boards_by_manager;
+  const boards = hasBoard ? await import("../features/todos/board-wire").then(
+    (wire) => (todoBoardWire = wire).readTodoBoards(answer),
     () => undefined,
-  ) : null;
+  ) : { todoBoard: null, boardsByManager: undefined };
   // A failed chunk load leaves the rows usable and lets another read try the board again.
-  return { answer, owner, etag, revision, notModified, todoBoard };
+  return { answer, owner, etag, revision, notModified, boards };
 }
 
-export function applyScopedTodoBoard(scopedTodoBoard: NonNullable<State["scopedTodoBoard"]>) {
-  set({ scopedTodoBoard });
+export function applyScopedTodoBoard(scopedTodoBoard: NonNullable<State["scopedTodoBoard"]>, source: TodoBoardProjection) {
+  if (!state.boardsByManager && state.todoBoard === source) publishTodoCache({ scopedTodoBoard });
 }
 
 type TodosRead = Awaited<ReturnType<typeof readTodos>>;
@@ -1908,26 +1992,28 @@ export async function refresh() {
 function applyTodos(todos: PromiseSettledResult<TodosRead>, fresh: () => boolean) {
   if (!fresh()) return; // a later answer is in place, or this one belongs to a login reset() ended
   if (todos.status === "fulfilled") {
-    const { answer, owner, etag, revision, notModified, todoBoard } = todos.value;
+    const { answer, owner, etag, revision, notModified, boards } = todos.value;
     if (notModified) {
       if (revision && keptTodos?.etag === etag) keptTodos.revision = revision;
       set({ todosLoaded: true, todosSupported: true, todosError: null });
       return;
     }
     // Only the answer that may update the rows can replace their validators.
-    keptTodos = todoBoard !== undefined && (etag || revision) ? { owner, etag, revision } : null;
+    keptTodos = boards && (etag || revision) ? { owner, etag, revision } : null;
     const list = answer.todos ?? [];
     const sharedBlockers = Array.isArray(answer.shared_blockers) ? answer.shared_blockers : [];
-    const older = retainOlderClosed(list, state.olderClosedTodos);
+    const { olderClosedTodos, scopedTodoBoard } = beforeTodoSeen ?? state;
+    const older = retainOlderClosed(list, olderClosedTodos);
     for (const t of list) {
       if (t.manager) noteItemManager(`/todos/${encodeURIComponent(t.id)}`, t.manager);
     }
-    set({
+    publishTodoCache({
       todos: [...list, ...older],
       olderClosedTodos: older,
       sharedBlockers,
-      todoBoard: todoBoard ?? null,
-      ...(!todoBoard && { scopedTodoBoard: undefined }),
+      todoBoard: boards?.todoBoard ?? null,
+      boardsByManager: boards?.boardsByManager,
+      scopedTodoBoard: boards?.todoBoard && !boards.boardsByManager ? scopedTodoBoard : undefined,
       closedCursors: mergeClosedCursors(state.closedCursors, closedCursorsOf(answer)),
       closedLoading: false,
       closedError: null,
@@ -1943,7 +2029,7 @@ function applyTodos(todos: PromiseSettledResult<TodosRead>, fresh: () => boolean
   const reason = todos.reason;
   if (reason instanceof ApiError && reason.status === 404) {
     keptTodos = null;
-    return set({ todos: [], olderClosedTodos: [], sharedBlockers: [], todoBoard: null, scopedTodoBoard: undefined, closedCursors: {}, closedLoading: false, closedError: null, todosSupported: false, todosLoaded: true, todosError: null, spacesSupported: false });
+    return publishTodoCache({ todos: [], olderClosedTodos: [], sharedBlockers: [], todoBoard: null, boardsByManager: undefined, scopedTodoBoard: undefined, closedCursors: {}, closedLoading: false, closedError: null, todosSupported: false, todosLoaded: true, todosError: null, spacesSupported: false });
   }
   set({ todosLoaded: true, todosError: errorText(reason) });
 }
@@ -1956,26 +2042,88 @@ export function setSpacesSupported(supported: boolean) {
   set({ spacesSupported: supported });
 }
 
-/** Puts a todo the hub just answered in place of the one we have (a retried task shows starting at once). */
-export function putTodo(todo: Todo) {
-  // A confirmed write is newer than every list read that is still in flight.
-  todosAsked.forget();
-  if (todo.manager) noteItemManager(`/todos/${encodeURIComponent(todo.id)}`, todo.manager);
-  const update = (t: Todo) => t.id === todo.id ? { ...t, ...todo, wait: todo.wait } : t;
-  const olderClosedTodos = state.olderClosedTodos;
-  set({
-    todos: state.todos.map(update),
-    olderClosedTodos: !olderClosedTodos.some((t) => t.id === todo.id) ? olderClosedTodos
-      : isClosedForHistory(todo) ? olderClosedTodos.map(update) : olderClosedTodos.filter((t) => t.id !== todo.id),
-  });
+type TodoCache = Pick<State, "todos" | "olderClosedTodos" | "todoBoard" | "boardsByManager" | "scopedTodoBoard">;
+
+function todoCacheOf({ todos, olderClosedTodos, todoBoard, boardsByManager, scopedTodoBoard }: TodoCache): TodoCache {
+  return { todos, olderClosedTodos, todoBoard, boardsByManager, scopedTodoBoard };
 }
 
-/** Takes a todo the hub just deleted out of the list at once; a /todos answer asked for before the delete is older
- *  and must not put it back. */
-export function dropTodo(id: string) {
+const pendingTodoSeen = new Map<string, { id: string; manager?: string; owner: string; at: string | null }>();
+let beforeTodoSeen: TodoCache | undefined;
+
+function publishTodoCache(patch: Partial<State>) {
+  if (!beforeTodoSeen) return set(patch);
+  const base = todoCacheOf({ ...beforeTodoSeen, ...patch });
+  beforeTodoSeen = pendingTodoSeen.size ? base : undefined;
+  let shown = base;
+  // A list read while a mark is in flight updates the rollback base and still shows the local mark.
+  for (const { id, manager, owner, at } of pendingTodoSeen.values()) {
+    if (owner !== credentialOwner()) continue;
+    const todo = shown.todos.find((t) => t.id === id && sameManager(t.manager, manager));
+    if (todo) shown = { ...shown, ...replaceTodo(shown, todo, { ...todo, seen_at: at }, true) };
+  }
+  set({ ...patch, ...shown });
+}
+
+function replaceTodo(cache: TodoCache, before: Todo | undefined, next: Todo, seen = false): Partial<TodoCache> {
+  const { todos, olderClosedTodos } = cache;
+  const update = (t: Todo) => t === before ? next : t;
+  const older = before && olderClosedTodos.includes(before)
+    ? isClosedForHistory(next) ? olderClosedTodos.map(update) : olderClosedTodos.filter((t) => t !== before)
+    : olderClosedTodos;
+  return {
+    todos: before ? todos.map(update) : [next, ...todos],
+    olderClosedTodos: older,
+    ...todoBoardWire?.patchTodoBoards(cache, before, next, seen),
+  };
+}
+
+/** Keep a Seen mark visible until the hub confirms it. A failure reveals the latest confirmed snapshot. */
+export function previewTodoSeen(todo: Todo, at: string | null) {
+  const { id, manager } = todo;
+  const key = JSON.stringify([manager, id]);
+  if (pendingTodoSeen.has(key)) return;
+  const mark = { id, manager, owner: credentialOwner(), at };
+  beforeTodoSeen ??= todoCacheOf(state);
+  pendingTodoSeen.set(key, mark);
+  publishTodoCache({});
+  return (saved?: Todo) => {
+    if (pendingTodoSeen.get(key) !== mark) return false;
+    pendingTodoSeen.delete(key);
+    const base = beforeTodoSeen ?? state;
+    const current = base.todos.find((t) => t.id === id && sameManager(t.manager, manager));
+    if (saved && current && mark.owner === credentialOwner()) {
+      todosAsked.forget();
+      publishTodoCache(replaceTodo(base, current, { ...current, seen_at: saved.seen_at ?? null }, true));
+      return true;
+    }
+    publishTodoCache({});
+    return false;
+  };
+}
+
+/** Puts a confirmed write in place. Only an explicit creation may add a missing row. */
+export function putTodo(todo: Todo, insert = false) {
+  const cache = beforeTodoSeen ?? state;
+  const before = cache.todos.find((t) => t.id === todo.id && (!todo.manager || sameManager(t.manager, todo.manager)));
+  if (!before && !insert) return;
+  todosAsked.forget();
+  if (todo.manager) noteItemManager(`/todos/${encodeURIComponent(todo.id)}`, todo.manager);
+  publishTodoCache(replaceTodo(cache, before, { ...before, ...todo, wait: todo.wait }));
+}
+
+/** Takes a confirmed deletion out of the rows and both boards in one update. */
+export function dropTodo(id: string, manager?: string) {
   noteItemManager(`/todos/${encodeURIComponent(id)}`, undefined);
   todosAsked.forget();
-  set({ todos: state.todos.filter((t) => t.id !== id), olderClosedTodos: state.olderClosedTodos.filter((t) => t.id !== id) });
+  const cache = beforeTodoSeen ?? state;
+  const matches = (t: Todo) => t.id === id && (!manager || sameManager(t.manager, manager));
+  const before = cache.todos.find(matches);
+  publishTodoCache({
+    todos: cache.todos.filter((t) => !matches(t)),
+    olderClosedTodos: cache.olderClosedTodos.filter((t) => !matches(t)),
+    ...(before && todoBoardWire?.patchTodoBoards(cache, before, undefined)),
+  });
 }
 
 export function setClosedHistoryLoading(closedLoading: boolean, closedError: string | null) {
@@ -1986,9 +2134,10 @@ export function appendClosedTodos(rows: Todo[], cursors: State["closedCursors"],
   for (const todo of rows) {
     if (todo.manager) noteItemManager(`/todos/${encodeURIComponent(todo.id)}`, todo.manager);
   }
-  set({
-    todos: [...state.todos, ...rows],
-    olderClosedTodos: [...state.olderClosedTodos, ...rows],
+  const cache = beforeTodoSeen ?? state;
+  publishTodoCache({
+    todos: [...cache.todos, ...rows],
+    olderClosedTodos: [...cache.olderClosedTodos, ...rows],
     closedCursors: { ...state.closedCursors, ...cursors },
     closedLoading: false,
     closedError,
@@ -2204,16 +2353,23 @@ onDefaultManager((was) => {
  *  in the outbox. */
 export function markSeenLocally(mid: string, sid: string) {
   const s = getSession(mid, sid);
-  const mark = s ? newMark(s, Date.now()) : undefined;
-  if (!mark) {
-    send({ type: "seen", machine_id: mid, session_id: sid });
-    return;
+  if (!s || !markSingleSeen(s)) send({ type: "seen", machine_id: mid, session_id: sid });
+}
+
+function markSingleSeen(s: Session, updatedDetail?: Session): boolean {
+  const now = Date.now();
+  const localSeenAt = updatedDetail ? new Date(now).toISOString() : undefined;
+  const mark = newMark(s, now, localSeenAt);
+  if (!mark) return false;
+  const id = runtimeIdentity(s);
+  if (activityOf(s) === "unread" || justFinished(s, state.mutes)) {
+    recordMarkedSeen(s, activityOf(s) === "idle" ? "just_finished" : "unread", viewed.has(id));
   }
-  if (s && (activityOf(s) === "unread" || justFinished(s, state.mutes))) {
-    recordMarkedSeen(s, activityOf(s) === "idle" ? "just_finished" : "unread", viewed.has(runtimeIdentity(s)));
-  }
-  set({ seen: { ...state.seen, [runtimeIdentity(s!)]: deliverSeen(mid, sid, mark) } });
+  const seen = { ...state.seen, [id]: deliverSeen(s.machine_id, s.session_id, mark) };
+  if (updatedDetail) applyCompleteSessions([{ ...seenCopy(updatedDetail), seen_at: localSeenAt }], [], { seen });
+  else set({ seen });
   scheduleSeenCheck();
+  return true;
 }
 
 // ── chats on screen ─────────────────────────────────────
@@ -2326,6 +2482,8 @@ export function reset() {
   // a /todos or /assistant answer still on its way belongs to the old login
   todosAsked.forget();
   keptTodos = null; // and its list's validators
+  pendingTodoSeen.clear();
+  beforeTodoSeen = undefined;
   pushedEpoch++;
   pushedHidden = false;
   resetPushedTodos();
@@ -2343,6 +2501,7 @@ export function reset() {
   askedForUnlisted.clear(); // the conversations asked about were the old login's
   resetAgents();
   rowHints.clear();
+  mountedAgentRows.clear();
   taskRowsAsked.clear();
   listedFull.clear();
   runtimeSessions.reset();
@@ -2374,6 +2533,7 @@ export function reset() {
     todos: [],
     sharedBlockers: [],
     todoBoard: null,
+    boardsByManager: undefined,
     scopedTodoBoard: undefined,
     olderClosedTodos: [],
     closedCursors: {},

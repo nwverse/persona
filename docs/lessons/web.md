@@ -1,5 +1,48 @@
 # Lessons: web UI and interactions
 
+## Inline marks and click-only modules on the first screen: measure each move (#18057)
+
+The first screen went 4,270 B over `FIRST_SCREEN_BUDGET` in ja from four features. Moving their code behind
+`lib/on-demand.ts` gave back very different amounts, measured with the build's own count on one base: the approval rules
+of a "Needs you" row −1,360 B (with `lib/command-prompt.ts`, so the chat's cards ask `isCommandPrompt` without the rest of
+`lib/command-ask.ts`), an avatar's vendor and engine tables −521 B, a single Agent menu's layout −63 B. NavPageIcon gave
+nothing: it already loads its artwork on demand, and what is left is the sidebar passing the icon's address. The shared
+helper cost 80 B on its own, so it pays only once several loaders use it. The largest win was not code: six Agent marks and
+two connector marks that Vite inlined as data URIs (under `assetsInlineLimit`) were about 3.6 KB of every first screen;
+as `?no-inline` files they load beside it. Such a mark keeps its final box from the first frame, so nothing moves when the
+file lands, and falls back to its letter or generic icon on a failed load (`ui/mark-file.ts`); a mask cannot report a
+failure, so a probe `Image` asks for the file once a page. Tests that open a menu or read an avatar right after rendering
+load the module first (`agentMenuLayout.load()`, `avatarParts.load()`, `approvalRules.load()`), and one test per loader
+checks what shows before it is in. React 19's `renderToStaticMarkup` puts an image preload `<link>` before an `<img>` of a
+file, which a test reading the first tag has to skip.
+
+Moving a module off the first screen can push the idle tier over `IDLE_TIER_BUDGET` instead (#18099): an idle
+`lazyPage` (the palette) that imports it now counts its chunk. #18087's `lib/shortcut-catalog.ts` added 640 B there.
+Give the idle page a module with only what it reads (`lib/shortcut-labels.ts`): files under 1 KB count raw bytes, not
+gzip, so every name it does not need costs. Read the idle line of the build after any first-screen move.
+
+## Split a click-only overlay without moving its owner state
+
+A lazy overlay saves useful first-screen code only when its items and rendering move too. Keep the button or chip,
+row state, draft and dialog hosts eager; move the portal, positioning and item builders to `lazyOverlay`, with small
+shared definitions in an eager module instead of a dynamic-import cycle. Leave entangled menus alone when their dialogs
+must survive closing. Install dismissal listeners in the trigger handler: a suspended child may not commit the parent's
+effect in time, and a popover must not appear after an outside-click or Escape already cancelled it. Keep the eager
+component's Tab, narrow-screen Back, IME and focus rules too (`openOverlay`, `composing`); do not replace them with a
+simplified Escape handler. Let the lazy child release the pending Back entry before it registers its own
+(`beforeBackClose`), follow width changes with the lazy page's `ready()` state rather than arming only at the trigger,
+and check both mount and close depths so a loaded menu never leaves a dead second entry. Test the deferred cases, and
+make synchronous unit suites preload the new boundary; the browser check still opens the real chunk.
+New files need the named text tokens, not hard-coded pixel sizes with a zero font-ratchet baseline.
+
+## Narrow startup locale entries against the built cold chunks
+
+A source import walk is not enough: Rollup can retain a different set of exports. Check the built cold application
+chunks (not the generated catalog chunks) with the same key-literal scan as `startupGaps`, and keep every dynamic prefix
+they name. Startup entries are prefixes, so `sidepanel.back` also keeps `background`, and `lib-workflows.agent` keeps
+`agents_progress` and `agent_failed`. Pin the exact eager set in a test, then let the production build prove no cold
+chunk needs a deferred key.
+
 ## Idle app ownership still needs takeover confirmation (#17419)
 
 A Codex takeover plan's `running` and `app_owned` flags describe different things. An idle app-owned session still
@@ -17,12 +60,30 @@ Use `board.counts.needs_you` for the Web attention total. The section's visible 
 do not add to that total, and Batch decide counts the immediate projected rows with an open decision. A merged
 board has hub-wide totals. Read the selected assistant's board when the browser shows one of several assistants.
 
+## Keep to-do projections from one list response (#18344)
+
+Read the selected assistant's board from `boards_by_manager` in the same response as its rows. A legacy scoped read
+can only fill in the list response that asked for it. A Seen write overlays the latest list while pending so a refresh
+can deliver other edits and a failed mark can restore the current server state.
+
 ## Channel refreshes keep the routing draft (#17664)
 
 A channel read updates the current configuration document under one resource key. A refresh counter in that key or a
 different component tree at the split-pane breakpoint discards unsaved input. A committed PUT acknowledges the edit even
 when a GET overlaps it. Read again after the PUT to reconcile the displayed state and ignore the overlapping reply once
 that follow-up starts.
+
+## Extension view parsing belongs with the response readers (#18029)
+
+The sidebar needs slot metadata, and idle extension renderers need presentation helpers. Keep both independent of the
+declarative view decoder so opening the shell and preloading the renderer can skip parsing code. Check both the
+language-specific first-screen budgets and the idle budget in the same production build.
+
+## A later projection read needs a fresh request (#18332)
+
+A view can ignore earlier responses by sequence and still join a GET that sampled the assistant before a write or sign-in
+change. Use a fresh read on the bound client for confirmation. The pending readers take the new answer, and other
+assistants' reads keep their own request. Build links from that same assistant binding, including links to its Admin page.
 
 ## Configuration editors share the resource's write order (#17762)
 
@@ -1299,6 +1360,7 @@ Nothing may float under a page's header assuming its height: the connection-stat
 - `useScrollMemory(ref, key)` (`lib/scroll-memory.ts`) remembers `scrollTop` per key and restores it only when the router saw Back / Forward land on the current address (`takeReturn`); a link or a tap starts at the top. Decide the target once per key: React's StrictMode runs the layout effect twice in development, and the second run would find the return already taken.
 - Checking it in a browser: an edit made while Vite is running can keep serving the old module (the "negative control" passed with the hook disabled). Restart Vite with `--force` and fetch the module to confirm before trusting a before/after comparison.
 - The key names the page the scroller shows, not everything in the address. Settings keyed it `settings/<tab>/<sub>`, and on Models `sub` is the purpose whose dialog is open: opening and closing the dialog each read as a fresh visit and put the page at the top, away from the row just saved (#4282). Include an item in the key only where it replaces the page (`itemIsPage`). A row opened from the page in view also passes no section to `pick`: naming one scrolls that section to the top of the page the row is already on. A link from another page still names it.
+- A remembered Settings page can need an assistant's Labs mode before its URL is valid (#18426). Keep the bare entry pending until validation completes, and give any explicit navigation priority. An entry replaced with a remembered phone detail uses the existing shared-link Back path. Test that separately from browser Back to the category list while Settings stays mounted.
 
 ## Keep background task drawers open across turn status changes (2026-11-06)
 
@@ -1452,6 +1514,12 @@ invalidation in that opener module; import resolution and child-request assembly
 from the lazy menu (#3223).
 Check the real production bundle against the fixed main baseline and retain the
 same owner, manager, host and workspace safety checks.
+
+The same boundary applies to keyboard shortcuts and node menus: the eager dispatcher and tree need only structural
+ids, chords and node shapes, while localized names and action builders belong to the lazy palette/settings/menu. The
+startup guard scans every locale-looking literal, not only `t(...)` calls, so merely renaming a label to a key in cold
+data saves nothing. Controlled menu variants should use the same lazy view with injected actions/dependencies rather
+than importing the action builder back into the opener; this also keeps default hub dependencies untouched in tests.
 
 ## Preserve workspace controls when adopting shared fold motion
 
@@ -1648,6 +1716,11 @@ include the option text in the label. Check the label in a real browser and atta
 The roster announces the projection per assistant. Wait for that credential's roster before selecting the catalog
 reader. A failed projection read stays with its assistant and can be retried. A connector referenced by a detail
 section is loaded for that owner even when the sidebar shows another assistant with an identically named connector.
+
+The roster advertises capabilities for connected assistants. A missing projection flag on an offline assistant
+requires checking that assistant again before choosing legacy reads. Authentication changes replace a projected
+connector read for the same assistant. Its existing waiters follow the replacement read, so a pre-sign-in
+response cannot set the connection status after the refresh.
 
 ## A cached first screen is not evidence of an outcome (#16286)
 

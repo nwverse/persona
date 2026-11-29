@@ -8,7 +8,11 @@ struct AgentConsoleSessionRow: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: Theme.Space.m) {
-            AgentMark(session)
+            CodingAgentAvatar(
+                session: session,
+                side: Theme.Size.wellXS,
+                ringColor: StyleSpec.current.usesGlass ? Theme.groupedCard : Theme.card
+            )
             words
             Spacer(minLength: 0)
             AgentTimeText(time: time, fallback: session.updatedAt, font: Theme.Font.label)

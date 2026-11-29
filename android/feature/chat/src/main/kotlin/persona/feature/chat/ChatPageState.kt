@@ -40,7 +40,10 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import persona.core.domain.ChatTaps
 import persona.core.domain.chatBubbles
 import persona.core.domain.shownUndelivered
+import persona.core.contracts.generated.AgentPhase
 import persona.core.domain.lines.ChatLine
+import persona.core.domain.lines.EmptyResponseGuards
+import persona.core.domain.lines.emptyResponseGuards
 import persona.core.domain.models.AgentModelPanel
 import persona.core.domain.lines.isLiveStatus
 import persona.core.domain.lines.placeFailed
@@ -593,7 +596,7 @@ internal fun rememberChatPageAwait(snapshot: persona.core.contracts.api.ChatSnap
         delay(left + 10)
         awaitNow = java.time.Instant.now()
     }
-    val live = isLiveStatus(session?.status) || awaiting
+    val live = isLiveStatus(session?.status) || session?.agentState == AgentState.Working || session?.view?.phase == AgentPhase.Working || awaiting
     return ChatPageAwait(timelineVersionState, projectionVersionState, timeline, awaiting, awaitingStatus, live)
 }
 
@@ -665,9 +668,10 @@ internal fun rememberChatPageSession(key: SessionKey, chrome: ChatChromeBindings
         }
     }
     val refreshLatest by rememberUpdatedState(refreshDetail)
+    val observeComplete = trackSwitch || (!readOnly && renderStyle == ChatRenderStyle.Assistant && exact)
     val listed = remember(listedSessions, key) { listedSessions.firstOrNull { it.key == key && it.waiting == null } }
     LaunchedEffect(details, trackSwitch, exact, listed) {
-        if (trackSwitch && !exact && listed != null) details.pushed(listed)
+        if (trackSwitch && !exact && listed != null) details.pushed(listed, trackSwitch = true)
     }
     LaunchedEffect(details, row?.key, row?.waiting != null, row?.rev, exact, trackSwitch, keptReceipts) {
         try { refreshLatest() }
@@ -675,18 +679,18 @@ internal fun rememberChatPageSession(key: SessionKey, chrome: ChatChromeBindings
         catch (_: Exception) { /* Until a complete read arrives, keep what the chat last saw. */ }
     }
     val connection = chrome.connection
-    LaunchedEffect(details, connection, key, trackSwitch, exact) {
-        if (!trackSwitch || connection == null) return@LaunchedEffect
+    LaunchedEffect(details, connection, key, observeComplete, trackSwitch, exact) {
+        if (!observeComplete || connection == null) return@LaunchedEffect
         coroutineScope {
             val reads = Channel<Unit>(Channel.CONFLATED)
             launch {
                 connection.events.collect { event ->
                     when (event) {
                         is SessionsListEvent -> if (exact) reads.trySend(Unit)
-                        is SessionRowEvent -> details.pushed(event.session)
+                        is SessionRowEvent -> details.pushed(event.session, trackSwitch = trackSwitch)
                         is SessionsEvent -> event.sessions.firstOrNull { it.sessionId == key.sessionId &&
                             event.machineId == key.machineId }
-                            ?.let { details.pushed(it.copy(machineId = key.machineId)) }
+                            ?.let { details.pushed(it.copy(machineId = key.machineId), trackSwitch = trackSwitch) }
                         else -> Unit
                     }
                 }
@@ -858,12 +862,22 @@ internal class ChatPageSources(
 @Composable
 internal fun rememberChatPageFolds(key: SessionKey, onTerminal: ((SessionKey) -> Unit)?, renderStyle: ChatRenderStyle,
     readOnly: Boolean, canTerminal: Boolean, pairingLoader: coil3.ImageLoader?, loader: coil3.ImageLoader,
-    onResumeInTerminal: ((SessionKey) -> Unit)?): ChatPageFolds {
+    onResumeInTerminal: ((SessionKey) -> Unit)?, history: String? = null): ChatPageFolds {
     val markdownReadyForState = remember { mutableStateOf<List<Item>?>(null) }
     val markdownSplit = remember { MarkdownPrewarm() }
     DisposableEffect(loader, pairingLoader) { onDispose { if (pairingLoader == null) loader.shutdown() } }
     val foldingState = remember { mutableStateOf(emptySet<String>()) }
     val foldErrorsState = remember { mutableStateOf(emptyMap<String, String>()) }
+    val currentHistory = rememberUpdatedState(history)
+    val lastHistory = remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(history) {
+        val prev = lastHistory.value
+        if (prev != null && history != null && prev != history) {
+            foldingState.value = emptySet()
+            foldErrorsState.value = emptyMap()
+        }
+        if (history != null) lastHistory.value = history
+    }
     val terminal: (() -> Unit)? = if (readOnly || !canTerminal) null else onTerminal?.let { action -> { action(key) } }
     // A session without a terminal (a Codex thread, an agent runtime's) has nothing to open or explain (#4339 C7).
     val hasTerminal = ChatTerminalPlaces.has(readOnly, canTerminal, renderStyle)
@@ -871,7 +885,7 @@ internal fun rememberChatPageFolds(key: SessionKey, onTerminal: ((SessionKey) ->
     val resumeInTerminal: (() -> Unit)? = onResumeInTerminal?.let { action -> { action(key) } }
     val lifecycleState = LocalLifecycleOwner.current.lifecycle.currentStateAsState()
     return ChatPageFolds(markdownReadyForState, markdownSplit, foldingState, foldErrorsState, terminal, hasTerminal,
-        agentTerminal, resumeInTerminal, lifecycleState)
+        agentTerminal, resumeInTerminal, lifecycleState, currentHistory)
 }
 
 /** What [rememberChatPageFolds] hands back to ChatPage: plain values, and the state objects ChatPage reads and writes. */
@@ -885,6 +899,7 @@ internal class ChatPageFolds(
     val agentTerminal: (() -> Unit)?,
     val resumeInTerminal: (() -> Unit)?,
     val lifecycle: State<Lifecycle.State>,
+    val history: State<String?>,
 )
 
 /** ChatPage's list keys: the header's request ids, the completion feedback, the unread entry and the keys (moved as is). */
@@ -1028,18 +1043,18 @@ internal class ChatPageForkRewind(val onFork: ((String) -> Unit)?, val rewindMen
 /** The model-route fixes a turn error offers: open the picker or the setup, or drop the kept pick (moved as is, #17578). */
 @Composable
 internal fun rememberChatPageModelActions(chrome: ChatChromeBindings, session: Session?, switches: Boolean,
-    glass: Boolean, readOnly: Boolean, canSend: Boolean, turnFix: TurnErrorFix?, flags: ChatPageFlags,
+    glass: Boolean, assistantChat: Boolean, readOnly: Boolean, canSend: Boolean, turnFix: TurnErrorFix?, flags: ChatPageFlags,
     notice: MutableState<String?>, res: android.content.res.Resources, scope: kotlinx.coroutines.CoroutineScope,
     sessions: SessionsRepository): ChatPageModelActions {
     val fixModel = chrome.onFixModel?.let { open -> { action: persona.core.designsystem.ReadinessActionId -> open(action, session?.launcher, session?.manager) } }
     val ownModelPicker = switches && chrome.assistantManagement != null &&
-        (glass || (!readOnly && (canSend || turnFix == TurnErrorFix.ModelRoute)))
+        (glass || (assistantChat && !readOnly && (canSend || turnFix == TurnErrorFix.ModelRoute)))
     val clearModelAction: (() -> Unit)? = session?.takeIf {
         it.modelPick != null && persona.core.domain.models.PersonaModelPanel.MODEL_PICK in persona.core.designsystem.LocalHubFeatures.current &&
             chrome.assistantManagement != null
     }?.let { current ->
         {
-            if (glass && ownModelPicker) flags.clearModelPick.value = true
+            if (ownModelPicker) flags.clearModelPick.value = true
             else scope.launch {
                 try {
                     chrome.assistantManagement?.clearModelPick(current.key)
@@ -1072,19 +1087,39 @@ internal class ChatPageModelActions(
  * that runs now and its open work lines (moved as is, #17578). [projectedFrom] records which items the lines were last
  * built from: until the first build finishes, the page is still loading, not empty. */
 @Composable
-internal fun rememberChatPageProjection(items: List<Item>, live: Boolean, openWork: Set<String>, timeline: ChatTimeline,
-    projectionVersion: Int, projectedFrom: MutableState<List<Item>?>): ChatPageProjection {
+internal fun rememberChatPageProjection(
+    snapshot: persona.core.contracts.api.ChatSnapshot,
+    session: Session?,
+    key: SessionKey,
+    requests: List<Interaction>,
+    live: Boolean,
+    openWork: Set<String>,
+    timeline: ChatTimeline,
+    projectionVersion: Int,
+    projectedFrom: MutableState<List<Item>?>,
+): ChatPageProjection {
+    val items = snapshot.items
+    val emptyGuards = emptyResponseGuards(
+        session = session,
+        sessionKey = key,
+        pendingInteractions = requests,
+        verified = snapshot.verified,
+        loading = snapshot.loading,
+        hasError = snapshot.error != null,
+        streaming = snapshot.streamingItemIds.isNotEmpty(),
+    )
+    val currentEmptyGuards = rememberUpdatedState(emptyGuards)
     val projection by produceState(persona.core.domain.lines.ChatSnapshot(emptyList(), emptyList(), persona.core.domain.lines.TaskIndex()),
-        items, live, openWork, projectionVersion) {
+        items, live, openWork, emptyGuards, projectionVersion) {
         value = withContext(Dispatchers.Default) {
-            timeline.lines(items, live, openWork.toSet())
+            timeline.lines(items, live, openWork.toSet(), emptyGuards)
         }
         projectedFrom.value = items
     }
     // Where the header counts "Working 22 min" from: the start of the turn that runs now (iOS `Turn.startedAt`).
     val runningSince = remember(projection) { projection.liveTurnId?.let { id -> projection.turns.firstOrNull { it.id == id }?.start } }
     val liveWorkLines = remember(projection) { liveWorkIds(projection.lines) }
-    return ChatPageProjection(projection, runningSince, liveWorkLines)
+    return ChatPageProjection(projection, runningSince, liveWorkLines, emptyGuards, currentEmptyGuards)
 }
 
 /** What [rememberChatPageProjection] hands back to ChatPage. */
@@ -1092,6 +1127,8 @@ internal class ChatPageProjection(
     val projection: persona.core.domain.lines.ChatSnapshot,
     val runningSince: java.time.Instant?,
     val liveWorkLines: Set<String>,
+    val emptyGuards: EmptyResponseGuards,
+    val currentEmptyGuards: State<EmptyResponseGuards>,
 )
 
 /** This conversation's feed, task plans and task cards from the tasks store, empty without one (moved as is, #17578). */

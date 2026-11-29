@@ -10,11 +10,11 @@ import { Icon } from "../../ui/icons";
 export function APIErrorDetails({ info, count, at, exhausted }: { info: APIErrorInfo; count: number; at?: string; exhausted?: RecoveryExhaustedView | null }) {
   return (
     <div className="flex flex-col gap-1.5">
-      {info.requestId && <Field label={t("chat-lines.request_id")} value={info.requestId} />}
+      {info.requestId && <Field label={t("chat-api-error-details.request_id")} value={info.requestId} />}
       {info.session && <Field label="Session" value={info.session} />}
-      {at && <Field label={t("chat-lines.time")} value={clock(at)} copy={false} />}
-      {info.status !== undefined && <Field label={t("chat-lines.status")} value={String(info.status)} copy={false} />}
-      {count > 1 && <Field label={t("chat-lines.repeated")} value={t("chat-lines.api_repeated", { count })} copy={false} mono={false} />}
+      {at && <Field label={t("chat-api-error-details.time")} value={clock(at)} copy={false} />}
+      {info.status !== undefined && <Field label={t("chat-api-error-details.status")} value={String(info.status)} copy={false} />}
+      {count > 1 && <Field label={t("chat-api-error-details.repeated")} value={t("chat-api-error-details.api_repeated", { count })} copy={false} mono={false} />}
       {exhausted?.tried && (
         <div className="min-w-0 text-label leading-5 [overflow-wrap:anywhere] text-ink-2" data-testid="recovery-exhausted-tried">
           {t("chat-modelfallback.exhausted_tried", { models: exhausted.tried })}
@@ -23,7 +23,7 @@ export function APIErrorDetails({ info, count, at, exhausted }: { info: APIError
       <ErrorDetailsText text={info.raw} />
       <button type="button" onClick={() => copyText(info.raw)} className="touch-hit flex w-fit items-center gap-1 text-label font-medium whitespace-nowrap text-accent-ink hover:underline">
         <Icon name="copy" size={12} />
-        {t("chat-lines.copy_raw")}
+        {t("chat-api-error-details.copy_raw")}
       </button>
     </div>
   );
@@ -35,7 +35,7 @@ function Field({ label, value, copy = true, mono = true }: { label: string; valu
       <span className="w-20 shrink-0 truncate text-ink-3">{label}</span>
       <span className={cx("min-w-0 truncate text-ink-2", mono && "font-mono")}>{value}</span>
       {copy && (
-        <button type="button" onClick={() => copyText(value)} aria-label={t("chat-lines.copy_field", { label })} className="flex size-5 shrink-0 items-center justify-center rounded-[5px] text-ink-3 hover:bg-hover-2 hover:text-ink">
+        <button type="button" onClick={() => copyText(value)} aria-label={t("chat-api-error-details.copy_field", { label })} className="flex size-5 shrink-0 items-center justify-center rounded-[5px] text-ink-3 hover:bg-hover-2 hover:text-ink">
           <Icon name="copy" size={11} />
         </button>
       )}

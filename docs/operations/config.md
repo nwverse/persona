@@ -307,6 +307,12 @@ The sections that are a manager's (whose assistant it is, `ai`, `agents`, `inbox
 - `machines[].botmux` (optional): false means this computer's node neither lists botmux sessions nor runs botmux (no `botmux observe`, `botmux dashboard current`);
   omitted means the old behavior, listing sessions if botmux is installed (`docs/integrations/engines.md` ("botmux")). The node must also be this version; manual hub.json edits require a hub restart and take effect on reconnect.
   It is now only a default: "Also Show botmux Sessions" in machine details (the web in the page header, iOS under "Engine") is stored per machine in settings (`botmux/<machine id>`) and wins once set (#2575).
+- `machines[].persona_started_sessions_only` sets a computer's file default until you use **Only show Persona
+  sessions** under **Machines → [computer] → Management** on the web. It defaults to off. The first switch change
+  saves one choice for every computer on this hub and overrides the file defaults. Turning it on limits Agents and
+  node-backed History to sessions Persona can identify as its own starts and branches. Resuming an external session
+  keeps its original attribution. The switch applies to connected, updated nodes and to other nodes on reconnect
+  once they support the setting. Turn it off from any computer's page to show discovered sessions again.
 - `machines[].herdr_autostart` (optional): false means this computer's node does not start herdr's server itself when herdr is not running; omitted means on
   (`docs/integrations/engines.md` ("When herdr is not running")). **Only a default**: once the user chooses per machine under **Settings › Machines › Engine**, that choice wins
   (stored in the hub's settings, `herdr_autostart/<machine id>`); later edits here do not affect machines already configured.
@@ -567,8 +573,9 @@ A manager's own sections of the configuration are in its `manager.json`, not in 
   you can switch to another computer's gh login, or use device-code login (the built-in GitHub CLI Client ID, no OAuth App registration needed; the authorization page shows "GitHub CLI", see `docs/extensions/connectors.md` ("II · 7"));
   once chosen in the App, that wins (stored in hub settings). The connector needs `repo` scope: gh's default login has it; otherwise the page suggests `gh auth refresh -s repo`.
   `github.proxy` (optional): HTTP proxy for all requests to GitHub (device-code creation and polling at `github.com`, API at `api.github.com`, plus CI logs),
-  `http://[user:password@]host:port`, same format as `google.proxy`; omitted means direct (does not read process `HTTPS_PROXY`). Some networks reach only `api.github.com`, not `github.com`,
-  so device-code login cannot obtain a code and needs this proxy. An invalid value does not fall back to direct: every GitHub request fails, and the settings page states that `github.proxy` in manager.json is invalid. Actual addresses belong only in manager.json.
+  `http://[user:password@]host:port`, same format as `google.proxy`; omitted follows the manager process's proxy environment (`HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY`, upper case before lower case, with the rules Go's `http.ProxyFromEnvironment` applies), which is direct when it names no proxy; a value there that Go cannot read as a proxy is ignored, as for the rest of the process.
+  On a hub whose environment sets a proxy, `NO_PROXY=github.com,githubusercontent.com` (a name covers its subdomains, so `api.github.com` too; a GitHub Enterprise host goes there as well) keeps the connector direct; it applies to the whole manager process. Some networks reach only `api.github.com`, not `github.com`,
+  so device-code login cannot obtain a code and needs this proxy. An invalid value falls back neither to the environment nor to direct: every GitHub request fails, and the settings page states that `github.proxy` in manager.json is invalid. Actual addresses belong only in manager.json.
   When `extension_market.proxy` is not set, the extension market also uses it to read GitHub markets and download extension packages (`github.com`, `*.github.com`, `*.githubusercontent.com`; when both are unset, uses process `HTTPS_PROXY`, #3277).
   Repository binding checks of public GitHub repositories use `github.proxy` too; when unset they use the manager process's `HTTPS_PROXY` and `NO_PROXY`.
   GitLab and self-hosted repository checks use the process's proxy environment. Checks validate destination DNS locally and tunnel to a pinned IP, preserving TLS hostname checks;

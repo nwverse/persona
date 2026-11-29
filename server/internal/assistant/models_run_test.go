@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -24,6 +25,7 @@ type runDevs struct {
 	viaDevs
 	saw   []proto.ModelRunParams
 	usage ai.Usage
+	text  string // the run's answer, "": "answer to <prompt>"
 }
 
 func (d *runDevs) CallNode(ctx context.Context, id, method string, params json.RawMessage) (json.RawMessage, error) {
@@ -38,7 +40,7 @@ func (d *runDevs) CallNode(ctx context.Context, id, method string, params json.R
 	if d.err != nil {
 		return nil, d.err
 	}
-	return json.Marshal(proto.ModelRunAnswer{Text: "answer to " + p.Prompt, Model: "m-run", Usage: d.usage})
+	return json.Marshal(proto.ModelRunAnswer{Text: cmp.Or(d.text, "answer to "+p.Prompt), Model: "m-run", Usage: d.usage})
 }
 
 type modelRunErrHub struct {

@@ -3,7 +3,7 @@ import { t } from "../../i18n";
 import { errorText } from "../../lib/api";
 import { Button, Dialog, Loading, toast } from "../../ui/atoms";
 import { RowFailed } from "../../views/settings/SettingsParts";
-import { readExternalPolicy, saveExternalPolicy, type ExternalRef } from "./api";
+import { readExternalPolicy, saveExternalPolicy, type ExternalPolicy, type ExternalRef } from "./api";
 import { CHANNEL_BASELINE, channelInput, emptyPolicyDraft, policyDraft, policyInput, refKey, type PolicyDraft } from "./draft";
 import { ExternalField, externalFieldClass, PolicyFields } from "./PolicyFields";
 import { ChannelRefFields, externalRefLabel } from "./ReferenceFields";
@@ -15,12 +15,13 @@ export interface ChannelChoice {
   label: string;
 }
 
-export function ChannelDefaultsDialog({ manager, provider: fixedProvider, channel: fixedChannel, channels, onClose }: {
+export function ChannelDefaultsDialog({ manager, provider: fixedProvider, channel: fixedChannel, channels, onClose, onSaved }: {
   manager: string;
   provider?: string;
   channel?: string;
   channels: readonly ChannelChoice[];
   onClose: () => void;
+  onSaved?: (savedRef: ExternalRef, savedPolicy: ExternalPolicy) => void;
 }) {
   const first = channels[0]?.ref;
   const [provider, setProvider] = useState(fixedProvider ?? first?.provider ?? "");
@@ -44,6 +45,7 @@ export function ChannelDefaultsDialog({ manager, provider: fixedProvider, channe
     const keptRef = saved.data.external_ref;
     void write(() => saveExternalPolicy(manager, keptRef, policy), () => {
       toast(t("external-sources.defaults_saved"), "ok");
+      onSaved?.(keptRef, policy);
       onClose();
     });
   };

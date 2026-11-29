@@ -8,6 +8,7 @@ import { chooseManager, MANAGER_HEADER, resetManagerChoice } from "../../lib/man
 import { resetRoster, setRoster, type ManagerList } from "../../lib/managers";
 import { bindScopedAssistant, ownedAssistant } from "../../lib/scoped-assistant-api";
 import type { ExtensionTrust } from "../../lib/tracks";
+import { categoryLabel } from "../spaces/labels";
 import { ExtensionInfoAccess } from "./ExtensionInfoAccess";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -87,9 +88,48 @@ it("targets the named owner while the sidebar shows another assistant and the de
 it("uses headerless reads and writes on a hub from before the roster", async () => {
   resetRoster();
   servedRoster = null;
+  const accept = write;
+  write = vi.fn(accept);
   await draw("assistant");
   await act(async () => ownerSwitch()!.click());
   expect(calls).toEqual([{ method: "GET", manager: null }, { method: "PUT", manager: null }, { method: "GET", manager: null }]);
+  expect(write).toHaveBeenCalledWith("assistant", { trust: "owner", categories: [] });
+});
+
+it("uses the default revision when granting access to an unlisted extension", async () => {
+  read = () => Response.json({ items: [], default_revision: "initial" });
+  write = vi.fn(write);
+  await draw("work");
+  await act(async () => ownerSwitch()!.click());
+  expect(write).toHaveBeenCalledWith("work", { trust: "owner", categories: [], expected_revision: "initial" });
+});
+
+it("shows the canonical grants after a 409 and only writes again after a user choice", async () => {
+  const current = { ...grant("third_party"), revision: "two" };
+  read = () => Response.json({ items: [{ ...grant("third_party", ["finance"]), revision: "one" }] });
+  write = vi.fn()
+    .mockReturnValueOnce(Response.json({ code: "extension_trust_moved", current }, { status: 409 }))
+    .mockImplementationOnce(() => {
+      const saved = { ...grant("third_party", ["health"]), revision: "three" };
+      read = () => Response.json({ items: [saved] });
+      return Response.json(saved);
+    });
+  const control = (name: "finance" | "health") => [...host.querySelectorAll<HTMLButtonElement>("[role=switch]")]
+    .find((button) => button.getAttribute("aria-label") === t("settings-extensioninfoaccess.category", { name: categoryLabel(name) }))!;
+
+  await draw("work");
+  expect(control("finance").getAttribute("aria-checked")).toBe("true");
+  await act(async () => control("health").click());
+  expect(write).toHaveBeenCalledExactlyOnceWith("work", { trust: "third_party", categories: ["finance", "health"], expected_revision: "one" });
+  expect(host.querySelector("[role=alert]")?.textContent).toBe(t("settings-extensioninfoaccess.conflict_review"));
+  expect(control("finance").getAttribute("aria-checked")).toBe("false");
+  expect(control("health").getAttribute("aria-checked")).toBe("false");
+
+  await act(async () => control("health").click());
+  expect(write).toHaveBeenLastCalledWith("work", { trust: "third_party", categories: ["health"], expected_revision: "two" });
+  expect(control("finance").getAttribute("aria-checked")).toBe("false");
+  expect(control("health").getAttribute("aria-checked")).toBe("true");
+  expect(host.querySelector("[role=alert]")).toBeNull();
 });
 
 it("offers the third-party default only after the target confirms an empty list", async () => {
@@ -110,6 +150,7 @@ it.each([
   ["a load error", () => Response.json({ error: "Couldn't read grants" }, { status: 500 }), "load_failed"],
   ["a refused read", () => Response.json({}, { status: 403 }), "unconfirmed"],
   ["a missing list", () => Response.json({}), "unconfirmed"],
+  ["a missing revision on a versioned grant", () => Response.json({ items: [ownerGrant], default_revision: "initial" }), "unconfirmed"],
   ["an unknown trust value", () => Response.json({ items: [{ extension, trust: "unknown", categories: [] }] }), "unconfirmed"],
 ] as const)("keeps switches out after %s and retries the same owner", async (_, response, message) => {
   grants.work = ownerGrant;

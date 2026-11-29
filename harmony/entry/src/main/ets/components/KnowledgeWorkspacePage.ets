@@ -1312,7 +1312,7 @@ export struct KnowledgeWorkspacePage {
       .accessibilityDescription(tr(this.recordingTools ? 'control_expanded' : 'control_collapsed')).onClick(() => this.recordingTools=!this.recordingTools).id('knowledge.recording.tools')
   }
   @Builder recordingToolContents() {
-    this.recordingSection(UIUtils.makeBinding(():Record<string,Object> => this.workspace.detail))
+    if (!this.phoneRecordingDetail) this.recordingSection(UIUtils.makeBinding(():Record<string,Object> => this.workspace.detail))
     this.relatedEntries(UIUtils.makeBinding(():Record<string,Object> => this.workspace.detail))
     if (this.importedMeeting()) Button(this.importedMeeting()!.title,{buttonStyle:ButtonStyleMode.TEXTUAL}).maxFontScale(Tokens.interfaceFontMaxScale).onClick(() => {
       const item=this.importedMeeting(); if (item) this.onOpenResource(item);
@@ -1408,6 +1408,11 @@ export struct KnowledgeWorkspacePage {
           this.recordingFootnote('recording_detail_folder_access')
         }
         if (this.workspace.error && !(this.facts.open && this.facts.conflict && this.workspace.error==='phone_facts_changed')) Text(tr(this.workspace.error)).fontSize(14).maxFontScale(Tokens.interfaceScaleFor(14)).fontColor(Colors.danger).width('100%')
+        if (this.phoneRecordingDetail) {
+          Column() {
+            this.recordingSection(UIUtils.makeBinding((): Record<string, Object> => this.workspace.detail))
+          }.width('100%').margin({ top: 17.3 })
+        }
         if (!this.phoneRecordingDetail) {
           this.recordingToolsButton()
           if (this.recordingTools) this.recordingToolContents()
@@ -1848,6 +1853,7 @@ export struct KnowledgeWorkspacePage {
     Column({ space: Tokens.gap }) {
       if (Object.keys(Wire.object(detail.value, 'minutes')).length) {
         Text(tr('knowledge_minutes')).fontSize(Tokens.body).maxFontScale(Tokens.interfaceScaleFor(Tokens.body)).fontWeight(FontWeight.Medium)
+          .id('knowledge.recording.minutes')
         if (Wire.text(Wire.object(detail.value, 'minutes'), 'markdown')) MarkdownText({ text: Wire.text(Wire.object(detail.value, 'minutes'), 'markdown'), onLink: (url: string) => this.openSafeLink(url) })
         this.minutesDebatesSection(detail.value)
         ForEach(Wire.rows(Wire.object(detail.value, 'minutes'), 'actions'), (action: Record<string, Object>) => {

@@ -474,7 +474,10 @@ func (s *Service) replaceCI(before, after db.SessionWork) bool {
 // with the same client message id through the hub’s once-only guard.
 func (s *Service) prepareCI(ctx context.Context, e db.SessionWork, text string) bool {
 	key := [2]string{e.MachineID, e.SessionID}
-	unlock := s.lockWorkWrite(key)
+	unlock, err := s.lockWorkWrite(ctx, key)
+	if err != nil {
+		return false
+	}
 	defer unlock()
 	s.work.mu.Lock()
 	current := s.work.entries[key]

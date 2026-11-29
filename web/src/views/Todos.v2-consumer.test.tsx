@@ -247,7 +247,7 @@ describe("TodosView todos_v2 thin-consumer wiring (#16433)", () => {
     // Merge-train badge appears on pr_task row.
     const rowBadge = host.querySelector('[data-todo="pr_task"] [data-testid="todo-mergetrain-badge"]');
     expect(rowBadge?.textContent).toContain("#2");
-    expect(rowBadge?.textContent).toContain("Queued");
+    expect(rowBadge?.textContent).toBe(t("todos.slim_mergetrain_queued", { position: 2 }));
 
     // Switch to pr_task detail view.
     await act(async () => {

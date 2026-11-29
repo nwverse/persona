@@ -1,23 +1,22 @@
-import { memo, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { t } from "../../i18n";
 import { flipPin } from "../../lib/agent-actions";
 import {
   buildEvidenceSnippet,
-  DEFAULT_DIMENSION_FILTERS,
   SEARCH_SCOPES,
   sessionHasError,
   sessionModelId,
   sessionProjectName,
-  toggleFacetValue,
   type AgentDimensionFilters,
   type AgentFacetCounts,
   type EvalContext,
   type SearchPlan,
-  type SearchScope,
 } from "../../lib/agent-chatlist-filter";
 import { awaitsReply, justFinished, sessionSource, sourceName, type AgentMutes } from "../../lib/agent-groups";
+import { openOverlay } from "../../lib/back-close";
 import { activityOf, backgroundWaiting, sessionPreview, sessionTitle, stateOf, tabLabel } from "../../lib/format";
 import { rowCards } from "../../lib/supervisor-held";
+import { ownRow } from "../../lib/folded-rows";
 import { machineWithHub } from "../../lib/mesh";
 import { plainMarkdown } from "../../lib/plain-markdown";
 import { openPaletteWith } from "../../lib/palette";
@@ -25,27 +24,23 @@ import { href, type Route } from "../../lib/router";
 import { draftLine, rowLine } from "../../lib/row-line";
 import { useLeftDraft } from "../../lib/drafts";
 import { rememberSessionRow, useStore } from "../../lib/store";
+import { composing } from "../../lib/send-history";
 import type { Session } from "../../lib/types";
 import { ultracodeMarkShown } from "../../lib/ultracode";
-import { SessionMark } from "../../ui/AgentMark";
+import { CodingAgentAvatar } from "../../ui/CodingAgentAvatar";
 import { BackgroundStallHint } from "../../ui/BackgroundStallHint";
-import { cx, Menu, useMenu, type MenuItem } from "../../ui/atoms";
+import { cx, useMenu } from "../../ui/atoms";
 import { contextMenuProps } from "../../ui/context-menu";
 import { Icon } from "../../ui/icons";
-import { StatusMark } from "../../ui/StatusMark";
+import { NARROW_QUERY, useMedia } from "../../ui/overlay";
 import { UltraMark } from "../chat/Ultracode";
-import { CURRENT_ROW, type GoFn, type RegFn, type RowMenuFn } from "../SidebarParts";
+import { CURRENT_ROW, type GoFn, type RegFn, type RowMenuFn, useRowMenuSource } from "../SidebarParts";
 import { sidebarRowHover } from "../SidebarRowHover";
+import { lazyOverlay } from "../LazyOverlay";
+import { FACET_PAGES, resetOf } from "./agent-filter-shared";
 
-type FilterPage = "root" | "scope" | "harnesses" | "projects" | "models" | "machines";
-type FacetKey = Exclude<FilterPage, "root" | "scope">;
-
-const FACET_PAGES: { key: FacetKey; labelKey: string }[] = [
-  { key: "harnesses", labelKey: "lib-agent-filter.filter_harness" },
-  { key: "projects", labelKey: "lib-agent-filter.filter_project" },
-  { key: "models", labelKey: "lib-agent-filter.filter_model" },
-  { key: "machines", labelKey: "lib-agent-filter.filter_machine" },
-];
+const AgentFilterMenu = lazyOverlay(() => import("./AgentFilterMenu").then((m) => m.AgentFilterMenu));
+export const preloadAgentFilterMenu = AgentFilterMenu.preload;
 
 /** How many filters are on (the Filter button's count): the query ⌘K put on the list is one, Search as Code is a mode. */
 export function activeFilterCount(f: AgentDimensionFilters): number {
@@ -53,9 +48,6 @@ export function activeFilterCount(f: AgentDimensionFilters): number {
     (f.query.trim() ? 1 : 0) + f.harnesses.length + f.projects.length + f.models.length + f.machines.length + (f.pinnedOnly ? 1 : 0) + (f.scope !== "all" ? 1 : 0) + (f.since ? 1 : 0)
   );
 }
-
-/** Reset: every filter off, the query too; Search as Code is a mode, its plan bar has its own ×. */
-const resetOf = (f: AgentDimensionFilters): AgentDimensionFilters => ({ ...DEFAULT_DIMENSION_FILTERS, searchAsCode: f.searchAsCode, customPlanCode: f.customPlanCode });
 
 // The Agents list's Filter (#4397, #6589): an icon button on the Agents title row, beside fold all and ⋯, whose menu holds
 // the scope, Pinned, the four facets, the chat-list view and Search as Code. The list has no search field of its own: ⌘K
@@ -74,76 +66,66 @@ export function AgentFilterButton({
   onToggleChatList: () => void;
 }) {
   const filterMenu = useMenu();
-  const [page, setPage] = useState<FilterPage>("root");
-
-  const activeScope = SEARCH_SCOPES.find((s) => s.key === filters.scope) ?? SEARCH_SCOPES[0];
+  const narrow = useMedia(NARROW_QUERY);
   const count = activeFilterCount(filters);
 
-  const menuItems = (): MenuItem[] => {
-    const back: MenuItem = { key: "back", label: t("sidebar.back"), keepOpen: true, onSelect: () => setPage("root") };
-    if (page === "scope") {
-      return [
-        back,
-        ...SEARCH_SCOPES.map((sc, i) => ({
-          key: sc.key,
-          label: t(sc.labelKey),
-          divider: i === 0,
-          radio: true,
-          checked: filters.scope === sc.key,
-          keepOpen: true,
-          onSelect: () => onChange({ ...filters, scope: sc.key as SearchScope }),
-        })),
-      ];
-    }
-    if (page !== "root") {
-      const options = facets[page];
-      const selected = filters[page];
-      const allIds = options.map((o) => o.id);
-      const set = (next: string[]) => onChange({ ...filters, [page]: next });
-      return [
-        back,
-        { key: "__all__", label: t("lib-agent-filter.all"), divider: true, checked: selected.length === 0, keepOpen: true, onSelect: () => set([]) },
-        ...options.map((o) => ({
-          key: o.id,
-          label: o.label,
-          hint: String(o.count),
-          checked: selected.includes(o.id),
-          keepOpen: true,
-          onSelect: () => set(toggleFacetValue(selected, o.id, allIds)),
-        })),
-      ];
-    }
-    const facetRows = FACET_PAGES.filter((f) => facets[f.key].length > 1 || filters[f.key].length > 0).map(
-      (f, i): MenuItem => ({
-        key: f.key,
-        label: t(f.labelKey),
-        hint: filters[f.key].length > 0 ? String(filters[f.key].length) : t("lib-agent-filter.all"),
-        divider: i === 0,
-        submenu: true,
-        onSelect: () => setPage(f.key),
-      }),
-    );
-    return [
-      { key: "scope", label: t("lib-agent-filter.search_in"), hint: t(activeScope.labelKey), submenu: true, onSelect: () => setPage("scope") },
-      {
-        key: "pinned",
-        label: t("lib-agent-filter.filter_pinned"),
-        hint: facets.pinned > 0 ? String(facets.pinned) : undefined,
-        checked: filters.pinnedOnly,
-        keepOpen: true,
-        onSelect: () => onChange({ ...filters, pinnedOnly: !filters.pinnedOnly }),
-      },
-      ...facetRows,
-      { key: "chat-list", label: t("lib-agent-filter.chat_list_view"), divider: true, checked: chatList, onSelect: onToggleChatList },
-      {
-        key: "search-as-code",
-        label: t("lib-agent-filter.search_as_code"),
-        checked: filters.searchAsCode,
-        onSelect: () => onChange({ ...filters, searchAsCode: !filters.searchAsCode, customPlanCode: undefined }),
-      },
-      ...(count > 0 ? [{ key: "reset", label: t("lib-agent-filter.reset_filters"), divider: true, onSelect: () => onChange(resetOf(filters)) }] : []),
-    ];
+  const dismissCleanup = useRef<(() => void) | null>(null);
+  const backClose = useRef<(() => void) | undefined>(undefined);
+  const close = () => {
+    dismissCleanup.current?.();
+    dismissCleanup.current = null;
+    filterMenu.close();
   };
+  const armDismissal = (anchor: HTMLElement) => {
+    dismissCleanup.current?.();
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const handBack = () => {
+      const active = document.activeElement as HTMLElement | null;
+      if (active && active !== document.body && !active.closest('[role="menu"]')) return;
+      for (const el of [opener, anchor]) {
+        if (!el?.isConnected) continue;
+        el.focus({ preventScroll: true });
+        if (document.activeElement === el) return;
+      }
+    };
+    const onDown = (e: PointerEvent) => {
+      const target = e.target;
+      if (target instanceof Element && target.closest('[role="menu"]')) return;
+      if (target instanceof Node && anchor.contains(target)) return;
+      close();
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (composing(e) || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.key === "Tab") {
+        handBack();
+        close();
+        return;
+      }
+      if (e.key !== "Escape" || composing(e)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      handBack();
+      close();
+    };
+    document.addEventListener("pointerdown", onDown, true);
+    window.addEventListener("keydown", onKey, true);
+    backClose.current = narrow ? openOverlay(close) : undefined;
+    dismissCleanup.current = () => {
+      document.removeEventListener("pointerdown", onDown, true);
+      window.removeEventListener("keydown", onKey, true);
+      backClose.current?.();
+      backClose.current = undefined;
+    };
+  };
+  useEffect(() => {
+    if (!filterMenu.anchor) return;
+    if (narrow && !AgentFilterMenu.ready() && !backClose.current) backClose.current = openOverlay(close);
+    else if (!narrow) {
+      backClose.current?.();
+      backClose.current = undefined;
+    }
+  }, [narrow, filterMenu.anchor]);
+  useEffect(() => () => dismissCleanup.current?.(), []);
 
   const filterLabel = count > 0 ? `${t("lib-agent-filter.filter")} (${count})` : t("lib-agent-filter.filter");
   // the title row's other icon buttons' size and colors (⋯, fold all), and their 44 px box on a touch screen (they sit
@@ -154,8 +136,11 @@ export function AgentFilterButton({
       <button
         type="button"
         onClick={(e) => {
-          setPage("root");
-          filterMenu.open(e);
+          if (filterMenu.anchor) close();
+          else {
+            armDismissal(e.currentTarget);
+            filterMenu.open(e);
+          }
         }}
         aria-haspopup="menu"
         aria-expanded={Boolean(filterMenu.anchor)}
@@ -172,7 +157,20 @@ export function AgentFilterButton({
         {count > 0 && <span className="tabular-nums leading-none">{count}</span>}
       </button>
       {filterMenu.anchor && (
-        <Menu anchor={filterMenu.anchor} onClose={filterMenu.close} align="right" width={220} header={t("lib-agent-filter.filter")} items={menuItems()} />
+        <AgentFilterMenu
+          anchor={filterMenu.anchor}
+          filters={filters}
+          onChange={onChange}
+          facets={facets}
+          count={count}
+          chatList={chatList}
+          onToggleChatList={onToggleChatList}
+          beforeBackClose={() => {
+            backClose.current?.();
+            backClose.current = undefined;
+          }}
+          onClose={close}
+        />
       )}
     </>
   );
@@ -371,6 +369,7 @@ export const AgentChatListRow = memo(function AgentChatListRow({
   const modelLabel = sessionModelId(s);
   const source = sessionSource(s);
   const regRow = useMemo(() => reg(k), [reg, k]);
+  const readSource = useRowMenuSource(ownRow(s));
 
   return (
     <div
@@ -389,7 +388,7 @@ export const AgentChatListRow = memo(function AgentChatListRow({
           rememberSessionRow(s);
           go(to)(e);
         }}
-        {...(onMenu ? contextMenuProps((at, el) => onMenu(s, el, at)) : {})}
+        {...(onMenu ? contextMenuProps((at, el) => onMenu(s, el, at, readSource)) : {})}
         {...sidebarRowHover(() => ({ title, session: row, draft, tab: associatedTab }))}
         onMouseEnter={() => hover(k)}
         onFocus={() => hover(k)}
@@ -400,13 +399,15 @@ export const AgentChatListRow = memo(function AgentChatListRow({
           active ? CURRENT_ROW : "hover:bg-hover",
         )}
       >
-        {/* Left: Harness Avatar + corner live StatusMark badge */}
-        <span className="relative mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-full bg-inset shadow-hairline">
-          <SessionMark s={s} size={17} />
-          <span className="absolute -right-0.5 -bottom-0.5 flex size-3.5 items-center justify-center rounded-full bg-canvas ring-1 ring-canvas">
-            <StatusMark state={stateOf(row)} size="sm" awaiting={awaiting} finished={finished} waiting={backgroundWaiting(row)} />
-          </span>
-        </span>
+        {/* Left: Bare colored Agent mark + top-right live status + bottom-right cutout hosting engine badge */}
+        <CodingAgentAvatar
+          session={row}
+          size={28}
+          markSize={25}
+          ring="canvas"
+          status={{ state: stateOf(row), awaiting, finished, waiting: backgroundWaiting(row) }}
+          className="mt-0.5"
+        />
 
         {/* Center column: Title, evidence snippet or latest message, and metadata chips */}
         <span className="flex min-w-0 flex-1 flex-col gap-0.5">
@@ -528,7 +529,7 @@ export const AgentChatListRow = memo(function AgentChatListRow({
             onClick={(e) => {
               e.preventDefault();
               e.stopPropagation();
-              onMenu(s, e.currentTarget.parentElement ?? e.currentTarget);
+              onMenu(s, e.currentTarget.parentElement ?? e.currentTarget, undefined, readSource);
             }}
             className="flex size-6 items-center justify-center rounded-[6px] bg-hover text-ink-3 hover:bg-hover-2 hover:text-ink"
           >

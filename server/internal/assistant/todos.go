@@ -17,7 +17,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
-	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -170,8 +169,9 @@ type Todo struct {
 	Lineage []LineageStep `json:"lineage,omitempty"`
 	// Images are metadata and private media URLs only. The storeless service keeps their bytes separately; a database
 	// reload reconstructs the same metadata without reading those bytes in the to-do list.
-	Images    []TodoImage `json:"images,omitempty"`
-	imageData map[string][]byte
+	Images     []TodoImage `json:"images,omitempty"`
+	imageData  map[string][]byte
+	mergeTrain map[string]mergeTrainTiming
 }
 
 // todoStore is what the todos keep in the database (internal/db). A Store without it (the unit tests' memStore) keeps
@@ -539,7 +539,7 @@ func (s *Service) todosPushSoon() {
 		s.todosCountSoon() // and the counts view's to-dos follow, read by the manager if no app does (counts_view.go)
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		s.event(ctx, map[string]any{"type": "todos"})
+		s.broadcastEvent(ctx, assistantwire.ChangedEvent{Type: assistantwire.TodosChanged})
 		p.mu.Lock()
 		p.sending--
 		p.mu.Unlock()
@@ -638,9 +638,13 @@ func (s *Service) createTaskTodo(ctx context.Context, title, notes, origin, plan
 }
 
 func (s *Service) createTaskTodoAs(ctx context.Context, id, title, notes, origin, planID, project, inboxItem, audience, directionID string) (Todo, error) {
+	return s.insertTodo(ctx, s.newTaskTodoRow(ctx, id, title, notes, origin, planID, project, inboxItem, audience, directionID))
+}
+
+func (s *Service) newTaskTodoRow(ctx context.Context, id, title, notes, origin, planID, project, inboxItem, audience, directionID string) db.TodoRow {
 	now := time.Now().UTC()
-	return s.insertTodo(ctx, db.TodoRow{ID: id, Title: title, Notes: notes, CreatedAt: now, UpdatedAt: now,
-		Origin: origin, PlanID: planID, Quiet: s.quietTask(ctx, origin), Project: project, InboxItem: inboxItem, Audience: audience, DirectionID: strings.TrimSpace(directionID)})
+	return db.TodoRow{ID: id, Title: title, Notes: notes, CreatedAt: now, UpdatedAt: now,
+		Origin: origin, PlanID: planID, Quiet: s.quietTask(ctx, origin), Project: project, InboxItem: inboxItem, Audience: audience, DirectionID: strings.TrimSpace(directionID)}
 }
 
 // newTodo is createTodo, quiet or not as given (a launcher repair's has no conversation and is quiet,
@@ -1119,15 +1123,12 @@ func (s *Service) todoRoutes() {
 		writes := s.trevision.writes.Load()
 		ctx := r.Context()
 		isExtension := r.Header.Get(RoleHeader) == roleExtension
-		var cfg Settings
-		if !isExtension {
-			cfg, _ = s.settingsLastGood(ctx)
-		}
-		list, p, err := s.todosViewed(ctx, true)
+		snapshot, err := s.readTodoList(ctx, true)
 		if err != nil {
 			apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)
 			return
 		}
+		list, p, cfg := snapshot.rows, snapshot.projection, snapshot.settings
 		var counts assistantwire.TodoCounts
 		if !paged {
 			counts = p.counts()
@@ -1139,7 +1140,7 @@ func (s *Service) todoRoutes() {
 				return
 			}
 		}
-		var sharedBlockers []projection.SharedBlocker
+		var sharedBlockers []assistantwire.TodoSharedBlocker
 		var board *todoBoardProjection
 		if !isExtension {
 			sharedBlockers = p.sharedBlockers()
@@ -1149,7 +1150,7 @@ func (s *Service) todoRoutes() {
 				directions = s.todoDirectionLabels(ctx, cfg)
 			}
 			if prefs.V2 {
-				sharedBlockers = mergePersistedSharedBlockers(list, p, sharedBlockers)
+				populateTodoParentTitles(list)
 				s.populateTodoEffectiveDirections(list, directions)
 				if !paged {
 					// The board is the same complete projection as Counts. The closed_limit option bounds the rows a list
@@ -1158,7 +1159,7 @@ func (s *Service) todoRoutes() {
 				}
 			}
 			if !paged {
-				s.tagTodoRevision(ctx, w, writes, p, prefs, directions)
+				s.tagTodoRevision(w, writes, p, prefs, directions)
 			}
 		}
 		var closedNext string
@@ -1357,13 +1358,22 @@ func (s *Service) todoRoutes() {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
+		ext := r.Header.Get(RoleHeader) == roleExtension
 		pieces, err := pieceArgs(in.PartOf, in.After)
 		if err == nil && pieces.set() && cur.isConcern() {
 			err = errors.New("a concern is no piece of a request")
 		}
 		var links db.TodoEdit
 		if err == nil {
-			links, err = s.checkPieces(id, pieces)
+			if ext {
+				var handled bool
+				links, err, handled = s.checkPiecesForExtension(r.Context(), w, id, pieces)
+				if handled {
+					return
+				}
+			} else {
+				links, err = s.checkPieces(id, pieces)
+			}
 		}
 		if err != nil {
 			apierr.Write(w, http.StatusBadRequest, err)
@@ -1395,10 +1405,22 @@ func (s *Service) todoRoutes() {
 			} else if hold := (*taskCloseHoldError)(nil); errors.As(err, &hold) {
 				apierr.WriteCode(w, http.StatusConflict, "todo_close_active", i18n.Err("assistant-todos.close_not_confirmed"))
 			} else if pe := (*pieceError)(nil); errors.As(err, &pe) {
+				if ext {
+					_, sanitized, handled := s.checkPiecesForExtension(ctx, w, id, pieces)
+					if handled {
+						return
+					}
+					if sanitized != nil {
+						err = sanitized
+					}
+				}
 				apierr.Write(w, http.StatusBadRequest, err) // another write changed the request since it was checked
 			} else {
 				apierr.Write(w, http.StatusInternalServerError, err)
 			}
+			return
+		}
+		if ext && !s.extensionTodoAllowed(ctx, w, id, &resTodo, nil) {
 			return
 		}
 		apierr.WriteJSON(w, map[string]any{"todo": resTodo})

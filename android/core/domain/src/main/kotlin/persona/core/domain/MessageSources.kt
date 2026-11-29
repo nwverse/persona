@@ -18,6 +18,7 @@ fun sourceOf(item: Item): MessageSource? {
     val metadata = sourceMetadata(item.text.orEmpty())
     if (metadata.found) return metadata.source
     relaySource(item.text.orEmpty())?.let { return it }
+    parseExtensionEventAfterContext(item.text.orEmpty())?.let { return MessageSource("extension", title = it.extensionName) }
     return sourceFromInjected(injectedOf(item))
 }
 

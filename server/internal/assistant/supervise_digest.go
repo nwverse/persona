@@ -17,6 +17,13 @@ import (
 
 // ---- the supervision message ----
 
+// inboxReminderReader supplies the Inbox state supervision rechecks before delivering a reminder.
+type inboxReminderReader interface {
+	remindersEnabled(context.Context) bool
+	taskReceivesReminder(Todo, *prompts.SuperviseInbox) bool
+	eventUnhandled(context.Context, string) bool
+}
+
 // superviseTool marks a queued supervision message (relayMsg.Tool).
 const superviseTool = "supervise"
 
@@ -477,11 +484,7 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 			kept[i].OriginOnly = true // persist the route's lack of acceptance authority with the signal itself
 		}
 	}
-	willInterject := slices.ContainsFunc(kept, func(g superviseSignal) bool { return g.Kind == sigDecisionReply })
-	c, listed := s.session(ctx, here.MachineID, to)
-	directBlocked := !listed || c.Starting || s.relayReplacing(to) || s.relayHasUnresolvedSupervision(to) ||
-		!willInterject && (c.Status == proto.StatusWorking || s.relayWaits(to, relayMsg{Tool: superviseTool, Urgent: anyDecision(kept)}))
-	if directBlocked && slices.ContainsFunc(kept, supervisionSignalNeedsRevalidation) {
+	if slices.ContainsFunc(kept, supervisionSignalNeedsRevalidation) && s.digestDirectBlocked(ctx, here.MachineID, to, kept, now) {
 		var queueableEntries []prompts.SuperviseEntry
 		var queueable, reval []superviseSignal
 		for i, g := range kept {
@@ -519,7 +522,6 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 		s.agentDecisionRepliesTold(ctx, holds)
 		s.handoffResultsTold(ctx, holds)
 		s.todoReadyTold(ctx, holds)
-		s.prMergeWakeTold(ctx, holds)
 		s.parentCloseoutTold(ctx, holds)
 		s.topicFollowupsTold(ctx, holds)
 		s.turnsTold(ctx, holds) // said the same within the window: told
@@ -575,7 +577,6 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 		s.agentDecisionRepliesTold(ctx, kept)
 		s.handoffResultsTold(ctx, kept)
 		s.todoReadyTold(ctx, kept)
-		s.prMergeWakeTold(ctx, kept)
 		s.parentCloseoutTold(ctx, kept)
 		s.topicFollowupsTold(ctx, holds)
 		s.turnsTold(ctx, holds) // and how a turn ended: kept went, the rest of them was said the same within the window
@@ -611,11 +612,12 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 	}
 	render := func(list []prompts.SuperviseEntry) string { return s.renderQueuedDigest(ctx, to, list) }
 	queued := s.queuedDigestSignals(to)
-	msg := relayMsg{From: superviseTool, FromTitle: "督办", Tool: superviseTool, At: now.UTC()}
+	msg := digestRelayMsg(kept, now)
 	if len(queued) > 0 && !slices.ContainsFunc(kept, supervisionSignalNeedsRevalidation) {
 		// The last message may still wait in the queue: this one takes its place with both.
 		all := mergeSignals(queued, kept)
 		var allEntries []prompts.SuperviseEntry
+		replace := true
 		for i, g := range all {
 			if e, ok := s.digestEntry(ctx, g, web); ok {
 				if g.Kind == sigAsk {
@@ -624,11 +626,15 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 				key, _ := digestFingerprint(e, all[i])
 				ackKeys[[2]string{g.id(), g.Key}] = key
 				allEntries = append(allEntries, e)
+			} else if g.Kind == sigPRMerged || g.Kind == sigParentCloseout {
+				// A closeout receipt must match an entry rendered into the replacement text.
+				replace = false
+				break
 			}
 		}
 		msg.Text, msg.Urgent = render(allEntries), anyDecision(all)
 		msg.Signals = encodeDigestSignals(all)
-		if s.replaceQueuedSupervise(to, msg) {
+		if replace && s.replaceQueuedSupervise(to, msg) {
 			delivered = all
 			accepted = true
 			b.mu.Lock()
@@ -640,7 +646,6 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 	}
 	msg.Text, msg.Urgent = render(entries), anyDecision(kept)
 	msg.Signals = encodeDigestSignals(kept)
-	msg.Interject = slices.ContainsFunc(kept, func(g superviseSignal) bool { return g.Kind == sigDecisionReply })
 	if background {
 		s.logf("supervise: %d signal(s) to the background supervisor %s", len(entries), short(to))
 	} else if to != here.Main {
@@ -649,7 +654,7 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 		s.logf("supervise: %d signal(s) to the main conversation", len(entries))
 	}
 	c, ok := s.session(ctx, here.MachineID, to)
-	if !ok || c.Starting || s.relayReplacing(to) || s.relayHasUnresolvedSupervision(to) || !msg.Interject && (c.Status == proto.StatusWorking || s.relayWaits(to, msg)) {
+	if s.directRelayBlocked(c, ok, to, msg) {
 		if !s.queueDigest(to, msg, kept, now, prev) {
 			return false
 		}
@@ -701,6 +706,31 @@ func (b *superviseBook) setQueuedLocked(to string, list []superviseSignal) {
 		b.queued = map[string][]superviseSignal{}
 	}
 	b.queued[to] = list
+}
+
+// digestRelayMsg is the relay a digest of kept made at now goes out as, before its text and signals are filled in.
+// The revalidation partition and the send both decide on it, so they hold it to the same owner-presence window.
+func digestRelayMsg(kept []superviseSignal, now time.Time) relayMsg {
+	return relayMsg{
+		From: superviseTool, FromTitle: "督办", Tool: superviseTool, At: now.UTC(), Urgent: anyDecision(kept),
+		Interject: slices.ContainsFunc(kept, func(g superviseSignal) bool { return g.Kind == sigDecisionReply }),
+	}
+}
+
+// directRelayBlocked reports whether msg can't go into conversation to directly now and has to queue instead: c is
+// the node's session for to (listed: it has one).
+func (s *Service) directRelayBlocked(c proto.Session, listed bool, to string, msg relayMsg) bool {
+	return !listed || c.Starting || s.relayReplacing(to) || s.relayHasUnresolvedSupervision(to) ||
+		!msg.Interject && (c.Status == proto.StatusWorking || s.relayWaits(to, msg))
+}
+
+// digestDirectBlocked: a digest of kept for conversation to could not go in directly at now (directRelayBlocked, the
+// check the send makes), so the signals that need revalidation stay pending while the rest queue. It asks the node
+// for the session, so deliverDigest calls it only when such a signal rides along; otherwise the direct send looks
+// the session up itself.
+func (s *Service) digestDirectBlocked(ctx context.Context, machine, to string, kept []superviseSignal, now time.Time) bool {
+	c, listed := s.session(ctx, machine, to)
+	return s.directRelayBlocked(c, listed, to, digestRelayMsg(kept, now))
 }
 
 // supervisionSignalNeedsRevalidation reports whether an untried signal must stay in pending for delivery-time
@@ -905,11 +935,11 @@ func (s *Service) todoReadyDigestEntry(ctx context.Context, g superviseSignal, w
 	if !ok || t.DoneAt != nil {
 		return prompts.SuperviseEntry{}, false, false
 	}
-	prereqs, ready, err := s.checkTodoAfterReady(ctx, t)
+	prereqs, key, err := s.checkTodoAfterReadyRound(ctx, t)
 	if err != nil {
 		return prompts.SuperviseEntry{}, false, true
 	}
-	if !ready || todoReadyKey(t) != g.Key {
+	if key == "" || key != g.Key {
 		return prompts.SuperviseEntry{}, false, false
 	}
 	var doneWhen []string
@@ -923,6 +953,7 @@ func (s *Service) todoReadyDigestEntry(ctx context.Context, g superviseSignal, w
 		DoneWhen: doneWhen,
 		Link:     todoLink(web, t.ID),
 		Quiet:    t.Quiet,
+		Detail:   g.Detail,
 		TodoReady: &prompts.SuperviseTodoReady{
 			PartOf:    t.PartOf,
 			Notes:     clip(strings.TrimSpace(t.Notes), 2000),
@@ -1017,7 +1048,8 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 		}
 		draft = prFacts(t, g.PRURL)
 		if draft == nil || draft.State != "open" || !draft.Draft || !draft.Own || draft.HeadOID == "" ||
-			g.Key != draft.URL+"@"+draft.HeadOID || draft.CheckedAt.IsZero() || !s.stageFollows(t.ID, draft.URL) {
+			g.Key != draft.URL+"@"+draft.HeadOID || draft.CheckedAt.IsZero() || !s.stageFollows(t.ID, draft.URL) ||
+			!s.stagePRDelivers(ctx, t.ID, draft.URL) {
 			return prompts.SuperviseEntry{}, false
 		}
 		if age := time.Since(draft.CheckedAt); age < 0 || age > triagePRStatusFreshFor {
@@ -1043,12 +1075,12 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 		}
 		p := prFacts(t, prURL)
 		if p == nil || p.URL != prURL || p.State != "open" || !p.Conflicts || p.HeadOID == "" ||
-			g.Key != p.URL+"@"+p.HeadOID || !s.stageFollows(t.ID, p.URL) || s.isReferencePRLink(ctx, t.ID, p.URL) ||
+			g.Key != p.URL+"@"+p.HeadOID || !s.stageFollows(t.ID, p.URL) || !s.stagePRDelivers(ctx, t.ID, p.URL) ||
 			v.externalPRConflictWoke(p.URL, p.HeadOID) {
 			return prompts.SuperviseEntry{}, false // resolved, closed, unfollowed, reference-only, or already woken by external PR park
 		}
 	case sigPREvent:
-		if !s.prEventSignalStillHolds(t, g) {
+		if !s.prEventSignalStillHolds(ctx, t, g) {
 			return prompts.SuperviseEntry{}, false
 		}
 	case sigTimedOut:
@@ -1212,10 +1244,13 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 			return prompts.SuperviseEntry{}, false // closed, card already active, or no longer waiting on owner
 		}
 	case sigInbox:
-		if g.Inbox == nil || !s.inboxSignalsOn(ctx) {
+		if g.Inbox == nil || !s.supervise.inboxReminders.remindersEnabled(ctx) {
 			return prompts.SuperviseEntry{}, false // switch went off meanwhile
 		}
-		if !s.inboxSignalHolds(t) && (!acceptedFeedback || !s.acceptedFeedbackHolds(t, g.Inbox) || s.agentSupervised(t)) {
+		if _, kind := inboxLinkRef(g.Inbox.URL); kind == "pull_request" && t.InboxItem != g.Inbox.Item && !s.stagePRDelivers(ctx, t.ID, g.Inbox.URL) {
+			return prompts.SuperviseEntry{}, false
+		}
+		if !s.supervise.inboxReminders.taskReceivesReminder(t, g.Inbox) {
 			if needsUserWakeEligible(t) && !s.agentSupervised(t) && g.Inbox.ToAgent != "unhandled" {
 				// Task entered reviewNeedsUser while this inbox signal waited: deliver it as non-destructive external info
 				// alongside the pending needs_user summary rather than silently dropping it (#13112).
@@ -1237,7 +1272,7 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 			}
 			return prompts.SuperviseEntry{}, false // waits for the owner's decision (returned) or no longer eligible
 		}
-		if g.Inbox.ToAgent == "unhandled" && !s.taskInboxUnhandled(ctx, g.Key) {
+		if g.Inbox.ToAgent == "unhandled" && !s.supervise.inboxReminders.eventUnhandled(ctx, g.Key) {
 			return prompts.SuperviseEntry{}, false // the source event was answered while its notice waited
 		}
 	}

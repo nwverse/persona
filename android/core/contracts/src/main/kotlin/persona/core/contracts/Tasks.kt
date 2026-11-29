@@ -43,10 +43,15 @@ data class PlanTask(
     val tier: String? = null,
     /** The hub-owned brief Start confirms; decoded for the card, never sent back by PlanTaskSerializer. */
     val brief: TaskBrief? = null,
+    val queue: TaskStartQueue? = null,
 ) {
+    val placementWait get() = queue?.takeIf { it.key == "pending_placement" }?.reason?.takeIf(String::isNotBlank)
     /** The directory's last part: how the user names a project. */
     val project get() = compactFolderName(cwd)
 }
+
+@Serializable
+data class TaskStartQueue(val key: String? = null, val reason: String = "")
 
 @KeepGeneratedSerializer
 @Serializable(with = TaskPlanSerializer::class)
@@ -235,6 +240,10 @@ data class Todo(
     @SerialName("wait") val wait: TodoWait? = null,
     /** Empty for an ordinary to-do or task; "concern" for one of the owner's concerns. Unknown values stay ordinary. */
     val kind: String = "",
+    /** The parent to-do id this task is a piece of (`part_of` on the wire); null or blank when top-level. */
+    @SerialName("part_of") val partOf: String? = null,
+    /** Prerequisite piece ids this task waits for (`after` on the wire); empty when none. */
+    val after: List<String> = emptyList(),
 ) {
     val isDone: Boolean get() = doneAt != null
     /** Closed by cancellation, including the legacy supervision-only representation; never counted as completed (#5732). */
@@ -598,7 +607,7 @@ data class AssistantViewActionEvent(val conversation: String = "", val action: J
 data class AssistantViewBlockEvent(val conversation: String = "", val key: String = "") : ServerEvent
 
 object PlanTaskSerializer : WireSerializer<PlanTask>(PlanTask.generatedSerializer()) {
-    override fun serialize(encoder: Encoder, value: PlanTask) = super.serialize(encoder, value.copy(brief = null))
+    override fun serialize(encoder: Encoder, value: PlanTask) = super.serialize(encoder, value.copy(brief = null, queue = null))
 }
 object TaskPlanSerializer : WireSerializer<TaskPlan>(TaskPlan.generatedSerializer())
 object FeedItemSerializer : WireSerializer<FeedItem>(FeedItem.generatedSerializer())
