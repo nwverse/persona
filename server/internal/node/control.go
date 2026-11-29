@@ -415,6 +415,7 @@ func (n *Node) start(ctx context.Context, cwd, launcher, prompt, resume, workspa
 	n.notePaneStart(launcher) // not in the agent sandbox unless a managed launcher (agentsandbox.go)
 	st := sessionState{ModelSource: execution.Source, Pane: pane, Launcher: launcher, Cwd: cwd, StartedAt: time.Now().UTC(), Model: execution.Model, ModelEffort: effort, ModelFingerprint: execution.Fingerprint,
 		PlanThen: planThen, TaskInstructions: execution.TaskInstructions, TaskInstructionFile: instructionFile, TaskInstructionChannel: instructionChannel}
+	st.ExternalResume = resume != "" && !n.state.ownsLaunch(id)
 	if mode != "" {
 		// The mode Persona started it in, for herdr's restore after a node restart (backfillMode, #18250). A start without
 		// one records none: it resumes in its profile's default, as it started.
