@@ -434,10 +434,12 @@ private struct LarkConversationsPage: View {
     private var mixesAgents: Bool { MessagesPreference.shared.agentsInMessages }
     private var mixesCodingAgents: Bool { MessagesPreference.shared.codingAgentsInMessages }
     private var agents: [PersonalAgentSession] { mixesAgents ? agentFeed.sessions : [] }
+    /// The coding Agents the Agents list shows (`RuntimeSessionLists.sessions`, every session until a hub's paged list
+    /// lands), not `model.allSessions` itself, which redraws this page on every push about any Agent
+    /// (`AllSessionsReadersTests`).
     private var codingAgents: [Session] {
         guard mixesCodingAgents else { return [] }
-        let source = model.sessionLists.sessions.isEmpty ? model.allSessions : model.sessionLists.sessions
-        return LarkAgentFeed.eligibleCoding(source)
+        return LarkAgentFeed.eligibleCoding(model.sessionLists.sessions)
     }
     private var activeScope: LarkFeedScope {
         switch scope {

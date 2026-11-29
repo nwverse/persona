@@ -16,6 +16,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -1067,6 +1068,9 @@ private fun HolderGlyph(status: Status) {
 @Composable
 private fun AgentAvatar(mark: AgentMarkSpec, status: Status, waiting: Boolean, modifier: Modifier = Modifier) {
     val palette = PersonaTheme.palette
+    val styleStore = LocalAppStyleStore.current
+    val backdrop by styleStore?.agentIconBackdrop?.collectAsState() ?: androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(AgentIconBackdrop.None) }
+    val showEngineBadge by styleStore?.agentEngineBadge?.collectAsState() ?: androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(true) }
     val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val corner = Tokens.Size.dotXL + AvatarRim * 2
     Box(modifier.size(AvatarWell), contentAlignment = Alignment.Center) {
@@ -1080,7 +1084,18 @@ private fun AgentAvatar(mark: AgentMarkSpec, status: Status, waiting: Boolean, m
                     drawCircle(palette.ink, radius, center, blendMode = BlendMode.Clear)
                 },
             contentAlignment = Alignment.Center,
-        ) { JAgentMark(mark, size = AvatarMark, showEngineBadge = true) }
+        ) {
+            if (backdrop == AgentIconBackdrop.Circle) {
+                Box(
+                    Modifier.matchParentSize().clip(androidx.compose.foundation.shape.CircleShape)
+                        .background(palette.surfaceStrong)
+                        .border(Hairline, palette.line, androidx.compose.foundation.shape.CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) { JAgentMark(mark, size = Tokens.Size.iconXS, showEngineBadge = showEngineBadge) }
+            } else {
+                JAgentMark(mark, size = AvatarMark, showEngineBadge = showEngineBadge)
+            }
+        }
         Box(Modifier.align(Alignment.TopEnd).offset(AvatarRim, -AvatarRim).size(corner), contentAlignment = Alignment.Center) {
             if (waiting) JIcon(persona.core.designsystem.icons.PersonaIcons.backgroundWaiting, null, size = corner,
                 tint = palette.backgroundWaiting.dot, decorative = true)

@@ -488,21 +488,71 @@ class MainChatWidget : GlanceAppWidget() {
         }
 
     companion object {
+        private const val TAG = "MainChatWidget"
         private val lookRevision = MutableStateFlow(0L)
 
         internal fun currentLookRevision(): Long = lookRevision.value
 
+        /**
+         * Redraws a specific [MainChatWidget] instance by [appWidgetId], bypassing [hasPlacedAppWidgets]
+         * so newly configured widgets render even before the launcher finalizes placement.
+         */
+        suspend fun updateWidget(context: Context, appWidgetId: Int) {
+            updateWidgetInternal(context, appWidgetId)
+        }
+
+        internal suspend fun updateWidgetInternal(
+            context: Context,
+            appWidgetId: Int,
+            resolveGlanceId: suspend (Context, Int) -> GlanceId = { ctx, id ->
+                GlanceAppWidgetManager(ctx).getGlanceIdBy(id)
+            },
+            updateById: suspend (Context, GlanceId) -> Unit = { ctx, glanceId ->
+                MainChatWidget().update(ctx, glanceId)
+            },
+            updateAll: suspend (Context) -> Unit = { ctx ->
+                MainChatWidget().updateAll(ctx)
+            },
+        ) {
+            updateGlanceWidgetById(
+                context = context,
+                appWidgetId = appWidgetId,
+                tag = TAG,
+                resolveGlanceId = resolveGlanceId,
+                updateById = updateById,
+                updateAll = updateAll,
+            )
+        }
+
         /** Redraws placed [MainChatWidget] instances for data changes without invalidating appearance tokens. */
         suspend fun refreshData(context: Context) {
-            if (!hasPlacedAppWidgets(context, MainChatWidgetReceiver::class.java)) return
-            val _ = runCatching { MainChatWidget().updateAll(context.applicationContext) }
+            refreshDataInternal(context)
+        }
+
+        internal suspend fun refreshDataInternal(
+            context: Context,
+            hasPlaced: (Context) -> Boolean = { hasPlacedAppWidgets(it, MainChatWidgetReceiver::class.java) },
+            updateAll: suspend (Context) -> Unit = { MainChatWidget().updateAll(it) },
+        ) {
+            if (!hasPlaced(context)) return
+            val appContext = context.applicationContext ?: context
+            runWidgetUpdateSafely(TAG) { updateAll(appContext) }
         }
 
         /** Invalidates appearance tokens and redraws placed [MainChatWidget] instances on style/color/scheme changes. */
         suspend fun refreshAppearance(context: Context) {
+            refreshAppearanceInternal(context)
+        }
+
+        internal suspend fun refreshAppearanceInternal(
+            context: Context,
+            hasPlaced: (Context) -> Boolean = { hasPlacedAppWidgets(it, MainChatWidgetReceiver::class.java) },
+            updateAll: suspend (Context) -> Unit = { MainChatWidget().updateAll(it) },
+        ) {
             lookRevision.update { it + 1L }
-            if (!hasPlacedAppWidgets(context, MainChatWidgetReceiver::class.java)) return
-            val _ = runCatching { MainChatWidget().updateAll(context.applicationContext) }
+            if (!hasPlaced(context)) return
+            val appContext = context.applicationContext ?: context
+            runWidgetUpdateSafely(TAG) { updateAll(appContext) }
         }
 
         /** Redraws every placed [MainChatWidget] instance (no-op when none is placed). */
