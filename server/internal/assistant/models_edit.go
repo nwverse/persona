@@ -118,7 +118,19 @@ func (s *Service) modelProviderCompatible(p ModelPurpose, v ModelProvider, store
 	}
 	if compatible && p.CategoryID == "assistant" && v.Kind == "launcher" {
 		compatible = slices.Contains([]string{"", "claude", "codex", "agy", "omp"}, v.Agent)
-
+		if compatible && (v.Agent == "agy" || v.Agent == "omp" || runtimeSource(v.Source)) {
+			if v.assistantCheckedMachines != nil {
+				if p.MachineID != "" && slices.Contains(v.assistantCheckedMachines, p.MachineID) {
+					compatible = slices.Contains(v.assistantMachines, p.MachineID)
+				}
+			} else if v.assistantMachines != nil {
+				if p.MachineID == "" {
+					compatible = len(v.assistantMachines) > 0
+				} else {
+					compatible = slices.Contains(v.assistantMachines, p.MachineID)
+				}
+			}
+		}
 	}
 	if compatible && p.ID == purposeMeetingRoom { // Claude Code only (models_room.go)
 		compatible = claudeCodeProvider(v, stored)
@@ -369,12 +381,15 @@ func (s *Service) validateModel(ctx context.Context, p ModelPurpose, b ModelBind
 				return i18n.Err("assistant-models.err_provider_missing")
 			}
 		}
-		fit, refusal := s.mainChatFit(ctx, p.MachineID, name)
-		switch fit {
+		r := s.mainChatFitState(ctx, p.MachineID, name, false)
+		switch r.fit {
 		case mainChatGone:
 			return i18n.Err("assistant-models.err_provider_missing")
 		case mainChatRefused:
-			return refusal
+			if r.configRefusal != nil {
+				return r.configRefusal
+			}
+			return r.refusal
 		}
 	} else {
 		if provider == nil {
