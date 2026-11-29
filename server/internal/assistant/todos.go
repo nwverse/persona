@@ -169,8 +169,9 @@ type Todo struct {
 	Lineage []LineageStep `json:"lineage,omitempty"`
 	// Images are metadata and private media URLs only. The storeless service keeps their bytes separately; a database
 	// reload reconstructs the same metadata without reading those bytes in the to-do list.
-	Images    []TodoImage `json:"images,omitempty"`
-	imageData map[string][]byte
+	Images     []TodoImage `json:"images,omitempty"`
+	imageData  map[string][]byte
+	mergeTrain map[string]mergeTrainTiming
 }
 
 // todoStore is what the todos keep in the database (internal/db). A Store without it (the unit tests' memStore) keeps

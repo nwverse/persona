@@ -433,10 +433,10 @@ func (s *Service) cancelTodoBlocker(ctx context.Context, id string) (*db.TodoBlo
 		return nil, nil
 	}
 	s.blockerReconcile.mu.Lock()
-	defer s.blockerReconcile.mu.Unlock()
 	row, err := st.CancelTodoBlocker(ctx, id, time.Now().UTC())
+	s.blockerReconcile.mu.Unlock()
 	if row != nil && row.Kind == todoBlockerKindMergeTrain {
-		s.clearMergeTrainBlocker(row.TodoID, row.TargetRef, row.ConditionJSON)
+		s.publishMergeTrainTurns(ctx)
 	}
 	return row, err
 }
@@ -873,20 +873,17 @@ func (s *Service) buildBlockerFactSnapshot(ctx context.Context, active []todoBlo
 		facts.Todos[id] = fact
 	}
 
-	snap := s.mergeTrainSnapshot(ctx)
-	for _, repo := range snap.Repos {
-		mt := todoBlockerMergeTrainFact{
-			RepoKey: repo.RepoKey,
+	var trainReconciliation bool
+	for _, row := range active {
+		if row.Kind == todoBlockerKindMergeTrain {
+			trainReconciliation = true
+			break
 		}
-		if repo.Head != nil {
-			mt.HeadTodoID = repo.Head.TodoID
-			mt.HeadState = string(repo.Head.State)
-			mt.ActiveTodoIDs = append(mt.ActiveTodoIDs, repo.Head.TodoID)
+	}
+	if trainReconciliation {
+		if err := s.collectMergeTrainFacts(ctx, facts.MergeTrains); err != nil {
+			return todoBlockerFactSnapshot{}, err
 		}
-		for _, q := range repo.Queue {
-			mt.ActiveTodoIDs = append(mt.ActiveTodoIDs, q.TodoID)
-		}
-		facts.MergeTrains[repo.RepoKey] = mt
 	}
 
 	// Network observations are refreshed by the background worker. A committed, merged
@@ -913,6 +910,29 @@ func (s *Service) buildBlockerFactSnapshot(ctx context.Context, active []todoBlo
 	}
 
 	return facts, nil
+}
+
+func (s *Service) collectMergeTrainFacts(ctx context.Context, facts map[string]todoBlockerMergeTrainFact) error {
+	snap, _, err := s.readMergeTrain(ctx)
+	if err != nil {
+		return err
+	}
+	for _, repo := range snap.Repos {
+		mt := todoBlockerMergeTrainFact{
+			RepoKey: repo.RepoKey,
+		}
+		if repo.Head != nil {
+			mt.HeadTodoID = repo.Head.TodoID
+			mt.HeadState = string(repo.Head.State)
+			mt.ActiveTodoIDs = append(mt.ActiveTodoIDs, repo.Head.TodoID)
+		}
+		for _, q := range repo.Queue {
+			mt.ActiveTodoIDs = append(mt.ActiveTodoIDs, q.TodoID)
+		}
+		facts[repo.RepoKey] = mt
+	}
+
+	return nil
 }
 
 func (s *Service) fetchBlockerPRFact(ctx context.Context, targetRef string) (todoBlockerPRFact, bool) {

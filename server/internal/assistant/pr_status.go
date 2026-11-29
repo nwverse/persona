@@ -549,6 +549,8 @@ func (s *Service) sweepPRStatuses(ctx context.Context, now time.Time) {
 	if s.ensureTodosLoaded(ctx) != nil {
 		return
 	}
+	// A persisted head departure may have committed before its promotion wake was queued.
+	defer s.publishMergeTrainTurns(ctx)
 	s.followLinkedDeliveryPRs(ctx, now) // delivery PRs only in repository links (#14049)
 	s.todos.mu.RLock()
 	var tasks []Todo
@@ -688,7 +690,7 @@ func (s *Service) applyPRStatus(ctx context.Context, t Todo, status TodoPRStatus
 	}
 	reconcileEarlyTerminal := func() {
 		if terminalState {
-			s.onPRStatusMergeTrain(ctx, t, status)
+			s.onPRStatusMergeTrain(ctx, t, status, false)
 			reconcileTerminalBlockers()
 		}
 	}
@@ -748,7 +750,7 @@ func (s *Service) applyPRStatus(ctx context.Context, t Todo, status TodoPRStatus
 	} else if f, ok := cur.EarlierPRStatus[status.URL]; ok {
 		previous = &f
 	}
-	if previous != nil && status.CheckedAt.Before(previous.CheckedAt) {
+	if previous != nil && (status.CheckedAt.Before(previous.CheckedAt) || previous.State == "merged" && status.State != "merged") {
 		b.mu.Unlock()
 		b.stageWriting.Unlock()
 		return nil // an older response must not replace newer facts or resolve a wait
@@ -778,6 +780,9 @@ func (s *Service) applyPRStatus(ctx context.Context, t Todo, status TodoPRStatus
 		}
 		reconcileEarlyTerminal()
 		return nil // a new Agent reply replaced the PR while the request was in flight
+	}
+	if roleErr == nil && (v2 || len(cur.MergeTrain) > 0) {
+		cur.noteMergeTrainObservation(status, previous, time.Now().UTC())
 	}
 	delivered := false
 	if v2 && roleErr == nil {
@@ -898,7 +903,7 @@ func (s *Service) applyPRStatus(ctx context.Context, t Todo, status TodoPRStatus
 	} else if status.URL == t.PRURL && status.State == "merged" && stageIndex(t.Stage) < stageIndex("merge") {
 		s.setTaskStageOn(ctx, t.ID, "merge", "", "", false, status.URL)
 	}
-	s.onPRStatusMergeTrain(ctx, t, status)
+	s.onPRStatusMergeTrain(ctx, t, status, terminal && (prevPR == nil || prevPR.State == "open"))
 	if terminalState {
 		reconcileTerminalBlockers()
 	}

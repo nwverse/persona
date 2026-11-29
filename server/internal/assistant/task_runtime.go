@@ -22,6 +22,7 @@ func (st todoStage) hasTaskRuntime() bool { return st.Phase != "" || st.WaitStat
 func (st todoStage) applyRuntime(t *Todo) {
 	t.Phase, t.WaitState, t.runtimeAt = st.Phase, st.WaitState, st.RuntimeAt
 	t.runtimeObservedWait = st.ObservedWait
+	t.mergeTrain = st.MergeTrain
 }
 
 func sameTaskWait(a, b *assistantwire.TaskWaitState) bool {
