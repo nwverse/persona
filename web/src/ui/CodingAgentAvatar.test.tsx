@@ -1,7 +1,8 @@
-import { beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, afterEach, describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { renderToStaticMarkup } from "react-dom/server";
+import { setAgentEngineBadgeShown, setAgentIconBackdrop } from "../lib/agent-avatar-style";
 import {
   codingAgentAvatarLabel,
   KNOWN_HOSTING_ENGINES,
@@ -17,6 +18,10 @@ import type { Session } from "../lib/types";
 
 // the tables an avatar draws its mark and badge with come in a chunk of their own (#18057): in before these render
 beforeAll(() => avatarParts.load());
+afterEach(() => {
+  setAgentIconBackdrop("none");
+  setAgentEngineBadgeShown(true);
+});
 
 describe("coding-agent-avatar resolvers", () => {
   it("maps model identifiers (including vendor-prefixed gateway IDs) to bundled vendor marks", () => {
@@ -254,5 +259,24 @@ describe("CodingAgentAvatar & HostingEngineBadge rendering", () => {
       expect(svg.length).toBeLessThan(4096);
     }
     expect(herdr).not.toBe(herdrCore);
+  });
+
+  it("supports optional circular backdrop and hides the hosting engine badge when disabled in preferences", () => {
+    setAgentIconBackdrop("circle");
+    const withCircle = renderToStaticMarkup(
+      <CodingAgentAvatar session={{ agent: "claude", host: "orca" }} size={40} markSize={40} />,
+    );
+    expect(withCircle).toContain('data-avatar-backdrop="circle"');
+    expect(withCircle).toContain("rounded-full bg-surface shadow-hairline");
+    expect(withCircle).toContain('width:29px;height:29px');
+    expect(withCircle).toContain('data-engine-badge="orca"');
+
+    setAgentEngineBadgeShown(false);
+    const noBadge = renderToStaticMarkup(
+      <CodingAgentAvatar session={{ agent: "claude", host: "orca" }} size={28} />,
+    );
+    expect(noBadge).not.toContain("data-engine-badge");
+    expect(noBadge).not.toContain("data-hosting-engine");
+    expect(noBadge).toContain('aria-label="Claude Code"');
   });
 });

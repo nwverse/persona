@@ -1916,3 +1916,12 @@ session method answers `Authentication required` (-32000) while an unknown one a
 a method is still routed without creating anything. The language server starts lazily: its `random port at N for
 HTTP` line appears only after an ACP call such as `session/list`, which still starts it when the call is refused.
 Waiting for the line after `initialize` alone timed out, so a probe has to make that call, as `nativeRequest` does.
+
+## Another agy process can cancel a running turn's queued tool steps (#18233)
+
+With agy 1.5.19 every agy process start "resumes conversations interrupted by server restart", including one another
+`agy acp` process is executing: the parallel tool batch's `PENDING` steps become `CORTEX_STEP_STATUS_CANCELED` and the
+executor ends the turn with `expected pending tool step at index N, got status CORTEX_STEP_STATUS_CANCELED`. The
+companion's own `agy models` catalog refresh was one such start. While any turn is open, refreshes answer from the
+cached catalog and run once every turn is idle; only a cold start with no catalog still discovers. Other agy processes
+(a terminal agy, another companion) can still trigger it, so the hub also needs a recovery path.

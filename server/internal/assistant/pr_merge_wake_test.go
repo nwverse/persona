@@ -15,8 +15,12 @@ func pendingPRMerged(s *Service, id, url string) (superviseSignal, bool) {
 	b := &s.supervise
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	g, ok := b.pending[(superviseSignal{Todo: id, Kind: sigPRMerged, PRURL: url}).id()]
-	return g, ok
+	for _, g := range b.pending {
+		if g.Todo == id && g.Kind == sigPRMerged && normalizePRKey(g.PRURL) == normalizePRKey(url) {
+			return g, true
+		}
+	}
+	return superviseSignal{}, false
 }
 
 func TestGoldenPRMergedWakeLanguages(t *testing.T) {

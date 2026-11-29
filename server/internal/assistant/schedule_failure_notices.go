@@ -6,12 +6,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/lazyre"
 )
 
 // Consecutive scheduled-run failures are told once per error, not once per run (#17289).
@@ -715,14 +715,14 @@ func (b *failureNoticeBook) pruneLocked(now time.Time) bool {
 }
 
 var (
-	failureTimestampRE = regexp.MustCompile(`\b\d{4}-\d{2}-\d{2}[t ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:z|[+-]\d{2}:?\d{2})?\b`)
-	failureDateRE      = regexp.MustCompile(`\b\d{4}-\d{2}-\d{2}\b`)
-	failureRequestIDRE = regexp.MustCompile(`\b(?:request|req|trace|span|correlation|conversation|session|run|message|event|job|task)[-_ ]?id\s*[:=]\s*[a-z0-9._-]+`)
-	failureUUIDRE      = regexp.MustCompile(`\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b`)
-	failureHexRE       = regexp.MustCompile(`\b0x[0-9a-f]{6,}\b|\b[0-9a-f]{16,}\b`)
-	failureDurationRE  = regexp.MustCompile(`\b\d+(?:\.\d+)?\s*(?:ns|us|µs|ms|s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours)\b`)
-	failureLongIDRE    = regexp.MustCompile(`\b\d{6,}\b`)
-	failureModelRE     = regexp.MustCompile(`\b[a-z][a-z0-9._/:@-]*(?:-|\.)[a-z0-9._/:@-]*\d[a-z0-9._/:@-]*\b`)
+	failureTimestampRE = lazyre.New(`\b\d{4}-\d{2}-\d{2}[t ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:z|[+-]\d{2}:?\d{2})?\b`)
+	failureDateRE      = lazyre.New(`\b\d{4}-\d{2}-\d{2}\b`)
+	failureRequestIDRE = lazyre.New(`\b(?:request|req|trace|span|correlation|conversation|session|run|message|event|job|task)[-_ ]?id\s*[:=]\s*[a-z0-9._-]+`)
+	failureUUIDRE      = lazyre.New(`\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b`)
+	failureHexRE       = lazyre.New(`\b0x[0-9a-f]{6,}\b|\b[0-9a-f]{16,}\b`)
+	failureDurationRE  = lazyre.New(`\b\d+(?:\.\d+)?\s*(?:ns|us|µs|ms|s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours)\b`)
+	failureLongIDRE    = lazyre.New(`\b\d{6,}\b`)
+	failureModelRE     = lazyre.New(`\b[a-z][a-z0-9._/:@-]*(?:-|\.)[a-z0-9._/:@-]*\d[a-z0-9._/:@-]*\b`)
 )
 
 // failureFingerprint normalizes the volatile parts of an error so the same underlying failure has one identity. It

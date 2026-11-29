@@ -2951,7 +2951,8 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if err := json.Unmarshal(params, &in); err != nil {
 			return nil, fmt.Errorf("bad params: %w", err)
 		}
-		return n.readFile(in.Path, in.Cwd, in.Offset, in.Stream)
+		fc, err := n.readFile(in.Path, in.Cwd, in.Offset, in.Stream)
+		return fc, readMissing(err)
 	case "port.dial":
 		return n.portDial(ctx, params)
 	case "screen.dial": // live-screen video channel (#3954): start the capture helper for a signed-in pair (screen.go)
@@ -3011,10 +3012,12 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if err := json.Unmarshal(params, &in); err != nil {
 			return nil, fmt.Errorf("bad params: %w", err)
 		}
+		list := n.listDir
 		if method == methodFsTaskList {
-			return n.listTaskDir(in.Path, in.Cwd)
+			list = n.listTaskDir
 		}
-		return n.listDir(in.Path, in.Cwd)
+		res, err := list(in.Path, in.Cwd)
+		return res, readMissing(err)
 	case methodFsFind: // every file under cwd, for the web palette's file search (files_find.go)
 		var in fsFindParams
 		if err := json.Unmarshal(params, &in); err != nil {
