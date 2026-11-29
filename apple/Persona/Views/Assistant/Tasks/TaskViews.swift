@@ -59,8 +59,12 @@ struct TaskRemoval: ViewModifier {
                                    titleVisibility: .visible, hasCancel: true, presenting: pending) { todo in
             Button("Remove [Task Sheets 6135d4]", role: .destructive) { Task { await TasksStore.shared.remove(todo) } }
             Button("Cancel", role: .cancel) {}
-        } message: { _ in
-            Text("The task is removed from this chat. Its agent and chat history stay on the Agents tab.")
+        } message: { todo in
+            if todo.agents.isEmpty {
+                Text("The task is removed from this chat.")
+            } else {
+                Text("The task is removed from this chat. Its agent and chat history stay on the Agents tab.")
+            }
         }
     }
 }
@@ -70,9 +74,9 @@ extension View {
 }
 
 extension TasksStore {
-    /// Removes a task at once when no agent of it ever ran, else asks first (through `pending`).
+    /// Asks before removing a task, even when none of its agents ran.
     func askRemove(_ todo: TodoItem, pending: Binding<TodoItem?>) {
-        if todo.agents.isEmpty { Task { await remove(todo) } } else { pending.wrappedValue = todo }
+        pending.wrappedValue = todo
     }
 }
 
@@ -185,16 +189,18 @@ struct PlanCard: View {
                             onUltra: { picked.ultra[n] = $0 })
             }
             .disabled(store.busyPlans.contains(plan.id))
-            Button {
-                withAnimation(Theme.Motion.state) { picked.remember.toggle() }
-            } label: {
-                Label("Start These Directly", systemImage: picked.remember ? Theme.Icon.successFilled : Theme.Icon.unchecked)
-                    .font(Theme.Font.caption)
-                    .foregroundStyle(picked.remember ? Theme.accent : .secondary)
-                    .lineLimit(1)
-                    .contentShape(.rect)
+            if plan.startRememberOffered {
+                Button {
+                    withAnimation(Theme.Motion.state) { picked.remember.toggle() }
+                } label: {
+                    Label("Start These Directly", systemImage: picked.remember ? Theme.Icon.successFilled : Theme.Icon.unchecked)
+                        .font(Theme.Font.caption)
+                        .foregroundStyle(picked.remember ? Theme.accent : .secondary)
+                        .lineLimit(1)
+                        .contentShape(.rect)
+                }
+                .buttonStyle(.plain)
             }
-            .buttonStyle(.plain)
             if let title = grantTitle { PlanScheduleGrant(title: title, choices: picked) }
             if !actionsPinned { PlanActions(plan: plan, choices: picked) }
         }
@@ -204,7 +210,7 @@ struct PlanCard: View {
                 picked.editing = false
                 let blocked = Ultracode.blockedMachines(edits)
                 let sent = Ultracode.editsToSend(plan, edits: edits, blocked: { blocked.contains($0) })
-                Task { await store.start(plan, edits: sent, remember: picked.remember, scheduleGrant: picked.grantsSchedule(plan)) }
+                Task { await store.start(plan, edits: sent, remember: plan.rememberStart(picked.remember), scheduleGrant: picked.grantsSchedule(plan)) }
             }
         }
     }
@@ -306,7 +312,7 @@ struct PlanActions: View {
         Button {
             let blocked = Ultracode.blockedMachines(plan.tasks)
             let edits = Ultracode.cardEdits(plan, choices: Ultracode.choices(plan, card: choices.ultra), blocked: { blocked.contains($0) })
-            Task { await store.start(plan, edits: edits, remember: choices.remember, scheduleGrant: choices.grantsSchedule(plan)) }
+            Task { await store.start(plan, edits: edits, remember: plan.rememberStart(choices.remember), scheduleGrant: choices.grantsSchedule(plan)) }
         } label: {
             Text(plan.tasks.count > 1 ? String(localized: "Start \(plan.tasks.count) Tasks") : String(localized: "Start"))
                 .lineLimit(1).fixedSize(horizontal: true, vertical: false)
@@ -888,6 +894,7 @@ struct DockPillLabel<Marks: View>: View {
 struct RouteChip: View {
     var conversation: String
     private var store: TasksStore { .shared }
+    static let closeTapTarget = Theme.Size.tapTarget
 
     var body: some View {
         if let id = store.routes[conversation], let todo = store.todos[id] {
@@ -897,8 +904,7 @@ struct RouteChip: View {
                     withAnimation(Theme.Motion.state) { store.routes[conversation] = nil }
                 } label: {
                     ThemedIcon(Theme.Icon.close).font(Theme.Font.labelStrong)
-                        .scaledFrame(width: Theme.Size.badge, height: Theme.Size.badge)
-                        .contentShape(.circle)
+                        .tapTargetFrame()
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Hand to Persona")

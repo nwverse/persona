@@ -524,8 +524,8 @@ func (s *Service) deliverToLeaderAgent(ctx context.Context, lead TodoAgent, list
 	}
 	if len(entries) == 0 {
 		s.ackSupervisePending(batch)
+		s.topicFollowupsTold(ctx, holds)
 		s.todoReadyTold(ctx, holds)
-		s.prMergeWakeTold(ctx, holds)
 		s.parentCloseoutTold(ctx, holds)
 		s.turnsTold(ctx, holds) // already covered by the deduplication history
 		return false
@@ -568,11 +568,13 @@ func (s *Service) deliverToLeaderAgent(ctx context.Context, lead TodoAgent, list
 		return false
 	}
 	s.logf("supervise: %d signal(s) to task leader %s", len(entries), short(lead.SessionID))
+	s.ackTopicFollowupDedup(ctx, kept)
 	s.ackSupervisePending(batch)
 	s.parkedDueTold(ctx, kept)
+	s.topicFollowupsTold(ctx, holds)
 	s.estimateDueTold(ctx, kept)
 	s.todoReadyTold(ctx, holds)
-	s.prMergeWakeTold(ctx, holds)
+	s.prMergeWakeTold(ctx, kept)
 	s.parentCloseoutTold(ctx, holds)
 	s.turnsTold(ctx, holds) // kept went, the rest was said the same within the deduplication window
 	return true
@@ -645,11 +647,13 @@ func (s *Service) leaderDelivered(ctx context.Context, lead TodoAgent, entries [
 	if _, _, _, err := s.reserveSupervision(ctx, entries, sent, time.Now()); err != nil {
 		s.logf("supervise: task leader %s took the message; deduplication not recorded: %v", short(lead.SessionID), err)
 	}
+	s.ackTopicFollowupDedup(ctx, sent)
+	s.topicFollowupsTold(ctx, receipts)
 	s.ackSupervisePending(all)
 	s.parkedDueTold(ctx, sent)
 	s.estimateDueTold(ctx, sent)
 	s.todoReadyTold(ctx, receipts)
-	s.prMergeWakeTold(ctx, receipts)
+	s.prMergeWakeTold(ctx, sent)
 	s.parentCloseoutTold(ctx, receipts)
 	s.turnsTold(ctx, receipts)
 	s.logf("supervise: %d signal(s) to task leader %s after confirmation", len(sent), short(lead.SessionID))

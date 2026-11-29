@@ -28,6 +28,9 @@ beforeEach(async () => {
   calls = [];
   vi.stubGlobal("fetch", vi.fn(async (input, init: RequestInit = {}) => {
     const path = String(input); calls.push({ path, headers: new Headers(init.headers), init });
+    if (path === "/api/v1/managers") return Response.json({ default: "default-a", managers: [
+      { id: "default-a", name: "Home", online: true }, { id: "owner-b", name: "Work", online: true },
+    ] });
     if (path === icon) return new Response("png-fixture", { headers: { "Content-Type": "image/png" } });
     if (path.startsWith("/api/v1/extensions/-/catalog")) return new Response(JSON.stringify(catalog), { headers: { "Content-Type": "application/json" } });
     return new Response(JSON.stringify({ managers: [], extensions: [], operations: [] }), { headers: { "Content-Type": "application/json" } });

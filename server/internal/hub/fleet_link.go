@@ -56,23 +56,20 @@ type fleetCache struct {
 // Older clients ignore the additive field; a zero-time legacy withdrawal remains
 // ID-only. Clients use it to ignore an earlier resolution arriving after a same-ID
 // replacement instead of guessing that every ID-only event names the latest card.
-func interactionResolvedEvent(ix proto.Interaction) map[string]any {
-	event := map[string]any{"type": "interaction_resolved", "id": ix.ID}
-	if !ix.CreatedAt.IsZero() {
-		event["created_at"] = ix.CreatedAt
-	}
-	return event
+func interactionResolvedEvent(ix proto.Interaction) proto.InteractionResolvedEvent {
+	return proto.NewInteractionResolvedEvent(ix)
 }
 
 // Resolved mirror events carry no interaction object for the generic broadcast
 // classifier to inspect. Pass their display-only identity explicitly so both
 // live delivery and event-log replay retain the approval_mirrors capability fence.
-func (h *Hub) broadcastInteractionResolved(ix proto.Interaction, event map[string]any) {
+func (h *Hub) broadcastInteractionResolved(ix proto.Interaction, event proto.InteractionResolvedEvent) {
 	b, err := json.Marshal(event)
 	if err != nil {
 		return
 	}
 	h.broadcastToApprovalMirror("interaction_resolved", b, false, ix.MirrorOf != "")
+	h.agentCardChanged(ix) // the extensions' agent.changed of its session (agent_changed.go)
 }
 
 func init() {
@@ -130,6 +127,7 @@ func init() {
 		p.Interaction.Manager = c.managerID() // its manager's (ownership.go)
 		f := &h.reported
 		f.mu.Lock()
+		raised := true // a card the hub did not have, or a later occurrence under its id: not one told again
 		if o, ok := f.interactions[p.Interaction.ID]; ok {
 			if o.Manager != p.Interaction.Manager {
 				f.mu.Unlock()
@@ -139,6 +137,7 @@ func init() {
 				f.mu.Unlock()
 				return // a delayed update for an earlier occurrence
 			}
+			raised = !o.CreatedAt.Equal(p.Interaction.CreatedAt)
 		}
 		if p.Interaction.MirrorOf != "" {
 			origin, ok := f.interactions[p.Interaction.MirrorOf]
@@ -173,7 +172,10 @@ func init() {
 		}
 		f.mu.Unlock()
 		for _, ix := range updated {
-			h.broadcast(map[string]any{"type": "interaction", "interaction": ix})
+			h.broadcast(proto.NewInteractionEvent(ix))
+		}
+		if raised {
+			h.agentCardChanged(p.Interaction) // the extensions' agent.changed of its session (agent_changed.go)
 		}
 		for _, ix := range resolved {
 			h.push.withdraw(ix.ID, ix.CreatedAt)
@@ -217,14 +219,11 @@ func init() {
 			h.push.withdraw(ix.ID, ix.CreatedAt) // a suspended app hears it by push (#4349)
 			h.push.resolvedPushOver(ix.ID)
 			event := interactionResolvedEvent(ix)
+			event.AnswerDelivery = p.AnswerDelivery
 			if p.AnsweredBy != "" {
-				event["answered_by"] = p.AnsweredBy // the app marks a question the assistant answered (docs/assistant/assistant.md)
-				if p.Reason != "" {
-					event["reason"] = p.Reason // "Assistant answered: X, because Y"
-				}
-				if len(p.Answers) > 0 {
-					event["answers"] = p.Answers // what "Change answer" (POST …/reanswer) starts from
-				}
+				event.AnsweredBy = p.AnsweredBy // the app marks a question the assistant answered (docs/assistant/assistant.md)
+				event.Reason = p.Reason         // "Assistant answered: X, because Y"
+				event.Answers = p.Answers       // what "Change answer" (POST …/reanswer) starts from
 			}
 			h.broadcastInteractionResolved(ix, event)
 		}
@@ -419,8 +418,12 @@ func (h *Hub) takeFleetInteractionsFrom(owner string, list []proto.Interaction) 
 		}
 	}
 	for _, ix := range list {
-		if o, ok := old[ix.ID]; !ok || !sameJSON(o, ix) {
-			h.broadcast(map[string]any{"type": "interaction", "interaction": ix})
+		o, ok := old[ix.ID]
+		if !ok || !sameJSON(o, ix) {
+			h.broadcast(proto.NewInteractionEvent(ix))
+		}
+		if !ok || !o.CreatedAt.Equal(ix.CreatedAt) {
+			h.agentCardChanged(ix) // a card the hub did not have: the extensions' agent.changed (agent_changed.go)
 		}
 	}
 }

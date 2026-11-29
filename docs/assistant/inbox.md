@@ -199,7 +199,7 @@ they are not listed. No relational table or connector acknowledgement protocol i
   The manager's optional `inbox.visibility` applies the same boundary to stored items: `sources` limits it to named sources (empty means `lark` and `larkcli`), `chats` names group or direct-chat ids, and `direct_chats` is the all-direct-chats switch. Before source startup, the manager applies it to the built-in `larkcli` connector separately from that connector's persisted options; for an extension contributing a selected connector, it sends the boundary in `initialize.inbox_visibility` and in the existing `initialize.config.inbox_visibility` config key for pluginkit providers, only to that extension. A provider that enforces this boundary before returning source content, including positive group-type verification for `direct_chats`, declares the `inbox_visibility` connector capability. With either control active, a selected older provider without that declaration is not initialized: unknown JSON fields must not let it start collection and ignore the boundary. The manager's fallback vetoes explicitly listed targets, mixed chat/thread reads, global or body-returning searches, and every read whose direct/group type an older provider cannot verify before dispatch. The ids therefore stay in manager.json and runtime initialization, not the extension registry. A match is persistently marked `visibility_excluded`, queued or running handling returns to the owner, its handling session is detached, new suggestions (including to-do and conclusion) and confirmation are refused, and repeated quarantine does not resend anything. The marker does not delete message history, suggestions or sent-attempt audit. An unknown Lark chat type fails closed when `direct_chats` is on; with no visibility configuration, legacy eligibility is unchanged.
   Private chat → `dm`, bot / AI private chat → `bot`, group mentions of me / everyone → `mention`, unmuted group → `group`; unread older than 7 days is excluded.
   Only other people's messages count; your own messages never make a chat Needs you.
-- Messages sent by the app bound to `lark-cli` (the `appId` reported by `lark-cli auth status --json`) are marked seen and omitted to prevent Persona's own bot replies from looping back into the Inbox. If that app id is unavailable, the connector keeps the existing behavior; messages from other apps remain eligible.
+- Messages sent by the app bound to `lark-cli` (the `appId` reported by `lark-cli auth status --json`) and by the bot of Persona's own channel config (its app id, which differs from the bound app when the user picks another lark-cli profile) are marked seen and omitted to prevent Persona's own bot replies from looping back into the Inbox. If an app id is unavailable, the connector keeps the existing behavior for it; messages from other apps remain eligible.
 - Mail: the latest 40 messages in each eligible folder per account, within 7 days (#8297). This includes INBOX, selectable archive and custom folders such as GitHub or Apple.
   Sent, drafts, junk, trash, non-selectable folders and aggregate views (All Mail, Flagged, Important) are excluded.
   Rows for custom folders show the folder's name. Matching subjects in separate folders get separate rows, and body reads, replies and attachments use the row's account, folder and UID.
@@ -535,6 +535,29 @@ The assistant can put one of its conversations into the Inbox as a row, so a res
 - **The user's rules still apply**: a policy set for the source (Rules, "Policies") changes the tier like any source's.
 - **One switch.** Inbox Sources lists an **Assistant** row (`b.assistant`, icon robot) whose Add to Inbox switch is `Settings.InboxPost` (`inbox.post` on the bus; on unless turned off). Off, `inbox_post` answers that nothing was added and says to tell the user in the conversation, and tasks set to every time add nothing; rows already there stay. The Relationships view shows it with the other Persona-side sources.
 
+## Owner promise reminders in selected Lark groups
+
+The built-in lark-cli Inbox source can pilot private reminders for follow-up
+promises typed by the owner. It starts off. Set `owner_promise_groups` in the
+existing lark-cli connector options to a list of up to five group chat IDs.
+Keep the lark-cli Inbox feed enabled. Set the list to `[]` to stop the pilot.
+Ordinary Inbox collection and replied status still follow their own settings.
+
+The pilot reads recent owner text in those groups, starting with a fresh
+baseline. It considers topic replies with an explicit action and waits
+15 minutes before showing a Needs you row. An existing open to-do bound to the
+same source request suppresses the row. Other work from the same topic does
+not suppress it. A matching Persona send receipt is excluded.
+
+Optionally set `owner_promise_model` to `true` to let the configured Inbox
+triage model assess a short reply about asking the owner's assistant, together
+with one verified preceding request. The option is off by default. These
+snippets stay within the existing Inbox visibility boundary.
+
+The reminder links to the original message. Use **Add to to-dos** to record
+the action, **Hand to AI** to choose how to pass it along, or dismiss the row.
+An action on the reminder never replies in the Lark topic.
+
 ## Merge rows and Add to to-dos (2026-11-14, #6480)
 
 Two manual actions in Select mode (web, iPhone), the row menu and the detail page. Who it serves: anyone whose Inbox split one matter into several rows, or who got a deadline in a message no machine can read. Plain words only. Code: `assistant/inbox_merge.go`, `assistant/inbox_todo.go`.
@@ -747,7 +770,7 @@ bound to that item (`handling` on the item; chat source `inbox`, `origin_ref` = 
 | --- | --- | --- |
 | 1 Triage | `inbox.triage` (small model) | Triage above, also returning `urgent` |
 | 2 Promote | Code | Triaged Needs you items with triaged content and latest message within `max_age_hours` (default 24) queue a handling chat; `handling.state = looking` (Working; urgent stays Needs you). The task comes from the triage summary and reason |
-| 2′ Link task | `inbox.judge` (small model, only when tasks are active) | Use only its `task_id`, and only with `evidence` quoted from that task: which task the item concerns, among the tasks the item's repository or thread allows (#6424; [unified-entry.md](unified-entry.md), "Message cards link to tasks"). Before it, the deterministic pass links a GitHub item to the one open task naming its number in its repository: a saved repository issue/PR association (including Agent closeout and work-artifact PRs), a legacy link, `owner/repo#N`, a bare `#N` in a task of that repository, a PR the task's Agents named earlier, or the PR that says it closes the issue (#6507, #9725). Its `handle` no longer decides whether to process the item |
+| 2′ Link task | `inbox.judge` (small model, only when tasks are active) | Use its `task_id` only with `evidence` quoted from that task, among the tasks the item's repository or thread allows. Before it, the deterministic pass links a PR to an open task with a delivery binding or a legacy stage PR. It can also link an issue by its saved link, a URL or number in task notes, or a delivery PR that closes it (#6424, #6507, #9725, #18165). Its `handle` no longer decides whether to process the item |
 | 3 Handle | `inbox.agent` (a launcher: Agents' unless set apart, see below) | Headless claude in the assistant directory; investigate, then submit a suggestion and recap through MCP `inbox_suggest` |
 
 - **The twin's model (#4232)**: by default the handling chat runs on **Agents** (`agent.new`): its provider / launcher, model and effort, including later changes there. Because the twin is a high-volume, short-lived job, it can be set apart under **Settings › Model configuration › AI twin runs** to run on a cheaper or faster launcher, model or effort without changing new Agents; **Follow Agents** clears that again. Provider, model and effort changes apply only to new handling chats. Permission changes apply to new chats and stopped chats when they resume; running chats keep their mode. The setting is stored as `model_config.overrides.v1.inbox.agent`; the retired `model_config.inbox.agent` record and the old `inbox.agent.launcher` are never read. It does not touch the twin's switch, its rules or which computer it runs on (`inbox.agent.machine`), and the model does not decide what the twin may do (`docs/assistant/model-config.md`, "AI twin override"). Permission is the one inheritance exception: an unset AI-twin `permission_mode` means `default`, never Agents' `bypassPermissions`. The existing selector in this row makes an explicit AI-twin mode visible and editable, and clearing it restores `default`.

@@ -64,6 +64,13 @@ describe("运行隔离", () => {
     expect(open).toHaveBeenCalledWith("/admin/extensions?extension=rss%20hub#network", "_blank", "noopener");
     open.mockRestore();
   });
+  it("carries the owning assistant into the Admin network link", () => {
+    const open = vi.spyOn(window, "open").mockReturnValue(null);
+    act(() => root.render(<SandboxGroup s={blocked} id="rsshub" name="RSSHub" assistantId="work" />));
+    act(() => host.querySelector<HTMLButtonElement>("[data-sandbox-blocked] button")!.click());
+    expect(open).toHaveBeenCalledWith("/admin/extensions?extension=rsshub&assistant=work#network", "_blank", "noopener");
+    open.mockRestore();
+  });
   it("has no notice when nothing was blocked", () => {
     const html = renderToStaticMarkup(<SandboxGroup s={{ enabled: true, active: true, egress: { allowed: 12, denied: 0 } }} id="rsshub" name="RSSHub" />);
     expect(html).toContain("已拦截 0");

@@ -193,3 +193,31 @@ func TestRecentDirsLimitCountsDirectoriesNotPaths(t *testing.T) {
 		}
 	}
 }
+
+func TestDirsRecentOmitsExistingGoSuiteScratch(t *testing.T) {
+	if filepath.Separator != '/' {
+		t.Skip("Unix Go suite scratch path")
+	}
+	suite, err := os.MkdirTemp("/tmp", "persona-recent-test-suite.")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(suite) })
+	scratch := filepath.Join(suite, "TestStart", "002")
+	if err := os.MkdirAll(scratch, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	project := t.TempDir()
+	now := time.Now()
+	n := &Node{home: project, metas: map[string]quickMeta{
+		"test": {cwd: scratch, mtime: now},
+		"real": {cwd: project, mtime: now.Add(-time.Minute)},
+	}}
+	dirs, err := n.dirs(project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dirs.Recent) != 1 || dirs.Recent[0].Path != project {
+		t.Fatalf("recent directories = %+v, want only %q", dirs.Recent, project)
+	}
+}

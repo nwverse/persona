@@ -2,7 +2,12 @@ package extmgr
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
+	"slices"
+	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botport"
@@ -78,6 +83,17 @@ func (h *Manager) IntegrationChannels(ctx context.Context) ([]channel.View, erro
 	for _, pc := range h.extensionChannels() {
 		out = append(out, h.extensionChannelView(ctx, pc))
 	}
+	// A paused independent contribution still has settings and can be addressed through its extension.
+	if h.extensions != nil {
+		for _, p := range h.extensions.reg.Snapshots() {
+			for _, item := range p.Full.Channels() {
+				if item.Connector == "" && slices.Contains(p.Record.DisabledContributions, extension.ContributionKey("channel", item.ID)) {
+					out = append(out, channel.View{ID: item.ID, Name: item.Name, Kind: item.Kind, Source: channel.SourcePlugin,
+						Plugin: p.Record.ID, Installed: true, State: channel.StateDisabled, ReadOnly: p.ReadOnly()})
+				}
+			}
+		}
+	}
 	return out, nil
 }
 
@@ -122,9 +138,14 @@ func (h *Manager) IntegrationSubscriptions(ctx context.Context) ([]assistantwire
 		if push && name == "" {
 			name = i18n.T(h.contextLang(ctx), "subscriptions-pages.list.push_section")
 		}
+		availability, alert := subscriptionIntegrationState(sub.State)
+		var message string
+		if alert != "" && sub.Error != nil {
+			message = strings.TrimSpace(sub.Error.Message)
+		}
 		out = append(out, assistantwire.IntegrationSubscriptionRead{ID: assistantwire.IntegrationResourceID(sub.ID), Name: name,
 			Connector: assistantwire.IntegrationResourceID(sub.Connector), Extension: assistantwire.IntegrationResourceID(sub.Extension),
-			Availability: subscriptionIntegrationState(sub.State), Push: push})
+			Availability: availability, Push: push, AlertState: alert, AlertMessage: message})
 	}
 	return out, nil
 }
@@ -133,14 +154,56 @@ func (h *Manager) IntegrationSubscriptions(ctx context.Context) ([]assistantwire
 // so an existing settings link can report the module state.
 func (h *Manager) IntegrationServices(ctx context.Context) []assistantwire.IntegrationServiceRead {
 	l := h.contextLang(ctx)
-	botStatus, botReadOnly := h.integrationBotAvailability(ctx)
-	return []assistantwire.IntegrationServiceRead{
+	botStatus, credentialsReadOnly := h.integrationBotAvailability(ctx)
+	services := []assistantwire.IntegrationServiceRead{
 		{ID: "feishu-bot", Name: i18n.T(l, "hub-channels.feishu_name"), ModuleFeature: "module.lark",
 			Channel: channel.Feishu, Connector: "larkcli", Capability: assistantwire.IntegrationFilterCapabilityChannels,
-			Availability: botStatus, ConnectionReadOnly: botReadOnly},
+			Availability: botStatus, CredentialsReadOnly: credentialsReadOnly},
 		{ID: "mail", Name: i18n.T(l, "hub-self_settings.title_mail"), ModuleFeature: "module.mail",
 			Connector: "mail", Capability: assistantwire.IntegrationFilterCapabilityData,
-			Availability: h.integrationMailAvailability(ctx)},
+			Availability: h.integrationMailAvailability(ctx), ExternalSources: true},
+	}
+	if gateway, _ := h.extensions.apiRoute("/api/v1/lark/status"); gateway != nil {
+		services = append(services, assistantwire.IntegrationServiceRead{
+			ID: "lark", Name: i18n.T(l, "hub-self_settings.title_lark"), Connector: "lark",
+			Capability: assistantwire.IntegrationFilterCapabilityData, Availability: integrationLarkGatewayAvailability(ctx, gateway),
+			InboxAndSync: true, ExternalSources: true, LegacyConnectorAlias: true,
+		})
+	}
+	return services
+}
+
+func integrationLarkGatewayAvailability(ctx context.Context, gateway *hubExtension) assistantwire.IntegrationAvailability {
+	end, err := gateway.proc.BeginHTTP(ctx)
+	if err != nil {
+		return integrationReadFailed()
+	}
+	defer end()
+	// The projection route requires full access. The fixed status probe carries that role without a device credential.
+	ctx = withPrincipal(ctx, principal{Role: roleFull})
+	res, err := larkGatewayRequest(ctx, gateway, "status", nil)
+	if err != nil {
+		return integrationReadFailed()
+	}
+	defer res.Body.Close()
+	var status struct {
+		Configured *bool  `json:"configured"`
+		Connected  *bool  `json:"connected"`
+		Error      string `json:"error"`
+	}
+	if res.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(res.Body, larkDefaultMost)).Decode(&status) != nil ||
+		status.Configured == nil || status.Connected == nil {
+		return integrationReadFailed()
+	}
+	switch {
+	case status.Error != "":
+		return integrationUnavailable(assistantwire.IntegrationReasonRuntimeError)
+	case !*status.Configured:
+		return assistantwire.IntegrationAvailability{State: assistantwire.IntegrationStateNeedsSetup}
+	case !*status.Connected:
+		return integrationUnavailable(assistantwire.IntegrationReasonNotConnected)
+	default:
+		return integrationAvailable()
 	}
 }
 
@@ -238,19 +301,21 @@ func connectorIntegrationState(status string) assistantwire.IntegrationAvailabil
 	}
 }
 
-func subscriptionIntegrationState(state string) assistantwire.IntegrationAvailability {
+func subscriptionIntegrationState(state string) (assistantwire.IntegrationAvailability, assistantwire.IntegrationSubscriptionAlertState) {
 	switch state {
 	case subscriptions.StateOK:
-		return integrationAvailable()
+		return integrationAvailable(), ""
 	case subscriptions.StateOff:
-		return assistantwire.IntegrationAvailability{State: assistantwire.IntegrationStateDisabled}
+		return assistantwire.IntegrationAvailability{State: assistantwire.IntegrationStateDisabled}, ""
 	case subscriptions.StateNeedsRecipe:
-		return assistantwire.IntegrationAvailability{State: assistantwire.IntegrationStateNeedsSetup}
+		return assistantwire.IntegrationAvailability{State: assistantwire.IntegrationStateNeedsSetup}, assistantwire.IntegrationSubscriptionAlertStateNeedsRecipe
 	case subscriptions.StateNotConnected:
-		return integrationUnavailable(assistantwire.IntegrationReasonNotConnected)
+		return integrationUnavailable(assistantwire.IntegrationReasonNotConnected), assistantwire.IntegrationSubscriptionAlertStateNotConnected
 	case subscriptions.StateRateLimited:
-		return integrationUnavailable(assistantwire.IntegrationReasonRateLimited)
+		return integrationUnavailable(assistantwire.IntegrationReasonRateLimited), assistantwire.IntegrationSubscriptionAlertStateRateLimited
+	case subscriptions.StateFailing:
+		return integrationUnavailable(assistantwire.IntegrationReasonRuntimeError), assistantwire.IntegrationSubscriptionAlertStateFailing
 	default:
-		return integrationUnavailable(assistantwire.IntegrationReasonRuntimeError)
+		return integrationUnavailable(assistantwire.IntegrationReasonRuntimeError), ""
 	}
 }

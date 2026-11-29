@@ -178,6 +178,8 @@ Space ids carry no host kind, so a session's row names its host (`space_kind`), 
 
 Windows: herdr has native Windows support since 0.9.5; except live terminal, capabilities match above. Orca works too. See [windows.md](../operations/windows.md), "herdr."
 
+**Fresh TRAE CLI conversations in Herdr and Herdr App** use the terminal's own lifecycle state. A plain start can be matched by its exact conversation title and a same-thread log from its own foreground client. The [TRAE CLI integration](codex.md#trae-cli) describes the process-start and ambiguity checks.
+
 **Antigravity CLI panes** show chat history once the pane's conversation ID is known. Two sources report it, and either is
 enough: Persona's own hooks (below) and the hook installed by `herdr integration install antigravity-cli`. On Linux the
 node also reads it from the `presence/<conversation>.lock` the pane's foreground agy holds open, in herdr, Herdr App and
@@ -399,6 +401,9 @@ required evidence still opens the tab and leaves it open. Git worktrees, branche
   manager closes an Agent's tab when its session ends, through the user's close paths only (`session.retire` with
   `close_terminal`, plus `after_exit` for the shell an Agent that quit left): a done or cancelled task's idle Agent instead of
   stopping it, and an Agent seen running that then quit, told to (`/exit`, stop cause `exit`) or by itself (no stop cause).
+  For a runtime-backed task session that declares `capabilities.close`, has no terminal, and is not an assistant
+  conversation, the same path uses the runtime's own close; a runtime that declares a terminal remains refused, and an
+  older node's refusal leaves the session open.
   Not an end, so the terminal stays (until the grace period below, if it is on): the user's Stop, an idle stop, a restart. Never closed: a busy Agent (working, waiting
   for an answer, background work, running subagents or workflows, a `/loop`, queued messages, a server it runs), assistant
   conversations, other tools' sessions, Agents Persona did not start, panes without Persona's mark for the session. An
@@ -666,7 +671,7 @@ of them at once. A node on the default herdr server drives every **running** nam
   prefix (typed or not), and `space.rename` answers the name the space shows now, which the hub keys pins, mutes and to-do links by.
 - **Left alone**: stopped sessions, the `persona-<hash>` sessions of other nodes' data directories (`herdr/session.go`), names that cannot stand in an
   id, sessions explicitly blocked per computer (`PUT /api/v1/machines/{mid}/herdr/sessions/blocked`, #14898), and every other session on a node that runs on a session of its own or on a socket `HERDR_SOCKET_PATH` moved. Windows drives the default server only.
-- **Blocking named sessions (#14898)**: each computer keeps a blocked list of named herdr sessions (`herdr_sessions_blocked/<machine id>`, empty by default, configured in Web **Settings › Agents › Named herdr sessions** or `persona_settings` `agents.blocked_herdr_sessions`). The manager sends the list in `node.configure` (`herdr_sessions_blocked`), and the node persists it in `~/.persona/herdr-sessions-blocked.json` along with session IDs seen inside blocked sessions. When a named session is blocked, the node skips it in `herdrHost` discovery, snapshots, lookups and event streams, ends active terminal streams for it, and ignores hooks, standby replay, plugin permission polls, outside Claude processes, Codex process/rollout scans, runtime rows, and remembered offline transcripts from it (keeping assistant and kept sessions exempt). Unblocking immediately restores both live driving and remembered session IDs.
+- **Blocking named sessions (#14898)**: each computer keeps a blocked list of named herdr sessions (`herdr_sessions_blocked/<machine id>`, empty by default, configured in Web **Settings › Agents › Show or hide named sessions** or `persona_settings` `agents.blocked_herdr_sessions`). The manager sends the list in `node.configure` (`herdr_sessions_blocked`), and the node persists it in `~/.persona/herdr-sessions-blocked.json` along with session IDs seen inside blocked sessions. When a named session is blocked, the node skips it in `herdrHost` discovery, snapshots, lookups and event streams, ends active terminal streams for it, and ignores hooks, standby replay, plugin permission polls, outside Claude processes, Codex process/rollout scans, runtime rows, and remembered offline transcripts from it (keeping assistant and kept sessions exempt). Unblocking immediately restores both live driving and remembered session IDs.
 - **Pane identity from processes**: hooks, MCP calls, the pi extension (`herdrPaneOf`) and the process scans read `HERDR_SESSION` (or the session
   directory in `HERDR_SOCKET_PATH`) with `HERDR_PANE_ID` (`herdr.EnvSession`, `herdr.PaneOf`), so a hook in a named session's `w4:p1` never binds
   the default server's `w4:p1`. Hooks, MCP calls and the pi extension write panes as the default server sees them (`nodeclient.HookPane`), and the

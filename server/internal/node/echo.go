@@ -911,6 +911,21 @@ func (l *echoLog) known(id string) bool {
 // streams (no extra call to the runtime); otherwise the send's time alone says which lines came after it. Once its
 // row names a transcript here, its records are looked for there again (movesTo).
 
+// echoedRuntimeItems ties and tags a decoded runtime item slice in place (returning a cloned slice when tagged).
+func (n *Node) echoedRuntimeItems(id string, items []proto.Item) ([]proto.Item, bool) {
+	if !n.echoes.known(id) || len(items) == 0 {
+		return items, false
+	}
+	for _, r := range n.echoes.match(id, echoInRuntime, items) {
+		n.notifyEcho(r)
+	}
+	tagged := n.echoes.tag(id, echoInRuntime, items)
+	if &tagged[0] == &items[0] {
+		return items, false
+	}
+	return tagged, true
+}
+
 // echoedRaw ties and tags the items under field of a runtime's batch; anything that does not read as one passes as
 // it came.
 func (n *Node) echoedRaw(id string, raw json.RawMessage, field string) json.RawMessage {
@@ -922,11 +937,8 @@ func (n *Node) echoedRaw(id string, raw json.RawMessage, field string) json.RawM
 	if json.Unmarshal(raw, &batch) != nil || json.Unmarshal(batch[field], &items) != nil || len(items) == 0 {
 		return raw
 	}
-	for _, r := range n.echoes.match(id, echoInRuntime, items) {
-		n.notifyEcho(r)
-	}
-	tagged := n.echoes.tag(id, echoInRuntime, items)
-	if &tagged[0] == &items[0] {
+	tagged, changed := n.echoedRuntimeItems(id, items)
+	if !changed {
 		return raw // nothing changed
 	}
 	b, err := json.Marshal(tagged)

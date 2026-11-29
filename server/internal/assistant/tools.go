@@ -82,7 +82,10 @@ func (s *Service) tool(ctx context.Context, call ToolCall) proto.ToolResult {
 	if err := s.conversationAvailable(ctx, call.MachineID, call.SessionID); err != nil {
 		return proto.TextResult(err.Error(), true)
 	}
-	call.Name = compat.Tool(call.Name)
+	call.Name = compat.MCPToolIdentity(call.Name)
+	if err := s.toolVisibilityRefusal(ctx, call.MachineID, call.SessionID, call.Name); err != nil {
+		return proto.TextResult(i18n.Localize(err, s.lang(ctx)), true)
+	}
 	if err := s.guardRefusal(ctx, call.MachineID, call.SessionID, call.Name); err != nil {
 		return proto.TextResult(err.Error(), true)
 	}
@@ -861,18 +864,25 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		tier := strings.TrimSpace(a.Tier)
 		var tierChoice *tierPick // the tier's candidate when the tier gives the start its launcher
 		if tier != "" {
-			pick, err := s.pickTierCandidate(ctx, tier, tierFacts{Machine: am.ID})
+			pick, err := s.pickTierCandidate(ctx, tier, tierFacts{
+				Machine: am.ID, Launcher: strings.TrimSpace(a.Launcher), Model: a.Model,
+			})
 			if err != nil {
 				return "", fmt.Errorf("%w; no agent was started", err)
 			}
 			t := pick.Tier
 			model := a.Model
-			if !layTier(t, &a.Launcher, &a.Model, &a.Effort) {
+			layModel := a.Model
+			if a.Model != "" && pick.ResolvedModel != "" {
+				layModel = pick.ResolvedModel
+			}
+			if !layTier(t, &a.Launcher, &layModel, &a.Effort) {
 				tier = "" // a launcher of its own: the tier gives it nothing
 			} else {
+				model, a.Model = layModel, layModel
 				tierChoice = &pick
 				a.Host = cmp.Or(a.Host, t.startHost())
-				if a.Speed == "" && (model == "" || model == t.Model) {
+				if a.Speed == "" && (model == "" || proto.SameLauncherModel(model, t.Model)) {
 					a.Speed = t.Speed
 				}
 				if a.PermissionMode == "" && t.PermissionMode != "" {
@@ -1521,6 +1531,9 @@ func (s *Service) toolAskUser(ctx context.Context, machine, sessionID string, ar
 	if a.DecisionScope == "internal" && (a.WhyOwner != "" || a.OwnerAction != "") {
 		return "", errors.New("an owner reason or personal action cannot be labelled internal")
 	}
+	if a.DecisionScope == "internal" && s.justMeNow(machine, sessionID) {
+		return "", errors.New("cannot route an internal ask_user during a private (Just me) turn: decide execution details yourself or supply why_owner/owner_action for an owner decision")
+	}
 	expires := now.Add(askUserWait)
 	if !deadline.At.IsZero() {
 		// The deadline is kept as a time in the question's arguments (askDeadlineOf reads it back when it expires), and
@@ -1539,7 +1552,8 @@ func (s *Service) toolAskUser(ctx context.Context, machine, sessionID string, ar
 	}
 	ix := proto.Interaction{
 		ID: "ix_" + randomHex(6), MachineID: machine, SessionID: sessionID, SessionTitle: "Persona", Kind: proto.IxQuestion, CanCancel: true,
-		ToolName: "ask_user", ToolInput: args, CreatedAt: now.UTC(), ExpiresAt: expires.UTC(),
+		ToolName: "ask_user", ToolInput: args, DecisionClass: askUserDecisionClass(a.WhyOwner, a.OwnerAction),
+		CreatedAt: now.UTC(), ExpiresAt: expires.UTC(),
 	}
 	if c, ok := s.session(ctx, machine, sessionID); ok {
 		ix.Cwd = c.Cwd
@@ -2118,7 +2132,9 @@ func (s *Service) describeAgents(ctx context.Context, state, machine, query stri
 			b.WriteString(" · muted")
 		}
 		b.WriteString("\n")
-		if (state == "done" || state == "muted") && c.Work != nil && c.Work.Phase != proto.WorkWorking && c.Work.Line != "" {
+		// The work conclusion, where the snapshot gives a count and this filter for the rows (done, muted, and unread
+		// since #16606): what the row said there is read here.
+		if (state == "done" || state == "muted" || state == proto.StateUnread) && c.Work != nil && c.Work.Phase != proto.WorkWorking && c.Work.Line != "" {
 			fmt.Fprintf(&b, "    结论：%s\n", clip(oneLine(c.Work.Line), 200)) // i18n-ignore: agents_list output for the model, as the lines around it
 		}
 		for _, w := range runningWorkflows(c, now) { // its turn ended to wait for them: not done (#2935)

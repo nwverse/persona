@@ -7,7 +7,7 @@
 // module's page of its own (core/module-host.ts `standalonePages`): while that module is off there is no button.
 import { MoveToManager } from "../ManagerParts";
 import { hostedManagersForMachine, offlineManagerOf, useRoster } from "../../lib/managers";
-import { useEffect, useMemo, useRef, useState, type ComponentProps } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState, type ComponentProps } from "react";
 import { api, ApiError, enc, errorText, isAbort } from "../../lib/api";
 import { ago, byAttention, stateOf } from "../../lib/format";
 import { openUsageMap } from "../../lib/usage-map-link";
@@ -69,6 +69,7 @@ import { sessionWorkspace } from "../../lib/agent-repos";
 import { useWorkspaceCatalog, type HostWorkspace } from "../../lib/workspace-catalog";
 import { boardAgentPreset } from "../../lib/workspace-agent-preset";
 import { BotmuxSwitch } from "./BotmuxSwitch";
+import { PersonaSessionFilter } from "./PersonaSessionFilter";
 import { ENGINE_HOSTS } from "../../lib/engines";
 import { NodeHealth } from "./NodeHealth";
 import { UsageSection } from "./UsageSection";
@@ -88,6 +89,10 @@ const MachineDeploy = lazyOverlay<MachineDeployProps & { onClose: () => void }>(
     return <Deploy machine={props.machine} className={props.className} onDetails={props.onDetails} hostedManagers={props.hostedManagers} />;
   }),
 );
+
+// The computer's cloud server (docs/design/machine-cloud-ops.md "The web"): its own chunk, drawn on the management view;
+// it draws nothing without a binding or an enabled provider.
+const CloudSection = lazy(() => import("./CloudSection").then((m) => ({ default: m.CloudSection })));
 
 // RenameMachine edits what the hub calls the computer, in place of its title row: the hub writes hub.json and every
 // app and the computer's Persona Link follow (a machines event), with no restart or reconnect. Empty is its id again.
@@ -508,6 +513,7 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
       {management && <>
         <section>
           <Heading title={t("machines-machinedetail.configuration")} />
+          <PersonaSessionFilter />
           <EngineSection key={m.id} machine={m} heading={<h3 className="mb-2 flex items-center gap-2 text-sm font-medium text-ink"><Icon name="gear" size={14} />{t("machines-machinedetail.engine")}</h3>} />
           <div className="my-3 flex flex-wrap items-center gap-2">
             {canRename && (renaming ? <RenameMachine m={m} onDone={() => setRenaming(false)} /> :
@@ -529,6 +535,10 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
           />
           <HostedManagersList managers={hostedManagers} nodeVersion={m.node_version} className="border-t border-line px-4 py-3" />
         </section>
+
+        <Suspense fallback={null}>
+          <CloudSection mid={mid} machineName={m.name} heading={(title, right) => <Heading title={title} right={right} />} />
+        </Suspense>
 
         {m.computer && <ComputerSection mid={mid} computer={m.computer} online={online} manager={m.manager} />}
         {m.browser && <BrowserSection mid={mid} browser={m.browser} online={online} />}

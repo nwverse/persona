@@ -1006,30 +1006,50 @@ describe("TodoDetail dual template, default-expanded sections & status summary u
 
   it("keeps personal to-dos on the lightweight template under todos_v2=true", async () => {
     await render({ todos: dualTodos, todosV2: true, selectedId: "personal_note" });
-    // Personal template keeps no work_goal badge, status summary, subtasks, or agent CTAs;
-    // when eligible parent targets exist, the single unified ownership strip houses the Parent goal button without duplicating it on the title row (#16939).
+    // Personal template keeps sticky top bar with Complete primary CTA & Hand to agent secondary CTA,
+    // hides empty engineering panels (external sources, repos, workspace naming, Current Agents (0), causal trace, decisions, thread, wait-on-PR).
     expect(host.querySelector("[data-testid=todo-detail-template-badge]")).toBeNull();
-    expect(host.querySelector("[data-testid=todo-detail-ownership]")).toBeTruthy();
-    expect(host.querySelectorAll("[data-testid=todo-detail-change-parent]")).toHaveLength(1);
+    expect(host.querySelector("[data-testid=todo-detail-sticky-bar]")).toBeTruthy();
+    expect(host.querySelector("[data-testid=todo-detail-ownership]")).toBeNull();
     expect(host.querySelector("[data-testid=todo-detail-status-summary]")).toBeNull();
     expect(host.querySelector("[data-testid=todo-detail-personal-fields-toggle]")).toBeNull();
     expect(host.querySelector("[data-testid=todo-detail-subtasks]")).toBeNull();
+    expect(host.querySelector("[data-testid=todo-current-agents]")).toBeNull();
+    expect(host.querySelector("[data-testid=todo-causal-trace]")).toBeNull();
+    expect(host.querySelector("[data-testid=todo-decisions]")).toBeNull();
+    expect(host.querySelector("[data-testid=todo-workspace-naming-disclosure]")).toBeNull();
+    expect(host.querySelector("[data-todo-repositories]")).toBeNull();
+    expect(host.querySelector("[data-testid=todo-add-pr-blocker-btn]")).toBeNull();
     expect(host.querySelector("[data-testid=todo-plan]")).toBeTruthy();
     expect(host.querySelector("[data-testid=todo-plan-priority]")?.className).toContain("text-ink-3");
     expect(host.querySelector("[data-testid=todo-open-active-agent]")).toBeNull();
     expect(host.querySelector("[data-testid=todo-add-agent]")).toBeNull();
+    expect(host.querySelector("[data-testid=todo-toggle-done]")?.className).toContain("bg-accent-ink");
+    expect(host.querySelector("[data-testid=todo-hand-over]")).toBeTruthy();
 
-    // A lone personal to-do with no direction, parent, children, or eligible reorganization targets omits the ownership strip completely
+    // Parent goal action is available cleanly inside the ⋯ menu when eligible parents exist
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-testid=todo-detail-more-menu] button")!.click());
+    await flush();
+    const menuTexts = [...document.querySelectorAll<HTMLElement>("[role=menuitem]")].map((el) => el.textContent ?? "");
+    expect(menuTexts.some((txt) => txt.includes(t("todos.detail_change_parent")))).toBe(true);
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    await flush();
+
+    // A lone personal to-do with no direction, parent, children, or eligible reorganization targets omits the ownership breadcrumb
     await act(async () => root.unmount());
     root = createRoot(host);
     await render({ todos: [dualTodos[0]], todosV2: true, selectedId: "personal_note" });
     expect(host.querySelector("[data-testid=todo-detail-ownership]")).toBeNull();
   });
 
-  it("converges top overview strip, deduplicates meta row, keeps primary workspace expanded, and default-collapses secondary audit sections under todos_v2=true", async () => {
+  it("converges sticky top action bar, deduplicates meta row, keeps primary workspace expanded, and default-collapses secondary audit sections under todos_v2=true", async () => {
+    let decisionsFetchCount = 0;
     api.mockImplementation(async (path: string) => {
       if (path.includes("/kb")) return { items: kbProjects };
       if (path.startsWith("/todos/work_goal_active/decisions")) {
+        decisionsFetchCount++;
         return {
           decisions: [
             {
@@ -1061,69 +1081,82 @@ describe("TodoDetail dual template, default-expanded sections & status summary u
       conversations: [{ machine_id: "m1", session_id: "dir-platform", title: "Platform Direction" }],
     });
 
-    // Single consolidated top overview strip holds status, work-goal badge, agent count, direction, parent link, subtle priority, and primary CTA
-    const ownership = host.querySelector<HTMLElement>("[data-testid=todo-detail-ownership]")!;
+    // Sticky top action bar holds breadcrumbs on left and single primary CTA + secondary actions + ⋯ menu on right (#18345)
+    const stickyBar = host.querySelector<HTMLElement>("[data-testid=todo-detail-sticky-bar]")!;
+    expect(stickyBar).toBeTruthy();
+    expect(stickyBar.className).toContain("sticky");
+    expect(stickyBar.className).toContain("top-0");
+    expect(stickyBar.className).toContain("bg-surface/95");
+    expect(stickyBar.className).toContain("border-b");
+    const ownership = stickyBar.querySelector<HTMLElement>("[data-testid=todo-detail-ownership]")!;
     expect(ownership).toBeTruthy();
     expect(host.querySelector("[data-testid=todo-detail-status-summary]")).toBeNull();
-    expect(ownership.className).toContain("bg-inset");
-    expect(ownership.className).toContain("border-line");
-    expect(ownership.className).toContain("rounded-control");
-    expect(ownership.querySelector("[data-testid=todo-detail-summary-status]")?.textContent).toBeTruthy();
-    expect(ownership.querySelector("[data-testid=todo-detail-template-badge]")?.textContent).toBe(t("todos.detail_template_work_goal"));
+    expect(host.querySelector("[data-testid=todo-summary-open-active-agent]")).toBeNull();
     expect(ownership.querySelector("[data-testid=todo-detail-direction]")?.textContent).toContain("Platform Direction");
     const parentLink = ownership.querySelector<HTMLButtonElement>("[data-testid=todo-detail-parent-link]")!;
     expect(parentLink.textContent).toContain("Ship Todos V2");
-    const subtlePriority = ownership.querySelector<HTMLElement>("[data-testid=todo-detail-priority-subtle]")!;
-    expect(subtlePriority).toBeTruthy();
-    expect(subtlePriority.textContent).toContain(t("todos.priority_high"));
-    expect(subtlePriority.className).toContain("text-ink-3");
-    const summaryOpenAgentBtn = ownership.querySelector<HTMLButtonElement>("[data-testid=todo-summary-open-active-agent]")!;
-    expect(summaryOpenAgentBtn.textContent).toBe(t("todos.detail_open_active_agent"));
 
-    // Meta row beneath title does not repeat status badge or agent count for work goals
-    const metaRow = host.querySelector<HTMLElement>("[data-testid=todo-detail-meta]")!;
-    expect(metaRow).toBeTruthy();
-    expect(metaRow.querySelector("[data-testid=todo-detail-status]")).toBeNull();
-    expect(metaRow.textContent).not.toContain(t("todos.agent_count", { count: 1 }));
-
-    // Primary workspace (plan fields with muted priority, notes, active agents) stays expanded by default
-    expect(host.querySelector("[data-testid=todo-detail-personal-fields-toggle]")).toBeNull();
-    expect(host.querySelector("[data-testid=todo-plan]")).toBeTruthy();
-    expect(host.querySelector("[data-testid=todo-plan-priority]")?.className).toContain("text-ink-3");
-    expect(host.querySelector("[data-testid=todo-detail-notes-collapsed]")).toBeNull();
-    expect(host.querySelector<HTMLTextAreaElement>("textarea")?.value).toBe(longNotes);
-
-    // Secondary audit sections (decisions & participated history) start collapsed with counts and expand on click
-    const decisionsToggle = host.querySelector<HTMLButtonElement>("[data-testid=todo-decisions-toggle]")!;
-    expect(decisionsToggle).toBeTruthy();
-    expect(decisionsToggle.getAttribute("aria-expanded")).toBe("false");
-    expect(decisionsToggle.textContent).toContain(t("todos.decisions_section", { count: 1 }));
-    expect(host.querySelector("[data-testid=todo-decisions]")?.textContent).not.toContain("Keep sections expanded by default?");
-    await act(async () => decisionsToggle.click());
-    await flush();
-    expect(decisionsToggle.getAttribute("aria-expanded")).toBe("true");
-    expect(host.querySelector("[data-testid=todo-decisions]")?.textContent).toContain("Keep sections expanded by default?");
-
-    expect(host.querySelector("[data-testid=todo-detail]")?.textContent).not.toContain("Earlier planner");
-    const releasedToggle = [...host.querySelectorAll<HTMLButtonElement>("button[aria-expanded]")].find((b) =>
-      b.textContent?.includes(t("todos.released_section", { count: 1 })),
-    )!;
-    expect(releasedToggle).toBeTruthy();
-    expect(releasedToggle.getAttribute("aria-expanded")).toBe("false");
-    await act(async () => releasedToggle.click());
-    await flush();
-    expect(releasedToggle.getAttribute("aria-expanded")).toBe("true");
-    expect(host.querySelector("[data-testid=todo-detail]")?.textContent).toContain("Earlier planner");
-
-    // Dynamic footer action bar: Open active Agent primary CTA + safe Open PR link + demoted Add Agent button
-    const openAgentBtn = host.querySelector<HTMLButtonElement>("[data-testid=todo-open-active-agent]")!;
-    expect(openAgentBtn.textContent).toBe(t("todos.detail_open_active_agent"));
+    // Single primary blue CTA in sticky bar (no duplicate bottom action bar or second top blue CTA)
+    const openAgentBtns = host.querySelectorAll<HTMLButtonElement>("[data-testid=todo-open-active-agent]");
+    expect(openAgentBtns).toHaveLength(1);
+    expect(openAgentBtns[0].textContent).toBe(t("todos.detail_open_active_agent"));
+    expect(openAgentBtns[0].className).toContain("bg-accent-ink");
     const openPrLink = host.querySelector<HTMLAnchorElement>("[data-testid=todo-open-pr]")!;
     expect(openPrLink.getAttribute("href")).toBe("https://github.com/nwverse/persona/pull/14777");
     expect(openPrLink.getAttribute("target")).toBe("_blank");
     expect(openPrLink.getAttribute("rel")).toBe("noopener noreferrer");
-    const addAgentBtn = host.querySelector<HTMLButtonElement>("[data-testid=todo-add-agent]")!;
-    expect(addAgentBtn.textContent).toBe(t("todos.detail_add_agent"));
+
+    // Current Agents has no flex-1 blank void under todos_v2
+    expect(host.querySelector<HTMLElement>("[data-testid=todo-current-agents]")?.className).not.toContain("flex-1");
+
+    // Meta row beneath title is the single home for status badge & active agent count
+    const metaRow = host.querySelector<HTMLElement>("[data-testid=todo-detail-meta]")!;
+    expect(metaRow).toBeTruthy();
+    expect(metaRow.querySelector("[data-testid=todo-detail-status]")?.textContent).toBeTruthy();
+    expect(metaRow.textContent).toContain(t("todos.agent_count", { count: 1 }));
+
+    // Right detail pane relaxes max-w to 880px and elevates Notes directly before plan metadata (#17938)
+    const detailPane = host.querySelector<HTMLElement>("[data-testid=todo-detail]")!;
+    expect(detailPane.className).toContain("max-w-[880px]");
+    const notesEl = host.querySelector<HTMLElement>("[data-testid=todo-detail-notes]")!;
+    const planEl = host.querySelector<HTMLElement>("[data-testid=todo-plan]")!;
+    expect(notesEl).toBeTruthy();
+    expect(planEl).toBeTruthy();
+    expect(notesEl.compareDocumentPosition(planEl) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(host.querySelector("[data-testid=todo-plan-project]")?.className).toContain("max-w-md");
+    expect(host.querySelector("[data-testid=todo-plan-project]")?.className).not.toContain("max-w-56");
+
+    // Primary workspace (plan fields with muted priority, auto-grow title & notes, active agents) stays expanded by default
+    expect(host.querySelector("[data-testid=todo-detail-personal-fields-toggle]")).toBeNull();
+    expect(host.querySelector("[data-testid=todo-plan-priority]")?.className).toContain("text-ink-3");
+    expect(host.querySelector("[data-testid=todo-detail-notes-collapsed]")).toBeNull();
+    expect(host.querySelector<HTMLTextAreaElement>("[data-testid=todo-detail-notes-input]")?.value).toBe(longNotes);
+
+    // DecisionsSection starts collapsed and lazy-loads /decisions?all=1 ONLY on expand (#18345)
+    expect(decisionsFetchCount).toBe(0);
+    const decisionsToggle = host.querySelector<HTMLButtonElement>("[data-testid=todo-decisions-toggle]")!;
+    expect(decisionsToggle).toBeTruthy();
+    expect(decisionsToggle.getAttribute("aria-expanded")).toBe("false");
+    expect(decisionsToggle.textContent).toContain(t("todos.decisions_title"));
+    expect(host.querySelector("[data-testid=todo-decisions]")?.textContent).not.toContain("Keep sections expanded by default?");
+    await act(async () => decisionsToggle.click());
+    await flush();
+    expect(decisionsFetchCount).toBe(1);
+    expect(decisionsToggle.getAttribute("aria-expanded")).toBe("true");
+    expect(decisionsToggle.textContent).toContain("1");
+    expect(host.querySelector("[data-testid=todo-decisions]")?.textContent).toContain("Keep sections expanded by default?");
+
+    // Participated (released) agents sit in unified DetailAuditDisclosure and open read-only history on click
+    expect(host.querySelector("[data-testid=todo-detail]")?.textContent).not.toContain("Earlier planner");
+    const releasedToggle = host.querySelector<HTMLButtonElement>("[data-testid=todo-released-agents-toggle]")!;
+    expect(releasedToggle).toBeTruthy();
+    expect(releasedToggle.getAttribute("aria-expanded")).toBe("false");
+    expect(releasedToggle.textContent).toContain(t("todos.released_title"));
+    expect(releasedToggle.textContent).toContain("1");
+    await act(async () => releasedToggle.click());
+    await flush();
+    expect(releasedToggle.getAttribute("aria-expanded")).toBe("true");
+    expect(host.querySelector("[data-testid=todo-released-agent-open]")?.textContent).toContain("Earlier planner");
 
     // Clicking parent link navigates to parent goal, which displays its subtasks summary & checklist expanded by default
     await act(async () => parentLink.click());
@@ -1138,7 +1171,7 @@ describe("TodoDetail dual template, default-expanded sections & status summary u
 
     // Clicking a subtask with due_date keeps schedule/reminder expanded
     await act(async () =>
-      subtasks!.querySelector<HTMLButtonElement>('[data-subtask-id="work_goal_with_due"]')!.click(),
+      subtasks!.querySelector<HTMLButtonElement>('[data-testid=todo-detail-subtask-item][data-subtask-id="work_goal_with_due"]')!.click(),
     );
     await flush();
     expect(host.querySelector("[data-testid=todo-detail-personal-fields-toggle]")).toBeNull();
@@ -1147,6 +1180,7 @@ describe("TodoDetail dual template, default-expanded sections & status summary u
     // Turning todos_v2 off immediately reverts TodoDetail to legacy layout
     await act(async () => patchAssistant({ todos_v2: false }));
     await flush();
+    expect(host.querySelector("[data-testid=todo-detail-sticky-bar]")).toBeNull();
     expect(host.querySelector("[data-testid=todo-detail-ownership]")).toBeNull();
     expect(host.querySelector("[data-testid=todo-detail-status-summary]")).toBeNull();
     expect(host.querySelector("[data-testid=todo-detail-subtasks]")).toBeNull();
@@ -1205,23 +1239,27 @@ describe("TodoDetail dual template, default-expanded sections & status summary u
     await act(async () => root.render(<TodosView selectedId="complex_focus" />));
     await flush();
 
-    // Only ONE focus banner container exists; highest-priority blocked repo_gate renders immediately, others progressively fold
+    // Only ONE focus banner container exists; blocked repo_gate AND clickable active_blockers BOTH render immediately (#18345)
     expect(host.querySelectorAll("[data-testid=todo-detail-focus-banner]")).toHaveLength(1);
     const focus = host.querySelector<HTMLElement>("[data-testid=todo-detail-focus-banner]")!;
     expect(focus.getAttribute("data-focus-count")).toBe("4");
     expect(focus.querySelector("[data-testid=todo-detail-repo-gate]")).toBeTruthy();
+    expect(focus.querySelector("[data-testid=todo-active-blockers]")).toBeTruthy();
+    expect(focus.querySelector("[data-testid=todo-active-blocker-link]")).toBeTruthy();
+    expect(focus.querySelector("[data-testid=todo-cancel-blocker-blk_1]")).toBeTruthy();
     // No duplicate repo gate inside repositories section
     expect(host.querySelectorAll("[data-testid=todo-detail-repo-gate]")).toHaveLength(1);
-    // Secondary signals start collapsed behind one aria-expanded toggle
+    // Remaining secondary signals (wait + merge train) start collapsed behind clickable chips and one aria-expanded toggle
     const moreBtn = focus.querySelector<HTMLButtonElement>("[data-testid=todo-detail-focus-more]")!;
     expect(moreBtn.getAttribute("aria-expanded")).toBe("false");
     expect(focus.querySelector("[data-testid=todo-detail-focus-extra]")).toBeNull();
+    const waitChipBtn = focus.querySelector<HTMLButtonElement>("[data-testid=todo-detail-focus-chip-wait]")!;
+    expect(waitChipBtn.tagName).toBe("BUTTON");
 
-    // Expanding reveals blockers, wait info, and merge train inside the same unified focus banner
+    // Expanding reveals wait info and merge train inside the same unified focus banner
     await act(async () => moreBtn.click());
     await flush();
     expect(moreBtn.getAttribute("aria-expanded")).toBe("true");
-    expect(focus.querySelector("[data-testid=todo-active-blockers]")).toBeTruthy();
     expect(focus.querySelector("[data-testid=todo-detail-mergetrain]")).toBeTruthy();
     expect(focus.querySelector("[data-task-wait-info]")).toBeTruthy();
 
@@ -1350,25 +1388,31 @@ describe("TodosView slim header & left pane under todos_v2 (#14830)", () => {
     expect(toolbar.querySelector("[data-testid=todos-filter]")).toBeTruthy();
     expect(toolbar.querySelector("[data-testid=todos-reorganize-toggle]")).toBeTruthy();
 
-    // 3. Task rows: max 2 lines, no redundant status line, PR anchor, direction meta, subtle priority & pending decision preserved
+    // 3. Task rows: max 2 lines, no redundant status line, PR anchor, direction meta, icon-only subtle priority & pending decision preserved
     const workingRow = host.querySelector<HTMLElement>('[data-todo="task_pr_working"]')!;
     expect(workingRow.dataset.todoRowLayout).toBe("task-slim");
     expect(workingRow.querySelector("[data-testid=todo-status-line]")).toBeNull();
     expect(workingRow.querySelector("[data-testid=todo-slim-pr]")?.textContent).toBe("PR #14830");
     expect(workingRow.querySelector("[data-testid=todo-direction-tag]")?.textContent).toBe("Platform");
-    expect(workingRow.querySelector("[data-testid=todo-priority-subtle]")?.textContent).toContain(t("todos.priority_option_high"));
+    const workingPrio = workingRow.querySelector("[data-testid=todo-priority-subtle]")!;
+    expect(workingPrio.getAttribute("aria-label")).toBe(t("todos.priority_high"));
+    expect(workingPrio.textContent?.trim()).toBe("");
 
     const decisionRow = host.querySelector<HTMLElement>('[data-todo="task_decision"]')!;
     expect(decisionRow.dataset.todoRowLayout).toBe("task-slim");
     expect(decisionRow.querySelector("[data-testid=todo-ask]")?.textContent).toContain("Proceed with blue-green swap?");
-    expect(decisionRow.querySelector("[data-testid=todo-priority-subtle]")?.textContent).toContain(t("todos.priority_option_high"));
+    const decisionPrio = decisionRow.querySelector("[data-testid=todo-priority-subtle]")!;
+    expect(decisionPrio.getAttribute("aria-label")).toBe(t("todos.priority_high"));
+    expect(decisionPrio.textContent?.trim()).toBe("");
 
-    // 4. Personal to-do: minimal single-line layout with due date & subtle priority
+    // 4. Personal to-do: minimal single-line layout with due date & icon-only subtle priority
     const personalRow = host.querySelector<HTMLElement>('[data-todo="personal_due"]')!;
     expect(personalRow.dataset.todoRowLayout).toBe("personal-slim");
     expect(personalRow.querySelector("[data-testid=todo-slim-line2]")).toBeNull();
     expect(personalRow.querySelector("[data-testid=todo-due-compact]")?.textContent).toBeTruthy();
-    expect(personalRow.querySelector("[data-testid=todo-priority-subtle]")?.textContent).toContain(t("todos.priority_option_high"));
+    const personalPrio = personalRow.querySelector("[data-testid=todo-priority-subtle]")!;
+    expect(personalPrio.getAttribute("aria-label")).toBe(t("todos.priority_high"));
+    expect(personalPrio.textContent?.trim()).toBe("");
 
     // 5. Parked & Done sections start compactly folded with counts and external wait hint
     const parkedSec = host.querySelector<HTMLElement>('[data-testid="todo-section"][data-section="parked"]')!;
@@ -1514,16 +1558,23 @@ describe("TodoDetail single-item Change direction control under todos_v2 (#15653
       return {};
     });
 
+    const openDetailMenuAndClick = async (label: string) => {
+      await act(async () => host.querySelector<HTMLButtonElement>("[data-testid=todo-detail-more-menu] button")!.click());
+      await flush();
+      const item = [...document.querySelectorAll<HTMLElement>("[role=menuitem]")].find((el) =>
+        el.textContent?.includes(label),
+      )!;
+      expect(item, `menu item "${label}"`).toBeTruthy();
+      await act(async () => item.click());
+      await flush();
+    };
+
     await render({ todos: dirTodos, todosV2: true, selectedId: "goal_main", leaders, conversations });
 
-    const trigger = host.querySelector<HTMLButtonElement>("[data-testid=todo-detail-change-direction]")!;
-    expect(trigger).toBeTruthy();
-    expect(trigger.textContent).toContain(t("todos.detail_change_direction"));
     expect(host.querySelector("[data-testid=todo-detail-direction-panel]")).toBeNull();
 
-    // Open picker panel
-    await act(async () => trigger.click());
-    await flush();
+    // Open picker panel via sticky bar ⋯ menu
+    await openDetailMenuAndClick(t("todos.detail_change_direction"));
     expect(host.querySelector("[data-testid=todo-detail-direction-panel]")).toBeTruthy();
 
     // Parent goal has 1 child -> include_children checkbox is shown and defaults to true (#16138)
@@ -1570,9 +1621,8 @@ describe("TodoDetail single-item Change direction control under todos_v2 (#15653
     expect(host.querySelector("[data-testid=todo-detail-direction-panel]")).toBeNull();
     expect(host.querySelector("[data-testid=todo-detail-direction]")?.textContent).toContain("Growth");
 
-    // Re-open and uncheck include_children -> sends include_children=false to move only the parent
-    await act(async () => host.querySelector<HTMLButtonElement>("[data-testid=todo-detail-change-direction]")!.click());
-    await flush();
+    // Re-open via ⋯ menu and uncheck include_children -> sends include_children=false to move only the parent
+    await openDetailMenuAndClick(t("todos.detail_change_direction"));
     const includeBox2 = host.querySelector<HTMLInputElement>("[data-testid=todo-direction-include-children]")!;
     expect(includeBox2.checked).toBe(true);
     await act(async () => includeBox2.click());
@@ -1612,8 +1662,12 @@ describe("TodoDetail single-item Change direction control under todos_v2 (#15653
 
     await render({ todos: dirTodos, todosV2: true, selectedId: "sub_task", leaders, conversations });
 
-    const trigger = host.querySelector<HTMLButtonElement>("[data-testid=todo-detail-change-direction]")!;
-    await act(async () => trigger.click());
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-testid=todo-detail-more-menu] button")!.click());
+    await flush();
+    const dirMenuItem = [...document.querySelectorAll<HTMLElement>("[role=menuitem]")].find((el) =>
+      el.textContent?.includes(t("todos.detail_change_direction")),
+    )!;
+    await act(async () => dirMenuItem.click());
     await flush();
 
     // Leaf task has no children -> include_children is omitted
@@ -1635,10 +1689,10 @@ describe("TodoDetail single-item Change direction control under todos_v2 (#15653
     expect(host.querySelector("[data-testid=todo-detail-direction-error]")?.textContent).toContain("reorganize denied");
     expect(host.querySelector("[data-testid=todo-detail-direction-panel]")).toBeTruthy();
 
-    // Switching todos_v2 off removes both trigger and panel immediately
+    // Switching todos_v2 off removes both sticky bar and panel immediately
     await act(async () => patchAssistant({ todos_v2: false }));
     await flush();
-    expect(host.querySelector("[data-testid=todo-detail-change-direction]")).toBeNull();
+    expect(host.querySelector("[data-testid=todo-detail-sticky-bar]")).toBeNull();
     expect(host.querySelector("[data-testid=todo-detail-direction-panel]")).toBeNull();
   });
 });
@@ -1881,13 +1935,21 @@ describe("TodosView detail parent picker, item_type filter & toggle, and undo au
       return {};
     });
 
+    const openMoreMenuItem = async (label: string) => {
+      await act(async () => host.querySelector<HTMLButtonElement>("[data-testid=todo-detail-more-menu] button")!.click());
+      await flush();
+      const item = [...document.querySelectorAll<HTMLElement>("[role=menuitem]")].find((el) =>
+        el.textContent?.includes(label),
+      )!;
+      expect(item, `menu item "${label}"`).toBeTruthy();
+      await act(async () => item.click());
+      await flush();
+    };
+
     await render({ todos: uxTodos, todosV2: true, selectedId: "top_goal" });
 
-    // Open parent picker on top_goal: excludes self (top_goal), descendant (nested_sub), and done (auto_seen_task)
-    const trigger = host.querySelector<HTMLButtonElement>("[data-testid=todo-detail-change-parent]")!;
-    expect(trigger).toBeTruthy();
-    await act(async () => trigger.click());
-    await flush();
+    // Open parent picker via sticky bar ⋯ menu: excludes self (top_goal), descendant (nested_sub), and done (auto_seen_task)
+    await openMoreMenuItem(t("todos.detail_change_parent"));
 
     const select = host.querySelector<HTMLSelectElement>("[data-testid=todo-detail-parent-select]")!;
     const optionValues = [...select.options].map((o) => o.value);
@@ -1918,9 +1980,8 @@ describe("TodosView detail parent picker, item_type filter & toggle, and undo au
     expect(api).toHaveBeenCalledWith("/todos", expect.anything());
     expect(host.querySelector("[data-testid=todo-detail-parent-panel]")).toBeNull();
 
-    // Now open parent picker again and promote top_goal back to top-level in one click
-    await act(async () => host.querySelector<HTMLButtonElement>("[data-testid=todo-detail-change-parent]")!.click());
-    await flush();
+    // Now open parent picker again via ⋯ menu and promote top_goal back to top-level in one click
+    await openMoreMenuItem(t("todos.detail_change_parent"));
     const promoteBtn = host.querySelector<HTMLButtonElement>("[data-testid=todo-detail-parent-promote]")!;
     expect(promoteBtn).toBeTruthy();
     await act(async () => promoteBtn.click());
@@ -1939,10 +2000,10 @@ describe("TodosView detail parent picker, item_type filter & toggle, and undo au
       }),
     );
 
-    // Turning todos_v2 off removes the parent picker button immediately
+    // Turning todos_v2 off removes the sticky bar immediately
     await act(async () => patchAssistant({ todos_v2: false }));
     await flush();
-    expect(host.querySelector("[data-testid=todo-detail-change-parent]")).toBeNull();
+    expect(host.querySelector("[data-testid=todo-detail-sticky-bar]")).toBeNull();
   });
 
   it("filters by server item_type under todos_v2 and toggles personal/task in detail via PATCH /todos/{id}", async () => {
@@ -1996,7 +2057,7 @@ describe("TodosView detail parent picker, item_type filter & toggle, and undo au
     );
     expect(api).toHaveBeenCalledWith("/todos", expect.anything());
     expect(host.querySelector('[data-testid=todo-detail-item-type] [data-item-type="task"]')?.getAttribute("aria-checked")).toBe("true");
-    expect(host.querySelector("[data-testid=todo-detail-template-badge]")?.textContent).toBe(t("todos.detail_template_work_goal"));
+    expect(host.querySelector("[data-testid=todo-detail-template-badge]")).toBeNull();
   });
 
   it("exposes Mark unread button on seen/auto-seen todos under todos_v2 and calls DELETE /todos/{id}/seen", async () => {
@@ -2013,20 +2074,29 @@ describe("TodosView detail parent picker, item_type filter & toggle, and undo au
       return {};
     });
 
-    // Unseen open todo does not show Mark unread button
+    // Unseen open todo does not show Mark unread in ⋯ menu
     await render({ todos: uxTodos, todosV2: true, selectedId: "personal_note" });
-    expect(host.querySelector("[data-testid=todo-unsee-btn]")).toBeNull();
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-testid=todo-detail-more-menu] button")!.click());
+    await flush();
+    expect([...document.querySelectorAll<HTMLElement>("[role=menuitem]")].some((el) => el.textContent?.includes(t("todos.detail_mark_unread")))).toBe(false);
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    await flush();
 
-    // Auto-seen completed autonomous task shows Mark unread button
+    // Auto-seen completed autonomous task shows Mark unread inside sticky bar ⋯ menu
     await act(async () => root.unmount());
     root = createRoot(host);
     await render({ todos: uxTodos, todosV2: true, selectedId: "auto_seen_task" });
 
-    const unseeBtn = host.querySelector<HTMLButtonElement>("[data-testid=todo-unsee-btn]")!;
-    expect(unseeBtn).toBeTruthy();
-    expect(unseeBtn.textContent).toContain(t("todos.detail_mark_unread"));
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-testid=todo-detail-more-menu] button")!.click());
+    await flush();
+    const unseeItem = [...document.querySelectorAll<HTMLElement>("[role=menuitem]")].find((el) =>
+      el.textContent?.includes(t("todos.detail_mark_unread")),
+    )!;
+    expect(unseeItem).toBeTruthy();
 
-    await act(async () => unseeBtn.click());
+    await act(async () => unseeItem.click());
     await flush();
 
     expect(api).toHaveBeenCalledWith(
@@ -2035,10 +2105,10 @@ describe("TodosView detail parent picker, item_type filter & toggle, and undo au
     );
     expect(api).toHaveBeenCalledWith("/todos", expect.anything());
 
-    // Turning todos_v2 off hides the button immediately
+    // Turning todos_v2 off hides the sticky bar immediately
     await act(async () => patchAssistant({ todos_v2: false }));
     await flush();
-    expect(host.querySelector("[data-testid=todo-unsee-btn]")).toBeNull();
+    expect(host.querySelector("[data-testid=todo-detail-sticky-bar]")).toBeNull();
   });
 });
 
@@ -2130,11 +2200,14 @@ describe("TodosView detail active_blockers strip under todos_v2 (#16138)", () =>
       t("todos.active_blocker_attempts", { count: 2 }),
     );
 
-    // 3. todo_done -> plain target without retry badge
+    // 3. todo_done with unknown ID -> clickable button with safe localized label (never exposes raw todo_... ID)
     expect(items[2].querySelector("[data-testid=todo-active-blocker-kind]")?.textContent).toBe(
       t("todos.active_blocker_kind_todo_done"),
     );
-    expect(items[2].querySelector("[data-testid=todo-active-blocker-target]")?.textContent).toBe("todo_prereq_1");
+    const todoLink = items[2].querySelector<HTMLButtonElement>("[data-testid=todo-active-blocker-todo-link]")!;
+    expect(todoLink).toBeTruthy();
+    expect(todoLink.textContent).toBe(t("todos.active_blocker_linked_todo"));
+    expect(items[2].textContent).not.toContain("todo_prereq_1");
     expect(items[2].querySelector("[data-testid=todo-active-blocker-attempts]")).toBeNull();
 
     // Turning todos_v2 off hides the strip immediately
@@ -2286,5 +2359,861 @@ describe("TodosView detail active_blockers strip under todos_v2 (#16138)", () =>
     await flush();
     expect(host.querySelector("[data-testid=todo-active-blockers]")).toBeNull();
     expect(host.querySelector("[data-testid=todo-add-pr-blocker-btn]")).toBeNull();
+  });
+});
+
+describe("TodosView right-pane hierarchy reorder, compact chrome, blocker title resolution & deduplication (#17938)", () => {
+  it("resolves readable clickable todo titles for todo_done/todo_stage blockers, deduplicates matching wait state, and relaxes secondary chip width", async () => {
+    const prereqLocal: Todo = {
+      id: "todo_prereq_local",
+      title: "Govern Steam extension pipeline",
+      origin: "conv-main",
+      created_at: iso(6 * HOUR),
+      updated_at: iso(2 * HOUR),
+      view: view("working", "agent_running", "working", 0),
+    };
+    const prereqServerTitled: Todo = {
+      id: "todo_prereq_stage",
+      title: "Local fallback stage title",
+      origin: "conv-main",
+      created_at: iso(5 * HOUR),
+      updated_at: iso(2 * HOUR),
+      view: view("working", "agent_running", "working", 1),
+    };
+    const blockedByPrereq: Todo = {
+      id: "todo_blocked_dedup",
+      title: "Roll out Steam extension updates",
+      origin: "conv-main",
+      notes: "Tracking issue #1282: wait for prerequisite pipeline governance.",
+      supervision: { supervisor: "main", state: "parked", done_when: [] },
+      wait: { kind: "external_event", waiting_on: "Govern Steam extension pipeline" },
+      active_blockers: [
+        { id: "blk_local", kind: "todo_done", target_ref: "todo_prereq_local", state: "active" },
+        {
+          id: "blk_stage",
+          kind: "todo_stage",
+          target_ref: "todo_prereq_stage",
+          target_title: "Authoritative server stage title",
+          state: "active",
+        },
+      ],
+      created_at: iso(4 * HOUR),
+      updated_at: iso(1 * HOUR),
+      view: view("parked", "external_wait", "parked", 0),
+    };
+
+    await render({
+      todos: [blockedByPrereq, prereqLocal, prereqServerTitled],
+      todosV2: true,
+      selectedId: "todo_blocked_dedup",
+    });
+
+    // Duplicate prerequisite wait is merged into active blockers: single entry, no folded wait chip or toggle
+    const focus = host.querySelector<HTMLElement>("[data-testid=todo-detail-focus-banner]")!;
+    expect(focus).toBeTruthy();
+    expect(focus.getAttribute("data-focus-count")).toBe("1");
+    expect(focus.querySelector("[data-testid=todo-detail-focus-chip-wait]")).toBeNull();
+    expect(focus.querySelector("[data-testid=todo-detail-focus-more]")).toBeNull();
+
+    // Zero raw todo_... IDs exposed; server target_title preferred, local allTodosById fallback used
+    expect(focus.textContent).not.toContain("todo_prereq_local");
+    expect(focus.textContent).not.toContain("todo_prereq_stage");
+    const links = [...focus.querySelectorAll<HTMLButtonElement>("[data-testid=todo-active-blocker-todo-link]")];
+    expect(links).toHaveLength(2);
+    expect(links[0].textContent).toBe("Govern Steam extension pipeline");
+    expect(links[1].textContent).toBe("Authoritative server stage title");
+
+    // Unstarted task with no linked agents omits TaskCompletionCheck and collapses empty ReviewChecklist inline
+    expect(host.querySelector("[data-testid=task-completion-check]")).toBeNull();
+    const review = host.querySelector<HTMLElement>("[data-testid=review-checklist]")!;
+    expect(review).toBeTruthy();
+    expect(review.getAttribute("data-compact-empty")).toBe("true");
+    expect(review.className).not.toContain("bg-inset");
+
+    // Notes sits directly below focus banner and before plan metadata & review checklist
+    const notesEl = host.querySelector<HTMLElement>("[data-testid=todo-detail-notes]")!;
+    const planEl = host.querySelector<HTMLElement>("[data-testid=todo-plan]")!;
+    expect(focus.compareDocumentPosition(notesEl) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(notesEl.compareDocumentPosition(planEl) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(planEl.compareDocumentPosition(review) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    // Clicking prerequisite blocker button navigates to that prerequisite todo
+    await act(async () => links[0].click());
+    await flush();
+    expect(host.querySelector<HTMLTextAreaElement>("[data-testid=todo-detail-title]")?.value).toBe(
+      "Govern Steam extension pipeline",
+    );
+  });
+
+  it("keeps distinct wait unmerged with relaxed chip width, keeps criteria-populated ReviewChecklist expanded, and renders compact TaskCompletionCheck when agents exist", async () => {
+    const startedWithCriteria: Todo = {
+      id: "todo_started_criteria",
+      title: "Verify release checklist",
+      origin: "conv-main",
+      notes: "Important verification context",
+      agents: [{ machine_id: "m1", session_id: "s-past", linked_at: iso(3 * HOUR), released_at: iso(1 * HOUR), title: "Past worker" }],
+      supervision: { supervisor: "main", state: "", done_when: ["All integration tests green"] },
+      wait: { kind: "person_reply", waiting_on: "Release owner approval on staging rollout", wake_condition: "Owner replies" },
+      active_blockers: [{ id: "blk_pr", kind: "external_pr", target_ref: "https://github.com/nwverse/persona/pull/17938", state: "active" }],
+      created_at: iso(4 * HOUR),
+      updated_at: iso(1 * HOUR),
+      view: view("parked", "external_wait", "parked", 0),
+    };
+
+    await render({ todos: [startedWithCriteria], todosV2: true, selectedId: "todo_started_criteria" });
+
+    // Distinct person_reply wait stays as secondary chip with relaxed max-w-md (not max-w-52)
+    const waitChip = host.querySelector<HTMLElement>("[data-testid=todo-detail-focus-chip-wait]")!;
+    expect(waitChip).toBeTruthy();
+    expect(waitChip.className).toContain("max-w-md");
+    expect(waitChip.className).not.toContain("max-w-52");
+
+    // ReviewChecklist stays expanded when acceptance criteria exist
+    const review = host.querySelector<HTMLElement>("[data-testid=review-checklist]")!;
+    expect(review.getAttribute("data-compact-empty")).toBeNull();
+    expect(review.textContent).toContain("All integration tests green");
+
+    // TaskCompletionCheck renders in compact single-row mode with explanation tucked behind InfoTip
+    const check = host.querySelector<HTMLElement>("[data-testid=task-completion-check]")!;
+    expect(check).toBeTruthy();
+    expect(check.getAttribute("data-compact")).toBe("true");
+    expect(check.textContent).not.toContain(t("todos.check_explanation"));
+    const infoBtn = check.querySelector<HTMLButtonElement>(`button[aria-label="${t("ui-atoms.about", { name: t("todos.check_section") })}"]`)!;
+    expect(infoBtn).toBeTruthy();
+    await act(async () => infoBtn.click());
+    for (let i = 0; i < 40 && !document.querySelector('[role="tooltip"]'); i++) {
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 10));
+      });
+    }
+    expect(document.querySelector('[role="tooltip"]')?.textContent).toContain(t("todos.check_explanation"));
+
+    // Turning todos_v2 off restores legacy expanded completion check, legacy max-w-[760px] detail width, and max-w-56 project select
+    await act(async () => patchAssistant({ todos_v2: false }));
+    await flush();
+    expect(host.querySelector<HTMLElement>("[data-testid=task-completion-check]")?.getAttribute("data-compact")).toBeNull();
+    expect(host.querySelector<HTMLElement>("[data-testid=task-completion-check]")?.textContent).toContain(t("todos.check_explanation"));
+    expect(host.querySelector<HTMLElement>("[data-testid=todo-detail]")?.className).toContain("max-w-[760px]");
+    expect(host.querySelector<HTMLElement>("[data-testid=todo-plan-project]")?.className).toContain("max-w-56");
+  });
+
+  it("uses wait.waiting_on as readable title fallback when a single internal todo blocker is not loaded locally", async () => {
+    const blockedUnloaded: Todo = {
+      id: "todo_blocked_unloaded",
+      title: "Downstream task",
+      wait: { kind: "external_event", waiting_on: "Archived prerequisite title" },
+      active_blockers: [{ id: "blk_archived", kind: "todo_done", target_ref: "todo_archived_999", state: "active" }],
+      created_at: iso(3 * HOUR),
+      updated_at: iso(1 * HOUR),
+      view: view("parked", "external_wait", "parked", 0),
+    };
+
+    await render({ todos: [blockedUnloaded], todosV2: true, selectedId: "todo_blocked_unloaded" });
+
+    const focus = host.querySelector<HTMLElement>("[data-testid=todo-detail-focus-banner]")!;
+    expect(focus.getAttribute("data-focus-count")).toBe("1");
+    expect(focus.textContent).toContain("Archived prerequisite title");
+    expect(focus.textContent).not.toContain("todo_archived_999");
+  });
+});
+
+describe("TodosView left-list density, direction header & readable shared blockers under todos_v2 (#17938 Sub-PR 1)", () => {
+  const densityTodos: Todo[] = [
+    {
+      id: "todo_e8acf635da201b7a",
+      title: "Stabilize Steam extension pipeline",
+      direction_id: "dir-steam",
+      effective_direction_id: "dir-steam",
+      effective_direction_name: "Steam Extension",
+      priority: "high",
+      agents: [{ machine_id: "m1", session_id: "s-steam", linked_at: iso(2 * HOUR) }],
+      created_at: iso(8 * HOUR),
+      updated_at: iso(1 * HOUR),
+      view: view("working", "agent_running", "working", 0),
+    },
+    {
+      id: "todo_child_direct",
+      title: "Unstarted placeholder child",
+      part_of: "todo_e8acf635da201b7a",
+      direction_id: "dir-steam",
+      effective_direction_id: "dir-steam",
+      effective_direction_name: "Steam Extension",
+      origin: "conv-main",
+      repo_gate: {
+        state: "missing_pr",
+        target_count: 1,
+        ready_count: 0,
+        reference_count: 0,
+        blocking_repo: "nwverse/persona",
+        reason: "missing_pr",
+      },
+      created_at: iso(7 * HOUR),
+      updated_at: iso(2 * HOUR),
+      view: view("working", "rest", "working", 1),
+    },
+    {
+      id: "todo_grandchild",
+      title: "Grandchild waiting on prerequisite",
+      part_of: "todo_child_direct",
+      direction_id: "dir-steam",
+      effective_direction_id: "dir-steam",
+      effective_direction_name: "Steam Extension",
+      wait: { kind: "external_event", waiting_on: "todo_e8acf635da201b7a" },
+      created_at: iso(6 * HOUR),
+      updated_at: iso(2 * HOUR),
+      view: view("waiting", "external_wait", "waiting", 2),
+    },
+    {
+      id: "todo_pr_dup",
+      title: "Land PR #1446 without duplicate line-2 PR number",
+      direction_id: "dir-steam",
+      effective_direction_id: "dir-steam",
+      effective_direction_name: "Steam Extension",
+      pr_url: "https://github.com/nwverse/persona/pull/1446",
+      wait: { kind: "external_event", waiting_on: "PR #1446 (nwverse/persona)" },
+      repo_gate: {
+        state: "awaiting_review",
+        target_count: 1,
+        ready_count: 0,
+        reference_count: 0,
+        blocking_repo: "nwverse/persona",
+        reason: "review_required",
+      },
+      created_at: iso(5 * HOUR),
+      updated_at: iso(1 * HOUR),
+      view: view("waiting", "pr_merge", "waiting", 3),
+    },
+    {
+      id: "todo_delivered_ready",
+      title: "Delivered task awaiting owner verification",
+      direction_id: "dir-steam",
+      effective_direction_id: "dir-steam",
+      effective_direction_name: "Steam Extension",
+      ask: { verdict: "Done: please verify results", asked_at: iso(1 * HOUR), outcome: "done" },
+      repo_gate: {
+        state: "ready",
+        target_count: 1,
+        ready_count: 1,
+        reference_count: 0,
+        reason: "all_targets_ready",
+      },
+      created_at: iso(4 * HOUR),
+      updated_at: iso(1 * HOUR),
+      view: view("just_finished", "finished_unseen", "ready", 0),
+    },
+    {
+      id: "todo_steam_done",
+      title: "Shipped earlier Steam fix",
+      direction_id: "dir-steam",
+      effective_direction_id: "dir-steam",
+      effective_direction_name: "Steam Extension",
+      done_at: iso(3 * HOUR),
+      created_at: iso(9 * HOUR),
+      updated_at: iso(3 * HOUR),
+      view: view("done", "closed", "done", 0),
+    },
+  ];
+
+  const densityBoard: TodoBoardProjection = {
+    status_groups: [
+      {
+        key: "in_progress",
+        total_count: 2,
+        visible_count: 2,
+        entries: [
+          {
+            todo_id: "todo_e8acf635da201b7a",
+            folded_child_ids: ["todo_child_direct", "todo_grandchild"],
+            folded_count: 2,
+          },
+          { todo_id: "todo_pr_dup" },
+        ],
+      },
+      {
+        key: "pending_review",
+        total_count: 1,
+        visible_count: 1,
+        entries: [{ todo_id: "todo_delivered_ready" }],
+      },
+      {
+        key: "done",
+        total_count: 1,
+        visible_count: 1,
+        entries: [{ todo_id: "todo_steam_done" }],
+      },
+    ],
+    direction_groups: [
+      {
+        direction_id: "dir-steam",
+        label: "Steam Extension",
+        counts: { needs_you: 0, in_progress: 3, pending_review: 1, waiting: 1, done: 1, total: 6 },
+        todo_ids: [
+          "todo_e8acf635da201b7a",
+          "todo_child_direct",
+          "todo_grandchild",
+          "todo_pr_dup",
+          "todo_delivered_ready",
+          "todo_steam_done",
+        ],
+      },
+    ],
+    sidebar_tree: [],
+    counts: {
+      needs_you: 0,
+      in_progress: 3,
+      pending_review: 1,
+      waiting: 1,
+      someday: 0,
+      done: 1,
+      open_total: 5,
+    },
+  };
+
+  it("deduplicates direction & nested parent badges, tones down repo_gate & wait cues, prevents clipped direction arcs, and resolves raw todo_... shared blockers", async () => {
+    const rawTodoSharedBlocker = [
+      {
+        key: "target:todo_e8acf635da201b7a",
+        kind: "external_target",
+        label: "todo_e8acf635da201b7a",
+        todo_ids: ["todo_child_direct", "todo_grandchild"],
+        count: 2,
+      },
+    ];
+    api.mockImplementation(async (path: string) => {
+      if (path.includes("/kb")) return { items: kbProjects };
+      if (path === "/todos/mergetrain") {
+        return {
+          repos: [],
+          by_todo: {
+            todo_pr_dup: { repo_key: "nwverse/persona", position: 3, state: "queued" },
+          },
+        };
+      }
+      return {};
+    });
+
+    await render({
+      todos: densityTodos,
+      todoBoard: densityBoard,
+      sharedBlockers: rawTodoSharedBlocker,
+      sessions: {
+        m1: [
+          {
+            id: "s-steam",
+            machine_id: "m1",
+            session_id: "s-steam",
+            agent: "claude",
+            title: "Steam worker",
+            cwd: "/repo",
+            state: "working",
+            updated_at: iso(1 * 60_000),
+          },
+        ],
+      },
+      todosV2: true,
+      grouping: "direction",
+      leaders: ["dir-steam"],
+      conversations: [{ machine_id: "m1", session_id: "dir-steam", title: "Steam Extension" }],
+      selectedId: "todo_pr_dup",
+    });
+
+    // 1. SharedBlockersStrip resolves raw todo_... ID to readable title and never leaks raw todo_... ID
+    const strip = host.querySelector<HTMLElement>("[data-testid=todos-shared-blockers]")!;
+    expect(strip).toBeTruthy();
+    expect(strip.textContent).toContain("Stabilize Steam extension pipeline");
+    expect(strip.textContent).not.toContain("todo_e8acf635da201b7a");
+    const openBlockerBtn = strip.querySelector<HTMLButtonElement>("[data-testid=shared-blocker-open-todo]")!;
+    expect(openBlockerBtn).toBeTruthy();
+
+    // 2. Direction grouping suppresses redundant inline direction badges on every row
+    const dirGroup = host.querySelector<HTMLElement>('[data-testid="todo-group"][data-group="direction:dir-steam"]')!;
+    expect(dirGroup).toBeTruthy();
+    expect(dirGroup.querySelectorAll("[data-testid=todo-direction-tag]")).toHaveLength(0);
+
+    // 3. Nested children inside TodoHierarchyRow omit redundant parent goal tags
+    const nestedBox = dirGroup.querySelector<HTMLElement>('[data-testid="todo-goal-children"][data-parent="todo_e8acf635da201b7a"]')!;
+    expect(nestedBox).toBeTruthy();
+    expect(nestedBox.querySelectorAll("[data-testid=todo-parent-goal]")).toHaveLength(0);
+
+    // 4. Expanded direction header omits stray running arc next to "✓ Done 1" and protects overflow cleanly
+    const headerRow = dirGroup.firstElementChild as HTMLElement;
+    expect(headerRow.className).toContain("overflow-hidden");
+    expect(headerRow.querySelector("button[aria-expanded]")?.className).toContain("overflow-hidden");
+    expect(dirGroup.querySelector("[data-direction-counts] [data-shape='arc']")).toBeNull();
+    expect(dirGroup.querySelector("[data-testid=todo-direction-review-done]")).toBeTruthy();
+
+    // Folding the direction header shows the working arc inside a non-clipping wrapper since s-steam is working
+    await act(async () => headerRow.querySelector<HTMLButtonElement>("button[aria-expanded]")!.click());
+    await flush();
+    expect(dirGroup.querySelector("[data-direction-counts] [data-shape='arc']")).toBeTruthy();
+    await act(async () => headerRow.querySelector<HTMLButtonElement>("button[aria-expanded]")!.click());
+    await flush();
+
+    // 5. Unstarted placeholder task omits missing_pr repo_gate alarm
+    expect(dirGroup.querySelector('[data-todo="todo_child_direct"] [data-testid="todo-row-repo-gate"]')).toBeNull();
+
+    // 6. Grandchild wait cue resolves raw todo_... ID with concise prerequisite prefix
+    const grandchildCue = dirGroup.querySelector('[data-todo="todo_grandchild"] [data-testid="todo-slim-cue"]')?.textContent ?? "";
+    expect(grandchildCue).toContain("Stabilize Steam extension pipeline");
+    expect(grandchildCue).not.toContain("todo_e8acf635da201b7a");
+
+    // 7. Single-repo PR row keeps PR #1446 on line 1, omits duplicate PR #1446 on line 2, omits redundant repo_gate, and shows concise queued merge-train
+    const prRow = dirGroup.querySelector<HTMLElement>('[data-todo="todo_pr_dup"]')!;
+    expect(prRow.querySelector("[data-testid=todo-slim-pr]")?.textContent).toBe("PR #1446");
+    expect(prRow.querySelector("[data-testid=todo-row-repo-gate]")).toBeNull();
+    const prCue = prRow.querySelector("[data-testid=todo-slim-cue]")?.textContent ?? "";
+    expect(prCue).not.toContain("1446");
+    expect(prRow.querySelector("[data-testid=todo-mergetrain-badge]")?.textContent).toBe(t("todos.slim_mergetrain_queued", { position: 3 }));
+
+    // 8. Delivered / awaiting-review task omits green ready repo_gate badge so the ask cue owns line 2
+    const deliveredRow = dirGroup.querySelector<HTMLElement>('[data-todo="todo_delivered_ready"]')!;
+    expect(deliveredRow.querySelector("[data-testid=todo-row-repo-gate]")).toBeNull();
+    expect(deliveredRow.querySelector("[data-testid=todo-ask]")?.textContent).toBe("Done: please verify results");
+
+    // 9. Clicking the open-todo button in SharedBlockersStrip selects the prerequisite todo
+    await act(async () => openBlockerBtn.click());
+    await flush();
+    expect(host.querySelector<HTMLTextAreaElement>("[data-testid=todo-detail-title]")?.value).toBe(
+      "Stabilize Steam extension pipeline",
+    );
+  });
+
+  it("maintains full en/zh-Hans/ja parity for all #17938 Sub-PR 1 localization keys", async () => {
+    const [enTodos, zhTodos, jaTodos] = await Promise.all([
+      import("../i18n/locales/en/todos.json"),
+      import("../i18n/locales/zh-Hans/todos.json"),
+      import("../i18n/locales/ja/todos.json"),
+    ]);
+    const keys = [
+      "shared_blockers_region",
+      "shared_blockers_title",
+      "shared_blockers_unknown_todo",
+      "repo_gate_row_ready",
+      "repo_gate_row_blocked",
+      "repo_gate_row_pending",
+      "slim_wait_prereq",
+      "slim_wait_prereq_target",
+      "slim_wait_target",
+      "slim_wait_reply",
+      "slim_wait_reply_target",
+      "slim_wait_merge_review",
+      "slim_wait_merge_review_target",
+      "slim_wait_pr_merge",
+      "slim_wait_pr_merge_target",
+      "slim_wait_date",
+      "slim_wait_date_target",
+      "slim_wait_agent_target",
+      "slim_pr_ci_failed",
+      "slim_pr_conflicts",
+      "slim_pr_changes",
+      "slim_pr_checks_pending",
+      "slim_mergetrain_queued",
+    ] as const;
+    for (const key of keys) {
+      expect(enTodos.default[key], `en.${key}`).toBeTruthy();
+      expect(zhTodos.default[key], `zh-Hans.${key}`).toBeTruthy();
+      expect(jaTodos.default[key], `ja.${key}`).toBeTruthy();
+    }
+    expect(zhTodos.default.shared_blockers_title).toBe("公共卡点 · {count}");
+    expect(zhTodos.default.shared_blockers_region).toBe("公共卡点");
+    expect(jaTodos.default.shared_blockers_title).toBe("共通ブロッカー · {count}");
+  });
+
+  it("enforces neutral attention surfaces, AA accent-ink checks, unified entity icons, and item-type order (#18345)", async () => {
+    const dir = "dir-core";
+    const ask = {
+      outcome: "decide",
+      verdict: "Ship?",
+      question: "Ship now?",
+      asked_at: iso(15 * 60_000),
+      options: [{ label: "Yes" }, { label: "Later" }],
+    };
+    const makeTodo = (id: string, title: string, patch: Partial<Todo> = {}): Todo => ({
+      id,
+      title,
+      created_at: iso(5 * HOUR),
+      updated_at: iso(HOUR),
+      ...patch,
+    });
+    const parent = makeTodo("parent", "Release milestone", {
+      direction_id: dir,
+      effective_direction_id: dir,
+      effective_direction_name: "Core Platform",
+    });
+    const child = makeTodo("child", "Polish visual baseline", {
+      part_of: "parent",
+      direction_id: dir,
+      effective_direction_id: dir,
+      effective_direction_name: "Core Platform",
+      origin: "conv-1",
+      ask,
+      agents: [{ machine_id: "m1", session_id: "s-rel", linked_at: iso(4 * HOUR), released_at: iso(HOUR), title: "Old agent" }],
+    });
+    const secondDecide = makeTodo("decide-2", "Second pending decision", {
+      origin: "conv-1",
+      ask,
+    });
+    const doneItem = makeTodo("done-item", "Already done", { done_at: iso(HOUR) });
+    const cancelledItem = makeTodo("cancel-item", "Cancelled work", { done_at: iso(HOUR), cancelled_at: iso(HOUR) });
+
+    await render({
+      todosV2: true,
+      grouping: "folder",
+      todos: [parent, child, secondDecide, doneItem, cancelledItem],
+      selectedId: "child",
+      leaders: [dir],
+      conversations: [{ machine_id: "m1", session_id: dir, title: "Core Platform" }],
+    });
+
+    // Header needs-you pill and Decision Queue strip use neutral bg-field text-attention shadow-hairline (never bg-orange-tint)
+    const headerPill = host.querySelector<HTMLElement>("[data-testid=todos-header-attention]")!;
+    expect(headerPill.className).toContain("bg-field");
+    expect(headerPill.className).toContain("text-attention");
+    expect(headerPill.className).toContain("shadow-hairline");
+    expect(headerPill.className).not.toContain("bg-orange-tint");
+
+    const dqBtn = host.querySelector<HTMLElement>("[data-testid=todos-decision-queue-open]")!;
+    expect(dqBtn.className).toContain("bg-field");
+    expect(dqBtn.className).toContain("text-attention");
+    expect(dqBtn.className).toContain("shadow-hairline");
+    expect(dqBtn.className).not.toContain("bg-orange-tint");
+
+    // Fold buttons carry whitespace-nowrap
+    expect(host.querySelector<HTMLElement>("[data-testid=todos-done-fold]")?.className).toContain("whitespace-nowrap");
+    expect(host.querySelector<HTMLElement>("[data-testid=todos-cancelled-fold]")?.className).toContain("whitespace-nowrap");
+
+    // Detail item-type switcher matches list order: personal first, then task
+    const typeButtons = [...host.querySelectorAll<HTMLButtonElement>("[data-testid=todo-detail-item-type] button")];
+    expect(typeButtons.map((b) => b.dataset.itemType)).toEqual(["personal", "task"]);
+
+    // Released agents fold button carries whitespace-nowrap
+    const releasedBtn = [...host.querySelectorAll<HTMLButtonElement>("[data-testid=todo-detail] button[aria-expanded]")]
+      .find((b) => b.textContent?.includes("1"));
+    expect(releasedBtn?.className).toContain("whitespace-nowrap");
+  });
+});
+
+describe("TodosView Sub-PR 3 scene-based detail workspace, sticky bar, subtasks/after, and editor ergonomics (#18345)", () => {
+  it("preserves non-empty historical attachments on personal todos while keeping empty engineering panels hidden", async () => {
+    const personalWithHistory: Todo = {
+      id: "personal_hist",
+      title: "Personal with history",
+      item_type: "personal",
+      audience: "human",
+      thread: { channel: "feishu", chat_id: "oc_1", thread_id: "omt_9", title: "Family chat" },
+      agents: [
+        { machine_id: "m1", session_id: "s-hist", linked_at: iso(5 * HOUR), released_at: iso(2 * HOUR), title: "Past helper", cwd: "/home/me" },
+      ],
+      after: ["prereq_1"],
+      created_at: iso(6 * HOUR),
+      updated_at: iso(1 * HOUR),
+      view: view("todo", "rest", "todo", 0),
+    };
+    const prereqTodo: Todo = {
+      id: "prereq_1",
+      title: "Buy train ticket",
+      item_type: "personal",
+      created_at: iso(7 * HOUR),
+      updated_at: iso(2 * HOUR),
+      view: view("todo", "rest", "todo", 0),
+    };
+
+    seed({ features: ["todo_view", "todo_threads"] });
+    await render({ todos: [personalWithHistory, prereqTodo], todosV2: true, selectedId: "personal_hist" });
+    seed({ features: ["todo_view", "todo_threads"] });
+    await act(async () => root.render(<TodosView selectedId="personal_hist" />));
+    await flush();
+
+    // Empty engineering panels remain hidden on personal template
+    expect(host.querySelector("[data-testid=todo-current-agents]")).toBeNull();
+    expect(host.querySelector("[data-testid=todo-causal-trace]")).toBeNull();
+    expect(host.querySelector("[data-testid=todo-decisions]")).toBeNull();
+    expect(host.querySelector("[data-todo-repositories]")).toBeNull();
+    expect(host.querySelector("[data-testid=todo-workspace-naming-disclosure]")).toBeNull();
+
+    // Non-empty historical attachments are preserved on-demand
+    expect(host.querySelector("[data-testid=todo-released-agents-toggle]")?.textContent).toContain("1");
+    expect(host.querySelector("[data-testid=todo-thread-toggle]")?.textContent).toContain("Family chat");
+    expect(host.querySelector('[data-testid=todo-detail-prerequisite-item][data-prerequisite-id="prereq_1"]')?.textContent).toContain("Buy train ticket");
+  });
+
+  it("supports sticky bar ⋯ Someday toggle, trash delete last, multiline title Esc revert, and notes saving/saved status", async () => {
+    let currentTodo: Todo = {
+      id: "todo_ergonomics",
+      title: "Original title",
+      notes: "Initial notes",
+      item_type: "personal",
+      created_at: iso(4 * HOUR),
+      updated_at: iso(1 * HOUR),
+      view: view("todo", "rest", "todo", 0),
+    };
+    api.mockImplementation(async (path: string, init?: unknown) => {
+      const method = (init as { method?: string })?.method;
+      if (path.includes("/kb")) return { items: kbProjects };
+      if (path === "/todos/todo_ergonomics/someday" && method === "PUT") {
+        currentTodo = { ...currentTodo, someday_until: "9999-12-31T00:00:00Z" };
+        return { todo: currentTodo };
+      }
+      if (path === "/todos/todo_ergonomics/someday" && method === "DELETE") {
+        currentTodo = { ...currentTodo, someday_until: null };
+        return { todo: currentTodo };
+      }
+      if (path === "/todos/todo_ergonomics" && method === "PATCH") {
+        const patch = (init as { json?: Partial<Todo> })?.json ?? {};
+        currentTodo = { ...currentTodo, ...patch, updated_at: iso(0) };
+        return { todo: currentTodo };
+      }
+      if (path === "/todos") return { todos: [currentTodo] };
+      return {};
+    });
+
+    await render({ todos: [currentTodo], todosV2: true, selectedId: "todo_ergonomics" });
+
+    // Open ⋯ menu: Someday present, Delete is the last item
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-testid=todo-detail-more-menu] button")!.click());
+    await flush();
+    const items = [...document.querySelectorAll<HTMLElement>("[role=menuitem]")];
+    expect(items[items.length - 1]?.textContent).toContain(t("todos.delete_menu"));
+    const somedayItem = items.find((el) => el.textContent?.includes(t("todos.detail_set_someday")))!;
+    expect(somedayItem).toBeTruthy();
+    await act(async () => somedayItem.click());
+    await flush();
+    expect(api).toHaveBeenCalledWith("/todos/todo_ergonomics/someday", expect.objectContaining({ method: "PUT" }));
+
+    // Re-open ⋯ menu: now offers Remove from Someday (DELETE)
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-testid=todo-detail-more-menu] button")!.click());
+    await flush();
+    const unsomedayItem = [...document.querySelectorAll<HTMLElement>("[role=menuitem]")].find((el) =>
+      el.textContent?.includes(t("todos.detail_remove_someday")),
+    )!;
+    expect(unsomedayItem).toBeTruthy();
+    await act(async () => unsomedayItem.click());
+    await flush();
+    expect(api).toHaveBeenCalledWith("/todos/todo_ergonomics/someday", expect.objectContaining({ method: "DELETE" }));
+
+    // Title auto-grow textarea: Escape reverts unsaved edit without PATCH
+    const titleEl = host.querySelector<HTMLTextAreaElement>("[data-testid=todo-detail-title]")!;
+    expect(titleEl.tagName).toBe("TEXTAREA");
+    expect(titleEl.getAttribute("aria-label")).toBe(t("todos.title_label"));
+    const taSetter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
+    await act(async () => {
+      taSetter.call(titleEl, "Draft cancelled title");
+      titleEl.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(titleEl.value).toBe("Draft cancelled title");
+    await act(async () => {
+      titleEl.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    await flush();
+    expect(titleEl.value).toBe("Original title");
+
+    // Notes save shows lightweight "Saved" status
+    const notesEl = host.querySelector<HTMLTextAreaElement>("[data-testid=todo-detail-notes-input]")!;
+    await act(async () => {
+      taSetter.call(notesEl, "Updated notes content");
+      notesEl.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => {
+      notesEl.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
+    });
+    await flush();
+    expect(host.querySelector("[data-testid=todo-notes-status]")?.textContent).toBe(t("todos.notes_saved"));
+  });
+
+  it("supports isolated subtask checkbox toggle, inline subtask quick-create, prerequisite (after) editor, and plan date presets", async () => {
+    let currentTodos: Todo[] = [
+      {
+        id: "goal_main",
+        title: "Launch Todos v2 detail",
+        origin: "conv-1",
+        after: ["dep_existing"],
+        created_at: iso(6 * HOUR),
+        updated_at: iso(2 * HOUR),
+        view: view("working", "agent_running", "working", 0),
+      },
+      {
+        id: "sub_1",
+        title: "Polish sticky bar",
+        part_of: "goal_main",
+        origin: "conv-1",
+        created_at: iso(5 * HOUR),
+        updated_at: iso(1 * HOUR),
+        view: view("todo", "rest", "todo", 0),
+      },
+      {
+        id: "dep_existing",
+        title: "Merge Sub-PR 2",
+        origin: "conv-1",
+        done_at: iso(3 * HOUR),
+        created_at: iso(8 * HOUR),
+        updated_at: iso(3 * HOUR),
+        view: view("done", "closed", "done", 0),
+      },
+      {
+        id: "dep_candidate",
+        title: "Verify bundle budget",
+        origin: "conv-1",
+        created_at: iso(7 * HOUR),
+        updated_at: iso(2 * HOUR),
+        view: view("todo", "rest", "todo", 0),
+      },
+    ];
+    api.mockImplementation(async (path: string, init?: unknown) => {
+      const method = (init as { method?: string })?.method;
+      const body = (init as { json?: Record<string, unknown> })?.json;
+      if (path.includes("/kb")) return { items: kbProjects };
+      if (path === "/todos" && method === "POST") {
+        const created: Todo = {
+          id: "sub_new",
+          title: String(body?.title ?? ""),
+          created_at: iso(0),
+          updated_at: iso(0),
+          view: view("todo", "rest", "todo", 0),
+        };
+        currentTodos = [...currentTodos, created];
+        return { todo: created };
+      }
+      if (path.startsWith("/todos/") && method === "PATCH") {
+        const id = path.slice("/todos/".length);
+        currentTodos = currentTodos.map((td) =>
+          td.id === id
+            ? {
+                ...td,
+                ...(body?.done === true ? { done_at: iso(0) } : body?.done === false ? { done_at: null } : {}),
+                ...(typeof body?.part_of === "string" ? { part_of: body.part_of || undefined } : {}),
+                ...(Array.isArray(body?.after) ? { after: body.after as string[] } : {}),
+                ...(body && "due_date" in body ? { due_date: body.due_date as string | null, due_at: null } : {}),
+                ...(body && "due_at" in body ? { due_at: body.due_at as string | null, due_date: null } : {}),
+                ...(body && "remind_at" in body ? { remind_at: body.remind_at as string | null } : {}),
+              }
+            : td,
+        );
+        return { todo: currentTodos.find((td) => td.id === id) };
+      }
+      if (path === "/todos") return { todos: currentTodos };
+      return {};
+    });
+
+    await render({ todos: currentTodos, todosV2: true, selectedId: "goal_main" });
+
+    // Subtask checkbox is a sibling of the navigation button (never nested inside it)
+    const toggleBtn = host.querySelector<HTMLButtonElement>('[data-testid=todo-detail-subtask-toggle][data-subtask-id="sub_1"]')!;
+    const navBtn = host.querySelector<HTMLButtonElement>('[data-testid=todo-detail-subtask-item][data-subtask-id="sub_1"]')!;
+    expect(toggleBtn).toBeTruthy();
+    expect(navBtn).toBeTruthy();
+    expect(navBtn.contains(toggleBtn)).toBe(false);
+    expect(toggleBtn.contains(navBtn)).toBe(false);
+
+    // Inline quick-create subtask
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-testid=todo-detail-add-subtask-btn]")!.click());
+    await flush();
+    const subInput = host.querySelector<HTMLInputElement>("[data-testid=todo-detail-add-subtask-input]")!;
+    const inputSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    await act(async () => {
+      inputSetter.call(subInput, "Add dark theme screenshots");
+      subInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-testid=todo-detail-add-subtask-submit]")!.click());
+    await flush();
+    expect(api).toHaveBeenCalledWith("/todos", expect.objectContaining({ method: "POST" }));
+    expect(api).toHaveBeenCalledWith(
+      "/todos/sub_new",
+      expect.objectContaining({ method: "PATCH", json: { part_of: "goal_main" } }),
+    );
+    expect(host.querySelector('[data-testid=todo-detail-subtask-item][data-subtask-id="sub_new"]')?.textContent).toContain(
+      "Add dark theme screenshots",
+    );
+
+    // Prerequisites (after): shows existing prerequisite and edits via PATCH /todos/{id}
+    expect(host.querySelector('[data-testid=todo-detail-prerequisite-item][data-prerequisite-id="dep_existing"]')?.textContent).toContain(
+      "Merge Sub-PR 2",
+    );
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-testid=todo-detail-prerequisites-edit-btn]")!.click());
+    await flush();
+    const afterSearch = host.querySelector<HTMLInputElement>("[data-testid=todo-detail-prerequisites-search]")!;
+    await act(async () => {
+      inputSetter.call(afterSearch, "budget");
+      afterSearch.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await flush();
+    const candidateBtn = host.querySelector<HTMLButtonElement>('[data-testid=todo-detail-prerequisite-candidate][data-candidate-id="dep_candidate"]')!;
+    expect(candidateBtn).toBeTruthy();
+    await act(async () => candidateBtn.click());
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-testid=todo-detail-prerequisites-apply]")!.click());
+    await flush();
+    expect(api).toHaveBeenCalledWith(
+      "/todos/goal_main",
+      expect.objectContaining({ method: "PATCH", json: { after: ["dep_existing", "dep_candidate"] } }),
+    );
+
+    // TodoPlanEditor quick presets & clear buttons for Due and Remind
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-testid=todo-plan-due-tomorrow]")!.click());
+    await flush();
+    expect(host.querySelector("[data-testid=todo-plan-due-clear]")).toBeTruthy();
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-testid=todo-plan-due-clear]")!.click());
+    await flush();
+    expect(api).toHaveBeenCalledWith("/todos/goal_main", expect.objectContaining({ method: "PATCH", json: { due_at: null } }));
+
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-testid=todo-plan-remind-tomorrow]")!.click());
+    await flush();
+    expect(host.querySelector("[data-testid=todo-plan-remind-clear]")).toBeTruthy();
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-testid=todo-plan-remind-clear]")!.click());
+    await flush();
+    expect(api).toHaveBeenCalledWith("/todos/goal_main", expect.objectContaining({ method: "PATCH", json: { remind_at: null } }));
+  });
+
+  it("maintains full en/zh-Hans/ja parity for all Sub-PR 3 localization keys", async () => {
+    const [enTodos, zhTodos, jaTodos, enRepos, zhRepos, jaRepos] = await Promise.all([
+      import("../i18n/locales/en/todos.json"),
+      import("../i18n/locales/zh-Hans/todos.json"),
+      import("../i18n/locales/ja/todos.json"),
+      import("../i18n/locales/en/task-repositories.json"),
+      import("../i18n/locales/zh-Hans/task-repositories.json"),
+      import("../i18n/locales/ja/task-repositories.json"),
+    ]);
+    const todoKeys = [
+      "no_agents_v2",
+      "notes_label",
+      "notes_saving",
+      "notes_saved",
+      "due_clear",
+      "remind_clear",
+      "released_title",
+      "decisions_title",
+      "decisions_loading",
+      "detail_set_someday",
+      "detail_remove_someday",
+      "detail_someday_set",
+      "detail_someday_cleared",
+      "detail_add_subtask",
+      "detail_add_subtask_placeholder",
+      "detail_subtask_created",
+      "detail_prerequisites_title",
+      "detail_prerequisites_add",
+      "detail_prerequisites_edit",
+      "detail_prerequisites_search",
+      "detail_prerequisites_empty",
+      "detail_prerequisites_remove",
+      "detail_prerequisites_saved",
+      "detail_parent_search_aria",
+      "detail_parent_search_placeholder",
+      "detail_parent_search_empty",
+    ] as const;
+    for (const key of todoKeys) {
+      expect(enTodos.default[key], `en.todos.${key}`).toBeTruthy();
+      expect(zhTodos.default[key], `zh-Hans.todos.${key}`).toBeTruthy();
+      expect(jaTodos.default[key], `ja.todos.${key}`).toBeTruthy();
+    }
+    const repoKeys = [
+      "quick_paste_aria",
+      "quick_paste_placeholder",
+      "quick_paste_submit",
+      "quick_paste_invalid",
+    ] as const;
+    for (const key of repoKeys) {
+      expect(enRepos.default[key], `en.task-repositories.${key}`).toBeTruthy();
+      expect(zhRepos.default[key], `zh-Hans.task-repositories.${key}`).toBeTruthy();
+      expect(jaRepos.default[key], `ja.task-repositories.${key}`).toBeTruthy();
+    }
   });
 });

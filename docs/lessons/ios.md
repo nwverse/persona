@@ -125,6 +125,15 @@ of a lazy list's scroll without an app frame, and the SwiftUI instrument does no
 with a switch per suspect part, measured alternately, attributes the cost instead. Builds or CI on the same Mac during a
 run move the numbers more than most fixes; log the load average with each run.
 
+## A lazy chat list needs geometry-driven XCUITest scrolling (#17853)
+
+At accessibility text sizes, `exists` can be true while the plan is still outside the lazy list's rendered viewport, and
+`isHittable` can become true during a scroll animation whose captured frame is already different. Full swipes in one
+direction can also skip the card completely. Bring the title into view, then use bounded short drags in the direction
+given by the control's actual `frame` until it sits in a safe part of the viewport; wait for the scroll to settle and
+check the title, every required control and the action again before capture. An XCUITest exit of zero is not a substitute
+for looking at the resulting light/dark and default/largest-text images.
+
 ## A reversed range traps on the audio tap's thread (#7740)
 
 A TestFlight iPhone crashed with `EXC_BREAKPOINT` (`brk 1`) on the recorder's input-tap queue, an `NSLock` and a
@@ -1285,6 +1294,11 @@ Use an invalidation revision as the task key and handle the flag after completio
   `.contentShape(.rect)` on its square (`AttachPhotoCell`). Squares alone never show it: test with wide screenshots, panoramas and tall
   phone screenshots, all over each cell, not only its middle (`AttachGridTests`, `AttachGridTapTests`). The simulator has no camera, so
   its grid starts without the camera cell; on a phone the two-by-two beside it is built from the same stacks and overlaps the same way.
+- `.contentShape(.rect)` bounds the taps only: the button's accessibility frame (VoiceOver's cursor, an XCUITest element's `frame`)
+  stays the whole filled picture, 140 × 672 pt for a 1000 × 4800 photo in a 140 pt square. Write
+  `.contentShape([.interaction, .accessibility], .rect)` and both match the square. A chat thumbnail (`ChatThumbnail`) is laid out
+  the same way, and the photos you sent took taps over the messages next to them: the tall one's over the message under it, the
+  wide one's over the empty side of its row, and one sitting under another's reach opened nothing (#18234, `SentPhotoHitAreaTests`).
 - Under iPhone Duo's vertical bars the system draws the navigation bar's title as a row over the content, not in the side column with the buttons: a page that draws its own title shows the name twice. Remove the system's with `.toolbar(removing: .title)` while yours is on screen (`ChatView`, 2026-11-08).
 - A `GeometryReader` that ignores the safe area on an edge reports no inset of its own there (`safeAreaInsets.trailing` was 0 on iPhone Duo's outer display, where the system's bars take the right-hand column): a rail meant for that column came out 59 pt wide against the screen edge, half off it. Measure the column as a reader inside the safe area less one that ignores it (`ShellSideRail`, 2026-11-07).
 - Every page on the shell's strip draws its own bar, so each one has to switch to `ShellSideRail` on `\.shellRailEdge`; the moving bar only stands in while the strip slides. The optional Messages page was missed and put its bar back across the top whenever it was in front (#2318); `ShellSideRailTests` checks the pages' rails on an iPhone Duo.
@@ -3363,3 +3377,24 @@ list still had ten entries (`appShortcuts.count == 10` passed), but `Persona.app
 held seven: Call Persona and Start Meeting had never reached the iPhone's Spotlight, Siri or Settings › Action Button.
 Put the `#if` around the whole provider (one list per platform) and check the built metadata, not the Swift list:
 `MessagePersonaIntentTests.theBuiltMetadataListsEveryAppShortcut` reads the hosting app's own `extract.actionsdata`.
+
+## A page's `.statusBarHidden` goes nowhere under an always-shown window (#18225, 2026-11-29)
+
+The image viewer hid its bars and said `.statusBarHidden(true)`, its cover's controller answered
+`prefersStatusBarHidden == true`, and the status bar stayed. The status bar belongs to the topmost shown window's
+controller: the toasts' window (`ToastWindow`, level normal + 1) is always shown, and its plain hosting controller said
+no. A cover presented over full screen also leaves the status bar to the page under it unless it captures it
+(`modalPresentationCapturesStatusBarAppearance`). The toasts' controller now decides as UIKit would in the shell's
+window alone (`ToastWindowHost`: the root, presented controllers that are full screen or capture it, their
+`childForStatusBar…`), and the page asks every window of its scene again once its cover's answer has changed: SwiftUI
+gives the cover its new answer a moment late, and windows asked before that kept the old one
+(`PagerScrollView.followStatusBar`). To see who decides, list the scene's windows with
+their level, `isHidden` and root controller's answer (the runtime CLI's `viewerStatusBar`): a hand-made UIKit cover with the
+zoom transition hid the status bar fine, which pointed away from SwiftUI.
+
+## A frame read after `ignoresSafeArea` is the safe part (#18225, 2026-11-29)
+
+`onGeometryChange` put after `.ignoresSafeArea()` on the image viewer's pager reported the frame inside the safe area
+(778 pt of an 874 pt screen), not the full screen it draws on, with the safe area in its proxy's `safeAreaInsets`;
+the bars' cover computed from it came out short by the status bar. Add the insets back (`ImageViewer.obscured`), and
+read the measured numbers through a debug probe before guessing (a named coordinate space changed nothing).

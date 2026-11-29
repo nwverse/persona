@@ -66,6 +66,9 @@
 
 - Threaded extension input needs ordering at admission, before its receipt returns (#12616). Independent receive goroutines can both see an unbound thread and start separate conversations, or restore a binding after a later `/new`. Claim seen, capture the binding generation and reserve the position in one critical section before persisting the receipt; roll the claim and reservation back together if persistence fails. Keep commands, route lookup, start/send and binding ordered without holding the shared state mutex across RPCs. Include the generation in the queue key so rebinding does not wait for an old RPC, and carry that accepted generation through the guarded thread/default binding writes and run creation. A late old response may complete its node request but cannot restore channel state. Keep other keys and unthreaded input independent and remove drained entries. Exercise the public `ChannelReceive` entry: calling the forwarding helper directly does not verify admission.
 - `--allowedTools` and `--disallowedTools` govern approval, not a reliable tool-visibility boundary (#11736). Per-conversation MCP narrowing must filter the actual `sessionMCPTools` response and repeat the same decision at the assistant's call entry (`guardRefusal`). Changing only launch flags can leave stale clients or direct calls with the old tool set; hiding a tool is not a substitute for call admission.
+- A node can rediscover tools as soon as it acknowledges invalidation (#17287). Start the manager's visibility
+  transition before broadcasting invalidations, and resume decisions after publication. Track each discovery's
+  epoch across both policy invalidation and transport resume so an older reply cannot restore its cached grant.
 
 - Automatic-continuation triage and channel mirrors observe the same finished turn concurrently (#11848). The retry wake timestamp is not yet durable when the first mirror runs; gate Feishu and extension mirrors on the session's transient classification and the transient-retry switch instead. Cover several transient attempts, the later terminal error, and delivery with retry disabled.
 
@@ -1061,6 +1064,15 @@ The node's `gh` lookup covers GitHub PRs. A manual review can proceed when anoth
 supplies no verified artifact. Any already recorded GitHub PR still goes through the delivery
 gate. Reuse the stored canonical URL after a verified import. Apply GitLab's legacy MR
 alias only on its known host so unclaimed review URLs keep their own meaning.
+Check the role on the same PR link in the claim query (#18165). A reference in the
+same repository as another delivery still cannot claim its PR. Recheck the saved
+role after a forge read so a stage mirror cannot act on a PR switched to reference
+while the poll was in flight.
+
+Before emitting a queue promotion, keep the first open and departure times with the saved PR
+observation (#18342). Refreshing the observation must preserve queue order. A blocker dismissal is
+a departure for that observed head, and a follower that joined after the departure has no promotion
+to recover. Test all three departures after rebuilding a manager from PostgreSQL.
 
 ## Manual compaction is not a main-only policy (#10064)
 
@@ -1154,6 +1166,13 @@ turn's decision to the delayed push and channel mirror. Reading the conversation
 time can pick up the next round. A restart test for promotion must show the hold still exists before it checks
 that a silent finish is refused.
 
+A promoted turn can end without reply text. When an accepting review is also the result's first delivery,
+commit its visible conversation notice with the review and closure so a failed write leaves the task open.
+
+A conversation can host several investigations or return to everyday questions after an Agent finishes. Match a
+visible reply to the dedicated wake for the same task turn and conversation before withdrawing a pending report
+(#18343). Keep the explicit review notice available for older wakes and multi-task rounds.
+
 ## A wait the Agent names outranks the state the hub guessed (#14899)
 
 A supervised Agent reported `blocked` / `unblock: other` ("someone has to fill in the web form") while two of its old
@@ -1176,6 +1195,16 @@ Keep the deduplication key independent of the Inbox row and the binding that mat
 the same comment, and the row can collect a later comment while the first is waiting for its digest. Commit the
 source receipt with the Inbox write. Reserve only one action owner and pin the delivery before contacting the
 Agent. Record uncertain delivery against that recipient so a restarted worker does not try another one.
+
+## Recovery attempts follow the checkpointed session (#18343)
+
+A to-do can have several live Agents. An automatic resume reserves the exact checkpoint before contacting its
+node. Refund a definite refusal against that same reservation. Keep the reservation when delivery is uncertain.
+
+## Concern wake receipts follow the delivered evidence (#18343)
+
+A merge can become known while a children-complete notice waits or sends. Keep the evidence on the
+signal through rendering and relay delivery. A later observation still needs its own wake.
 
 ## Check-time `@file` content is not what an Auth-less gate sends (#8413)
 

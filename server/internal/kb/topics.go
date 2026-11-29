@@ -213,8 +213,24 @@ func topicSummary(t *Topic, points []TopicPoint) string {
 }
 
 // findTopic matches a name against the topics' names and aliases, as projects are matched (normName: case and
-// punctuation do not count).
+// punctuation do not count). A name copied in the shown form ("Name（alias1、alias2）") falls back to displayBases
+// just like FindProject (#5824).
 func (s *Store) findTopic(name string, topics []*Topic) *Topic {
+	if t := findTopicExact(name, topics); t != nil {
+		return t
+	}
+	for _, base := range displayBases(name) {
+		if tooGenericAlias(normName(base)) {
+			break
+		}
+		if t := findTopicExact(base, topics); t != nil {
+			return t
+		}
+	}
+	return nil
+}
+
+func findTopicExact(name string, topics []*Topic) *Topic {
 	key := normName(name)
 	if key == "" {
 		return nil
@@ -323,7 +339,7 @@ func (e *Engine) listTopics(has func([]string) bool) []Entry {
 // project's timeline loses it; the project's mark goes back to zero and what is left of its timeline is distilled
 // again). A point or candidate left with no source goes, and a topic left with neither is removed; its slug is
 // returned so its index row goes too. Callers hold neither topicMu nor metaMu.
-func (e *Engine) forgetTopicSources(chats, projects []string) ([]string, error) {
+func (e *Engine) forgetTopicSources(chats, projects []string, unindex func(string, []string) error) ([]string, error) {
 	if len(chats) == 0 && len(projects) == 0 {
 		return nil, nil
 	}
@@ -362,6 +378,11 @@ func (e *Engine) forgetTopicSources(chats, projects []string) ([]string, error) 
 			continue
 		}
 		if len(f.Points) == 0 && len(f.Pending) == 0 {
+			if unindex != nil {
+				if err := unindex(KindTopic, []string{t.Slug}); err != nil {
+					return removed, err
+				}
+			}
 			if err := os.RemoveAll(s.path(KindTopic, t.Slug)); err != nil {
 				return removed, err
 			}

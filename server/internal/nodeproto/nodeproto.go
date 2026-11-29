@@ -15,6 +15,9 @@ const (
 	CodeRestarting  = "node_restarting"
 )
 
+// MethodConfigure hands startup settings or a partial update to the node.
+const MethodConfigure = "node.configure"
+
 // RPCReadLimit is the inbound message budget on both ends of an established node RPC connection.
 // Whole snapshots can exceed 64 MiB even on a link that splits them into small frames.
 const RPCReadLimit = 128 << 20
@@ -88,6 +91,9 @@ const (
 	OwnerControls = "owner_controls_v1"
 	// SourcePermissions isolates node-attested Agent messages from caller parameters.
 	SourcePermissions = "source_permissions_v1"
+	// BrowserSiteAllowlist: browser.call honors internal site_policy and allowed_sites and keeps an extension's
+	// browser.run navigation inside its declared HTTPS origins.
+	BrowserSiteAllowlist = "browser_site_allowlist_v1"
 	// AssistantServiceTier: assistant.send takes service_tier for a new Codex conversation and acknowledges it before
 	// the first turn. A node without it would start the conversation and silently drop an explicit, billable choice.
 	AssistantServiceTier = "assistant_service_tier"
@@ -213,6 +219,8 @@ const (
 	// HerdrSessionsBlocked: node.configure's herdr_sessions_blocked and herdr.sessions.list (#14898): named herdr
 	// sessions kept out of Persona on this computer.
 	HerdrSessionsBlocked = "herdr_sessions_blocked"
+	// PersonaStartedSessionsOnly supports filtering current sessions and history by their launch origin.
+	PersonaStartedSessionsOnly = "persona_started_sessions_only"
 	// NodeLanes: the node answers rpc.lanes and frames its connection when the manager asks, its messages on the lanes of
 	// ControlLane and BulkLane (docs/protocol/protocol.md "Lanes"). Without it the manager never asks, and the connection
 	// stays JSON lines.
@@ -351,7 +359,24 @@ type TaskWorkspaceCapabilities struct {
 const MarkdownCloseout = "closeout.markdown.v1"
 
 // Announced is what a node built from this code announces.
-var Announced = []string{MarkdownCloseout, TaskWorkspace, ScratchWorkspace, TaskInstructions, SourcePermissions, OwnerControls, SessionSkills, ShareProjection, CreationReceipt, PersonaContracts, ManagerUpdateInventory, MCPWait, Sessions, SessionEchoStatus, ModelConfiguration, AssistantConfigDir, AssistantSupervisionInstructions, AssistantServiceTier, SessionStartSpeed, SessionStartServiceTier, SessionStartModelAliases, TaskExecution, TaskInput, NodeUpdate, Engines, MachineUID, HerdrServer, PluginNodeCall, Ultracode, HealthSpaces, Preview, SecretRun, SecretRunEnv, Clipboard, SecretEnv, LauncherSwitch, ModelHTTP, EngineSwitch, ModelRun, LauncherSwitchNow, LauncherSwitchIdle, PaneCwd, NodeUpdateIdle, NodeUpdateDrain, PaneNewSpace, MachineDiagnose, MachineStorageUsage, StartGoal, StartContinue, LauncherCheckAssistantTurn, StartAnswer, AssistantToolSearchFallback, AgentDirsBlocked, HerdrSessionsBlocked, NodeLanes, ResumeOutsideHealth, DenyDirs, StartOpID, OrcaBots}
+var Announced = []string{MarkdownCloseout, TaskWorkspace, ScratchWorkspace, TaskInstructions, SourcePermissions, OwnerControls, SessionSkills, ShareProjection, CreationReceipt, PersonaContracts, ManagerUpdateInventory, MCPWait, Sessions, SessionEchoStatus, ModelConfiguration, AssistantConfigDir, AssistantSupervisionInstructions, AssistantServiceTier, SessionStartSpeed, SessionStartServiceTier, SessionStartModelAliases, TaskExecution, TaskInput, NodeUpdate, Engines, MachineUID, HerdrServer, PluginNodeCall, Ultracode, HealthSpaces, Preview, SecretRun, SecretRunEnv, Clipboard, SecretEnv, LauncherSwitch, ModelHTTP, EngineSwitch, ModelRun, LauncherSwitchNow, LauncherSwitchIdle, PaneCwd, NodeUpdateIdle, NodeUpdateDrain, PaneNewSpace, MachineDiagnose, MachineStorageUsage, StartGoal, StartContinue, LauncherCheckAssistantTurn, StartAnswer, AssistantToolSearchFallback, AgentDirsBlocked, HerdrSessionsBlocked, PersonaStartedSessionsOnly, NodeLanes, ResumeOutsideHealth, DenyDirs, StartOpID, OrcaBots, NodeInstance, BrowserSiteAllowlist}
+
+// NodeInstance: node.info's instance, the node process answering now ({id, pid, started_at}; a new id each time the
+// process starts, an in-place exec included). Older nodes leave both the capability and the field out.
+const NodeInstance = "node_instance_v1"
+
+// Reserved hot-update capability names (docs/operations/node-update.md "Hot update"). They are the skeleton of the
+// coming work and no node announces them yet: NodeRunner, headless conversations hosted by runner processes outside the
+// node's process tree; NodeHotUpdate, a node that switches its control plane without waiting for those conversations
+// to go idle. A manager must not read their absence as an error, and a node announces one only once it does what
+// the name says (Reserved keeps them out of Announced until then).
+const (
+	NodeRunner    = "node_runner_v1"
+	NodeHotUpdate = "node_hot_update_v1"
+)
+
+// Reserved are capability names set aside for work not done yet: never announced by this code.
+var Reserved = []string{NodeRunner, NodeHotUpdate}
 
 // ShareProjection is the bounded complete-source sharing projection, not light Items.
 const ShareProjection = "share_projection.v1"
@@ -367,6 +392,9 @@ const (
 
 // SourceSend is emitted only by a devices manager holding source provenance.
 const SourceSend = "session.source_send"
+
+// ToolVisibility advertises that the manager sends visibility decisions when a node requests them.
+const ToolVisibility = "tool_visibility"
 
 // NodeInfoQuery is sent by the manager during connection setup.
 type NodeInfoQuery struct {

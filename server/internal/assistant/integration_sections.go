@@ -20,8 +20,10 @@ func (b *integrationBook) sections(ctx context.Context, node *integrationNode, r
 		}
 		switch n.key.kind {
 		case assistantwire.IntegrationKindService:
-			out = append(out, n.section(assistantwire.IntegrationSectionKindConnection, state, n.readOnly))
-			if n.serviceHasChannel {
+			connection := n.section(assistantwire.IntegrationSectionKindConnection, state, false)
+			connection.CredentialsReadOnly = n.credentialsReadOnly
+			out = append(out, connection)
+			if n.serviceHasChannel || n.storesData {
 				out = append(out, n.section(assistantwire.IntegrationSectionKindInboxAndSync, state, false))
 			}
 		case assistantwire.IntegrationKindChannel:

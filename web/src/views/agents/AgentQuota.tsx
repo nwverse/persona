@@ -11,9 +11,9 @@ const TONE: Record<QuotaTone, string> = { ok: "var(--green)", low: "var(--orange
 
 /** "70% left", with when it resets when the source says. */
 export function quotaText(g: QuotaGauge): string {
-  const left = g.tone === "exhausted" ? t("lib-agents.quota_exhausted") : t("lib-agents.quota_left", { percent: g.percent });
-  const stale = g.tone === "stale" ? ` · ${t("lib-agents.quota_stale")}` : "";
-  return g.resetsAt ? `${left}${stale} · ${t("lib-agents.quota_resets", { time: formatDate(g.resetsAt, { dateStyle: "medium", timeStyle: "short" }) })}` : `${left}${stale}`;
+  const left = g.tone === "exhausted" ? t("lib-agent-quota.quota_exhausted") : t("lib-agent-quota.quota_left", { percent: g.percent });
+  const stale = g.tone === "stale" ? ` · ${t("lib-agent-quota.quota_stale")}` : "";
+  return g.resetsAt ? `${left}${stale} · ${t("lib-agent-quota.quota_resets", { time: formatDate(g.resetsAt, { dateStyle: "medium", timeStyle: "short" }) })}` : `${left}${stale}`;
 }
 
 /** The avatar `children` (of `size` px) with the charge drawn around it, outside its box: the layout does not move. */

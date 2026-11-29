@@ -1,4 +1,4 @@
-import { cloneElement, isValidElement, memo, startTransition, Suspense, useEffect, useMemo, useRef, useState, type ReactElement } from "react";
+import { cloneElement, createContext, isValidElement, memo, startTransition, Suspense, useContext, useEffect, useMemo, useRef, useState, type ReactElement } from "react";
 import ReactMarkdown, { defaultUrlTransform, type Components } from "react-markdown";
 import remarkGfm from "./remark-gfm-parse";
 import remarkCjkFriendly from "remark-cjk-friendly/parseOnly";
@@ -343,14 +343,37 @@ export function markdownUrl(url: string): string {
   return kind === "session" || kind === "app" ? url : defaultUrlTransform(url);
 }
 
-// A link opens where it belongs (lib/links.ts): Feishu documents in the side panel (read as the chat's manager),
+export const MarkdownFileLinks = createContext<((ref: string) => void) | null>(null);
+
+// A web link opens where it belongs (lib/links.ts): Feishu documents in the side panel (read as the chat's manager),
 // conversations in place, pages in a new tab. ⌘ / Ctrl / middle click is always the browser's new tab.
 // `line`: a path a message names at a line (src/a.ts:12, PathLinks.tsx, or `#L12` in a Markdown link) opens there.
 function Link({ href, children, mid, cwd, line, title: hover, readOnly }: { href?: string; children?: React.ReactNode; mid?: string; cwd?: string; line?: number; title?: string; readOnly?: boolean }) {
+  const openFile = useContext(MarkdownFileLinks);
+  const manager = useLinkManager();
+  if (!mid && openFile && href && isMachineRef(href)) {
+    // Machine paths have no browser destination. Keep the link focusable and activate it in the viewer.
+    return (
+      <a
+        role="link"
+        tabIndex={0}
+        className="cursor-pointer"
+        onClick={(e) => {
+          if (!e.defaultPrevented && e.button === 0) openFile(href);
+        }}
+        onKeyDown={(e) => {
+          if (e.key !== "Enter" || e.defaultPrevented || e.nativeEvent.isComposing) return;
+          e.preventDefault();
+          e.currentTarget.click();
+        }}
+      >
+        {children}
+      </a>
+    );
+  }
   const title = textOf(children).trim();
   const path = mid && href && isMachineRef(href) ? resolveRef(cwd ?? "", href) : "";
   const targetLine = line ?? (path && href ? linkLine(href) : undefined);
-  const manager = useLinkManager();
   return (
     <a
       href={path && mid ? fileDownloadURL(mid, path, cwd, { inline: true }) : href ? linkHref(href) : undefined}

@@ -12,6 +12,7 @@ import { useHerdrTabName } from "../lib/agents-display";
 import { appCommands, commandKeys, contextCommands, filterCommands, inboxHits, matchPaletteWords, orderGroups, parseQuery, placeHits, openPaletteWith, setPaletteQuery, terminalHits, usePalette, type InboxHit, type MachinePanes, type PaletteCommand, type PaletteContext, type PlaceHit, type PlaceInput, type TerminalHit } from "../lib/palette";
 import { isDone, itemRoute, useInbox, type InboxItem } from "../lib/inbox";
 import { useNavPages, type NavPage } from "./Sidebar";
+import { NavPageIcon } from "./extensions/NavPageIcon";
 import type { EvidenceSnippet } from "../lib/agent-chatlist-filter";
 import { storedValue } from "../lib/compatibility";
 import { useScope } from "../lib/current-assistant";
@@ -26,7 +27,8 @@ import { href, navigate, type Route } from "../lib/router";
 import { composing } from "../lib/send-history";
 import { useAgentSessions } from "../lib/sessions";
 import { PALETTE_RECENT_CHATS, shownChats, useRecentChats } from "../lib/recent-chats";
-import { chordParts, handlerOf, runShortcut, SCOPE_LABEL, useBindings, type Bindings } from "../lib/shortcuts";
+import { chordParts, handlerOf, runShortcut, useBindings, type Bindings } from "../lib/shortcuts";
+import { SCOPE_LABEL, SHORTCUTS } from "../lib/shortcut-labels";
 import { useStore } from "../lib/store";
 import { buildTerminalTree, type PanesResponse } from "../lib/terminals";
 import { NO_PINS, type AgentPins } from "../lib/pins";
@@ -160,7 +162,7 @@ function markSnippetParts(snippet: string, ranges: readonly [number, number][]):
   return out.length ? out : [[snippet, false]];
 }
 
-export type PaletteNavPage = Pick<NavPage, "k" | "label" | "icon" | "to">;
+export type PaletteNavPage = Pick<NavPage, "k" | "label" | "icon" | "navIconUrl" | "to">;
 export type PaletteRecentChats = { entries: string[]; current: string };
 export type PaletteSavedSearches = ReturnType<typeof useSavedSearches>;
 export type PaletteRuntimeSearch = ReturnType<typeof useRuntimeSearch>;
@@ -671,11 +673,11 @@ function PaletteView({
   const applyAgentListFilter = onFilterAgentList ?? filterAgentList;
   // the pages come anew each render: kept by what they are, so the list (and the highlight under it) stays put
   const hasAssistant = Boolean(assistant);
-  const pagesKey = pages.map((p) => [p.k, p.label, p.icon, formatHref(p.to)].join("\u0001")).join("\n");
+  const pagesKey = pages.map((p) => [p.k, p.label, p.icon, p.navIconUrl ?? "", formatHref(p.to)].join("\u0001")).join("\n");
   const places = useMemo<PlaceInput[]>(
     () => [
       ...(hasAssistant ? [{ key: "persona", title: t("palette.place_persona"), icon: "home" as const, to: { name: "persona" } as Route }, { key: "history", title: t("sidebar.all_chats"), icon: "list" as const, to: { name: "history" } as Route }] : []),
-      ...pages.map((p) => ({ key: p.k, title: p.label, icon: p.icon, to: p.to })),
+      ...pages.map((p) => ({ key: p.k, title: p.label, icon: p.icon, ...(p.navIconUrl ? { navIconUrl: p.navIconUrl } : {}), to: p.to })),
       // the Sessions and Terminal page's Terminals list (#4754): every plain terminal, to open one and type
       ...(panesOn ? [{ key: "terminals", title: t("palette.place_terminals"), icon: "terminal" as const, to: { name: "terminal", view: "terminals" } as Route }] : []),
     ].map((p) => ({ ...p, words: agentSearch?.placeWords(p.key) ?? "" })),
@@ -823,7 +825,7 @@ function PaletteView({
       : typeof controlledContextCommands === "function"
         ? controlledContextCommands({ route, pane })
         : [...controlledContextCommands];
-    const all = [...ctxCmds, ...appCommands({ bindings, available, run, machines: machines.map((m) => ({ id: m.id, name: m.name })), extra })];
+    const all = [...ctxCmds, ...appCommands({ bindings, available, run, machines: machines.map((m) => ({ id: m.id, name: m.name })), shortcuts: SHORTCUTS, scopeLabels: SCOPE_LABEL, extra })];
     return filterCommands(all, text).map((cmd) => ({ kind: "command" as const, key: cmd.id, cmd }));
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `route` is parsed anew each render; its path says it all
   }, [open, mode, text, controlledCommands, controlledContextCommands, isCommandAvailable, onRunCommand, bindings, machines, pane?.mid, pane?.sid, formatHref(route), onNewAgent, recentChats, sessions, assistant, preferTab, nodeCommandsToken, go, notify, resolveConversationRoute]);
@@ -1011,7 +1013,14 @@ function PaletteView({
                   </>
                 ) : (
                   <>
-                    <span className="flex size-5 shrink-0 items-center justify-center"><Icon name={r.hit.place.icon} size={13} className="text-ink-3" /></span>
+                    <span className="flex size-5 shrink-0 items-center justify-center text-ink-3">
+                      <NavPageIcon
+                        icon={r.hit.place.icon}
+                        navIconUrl={r.hit.place.navIconUrl}
+                        size={13}
+                        templateSize={15}
+                      />
+                    </span>
                     <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-ink">{r.hit.place.title}</span>
                   </>
                 );

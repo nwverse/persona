@@ -137,12 +137,18 @@ func TestAssignPendingPlacementReducesWorkspaceAndRepoRPCs(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		// Submission has its own preflight. A directory may change while the task waits,
+		// so dispatch must probe again and reuse that result only within the attempt.
+		preflightStats := countDeviceCalls(e.f.fakeHub, "linux-idle", "fs.stat")
+		if preflightStats != 1 {
+			t.Fatalf("submission fs.stat calls = %d, want 1", preflightStats)
+		}
 		e.s.sweepPendingPlacement(ctx)
 		waitFor(t, "fallback task starts", func() bool {
 			return len(taskStartMachines(e.f.fakeHub)) == 1 && e.s.taskStarting.Load() == 0
 		})
 
-		fsStat := countDeviceCalls(e.f.fakeHub, "linux-idle", "fs.stat")
+		fsStat := countDeviceCalls(e.f.fakeHub, "linux-idle", "fs.stat") - preflightStats
 		wtStatus := countDeviceCalls(e.f.fakeHub, "linux-idle", "worktree.status")
 		wsResolve := countDeviceCalls(e.f.fakeHub, "linux-idle", "workspace.resolve")
 		t.Logf("fallback assign+admit RPCs: fs.stat=%d worktree.status=%d workspace.resolve=%d (total=%d)",
@@ -663,7 +669,7 @@ func TestTaskDirectoryAndWorkspaceRPCSingleflightAndCancelSafety(t *testing.T) {
 			}()
 		}
 		<-statEntered
-		waitForWaiters(t, &s.tasks.dirMeta.dirExists, key, workers)
+		waitForWaiters(t, &s.tasks.dirMeta.dirStatus, key, workers)
 		close(release)
 		wg.Wait()
 		for i, ok := range results {
@@ -743,7 +749,7 @@ func TestTaskDirectoryAndWorkspaceRPCSingleflightAndCancelSafety(t *testing.T) {
 
 		res2 := make(chan bool, 1)
 		go func() { res2 <- s.taskDirectoryExists(context.Background(), "box", "/code/shared") }()
-		waitForWaiters(t, &s.tasks.dirMeta.dirExists, key, 2)
+		waitForWaiters(t, &s.tasks.dirMeta.dirStatus, key, 2)
 
 		cancel1()
 		if got := <-res1; got {

@@ -161,10 +161,22 @@ func TestTodosV2RuntimeLoopsBootEpochStartupSweepOnceAndCap(t *testing.T) {
 	}
 }
 
+// holdTodoBlockerSweep keeps superviseWatch from queuing its background blocker sweep (queueTodoBlockerSweep, #17767)
+// for the rest of t, as if one were already running. A test of the targeted reconciliation a close runs must not race a
+// full sweep that resolves the same blocker first and wakes the dependent from its own goroutine (#17942).
+func holdTodoBlockerSweep(t *testing.T, s *Service) {
+	t.Helper()
+	if !s.blockerReconcile.sweep.CompareAndSwap(false, true) {
+		t.Fatal("a blocker sweep is already running")
+	}
+	t.Cleanup(func() { s.blockerReconcile.sweep.Store(false) })
+}
+
 func TestTodosV2RuntimeLoopsActiveCheckpointAndResetOnCompletion(t *testing.T) {
 	st := newMemBlockerStore()
 	s, f := newQuietServiceOn(t, st)
 	s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
+	holdTodoBlockerSweep(t, s) // step 1's superviseWatch would otherwise sweep the blockers step 2 reconciles
 	ctx := context.Background()
 	setRestartRecoveryTodosV2(t, s, true, false)
 
@@ -191,8 +203,11 @@ func TestTodosV2RuntimeLoopsActiveCheckpointAndResetOnCompletion(t *testing.T) {
 	}
 
 	// Simulate an earlier recovery attempt so we can verify completion resets attempts to 0.
-	if _, err := s.todoRecoveryStore().IncrementTodoRecoveryAttempts(ctx, task.ID, "boot-active-2", time.Now().UTC()); err != nil {
-		t.Fatal(err)
+	now := time.Now().UTC()
+	reserved := rec
+	reserved.RecoveryAttempts, reserved.LastActiveBootEpoch, reserved.LastRecoveredAt, reserved.UpdatedAt = 1, "boot-active-2", &now, now
+	if ok, err := s.todoRecoveryStore().UpdateTodoRecoveryState(ctx, rec, reserved); err != nil || !ok {
+		t.Fatalf("reserve recovery attempt: updated=%t err=%v", ok, err)
 	}
 
 	// Add a dependent todo blocked on task.ID (todo_done) to verify completion triggers targeted blocker reconciliation.

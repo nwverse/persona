@@ -61,7 +61,7 @@ internal fun DispatchHandoffCards(hint: DispatchHint, host: AssistantTaskHost) {
         val todo = task.todoId?.let { id -> todos.firstOrNull { it.id == id } }
         taskHandoffs(
             todo,
-            PlannedHandoff(task.key ?: task.todoId ?: task.title, task.title, task.error, task.todoId),
+            PlannedHandoff(task.key ?: task.todoId ?: task.title, task.title, task.error, task.todoId, task.placementWait),
             feedWake(task.wake),
             plans,
             ready,
@@ -180,10 +180,12 @@ private fun HandoffMeta(handoff: AgentHandoff, session: Session?, agent: Boolean
         return
     }
     val failure = handoff.failure
+    val placementWait = handoff.placementWait
     val (words, color) = when {
         failure != null -> startFailureCardLine(failure) to palette.danger.text
         handoff.ended && handoff.todoId != null -> stringResource(R.string.chat_handoff_closed) to palette.ink3
         handoff.ended -> stringResource(R.string.chat_handoff_gone) to palette.ink3
+        placementWait != null -> placementWait to palette.ink2
         else -> stringResource(R.string.chat_tasks_now_starting) to palette.ink3
     }
     Text(words, style = PersonaTheme.type.caption, color = color, maxLines = 2, overflow = TextOverflow.Ellipsis)
