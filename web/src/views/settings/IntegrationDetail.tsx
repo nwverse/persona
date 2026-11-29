@@ -1746,6 +1746,7 @@ function ExtensionCapabilityResource({
           id={p.id}
           client={binding.client}
           title={p.auth.title}
+          flows={p.auth.flows}
           onClose={() => setHeroSignInOpen(false)}
           onDone={() => authChanged()}
         />

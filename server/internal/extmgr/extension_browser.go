@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -45,13 +46,9 @@ type BrowserBackend interface {
 	Run(ctx context.Context, extID string, p wire.BrowserRunParams, policy BrowserSitePolicy) (wire.BrowserRunResult, error)
 }
 
-// BrowserSitePolicy is what an extension's browser.run may navigate to. Sites are canonical exact HTTPS origins.
-// Legacy is the one-release compatibility behavior for a browser.run grant with no permissions.browser declaration:
-// it allows today's all-site behavior, and the grant page warns about it.
-type BrowserSitePolicy struct {
-	Sites  []string
-	Legacy bool
-}
+// BrowserSitePolicy is what an extension's browser.run may navigate to (extwire.BrowserSitePolicy, the contract a
+// backend implements against).
+type BrowserSitePolicy = extwire.BrowserSitePolicy
 
 type browserRegistry struct {
 	mu       sync.RWMutex

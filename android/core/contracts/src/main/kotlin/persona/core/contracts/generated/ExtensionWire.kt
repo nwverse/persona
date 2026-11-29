@@ -176,6 +176,45 @@ data class ExtensionToolNPM(
 )
 
 /**
+ * A sign-in flow the extension supports: steps (fields, device_code, qr) or loopback_oauth (client-owned localhost
+ * HTTP callback). A value this app does not know decodes to Unknown with the raw value, and encodes back as it came.
+ */
+@Serializable(with = ExtensionAuthModeSerializer::class)
+sealed interface ExtensionAuthMode {
+    val raw: String
+
+    data object Steps : ExtensionAuthMode { override val raw: String = "steps" }
+    data object LoopbackOauth : ExtensionAuthMode { override val raw: String = "loopback_oauth" }
+
+    /** A value this app does not know, kept as it came. */
+    data class Unknown(override val raw: String) : ExtensionAuthMode
+
+    companion object {
+        val ALL: List<ExtensionAuthMode> = listOf(ExtensionAuthMode.Steps, ExtensionAuthMode.LoopbackOauth)
+
+        fun of(raw: String): ExtensionAuthMode = when (raw) {
+            "steps" -> ExtensionAuthMode.Steps
+            "loopback_oauth" -> ExtensionAuthMode.LoopbackOauth
+            else -> ExtensionAuthMode.Unknown(raw)
+        }
+    }
+}
+
+object ExtensionAuthModeSerializer : KSerializer<ExtensionAuthMode> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("persona.core.contracts.generated.ExtensionAuthMode", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): ExtensionAuthMode {
+        val raw = decoder.decodeString()
+        val value = ExtensionAuthMode.of(raw)
+        return value
+    }
+
+    override fun serialize(encoder: Encoder, value: ExtensionAuthMode) {
+        encoder.encodeString(value.raw)
+    }
+}
+
+/**
  * The extension signs in: its program answers auth.status, auth.step and auth.logout (docs "Sign-in (auth)").
  */
 @Serializable
@@ -187,6 +226,10 @@ data class ExtensionAuthSpec(
      * do leave it out of its pages.
      */
     val page: String? = null,
+    /**
+     * Sign-in flows the extension supports; absent means ["steps"].
+     */
+    val flows: List<ExtensionAuthMode>? = null,
 )
 
 /**
@@ -1608,12 +1651,69 @@ data class ExtensionAuthStatus(
 )
 
 /**
- * auth.step: step "" starts over; values are the fields of the step before.
+ * What an auth.step prompt shows: device_code, qr, or loopback_oauth. Absent (or empty in Go) means fields to fill. A
+ * value this app does not know decodes to Unknown with the raw value, and encodes back as it came.
+ */
+@Serializable(with = ExtensionAuthPromptKindSerializer::class)
+sealed interface ExtensionAuthPromptKind {
+    val raw: String
+
+    data object DeviceCode : ExtensionAuthPromptKind { override val raw: String = "device_code" }
+    data object Qr : ExtensionAuthPromptKind { override val raw: String = "qr" }
+    data object LoopbackOauth : ExtensionAuthPromptKind { override val raw: String = "loopback_oauth" }
+
+    /** A value this app does not know, kept as it came. */
+    data class Unknown(override val raw: String) : ExtensionAuthPromptKind
+
+    companion object {
+        val ALL: List<ExtensionAuthPromptKind> = listOf(ExtensionAuthPromptKind.DeviceCode, ExtensionAuthPromptKind.Qr, ExtensionAuthPromptKind.LoopbackOauth)
+
+        fun of(raw: String): ExtensionAuthPromptKind = when (raw) {
+            "device_code" -> ExtensionAuthPromptKind.DeviceCode
+            "qr" -> ExtensionAuthPromptKind.Qr
+            "loopback_oauth" -> ExtensionAuthPromptKind.LoopbackOauth
+            else -> ExtensionAuthPromptKind.Unknown(raw)
+        }
+    }
+}
+
+object ExtensionAuthPromptKindSerializer : KSerializer<ExtensionAuthPromptKind> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("persona.core.contracts.generated.ExtensionAuthPromptKind", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): ExtensionAuthPromptKind {
+        val raw = decoder.decodeString()
+        val value = ExtensionAuthPromptKind.of(raw)
+        return value
+    }
+
+    override fun serialize(encoder: Encoder, value: ExtensionAuthPromptKind) {
+        encoder.encodeString(value.raw)
+    }
+}
+
+/**
+ * Opaque CSRF state returned on a loopback_oauth prompt and echoed back on the loopback callback. It encodes as the
+ * bare string.
+ */
+@Serializable
+@JvmInline
+value class ExtensionAuthPromptState(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
+ * auth.step: step "" starts over; values are the fields of the step before; callback_url is an optional loopback HTTP
+ * callback URL offered by a client that supports loopback_oauth.
  */
 @Serializable
 data class ExtensionAuthStepParams(
     val step: String = "",
     val values: Map<String, String>? = null,
+    /**
+     * Optional loopback HTTP callback URL (http://127.0.0.1:<port>/..., http://localhost:<port>/..., or
+     * http://[::1]:<port>/...) for loopback_oauth.
+     */
+    @SerialName("callback_url") val callbackUrl: String? = null,
 )
 
 @Serializable
@@ -1625,19 +1725,24 @@ data class ExtensionAuthField(
 )
 
 /**
- * auth.step's answer, the connectors' Prompt: fields to fill, a device code (url to open, user_code to enter) or a QR
- * code (url, scanned with another app), or done. For device_code and qr the app asks the same step again (no values)
- * every interval seconds.
+ * auth.step's answer, the connectors' Prompt: fields to fill, a device code (url to open, user_code to enter), a QR
+ * code (url, scanned with another app), loopback_oauth (url to open in the browser and opaque state checked on
+ * callback), or done. For device_code and qr the app asks the same step again (no values) every interval seconds.
  */
 @Serializable
 data class ExtensionAuthPrompt(
     val step: String? = null,
     val fields: List<ExtensionAuthField>? = null,
     /**
-     * Empty: fields to fill; device_code; qr.
+     * Absent or empty: fields to fill; device_code; qr; loopback_oauth.
      */
-    val kind: String? = null,
+    val kind: ExtensionAuthPromptKind? = null,
     val url: String? = null,
+    /**
+     * Opaque state for loopback_oauth, echoed on the loopback callback and verified before submitting the
+     * authorization code.
+     */
+    val state: ExtensionAuthPromptState? = null,
     @SerialName("user_code") val userCode: String? = null,
     val interval: Int? = null,
     val hint: String? = null,

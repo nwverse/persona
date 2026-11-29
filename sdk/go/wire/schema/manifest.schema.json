@@ -134,6 +134,12 @@
       },
       "required": ["package", "version", "integrity"]
     },
+    "AuthMode": {
+      "description": "A sign-in flow the extension supports: steps (fields, device_code, qr) or loopback_oauth (client-owned localhost HTTP callback).",
+      "type": "string",
+      "enum": ["steps", "loopback_oauth"],
+      "x-enum": "closed"
+    },
     "AuthSpec": {
       "description": "The extension signs in: its program answers auth.status, auth.step and auth.logout (docs \"Sign-in (auth)\").",
       "type": "object",
@@ -141,7 +147,15 @@
       "properties": {
         "title": {"type": "string", "minLength": 1, "maxLength": 40},
         "description": {"type": "string"},
-        "page": {"type": "string", "description": "An extension_page (plugin_page) ui contribution: its own sign-in page for apps that do not know auth; apps that do leave it out of its pages."}
+        "page": {"type": "string", "description": "An extension_page (plugin_page) ui contribution: its own sign-in page for apps that do not know auth; apps that do leave it out of its pages."},
+        "flows": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/AuthMode"},
+          "minItems": 1,
+          "maxItems": 4,
+          "uniqueItems": true,
+          "description": "Sign-in flows the extension supports; absent means [\"steps\"]."
+        }
       },
       "required": ["title"]
     },

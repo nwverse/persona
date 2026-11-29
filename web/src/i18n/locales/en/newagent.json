@@ -16,6 +16,8 @@
   "home_folder": "Home folder",
   "follow_model_settings": "Model settings",
   "models_failed": "Couldn't load the model list. You can still start with the default model.",
+  "preset_loading": "Loading the preset's model list before it can start.",
+  "preset_models_failed": "Couldn't verify this preset's model and effort. Pick a model again or reload the model list before starting.",
   "launchers_failed": "Couldn't read this computer's models. You can still start with its default model.",
   "retry": "Retry",
   "follow_launcher": "Launcher default",

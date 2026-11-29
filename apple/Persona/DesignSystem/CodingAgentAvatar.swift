@@ -47,9 +47,9 @@ nonisolated struct CodingAgentIdentity: Equatable, Sendable {
             return
         }
 
-        let cleanHint = explicitHint?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanHint = (explicitHint?.trimmingCharacters(in: .whitespacesAndNewlines))
             .flatMap { $0.isEmpty ? nil : $0 }
-        let cleanLauncher = session.launcher?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanLauncher = (session.launcher?.trimmingCharacters(in: .whitespacesAndNewlines))
             .flatMap { $0.isEmpty ? nil : $0 }
         let trimmedKind = kind.name.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanKind = trimmedKind.isEmpty
