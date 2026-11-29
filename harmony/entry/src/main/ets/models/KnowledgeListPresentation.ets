@@ -2,14 +2,17 @@ import type { KnowledgeWorkspace } from './KnowledgeWorkspace';
 
 export function knowledgePriorityTone(priority:string):string { return priority==='P0' ? 'attention' : priority==='P1' ? 'working' : priority==='P2' ? 'blue' : 'secondary'; }
 export function knowledgeRelevanceTone(relevance:number):string { return relevance>=70 ? 'attention' : relevance>=40 ? 'working' : 'neutral'; }
-export function knowledgeInk(tone:string,dark:boolean):string {
-  if (tone==='attention') return dark ? '#0A84FF' : '#007AFF';
-  if (tone==='working') return dark ? '#FFB224' : '#E8890C';
-  if (tone==='blue') return dark ? '#5B9BFF' : '#2E6FD0';
-  return dark ? '#98989F' : '#7C7C80';
+export function knowledgeInk(tone:string,_dark:boolean=false):ResourceColor {
+  if (tone==='attention') return $r('app.color.persona_needs_mark');
+  if (tone==='working') return $r('app.color.persona_working_mark');
+  if (tone==='blue') return $r('app.color.persona_chart_blue');
+  return $r('app.color.persona_knowledge_neutral');
 }
-export function knowledgeWash(tone:string,dark:boolean):string {
-  return tone==='neutral' ? dark ? '#0FFFFFFF' : '#0F000000' : '#21'+knowledgeInk(tone,dark).slice(1);
+export function knowledgeWash(tone:string,_dark:boolean=false):ResourceColor {
+  if (tone==='attention') return $r('app.color.persona_knowledge_attention_wash');
+  if (tone==='working') return $r('app.color.persona_knowledge_working_wash');
+  if (tone==='blue') return $r('app.color.persona_knowledge_blue_wash');
+  return $r('app.color.persona_knowledge_neutral_wash');
 }
 
 /** The phone's root navigation bar borrows actions only while their actual knowledge page is visible. */

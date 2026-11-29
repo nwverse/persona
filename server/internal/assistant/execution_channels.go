@@ -65,8 +65,13 @@ type storedChannel struct {
 	DisplayName string `json:"display_name,omitempty"`
 	// BaseURL is the gateway's address.
 	BaseURL string `json:"base_url"`
-	// KeySealed is the key, sealed.
+	// KeySealed is the key, sealed: the value itself, which every use opens (execution_channel_credentials.go).
 	KeySealed string `json:"key_sealed,omitempty"`
+	// KeyReferenceSealed is the secret reference KeySealed was read from (extension.SealedReference), sealed: read
+	// again only by an explicit rotation. Empty for a key typed in.
+	KeyReferenceSealed string `json:"key_reference_sealed,omitempty"`
+	// Credential says where KeySealed came from; nil for a key saved before it was recorded.
+	Credential *channelCredential `json:"credential,omitempty"`
 	// HeadersSealed are the extra headers, sealed.
 	HeadersSealed string `json:"headers_sealed,omitempty"`
 	// Auth is api_key or bearer.
@@ -540,6 +545,13 @@ func checkChannel(in proto.ChannelConfig, r execChannelRecords, caps map[string]
 // revision (nil: whatever the catalog's is).
 func (s *Service) saveChannel(ctx context.Context, in proto.ChannelConfig, revision *int64) error {
 	in = trimChannelConfig(in)
+	now := time.Now().UTC()
+	// The key first, before models.mu: a reference is read from its provider, which may ask the owner.
+	key, err := s.readChannelKeyInput(ctx, in, now)
+	if err != nil {
+		return err
+	}
+	folded := s.readFoldedKeys(ctx, in) // the launchers' keys that are references, read now: the channel keeps values
 	caps := mergeRuntimeCaps(builtinRuntimeCaps(), s.executionSettings(ctx).Runtimes)
 	s.models.mu.Lock()
 	defer s.models.mu.Unlock()
@@ -557,21 +569,29 @@ func (s *Service) saveChannel(ctx context.Context, in proto.ChannelConfig, revis
 	if err := checkChannel(in, r, caps); err != nil {
 		return err
 	}
-	now := time.Now().UTC()
 	c := storedChannel{Name: in.Name, DisplayName: in.DisplayName, BaseURL: in.BaseURL, Auth: in.Auth, Proxy: in.Proxy,
 		NoProxy: in.NoProxy, Share: in.Share, ScopeMachines: in.ScopeMachines, Delivery: in.Delivery,
 		Endpoints: in.Endpoints, Models: in.Models, Quota: in.Quota, Bindings: in.Bindings, Created: now, Updated: now}
 	if i >= 0 {
 		old := r.catalog[i]
 		c.Created, c.KeySealed, c.HeadersSealed = old.Created, old.KeySealed, old.HeadersSealed
+		c.KeyReferenceSealed, c.Credential = old.KeyReferenceSealed, old.Credential
 	}
 	var removed []storedLauncher
 	for _, name := range in.ReplaceLaunchers {
 		j := slices.IndexFunc(r.owned, func(l storedLauncher) bool { return l.Name == name })
 		l := r.owned[j]
 		removed = append(removed, l)
-		if c.KeySealed == "" {
-			c.KeySealed = l.KeySealed
+		if fk, ok := folded[name]; ok && c.KeySealed == "" && fk.was == l.KeySealed {
+			// a reference: the channel keeps the value read for it, and the reference to rotate from
+			k, err := s.sealChannelKey(fk.value, "", channelCredential{Source: channelKeyReference, Provider: fk.provider}, now)
+			if err != nil {
+				return err
+			}
+			c.KeySealed, c.KeyReferenceSealed, c.Credential = k.keySealed, l.KeySealed, &k.credential
+		} else if c.KeySealed == "" && l.KeySealed != "" {
+			// a launcher's key moves into the channel as it is: the Hub-held key a launcher had stays the channel's
+			c.KeySealed, c.KeyReferenceSealed, c.Credential = l.KeySealed, "", s.foldedCredential(l.KeySealed, now)
 		}
 		if c.HeadersSealed == "" {
 			c.HeadersSealed = l.HeadersSealed
@@ -582,10 +602,9 @@ func (s *Service) saveChannel(ctx context.Context, in proto.ChannelConfig, revis
 		c.Auth, c.Proxy, c.NoProxy = cmp.Or(c.Auth, l.Auth), cmp.Or(c.Proxy, l.Proxy), cmp.Or(c.NoProxy, l.NoProxy)
 		c.Delivery = cmp.Or(c.Delivery, l.Delivery)
 	}
-	if in.APIKey != "" {
-		if c.KeySealed, err = s.sealKey(in.APIKey); err != nil {
-			return err
-		}
+	if key != nil {
+		cred := key.credential
+		c.KeySealed, c.KeyReferenceSealed, c.Credential = key.keySealed, key.referenceSealed, &cred
 	}
 	if in.Headers != "" {
 		if c.HeadersSealed, err = s.sealKey(in.Headers); err != nil {
@@ -608,6 +627,7 @@ func (s *Service) saveChannel(ctx context.Context, in proto.ChannelConfig, revis
 // trimChannelConfig is in with the spaces around its words removed.
 func trimChannelConfig(in proto.ChannelConfig) proto.ChannelConfig {
 	in.Name, in.DisplayName, in.BaseURL = strings.TrimSpace(in.Name), strings.TrimSpace(in.DisplayName), strings.TrimSpace(in.BaseURL)
+	in.APIKeyReference = strings.TrimSpace(in.APIKeyReference)
 	in.APIKey, in.Auth, in.Proxy, in.NoProxy = strings.TrimSpace(in.APIKey), strings.TrimSpace(in.Auth), strings.TrimSpace(in.Proxy), strings.TrimSpace(in.NoProxy)
 	in.Share, in.Delivery = strings.TrimSpace(in.Share), strings.TrimSpace(in.Delivery)
 	in.Bindings = slices.Clone(in.Bindings)
@@ -681,7 +701,7 @@ func (s *Service) channelCatalogView(ctx context.Context) (proto.ChannelCatalogV
 	}
 	v := proto.ChannelCatalogView{Revision: state.Revision, Channels: []proto.ChannelConfig{}, Rollbacks: []proto.ChannelRevision{}}
 	for _, c := range catalog {
-		v.Channels = append(v.Channels, c.view())
+		v.Channels = append(v.Channels, s.channelConfigView(c))
 	}
 	for i := len(state.Points) - 1; i >= 0; i-- {
 		p := state.Points[i]

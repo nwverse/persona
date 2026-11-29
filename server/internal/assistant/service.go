@@ -95,6 +95,7 @@ type Options struct {
 
 // Service is the assistant. It implements Handler.
 type Service struct {
+	toolVisibility   toolVisibilityBook
 	blockerReconcile todoBlockerReconciler
 	mergeTrain       mergeTrainCoordinator
 	// modules are the feature modules loaded (modules.go); nil, none.
@@ -233,6 +234,9 @@ type Service struct {
 	logicalInputClock func() time.Time
 	// retryNow is the clock a due retry checks the task's time against (retryStillDue; nil: time.Now, tests set it).
 	retryNow func() time.Time
+	// failureNoticeNow is the clock failure-notice settlement and backoff read (schedule_failure_notices.go; nil:
+	// time.Now, tests set it).
+	failureNoticeNow func() time.Time
 	// machineNow is the clock collectMachineSnapshots checks sample freshness and silent-node age against (nil: time.Now, tests set it).
 	machineNow func() time.Time
 
@@ -448,6 +452,9 @@ type Service struct {
 	// editWriteHook, when set, runs as any edit (editTodo) is about to take todos.writing, after pieceWriteHook: tests
 	// use it to change the to-do in between (a DELETE racing the edit).
 	editWriteHook func(id string)
+	// todoItemCopyHook, when set, runs in GET /api/v1/todos/{id} and GET /api/v1/todos/{id}/timeline right before copying
+	// the to-do, after todoScoped has passed (tests: a health link added in between).
+	todoItemCopyHook func(id string)
 	// acceptSweepHook, when set, runs in the acceptance sweeps' unlocked window, after a todo is read (tests).
 	acceptSweepHook func(id string)
 	// deadlineDefaultHook, when set, runs in the deadline sweep after it found no owner choice on its way for decision
@@ -546,6 +553,7 @@ func New(o Options) *Service {
 	s.directionOutsideRoutes()
 	s.dispatchPolicyRoutes() // dispatch_policy_routes.go
 	s.dispatchGuardRoutes()  // dispatch_guard.go
+	s.toolVisibilityRoutes()
 	s.startPresetRoutes()
 	s.startDefaultsRoutes()    // start_defaults_routes.go
 	s.machineResourcesRoutes() // machine_resources_routes.go
@@ -1103,8 +1111,8 @@ func (s *Service) pushResult(ctx context.Context, n Notification) (NotifyResult,
 func (s *Service) event(ctx context.Context, ev map[string]any) {
 	if kind, _ := ev["type"].(string); conversationContentEvent(kind) {
 		id, _ := ev["conversation"].(string)
-		if err := s.conversationIDAvailable(ctx, id); err != nil {
-			return
+		if s.conversationIDAvailable(ctx, id) != nil {
+			return // a deleted conversation's content goes to nobody
 		}
 	}
 	s.broadcastEvent(ctx, ev)

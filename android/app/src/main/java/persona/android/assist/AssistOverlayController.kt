@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import persona.core.contracts.ModelPick
 import persona.core.contracts.ProtocolCompatibility
+import persona.core.domain.injectedOf
 import persona.core.contracts.SessionKey
 import persona.core.contracts.api.ChatSnapshot
 import persona.core.contracts.api.DeliveryState
@@ -69,7 +70,12 @@ internal data class AssistOverlayTurn(
     val streaming: Boolean = false,
     val hasScreenAttachment: Boolean = false,
     val delivery: AssistTurnDelivery = AssistTurnDelivery.Sent,
-)
+    val eventKind: String? = null,
+    val eventState: String? = null,
+    val eventDetail: String? = null,
+) {
+    val isEventStrip: Boolean get() = eventKind != null
+}
 
 /** Target conversation routed by the Digital Assistant floating overlay. */
 internal sealed interface AssistTargetConversation {
@@ -1208,7 +1214,7 @@ internal fun projectOverlayTurns(
         item.clientMsgId != null && item.clientMsgId in sentById
     }.takeIf { it >= 0 } ?: if (baselineCaptured) {
         items.indexOfFirst { item ->
-            item.id !in baselineItemIds && item.role == "user" && item.kind == "text"
+            item.id !in baselineItemIds && item.role == "user" && item.kind == "text" && injectedOf(item) == null
         }
     } else {
         -1
@@ -1221,6 +1227,21 @@ internal fun projectOverlayTurns(
             if (item.kind != "text") continue
             when (item.role) {
                 "user" -> {
+                    val injected = injectedOf(item)
+                    if (injected != null) {
+                        val line = injected.line.trim()
+                        if (line.isNotEmpty()) {
+                            projected += AssistOverlayTurn(
+                                id = item.id,
+                                fromUser = false,
+                                text = line,
+                                eventKind = injected.kind,
+                                eventState = injected.state,
+                                eventDetail = injected.detail,
+                            )
+                        }
+                        continue
+                    }
                     val raw = item.text.orEmpty()
                     val stripped = stripOverlayWireTags(raw)
                     val matched = item.clientMsgId?.let(sentById::get)
@@ -1278,10 +1299,12 @@ internal fun projectOverlayTurns(
     }
 
     val last = projected.lastOrNull()
-    val awaitingReply = last != null &&
-        last.fromUser &&
-        last.delivery != AssistTurnDelivery.Failed &&
-        (hub.activeWorking || last.delivery == AssistTurnDelivery.Sending || last.delivery == AssistTurnDelivery.Sent)
+    val awaitingReply = last != null && (
+        (last.fromUser &&
+            last.delivery != AssistTurnDelivery.Failed &&
+            (hub.activeWorking || last.delivery == AssistTurnDelivery.Sending || last.delivery == AssistTurnDelivery.Sent)) ||
+            (last.isEventStrip && hub.activeWorking)
+        )
 
     return OverlayTurnsProjection(projected, awaitingReply)
 }

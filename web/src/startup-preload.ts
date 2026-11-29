@@ -795,8 +795,8 @@ export async function firstScreenBytes(dir: string, screens: [string, string[]][
   return Promise.all(screens.map(async ([lang, files]): Promise<[string, number]> => [lang, (await Promise.all(files.map(sized))).reduce((sum, n) => sum + n, 0)]));
 }
 
-/** Room under FIRST_SCREEN_BUDGET below which the build warns (firstScreenRoom): about one page's new strings. */
-export const FIRST_SCREEN_LOW_ROOM = 1_024;
+/** Room under FIRST_SCREEN_BUDGET below which the build prints an early, non-blocking warning (firstScreenRoom). */
+export const FIRST_SCREEN_LOW_ROOM = 3_000;
 
 /**
  * The line the build prints under the budget: each language's first screen (firstScreenBytes) and the room left in
@@ -809,7 +809,7 @@ export function firstScreenRoom(bytes: [string, number][], budget = FIRST_SCREEN
   const n = (v: number) => v.toLocaleString("en-US");
   const all = bytes.map(([lang, v]) => `${lang} ${n(v)} B`).join(", ");
   const low = room < FIRST_SCREEN_LOW_ROOM;
-  return { line: `startup-preload: first screen ${all}; ${n(room)} B left under FIRST_SCREEN_BUDGET (${fullest})${low ? ", under FIRST_SCREEN_LOW_ROOM: take bytes off the first screen before adding to it" : ""}`, low };
+  return { line: `startup-preload: first screen ${all}; ${n(room)} B left under FIRST_SCREEN_BUDGET (${fullest})${low ? `, under FIRST_SCREEN_LOW_ROOM (${n(FIRST_SCREEN_LOW_ROOM)} B): take bytes off the first screen before adding to it` : ""}`, low };
 }
 
 /** The build's error when any language's first screen (firstScreenBytes) is over `budget`, else undefined. */

@@ -4,7 +4,7 @@
 // permissions digest). The admin UI has the same routes under /api/v1/admin/extensions/-/ (its api.ts), the same words
 // (here).
 import { api, enc, pastHub } from "./api";
-import { itemHeaders } from "./manager-choice";
+import { stampedHeaders } from "./manager-choice";
 import { extRoot, listOf } from "./extension-api";
 import { changed, type HubExtension, type HubExtensionDetail, type ExtensionPermission } from "./extensions";
 import { previewConsent, type DependencyState, type PackMember } from "./extension-model";
@@ -161,12 +161,12 @@ export const marketView = (m: Market & { plugins?: number }): Market => {
 /** The official market is Official extensions in the page's language (#5017), whatever its index (or an older hub) calls it. */
 export const officialMarketName = () => t("lib-extension-market.official_name");
 
-export const listMarkets = () => api<{ markets?: Market[] }>(`${M()}/markets`).then((r) => (r.markets ?? []).map(marketView));
-export const addMarket = (spec: string, token?: string) => api<Market>(`${M()}/markets`, { method: "POST", json: token ? { spec, token } : { spec } }).then(marketView);
-export const removeMarket = (id: string) => api<{ ok: boolean }>(`${M()}/markets/${enc(id)}`, { method: "DELETE" });
-export const refreshMarket = (id: string) => api<Market>(`${M()}/markets/${enc(id)}/refresh`, { method: "POST" }).then(marketView);
+export const listMarkets = (client?: ScopedAssistantClient) => (client?.request ?? api)<{ markets?: Market[] }>(`${M()}/markets`).then((r) => (r.markets ?? []).map(marketView));
+export const addMarket = (spec: string, token?: string, client?: ScopedAssistantClient) => (client?.request ?? api)<Market>(`${M()}/markets`, { method: "POST", json: token ? { spec, token } : { spec } }).then(marketView);
+export const removeMarket = (id: string, client?: ScopedAssistantClient) => (client?.request ?? api)<{ ok: boolean }>(`${M()}/markets/${enc(id)}`, { method: "DELETE" });
+export const refreshMarket = (id: string, client?: ScopedAssistantClient) => (client?.request ?? api)<Market>(`${M()}/markets/${enc(id)}/refresh`, { method: "POST" }).then(marketView);
 /** A new token ("" takes it away); the hub reads the index again with it. */
-export const setMarketToken = (id: string, token: string) => api<Market>(`${M()}/markets/${enc(id)}/token`, { method: "PUT", json: { token } }).then(marketView);
+export const setMarketToken = (id: string, token: string, client?: ScopedAssistantClient) => (client?.request ?? api)<Market>(`${M()}/markets/${enc(id)}/token`, { method: "PUT", json: { token } }).then(marketView);
 
 export function catalogQuery(q?: string, market?: string, refresh?: boolean): string {
   const p = new URLSearchParams();
@@ -179,8 +179,12 @@ export function catalogQuery(q?: string, market?: string, refresh?: boolean): st
 
 // A refresh waits for every market to be read again, a git market's fetch up to 3 minutes (extension/market_git.go).
 // `manager` (here and below): whose extensions (another manager's upgrade, docs/assistant/managers.md "Clients"); none: the default's.
-export const getCatalog = (q?: string, market?: string, refresh?: boolean, manager?: string) =>
-  api<Catalog & { plugins?: CatalogItem[] }>(`${M()}/catalog${catalogQuery(q, market, refresh)}`, { ...(refresh ? { timeout: pastHub(180_000) } : {}), headers: itemHeaders(manager) }).then(catalogOf);
+export function getCatalog(q?: string, market?: string, refresh?: boolean, manager?: string, client?: ScopedAssistantClient) {
+  const path = `${M()}/catalog${catalogQuery(q, market, refresh)}`;
+  const timeout = refresh ? pastHub(180_000) : undefined;
+  return (client ? client.request<Catalog>(path, undefined, undefined, timeout)
+    : api<Catalog>(path, { timeout, headers: stampedHeaders(manager) })).then(catalogOf);
+}
 /** A catalog as either kind of hub sends it (the list under `extensions`, or `plugins`). */
 export const catalogOf = (c: Catalog & { plugins?: CatalogItem[] }): Catalog => {
   const markets = (c.markets ?? []).map(marketView);
@@ -190,11 +194,11 @@ export const catalogOf = (c: Catalog & { plugins?: CatalogItem[] }): Catalog => 
 };
 /** Both keys: a hub from before #1844 reads `plugin`, a newer one `extension` (or `plugin`). */
 export const previewFromMarket = (market: string, extension: string, manager?: string) =>
-  api<MarketPreview>(`${M()}/catalog/preview`, { method: "POST", json: { market, extension, plugin: extension }, headers: itemHeaders(manager) });
+  api<MarketPreview>(`${M()}/catalog/preview`, { method: "POST", json: { market, extension, plugin: extension }, headers: stampedHeaders(manager) });
 export const installPreview = (pv: MarketPreview, manager?: string) =>
-  api<HubExtensionDetail>(`${M()}/install`, { method: "POST", json: previewConsent(pv), headers: itemHeaders(manager) }).then(changed);
+  api<HubExtensionDetail>(`${M()}/install`, { method: "POST", json: previewConsent(pv), headers: stampedHeaders(manager) }).then(changed);
 export const upgradePreview = (id: string, pv: MarketPreview, manager?: string) =>
-  api<HubExtensionDetail>(`${extRoot()}/${enc(pv.rename_from || id)}/-/upgrade`, { method: "POST", json: previewConsent(pv), headers: itemHeaders(manager) }).then(changed);
+  api<HubExtensionDetail>(`${extRoot()}/${enc(pv.rename_from || id)}/-/upgrade`, { method: "POST", json: previewConsent(pv), headers: stampedHeaders(manager) }).then(changed);
 export interface ExtensionRemovalResult {
   ok: boolean;
   /** The extension is gone, but these files need manual cleanup. Older hubs omit this. */

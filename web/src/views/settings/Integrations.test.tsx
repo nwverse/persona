@@ -143,9 +143,22 @@ vi.mock("./ExtensionMarket", () => ({
       </div>
     );
   },
-  MarketItem: ({ market, id, onBack, onInstalled }: { market: string; id: string; onBack?: () => void; onInstalled: (id: string) => void }) => (
+  MarketItem: ({
+    market,
+    id,
+    onBack,
+    onInstalled,
+    onOpenSettings,
+  }: {
+    market: string;
+    id: string;
+    onBack?: () => void;
+    onInstalled: (id: string) => void;
+    onOpenSettings?: (id: string) => void;
+  }) => (
     <div data-mock-market-item data-market={market} data-id={id}>
       {onBack && <button type="button" data-mock-item-back onClick={onBack}>Back</button>}
+      {onOpenSettings && <button type="button" data-mock-item-open-settings onClick={() => onOpenSettings(id)}>Open settings</button>}
       <button type="button" data-mock-item-install onClick={() => onInstalled(id)}>Install</button>
     </div>
   ),
@@ -162,7 +175,7 @@ vi.mock("./SentSettings", () => ({
 
 const extViewMock = vi.hoisted(() => ({ onWide: undefined as ((wide: boolean) => void) | undefined }));
 vi.mock("./ExtensionView", async (original) => {
-  const { ExtensionUI } = await original<typeof import("./ExtensionView")>();
+  const { ExtensionUI, askAssistant } = await original<typeof import("./ExtensionView")>();
   return {
     ExtensionUI: (props: Parameters<typeof ExtensionUI>[0]) => {
       const { extension, ui, state: uiState, onWide } = props;
@@ -173,7 +186,7 @@ vi.mock("./ExtensionView", async (original) => {
         </div>
       );
     },
-    askAssistant: vi.fn(),
+    askAssistant,
     LauncherExtensionSections: () => null,
   };
 });
@@ -216,7 +229,9 @@ import { Settings } from "../Settings";
 import { Integrations, type IntegrationsProps } from "./Integrations";
 import {
   buildIntegrationCatalog,
+  classifyIntegrationAttention,
   filterIntegrationItems,
+  groupIntegrationItems,
   isIntegrationRowSelected,
   resolveIntegrationTarget,
 } from "./integrations/catalog";
@@ -568,7 +583,7 @@ describe("Integrations server catalog", () => {
     return fetcher;
   }
 
-  it("shows server counts, supported capability pills, and an independent gateway with the bot module off", async () => {
+  it("shows server counts, decluttered rows without redundant capability pills, and an independent gateway with the bot module off", async () => {
     state.features = ["extension_manager", "channels", "connectors", "lark", "module.mail"];
     const onOpen = vi.fn();
     const fetcher = serveProjection(() => json({
@@ -580,8 +595,9 @@ describe("Integrations server catalog", () => {
     await flush();
     expect(host.querySelectorAll("[data-integration-row]")).toHaveLength(1);
     const row = host.querySelector<HTMLButtonElement>('[data-integration-id="gateway"]')!;
-    expect(row.textContent).toContain(t("settings-integrations.cap_channels"));
-    expect(row.textContent).toContain(t("settings-integrations.cap_tools"));
+    expect(row.dataset.integrationCapabilities).toBe("channels,tools");
+    expect(row.textContent).not.toContain(t("settings-integrations.cap_channels"));
+    expect(row.textContent).not.toContain(t("settings-integrations.cap_tools"));
     expect(row.textContent).not.toContain("future_capability");
     expect(row.dataset.integrationSource).toBe("builtin_extension");
     expect(host.querySelector('[data-integration-filter="all"]')?.textContent).toContain("2");
@@ -603,11 +619,16 @@ describe("Integrations server catalog", () => {
     await flush();
     const alert = host.querySelector('[role="alert"]')!;
     expect(alert.textContent).toContain(t("settings-channels.title"));
-    expect(host.querySelector('[data-integration-id="gateway"]')?.textContent).toContain(t("settings-integrations.cap_tools"));
+    const gatewayRow = host.querySelector<HTMLButtonElement>('[data-integration-id="gateway"]')!;
+    expect(gatewayRow.dataset.integrationCapabilities).toBe("channels,tools");
+    expect(gatewayRow.closest('[data-integration-group="attention"]')).not.toBeNull();
     failed = false;
     await act(async () => alert.parentElement?.querySelector("button")?.click());
     await flush();
     expect(host.querySelector('[role="alert"]')).toBeNull();
+    expect(host.querySelector('[data-integration-id="gateway"]')?.closest('[data-integration-group="in_use"]')).not.toBeNull();
+    expect(host.querySelector('[data-integration-group="attention"]')).toBeNull();
+    expect(host.querySelector('[data-integration-filter="attention"]')).toBeNull();
   });
 
   it("retries a projection transport failure without falling back and only shows empty after success", async () => {
@@ -649,7 +670,7 @@ describe("Integrations server catalog", () => {
     await act(async () => root.render(<Integrations route={route} onOpen={onOpen} onBack={() => {}} />));
     await flush();
     const row = host.querySelector<HTMLButtonElement>('[data-integration-id="standalone"]')!;
-    expect(row.closest('section')?.querySelector('h2')?.textContent).toContain(t("subscriptions.title"));
+    expect(row.closest('section')?.querySelector('h2')?.textContent).toContain(t("settings-integrations.group_in_use"));
     await act(async () => row.click());
     const opened = onOpen.mock.calls[0]![0];
     expect(opened.scope).toEqual({ kind: "owned", manager: "assistant" });
@@ -657,6 +678,87 @@ describe("Integrations server catalog", () => {
     await flush();
     expect(host.querySelector('[data-integration-detail="standalone"] h1')?.textContent).toBe(item.name);
     expect(fetcher.mock.calls.some(([url]) => url.endsWith("/push_source/standalone"))).toBe(false);
+  });
+
+  it("groups projected items by attention priority, promotes subscription_alert items to Needs attention, and preserves alerts in compact split-pane rows", async () => {
+    const steam = {
+      ref: { manager: "assistant", kind: "extension", id: "steam" },
+      name: "Steam",
+      origin: "installed_extension",
+      capabilities: ["data"],
+      availability: { state: "available" },
+      subscription_alert: { count: 2, state: "failing", label: "Steam library", message: "API timeout" },
+    };
+    const rateLimited = {
+      ref: { manager: "assistant", kind: "extension", id: "rss" },
+      name: "RSS Reader",
+      origin: "installed_extension",
+      capabilities: ["data"],
+      availability: { state: "available" },
+      subscription_alert: { count: 1, state: "rate_limited", label: "Tech feeds" },
+    };
+    const activeBot = {
+      ref: { manager: "assistant", kind: "service", id: "feishu-bot" },
+      name: "Feishu Bot",
+      origin: "builtin_service",
+      capabilities: ["channels", "data"],
+      availability: { state: "available" },
+    };
+    const offTool = {
+      ref: { manager: "assistant", kind: "extension", id: "arxiv" },
+      name: "arXiv",
+      origin: "installed_extension",
+      capabilities: ["tools"],
+      availability: { state: "disabled" },
+    };
+    const personaApps = {
+      ref: { manager: "assistant", kind: "channel", id: "apps" },
+      name: "Persona",
+      origin: "builtin_service",
+      capabilities: ["channels"],
+      availability: { state: "read_only" },
+    };
+    serveProjection(
+      () => json({
+        items: [offTool, personaApps, rateLimited, activeBot, steam],
+        counts: { all: 5, channels: 2, data: 3, tools: 1 },
+        availability: [],
+      }),
+      (path) => path.endsWith("/extension/steam")
+        ? json({ item: steam, sections: [], availability: [] })
+        : json({}, 404),
+    );
+
+    await act(async () => root.render(<Integrations route={route} twoCol onOpen={() => {}} onBack={() => {}} />));
+    await flush();
+
+    // Attention group sits at the top with failing (red) Steam ahead of rate_limited (orange) RSS Reader.
+    const attentionIds = [...host.querySelectorAll<HTMLButtonElement>('[data-integration-group="attention"] [data-integration-row]')].map((r) => r.dataset.integrationId);
+    const inUseIds = [...host.querySelectorAll<HTMLButtonElement>('[data-integration-group="in_use"] [data-integration-row]')].map((r) => r.dataset.integrationId);
+    const offIds = [...host.querySelectorAll<HTMLButtonElement>('[data-integration-group="off_and_builtin"] [data-integration-row]')].map((r) => r.dataset.integrationId);
+    expect(attentionIds).toEqual(["steam", "rss"]);
+    expect(inUseIds).toEqual(["feishu-bot"]);
+    expect(offIds).toEqual(["arxiv", "apps"]);
+
+    // Needs attention filter chip appears dynamically and filters to attention items only.
+    const attentionChip = host.querySelector<HTMLButtonElement>('[data-integration-filter="attention"]')!;
+    expect(attentionChip).not.toBeNull();
+    expect(attentionChip.textContent).toContain("2");
+    await act(async () => attentionChip.click());
+    expect([...host.querySelectorAll<HTMLButtonElement>("[data-integration-row]")].map((r) => r.dataset.integrationId)).toEqual(["steam", "rss"]);
+
+    // Reset filter and open Steam in desktop split-pane: compact left row STILL displays SubscriptionAlertBadge + alert detail,
+    // and the split-pane left header omits the duplicate refresh button.
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-integration-filter="all"]')!.click());
+    const splitRoute: IntegrationsRoute = { scope: { kind: "current" }, view: { kind: "extension", id: "steam" }, filter: "all" };
+    await act(async () => root.render(<Integrations route={splitRoute} twoCol parentView={{ kind: "list" }} onOpen={() => {}} onBack={() => {}} />));
+    await flush();
+
+    const listHeader = host.querySelector<HTMLElement>("[data-integrations-list-header]")!;
+    expect(listHeader.querySelector(`[aria-label="${t("settings-integrations.refresh")}"]`)).toBeNull();
+    const compactSteam = host.querySelector<HTMLButtonElement>('[data-integrations-list] [data-integration-id="steam"]')!;
+    expect(compactSteam.querySelector('[data-subscription-alert-badge="failing"]')?.textContent).toContain(t("settings-integrations.sub_alert_count", { count: 2 }));
+    expect(compactSteam.textContent).toContain("Steam library: API timeout");
   });
 });
 
@@ -684,6 +786,7 @@ describe("buildIntegrationCatalog deduplication and capability classification", 
       id: "larkx",
       name: "LarkX Suite",
       channelId: "larkx-bot",
+      channelIds: ["larkx-bot"],
       connectorId: "larkx",
     });
 
@@ -889,10 +992,15 @@ describe("Integrations unified list view", () => {
     expect(host.textContent).not.toContain(t("settings-extensions.browse_market"));
     expect(host.textContent).not.toContain(t("settings-extensions.manage_markets"));
 
-    // Deduplicated rows: larkx appears once, feishu-bot once, mail/lark/github/apps/wechat/nord-theme once each.
+    // Deduplicated rows grouped by attention & usage priority:
+    // Needs attention: feishu-bot (enabled & connected without paired owner -> unpaired orange);
+    // In use (channels -> data -> tools): larkx, wechat, mail, lark, github, nord-theme;
+    // Off & built-in (system read-only Persona Apps): apps.
     const rows = () => [...host.querySelectorAll<HTMLButtonElement>("[data-integration-row]")];
+    expect(host.querySelector('[data-integration-group="attention"] [data-integration-id="feishu-bot"]')).not.toBeNull();
+    expect(host.querySelector('[data-integration-filter="attention"]')?.textContent).toContain("1");
     expect(rows().map((r) => r.dataset.integrationId)).toEqual([
-      "mail", "feishu-bot", "lark", "github", "apps", "larkx", "wechat", "nord-theme",
+      "feishu-bot", "larkx", "wechat", "mail", "lark", "github", "nord-theme", "apps",
     ]);
 
     // Filter chips: All / Chat channels / Data sources / Tools & appearance.
@@ -901,10 +1009,10 @@ describe("Integrations unified list view", () => {
 
     await act(async () => chip("channels").click());
     expect(chip("channels").getAttribute("aria-pressed")).toBe("true");
-    expect(rows().map((r) => r.dataset.integrationId)).toEqual(["feishu-bot", "apps", "larkx", "wechat"]);
+    expect(rows().map((r) => r.dataset.integrationId)).toEqual(["feishu-bot", "larkx", "wechat", "apps"]);
 
     await act(async () => chip("data").click());
-    expect(rows().map((r) => r.dataset.integrationId)).toEqual(["mail", "feishu-bot", "lark", "github", "larkx"]);
+    expect(rows().map((r) => r.dataset.integrationId)).toEqual(["feishu-bot", "larkx", "mail", "lark", "github"]);
 
     await act(async () => chip("tools").click());
     expect(rows().map((r) => r.dataset.integrationId)).toEqual(["larkx", "nord-theme"]);
@@ -925,13 +1033,14 @@ describe("Integrations unified list view", () => {
     const listHeader = host.querySelector<HTMLElement>("[data-integrations-list-header]")!;
     expect(listHeader).not.toBeNull();
     expect(listHeader.classList.contains("shrink-0")).toBe(true);
-    // Split-pane narrow header keeps the single persistent compact Market button and no bottom market group (#14958).
+    // Split-pane narrow header keeps the single persistent compact Market button, omits duplicate refresh, and has no bottom market group (#14958).
     const compactHeaderMarket = listHeader.querySelector<HTMLButtonElement>('[data-testid="integrations-market-entry"]')!;
     expect(compactHeaderMarket).not.toBeNull();
     expect(compactHeaderMarket.textContent).toContain(t("settings-integrations.browse_market_compact"));
     expect(compactHeaderMarket.getAttribute("title")).toBe(t("settings-integrations.browse_market_action"));
     expect(compactHeaderMarket.classList.contains("whitespace-nowrap")).toBe(true);
     expect(compactHeaderMarket.classList.contains("shrink-0")).toBe(true);
+    expect(listHeader.querySelector(`[aria-label="${t("settings-integrations.refresh")}"]`)).toBeNull();
     expect(host.querySelector('[data-settings-group="market"]')).toBeNull();
     const listScroll = host.querySelector<HTMLElement>("[data-integrations-list-scroll]")!;
     expect(listScroll.classList.contains("overflow-y-auto")).toBe(true);
@@ -1155,7 +1264,7 @@ describe("Integrations unified list view", () => {
     }
   });
 
-  it("renders source=builtin extensions in their own Built-in extensions group with Built-in pill, separate from Installed extensions", async () => {
+  it("groups enabled, sandbox-blocked, and disabled built-in/installed extensions by operational attention across en/zh-Hans/ja", async () => {
     const extensionsWithBuiltins: HubExtension[] = [
       ...SAMPLE_EXTENSIONS,
       {
@@ -1178,6 +1287,21 @@ describe("Integrations unified list view", () => {
         description: "Operate a desktop.",
         contributes: { tools: ["cua"] },
       },
+      {
+        id: "sandboxed-ext",
+        name: "Sandboxed Tool",
+        kind: "plugin",
+        status: "running",
+        enabled: true,
+        source: "installed",
+        description: "Blocked by sandbox egress policy.",
+        contributes: { tools: ["sandboxed"] },
+        sandbox: {
+          enabled: true,
+          active: true,
+          egress: { allowed: 0, denied: 2, last_denied: "api.example.com" },
+        },
+      },
     ];
     stubFullHubFetch({
       extensions: extensionsWithBuiltins,
@@ -1186,42 +1310,162 @@ describe("Integrations unified list view", () => {
         { id: "imessage", name: "信息", status: "ok", capabilities: ["inbox", "archive"] },
       ],
     });
-    for (const lang of ["en", "zh-Hans", "ja"]) {
-      await initI18n(lang);
-      await act(async () => {
-        root.render(show(null));
-      });
-      await flush();
+    try {
+      for (const lang of ["en", "zh-Hans", "ja"]) {
+        await initI18n(lang);
+        await act(async () => {
+          root.render(<Integrations key={lang} route={parseRoute(null)} onOpen={() => {}} onBack={() => {}} />);
+        });
+        await flush();
 
-      const builtinExtGroup = host.querySelector<HTMLElement>('[data-settings-group="builtin-extensions"]')!;
-      const installedExtGroup = host.querySelector<HTMLElement>('[data-settings-group="extensions"]')!;
-      expect(builtinExtGroup).not.toBeNull();
-      expect(installedExtGroup).not.toBeNull();
-      expect(builtinExtGroup.querySelector("h2")?.textContent).toContain(t("settings-integrations.group_builtin_extensions"));
-      expect(installedExtGroup.querySelector("h2")?.textContent).toContain(t("settings-integrations.group_extensions"));
+        const attentionGroup = host.querySelector<HTMLElement>('[data-integration-group="attention"]')!;
+        const inUseGroup = host.querySelector<HTMLElement>('[data-integration-group="in_use"]')!;
+        const offGroup = host.querySelector<HTMLElement>('[data-integration-group="off_and_builtin"]')!;
+        expect(attentionGroup).not.toBeNull();
+        expect(inUseGroup).not.toBeNull();
+        expect(offGroup).not.toBeNull();
+        expect(attentionGroup.querySelector("h2")?.textContent).toContain(t("settings-integrations.group_attention"));
+        expect(inUseGroup.querySelector("h2")?.textContent).toContain(t("settings-integrations.group_in_use"));
+        expect(offGroup.querySelector("h2")?.textContent).toContain(t("settings-integrations.group_off_and_builtin"));
 
-      const imessageRow = builtinExtGroup.querySelector<HTMLButtonElement>('[data-integration-id="imessage"]')!;
-      const cuaRow = builtinExtGroup.querySelector<HTMLButtonElement>('[data-integration-id="cua"]')!;
-      expect(imessageRow).not.toBeNull();
-      expect(imessageRow.dataset.integrationKind).toBe("extension");
-      expect(imessageRow.dataset.integrationSource).toBe("builtin");
-      expect(imessageRow.textContent).toContain(t("settings-integrations.builtin_badge"));
-      expect(cuaRow).not.toBeNull();
-      expect(cuaRow.dataset.integrationSource).toBe("builtin");
+        // Sandbox-blocked extension rises to Needs attention with localized sandbox message.
+        const sandboxRow = attentionGroup.querySelector<HTMLButtonElement>('[data-integration-id="sandboxed-ext"]')!;
+        expect(sandboxRow).not.toBeNull();
+        expect(sandboxRow.textContent).toContain(t("settings-integrations.sandbox_blocked", { count: 2 }));
 
-      // Built-in extensions are NOT placed under "Installed extensions", while user-installed ones remain there.
-      expect(installedExtGroup.querySelector('[data-integration-id="imessage"]')).toBeNull();
-      expect(installedExtGroup.querySelector('[data-integration-id="cua"]')).toBeNull();
-      const larkxRow = installedExtGroup.querySelector<HTMLButtonElement>('[data-integration-id="larkx"]')!;
-      expect(larkxRow).not.toBeNull();
-      expect(larkxRow.dataset.integrationSource).toBe("installed");
-      expect(larkxRow.textContent).not.toContain(t("settings-integrations.builtin_badge"));
+        // Running built-in extension (imessage) and installed extension (larkx) sit together in In use without redundant pills.
+        const imessageRow = inUseGroup.querySelector<HTMLButtonElement>('[data-integration-id="imessage"]')!;
+        const larkxRow = inUseGroup.querySelector<HTMLButtonElement>('[data-integration-id="larkx"]')!;
+        expect(imessageRow).not.toBeNull();
+        expect(imessageRow.dataset.integrationKind).toBe("extension");
+        expect(imessageRow.dataset.integrationSource).toBe("builtin");
+        expect(imessageRow.textContent).not.toContain(t("settings-integrations.builtin_badge"));
+        expect(imessageRow.textContent).not.toContain(t("settings-integrations.cap_data"));
+        expect(larkxRow).not.toBeNull();
+        expect(larkxRow.dataset.integrationSource).toBe("installed");
+
+        // Disabled built-in extension (cua) and read-only system Persona Apps (apps) sit in Off & built-in.
+        const cuaRow = offGroup.querySelector<HTMLButtonElement>('[data-integration-id="cua"]')!;
+        const appsRow = offGroup.querySelector<HTMLButtonElement>('[data-integration-id="apps"]')!;
+        expect(cuaRow).not.toBeNull();
+        expect(cuaRow.dataset.integrationSource).toBe("builtin");
+        expect(appsRow).not.toBeNull();
+      }
+    } finally {
+      await initI18n("zh-Hans");
     }
-    await initI18n("zh-Hans");
+  });
+
+  it("navigates directly from an installed MarketItem's Open settings CTA to its v2 extension detail", async () => {
+    stubFullHubFetch();
+    const onOpen = vi.fn();
+    const onBack = vi.fn();
+    await act(async () => {
+      root.render(
+        <Integrations
+          route={parseRoute("-market/official/larkx")}
+          parentView={{ kind: "catalog" }}
+          onOpen={onOpen}
+          onBack={onBack}
+        />,
+      );
+    });
+    await flush();
+
+    const openSettingsBtn = host.querySelector<HTMLButtonElement>("[data-mock-item-open-settings]")!;
+    expect(openSettingsBtn).not.toBeNull();
+    await act(async () => openSettingsBtn.click());
+    expect(onOpen).toHaveBeenCalledWith(
+      { scope: integrationScope("assistant"), view: { kind: "extension", id: "larkx" }, filter: "all" },
+      undefined,
+    );
+    expect(onBack).not.toHaveBeenCalled();
+
+    // When opened from that extension's own detail (e.g. Upgrade), Open settings returns cleanly via onBack.
+    onOpen.mockClear();
+    await act(async () => {
+      root.render(
+        <Integrations
+          route={parseRoute("-market/official/larkx")}
+          parentView={{ kind: "extension", id: "larkx" }}
+          onOpen={onOpen}
+          onBack={onBack}
+        />,
+      );
+    });
+    await flush();
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-mock-item-open-settings]")!.click());
+    expect(onBack).toHaveBeenCalledOnce();
+    expect(onOpen).not.toHaveBeenCalled();
+  });
+
+  it("classifies auth-expired, signed-out, unpaired, and sandbox-blocked items into Needs attention and orders red before orange", () => {
+    const items = buildIntegrationCatalog({
+      extensions: [
+        {
+          id: "steam",
+          name: "Steam",
+          kind: "plugin",
+          status: "running",
+          enabled: true,
+          source: "installed",
+          auth: { title: "Steam", state: "signed_out" },
+          contributes: { connectors: ["steam"] },
+        },
+        {
+          id: "broken-ext",
+          name: "Broken",
+          kind: "plugin",
+          status: "error",
+          error: "Process crashed",
+          enabled: true,
+          source: "installed",
+          contributes: { tools: ["broken"] },
+        },
+        {
+          id: "off-ext",
+          name: "Disabled Tool",
+          kind: "plugin",
+          status: "disabled",
+          enabled: false,
+          source: "installed",
+          auth: { title: "Disabled", state: "signed_out" },
+          contributes: { tools: ["off"] },
+        },
+      ],
+      channels: SAMPLE_CHANNELS.filter((c) => c.id === "apps"),
+      connectors: [],
+      hasMail: false,
+      hasLark: false,
+      hasFeishuBot: true,
+      feishuBotStatus: { enabled: true, has_secret: true, connected: true, owner: null, bot_name: "Feishu Bot" } as never,
+    });
+    const grouped = groupIntegrationItems(items);
+    expect(grouped.attention.map((it) => it.id)).toEqual(["broken-ext", "feishu-bot", "steam"]);
+    expect(grouped.inUse).toEqual([]);
+    expect(grouped.offAndBuiltin.map((it) => it.id)).toEqual(["off-ext", "apps"]);
+    expect(classifyIntegrationAttention(items.find((it) => it.id === "off-ext")!)).toBe("off_and_builtin");
   });
 });
 
 describe("Settings navigation collapse and bidirectional redirects under integrations_v2", () => {
+  it("retains the second channel's bookmark and selects its single extension row", async () => {
+    vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(960);
+    const second = { ...SAMPLE_CHANNELS.find((c) => c.id === "larkx-bot")!, id: "larkx-alerts", name: "Lark alerts" };
+    stubFullHubFetch({ channels: [...SAMPLE_CHANNELS, second] });
+    history.replaceState(null, "", "/settings/channels/larkx-alerts");
+    const render = () => act(async () => root.render(<Settings onToggleSidebar={() => {}} />));
+    await render();
+    await flush();
+    expect(new URLSearchParams(location.search).get("integration")).toBe("channel:larkx-alerts");
+    const detail = host.querySelector<HTMLElement>("[data-mock-integration-detail]")!;
+    expect(detail.dataset).toMatchObject({ id: "larkx", channelId: "larkx-alerts", kind: "extension" });
+    expect(host.querySelector('[data-integration-id="larkx"]')?.getAttribute("aria-current")).toBe("true");
+    await act(async () => root.render(null));
+    await render();
+    expect(host.querySelector<HTMLElement>("[data-mock-integration-detail]")?.dataset.channelId).toBe("larkx-alerts");
+  });
+
   it("passes the extension prefill through the legacy URL redirect to Integrations", async () => {
     stubFullHubFetch();
     const proposal = JSON.stringify({ display_alias: "From a link" });
@@ -1335,10 +1579,12 @@ describe("Settings navigation collapse and bidirectional redirects under integra
     await flush();
     const byText = (text: string) => [...document.querySelectorAll("button")].find(b => b.textContent?.includes(text))!;
     expect(host.querySelector("[data-integrations-view-switch]")).toBeNull();
-    expect(host.querySelectorAll(`[role="radiogroup"][aria-label="${t("subscriptions.view")}"]`)).toHaveLength(1);
+    expect(host.querySelectorAll(`[role="tablist"][aria-label="${t("subscriptions.flow_tabs")}"]`)).toHaveLength(1);
+    expect(host.querySelectorAll(`[role="radiogroup"][aria-label="${t("subscriptions.view")}"]`)).toHaveLength(0);
     await act(async () => vi.dynamicImportSettled());
     await act(async () => byText("Team Wiki Updates").click());
     await act(async () => byText(t("subscriptions.graph_open")).click());
+    await flush();
     expect(host.querySelector("[data-mock-extension-ui]")?.getAttribute("data-state")).toBe(subscriptionSourceState("sub_larkx_rate"));
     expect(byText(t("subscriptions.view_graph"))).toBeUndefined();
     await act(async () => {
@@ -1507,7 +1753,7 @@ describe("Settings navigation collapse and bidirectional redirects under integra
       expect(host.querySelector('[data-integrations-list-header] [data-testid="integrations-market-entry"]')).not.toBeNull();
 
       // Switching to the Data Flow view exits split-pane into wide single scroll, keeps Market button,
-      // and lazily renders SourcesGraph + untouched InboxForwardSetting.
+      // and lazily renders IntegrationsFlow with underline secondary tabs (Flow overview / Rules & connected work / All subscription sources).
       const dataFlowBtn = [...host.querySelectorAll<HTMLButtonElement>('[data-integrations-view-switch] [role="radio"]')].find(
         (b) => b.textContent?.includes(t("settings-integrations.view_sources")),
       )!;
@@ -1515,23 +1761,18 @@ describe("Settings navigation collapse and bidirectional redirects under integra
       await flush();
       expect(location.search).toContain("integration=-sources");
       expect(host.querySelector("[data-integrations-sources-view]")).not.toBeNull();
+      expect(host.querySelector("[data-integrations-flow]")).not.toBeNull();
+      expect(host.querySelector('[data-flow-tabs] [role="tab"]')).not.toBeNull();
+      // Only the top-bar Integrations | Data flow Segmented exists — no nested List | Relationships Segmented.
+      expect(host.querySelectorAll("[data-integrations-flow] .seg-thumb")).toHaveLength(0);
       const dataFlowRegion = host.querySelector<HTMLElement>('[role="region"]')!;
       expect(dataFlowRegion.hasAttribute("data-integrations-split-host")).toBe(false);
       expect(dataFlowRegion.classList.contains("overflow-y-auto")).toBe(true);
       expect(host.querySelector('[data-testid="integrations-market-entry"]')).not.toBeNull();
 
-      // SourcesGraph renders source nodes AND InboxForwardSetting switch is mounted untouched.
+      // Tab 1 (Flow overview) renders SourcesGraph nodes cleanly.
       expect(host.textContent).toContain("My iPhone Notifications");
       expect(host.textContent).toContain("Team Wiki Updates");
-      expect(host.querySelector("[data-integrations-sources-view] [data-external-source-settings]")).not.toBeNull();
-      const forwardSwitch = host.querySelector<HTMLButtonElement>(
-        `[role="switch"][aria-label="${t("settings-assistantsettings.inbox_todo_forward")}"]`,
-      )!;
-      expect(forwardSwitch).not.toBeNull();
-      expect(forwardSwitch.getAttribute("aria-checked")).toBe("false");
-      await act(async () => forwardSwitch.click());
-      await flush();
-      expect(forwardSwitch.getAttribute("aria-checked")).toBe("true");
 
       // Clicking a source node in SourcesGraph -> "Open Settings" drills into that source's page and returns smoothly.
       const sourceNodeBtn = [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
@@ -1558,6 +1799,27 @@ describe("Settings navigation collapse and bidirectional redirects under integra
       });
       await flush();
       expect(host.textContent).toContain("My iPhone Notifications");
+
+      // Tab 2 (Rules & connected work) renders InboxForwardSetting, PolicySummaryRow, ConnectedWorkGroup, and Audit & records ("Records sent as you").
+      await act(async () => host.querySelector<HTMLButtonElement>('[data-flow-tab="rules"]')!.click());
+      await flush();
+      expect(host.querySelector("[data-integrations-sources-view] [data-external-source-settings]")).not.toBeNull();
+      expect(host.querySelector("[data-policy-summary-row]")).not.toBeNull();
+      const forwardSwitch = host.querySelector<HTMLButtonElement>(
+        `[role="switch"][aria-label="${t("settings-assistantsettings.inbox_todo_forward")}"]`,
+      )!;
+      expect(forwardSwitch).not.toBeNull();
+      expect(forwardSwitch.getAttribute("aria-checked")).toBe("false");
+      await act(async () => forwardSwitch.click());
+      await flush();
+      expect(forwardSwitch.getAttribute("aria-checked")).toBe("true");
+      expect(host.querySelector('[data-settings-row="flow-sent-entry"]')).not.toBeNull();
+
+      // Tab 3 (All subscription sources) embeds the declarative list without a second Segmented.
+      await act(async () => host.querySelector<HTMLButtonElement>('[data-flow-tab="sources"]')!.click());
+      await flush();
+      expect(host.querySelector('[data-flow-panel="sources"] [data-mock-extension-ui][data-extension="-subscriptions"]')).not.toBeNull();
+      expect(host.querySelectorAll('[data-flow-panel="sources"] .seg-thumb')).toHaveLength(0);
 
       // Switching back to "Integrations" returns to the list view cleanly.
       const listViewBtn = [...host.querySelectorAll<HTMLButtonElement>('[data-integrations-view-switch] [role="radio"]')].find(
@@ -1846,6 +2108,46 @@ describe("assistant isolation across integration routes", () => {
     stubFullHubFetch();
   });
 
+  it.each(["graph", "source"])("sends Set Up from the owned %s to its assistant's main conversation", async (view) => {
+    vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(960);
+    const prompt = "Set up this source";
+    const ask = `persona://ask?text=${encodeURIComponent(prompt)}`;
+    const graph = { ...SAMPLE_GRAPH, sources: SAMPLE_GRAPH.sources.map((s) => ({ ...s, ask })) };
+    stubFullHubFetch({ graph });
+    const hub = fetch;
+    vi.stubGlobal("fetch", vi.fn(async (input: string, init?: RequestInit) => {
+      const path = new URL(input, location.origin).pathname;
+      if (path === "/api/v1/assistant/conversations") {
+        return json({ session: { machine_id: "work-computer", session_id: "work-main" } });
+      }
+      if (path === "/api/v1/subscriptions/-/ui") {
+        if (JSON.parse(String(init?.body)).action === "setup") return json({ open_url: ask });
+        return json({ view: { sections: [{ items: [{ type: "button", title: "Set up source", action: { id: "setup" } }] }] } });
+      }
+      return hub(input, init);
+    }));
+    await act(async () => loadRoster());
+    const sub = view === "graph" ? "-sources@work" : "-sources@work/source";
+    await act(async () => root.render(show(sub)));
+    await act(async () => vi.dynamicImportSettled());
+    await flush();
+    let label = "Set up source";
+    if (view === "graph") {
+      await act(async () => [...host.querySelectorAll("button")].find((b) => b.textContent?.includes("Team Wiki Updates"))!.click());
+      label = t("subscriptions.graph_ask", { name: "Work" });
+      expect(headersFor("/subscriptions/-/graph", "GET")).toEqual(["work"]);
+    }
+    expect(chosenManager()).toBeNull();
+    const setup = [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === label)!;
+    await act(async () => setup.click());
+    await act(async () => vi.dynamicImportSettled());
+    await flush();
+    expect(headersFor("/assistant/conversations", "POST")).toEqual(["work"]);
+    const start = vi.mocked(fetch).mock.calls.find(([url]) => String(url).endsWith("/assistant/conversations"))!;
+    expect(JSON.parse(String(start[1]?.body))).toEqual({ main: true, prompt });
+    expect(chosenManager()).toBeNull();
+  });
+
   it("retains the chosen assistant when switching list → data flow → list", async () => {
     chooseManager("work");
     state.assistant = "work";
@@ -1885,13 +2187,20 @@ describe("assistant isolation across integration routes", () => {
     history.replaceState(null, "", v2 ? "/settings?tab=integrations&integration=-sources%40work" : "/settings?tab=sources&manager=work");
     await act(async () => root.render(<Settings onToggleSidebar={() => {}} />));
     await flush();
+    if (v2) {
+      await act(async () => host.querySelector<HTMLButtonElement>('[data-flow-tab="rules"]')!.click());
+      await flush();
+    }
     expect(headersFor("/assistant", "GET").length).toBeGreaterThan(0);
     expect(new Set(headersFor("/assistant", "GET"))).toEqual(new Set(["work"]));
     const toggle = host.querySelector<HTMLButtonElement>('[data-settings-group="inbox-todo-forward"] [role="switch"]')!;
     await act(async () => toggle.click());
     expect(headersFor("/assistant", "PUT")).toEqual(["work"]);
     expect(toggle.getAttribute("aria-checked")).toBe("true");
-    if (v2) await clickOption('[data-settings-group="inbox-sources"]', t("subscriptions.view_list"));
+    if (v2) {
+      await act(async () => host.querySelector<HTMLButtonElement>('[data-flow-tab="sources"]')!.click());
+      await flush();
+    }
     expect(headersFor("/subscriptions/-/ui", "POST")).toEqual(["work"]);
     expect(host.textContent).toContain("Sources for work");
     if (!v2) await clickOption('[data-settings-group="inbox-sources"]', t("subscriptions.view_graph"));
@@ -1903,7 +2212,7 @@ describe("assistant isolation across integration routes", () => {
     const onOpen = vi.fn();
     await act(async () => root.render(show("-sources@work/source", { onOpen })));
     await act(async () => root.render(show("-sources/source", { onOpen })));
-    expect(headersFor("/subscriptions/-/ui", "POST")).toEqual(["work", null]);
+    expect(headersFor("/subscriptions/-/ui", "POST")).toEqual(["work", "assistant"]);
   });
 
   it("hides the ambiguous view switcher on cross-assistant -sources@other deep links and never silently switches the global assistant", async () => {

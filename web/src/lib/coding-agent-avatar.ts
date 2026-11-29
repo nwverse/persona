@@ -1,8 +1,10 @@
 // Contact-style identity and hosting-engine badge resolution for coding Agents (Web).
-// Pure data helpers: reusable from Agents list rows, session headers, and future mixed contact feeds.
+// Pure data helpers: reusable from Agents list rows, session headers, and future mixed contact feeds. Loaded with the
+// first avatar (ui/coding-agent-avatar-parts.tsx), not on every first screen (#18057).
 import { t } from "../i18n";
-import { agentId, agentLetter, agentName, isMarked, markId, sessionAgent, type MarkedAgent } from "./agent-kind";
+import { agentLetter, agentName, isMarked, markId, sessionAgent, type MarkedAgent } from "./agent-kind";
 import { paneHost } from "./agent-groups";
+import { codingAgentLetter } from "./coding-agent-letter";
 import { ENGINE_NAMES, engineName } from "./engine-names";
 import type { Machine, Session } from "./types";
 
@@ -55,25 +57,21 @@ export function resolveModelVendorMark(model: string | undefined | null): ModelV
 
 export function resolveCodingAgentAvatar(s: CodingAgentAvatarSession): CodingAgentAvatarIdentity {
   const { agent, label } = sessionAgent(s);
-  const rawAgent = (s.agent ?? "").trim().toLowerCase();
   const id = markId(agent, label);
   const marked = isMarked(id);
   const vendor = resolveModelVendorMark(s.model);
   const explicit = agentName(agent, label?.trim() || (marked ? t(`agent-mark.${id}`) : undefined));
   const model = s.model?.trim() || undefined;
 
-  if (marked && id !== "claude" && id !== "codex") {
+  // Known Agent/harness identity always wins so switching models never changes the session icon (Principle 5).
+  // Only fall back to model vendor when the Agent itself is unrecognized (or bare Paseo without a branded launcher/label).
+  if (marked && (agent !== "paseo" || isMarked(markId(s.launcher, label)))) {
     return { mark: id, letter: agentLetter(explicit), label: explicit, model };
   }
   if (vendor) {
-    const out = marked && id === vendor.id ? explicit : vendor.label;
-    return { mark: vendor.id, letter: agentLetter(out), label: out, model };
+    return { mark: vendor.id, letter: agentLetter(vendor.label), label: vendor.label, model };
   }
-  if (marked && (rawAgent !== "paseo" || isMarked(markId(s.launcher, label)))) {
-    return { mark: id, letter: agentLetter(explicit), label: explicit, model };
-  }
-  const src = label?.trim() || (rawAgent && rawAgent !== "paseo" ? agentId(rawAgent) : "") || s.launcher?.trim() || model || explicit;
-  return { mark: null, letter: agentLetter(src), label: label?.trim() || explicit, model };
+  return codingAgentLetter(s);
 }
 
 export function resolveHostingEngine(

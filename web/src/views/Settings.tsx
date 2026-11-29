@@ -21,7 +21,8 @@ import { ExtensionThemePicker } from "../ui/ExtensionThemePicker";
 import { setTheme, useTheme, type Theme } from "./theme";
 import { Group, Row, Pill, RowConfirm, SettingsHint, Switch } from "./settings/SettingsParts";
 import { LanguageRow } from "./settings/LanguageRow";
-import { FontRows, PhoneNavRow, RecentChatsRow, SidebarIconsRow, SidebarUsageRow, SurfaceStyleRow, TextSizeRow, ThemeColorPicker } from "./settings/LookSettings";
+import { AgentIconStyleRows, FontRows, PhoneNavRow, RecentChatsRow, SidebarIconsRow, SidebarUsageRow, SurfaceStyleRow, TextSizeRow, ThemeColorPicker } from "./settings/LookSettings";
+import { UsageSettingsRow } from "./settings/UsageSettingsRow";
 import { setStarredEnabled, useStarredSetting } from "../lib/starred-summary";
 import { setNeedsYouAutoOpen, useNeedsYouAutoOpen } from "../lib/needs-you-auto-open";
 import { setReplyMotionEnabled, useReplyMotionSetting } from "../ui/stream/motion";
@@ -173,8 +174,9 @@ const Integrations = lazyPage(() => import("./settings/Integrations").then((m) =
 const SourcesUI = lazyPage(() => import("./subscriptions/SourcesUI").then((m) => m.SourcesUI));
 // Labs and the shared configuration form load on first use.
 const LabsSettings = lazyPage(() => import("./settings/Labs").then((m) => m.LabsSettings));
+const MessagesSettings = lazyPage(() => import("./settings/MessagesSettings").then((m) => m.MessagesSettings));
 const ModuleFeaturesForm = lazyPage(() => import("./settings/configuration/ConfigurationForm").then((m) => m.ConfigurationForm));
-const TAB_PAGES: Partial<Record<Tab, { preload: () => Promise<unknown> }>> = { extensions: Extensions, connectors: Connectors, integrations: Integrations, sources: SourcesUI };
+const TAB_PAGES: Partial<Record<Tab, { preload: () => Promise<unknown> }>> = { extensions: Extensions, connectors: Connectors, integrations: Integrations, sources: SourcesUI, messaging: MessagesSettings };
 // a failed load is not kept (lazyPage): opening the page asks again, and PageBoundary shows the failure then
 const preloadTab = (k: Tab) => void TAB_PAGES[k]?.preload().catch(() => {});
 
@@ -557,6 +559,8 @@ export function Settings({ onToggleSidebar }: { onToggleSidebar: () => void }) {
               style={{ animation: `fade-up 320ms ${EASE} both` }}
             >
               {tab === "general" && <General onModel={() => pick("models", "translate", "model-config")} />}
+              {tab === "appearance" && <Appearance />}
+              {tab === "messaging" && <Suspense fallback={<Loading />}><MessagesSettings /></Suspense>}
               {tab === "advanced" && <Advanced onPick={pick} />}
               {advancedChild && !phone && (
                 <Button tone="quiet" icon="chevronLeft" aria-label={backLabel} onClick={goBack} className="-ml-2 mb-3">{TAB_INFO.advanced.label}</Button>
@@ -869,15 +873,10 @@ function SettingsList({ shown, integrationsV2, onPick }: { shown: (k: Tab) => bo
 
 const host = hostOf;
 
-// ── General ─────────────────────────────────────────────
+// ── Appearance & General ─────────────────────────────────────────────
 
-function General({ onModel }: { onModel: () => void }) {
+function Appearance() {
   const theme = useTheme();
-  const replyMotion = useReplyMotionSetting();
-  const starred = useStarredSetting();
-  const autoOpenNeedsYou = useNeedsYouAutoOpen();
-  const features = moduleFeaturesSource();
-
   const themes: { k: Theme; label: string; icon: IconName }[] = [
     { k: "system", label: t("language.system"), icon: "monitor" },
     { k: "light", label: t("settings.theme_light"), icon: "sun" },
@@ -904,7 +903,34 @@ function General({ onModel }: { onModel: () => void }) {
             </button>
           ))}
         </div>
+        <SurfaceStyleRow />
+        <ThemeColorPicker />
+        <ExtensionThemePicker />
+      </Group>
+
+      <Group title={t("ui-look.typography")} anchor="typography">
         <TextSizeRow />
+        <FontRows />
+      </Group>
+
+      <Group title={t("ui-look.icons_and_nav")} anchor="icons-nav">
+        <AgentIconStyleRows />
+        <SidebarIconsRow />
+        <PhoneNavRow />
+      </Group>
+    </>
+  );
+}
+
+function General({ onModel }: { onModel: () => void }) {
+  const starred = useStarredSetting();
+  const autoOpenNeedsYou = useNeedsYouAutoOpen();
+  const replyMotion = useReplyMotionSetting();
+  const features = moduleFeaturesSource();
+
+  return (
+    <>
+      <Group title={t("settings-nav.tab_general")} anchor="general-basics">
         <LanguageRow />
         <Row label={t("settings.reply_motion")} hint={t("settings.reply_motion_hint")} wrapHint anchor="reply-motion">
           <Switch on={replyMotion} onChange={setReplyMotionEnabled} label={t("settings.reply_motion")} />
@@ -914,6 +940,7 @@ function General({ onModel }: { onModel: () => void }) {
           <Switch on={starred} onChange={setStarredEnabled} label={t("settings.starred_messages")} />
         </Row>
         <SidebarUsageRow />
+        <UsageSettingsRow />
         <Row label={t("settings.needs_you_auto_open")} hint={t("settings.needs_you_auto_open_hint")} wrapHint stackOnNarrow anchor="needs-you-auto-open">
           <Switch on={autoOpenNeedsYou} onChange={setNeedsYouAutoOpen} label={t("settings.needs_you_auto_open")} />
         </Row>
@@ -947,22 +974,11 @@ function General({ onModel }: { onModel: () => void }) {
   );
 }
 
-/** Settings › Advanced › Appearance (#13398): the non-default looks — theme color, extension theme, interface/code
- *  fonts and colored sidebar icons. General keeps the default appearance (Match system / Light / Dark), text size,
- *  language and behavior rows. These are the same components reading the same browser storage as before, so an
- *  existing choice and the untouched default look are unchanged. */
+/** Settings › Advanced: approvals and hub management. Appearance controls live in the dedicated Appearance tab. */
 function Advanced({ onPick }: { onPick: (k: Tab) => void }) {
   const confirm = useApprovalConfirmation();
   return (
     <>
-      <Group title={t("settings.appearance")} anchor="appearance">
-        <SurfaceStyleRow />
-        <ThemeColorPicker />
-        <ExtensionThemePicker />
-        <FontRows />
-        <SidebarIconsRow />
-        <PhoneNavRow />
-      </Group>
       <Group title={t("approval-impact.approvals")} anchor="outward-confirmation">
         <Row label={t("approval-impact.setting")} hint={t("approval-impact.hint")} wrapHint>
           <Switch label={t("approval-impact.setting")} on={confirm} onChange={setConfirmationEnabled} />

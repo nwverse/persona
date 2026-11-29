@@ -1,27 +1,14 @@
 import SwiftUI
 
-/// Primary contact identity for a coding Agent: resolves a model or Agent vendor brand mark (`Theme.Brand`)
-/// and falls back gracefully to a single uppercase monogram letter when neither the harness nor model is known.
+/// Primary identity for a coding Agent: resolves the Agent/harness brand mark (`Theme.Brand`) first so switching models
+/// never changes a known Agent's icon (Principle 5). Falls back to model vendor only when the Agent is unrecognized
+/// (or bare Paseo without a branded launcher/label), and finally to a single uppercase monogram letter.
 /// Pure data, testable without SwiftUI rendering and aligned with Web's `resolveCodingAgentAvatar`.
 nonisolated struct CodingAgentIdentity: Equatable, Sendable {
     var brand: String?
     var name: String
     var letter: String
     var model: String?
-
-    /// Product-branded harnesses whose own mark stays primary even when running another vendor's model.
-    private static let productHarnesses: Set<String> = [
-        Theme.Brand.agy,
-        Theme.Brand.cursor,
-        Theme.Brand.pi,
-        Theme.Brand.trae,
-        Theme.Brand.opencode,
-        Theme.Brand.copilot,
-        Theme.Brand.gemini,
-        Theme.Brand.grok,
-        Theme.Brand.kimi,
-        Theme.Brand.dsh,
-    ]
 
     init(brand: String?, name: String, model: String? = nil) {
         self.brand = brand
@@ -37,8 +24,16 @@ nonisolated struct CodingAgentIdentity: Equatable, Sendable {
         let modelValue = trimmedModel?.isEmpty == false ? trimmedModel : nil
         self.model = modelValue
 
-        if let brand = kind.brand, Self.productHarnesses.contains(brand) {
-            let displayName = Self.preferredProductName(brand: brand, rawName: kind.name, explicitHint: session.agentLabelHint)
+        let explicitHint = Session.namesOnlyEngine(agent: session.agent, label: session.agentLabelHint)
+            ? nil
+            : session.agentLabelHint
+
+        // Known Agent/harness identity always wins so switching models never swaps the icon.
+        if let brand = kind.brand,
+           rawAgent != MachineEngine.paseo.rawValue
+               || AgentKind.brand(named: session.launcher) != nil
+               || AgentKind.brand(named: explicitHint) != nil {
+            let displayName = Self.preferredProductName(brand: brand, rawName: kind.name, explicitHint: explicitHint)
             self.brand = brand
             self.name = displayName
             self.letter = Self.firstLetter(of: displayName)
@@ -46,29 +41,27 @@ nonisolated struct CodingAgentIdentity: Equatable, Sendable {
         }
 
         if let vendor = Self.modelVendor(named: modelValue) {
-            let sameVendor = kind.brand == vendor.brand
-            let displayName = sameVendor ? kind.name : vendor.name
             self.brand = vendor.brand
-            self.name = displayName
-            self.letter = Self.firstLetter(of: displayName)
+            self.name = vendor.name
+            self.letter = Self.firstLetter(of: vendor.name)
             return
         }
 
-        if let brand = kind.brand,
-            rawAgent != MachineEngine.paseo.rawValue
-                || AgentKind.brand(named: session.launcher) != nil
-                || AgentKind.brand(named: session.agentLabelHint) != nil {
-            self.brand = brand
-            self.name = kind.name
-            self.letter = Self.firstLetter(of: kind.name)
-            return
-        }
-
-        let fallbackName = kind.name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let letterSource = !fallbackName.isEmpty ? fallbackName
-            : (session.launcher?.trimmingCharacters(in: .whitespacesAndNewlines) ?? modelValue ?? "?")
+        let cleanHint = (explicitHint?.trimmingCharacters(in: .whitespacesAndNewlines))
+            .flatMap { $0.isEmpty ? nil : $0 }
+        let cleanLauncher = (session.launcher?.trimmingCharacters(in: .whitespacesAndNewlines))
+            .flatMap { $0.isEmpty ? nil : $0 }
+        let trimmedKind = kind.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanKind = trimmedKind.isEmpty
+            || Session.namesOnlyEngine(agent: rawAgent, label: trimmedKind) ? nil : trimmedKind
+        let fallbackName = cleanHint ?? cleanKind ?? "Agent"
+        let letterSource = cleanHint
+            ?? cleanKind
+            ?? cleanLauncher
+            ?? modelValue
+            ?? fallbackName
         self.brand = nil
-        self.name = fallbackName.isEmpty ? "Agent" : fallbackName
+        self.name = fallbackName
         self.letter = Self.firstLetter(of: letterSource)
     }
 
@@ -117,6 +110,11 @@ nonisolated struct CodingAgentIdentity: Equatable, Sendable {
             return hint
         }
         switch brand {
+        case Theme.Brand.claude: return "Claude Code"
+        case Theme.Brand.openAI: return "Codex"
+        case Theme.Brand.trae:
+            let lowered = rawName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return lowered == "trae" ? "TRAE" : Session.traeCLIName
         case Theme.Brand.agy: return "Antigravity CLI"
         case Theme.Brand.cursor: return "Cursor"
         case Theme.Brand.gemini: return "Gemini CLI"
@@ -253,7 +251,7 @@ nonisolated enum HostingEngine: Equatable, Hashable, Sendable {
     }
 }
 
-/// Pure view model for `CodingAgentAvatar`, combining the model/vendor identity and optional hosting engine.
+/// Pure view model for `CodingAgentAvatar`, combining the Agent/fallback identity and optional hosting engine.
 nonisolated struct CodingAgentAvatarModel: Equatable, Sendable {
     var identity: CodingAgentIdentity
     var engine: HostingEngine?
@@ -268,7 +266,7 @@ nonisolated struct CodingAgentAvatarModel: Equatable, Sendable {
         self.engine = showEngineBadge ? HostingEngine.of(session) : nil
     }
 
-    /// Accessible name combining model/Agent and hosting engine (e.g. "Claude Code · Orca").
+    /// Accessible name combining Agent and hosting engine (e.g. "Claude Code · Orca").
     var spokenLabel: String {
         if let engine {
             return "\(identity.name) · \(engine.displayName)"
@@ -277,10 +275,29 @@ nonisolated struct CodingAgentAvatarModel: Equatable, Sendable {
     }
 }
 
-/// Reusable contact-style circular avatar for a coding Agent:
-/// - Main circular disc: model or Agent vendor mark (or uppercase single-letter fallback).
-/// - Bottom-trailing corner: compact circular outlined hosting-engine badge (`HostingEngineBadge`).
-/// - Top-trailing corner: optional live `StatusDot`, positioned opposite the engine badge so neither overlaps.
+/// Device-local presentation preferences for `CodingAgentAvatar` (`Settings › Appearance`).
+nonisolated enum AgentIconPrefs {
+    enum Backdrop: String, CaseIterable, Identifiable, Equatable, Sendable {
+        case none
+        case circle
+        var id: String { rawValue }
+
+        var title: String {
+            switch self {
+            case .none: String(localized: "Bare")
+            case .circle: String(localized: "Circle")
+            }
+        }
+    }
+
+    static let backdropKey = "persona.agentIconBackdrop"
+    static let showEngineBadgeKey = "persona.agentEngineBadge"
+}
+
+/// Reusable bare colored coding Agent mark with a bold cutout hosting-engine corner badge:
+/// - Main icon: bare Agent brand mark (colored for Claude/TRAE/Antigravity/Gemini/DeepSeek, foreground-adaptive for monochrome brands, or a compact monogram tile fallback), or inside a circular card disc when opted in (`AgentIconPrefs.Backdrop.circle`).
+/// - Bottom-trailing corner: bold full-bleed official hosting-engine mark (`HostingEngineBadge`) with a surface-matched cutout halo.
+/// - Top-trailing corner: optional live `StatusDot`, kept separate from the icon's accessibility element so VoiceOver announces both.
 struct CodingAgentAvatar: View {
     struct Status: Equatable {
         var state: AgentState
@@ -290,50 +307,106 @@ struct CodingAgentAvatar: View {
     }
 
     var model: CodingAgentAvatarModel
-    var side: CGFloat = Theme.Size.avatar
+    var side: CGFloat = Theme.Size.iconL
     var ringColor: Color = Theme.card
     var status: Status? = nil
     var decorative = false
+    var backdropOverride: AgentIconPrefs.Backdrop? = nil
+    var engineBadgeOverride: Bool? = nil
 
-    init(session: Session, side: CGFloat = Theme.Size.avatar, ringColor: Color = Theme.card, status: Status? = nil, showEngineBadge: Bool = true, decorative: Bool = false) {
+    @StoredValue(AgentIconPrefs.backdropKey) private var backdropRaw = AgentIconPrefs.Backdrop.none.rawValue
+    @StoredValue(AgentIconPrefs.showEngineBadgeKey) private var engineBadgePref = true
+
+    init(
+        session: Session,
+        side: CGFloat = Theme.Size.iconL,
+        ringColor: Color = Theme.card,
+        status: Status? = nil,
+        showEngineBadge: Bool = true,
+        decorative: Bool = false,
+        backdropOverride: AgentIconPrefs.Backdrop? = nil,
+        engineBadgeOverride: Bool? = nil
+    ) {
         self.model = CodingAgentAvatarModel(session, showEngineBadge: showEngineBadge)
         self.side = side
         self.ringColor = ringColor
         self.status = status
         self.decorative = decorative
+        self.backdropOverride = backdropOverride
+        self.engineBadgeOverride = engineBadgeOverride
     }
 
-    init(model: CodingAgentAvatarModel, side: CGFloat = Theme.Size.avatar, ringColor: Color = Theme.card, status: Status? = nil, decorative: Bool = false) {
+    init(
+        model: CodingAgentAvatarModel,
+        side: CGFloat = Theme.Size.iconL,
+        ringColor: Color = Theme.card,
+        status: Status? = nil,
+        decorative: Bool = false,
+        backdropOverride: AgentIconPrefs.Backdrop? = nil,
+        engineBadgeOverride: Bool? = nil
+    ) {
         self.model = model
         self.side = side
         self.ringColor = ringColor
         self.status = status
         self.decorative = decorative
+        self.backdropOverride = backdropOverride
+        self.engineBadgeOverride = engineBadgeOverride
     }
 
-    private var badgeSide: CGFloat {
+    private var effectiveBackdrop: AgentIconPrefs.Backdrop {
+        backdropOverride ?? AgentIconPrefs.Backdrop(rawValue: backdropRaw) ?? .none
+    }
+
+    private var effectiveEngine: HostingEngine? {
+        (engineBadgeOverride ?? engineBadgePref) ? model.engine : nil
+    }
+
+    static func markSide(for side: CGFloat) -> CGFloat {
+        let ratio = side >= Theme.Size.avatar ? EngineBadgeTokens.largeMarkRatio : EngineBadgeTokens.markRatio
+        return side * ratio
+    }
+
+    static func badgeSide(for side: CGFloat) -> CGFloat {
         min(EngineBadgeTokens.badgeMaxSide, max(EngineBadgeTokens.badgeMinSide, side * EngineBadgeTokens.badgeRatio))
     }
 
+    static func badgeOffset(for side: CGFloat) -> CGFloat {
+        side <= Theme.Size.iconXS ? EngineBadgeTokens.compactCornerOffset : EngineBadgeTokens.cornerOffset
+    }
+
     var body: some View {
+        let usesCircle = effectiveBackdrop == .circle
+        let rawMarkSide = Self.markSide(for: side)
+        let glyphSide = usesCircle ? rawMarkSide * 0.72 : rawMarkSide
+        let tileSide = glyphSide * 0.92
+        let badgeOffset = Self.badgeOffset(for: side)
         ZStack {
+            if usesCircle {
+                Circle()
+                    .fill(Theme.card)
+                    .overlay(Circle().strokeBorder(Theme.cardStroke, lineWidth: Theme.Size.hairline))
+            }
             if let brand = model.identity.brand {
-                BrandMark(brand, side: side * EngineBadgeTokens.markRatio)
+                BrandMark(brand, side: glyphSide)
                     .foregroundStyle(.primary)
             } else {
                 Text(model.identity.letter)
-                    .font(side >= Theme.Size.avatar ? Theme.Font.secondaryStrong : Theme.Font.labelHeavy)
+                    .font(side >= Theme.Size.wellXS ? Theme.Font.secondaryStrong : Theme.Font.labelHeavy)
                     .minimumScaleFactor(0.5)
                     .lineLimit(1)
                     .foregroundStyle(.secondary)
                     .dynamicTypeSize(...DynamicTypeSize.xLarge)
+                    .scaledFrame(width: tileSide, height: tileSide)
+                    .background(
+                        usesCircle ? Color.clear : Theme.Fill.chip,
+                        in: RoundedRectangle(cornerRadius: Theme.Radius.thumbnail, style: .continuous)
+                    )
             }
         }
         .scaledFrame(width: side, height: side)
-        .background(Theme.Fill.well, in: Circle())
-        .overlay(Circle().stroke(Theme.cardStroke, lineWidth: Theme.Size.hairline))
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(model.spokenLabel)
+        .accessibilityLabel(effectiveEngine == nil ? model.identity.name : model.spokenLabel)
         .accessibilityHidden(decorative)
         .accessibilityIdentifier("agent.mark")
         .overlay(alignment: .topTrailing) {
@@ -346,95 +419,155 @@ struct CodingAgentAvatar: View {
             }
         }
         .overlay(alignment: .bottomTrailing) {
-            if let engine = model.engine {
-                HostingEngineBadge(engine: engine, side: badgeSide, ringColor: ringColor)
-                    .offset(x: EngineBadgeTokens.cornerOffset, y: EngineBadgeTokens.cornerOffset)
+            if let engine = effectiveEngine {
+                HostingEngineBadge(engine: engine, side: Self.badgeSide(for: side), ringColor: ringColor)
+                    .offset(x: badgeOffset, y: badgeOffset)
             }
         }
     }
 }
 
-/// Compact circular outlined badge logo for a coding Agent's hosting engine.
+/// Compact bold full-bleed hosting-engine mark with a surface-matched cutout halo (no solid circle disc).
 struct HostingEngineBadge: View {
     var engine: HostingEngine
-    var side: CGFloat = Theme.Size.markM
+    var side: CGFloat = Theme.Size.markXS
     var ringColor: Color = Theme.card
 
     var body: some View {
+        engineGlyph
+            .scaledFrame(width: side, height: side)
+            .accessibilityHidden(true)
+    }
+
+    private var cutoutWidth: CGFloat {
+        max(Theme.Size.lineMedium, side * EngineBadgeTokens.cutoutFactor)
+    }
+
+    private var strokeStyle: StrokeStyle {
+        StrokeStyle(
+            lineWidth: max(Theme.Size.line, side * EngineBadgeTokens.strokeFactor),
+            lineCap: .round,
+            lineJoin: .round
+        )
+    }
+
+    private var cutoutStrokeStyle: StrokeStyle {
+        StrokeStyle(
+            lineWidth: max(Theme.Size.line, side * EngineBadgeTokens.strokeFactor) + cutoutWidth * 2,
+            lineCap: .round,
+            lineJoin: .round
+        )
+    }
+
+    private func cutoutFilled<S: Shape>(_ shape: S) -> some View {
         ZStack {
-            Circle().fill(engine.badgeColor)
-            engineGlyph
-                .scaledFrame(width: side * EngineBadgeTokens.glyphRatio, height: side * EngineBadgeTokens.glyphRatio)
+            shape.stroke(ringColor, style: StrokeStyle(lineWidth: cutoutWidth * 2, lineCap: .round, lineJoin: .round))
+            shape.fill(engine.badgeColor)
         }
-        .scaledFrame(width: side, height: side)
-        .overlay(Circle().strokeBorder(ringColor, lineWidth: Theme.Size.lineMedium))
-        .accessibilityHidden(true)
+    }
+
+    private func cutoutStroked<S: Shape>(_ shape: S) -> some View {
+        ZStack {
+            shape.stroke(ringColor, style: cutoutStrokeStyle)
+            shape.stroke(engine.badgeColor, style: strokeStyle)
+        }
     }
 
     @ViewBuilder private var engineGlyph: some View {
         switch engine {
         case .orca:
-            OrcaFinGlyph().foregroundStyle(Theme.onSolid)
+            cutoutFilled(OrcaGlyph())
         case .herdr:
-            HerdrGlyph().stroke(Theme.onSolid, style: strokeStyle)
+            cutoutFilled(HerdrGlyph())
         case .herdrCore:
-            HerdrAppGlyph().stroke(Theme.onSolid, style: strokeStyle)
+            cutoutFilled(HerdrAppGlyph())
         case .paseo:
-            PaseoGlyph().stroke(Theme.onSolid, style: strokeStyle)
+            cutoutStroked(PaseoGlyph())
         case .t3code:
-            T3CodeGlyph().stroke(Theme.onSolid, style: strokeStyle)
+            cutoutFilled(T3CodeGlyph())
         case .cindy:
-            CindyGlyph().foregroundStyle(Theme.onSolid)
+            cutoutFilled(CindyGlyph())
         case .tern:
-            TernGlyph().stroke(Theme.onSolid, style: strokeStyle)
+            cutoutFilled(TernGlyph())
         case .rex:
-            RexGlyph().stroke(Theme.onSolid, style: strokeStyle)
+            cutoutFilled(RexGlyph())
         case .botmux:
-            BotmuxGlyph().foregroundStyle(Theme.onSolid)
+            ZStack {
+                BotmuxLinksShape().stroke(ringColor, style: cutoutStrokeStyle)
+                BotmuxNodesShape().stroke(ringColor, style: StrokeStyle(lineWidth: cutoutWidth * 2, lineCap: .round, lineJoin: .round))
+                BotmuxLinksShape().stroke(engine.badgeColor, style: strokeStyle)
+                BotmuxNodesShape().fill(engine.badgeColor)
+            }
         case .custom:
-            Text(engine.letter)
+            let label = Text(engine.letter)
                 .font(Theme.Font.labelHeavy)
                 .minimumScaleFactor(0.4)
                 .lineLimit(1)
-                .foregroundStyle(Theme.onSolid)
                 .dynamicTypeSize(...DynamicTypeSize.large)
+            let d = cutoutWidth
+            ZStack {
+                ForEach(0..<8, id: \.self) { index in
+                    let angle = Double(index) * (.pi / 4.0)
+                    label
+                        .foregroundStyle(ringColor)
+                        .offset(x: cos(angle) * d, y: sin(angle) * d)
+                        .accessibilityHidden(true)
+                }
+                label.foregroundStyle(engine.badgeColor)
+            }
         }
-    }
-
-    private var strokeStyle: StrokeStyle {
-        StrokeStyle(
-            lineWidth: max(Theme.Size.line, side * EngineBadgeTokens.glyphRatio * EngineBadgeTokens.strokeFactor),
-            lineCap: .round,
-            lineJoin: .round
-        )
     }
 }
 
-// MARK: - Hosting engine vector glyphs (16x16 normalized coordinates matching Web's CodingAgentAvatar)
+// MARK: - Hosting engine pure vector Shapes (zero GeometryReader; normalized to 16x16 / official proportions)
 
-private struct OrcaFinGlyph: View {
-    var body: some View {
-        GeometryReader { geo in
-            let w = geo.size.width
-            let h = geo.size.height
-            let s = min(w, h) / 16
-            ZStack {
-                Path { p in
-                    p.move(to: CGPoint(x: 3.2 * s, y: 11.4 * s))
-                    p.addCurve(to: CGPoint(x: 11.8 * s, y: 3.2 * s),
-                               control1: CGPoint(x: 4.2 * s, y: 6.8 * s),
-                               control2: CGPoint(x: 7.5 * s, y: 3.6 * s))
-                    p.addCurve(to: CGPoint(x: 12.2 * s, y: 9.8 * s),
-                               control1: CGPoint(x: 10.8 * s, y: 5.4 * s),
-                               control2: CGPoint(x: 10.7 * s, y: 7.6 * s))
-                    p.closeSubpath()
-                }.fill()
-                Path { p in
-                    p.move(to: CGPoint(x: 2.2 * s, y: 12.4 * s))
-                    p.addQuadCurve(to: CGPoint(x: 8.1 * s, y: 12.4 * s), control: CGPoint(x: 5.1 * s, y: 11.1 * s))
-                    p.addQuadCurve(to: CGPoint(x: 13.8 * s, y: 12.4 * s), control: CGPoint(x: 11.0 * s, y: 13.6 * s))
-                }.stroke(style: StrokeStyle(lineWidth: max(Theme.Size.line, 1.7 * s), lineCap: .round))
-            }
+/// Official Orca sweeping silhouette (`stablyai/orca` `docs/site/public/docs/logo.svg`, normalized into 16x16).
+private nonisolated struct OrcaGlyph: Shape {
+    func path(in rect: CGRect) -> Path {
+        let sx = min(rect.width, rect.height) / 319.0
+        let sy = sx
+        let yOff = rect.minY + (rect.height - 203.0 * sy) / 2.0
+        let xOff = rect.minX + (rect.width - 319.0 * sx) / 2.0
+        func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+            CGPoint(x: xOff + (x - 6.67) * sx, y: yOff + (y - 70.67) * sy)
+        }
+        return Path { p in
+            // Upper sweeping fin + head wedge
+            p.move(to: pt(177.81, 248.33))
+            p.addCurve(to: pt(227.32, 172.67), control1: pt(201.63, 207.03), control2: pt(218.35, 181.48))
+            p.addCurve(to: pt(247.40, 160.12), control1: pt(234.14, 165.97), control2: pt(237.40, 163.93))
+            p.addCurve(to: pt(319.77, 122.88), control1: pt(281.98, 146.96), control2: pt(308.45, 133.33))
+            p.addCurve(to: pt(296.33, 112.92), control1: pt(329.40, 113.99), control2: pt(329.11, 113.87))
+            p.addCurve(to: pt(234.16, 124.24), control1: pt(260.61, 111.88), control2: pt(252.60, 113.34))
+            p.addCurve(to: pt(191.41, 173.71), control1: pt(217.44, 134.12), control2: pt(199.96, 154.35))
+            p.addCurve(to: pt(163.45, 261.62), control1: pt(188.84, 179.54), control2: pt(176.60, 218.02))
+            p.addCurve(to: pt(162.58, 273.33), control1: pt(160.59, 271.10), control2: pt(160.42, 273.33))
+            p.addCurve(to: pt(177.81, 248.33), control1: pt(163.03, 273.33), control2: pt(169.88, 262.08))
+            p.closeSubpath()
+
+            // Left fluke / lower sweep
+            p.move(to: pt(112.67, 240.01))
+            p.addCurve(to: pt(156.00, 231.18), control1: pt(128.00, 237.00), control2: pt(156.00, 232.00))
+            p.addCurve(to: pt(181.92, 143.33), control1: pt(159.00, 222.00), control2: pt(173.00, 174.57))
+            p.addCurve(to: pt(198.82, 70.67), control1: pt(195.00, 97.00), control2: pt(201.92, 70.67))
+            p.addCurve(to: pt(182.10, 122.67), control1: pt(196.97, 70.67), control2: pt(194.75, 77.58))
+            p.addCurve(to: pt(155.25, 202.39), control1: pt(160.31, 200.33), control2: pt(161.29, 197.41))
+            p.addCurve(to: pt(119.14, 220.12), control1: pt(147.66, 208.65), control2: pt(130.21, 217.22))
+            p.addCurve(to: pt(66.02, 218.10), control1: pt(102.05, 224.61), control2: pt(85.73, 223.99))
+            p.addCurve(to: pt(32.38, 216.20), control1: pt(47.46, 212.56), control2: pt(42.88, 212.30))
+            p.addCurve(to: pt(15.67, 228.19), control1: pt(26.51, 218.38), control2: pt(22.52, 221.24))
+            p.addCurve(to: pt(6.67, 239.32), control1: pt(10.72, 233.21), control2: pt(6.67, 238.22))
+            p.addCurve(to: pt(53.00, 241.29), control1: pt(6.67, 241.08), control2: pt(12.59, 241.33))
+            p.addCurve(to: pt(112.67, 240.01), control1: pt(78.48, 241.26), control2: pt(105.33, 240.69))
+            p.closeSubpath()
+
+            // Dorsal eye / splash oval
+            p.addEllipse(in: CGRect(
+                x: xOff + (220.0 - 6.67) * sx,
+                y: yOff + (90.0 - 70.67) * sy,
+                width: 45.0 * sx,
+                height: 17.5 * sy
+            ))
         }
     }
 }
@@ -443,12 +576,9 @@ private nonisolated struct HerdrGlyph: Shape {
     func path(in rect: CGRect) -> Path {
         let s = min(rect.width, rect.height) / 16
         return Path { p in
-            p.move(to: CGPoint(x: 4.2 * s, y: 3.2 * s))
-            p.addLine(to: CGPoint(x: 4.2 * s, y: 12.8 * s))
-            p.move(to: CGPoint(x: 11.8 * s, y: 3.2 * s))
-            p.addLine(to: CGPoint(x: 11.8 * s, y: 12.8 * s))
-            p.move(to: CGPoint(x: 4.2 * s, y: 8.0 * s))
-            p.addLine(to: CGPoint(x: 11.8 * s, y: 8.0 * s))
+            p.addRect(CGRect(x: 2.5 * s, y: 2.0 * s, width: 3.0 * s, height: 12.0 * s))
+            p.addRect(CGRect(x: 10.5 * s, y: 2.0 * s, width: 3.0 * s, height: 12.0 * s))
+            p.addRect(CGRect(x: 5.5 * s, y: 6.7 * s, width: 5.0 * s, height: 2.6 * s))
         }
     }
 }
@@ -457,72 +587,90 @@ private nonisolated struct HerdrAppGlyph: Shape {
     func path(in rect: CGRect) -> Path {
         let s = min(rect.width, rect.height) / 16
         return Path { p in
-            p.addRoundedRect(in: CGRect(x: 2.6 * s, y: 3.2 * s, width: 10.8 * s, height: 9.6 * s),
-                             cornerSize: CGSize(width: 2.2 * s, height: 2.2 * s))
-            p.move(to: CGPoint(x: 7.6 * s, y: 3.5 * s))
-            p.addLine(to: CGPoint(x: 7.6 * s, y: 12.5 * s))
+            p.addRoundedRect(in: CGRect(x: 1.4 * s, y: 2.4 * s, width: 5.2 * s, height: 11.2 * s), cornerSize: CGSize(width: 1.4 * s, height: 1.4 * s))
+            p.addRoundedRect(in: CGRect(x: 8.4 * s, y: 2.4 * s, width: 6.2 * s, height: 11.2 * s), cornerSize: CGSize(width: 1.4 * s, height: 1.4 * s))
         }
     }
 }
 
+/// Official Paseo ribbon loop (`getpaseo/paseo` `assets/brand/marks/paseo-green.svg`).
 private nonisolated struct PaseoGlyph: Shape {
     func path(in rect: CGRect) -> Path {
-        let s = min(rect.width, rect.height) / 16
+        let s = min(rect.width, rect.height) / 580.0
+        let xOff = rect.minX - 60.0 * s
+        let yOff = rect.minY - 60.0 * s
+        func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: xOff + x * s, y: yOff + y * s) }
         return Path { p in
-            p.move(to: CGPoint(x: 5.4 * s, y: 12.4 * s))
-            p.addLine(to: CGPoint(x: 5.4 * s, y: 3.6 * s))
-            p.addLine(to: CGPoint(x: 8.8 * s, y: 3.6 * s))
-            p.addArc(center: CGPoint(x: 8.8 * s, y: 6.25 * s), radius: 2.65 * s,
-                     startAngle: .degrees(-90), endAngle: .degrees(90), clockwise: false)
-            p.addLine(to: CGPoint(x: 5.4 * s, y: 8.9 * s))
+            p.move(to: pt(456.84, 526.11))
+            p.addCurve(to: pt(584.63, 356.15), control1: pt(515.0, 480.0), control2: pt(585.0, 405.0))
+            p.addCurve(to: pt(515.0, 340.0), control1: pt(583.0, 324.0), control2: pt(550.0, 315.0))
+            p.addCurve(to: pt(339.47, 541.02), control1: pt(470.0, 375.0), control2: pt(395.0, 475.0))
+            p.addCurve(to: pt(140.0, 534.0), control1: pt(280.0, 595.0), control2: pt(190.0, 605.0))
+            p.addCurve(to: pt(180.0, 343.0), control1: pt(100.0, 475.0), control2: pt(112.0, 375.0))
+            p.addCurve(to: pt(315.96, 398.78), control1: pt(245.0, 312.0), control2: pt(316.0, 350.0))
+            p.addCurve(to: pt(230.0, 426.0), control1: pt(316.0, 445.0), control2: pt(270.0, 462.0))
+            p.addCurve(to: pt(160.0, 188.0), control1: pt(180.0, 370.0), control2: pt(150.0, 265.0))
+            p.addCurve(to: pt(310.0, 129.0), control1: pt(172.0, 115.0), control2: pt(240.0, 98.0))
+            p.addCurve(to: pt(454.0, 344.0), control1: pt(380.0, 165.0), control2: pt(454.0, 255.0))
+            p.addCurve(to: pt(402.0, 469.0), control1: pt(454.0, 395.0), control2: pt(435.0, 432.0))
         }
     }
 }
 
+/// Official bold geometric T3 (`pingdotgg/t3code` `assets/prod/logo.svg`).
 private nonisolated struct T3CodeGlyph: Shape {
     func path(in rect: CGRect) -> Path {
-        let s = min(rect.width, rect.height) / 16
+        let s = min(rect.width, rect.height) / 110.0
+        let xOff = rect.minX - 8.0 * s
+        let yOff = rect.minY + (rect.height - 92.0 * s) / 2.0 - 18.0 * s
+        func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: xOff + x * s, y: yOff + y * s) }
         return Path { p in
-            p.move(to: CGPoint(x: 2.4 * s, y: 4.5 * s))
-            p.addLine(to: CGPoint(x: 7.2 * s, y: 4.5 * s))
-            p.move(to: CGPoint(x: 4.8 * s, y: 4.5 * s))
-            p.addLine(to: CGPoint(x: 4.8 * s, y: 11.7 * s))
-            p.move(to: CGPoint(x: 9.2 * s, y: 4.6 * s))
-            p.addLine(to: CGPoint(x: 12.6 * s, y: 4.6 * s))
-            p.addLine(to: CGPoint(x: 10.7 * s, y: 7.4 * s))
-            p.addLine(to: CGPoint(x: 11.4 * s, y: 7.4 * s))
-            p.addArc(center: CGPoint(x: 11.4 * s, y: 9.3 * s), radius: 1.9 * s,
-                     startAngle: .degrees(-90), endAngle: .degrees(90), clockwise: false)
-            p.addLine(to: CGPoint(x: 9.1 * s, y: 11.2 * s))
+            // Bold T
+            p.move(to: pt(33.45, 93))
+            p.addLine(to: pt(33.45, 47.56))
+            p.addLine(to: pt(15.53, 47.56))
+            p.addLine(to: pt(15.53, 37))
+            p.addLine(to: pt(64.33, 37))
+            p.addLine(to: pt(64.33, 47.56))
+            p.addLine(to: pt(46.41, 47.56))
+            p.addLine(to: pt(46.41, 93))
+            p.closeSubpath()
+            // Bold 3
+            p.move(to: pt(86.73, 93.96))
+            p.addCurve(to: pt(65.37, 87.96), control1: pt(78.97, 93.96), control2: pt(71.29, 91.37))
+            p.addLine(to: pt(70.41, 78.04))
+            p.addCurve(to: pt(86.41, 83.08), control1: pt(75.02, 80.81), control2: pt(80.67, 83.08))
+            p.addCurve(to: pt(96.89, 75.88), control1: pt(94.09, 82.44), control2: pt(96.89, 79.88))
+            p.addCurve(to: pt(86.41, 69), control1: pt(96.06, 72.07), control2: pt(92.75, 69.61))
+            p.addLine(to: pt(80.49, 69))
+            p.addLine(to: pt(80.49, 60.44))
+            p.addLine(to: pt(96.09, 42.76))
+            p.addLine(to: pt(97.53, 47.4))
+            p.addLine(to: pt(68.17, 47.4))
+            p.addLine(to: pt(68.17, 37))
+            p.addLine(to: pt(107.37, 37))
+            p.addLine(to: pt(107.37, 45.4))
+            p.addLine(to: pt(91.85, 63.08))
+            p.addLine(to: pt(85.29, 59.32))
+            p.addLine(to: pt(89.05, 59.32))
+            p.addCurve(to: pt(109.93, 75.88), control1: pt(101.13, 60.87), control2: pt(109.93, 67.05))
+            p.addCurve(to: pt(86.73, 93.96), control1: pt(109.09, 87.48), control2: pt(99.85, 93.96))
+            p.closeSubpath()
         }
     }
 }
 
-private struct CindyGlyph: View {
-    var body: some View {
-        ZStack {
-            CindyArcShape().stroke(style: StrokeStyle(lineWidth: Theme.Size.lineMedium, lineCap: .round))
-            CindyDotShape().fill()
-        }
-    }
-}
-
-private nonisolated struct CindyArcShape: Shape {
+private nonisolated struct CindyGlyph: Shape {
     func path(in rect: CGRect) -> Path {
         let s = min(rect.width, rect.height) / 16
         return Path { p in
-            p.addArc(center: CGPoint(x: 8 * s, y: 8 * s), radius: 4.4 * s,
+            p.addArc(center: CGPoint(x: 7.4 * s, y: 8 * s), radius: 5.4 * s,
                      startAngle: .degrees(45), endAngle: .degrees(315), clockwise: false)
-        }
-    }
-}
-
-private nonisolated struct CindyDotShape: Shape {
-    func path(in rect: CGRect) -> Path {
-        let s = min(rect.width, rect.height) / 16
-        let r = 1.4 * s
-        return Path { p in
-            p.addEllipse(in: CGRect(x: 11.9 * s - r, y: 8 * s - r, width: r * 2, height: r * 2))
+            p.addArc(center: CGPoint(x: 7.4 * s, y: 8 * s), radius: 2.7 * s,
+                     startAngle: .degrees(315), endAngle: .degrees(45), clockwise: true)
+            p.closeSubpath()
+            let r = 2.0 * s
+            p.addEllipse(in: CGRect(x: 12.7 * s - r, y: 8 * s - r, width: r * 2, height: r * 2))
         }
     }
 }
@@ -531,9 +679,13 @@ private nonisolated struct TernGlyph: Shape {
     func path(in rect: CGRect) -> Path {
         let s = min(rect.width, rect.height) / 16
         return Path { p in
-            p.move(to: CGPoint(x: 2.5 * s, y: 5.4 * s))
+            p.move(to: CGPoint(x: 1.4 * s, y: 4.2 * s))
             p.addLine(to: CGPoint(x: 8.0 * s, y: 10.6 * s))
-            p.addLine(to: CGPoint(x: 13.5 * s, y: 5.4 * s))
+            p.addLine(to: CGPoint(x: 14.6 * s, y: 4.2 * s))
+            p.addLine(to: CGPoint(x: 16.0 * s, y: 5.8 * s))
+            p.addLine(to: CGPoint(x: 8.0 * s, y: 13.5 * s))
+            p.addLine(to: CGPoint(x: 0.0 * s, y: 5.8 * s))
+            p.closeSubpath()
         }
     }
 }
@@ -542,21 +694,12 @@ private nonisolated struct RexGlyph: Shape {
     func path(in rect: CGRect) -> Path {
         let s = min(rect.width, rect.height) / 16
         return Path { p in
-            p.move(to: CGPoint(x: 2.8 * s, y: 11.4 * s))
-            p.addLine(to: CGPoint(x: 4.2 * s, y: 5.2 * s))
-            p.addLine(to: CGPoint(x: 8.0 * s, y: 8.2 * s))
-            p.addLine(to: CGPoint(x: 11.8 * s, y: 5.2 * s))
-            p.addLine(to: CGPoint(x: 13.2 * s, y: 11.4 * s))
+            p.move(to: CGPoint(x: 1.5 * s, y: 13.0 * s))
+            p.addLine(to: CGPoint(x: 3.2 * s, y: 3.6 * s))
+            p.addLine(to: CGPoint(x: 8.0 * s, y: 7.4 * s))
+            p.addLine(to: CGPoint(x: 12.8 * s, y: 3.6 * s))
+            p.addLine(to: CGPoint(x: 14.5 * s, y: 13.0 * s))
             p.closeSubpath()
-        }
-    }
-}
-
-private struct BotmuxGlyph: View {
-    var body: some View {
-        ZStack {
-            BotmuxLinksShape().stroke(style: StrokeStyle(lineWidth: Theme.Size.lineMedium, lineCap: .round, lineJoin: .round))
-            BotmuxNodesShape().fill()
         }
     }
 }
@@ -565,9 +708,9 @@ private nonisolated struct BotmuxLinksShape: Shape {
     func path(in rect: CGRect) -> Path {
         let s = min(rect.width, rect.height) / 16
         return Path { p in
-            p.move(to: CGPoint(x: 5.0 * s, y: 5.2 * s))
-            p.addLine(to: CGPoint(x: 11.0 * s, y: 8.0 * s))
-            p.addLine(to: CGPoint(x: 5.0 * s, y: 10.8 * s))
+            p.move(to: CGPoint(x: 3.6 * s, y: 4.2 * s))
+            p.addLine(to: CGPoint(x: 12.2 * s, y: 8.0 * s))
+            p.addLine(to: CGPoint(x: 3.6 * s, y: 11.8 * s))
         }
     }
 }
@@ -575,12 +718,12 @@ private nonisolated struct BotmuxLinksShape: Shape {
 private nonisolated struct BotmuxNodesShape: Shape {
     func path(in rect: CGRect) -> Path {
         let s = min(rect.width, rect.height) / 16
-        let rSmall = 1.5 * s
-        let rLarge = 1.7 * s
+        let rSmall = 2.1 * s
+        let rLarge = 2.2 * s
         return Path { p in
-            p.addEllipse(in: CGRect(x: 4.6 * s - rSmall, y: 5.2 * s - rSmall, width: rSmall * 2, height: rSmall * 2))
-            p.addEllipse(in: CGRect(x: 4.6 * s - rSmall, y: 10.8 * s - rSmall, width: rSmall * 2, height: rSmall * 2))
-            p.addEllipse(in: CGRect(x: 11.4 * s - rLarge, y: 8.0 * s - rLarge, width: rLarge * 2, height: rLarge * 2))
+            p.addEllipse(in: CGRect(x: 3.5 * s - rSmall, y: 4.2 * s - rSmall, width: rSmall * 2, height: rSmall * 2))
+            p.addEllipse(in: CGRect(x: 3.5 * s - rSmall, y: 11.8 * s - rSmall, width: rSmall * 2, height: rSmall * 2))
+            p.addEllipse(in: CGRect(x: 12.5 * s - rLarge, y: 8.0 * s - rLarge, width: rLarge * 2, height: rLarge * 2))
         }
     }
 }

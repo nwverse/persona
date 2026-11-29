@@ -198,7 +198,18 @@ Triage belongs to the **manager** (currently just one: the assistant process `pe
   This card also stays pending in interaction history: at startup the hub marks pending interactions left by the previous process as cancelled, except those referenced by `session_work.interaction_id` (`db.ExpireStaleInteractions`). The manager marks as cancelled only those it does not restore.
   Previously (before 2026-11-06), every hub restart removed decision cards (including safety-critical deployment and merge cards): sessions looked "seen" or "on another turn" in the first seconds after reconnection, so the manager forgot the cards, and interaction history had already marked them cancelled.
 
-If a card is answered but the message cannot reach the Agent (its computer just disconnected), recreate the card with a new id and push again so the user can answer again (previously the App's answer attempt returned an error).
+Answers to manager-created work cards (`persona_triage`) that send text are delivered within the authenticated
+resolution request, before recording a resolved outcome. Selected and free-text answers from a verified full-device
+owner retain that provenance through Devices and use the ordinary owner-input path, including the Claude plugin or
+live permission attestation for an outside Claude session. Assistant, answer-only and extension answers do not gain
+owner provenance. The asynchronous snapshot waiter does not send a successfully resolved answer again.
+
+A failed or unconfirmed send returns the existing transport error to the answering client and retains the original
+card identity, so its form and pending history remain recoverable. The responsible supervisor (or the main
+conversation for a standalone session) receives a durable failure notice. Attempts share `work-answer:<card id>:<answer digest>`
+within the node's ordinary send deduplication window; an uncertain answer is never automatically resent by the
+legacy callback queue. This is not an exactly-once guarantee across a node restart: inspect uncertain delivery before
+an explicit retry. The resolved outcome is written before removing the card from the turn's work.
 If the computer answers that it no longer has the session (`not_found`: deleted there, or listed under another id since), the card is withdrawn instead: put up again, it could never be answered (#6709).
 If the manager's snapshot still reports a card whose answer was delivered to it (but not accepted), the hub restores the card after 30 seconds.
 

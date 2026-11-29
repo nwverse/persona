@@ -15,7 +15,8 @@ import { COLLAPSED_KEY, getLayout, setSidebarCollapsed, useLayout } from "../lib
 import { setAllFolded } from "../lib/sidebar-api";
 import { refresh, reset } from "../lib/store";
 import type { AssistantInfo, Session } from "../lib/types";
-import { checkBinding, eventChord, getBindings, matchShortcut } from "../lib/shortcuts";
+import { eventChord, getBindings, matchShortcut } from "../lib/shortcuts";
+import { checkBinding } from "../lib/shortcut-catalog";
 import { useShortcuts } from "../lib/use-shortcuts";
 import { initI18n } from "../i18n";
 import { NavGrid, Sidebar, SidebarRail, useNavPages } from "./Sidebar";

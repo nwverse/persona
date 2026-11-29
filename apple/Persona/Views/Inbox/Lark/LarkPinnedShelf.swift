@@ -74,6 +74,18 @@ struct LarkPinnedShelf: View {
         switch row {
         case .chat(let c): LarkAvatarImage(name: c.name, url: c.picture, account: c.account, size: Theme.Size.avatarXL)
         case .agent(let s): PersonalAgentAvatar(session: s, size: Theme.Size.avatarXL, showsCharge: true)
+        case .coding(let s):
+            CodingAgentAvatar(
+                session: s,
+                side: Theme.Size.avatarXL,
+                ringColor: Theme.pageBackground,
+                status: s.pendingInteractions > 0 ? nil : CodingAgentAvatar.Status(
+                    state: s.state,
+                    size: Theme.Size.dot,
+                    waiting: s.waitsInBackground,
+                    justFinished: s.showsJustFinished(muted: false)
+                )
+            )
         }
     }
 
@@ -81,6 +93,7 @@ struct LarkPinnedShelf: View {
         switch row {
         case .chat(let c): c.name
         case .agent(let s): s.title
+        case .coding(let s): s.displayTitle
         }
     }
 
@@ -88,6 +101,7 @@ struct LarkPinnedShelf: View {
         switch row {
         case .chat(let c): "feishu-pin-" + c.id
         case .agent(let s): "feishu-pin-agent-" + s.id
+        case .coding(let s): "feishu-pin-coding-" + s.sessionID
         }
     }
 }
