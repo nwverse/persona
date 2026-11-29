@@ -440,6 +440,7 @@ func (s *Service) todoReadyWakeRecorded(ctx context.Context, todoID, key string)
 // todoReadyTold persists idempotent wake markers for every sigTodoReady signal that was delivered or durably queued,
 // so restarts and repeated sweeps never re-emit duplicate wakes.
 func (s *Service) todoReadyTold(ctx context.Context, list []superviseSignal) {
+	list = legacyTodoSignals(list)
 	var ready []superviseSignal
 	for _, g := range list {
 		if g.Kind == sigTodoReady && g.Todo != "" && g.Key != "" {
@@ -529,7 +530,9 @@ func (s *Service) maybeEmitTodoReady(ctx context.Context, candidate Todo) {
 		return
 	}
 	if g.Kind != "" && !recorded {
-		s.signal(g)
+		if err := s.enqueueTodoWake(ctx, g); err != nil {
+			s.logf("todo_ready: queue wake for %s: %v", candidate.ID, err)
+		}
 	}
 }
 

@@ -95,6 +95,10 @@ type envelopeRecord struct {
 	Transport transportRecord `json:"transport,omitzero"`
 }
 
+func (r envelopeRecord) sameAttempt(e Envelope) bool {
+	return r.Attempt == e.record.Attempt && r.CreatedAt.Equal(e.record.CreatedAt)
+}
+
 func (e Envelope) Key() Key             { return e.record.Key }
 func (e Envelope) State() State         { return State{e.record.State} }
 func (e Envelope) Attempt() int         { return e.record.Attempt }
@@ -178,7 +182,7 @@ func (o Outbox) Dispatch(ctx context.Context, e Envelope, to Transport) (Envelop
 	accepted := false
 	err := o.edit(ctx, e.record.Key, func(d deliveries) bool {
 		cur, ok := d[e.record.Key.slot()]
-		if !ok || cur.State == Acked().name || cur.Attempt != e.record.Attempt {
+		if !ok || cur.State == Acked().name || !cur.sameAttempt(e) {
 			return false
 		}
 		accepted = true
@@ -196,17 +200,22 @@ func (o Outbox) Dispatch(ctx context.Context, e Envelope, to Transport) (Envelop
 }
 
 // ReplacePayload records routing progress for the same attempt.
-func (o Outbox) ReplacePayload(ctx context.Context, e Envelope, payload any) error {
+func (o Outbox) ReplacePayload(ctx context.Context, e Envelope, payload any, covers ...Key) error {
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return err
 	}
 	return o.edit(ctx, e.record.Key, func(d deliveries) bool {
 		cur, ok := d[e.record.Key.slot()]
-		if !ok || cur.State == Acked().name || cur.Attempt != e.record.Attempt {
+		if !ok || cur.State == Acked().name || !cur.sameAttempt(e) {
 			return false
 		}
 		cur.Payload = raw
+		for _, key := range covers {
+			if key.todoID == cur.Key.todoID && !slices.Contains(cur.Covers, key) {
+				cur.Covers = append(cur.Covers, key)
+			}
+		}
 		d[e.record.Key.slot()] = cur
 		return true
 	})
@@ -216,7 +225,7 @@ func (o Outbox) ReplacePayload(ctx context.Context, e Envelope, payload any) err
 func (o Outbox) Ack(ctx context.Context, e Envelope) error {
 	return o.edit(ctx, e.record.Key, func(d deliveries) bool {
 		cur := d[e.record.Key.slot()]
-		if cur.State != Dispatched().name || cur.Attempt != e.record.Attempt || cur.Transport != e.record.Transport {
+		if cur.State != Dispatched().name || !cur.sameAttempt(e) || cur.Transport != e.record.Transport {
 			return false
 		}
 		cur.State, cur.Payload = Acked().name, nil
@@ -229,7 +238,7 @@ func (o Outbox) Ack(ctx context.Context, e Envelope) error {
 func (o Outbox) Discard(ctx context.Context, e Envelope) error {
 	return o.edit(ctx, e.record.Key, func(d deliveries) bool {
 		cur, ok := d[e.record.Key.slot()]
-		if !ok || cur.State == Acked().name || cur.Attempt != e.record.Attempt {
+		if !ok || cur.State == Acked().name || !cur.sameAttempt(e) {
 			return false
 		}
 		delete(d, e.record.Key.slot())

@@ -792,7 +792,7 @@ func (f *fakeHub) deviceCall(ctx context.Context, p DeviceCall) (json.RawMessage
 		if f.onSend != nil {
 			f.onSend(f, a)
 		}
-		return json.RawMessage(`{}`), nil
+		return json.RawMessage(`{"ok":true}`), nil
 	case deviceSessionRetire:
 		if f.retireErr != nil {
 			return nil, f.retireErr
@@ -1395,6 +1395,45 @@ func (m *memStore) PutSettings(ctx context.Context, values map[string]any) error
 	}
 	m.puts += len(encoded)
 	return nil
+}
+
+func (m *memStore) UpdateSetting(ctx context.Context, key string, edit func(json.RawMessage) (json.RawMessage, error)) (json.RawMessage, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := cmp.Or(m.failSetting, m.failKeys[key]); err != nil {
+		return nil, err
+	}
+	current := m.vals[key]
+	next, err := edit(slices.Clone(current))
+	if err != nil || next == nil {
+		return slices.Clone(current), err
+	}
+	if m.failPut != nil {
+		return nil, m.failPut
+	}
+	if m.vals == nil {
+		m.vals = map[string][]byte{}
+	}
+	m.vals[key] = slices.Clone(next)
+	m.puts++
+	return next, nil
+}
+
+func (m *memStore) TakeSetting(_ context.Context, key string, out any) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.failPut != nil {
+		return false, m.failPut
+	}
+	raw, ok := m.vals[key]
+	if !ok {
+		return false, nil
+	}
+	delete(m.vals, key)
+	return true, json.Unmarshal(raw, out)
 }
 
 func (m *memStore) OutsideDirections(_ context.Context) (map[string]db.OutsideDirection, error) {

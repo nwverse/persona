@@ -521,8 +521,6 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 		s.ackSupervisePending(ackable) // already covered by the deduplication history
 		s.agentDecisionRepliesTold(ctx, holds)
 		s.handoffResultsTold(ctx, holds)
-		s.todoReadyTold(ctx, holds)
-		s.parentCloseoutTold(ctx, holds)
 		s.topicFollowupsTold(ctx, holds)
 		s.turnsTold(ctx, holds) // said the same within the window: told
 		s.finishFailedStartBatches(ctx, to, nil, holds, now)
@@ -576,8 +574,6 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 		s.parkDecidedTold(ctx, kept)
 		s.agentDecisionRepliesTold(ctx, kept)
 		s.handoffResultsTold(ctx, kept)
-		s.todoReadyTold(ctx, kept)
-		s.parentCloseoutTold(ctx, kept)
 		s.topicFollowupsTold(ctx, holds)
 		s.turnsTold(ctx, holds) // and how a turn ended: kept went, the rest of them was said the same within the window
 		s.finishFailedStartBatches(ctx, to, kept, settled, now)
@@ -613,7 +609,8 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 	render := func(list []prompts.SuperviseEntry) string { return s.renderQueuedDigest(ctx, to, list) }
 	queued := s.queuedDigestSignals(to)
 	msg := digestRelayMsg(kept, now)
-	if len(queued) > 0 && !slices.ContainsFunc(kept, supervisionSignalNeedsRevalidation) {
+	managed := slices.ContainsFunc(kept, hasTodoDelivery)
+	if len(queued) > 0 && !managed && !slices.ContainsFunc(queued, hasTodoDelivery) && !slices.ContainsFunc(kept, supervisionSignalNeedsRevalidation) {
 		// The last message may still wait in the queue: this one takes its place with both.
 		all := mergeSignals(queued, kept)
 		var allEntries []prompts.SuperviseEntry
@@ -646,6 +643,9 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 	}
 	msg.Text, msg.Urgent = render(entries), anyDecision(kept)
 	msg.Signals = encodeDigestSignals(kept)
+	if managed {
+		msg.TodoDeliveryID = relayMsgID(to, msg)
+	}
 	if background {
 		s.logf("supervise: %d signal(s) to the background supervisor %s", len(entries), short(to))
 	} else if to != here.Main {
@@ -654,7 +654,12 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 		s.logf("supervise: %d signal(s) to the main conversation", len(entries))
 	}
 	c, ok := s.session(ctx, here.MachineID, to)
-	if s.directRelayBlocked(c, ok, to, msg) {
+	blocked := s.directRelayBlocked(c, ok, to, msg)
+	if managed && blocked && slices.ContainsFunc(kept, supervisionSignalNeedsRevalidation) {
+		s.restoreDigest(kept, now, prev)
+		return false
+	}
+	if managed || blocked {
 		if !s.queueDigest(to, msg, kept, now, prev) {
 			return false
 		}
@@ -748,7 +753,7 @@ func supervisionSignalNeedsRevalidation(g superviseSignal) bool {
 // out), and the digest is tried again in the urgent gap, or later when the gap after prev has not passed yet.
 func (s *Service) queueDigest(to string, msg relayMsg, kept []superviseSignal, at, prev time.Time) bool {
 	tried := !msg.TriedAt.IsZero() || !msg.DoubtedAt.IsZero()
-	if !tried && slices.ContainsFunc(kept, supervisionSignalNeedsRevalidation) {
+	if !tried && msg.TodoDeliveryID == "" && slices.ContainsFunc(kept, supervisionSignalNeedsRevalidation) {
 		// Rendered relays cannot recheck PR facts, a source acknowledgment or a decision round. Keep untried signals
 		// pending so the next dispatch revalidates them; deliverDigest releases the unaccepted dedup reservation.
 		// Once tryDirectRelay has attempted the send, retain the exact rendered payload, OnceID, and attempt state in
@@ -883,6 +888,9 @@ func (s *Service) replaceQueuedSupervise(to string, msg relayMsg) bool {
 // digestEntryChecked is digestEntry, additionally reporting retry=true when delivery-time revalidation hit a
 // transient store failure so callers restore the signal instead of treating it as permanently moot.
 func (s *Service) digestEntryChecked(ctx context.Context, g superviseSignal, web string) (prompts.SuperviseEntry, bool, bool) {
+	if live, err := s.todoSignalLive(ctx, g); !live || err != nil {
+		return prompts.SuperviseEntry{}, false, err != nil
+	}
 	if g.todoV2Wake() {
 		return s.todoV2WakeDigestEntry(ctx, g, web)
 	}
