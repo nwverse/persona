@@ -195,16 +195,17 @@ export function consumeBoardStatusGroups(
       }
 
       const serverFoldedCount = entry.folded_count ?? 0;
-      if (folded.length > 0 || surfaced.length > 0 || (!matchesFilter && serverFoldedCount > 0)) {
+      const summary = matchesFilter ? undefined : entry.child_summary ?? todo.child_summary;
+      if (folded.length > 0 || surfaced.length > 0 || (!matchesFilter && (summary?.total || serverFoldedCount))) {
         const child = (todo: Todo, blocker: boolean): GoalChildEntry => {
           const section = placement.get(todo.id) ?? (blocker ? "waiting" : sec);
           return { todo, section, done: section === "done" || section === "cancelled", blocker };
         };
         const children = [...surfaced.map((c) => child(c, true)), ...folded.map((c) => child(c, false))];
-        const done = children.reduce((n, c) => n + (c.done ? 1 : 0), 0);
-        const total = matchesFilter
+        const done = summary?.done ?? children.filter((c) => c.done).length;
+        const total = summary?.total ?? (matchesFilter
           ? children.length
-          : Math.max(children.length, serverFoldedCount + surfaced.length);
+          : Math.max(children.length, serverFoldedCount + surfaced.length));
         goals.set(todo.id, {
           parentId: todo.id,
           done,

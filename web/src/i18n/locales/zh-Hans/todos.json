@@ -300,6 +300,7 @@
   "restored": "已恢复到列表",
   "seen": "知道了",
   "seen_moved": "已移至「已完成」",
+  "seen_acknowledged": "已标记为已看",
   "filter_label": "筛选与排序",
   "filter_show": "显示",
   "sort_by": "排序方式",

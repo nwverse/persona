@@ -305,6 +305,7 @@
   "restored": "Back in the list",
   "seen": "Got it",
   "seen_moved": "Moved to Done",
+  "seen_acknowledged": "Marked as seen",
   "filter_label": "Filter and sort",
   "filter_show": "Show",
   "sort_by": "Sort by",

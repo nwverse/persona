@@ -10,7 +10,7 @@ import { api, apiBlob, credentialOwner, enc, errorText, getToken, subscribeCrede
 import { ago, clock, safeWebURL, sessionCan, shortPath, activityOf, tabLabel, uuid } from "../lib/format";
 import { foldedState } from "../lib/child-sessions";
 import { sessionCard } from "../lib/folded-rows";
-import { byTime } from "../lib/times";
+import { byTime, timeMs } from "../lib/times";
 import { TaskWaitInfo } from "./assistant/TaskWaitInfo";
 import { launchAgent } from "../lib/new-agent";
 import { currentHosts } from "../lib/engines";
@@ -29,7 +29,7 @@ import { useScrollMemory } from "../lib/scroll-memory";
 import { useAgentSessions, useFullAgentSessions } from "../lib/sessions";
 import { scoped, useScope } from "../lib/current-assistant";
 import { lazyPage } from "../lib/lazy-page";
-import { dropTodo, putTodo, refresh, refreshTodos, useStore } from "../lib/store";
+import { dropTodo, getState, putTodo, refresh, refreshTodos, useStore } from "../lib/store";
 import {
   addTodoDecision,
   addTodoExternalPRBlocker,
@@ -108,7 +108,6 @@ import {
   TODO_LIST_FILTERS,
   TODO_LIST_SORTS,
   hiddenWaiting,
-  isAgentTask,
   isTodoKindFilter,
   isTodoListFilter,
   isTodoListSort,
@@ -917,14 +916,8 @@ function TodoListView({
     if (!todosV2 || grouping !== "direction") return [];
     const buckets = new Map<string, CompletedDirectionBucket>();
     const serverCounts = new Map<string, number>();
-    const localDirections = new Set([
-      ...reorganizeDirections.map((d) => d.id),
-      ...directionSections.filter((s) => !s.d.secretary).map((s) => s.d.id),
-    ]);
     // The board counts the full history. A local search or filter can only count its loaded matches.
     for (const group of hasAnyFilter ? [] : serverBoard?.direction_groups ?? []) {
-      // A merged board's ungrouped total spans assistants, and some named groups belong to other assistants.
-      if (scope.several && !localDirections.has(group.direction_id)) continue;
       const id = group.direction_id || DONE_UNCATEGORIZED_ID;
       const uncategorized = id === DONE_UNCATEGORIZED_ID;
       const count = group.counts.done;
@@ -966,7 +959,7 @@ function TodoListView({
       if (rankB !== undefined) return 1;
       return a.label.localeCompare(b.label);
     });
-  }, [todosV2, grouping, filteredCompleted, resolveDirection, directionSections, reorganizeDirections, hasAnyFilter, serverBoard, directionLabel, scope.several]);
+  }, [todosV2, grouping, filteredCompleted, resolveDirection, directionSections, hasAnyFilter, serverBoard, directionLabel]);
 
   const completedCountByDirection = useMemo(() => {
     const counts = new Map<string, number>();
@@ -1061,17 +1054,27 @@ function TodoListView({
   // what the rows' callback reads when it runs, so it stays the same function and a push re-renders no row
   const seenInputs = useRef({ todos, lookup, restored, superseded });
   seenInputs.current = { todos, lookup, restored, superseded };
-  const onSeen = useCallback((id: string) => {
-    const failed = (e: unknown) => toast(t("todos.action_failed", { error: errorText(e) }), "error");
-    // the mark shown before the hub answers is not earlier than the moment that put it in Just finished
+  const onSeen = useCallback(async (id: string) => {
+    const failed = (error: unknown) => {
+      if (owner === credentialOwner()) toast(t("todos.action_failed", { error: errorText(error) }), "error");
+    };
     const { todos: list, lookup: look, restored: back, superseded: sup } = seenInputs.current;
     const td = list.find((x) => x.id === id);
-    const after = td ? triage(td, look, Date.now(), back.get(id) ?? 0, sup.has(id)).last : 0;
+    const after = td ? timeMs(td.view?.since) || triage(td, look, Date.now(), back.get(id) ?? 0, sup.has(id)).last : 0;
     decided.current.add(id);
     if (seenOnLeave.current === id) seenOnLeave.current = undefined;
-    setTodoSeen(id, true, after).catch(failed);
-    toast(t("todos.seen_moved"), "ok", { label: t("lib-agents.undo"), run: () => void setTodoSeen(id, false).catch(failed) });
-  }, []);
+    try {
+      if (await setTodoSeen(id, true, after, td?.manager)) {
+        toast(t(td?.view ? "todos.seen_acknowledged" : "todos.seen_moved"), "ok", {
+          label: t("lib-agents.undo"), run: () => {
+            if (owner === credentialOwner()) void setTodoSeen(id, false, 0, td?.manager).catch(failed);
+          },
+        });
+      }
+    } catch (error) {
+      failed(error);
+    }
+  }, [owner]);
   const markDecidedUnseen = useCallback((id: string) => {
     decided.current.add(id);
     if (seenOnLeave.current === id) seenOnLeave.current = undefined;
@@ -1086,8 +1089,8 @@ function TodoListView({
     boardOpenedId.current = undefined;
   }
   const openedFromBoard = boardOn || (selectedId !== undefined && boardOpenedId.current === selectedId);
-  const opened = seenOn && !openedFromBoard && selectedId !== undefined ? todos.find((td) => td.id === selectedId) : undefined;
-  const openedJustDone = opened !== undefined && triage(opened, lookup, Date.now(), restored.get(opened.id) ?? 0, superseded.has(opened.id)).section === "just_done";
+  const openedJustDone = seenOn && !openedFromBoard && selectedId !== undefined &&
+    sectionOf.get(selectedId) === "just_done" && !todosById.get(selectedId)?.view?.seen;
   useEffect(() => {
     if (openedJustDone && !decided.current.has(selectedId!)) seenOnLeave.current = selectedId;
   }, [openedJustDone, selectedId]);
@@ -1143,6 +1146,9 @@ function TodoListView({
   const listColumn = useRef<HTMLDivElement>(null);
   const listBox = useRef<HTMLDivElement>(null);
   const detailColumn = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (detailColumn.current) detailColumn.current.scrollTop = 0;
+  }, [activeTodo?.id, activeTodo?.manager]);
   // The to-do a row opened and where the list was scrolled then: on a phone's width the list is hidden under the
   // detail, and the focus on its row goes with it (audit item 74).
   const fromList = useRef<{ id: string; top: number } | undefined>(undefined);
@@ -1213,20 +1219,37 @@ function TodoListView({
   };
 
   // `open`: the row's checkbox shows it open (`checksAsOpen`): a failed start waiting on the owner is ticked to close it
-  const toggleDone = useCallback(async (todo: Todo, open = !todo.done_at) => {
+  const completing = useRef(new Set<string>());
+  const toggleDone = useCallback(async function toggle(todo: Todo, open = !todo.done_at, offerUndo = true) {
     if (open && todo.kind === "concern") {
       setReportingConcern(todo);
       return;
     }
+    const key = JSON.stringify([todo.manager, todo.id]);
+    if (completing.current.has(key) || owner !== credentialOwner()) return;
+    completing.current.add(key);
+    let saved: Todo;
     try {
-      await updateTodo(todo.id, { done: open });
-      await refreshTodos();
-      await refresh();
-      toast(open ? t("todos.completed") : t("todos.reopened"), "ok");
-    } catch (e) {
-      toast(t("todos.action_failed", { error: errorText(e) }), "error");
+      saved = await updateTodo(todo.id, { done: open }, todo.manager);
+    } catch (error) {
+      if (owner === credentialOwner()) toast(t("todos.action_failed", { error: errorText(error) }), "error");
+      return;
+    } finally {
+      completing.current.delete(key);
     }
-  }, []);
+    if (owner !== credentialOwner()) return;
+    if (saved) putTodo({ ...saved, manager: todo.manager, view: saved.view, done_at: saved.done_at ?? null,
+      seen_at: saved.seen_at ?? null, cancelled_at: saved.cancelled_at, done_by: saved.done_by, start_error: saved.start_error });
+    if (offerUndo && saved) toast(open ? t("todos.completed") : t("todos.reopened"), "ok", {
+      label: t("lib-agents.undo"), durationMs: 4000,
+      run: () => {
+        const current = getState().todos.find((td) => td.id === todo.id && sameManager(td.manager, todo.manager));
+        if (current && (current.done_at ?? null) === (saved?.done_at ?? null) &&
+            (current.reopened_at ?? null) === (saved?.reopened_at ?? null)) void toggle(current, !open, false);
+      },
+    });
+    void refreshTodos().catch(() => {});
+  }, [owner]);
 
   // a to-do dragged to another time or day on the calendar (#2045): saved at once, said when it fails (it goes back)
   const moveTodo = useCallback(async (id: string, patch: TodoPatch) => {
@@ -1289,7 +1312,7 @@ function TodoListView({
     const id = deleteTodoShown.id;
     setDeleting(true);
     try {
-      await deleteTodo(id);
+      await deleteTodo(id, deleteTodoShown.manager);
     } catch (e) {
       toast(t("todos.delete_failed", { error: errorText(e) }), "error");
       return;
@@ -1298,7 +1321,8 @@ function TodoListView({
     }
     // The todo is gone on the hub: close and drop it now, not after refresh() (seconds on a busy hub), so it cannot
     // be deleted a second time (the hub answers 404 for it).
-    dropTodo(id);
+    if (owner !== credentialOwner()) return;
+    dropTodo(id, deleteTodoShown.manager);
     setDeleteConfirm(false);
     // a row's menu can delete another to-do than the one open: that one stays open
     if (id === activeTodo?.id || id === selectedId) {
@@ -1308,8 +1332,7 @@ function TodoListView({
       navigate(boardOn ? boardRoute() : calendarOn ? calendarRoute(calendarMode, anchor) : listRoute(), true);
     }
     toast(t("todos.deleted"), "ok");
-    // the rest of the page catches up in the background; a failed refresh leaves the list as dropped, the next push fixes it
-    void refreshTodos().then(() => refresh()).catch(() => {});
+    void refreshTodos().catch(() => {});
   };
 
   return (
@@ -1460,7 +1483,7 @@ function TodoListView({
                 <IconButton icon="x" label={t("todos.calendar_close")} onClick={() => navigate(calendarRoute(calendarMode, anchor))} className="ml-auto max-md:hidden" />
               </div>
               <TodoDetail
-                key={`${owner}/${selectedTodo.id}`}
+                key={`${owner}/${selectedTodo.manager}/${selectedTodo.id}`}
                 owner={owner}
                 todo={selectedTodo}
                 activeAgents={(selectedTodo.agents ?? []).filter((a) => !a.released_at)}
@@ -2095,7 +2118,7 @@ function TodoListView({
           {/* taking turns, the detail is there only while shown: a to-do opened before and left keeps no hidden page */}
           {activeTodo && (split || detailOnNarrow) ? (
             <TodoDetail
-              key={`${owner}/${activeTodo.id}`}
+              key={`${owner}/${activeTodo.manager}/${activeTodo.id}`}
               owner={owner}
               todo={activeTodo}
               activeAgents={activeAgents}
@@ -3502,7 +3525,7 @@ const TodoListItem = memo(function TodoListItem({
                 <Icon name="bell" size={11} stroke={2} />
               </span>
             )}
-            {effectiveSection === "just_done" && seenCanFile(todo) && onSeen && (
+            {effectiveSection === "just_done" && seenCanFile(todo) && !todo.view?.seen && onSeen && (
               <span className="relative z-10">
                 <SeenButton onClick={() => onSeen(todo.id)} />
               </span>
@@ -3544,7 +3567,7 @@ const TodoListItem = memo(function TodoListItem({
       line1PrText: hasLine1PR ? pr?.text : undefined,
       todosById,
     });
-    const showSeenAction = effectiveSection === "just_done" && seenCanFile(todo) && Boolean(onSeen);
+    const showSeenAction = effectiveSection === "just_done" && seenCanFile(todo) && !todo.view?.seen && Boolean(onSeen);
     const showRestoreAction = section === "shelved" && Boolean(onRestore);
     const line2Budget = selectSlimLine2Badges(
       {
@@ -3983,7 +4006,7 @@ const TodoListItem = memo(function TodoListItem({
             ) : !responsible && !hasRestStatus ? (
               <span className="truncate text-ink-3">· {t("todos.not_handed")}</span>
             ) : null)}
-            {(section ?? view.section) === "just_done" && seenCanFile(todo) && onSeen ? (
+            {(section ?? view.section) === "just_done" && seenCanFile(todo) && !todo.view?.seen && onSeen ? (
               <span className="relative z-10 ml-auto flex shrink-0 items-center gap-1.5">
                 {!todo.done_at && <ReviewBadge todo={todo} />}
                 <SeenButton onClick={() => onSeen(todo.id)} />
@@ -4151,21 +4174,43 @@ function PlanField({ value, onCommit, ...field }: { value: string; onCommit: (va
   );
 }
 
-/** The detail's due date (a day, with a time when one is set), reminder, priority and project. A pick from a menu is
- *  saved at once, a date or time once it is entered (PlanField); no field is disabled while it saves, so the focus stays. */
-function TodoPlanEditor({ todo, todosV2 }: { todo: Todo; todosV2?: boolean }) {
-  const [busy, setBusy] = useState(false);
+type PlanPatch = Pick<TodoPatch, "due_at" | "due_date" | "remind_at" | "priority" | "project">;
+const planWrites = new Map<string, Promise<void>>();
+
+/** A pick saves immediately. A date or time saves when entered (PlanField), keeping focus while it saves. */
+function TodoPlanEditor({ todo: confirmed, todosV2, owner }: { todo: Todo; todosV2?: boolean; owner: string }) {
+  const [pending, setPending] = useState<{ revision: number; fields: PlanPatch }[]>([]);
+  const revision = useRef(0);
+  const todo: Todo = Object.assign({}, confirmed, ...pending.map(({ fields }) => fields));
   const projects = projectChoices(useTodoProjects(), todo.project);
-  const save = async (patch: TodoPatch) => {
-    setBusy(true);
-    try {
-      await updateTodo(todo.id, patch);
-      await refreshTodos();
-    } catch (e) {
-      toast(t("todos.save_plan_failed", { error: errorText(e) }), "error");
-    } finally {
-      setBusy(false);
-    }
+  const save = (patch: PlanPatch) => {
+    const generation = ++revision.current;
+    const fields = "due_at" in patch ? { ...patch, due_date: null }
+      : "due_date" in patch ? { ...patch, due_at: null } : patch;
+    setPending((less) => [...less, { revision: generation, fields }]);
+    const key = JSON.stringify([owner, confirmed.manager, confirmed.id]);
+    // The endpoint accepts sparse writes. Send them in edit order, including across a remount of this detail.
+    const write = (planWrites.get(key) ?? Promise.resolve()).then(async () => {
+      let saved: Todo | undefined;
+      try {
+        if (owner === credentialOwner()) saved = await updateTodo(todo.id, patch, todo.manager);
+      } catch (error) {
+        if (owner === credentialOwner()) toast(t("todos.save_plan_failed", { error: errorText(error) }), "error");
+      }
+      if (saved && owner === credentialOwner()) {
+        const current = getState().todos.find((td) => td.id === todo.id && sameManager(td.manager, todo.manager));
+        if (current) {
+          const applied = Object.fromEntries((Object.keys(fields) as (keyof PlanPatch)[]).map((field) => [field, saved[field]]));
+          putTodo({ ...current, ...applied, updated_at: timeMs(current.updated_at) > timeMs(saved.updated_at) ? current.updated_at : saved.updated_at });
+        }
+        void refreshTodos().catch(() => {});
+      }
+      setPending((remaining) => remaining.filter(({ revision }) => revision !== generation));
+    });
+    planWrites.set(key, write);
+    return write.finally(() => {
+      if (planWrites.get(key) === write) planWrites.delete(key);
+    });
   };
   const at = todo.due_at ? Date.parse(todo.due_at) : NaN;
   const due = !Number.isFinite(at) ? { day: todoDueDay(todo) === undefined ? "" : (todo.due_date ?? ""), time: "" } : localParts(at);
@@ -4180,7 +4225,7 @@ function TodoPlanEditor({ todo, todosV2 }: { todo: Todo; todosV2?: boolean }) {
         todosV2 ? "mt-3 gap-x-4 gap-y-2 text-meta" : "mt-4 gap-x-5 gap-y-2.5 text-[12.5px]",
       )}
       data-testid="todo-plan"
-      aria-busy={busy}
+      aria-busy={pending.length > 0}
     >
       <span className="inline-flex items-center gap-1.5">
         <Icon name="calendar" size={13} stroke={2} />
@@ -5211,20 +5256,29 @@ function TodoDetail({
   onUnseen?: (id: string) => void;
   mergeTrainBadge?: MergeTrainTodoBadge;
 }) {
+  const fieldKey = JSON.stringify([owner, todo.manager, todo.id]);
+  const saveField = async (field: "title" | "notes", value: string) => {
+    const saved = await updateTodo(todo.id, { [field]: value }, todo.manager);
+    const confirmed = saved[field] ?? "";
+    if (owner === credentialOwner()) {
+      const current = getState().todos.find((td) => td.id === todo.id && sameManager(td.manager, todo.manager));
+      if (current) putTodo({ ...current, [field]: confirmed, updated_at: timeMs(current.updated_at) > timeMs(saved.updated_at) ? current.updated_at : saved.updated_at });
+    }
+    return confirmed;
+  };
   const title = useTodoField({
-    remote: todo.title, owner, allowEmpty: false,
-    write: async (value) => (await updateTodo(todo.id, { title: value })).title,
+    key: `${fieldKey}:title`, remote: todo.title, owner, allowEmpty: false,
+    write: (value) => saveField("title", value),
     onError: (error) => toast(t("todos.save_title_failed", { error: errorText(error) }), "error"),
   });
   const notes = useTodoField({
-    remote: todo.notes ?? "", owner, allowEmpty: true,
-    write: async (value) => (await updateTodo(todo.id, { notes: value })).notes ?? "",
+    key: `${fieldKey}:notes`, remote: todo.notes ?? "", owner, allowEmpty: true,
+    write: (value) => saveField("notes", value),
     onError: (error) => toast(t("todos.save_notes_failed", { error: errorText(error) }), "error"),
   });
   const menu = useMenu();
   const allSessions = useAgentSessions();
   const spacesSupported = useStore((s) => s.spacesSupported);
-  const [repositoryCount, setRepositoryCount] = useState(0);
   // Under todos_v2 (#17696), participated history starts collapsed as a secondary audit disclosure row.
   const [releasedOpenV2, setReleasedOpenV2] = useState(false);
   const releasedVisible = todosV2 === true ? releasedOpenV2 : showReleased;
@@ -5310,7 +5364,8 @@ function TodoDetail({
     Boolean(onReorganizeDirection) &&
     (hasEligibleParentTarget || Boolean(todo.part_of));
   const showParentPicker = canChangeParent && parentPickerOpen;
-  const currentItemType: "personal" | "task" = isAgentTask(todo) ? "task" : "personal";
+  const template = todosV2 === true ? classifyTodoDetailTemplate(todo) : undefined;
+  const currentItemType = template === "work_goal" ? "task" : "personal";
   const canUnsee =
     todosV2 === true &&
     (Boolean(todo.seen_at) || (Boolean(todo.done_at) && (todo.audience === "autonomous" || isAutoDone(todo))));
@@ -5319,8 +5374,8 @@ function TodoDetail({
     if (itemTypeBusy || nextType === currentItemType) return;
     setItemTypeBusy(true);
     try {
-      const updated = await updateTodo(todo.id, { item_type: nextType });
-      if (updated) putTodo(updated);
+      const updated = await updateTodo(todo.id, { item_type: nextType }, todo.manager);
+      if (updated && owner === credentialOwner()) putTodo({ ...updated, manager: todo.manager });
       await refreshTodos();
       toast(
         t("todos.item_type_updated", {
@@ -5355,10 +5410,6 @@ function TodoDetail({
     }
   };
 
-  const template = useMemo(
-    () => (todosV2 === true ? classifyTodoDetailTemplate(todo, childTodos.length, { repositoryCount }) : undefined),
-    [todosV2, todo, childTodos.length, repositoryCount],
-  );
   const isWorkGoalV2 = todosV2 === true && template === "work_goal";
   const { openChildren, doneChildren } = useMemo(() => {
     const openList: Todo[] = [];
@@ -5481,6 +5532,7 @@ function TodoDetail({
   const overviewItems: ReactNode[] = [];
   if (showOwnershipStrip) {
     const dirLabel = effectiveDirectionId ? (resolvedDirectionLabel || effectiveDirectionId) : undefined;
+    const parentTitle = parentTodo?.title || todo.parent_title;
     const parentNode = todo.part_of ? (
       parentTodo ? (
         <button
@@ -5502,7 +5554,7 @@ function TodoDetail({
           <Icon name="layers" size={12} stroke={2} className="shrink-0" />
           <span className="truncate">
             {t("todos.detail_parent_label", {
-              title: RAW_TODO_ID_RE.test(todo.part_of) ? t("todos.active_blocker_linked_todo") : todo.part_of,
+              title: parentTitle || (RAW_TODO_ID_RE.test(todo.part_of) ? t("todos.active_blocker_linked_todo") : todo.part_of),
             })}
           </span>
         </span>
@@ -5688,7 +5740,7 @@ function TodoDetail({
               key={`${todo.id}:${todo.part_of ?? ""}`}
               todoId={todo.id}
               currentParentId={todo.part_of}
-              currentParentTitle={parentTodo?.title}
+              currentParentTitle={parentTodo?.title || todo.parent_title}
               todos={allTodos}
               onApply={onReorganizeDirection}
               onClose={() => setParentPickerOpen(false)}
@@ -5903,7 +5955,7 @@ function TodoDetail({
       {todosV2 === true && notesBlock}
 
       {/* Due date, reminder, priority (#1683) */}
-      <TodoPlanEditor todo={todo} todosV2={todosV2} />
+      <TodoPlanEditor todo={todo} todosV2={todosV2} owner={owner} />
       {/* The brief its work is held to (#3822): who asked and in what words above the criteria; the scope changes
           and who worked on it under them. */}
       {todo.brief && (
@@ -5935,8 +5987,7 @@ function TodoDetail({
         <TodoRepositoryBindings key={`${owner}:${todo.manager ?? defaultManager()}:${todo.id}`} manager={todo.manager ?? defaultManager()} owner={owner} todoId={todo.id}
           prStatus={todo.pr_status} otherPRs={todo.other_prs} legacyPRs={legacyPR ? [legacyPR] : []} version={todo.updated_at} todosV2={todosV2}
           repoGate={todosV2 ? todo.repo_gate : undefined}
-          hideRepoGateBanner={todosV2 === true}
-          onRepositoriesCount={todosV2 === true ? setRepositoryCount : undefined} />
+          hideRepoGateBanner={todosV2 === true} />
       </ExternalSourcesEntry>
       {todosV2 === true && childTodos.length > 0 && (() => {
         const renderSubtaskItem = (child: Todo) => {
@@ -7202,8 +7253,8 @@ function NewTodoDialog({
         ? await createTodoWithRepositories(repositoryContext, title, notes, due(), repositoryBindings, repositoryIdentities, creation)
         : await createTodo(title, notes, due(), creation);
       if (!repositoryContext.isCurrent()) return;
-      await refreshTodos();
-      await refresh();
+      putTodo({ ...todo, manager: todo.manager || repositoryContext.manager }, true);
+      void refreshTodos().catch(() => {});
       toast(t("todos.created"), "ok");
       discardImages();
       onClose();
