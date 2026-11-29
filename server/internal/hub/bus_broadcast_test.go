@@ -269,6 +269,39 @@ func TestBroadcastTypes(t *testing.T) {
 	}
 }
 
+func TestAssistantSettingsBroadcastIdentifiesEachManager(t *testing.T) {
+	h, _, a, b, _, _ := todoViewHub(t)
+	app := wsApp(t, h)
+	for _, manager := range []*guardManager{a, b} {
+		h.keepExtReport(manager.id, &extwire.Report{EventsDeclared: true}) // enforce the current event allowlist
+		if err := manager.peer.Notify(assistantwire.EventBroadcast, assistantwire.Broadcast{
+			Message: json.RawMessage(`{"type":"assistant_settings","manager":"elsewhere"}`),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		timer := time.NewTimer(5 * time.Second)
+		defer timer.Stop()
+		for {
+			select {
+			case raw := <-app.out:
+				var event struct {
+					Type    string `json:"type"`
+					Manager string `json:"manager"`
+				}
+				if json.Unmarshal(raw, &event) != nil || event.Type != "assistant_settings" {
+					continue
+				}
+				if event.Manager != manager.id {
+					t.Errorf("broadcast = %s, want manager %q", raw, manager.id)
+				}
+			case <-timer.C:
+				t.Fatalf("settings broadcast from %s did not reach the app", manager.id)
+			}
+			break
+		}
+	}
+}
+
 // broadcastsTo has manager f say each of raws (bytes as they are: repeated or case-variant keys kept) and returns
 // what app c got of them, each read with exact keys.
 func broadcastsTo(t *testing.T, c *client, f *guardManager, raws ...string) []map[string]json.RawMessage {

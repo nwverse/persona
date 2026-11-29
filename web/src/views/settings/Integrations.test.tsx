@@ -1940,7 +1940,7 @@ describe("Settings navigation collapse and bidirectional redirects under integra
     expect(reposBtn).not.toBeNull();
     await act(async () => reposBtn.click());
     await flush();
-    expect(location.pathname + location.search).toBe("/settings?tab=persona");
+    expect(location.pathname + location.search).toBe("/settings?tab=persona&manager=assistant");
     expect(host.querySelector('[data-page="persona"]')).not.toBeNull();
 
     history.replaceState(null, "", "/settings?tab=integrations&integration=builtin%3Amail");
@@ -1954,7 +1954,7 @@ describe("Settings navigation collapse and bidirectional redirects under integra
     expect(kbBtn).not.toBeNull();
     await act(async () => kbBtn.click());
     await flush();
-    expect(location.pathname + location.search).toBe("/settings?tab=knowledge");
+    expect(location.pathname + location.search).toBe("/settings?tab=knowledge&manager=assistant");
     expect(host.querySelector('[data-page="knowledge-selection"]')).not.toBeNull();
   });
 
@@ -2211,6 +2211,8 @@ describe("assistant isolation across integration routes", () => {
     expect(headersFor("/subscriptions/-/ui", "POST")).toEqual(["work"]);
     expect(host.textContent).toContain("Sources for work");
     if (!v2) await clickOption('[data-settings-group="inbox-sources"]', t("subscriptions.view_graph"));
+    await act(async () => vi.dynamicImportSettled());
+    await flush();
     expect(headersFor("/subscriptions/-/graph", "GET")).toEqual(["work"]);
     expect(chosenManager()).toBeNull();
   });

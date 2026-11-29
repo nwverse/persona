@@ -4,14 +4,14 @@
 // channels/connectors, and standalone push/subscription sources.
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
 import { t } from "../../../i18n";
-import { api } from "../../../lib/api";
 import { settingsTarget, type ChannelDetail } from "../../../lib/channels";
 import { connectorBrand, type ConnectorTone } from "../../../lib/connectors";
 import { ago } from "../../../lib/format";
 import type { IntegrationOrigin, IntegrationSectionKind } from "../../../lib/integrations-projection-wire";
-import { ownerHeaders, sameManager, useShownManager } from "../../../lib/manager-choice";
+import { useShownManager } from "../../../lib/manager-choice";
 import { managerOf, useRoster } from "../../../lib/managers";
 import { navigate } from "../../../lib/router";
+import { ownedAssistant } from "../../../lib/scoped-assistant-api";
 import { subscriptionsHref, type SubscriptionCounts, type SubscriptionsScope } from "../../../lib/subscriptions";
 import { Button, cx, IconButton } from "../../../ui/atoms";
 import { BrandMark } from "../../../ui/BrandMark";
@@ -24,6 +24,7 @@ import type { IntegrationSectionId } from "./model";
 import { CrossAssistantBanner, IntegrationHero, ReadOnlyBanner, SectionHeading } from "./primitives";
 import { projectionStatus } from "./projectedCatalog";
 import { ProjectionDetailIssues, type ProjectedDetail } from "./projectedDetail";
+import { useScopedAssistant } from "./useScopedAssistant";
 
 const CONN_DOT: Record<ConnectorTone, string> = {
   green: "bg-green",
@@ -76,7 +77,7 @@ export interface IntegrationDetailShellProps {
   id: string;
   kind: "builtin" | "extension" | "source";
   resourceKey: string;
-  manager?: string;
+  manager: string;
   onBack?: () => void;
   backLabel?: string;
   /** Optional desktop split-pane close action (renders an explicit ✕ button in the detail bar). */
@@ -206,8 +207,8 @@ export function IntegrationDetailShell({
   const shown = useShownManager();
   const contextClose = useContext(IntegrationDetailCloseContext);
   const closeHandler = onClose ?? contextClose;
-  const crossAssistant = Boolean(manager && !sameManager(manager, shown));
-  const ownerName = manager ? managerOf(roster, manager)?.name ?? manager : "";
+  const crossAssistant = manager !== shown;
+  const ownerName = managerOf(roster, manager)?.name ?? manager;
   const showTopBar = Boolean(onBack || onRefresh || closeHandler);
   const hasManagement = Boolean(slots.informationAccess || slots.lifecycle || slots.danger);
   const managementTitle = sectionTitles?.management !== undefined
@@ -448,12 +449,11 @@ export function IntegrationSubscriptions(props: {
 
 export function openSettingsTarget(
   url: string,
-  manager: string | undefined,
+  manager: string,
   onSettings?: (url: string, manager?: string) => void,
 ) {
   if (onSettings) {
-    if (manager) onSettings(url, manager);
-    else onSettings(url);
+    onSettings(url, manager);
     return;
   }
   const parsed = settingsTarget(url);
@@ -465,11 +465,12 @@ export function isGitHubIntegration(id: string, connectorIds: readonly string[] 
   return id === "github" || connectorIds.includes("github") || (repoProviders?.includes("github") ?? false);
 }
 
-export function SavedRepositoriesRow({ manager, onSettings }: { manager?: string; onSettings?: (url: string, manager?: string) => void }) {
+export function SavedRepositoriesRow({ manager, onSettings }: { manager: string; onSettings?: (url: string, manager?: string) => void }) {
+  const { client } = useScopedAssistant(ownedAssistant(manager), "assistant-settings", "repositories");
   const [count, setCount] = useState<number | null>(null);
   useEffect(() => {
     let alive = true;
-    api<{ repositories?: unknown[] }>("/assistant/repositories", { headers: ownerHeaders(manager) })
+    client.read<{ repositories?: unknown[] }>("/assistant/repositories")
       .then((res) => {
         if (alive && Array.isArray(res?.repositories)) setCount(res.repositories.length);
       })
@@ -477,7 +478,7 @@ export function SavedRepositoriesRow({ manager, onSettings }: { manager?: string
     return () => {
       alive = false;
     };
-  }, [manager]);
+  }, [client]);
 
   return (
     <Row
@@ -499,7 +500,7 @@ export function SavedRepositoriesRow({ manager, onSettings }: { manager?: string
   );
 }
 
-export function SavedRepositoriesShortcut(props: { manager?: string; onSettings?: (url: string, manager?: string) => void }) {
+export function SavedRepositoriesShortcut(props: Parameters<typeof SavedRepositoriesRow>[0]) {
   return (
     <Group anchor="integration-saved-repositories">
       <SavedRepositoriesRow {...props} />
@@ -507,7 +508,7 @@ export function SavedRepositoriesShortcut(props: { manager?: string; onSettings?
   );
 }
 
-export function KnowledgeScopeRow({ manager, onSettings }: { manager?: string; onSettings?: (url: string, manager?: string) => void }) {
+export function KnowledgeScopeRow({ manager, onSettings }: { manager: string; onSettings?: (url: string, manager?: string) => void }) {
   return (
     <Row
       anchor="knowledge-scope-shortcut"
@@ -520,7 +521,7 @@ export function KnowledgeScopeRow({ manager, onSettings }: { manager?: string; o
   );
 }
 
-export function KnowledgeScopeShortcut(props: { manager?: string; onSettings?: (url: string, manager?: string) => void }) {
+export function KnowledgeScopeShortcut(props: Parameters<typeof KnowledgeScopeRow>[0]) {
   return (
     <Group anchor="integration-knowledge-scope">
       <KnowledgeScopeRow {...props} />

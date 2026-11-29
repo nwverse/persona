@@ -243,7 +243,7 @@ function PushSourceDetailPane({
 }: {
   state: string;
   item: IntegrationItem | null;
-  manager?: string;
+  manager: string;
   onBack?: () => void;
   backLabel?: string;
   onClose?: () => void;
@@ -322,7 +322,7 @@ function SourcesFlowPane({
   manager,
   reloadKey,
 }: {
-  manager?: string;
+  manager: string;
   reloadKey: number;
   onOpenSource?: (page: string) => void;
   onOpenSent?: () => void;
@@ -350,11 +350,11 @@ function IntegrationExtensionPage({
 }: {
   id: string;
   ui: string;
-  manager?: string;
+  manager: string;
   onBack?: () => void;
   onWide?: (wide: boolean) => void;
 }) {
-  const { client } = useExtensionBinding(id, manager);
+  const { client } = useExtensionBinding(id, ownedAssistant(manager));
   const [detail, setDetail] = useState<HubExtensionDetail | null>(null);
   const [reloadCount, setReloadCount] = useState(0);
   useEffect(() => {
@@ -375,7 +375,7 @@ function IntegrationExtensionPage({
       </div>
       <ExtensionOwnerScope owner={id}>
         <Suspense fallback={<Loading />}>
-          <ExtensionUI key={reloadCount} extension={id} ui={ui} title={title} manager={client.managerId} client={client} onWide={onWide} />
+          <ExtensionUI key={reloadCount} extension={id} ui={ui} title={title} client={client} onWide={onWide} />
         </Suspense>
       </ExtensionOwnerScope>
     </>
@@ -1227,7 +1227,7 @@ function IntegrationsForManager({
   const waitForProjection = showDetail && !legacy && !projection && (mode.mode !== "projection" || !!requested);
   const pendingBack = detailBack ?? (detailError && !headerBack ? onBack : undefined);
 
-  const detailOwner = projection?.detail.item.ref.manager ?? owner;
+  const detailOwner = managerId;
   const switchDetailAssistant = detailOwner && detailOwner !== current
     ? () => {
         chooseManager(otherManager(detailOwner) ?? null);
@@ -1293,18 +1293,18 @@ function IntegrationsForManager({
         onUnavailableBack={headerBack ? undefined : onBack}
         onSwitchAssistant={switchDetailAssistant}
         onUninstalled={onBack}
-        onPage={(id, ui, manager) => go({ kind: "page", id, ui }, manager)}
-        onUpgrade={(market, id, manager) => go({ kind: "item", market, id }, manager)}
-        onSettings={onSettings}
-        onOpenConnector={(id, manager) => go({ kind: "connector", id }, manager)}
-        onOpenBuiltin={(id, manager) => go({ kind: "builtin", id }, manager)}
+        onPage={(id, ui) => go({ kind: "page", id, ui }, detailOwner)}
+        onUpgrade={(market, id) => go({ kind: "item", market, id }, detailOwner)}
+        onSettings={onSettings && ((url) => onSettings(url, detailOwner))}
+        onOpenConnector={(id) => go({ kind: "connector", id }, detailOwner)}
+        onOpenBuiltin={(id) => go({ kind: "builtin", id }, detailOwner)}
         hasFeishuBot={
           loaded
             ? items.some((it) => it.kind === "builtin" && it.id === "feishu-bot" && sameManager(it.manager, detailOwner))
             : undefined
         }
-        onOpenChannel={(id, manager) => go({ kind: "channel", id }, manager)}
-        onOpenSources={(state, manager) => go(state ? { kind: "source", state } : { kind: "data-flow" }, manager)}
+        onOpenChannel={(id) => go({ kind: "channel", id }, detailOwner)}
+        onOpenSources={(state) => go(state ? { kind: "source", state } : { kind: "data-flow" }, detailOwner)}
       />
     </Suspense>
   ) : null;
