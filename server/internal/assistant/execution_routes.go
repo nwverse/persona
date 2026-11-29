@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"cmp"
 	"errors"
 	"net/http"
 	"strconv"
@@ -149,14 +150,11 @@ func (s *Service) executionRoutes() {
 		changed(w, r, err, out)
 	}))
 	s.handle("GET /api/v1/execution/catalog", func(w http.ResponseWriter, r *http.Request) {
-		d := s.execDecl(r.Context())
+		purpose := strings.TrimSpace(r.URL.Query().Get("purpose"))
+		d := s.execDeclFor(r.Context(), purpose)
 		out := d.catalog()
 		if machine := strings.TrimSpace(r.URL.Query().Get("machine")); machine != "" {
-			lang := s.requestLang(r)
-			out.Combinations = []proto.CombinationVerdict{}
-			for _, a := range d.aliases {
-				out.Combinations = append(out.Combinations, d.judge(a.spec, machine).wire(lang))
-			}
+			out.Combinations = catalogCombinations(d, machine, s.requestLang(r))
 		}
 		apierr.WriteJSON(w, out)
 	})
@@ -166,9 +164,40 @@ func (s *Service) executionRoutes() {
 			writeBodyErr(w, err, err)
 			return
 		}
-		v := s.execDecl(r.Context()).resolve(in.Spec, strings.TrimSpace(in.Machine))
+		purpose := cmp.Or(strings.TrimSpace(in.Purpose), strings.TrimSpace(r.URL.Query().Get("purpose")))
+		v := s.execDeclFor(r.Context(), purpose).resolve(in.Spec, strings.TrimSpace(in.Machine))
 		apierr.WriteJSON(w, v.wire(s.requestLang(r)))
 	})
+}
+
+// catalogCombinations expands every alias on machine across the models and thinking efforts declared on its channel.
+func catalogCombinations(d execDecl, machine string, lang i18n.Lang) []proto.CombinationVerdict {
+	out := []proto.CombinationVerdict{}
+	for _, a := range d.aliases {
+		base := d.judge(a.spec, machine)
+		ch := d.channels[a.spec.Channel]
+		if base.blocked() {
+			base.alternatives = d.alternatives(base.spec, machine)
+			out = append(out, base.wire(lang))
+			continue
+		}
+		if len(ch.Models) == 0 {
+			out = append(out, base.wire(lang))
+			continue
+		}
+		for _, m := range ch.Models {
+			spec := proto.ExecutionSpec{Runtime: a.spec.Runtime, Channel: a.spec.Channel, Model: m.Canonical}
+			if len(m.Efforts) == 0 {
+				out = append(out, d.judge(spec, machine).wire(lang))
+				continue
+			}
+			for _, e := range m.Efforts {
+				spec.Effort = e
+				out = append(out, d.judge(spec, machine).wire(lang))
+			}
+		}
+	}
+	return out
 }
 
 // queryRevision is the ?revision= of a change: nil when none is given, false when it is not a number.
