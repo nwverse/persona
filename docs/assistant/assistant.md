@@ -3084,10 +3084,19 @@ input's acceptance or refusal settles them. A late preparation failure cannot re
 `in_doubt`; reconciliation continues from the activated state. The existing history loop and session-list changes wake
 queued items after a restart.
 
+The handoff summary never holds a switch up: `summarizeLogicalHandoff` makes one call to the knowledge-processing model
+within `logicalSummaryTimeout` (20 seconds). When that model is paused, not set up, fails, returns nothing or does not
+answer in time, the switch goes on at once with the recent turns, the earlier summary if any, and the handoff marked
+partial, so the new session is told some history is missing. Waiting out a paused model used to keep switches
+`preparing` for hours while their conversations refused every message.
+
 A switch that has not activated its target (`preparing`, `prepared`, or a preparation whose receipt stays unknown,
-`in_doubt` at the expected epoch) is bounded (#15317). Its retries keep the latest failure on the operation; 30 minutes
+`in_doubt` at the expected epoch) is bounded (#15317). Its retries keep the latest failure on the operation; 5 minutes
 after the operation started (`logicalSwitchPrepareLimit`, counted from its creation, so retries and restarts do not
-extend it) the sweep rejects it through the ordinary `rejected` outcome. The source stays active at the same epoch, a
+extend it) the sweep rejects it through the ordinary `rejected` outcome, and writes one notice into the main
+conversation (and into the switched conversation when that is another one) saying the switch was rolled back and the
+conversation takes messages again (`logicalSwitchExpiredNotice`). Thirty minutes, the earlier limit, let a stuck switch
+keep a conversation unreachable with nobody told. The source stays active at the same epoch, a
 prepared target is abandoned and closed, the source's node is told it is not retired, and a batch item waiting on it
 becomes `refused` with a reason naming the phase and the last error. The cancel shares the conversation's row lock and
 epoch fence with activation, so an activation that wins is left alone. Activated switches, first-turn delivery and
