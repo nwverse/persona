@@ -1940,7 +1940,7 @@ describe("Settings navigation collapse and bidirectional redirects under integra
     expect(reposBtn).not.toBeNull();
     await act(async () => reposBtn.click());
     await flush();
-    expect(location.pathname + location.search).toBe("/settings?tab=persona");
+    expect(location.pathname + location.search).toBe("/settings?tab=persona&manager=assistant");
     expect(host.querySelector('[data-page="persona"]')).not.toBeNull();
 
     history.replaceState(null, "", "/settings?tab=integrations&integration=builtin%3Amail");
@@ -1954,7 +1954,7 @@ describe("Settings navigation collapse and bidirectional redirects under integra
     expect(kbBtn).not.toBeNull();
     await act(async () => kbBtn.click());
     await flush();
-    expect(location.pathname + location.search).toBe("/settings?tab=knowledge");
+    expect(location.pathname + location.search).toBe("/settings?tab=knowledge&manager=assistant");
     expect(host.querySelector('[data-page="knowledge-selection"]')).not.toBeNull();
   });
 
@@ -2211,6 +2211,8 @@ describe("assistant isolation across integration routes", () => {
     expect(headersFor("/subscriptions/-/ui", "POST")).toEqual(["work"]);
     expect(host.textContent).toContain("Sources for work");
     if (!v2) await clickOption('[data-settings-group="inbox-sources"]', t("subscriptions.view_graph"));
+    await act(async () => vi.dynamicImportSettled());
+    await flush();
     expect(headersFor("/subscriptions/-/graph", "GET")).toEqual(["work"]);
     expect(chosenManager()).toBeNull();
   });
@@ -2678,5 +2680,66 @@ describe("Track 1 PR 1 homepage redesign & navigation closure (#18332)", () => {
     await act(async () => root.render(show("-sources@work", { twoCol: false, headerBack: true })));
     await flush();
     expect(host.querySelector("[data-integrations-view-switch]")).toBeNull();
+  });
+
+  it("persists Data Flow sub-pages in Settings URL routing and returns from -sent back to rules instead of overview", async () => {
+    state.features = ["channels", "extension_manager", "connectors", "lark", "inbox_sources", "inbox_sources_graph", "source_subscriptions"];
+    stubFullHubFetch();
+
+    let currentRoute = decodeIntegrationsRoute("integrations", "-sources:rules");
+    let parentView: IntegrationsRoute["view"] | undefined = { kind: "list" };
+    const opened: { route: IntegrationsRoute; action?: string }[] = [];
+
+    const mount = (next: IntegrationsRoute, prev?: IntegrationsRoute["view"]) => {
+      currentRoute = next;
+      parentView = prev;
+      root.render(
+        <Integrations
+          route={next}
+          twoCol
+          parentView={prev}
+          onOpen={(r, action) => {
+            opened.push({ route: r, action });
+            const nextParent = action === "replace" ? prev : next.view;
+            mount(r, nextParent);
+          }}
+          onBack={() => {
+            if (prev) mount({ ...next, view: prev }, { kind: "list" });
+          }}
+        />,
+      );
+    };
+
+    await act(async () => mount(currentRoute, parentView));
+    await flush();
+
+    // Direct entry to -sources:rules opens Tab 2 ("Rules & connected work") directly.
+    expect(host.querySelector('[data-flow-panel="rules"]')).not.toBeNull();
+    expect(host.querySelector('[data-flow-tab="rules"]')?.getAttribute("aria-selected")).toBe("true");
+
+    // Switching tabs updates the URL in-place with action="replace".
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-flow-tab="sources"]')!.click());
+    await flush();
+    expect(opened.at(-1)).toMatchObject({ action: "replace", route: { view: { kind: "data-flow", tab: "sources" } } });
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-flow-tab="rules"]')!.click());
+    await flush();
+    expect(currentRoute.view).toEqual({ kind: "data-flow", tab: "rules" });
+
+    // Opening Sent records from Rules pushes view={kind:"sent"} and remembers parentView={kind:"data-flow", tab:"rules"}.
+    const sentEntry = host.querySelector<HTMLButtonElement>('[data-settings-row="flow-sent-entry"]')!;
+    await act(async () => sentEntry.click());
+    await flush();
+    expect(currentRoute.view).toEqual({ kind: "sent" });
+    expect(host.querySelector("[data-mock-sent-settings]")).not.toBeNull();
+
+    // Clicking Back returns to Rules (NOT Overview!).
+    const backBtn = [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
+      b.textContent?.includes(t("subscriptions.flow_tab_rules")),
+    )!;
+    expect(backBtn).toBeDefined();
+    await act(async () => backBtn.click());
+    await flush();
+    expect(currentRoute.view).toEqual({ kind: "data-flow", tab: "rules" });
+    expect(host.querySelector('[data-flow-panel="rules"]')).not.toBeNull();
   });
 });
