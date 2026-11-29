@@ -186,10 +186,11 @@ export function ChannelList({ onOpen, onMarketItem, openBeside, manager }: { onO
 // ── one channel ──────────────────────────────────────────
 
 /** Binding card rendered for editable channels that bind directly (used by ChannelPage and IntegrationDetail). */
-export function ChannelBindingBlock({ ctl, showAccountMark = true, hideUnbind = false }: {
+export function ChannelBindingBlock({ ctl, showAccountMark = true, hideUnbind = false, hideHeader = false }: {
   ctl: ChannelController;
   showAccountMark?: boolean;
   hideUnbind?: boolean;
+  hideHeader?: boolean;
 }) {
   const [unbinding, setUnbinding] = useState(false);
   const d = ctl.detail;
@@ -204,7 +205,7 @@ export function ChannelBindingBlock({ ctl, showAccountMark = true, hideUnbind = 
     <>
       {canBind(d) && <BindSteps key={ctl.resourceKey} c={d} bind={ctl.bind} onDone={ctl.load} />}
       {isBound(d) && (
-        <Group title={t("settings-channels.binding")} footer={t("settings-channels.binding_footer")}>
+        <Group title={hideHeader ? undefined : t("settings-channels.binding")} footer={t("settings-channels.binding_footer")}>
           <Row label={t("settings-channels.bound_account")}>
             {showAccountMark ? (
               <span className="flex items-center gap-2">

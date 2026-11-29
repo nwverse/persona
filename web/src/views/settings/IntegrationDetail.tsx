@@ -7,8 +7,9 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode }
 import { hubServes, moduleFeature } from "../../core/module-host";
 import { formatList, t } from "../../i18n";
 import { ConnectedWorkGroup, useExternalBindingSummary } from "../../features/external-sources/ConnectedWorkGroup";
-import { ConnectorExternalSourceSettings, externalProviderForConnector } from "../../features/external-sources/ExternalSourceSettingsEntry";
-import { PolicySummaryRow } from "../../features/external-sources/PolicySummaryRow";
+import { externalProviderForConnector } from "../../features/external-sources/ExternalSourceSettingsEntry";
+import { PolicySummaryGroup } from "../../features/external-sources/PolicySummaryRow";
+import { providerLabel } from "../../features/external-sources/ReferenceFields";
 import { isExternalSourcesUnsupported } from "../../features/external-sources/api";
 import { errorText, isAbort } from "../../lib/api";
 import { canBind, isBound, type ChannelDetail } from "../../lib/channels";
@@ -59,7 +60,7 @@ import {
   canTestChannel, ChannelActivityDisclosure, ChannelBindingBlock, ChannelDeliveryBlock,
   ChannelStateInline, useChannelController,
 } from "./integrations/ChannelSection";
-import { ConnectorConnectionBlock, connectorHasInbox, ConnectorInboxBlock, hasConnectorEnableSwitch } from "./integrations/ConnectorSection";
+import { ConnectorConnectionBlock, connectorHasInbox, ConnectorInboxBlock, hasConnectorEnableSwitch, showHubSideNote } from "./integrations/ConnectorSection";
 import {
   BuiltinMark, ConnectorReadError, IntegrationDetailCloseProvider, IntegrationDetailShell, IntegrationSubscriptions,
   isGitHubIntegration, KnowledgeScopeShortcut, LastChannelEvent, originBadgeLabel,
@@ -447,7 +448,9 @@ function BuiltinCapabilityDetail({
   const serviceConnection = projectedSections(projection, "connection", "service")[0];
   const editService = !projection || (!!serviceConnection && editableSection(serviceConnection));
   const editConnector = !projection || projectedSections(projection, "connection", "connector").some(editableSection);
+  const editConnectorInbox = !projection || projectedSections(projection, "inbox_and_sync", "connector").some(editableSection);
 
+  const { client: connectorClient } = useScopedAssistant(ownedAssistant(manager), "connector", connectorId ?? target.id);
   const channelCtl = projectedChannelController(useChannelController(channelId, manager), projection);
 
   const { connectors, loaded: connectorsLoaded, load: loadConnector, loading: connectorLoading, error: connectorReadError, onSaved } =
@@ -456,6 +459,9 @@ function BuiltinCapabilityDetail({
   const connectorError = connectorReadError || (connectorsLoaded && !connector ? t("settings-hubconnector.not_on_hub") : "");
   const [reloadKey, setReloadKey] = useState(0);
   const [mailHasAccounts, setMailHasAccounts] = useState(false);
+  const [dangerAction, setDangerAction] = useState<"" | "logout" | "deleteData" | "deleteArchive">("");
+  const [dangerBusy, setDangerBusy] = useState(false);
+  const [dangerNotice, setDangerNotice] = useState("");
 
   const refreshAll = () => {
     projection?.refresh();
@@ -489,26 +495,46 @@ function BuiltinCapabilityDetail({
     connectorId === "larkcli" ||
     (connector?.capabilities?.includes("history") ?? false);
   const showInboxSection = (!projection || projectedSections(projection, "inbox_and_sync").length > 0) &&
-    (showKnowledgeScope || (!!connector && connectorHasInbox(connector)) || !!subscriptions);
+    (showKnowledgeScope || (!!connector && connectorHasInbox(connector) && editConnectorInbox) || !!subscriptions);
   const serviceReadOnly = Boolean(serviceConnection && !editService);
+  const hasConnectorConnectionContent = Boolean(
+    connectorId && (
+      connectorError ||
+      !connector ||
+      connector.error ||
+      (editConnector && showHubSideNote(connector)) ||
+      (editConnector && connector.id === "github" && signsInHere(connector)) ||
+      (editConnector && connector.id !== "github" && hasConnectorEnableSwitch(connector)) ||
+      (connector.status !== "ok" && Boolean(connector.guide?.length))
+    ),
+  );
   const showConnection = (service && editService && (!projection || serviceConnection) && (isMail || isLarkGateway)) ||
-    Boolean(connectorId) || isGitHub || hasBinding(channelCtl.detail);
-  const soleConnectorBlock = Boolean(connectorId && !isMail && !isLarkGateway && !isGitHub && !hasBinding(channelCtl.detail));
+    hasConnectorConnectionContent || isGitHub || hasBinding(channelCtl.detail);
+  const soleChannelBinding = Boolean(channelId && hasBinding(channelCtl.detail) && !isMail && !isLarkGateway && !hasConnectorConnectionContent && !isGitHub);
   const sourceChannel = channelCtl.detail?.installed && channelCtl.detail.kind !== "app" ? channelId : null;
   const externalSources = projection
     ? projectedSections(projection, "external_sources").filter(editableSection).map(({ ref }) => ref.id)
     : [connectorId ?? "", sourceChannel ?? ""].filter(Boolean);
+  const externalProviders = useMemo(
+    () => [...new Set(externalSources.filter(Boolean).map(externalProviderForConnector))],
+    [externalSources],
+  );
+
+  const connectorStatusParts = connector
+    ? [
+        connectorState(connector),
+        connector.account || "",
+        connector.via || "",
+        connector.last_sync ? ago(connector.last_sync) : "",
+      ].filter(Boolean)
+    : [];
 
   const status = projection ? (
     <ProjectedStatus projection={projection} channel={channelCtl.detail} />
   ) : connector ? (
     <>
       <span aria-hidden className={cx("size-1.5 shrink-0 rounded-full", CONN_DOT[connectorTone(connector)])} />
-      <span className="truncate">
-        {connectorState(connector)}
-        {connector.account ? ` · ${connector.account}` : ""}
-        {connector.last_sync ? ` · ${ago(connector.last_sync)}` : ""}
-      </span>
+      <span className="truncate">{connectorStatusParts.join(" · ")}</span>
       <LastChannelEvent detail={channelCtl.detail} />
     </>
   ) : channelCtl.detail ? (
@@ -523,12 +549,45 @@ function BuiltinCapabilityDetail({
     ? originBadgeLabel(projection.detail.item.origin, "builtin")
     : originBadgeLabel(undefined, "builtin");
 
+  const canConnectorLogout = Boolean(
+    editConnector && connector && connector.id !== "imessage" && hasConnectorEnableSwitch(connector) && (isSignedIn(connector) || !!connector.via),
+  );
+  const canConnectorDeleteData = Boolean(
+    editConnector && connector && connector.id !== "imessage" && hasConnectorEnableSwitch(connector) && storesData(connector),
+  );
+  const canConnectorDeleteArchive = Boolean(
+    editConnectorInbox && connector && connector.id !== "imessage" && connector.archive !== undefined,
+  );
+  const showConnectorDanger = canConnectorLogout || canConnectorDeleteData || canConnectorDeleteArchive;
+
+  const runDangerAction = async () => {
+    if (!dangerAction || !connector) return;
+    setDangerBusy(true);
+    try {
+      if (dangerAction === "logout") {
+        await connectorLogout(connector.id, connectorClient);
+      } else if (dangerAction === "deleteData") {
+        const res = await deleteConnectorData(connector.id, connectorClient);
+        setDangerNotice(deletedLine(res as object));
+      } else if (dangerAction === "deleteArchive") {
+        const res = await deleteConnectorArchive(connector.id, connectorClient);
+        setDangerNotice(deletedLine(res as object, false));
+      }
+      await loadConnector({ fresh: true });
+      setDangerAction("");
+    } catch (e) {
+      if (!isAbort(e)) toast(errorText(e), "error");
+    } finally {
+      setDangerBusy(false);
+    }
+  };
+
   const slots: IntegrationDetailSlots = {
     connection: showConnection ? (
       <>
         {isMail && editService && <Mail hideInboxSwitch manager={manager} reloadKey={reloadKey} onHasAccounts={setMailHasAccounts} />}
         {isLarkGateway && editService && <Feishu reloadKey={reloadKey} manager={manager} />}
-        {connectorId && (
+        {hasConnectorConnectionContent && connectorId && (
           <>
             {connectorError && (
               <ConnectorReadError error={connectorError} onRetry={() => void loadConnector({ fresh: true })} loading={connectorLoading} />
@@ -539,14 +598,15 @@ function BuiltinCapabilityDetail({
                 connector={connector}
                 reload={() => loadConnector({ fresh: true })}
                 loading={connectorLoading}
-                hideStatusHeader={soleConnectorBlock && !connectorError}
+                showStatusCard={false}
+                hideDanger
                 readOnly={!editConnector}
               />
             )}
             {!connector && !connectorError && <Group><div className="px-4 py-3"><Loading /></div></Group>}
           </>
         )}
-        {channelId && <ChannelBindingBlock ctl={channelCtl} />}
+        {channelId && <ChannelBindingBlock ctl={channelCtl} hideHeader={soleChannelBinding} />}
         {isGitHub && <SavedRepositoriesShortcut manager={manager} onSettings={onSettings} />}
       </>
     ) : undefined,
@@ -558,8 +618,8 @@ function BuiltinCapabilityDetail({
     inbox: showInboxSection ? (
       <>
         {isMail && editService && mailHasAccounts && <MailInboxSwitch key={reloadKey} manager={manager} grouped />}
-        {connector && connectorHasInbox(connector) && (!projection || projectedSections(projection, "inbox_and_sync", "connector").some(editableSection)) && (
-          <ConnectorInboxBlock manager={manager} connector={connector} reload={loadConnector} onSaved={onSaved} />
+        {connector && connectorHasInbox(connector) && editConnectorInbox && (
+          <ConnectorInboxBlock manager={manager} connector={connector} reload={loadConnector} onSaved={onSaved} hideDelete />
         )}
         {subscriptionConnectorId && subscriptions && (
           <IntegrationSubscriptions
@@ -572,13 +632,60 @@ function BuiltinCapabilityDetail({
       </>
     ) : undefined,
 
-    externalSources: (!isMail && !isLarkGateway && externalSources.length > 0) || channelId ? (
+    externalSources: (!isMail && !isLarkGateway && externalProviders.length > 0) || channelId ? (
       <>
-        {!isMail && !isLarkGateway && externalSources.length > 0 && (
-          <ConnectorExternalSourceSettings ids={externalSources} manager={manager} />
+        {!isMail && !isLarkGateway && externalProviders.length > 0 && (
+          <div data-external-source-settings>
+            <PolicySummaryGroup
+              manager={manager}
+              anchor="connector-source-policy"
+              title={t("external-sources.channel_defaults")}
+              footer={t("external-sources.channel_hint")}
+              items={externalProviders.map((provider) => ({
+                externalRef: { provider },
+                fixedProvider: provider,
+                label: externalProviders.length > 1
+                  ? `${t("external-sources.channel_defaults")} · ${providerLabel(provider)}`
+                  : providerLabel(provider),
+                icon: "sliders",
+              }))}
+            />
+            {externalProviders.map((provider) => (
+              <ExtensionConnectedWork key={provider} manager={manager} provider={provider} />
+            ))}
+          </div>
         )}
         {channelId && <ChannelActivityDisclosure detail={channelCtl.detail} />}
       </>
+    ) : undefined,
+
+    danger: showConnectorDanger && connector ? (
+      <DangerZone
+        title={t("settings-integrations.danger_data_title")}
+        footer={dangerNotice || (canConnectorDeleteData ? t("settings-hubconnector.data_footer") : undefined)}
+      >
+        {canConnectorLogout && (
+          <Row label={t("settings-hubconnector.sign_out")} hint={connector.account}>
+            <Button tone="quiet" size="sm" icon="logout" className="whitespace-nowrap text-red" disabled={dangerBusy} onClick={() => setDangerAction("logout")}>
+              {t("settings-hubconnector.sign_out")}
+            </Button>
+          </Row>
+        )}
+        {canConnectorDeleteData && (
+          <Row label={t("settings-hubconnector.delete_data")}>
+            <Button tone="quiet" size="sm" className="whitespace-nowrap text-red" disabled={dangerBusy} onClick={() => setDangerAction("deleteData")}>
+              {t("settings-hubconnector.delete")}
+            </Button>
+          </Row>
+        )}
+        {canConnectorDeleteArchive && (
+          <Row label={t("settings-hubconnector.delete_archive")}>
+            <Button tone="quiet" size="sm" className="whitespace-nowrap text-red" disabled={dangerBusy} onClick={() => setDangerAction("deleteArchive")}>
+              {t("settings-hubconnector.delete")}
+            </Button>
+          </Row>
+        )}
+      </DangerZone>
     ) : undefined,
   };
 
@@ -627,6 +734,26 @@ function BuiltinCapabilityDetail({
     );
   }
 
+  const dangerDialogCopy = dangerAction && connector
+    ? dangerAction === "logout"
+      ? {
+          title: t("settings-hubconnector.sign_out_title", { name: connector.name }),
+          body: logoutMessage(connector),
+          action: t("settings-hubconnector.sign_out"),
+        }
+      : dangerAction === "deleteData"
+        ? {
+            title: t("settings-hubconnector.delete_data_title", { name: connector.name }),
+            body: t("settings-hubconnector.delete_data_message", { name: connector.name }),
+            action: t("settings-hubconnector.delete"),
+          }
+        : {
+            title: t("settings-hubconnector.delete_archive_title", { name: connector.name }),
+            body: t("settings-hubconnector.delete_archive_message", { name: connector.name }),
+            action: t("settings-hubconnector.delete"),
+          }
+    : null;
+
   return (
     <IntegrationDetailShell
       id={target.id}
@@ -650,6 +777,22 @@ function BuiltinCapabilityDetail({
       ) : undefined}
       projection={projection}
       slots={slots}
+      dialogs={dangerDialogCopy ? (
+        <Dialog
+          open
+          onClose={() => !dangerBusy && setDangerAction("")}
+          title={dangerDialogCopy.title}
+          width={420}
+          footer={(
+            <>
+              <Button tone="quiet" onClick={() => setDangerAction("")} disabled={dangerBusy}>{t("common.cancel")}</Button>
+              <Button tone="danger" busy={dangerBusy} onClick={() => void runDangerAction()}>{dangerDialogCopy.action}</Button>
+            </>
+          )}
+        >
+          <p className="text-meta leading-relaxed text-ink-2">{dangerDialogCopy.body}</p>
+        </Dialog>
+      ) : undefined}
     />
   );
 }
@@ -787,7 +930,7 @@ function ExtensionCapabilityResource({
       : saveBarLabel;
 
   const saveBar = useRef<HTMLDivElement>(null);
-  const showSaveBar = !!v2SaveBarLabel;
+  const showSaveBar = Boolean(v2SaveBarLabel || fieldErrors[""]);
   useLayoutEffect(() => {
     const field = document.activeElement;
     const bar = saveBar.current;
@@ -1308,7 +1451,7 @@ function ExtensionCapabilityResource({
             readOnly={!!projection && !projectedConnections.some((section) => section.ref.id === c.id && editableSection(section))}
           />
         ))}
-        {channelId && <ChannelBindingBlock key={channelCtl.resourceKey} ctl={channelCtl} hideUnbind />}
+        {channelId && <ChannelBindingBlock key={channelCtl.resourceKey} ctl={channelCtl} hideUnbind hideHeader={connectionBlockCount === 1} />}
         {hasRequiredSecrets && (
           <Group
             anchor="extension-required-secrets"
@@ -1381,18 +1524,17 @@ function ExtensionCapabilityResource({
           />
         )}
         {externalProviders.length > 0 && (
-          <Group anchor="extension-source-policy" footer={t("settings-extensions.source_defaults_hint")}>
-            {externalProviders.map((provider) => (
-              <PolicySummaryRow
-                key={provider}
-                manager={effectiveManager}
-                externalRef={{ provider }}
-                fixedProvider={provider}
-                label={externalProviders.length > 1 ? `${t("settings-extensions.source_defaults_title")} · ${provider}` : t("settings-extensions.source_defaults_title")}
-                icon="sliders"
-              />
-            ))}
-          </Group>
+          <PolicySummaryGroup
+            manager={effectiveManager}
+            anchor="extension-source-policy"
+            footer={t("settings-extensions.source_defaults_hint")}
+            items={externalProviders.map((provider) => ({
+              externalRef: { provider },
+              fixedProvider: provider,
+              label: externalProviders.length > 1 ? `${t("settings-extensions.source_defaults_title")} · ${provider}` : t("settings-extensions.source_defaults_title"),
+              icon: "sliders",
+            }))}
+          />
         )}
         {editable && sections.inbox.length > 0 && (
           <SectionFieldGroups
@@ -1409,18 +1551,17 @@ function ExtensionCapabilityResource({
     externalSources: hasExternalSourcesSlot ? (
       <>
         {!hasInboxSection && externalProviders.length > 0 && (
-          <Group anchor="extension-source-policy" footer={t("settings-extensions.source_defaults_hint")}>
-            {externalProviders.map((provider) => (
-              <PolicySummaryRow
-                key={provider}
-                manager={effectiveManager}
-                externalRef={{ provider }}
-                fixedProvider={provider}
-                label={externalProviders.length > 1 ? `${t("settings-extensions.source_defaults_title")} · ${provider}` : t("settings-extensions.source_defaults_title")}
-                icon="sliders"
-              />
-            ))}
-          </Group>
+          <PolicySummaryGroup
+            manager={effectiveManager}
+            anchor="extension-source-policy"
+            footer={t("settings-extensions.source_defaults_hint")}
+            items={externalProviders.map((provider) => ({
+              externalRef: { provider },
+              fixedProvider: provider,
+              label: externalProviders.length > 1 ? `${t("settings-extensions.source_defaults_title")} · ${provider}` : t("settings-extensions.source_defaults_title"),
+              icon: "sliders",
+            }))}
+          />
         )}
         {externalProviders.map((provider) => (
           <ExtensionConnectedWork key={provider} manager={effectiveManager} provider={provider} />
@@ -1733,7 +1874,10 @@ function ExtensionCapabilityResource({
     <div ref={saveBar} className="sticky bottom-0 z-10 flow-root bg-canvas [&>section]:mb-0">
       <Group anchor="integration-save-bar">
         {checkFailed && <SettingsHint alert>{t("settings-extensions.not_saved", { error: checkFailed })}</SettingsHint>}
-        <Row label={v2SaveBarLabel}>
+        {fieldErrors[""] && fieldErrors[""] !== checkFailed && (
+          <SettingsHint alert>{t("settings-extensions.not_saved", { error: fieldErrors[""] })}</SettingsHint>
+        )}
+        <Row label={v2SaveBarLabel || t("settings-extensions.unsaved")}>
           <Button className="min-h-11" tone="quiet" onClick={revert} disabled={saving}>{t("settings-extensions.revert")}</Button>
           <Button className="min-h-11" tone="accent" busy={saving} disabled={!canSave || !editableConfig || offline} onClick={() => void save()}>{t("common.save")}</Button>
         </Row>

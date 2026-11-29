@@ -311,7 +311,9 @@ describe("external sources in Settings", () => {
       ? expect.stringContaining("Repository link") : "");
     expect(button("Connect external source", panel)).toBeUndefined();
     expect(button("Disconnect", panel)).toBeUndefined();
-    await click("Edit defaults", panel);
+    const policyRow = panel.querySelector<HTMLButtonElement>("[data-policy-summary-row] button");
+    if (policyRow) await act(async () => policyRow.click());
+    else await click("Edit defaults", panel);
     await wait(() => expect(dialog().textContent).toContain("Forwarding"));
     expect(dialog().textContent).not.toContain("Destination type");
     expect(dialog().textContent).not.toContain("Scope");
