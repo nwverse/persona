@@ -552,6 +552,32 @@ func TestA2AIsDefaultForTrustedSessionsAndDispatch(t *testing.T) {
 	}
 }
 
+// Computers carrying legacy trust="work" metadata participate in A2A discovery and messaging like personal computers.
+func TestA2AAllowsLegacyWorkMachine(t *testing.T) {
+	s, h, _, _, parent, child := a2aFixture(t)
+	ctx := t.Context()
+	h.hello.Agents.A2A = assistantwire.A2AConfig{}
+	h.hello.Assistant.WorkMachines = []string{parent.Ref.Machine, child.Machine}
+
+	if tools := s.sessionMCPTools(ctx, parent.Ref.Machine, parent.Ref.Session, false, false); !toolListed(tools, "a2a_send") {
+		t.Fatal("legacy work machine did not receive a2a_send")
+	}
+	sessionsRes := s.mcpCall(ctx, parent.Ref.Machine, parent.Ref.Session, "a2a_sessions", json.RawMessage(`{}`), false)
+	if sessionsRes.IsError || !strings.Contains(resultText(sessionsRes), child.Session) {
+		t.Fatalf("legacy work a2a_sessions: err=%v out=%s", sessionsRes.IsError, resultText(sessionsRes))
+	}
+	sendArgs, _ := json.Marshal(map[string]any{
+		"machine_id": child.Machine,
+		"session_id": child.Session,
+		"message_id": "legacy-work-msg-1",
+		"text":       "check build status",
+	})
+	sendRes := s.mcpCall(ctx, parent.Ref.Machine, parent.Ref.Session, "a2a_send", sendArgs, false)
+	if sendRes.IsError {
+		t.Fatalf("legacy work a2a_send failed: %s", resultText(sendRes))
+	}
+}
+
 func TestA2AExplicitEmptyScopeSurvivesJSON(t *testing.T) {
 	cfg := assistantwire.A2AConfig{Machines: []string{}}
 	raw, err := json.Marshal(cfg)

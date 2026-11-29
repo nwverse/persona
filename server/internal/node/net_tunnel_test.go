@@ -852,12 +852,12 @@ func TestNetExposedRPCNeverNull(t *testing.T) {
 func TestNetSockDialPath(t *testing.T) {
 	t.Run("manager refusal code and message passed through unchanged", func(t *testing.T) {
 		rig := newNetTunnelRig(t, true)
-		const wantMsg = "work computers cannot open tunnels"
+		const wantMsg = "lab is waiting to be confirmed and cannot open tunnels"
 		rig.setAnswer(func(_ context.Context, method string, params json.RawMessage) (any, error) {
 			if method != nodeproto.MethodNetDial {
 				return nil, fmt.Errorf("unexpected method %s", method)
 			}
-			return nil, &rpc.Error{Code: string(nodeproto.NetCodeWork), Message: wantMsg}
+			return nil, &rpc.Error{Code: string(nodeproto.NetCodePending), Message: wantMsg}
 		})
 
 		rep := rig.sockCall(nodeproto.NetSockRequest{
@@ -869,8 +869,8 @@ func TestNetSockDialPath(t *testing.T) {
 		if rep.OK || rep.Error == nil {
 			t.Fatalf("reply = %+v, want refusal", rep)
 		}
-		if rep.Error.Code != nodeproto.NetCodeWork || rep.Error.Message != wantMsg {
-			t.Fatalf("error = %+v, want code=%q message=%q", rep.Error, nodeproto.NetCodeWork, wantMsg)
+		if rep.Error.Code != nodeproto.NetCodePending || rep.Error.Message != wantMsg {
+			t.Fatalf("error = %+v, want code=%q message=%q", rep.Error, nodeproto.NetCodePending, wantMsg)
 		}
 		waitFor(t, "aborted initiator stream removed", func() bool { return rig.n.streams.Len() == 0 })
 	})

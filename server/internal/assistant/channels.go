@@ -32,6 +32,8 @@ type channelPrefs struct {
 	ThreadMode      channel.ThreadMode `json:"thread_mode,omitempty"`
 	ThreadIdleHours int                `json:"thread_idle_hours,omitempty"`
 	Features        map[string]bool    `json:"features,omitempty"`
+	// RoutingVersion advances on every accepted settings PUT, including a no-op.
+	RoutingVersion uint64 `json:"routing_version,omitempty"`
 	// Recent are the conversations its messages went to lately (newest first, a few).
 	Recent []channel.Conversation `json:"recent,omitempty"`
 	// Threads is the legacy storage format and the projection for older managers.
@@ -54,8 +56,11 @@ const channelSeenKeep = 300
 
 // channelsBook is the channels' state in memory.
 type channelsBook struct {
-	mu       sync.Mutex
-	bindings threadBindingIndex
+	// routingMu serializes channel settings snapshots and writes, including calls to the transport manager.
+	// Take it before mu, which transport callbacks and channel bookkeeping can acquire independently.
+	routingMu sync.Mutex
+	mu        sync.Mutex
+	bindings  threadBindingIndex
 	// Load pending receipts before admitting new traffic so alias joins and pruning
 	// see the same queues after a restart.
 	admissionsLoaded bool
@@ -93,11 +98,9 @@ type channelsBook struct {
 	// in a terminal, withdrawn), by when: a late reply to it is told so instead of going into the conversation.
 	lastEnded map[string]endedAsk
 	// list is the hub's list of the channels, kept a moment (the runs look at it every second).
-	list         []channel.View
-	listAt       time.Time
-	overrides    map[string]*channel.TargetOverride
-	hasOverrides bool
-	now          func() time.Time // tests
+	list   []channel.View
+	listAt time.Time
+	now    func() time.Time // tests
 }
 
 func (c *channelsBook) clock() time.Time {
@@ -271,6 +274,8 @@ func (s *Service) saveChannelStateLocked() error {
 
 func (s *Service) setChannelTarget(ctx context.Context, binding threadBindingRef, target channel.Target) error {
 	c := &s.chans
+	c.routingMu.Lock()
+	defer c.routingMu.Unlock()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !c.bindingCurrent(binding) {

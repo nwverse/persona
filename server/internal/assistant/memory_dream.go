@@ -58,8 +58,7 @@ func (s *Service) memoryDreamCanCommit(ctx context.Context, cfg Settings, machin
 		s.sameMachine(current.MachineID, machine) &&
 		s.sameMachine(s.confirmedMainMachine(ctx, current), machine) &&
 		!s.hello(ctx).Assistant.Standby &&
-		s.memoryDreamingOn(ctx, current) &&
-		!s.isWorkMachine(machine)
+		s.memoryDreamingOn(ctx, current)
 }
 
 func (s *Service) memoryDreaming(ctx context.Context) bool {
@@ -81,7 +80,7 @@ func (s *Service) memoryDream(ctx context.Context) {
 		return
 	}
 	machine := s.confirmedMainMachine(ctx, cfg)
-	if !s.sameMachine(machine, cfg.MachineID) || s.isWorkMachine(machine) {
+	if !s.sameMachine(machine, cfg.MachineID) {
 		return
 	}
 	chat, ok := s.session(ctx, machine, cfg.Main)
