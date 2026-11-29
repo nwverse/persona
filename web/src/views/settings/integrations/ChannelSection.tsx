@@ -48,6 +48,7 @@ function renderRoutingFieldExtra(field: ConfigurationField, ctl: ConfigurationCo
             disabled={!can}
             aria-pressed={active}
             onClick={() => {
+              if (active && fs?.draft === undefined) return;
               ctl.discard(field.id);
               ctl.choose(field.id, preset.hours);
             }}
@@ -70,6 +71,7 @@ function ChannelRoutingForm({ routing }: { routing: NonNullable<ChannelControlle
     <ConfigurationFormView
       ctl={routing.form}
       embedded
+      hideDefaultWhenAtDefault
       fieldExtra={renderRoutingFieldExtra}
       onReload={() => void routing.reload()}
     />

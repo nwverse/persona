@@ -214,7 +214,7 @@ export function resolveBuiltinConnectorId(target: Extract<IntegrationTarget, { k
  * Builds a ConfigurationDocument for a channel's `thread_mode` and `thread_idle_hours` settings.
  * Gracefully degrades to read-only with an update hint on older hubs that omit `thread_mode`.
  */
-export function channelRoutingDocument(d: ChannelDetail, saved = false): ConfigurationDocument {
+export function channelRoutingDocument(d: ChannelDetail): ConfigurationDocument {
   const supported = supportsThreadRouting(d);
   const editable = !d.read_only && d.source !== "market";
   const readOnly = !supported || !editable;
@@ -277,16 +277,6 @@ export function channelRoutingDocument(d: ChannelDetail, saved = false): Configu
               maximum: MAX_THREAD_IDLE_HOURS,
               step: 24,
             },
-            details: [
-              {
-                title: t("settings-integrations.thread_idle_default_label"),
-                description: t("settings-integrations.thread_idle_default_value"),
-              },
-              {
-                title: t("settings-integrations.thread_idle_examples_label"),
-                description: t("settings-integrations.thread_idle_examples_value"),
-              },
-            ],
           }] : []),
         ],
       },
@@ -295,11 +285,6 @@ export function channelRoutingDocument(d: ChannelDetail, saved = false): Configu
       thread_mode: mode,
       ...(showIdleHours && { thread_idle_hours: idleHours }),
     },
-    ...(saved && {
-      notices: {
-        thread_mode: { kind: "info", message: t("settings-integrations.routing_saved") },
-      },
-    }),
   };
 }
 
@@ -361,7 +346,7 @@ export function channelRoutingSource(resource: ResourceConfiguration<ChannelDeta
         });
         if (!next) throw new ConfigurationError("configuration_unavailable");
         forgetChannels();
-        return channelRoutingDocument(next, true);
+        return channelRoutingDocument(next);
       } catch (e) {
         if (e instanceof ApiError) throw ConfigurationError.fromBody(e.body, e.status);
         throw e;
