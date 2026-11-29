@@ -36,4 +36,13 @@ class HubFailureResponseTest {
         assertEquals("a structured detail is not the node's words", "示例摘要", structured.message)
         assertNull(structured.original)
     }
+
+    @Test fun dialogOpenFailureDecodesOptionalDialogTitle() {
+        val named = HubFailure.from(response(409, """{"error":"a dialog is open","code":"dialog_open","delivered":"none","dialog":"  Choose a workspace  "}"""))
+        assertEquals("dialog_open", named.code)
+        assertEquals("Choose a workspace", named.dialog)
+        assertNull(HubFailure.from(response(409, """{"error":"a dialog is open","code":"dialog_open","delivered":"none","dialog":"   "}""")).dialog)
+        assertNull(HubFailure.from(response(409, """{"error":"a dialog is open","code":"dialog_open","delivered":"none","dialog":42}""")).dialog)
+        assertNull(HubFailure.from(response(409, """{"error":"a dialog is open","code":"dialog_open","delivered":"none"}""")).dialog)
+    }
 }

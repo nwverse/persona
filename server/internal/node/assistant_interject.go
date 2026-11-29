@@ -24,7 +24,7 @@ var backgroundTasksMinVersion = [3]int{2, 1, 139}
 func (p *assistantProc) midTurn() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.agent == "claude" && p.busy
+	return p.agent == "claude" && p.busy && !p.finalMessage
 }
 
 // interjects says whether a message to p now goes in as an interjection that moves foreground work to the background:

@@ -15,11 +15,15 @@ import persona.core.contracts.JsonCodec
 import persona.core.contracts.ServerEvent
 import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
+import persona.core.contracts.SessionRowEvent
+import persona.core.contracts.SessionsListEvent
 import persona.core.contracts.api.*
 import persona.core.domain.models.keepingDetails
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -46,6 +50,7 @@ class RealAssistantRepository(
     private var restoredScope: String? = null
     private val cached = mutableMapOf<String, AssistantSnapshot>()
     private var refreshVersion = 0L
+    private val detailRefreshes = Channel<Unit>(Channel.CONFLATED)
 
     private data class Request(
         val transport: InboxAssistantTransport,
@@ -155,15 +160,49 @@ class RealAssistantRepository(
         // drawer, To-dos and Agents follow at once, whichever device did it, by reading the tree again; also on a new
         // hello (the socket came back without the transport changing, so no refresh ran).
         scope.launch {
-            events.filter { it === DirectionsEvent || it is Hello }.collect {
+            for (ignored in detailRefreshes) {
+                delay(DETAIL_REFRESH_DEBOUNCE_MILLIS)
+                detailRefreshes.tryReceive()
+                val req = lock.withLock {
+                    val transport = connection.current.value ?: return@withLock null
+                    val choice = AssistantManagerChoice.current.value
+                    val candidate = Request(transport, choice)
+                    if (restoredScope != candidate.key || current.value.managerId != candidate.owner) null else candidate
+                } ?: continue
                 try {
-                    applyDirections()
+                    refresh(req)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
                     Logger.getLogger(RealAssistantRepository::class.java.name).log(
-                        Level.WARNING, "Directions update failed", e,
+                        Level.WARNING, "Assistant detail refresh failed; the list stands", e,
                     )
+                }
+            }
+        }
+        scope.launch {
+            events.collect { event ->
+                when (event) {
+                    DirectionsEvent, is Hello -> {
+                        try {
+                            applyDirections()
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            Logger.getLogger(RealAssistantRepository::class.java.name).log(
+                                Level.WARNING, "Directions update failed", e,
+                            )
+                        }
+                        if (event is Hello) detailRefreshes.trySend(Unit)
+                    }
+                    is SessionRowEvent -> applyCompleteRow(event.session)
+                    is SessionsListEvent -> {
+                        val needsRefresh = lock.withLock {
+                            current.value.conversations.any(::hasTransientDetail)
+                        }
+                        if (needsRefresh) detailRefreshes.trySend(Unit)
+                    }
+                    else -> Unit
                 }
             }
         }
@@ -207,11 +246,19 @@ class RealAssistantRepository(
                     val before = current.value
                     // A summary row (paged lists) leaves the launcher, the permission mode, the compaction and the
                     // other chat details out: they stay as the conversation had them (#5055); its model_pick is its own.
+                    var staleTransientDetail = false
                     current.update { snapshot ->
-                        snapshot.copy(conversations = (snapshot.conversations.map { byKey[it.key]?.keepingDetails(it) ?: it } +
-                            owned.filter { it.assistant == true }).distinctBy { it.key })
+                        snapshot.copy(conversations = (snapshot.conversations.map { prior ->
+                            val incoming = byKey[prior.key] ?: return@map prior
+                            val merged = incoming.keepingDetails(prior)
+                            if (incoming.waiting != null && hasTransientDetail(prior) && merged != prior) {
+                                staleTransientDetail = true
+                            }
+                            merged
+                        } + owned.filter { it.assistant == true }).distinctBy { it.key })
                     }
                     cached[request.key] = current.value
+                    if (staleTransientDetail) detailRefreshes.trySend(Unit)
                     request.takeIf { mayBeNewBackgroundSupervisor(before, owned) }
                 }
                 // The hub makes the background supervisor on first use (#4927), long after the page was read: which
@@ -236,6 +283,32 @@ class RealAssistantRepository(
      * another manager's page is shown. An id no conversation on the page has (a direction made elsewhere, or one this
      * list has not met) needs the conversations too, so the page refreshes.
      */
+    private fun hasTransientDetail(session: Session): Boolean =
+        session.compaction?.running == true || !session.undelivered.isNullOrEmpty()
+
+    private suspend fun applyCompleteRow(row: Session) {
+        if (row.waiting != null || row.isSpace) return
+        lock.withLock {
+            val transport = connection.current.value ?: return
+            val choice = AssistantManagerChoice.current.value
+            val request = Request(transport, choice)
+            if (restoredScope != request.key || current.value.managerId != request.owner) return
+            if (!choice.owns(row.manager)) return
+            val before = current.value
+            val index = before.conversations.indexOfFirst { it.key == row.key }
+            if (index < 0 && row.assistant != true) return
+            val updated = if (index >= 0) {
+                before.conversations.mapIndexed { i, existing -> if (i == index) row else existing }
+            } else {
+                (before.conversations + row).distinctBy { it.key }
+            }
+            if (updated == before.conversations) return
+            val next = before.copy(conversations = updated)
+            cached[request.key] = next
+            current.value = next
+        }
+    }
+
     private suspend fun applyDirections() {
         val request = lock.withLock {
             val transport = connection.current.value ?: return
@@ -431,6 +504,9 @@ class RealAssistantRepository(
         return session.key
     }
 
+    companion object {
+        private const val DETAIL_REFRESH_DEBOUNCE_MILLIS = 250L
+    }
 }
 
 private fun mainSessionOf(data: JsonObject): SessionKey? {

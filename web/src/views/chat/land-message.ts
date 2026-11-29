@@ -120,7 +120,7 @@ export async function landMessage({ target, mid, sid, view, fromLink, current, l
       if (!current()) return;
       const fold = transcript().items.find((f) => insideFold(whole, f));
       if (!fold) {
-        if (fromLink) toast(t("chat-chatview.message_further_up"));
+        if (fromLink) toast(t("chat-land-message.message_further_up"));
         return;
       }
       openFoldRange(scope, fold.seq, fold.fold!.through_seq);
@@ -142,7 +142,7 @@ export async function landMessage({ target, mid, sid, view, fromLink, current, l
     }
     if (!current()) return;
     if (holds()) open();
-    else toast(t("chat-chatview.message_further_up"));
+    else toast(t("chat-land-message.message_further_up"));
   } catch {
     if (saved && current()) toast(t("starred.source_failed"));
   }

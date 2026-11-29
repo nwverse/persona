@@ -16,8 +16,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/peerwire"
 )
 
 // Pairing two hubs (docs/archive/operations/plan-hub-mesh.md 2.2, docs/server/mesh.md "Pairing"): hub B makes a one-time code good for 10 minutes
@@ -350,7 +352,7 @@ func (h *Hub) unpairPeer(ctx context.Context, hubID string, tell bool) (bool, er
 	if tell {
 		if l := h.peerLinkTo(hubID); l != nil {
 			cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-			_ = l.rpc.Call(cctx, "unpair", map[string]any{}, nil)
+			_, _ = buswire.Call(cctx, l.rpc, peerwire.UnpairMethod, buswire.None{})
 			cancel()
 		}
 	}

@@ -400,7 +400,8 @@ func (s *Service) todoSendEvents() {
 			s.todoHold(n)
 			continue
 		}
-		if _, decision := n.params.(assistantwire.TodoDecisionEvent); decision {
+		switch n.params.(type) {
+		case assistantwire.TodoDecisionEvent, assistantwire.LeaderReportEvent:
 			e.qmu.Lock()
 			if len(e.held) == 0 {
 				e.heldTries = 0 // told: the next one held waits from todoRetryAfter again

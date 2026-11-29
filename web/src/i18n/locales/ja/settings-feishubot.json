@@ -47,6 +47,7 @@
   "advanced_other_app": "詳細：別の Lark アプリを使う",
   "read_needs_app": "まず上でスキャンしてアプリを作成してください。その後、ここで Persona に Lark の読み取りを許可できます。",
   "credentials_from_config": "現在は manager.json の認証情報を使っています。ここで保存すると、こちらに切り替わります。",
+  "credentials_managed": "この認証情報はハブの設定で管理されています。",
   "credentials_secret_note": "App Secret はハブに暗号化して保存され、再表示されません。",
   "required": "必須",
   "secret_saved": "保存済み。空欄のままで変更なし",

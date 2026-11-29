@@ -1,7 +1,8 @@
 // Claude Code asking on its own terminal to run a shell command (its permission prompt, or its safety check in bypass
-// mode), as the hub reads it off the screen (#5265, #5266): whether a screen card is one, and its Allow / Deny. The words
-// the card says it in are lib/command-ask-lines.ts, with the lazy views/chat/CommandScreenCard.tsx (off the first screen).
-// The same rules as the iPhone's CommandAsk (apple/Shared/CommandAsk.swift).
+// mode), as the hub reads it off the screen (#5265, #5266): whether a screen card is one (lib/command-prompt.ts), and
+// its Allow / Deny. The words the card says it in are lib/command-ask-lines.ts, with the lazy
+// views/chat/CommandScreenCard.tsx (off the first screen). The same rules as the iPhone's CommandAsk
+// (apple/Shared/CommandAsk.swift).
 import type { DialogOption, ScreenDialog } from "./types";
 
 export interface CommandAsk {
@@ -20,7 +21,7 @@ export interface CommandAsk {
 /** The command prompt of a screen card's dialog; null for any other dialog, and from a hub before #5265. */
 export function commandAsk(d: ScreenDialog | undefined): CommandAsk | null {
   const command = d?.command?.trim();
-  if (!d || !command) return null;
+  if (!d || command === undefined) return null;
   const at = d.deadline_at ? Date.parse(d.deadline_at) : NaN;
   return {
     command,

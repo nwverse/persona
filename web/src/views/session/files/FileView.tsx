@@ -27,7 +27,7 @@ import { useQuotes } from "../../../lib/drafts";
 import { bytes, shortPath } from "../../../lib/format";
 import { Button, copyText, cx, IconButton, Loading, toast } from "../../../ui/atoms";
 import { Icon } from "../../../ui/icons";
-import { Markdown } from "../../../ui/Markdown";
+import { Markdown, MarkdownFileLinks } from "../../../ui/Markdown";
 import { ImageViewer, type ViewerImage } from "../../chat/ImageViewer";
 import { PanelHeader } from "../../../ui/PanelHeader";
 import { TOKEN_CLASS } from "./file-data";
@@ -633,6 +633,10 @@ function MarkdownView({ doc, file, mid, onOpenPath, comment }: { doc: FileDoc; f
   const box = useRef<HTMLDivElement>(null);
   const scroller = useRef<HTMLDivElement>(null);
   const base = dirName(file.path);
+  const openFile = useCallback((ref: string) => {
+    const path = resolveRef(base, ref);
+    if (path) onOpenPath(path);
+  }, [base, onOpenPath]);
 
   // Relative images point at the machine, not at this page: swap them for the bytes read from there before paint.
   useLayoutEffect(() => {
@@ -649,27 +653,22 @@ function MarkdownView({ doc, file, mid, onOpenPath, comment }: { doc: FileDoc; f
     }
   }, [chunks, mid, base]);
 
-  // Links to files next to it open in the viewer; in-page anchors stay put.
+  // Keep fragment links in the viewer.
   const click = (e: React.MouseEvent) => {
-    if (e.defaultPrevented) return; // the link already went where it belongs (lib/links.ts: a document, a conversation)
-    const a = (e.target as HTMLElement).closest("a");
-    const href = a?.getAttribute("href");
-    if (!href) return;
-    if (href.startsWith("#")) e.preventDefault();
-    else if (isMachineRef(href)) {
-      e.preventDefault();
-      onOpenPath(resolveRef(base, href));
-    }
+    const a = e.target instanceof Element ? e.target.closest("a") : null;
+    if (a?.getAttribute("href")?.startsWith("#")) e.preventDefault();
   };
 
   return (
     <div ref={scroller} className="min-h-0 flex-1 overflow-y-auto" onClick={click} data-testid="file-markdown">
       <div ref={box} className="mx-auto flex max-w-[760px] flex-col gap-4 px-5 py-5 sm:px-7">
-        {chunks.map((c, i) => (
-          <div key={i} style={{ contentVisibility: "auto", containIntrinsicSize: "auto 480px" }}>
-            <Markdown text={c} />
-          </div>
-        ))}
+        <MarkdownFileLinks.Provider value={openFile}>
+          {chunks.map((c, i) => (
+            <div key={i} style={{ contentVisibility: "auto", containIntrinsicSize: "auto 480px" }}>
+              <Markdown text={c} />
+            </div>
+          ))}
+        </MarkdownFileLinks.Provider>
         {doc.next > 0 && (
           <div className="flex items-center gap-3 pt-2">
             <Button icon="arrowDown" onClick={() => void doc.more()} busy={doc.loadingMore}>

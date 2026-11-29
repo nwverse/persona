@@ -256,7 +256,7 @@ struct UnifiedSidebarColumn<Agents: View>: View {
                          openSpace: { show(.space($0)) },
                          openNewSpace: { show(.newSpace) },
                          openRecordingsPage: { show(.recordings) },
-                         openMessages: LarkHomePreference.shared.shows ? { show(.messages) } : nil,
+                         openMessages: MessagesPreference.shared.shows ? { show(.messages) } : nil,
                          openStarred: { show(.starred) },
                          part: part, shared: state.ui, shownPlace: state.shownPlace,
                          foldColumn: inDrawer ? nil : showList?.hide)

@@ -5,6 +5,7 @@ import { formatNumber, t } from "../../i18n";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ExtensionChart } from "../../views/extensions/ExtensionChart";
 import { Button, cx, toast } from "../../ui/atoms";
+import { useAdminExtensionAssistant } from "../extension-scope";
 import { AdminError, errorText, followExtensionLogs, getExtensionLogs, getExtensionMetrics } from "../api";
 import { AdminIcon } from "../icons";
 import { dateTime, logText, mergeLines, metricsCharts, msText, rateText, rateTone } from "../logic";
@@ -45,6 +46,7 @@ function Column({ label, className, children }: { label: string; className?: str
 
 /** "Activity" and "Logs", in an extension's details. */
 export function ExtensionRunning({ id }: { id: string }) {
+  const assistantId = useAdminExtensionAssistant();
   const [win, setWin] = useState<MetricsWindow>("24h");
   // Each answer is kept with the extension and window it is for, so a switch never shows the last one's figures as this one's.
   const [got, setGot] = useState<{ id: string; win: MetricsWindow; m: ExtensionMetrics } | null>(null);
@@ -61,7 +63,7 @@ export function ExtensionRunning({ id }: { id: string }) {
         else setFailed({ id, win, e });
       },
     );
-    const stop = visiblePoll(() => void request.run(() => getExtensionMetrics(id, win)), 30_000, {
+    const stop = visiblePoll(() => void request.run(() => getExtensionMetrics(id, win, assistantId)), 30_000, {
       visible: () => document.visibilityState !== "hidden",
       subscribe: (fn) => {
         document.addEventListener("visibilitychange", fn);
@@ -72,7 +74,7 @@ export function ExtensionRunning({ id }: { id: string }) {
       request.dispose();
       stop();
     };
-  }, [id, win]);
+  }, [assistantId, id, win]);
   if (absent === id) return null; // a hub from before #1857
   const m = got?.id === id && got.win === win ? got.m : null;
   const error = failed?.id === id && failed.win === win ? failed.e : null;
@@ -190,6 +192,7 @@ function Figure({ label, className, children }: { label: string; className?: str
 
 /** The extension's log: the kept lines, searched on the hub; following adds each new line as it comes. */
 function ExtensionLogs({ id }: { id: string }) {
+  const assistantId = useAdminExtensionAssistant();
   const [q, setQ] = useState("");
   const query = q.trim();
   // Each answer is kept with the extension and search it is for, so a new search never shows the last one's lines as its own.
@@ -203,7 +206,7 @@ function ExtensionLogs({ id }: { id: string }) {
   useEffect(() => {
     let live = true;
     const timer = setTimeout(() => {
-      getExtensionLogs(id, query).then(
+      getExtensionLogs(id, query, undefined, assistantId).then(
         (r) => live && (setGot({ id, q: query, lines: r.lines, next: r.next }), setFailed(null)),
         (e) => live && setFailed({ id, q: query, e }),
       );
@@ -212,7 +215,7 @@ function ExtensionLogs({ id }: { id: string }) {
       live = false;
       clearTimeout(timer);
     };
-  }, [id, query]);
+  }, [assistantId, id, query]);
   const answer = got?.id === id && got.q === query ? got : null;
   const lines = answer?.lines ?? null;
   const error = failed?.id === id && failed.q === query ? failed.e : null;
@@ -234,10 +237,11 @@ function ExtensionLogs({ id }: { id: string }) {
         setFollowing(false);
         toast(t("admin-pages-extensionrunning.follow_broke"), "error");
       },
+      assistantId,
     );
     // the answer's next only matters when following starts
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [following, id, query, answered]);
+  }, [assistantId, following, id, query, answered]);
 
   // Stay at the end while the reader is there.
   useEffect(() => {

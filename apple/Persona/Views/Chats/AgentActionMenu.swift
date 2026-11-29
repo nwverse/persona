@@ -374,7 +374,7 @@ struct AgentActionMenu: View, Equatable {
     static let moreTitle: LocalizedStringResource = "More"
 
     private func label(_ id: AgentActionItem.ID, _ symbol: String) -> some View {
-        Label { Text(id.menuTitle(in: facts)) } icon: { Image(systemName: symbol) }
+        Label { Text(id.menuTitle(in: facts)) } icon: { Theme.Icon.image(symbol) }
             .lineLimit(1)
     }
 

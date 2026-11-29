@@ -156,10 +156,15 @@ func (s *Service) taskCards(ctx context.Context, items []FeedItem, feedPlans map
 				card.State = "waiting"
 				card.Reason = i18n.T(s.lang(ctx), "assistant-tasks.admission_queued", i18n.Args{
 					"reason": task.queueReason()})
-				if task.Queue.Claimed || task.Queue.Key == requestGateKey || task.Queue.Key == workspaceQueueKey || task.Queue.Key == pendingPlacementQueueKey || task.Queue.Key == blockerWaitQueueKey {
+				if task.Queue.Claimed || task.Queue.Key == requestGateKey || task.Queue.Key == workspaceQueueKey || task.Queue.Key == blockerWaitQueueKey {
 					card.Reason = task.queueReason()
 				}
-				card.UpdatedAt = task.Queue.NextAt
+				if reason := s.placementWaitReason(ctx, &task); reason != "" {
+					card.Reason = reason
+				}
+				if task.Queue.Key != pendingPlacementQueueKey {
+					card.UpdatedAt = task.Queue.NextAt
+				}
 			}
 			cards[card.ID] = card
 		}

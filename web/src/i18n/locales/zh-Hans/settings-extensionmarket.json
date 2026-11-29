@@ -25,6 +25,7 @@
   "updating": "正在更新结果…",
   "reading": "正在加载…",
   "uninstall": "卸载",
+  "open_settings": "前往设置",
   "upgrade_to": "升级到 {version}",
   "install": "安装",
   "can_title": "此扩展可以",

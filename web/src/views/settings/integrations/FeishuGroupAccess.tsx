@@ -4,16 +4,18 @@ import { useCallback, useEffect, useState } from "react";
 import { t } from "../../../i18n";
 import { errorText } from "../../../lib/api";
 import type { FeishuBotStatus } from "../../../lib/feishu-bot";
+import type { ScopedAssistantClient } from "../../../lib/scoped-assistant-api";
 import {
   allowRequest, blockRequest, groupAccess, GroupAccess, GroupAccessMode, GroupAccessPolicy, GroupRequest, hasMember, hourlyChoices, isGroupAccessConflict,
   modeDetail, updateGroupAccess, usableTools, withMember, withMode, withoutMember, withTool,
 } from "../../../lib/feishu-group-access";
 import { Button, IconButton, Menu, useMenu } from "../../../ui/atoms";
 import { Group, Row, settingsInputClass, Switch } from "../SettingsParts";
+import { DisclosureRow } from "./primitives";
 
 type Save = (change: (p: GroupAccessPolicy) => GroupAccessPolicy) => Promise<boolean>;
 
-export function FeishuGroupAccess({ status, saving }: { status: FeishuBotStatus; saving: boolean }) {
+export function FeishuGroupAccess({ status, saving, client }: { status: FeishuBotStatus; saving: boolean; client?: ScopedAssistantClient }) {
   const [access, setAccess] = useState<GroupAccess | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -26,7 +28,7 @@ export function FeishuGroupAccess({ status, saving }: { status: FeishuBotStatus;
       return;
     }
     let live = true;
-    groupAccess().then(
+    groupAccess(client).then(
       (next) => {
         if (live) setAccess(next);
       },
@@ -37,22 +39,22 @@ export function FeishuGroupAccess({ status, saving }: { status: FeishuBotStatus;
     return () => {
       live = false;
     };
-  }, [paired, pairedAt]);
+  }, [client, paired, pairedAt]);
 
   const reload = useCallback(async () => {
     try {
-      setAccess(await groupAccess());
+      setAccess(await groupAccess(client));
     } catch (e) {
       setError(t("settings-feishubot.group_access_load_failed", { error: errorText(e) }));
     }
-  }, []);
+  }, [client]);
 
   // Every change is read-modify-write of the whole policy at the revision on screen; a stale revision reloads once.
   const save: Save = async (change) => {
     if (!access || busy) return false;
     setBusy(true);
     try {
-      const next = await updateGroupAccess(access.revision, usableTools(change(access.policy), access.available_tools));
+      const next = await updateGroupAccess(access.revision, usableTools(change(access.policy), access.available_tools), client);
       setAccess(next);
       setError("");
       return true;
@@ -75,6 +77,7 @@ export function FeishuGroupAccess({ status, saving }: { status: FeishuBotStatus;
   const peopleOn = policy.mode === "allowlist";
   const off = saving || busy;
   const topicSuggestions = (status.topic_chats ?? []).filter((g) => !hasMember(policy.allowed_chats, g.chat_id));
+  const blockedCount = policy.blocked_users.length + policy.blocked_chats.length;
 
   return (
     <>
@@ -93,19 +96,50 @@ export function FeishuGroupAccess({ status, saving }: { status: FeishuBotStatus;
           </select>
         </Row>
         {groupsOn && <p className="px-4 py-2.5 text-label leading-snug text-ink-2">{t("settings-feishubot.group_access_guest_caution")}</p>}
-        <Row label={t("settings-feishubot.group_access_per_hour")} hint={t("settings-feishubot.group_access_per_hour_hint")} wrapHint stackOnNarrow>
-          <select
-            aria-label={t("settings-feishubot.group_access_per_hour")}
-            className={`${settingsInputClass} w-auto`}
-            disabled={off}
-            value={policy.per_chat_hourly}
-            onChange={(e) => void save((p) => ({ ...p, per_chat_hourly: Number(e.target.value) }))}
-          >
-            {hourlyChoices(policy.per_chat_hourly).map((n) => (
-              <option key={n} value={n}>{n}</option>
-            ))}
-          </select>
-        </Row>
+        {groupsOn && (
+          <Row label={t("settings-feishubot.group_access_per_hour")} hint={t("settings-feishubot.group_access_per_hour_hint")} wrapHint stackOnNarrow>
+            <select
+              aria-label={t("settings-feishubot.group_access_per_hour")}
+              className={`${settingsInputClass} w-auto`}
+              disabled={off}
+              value={policy.per_chat_hourly}
+              onChange={(e) => void save((p) => ({ ...p, per_chat_hourly: Number(e.target.value) }))}
+            >
+              {hourlyChoices(policy.per_chat_hourly).map((n) => (
+                <option key={n} value={n}>{n}</option>
+              ))}
+            </select>
+          </Row>
+        )}
+        <DisclosureRow
+          icon="bellOff"
+          anchor="group-access-blocked"
+          title={t("settings-feishubot.group_access_blocked")}
+          summary={t("settings-integrations.feishu_blocked_summary", { count: blockedCount })}
+          lazy
+        >
+          <div className="divide-y divide-line">
+            <MemberRows
+              kind="user"
+              label={t("settings-feishubot.group_access_blocked_people")}
+              rows={policy.blocked_users.map((u) => ({ id: u.open_id, name: u.name }))}
+              off={off}
+              full={policy.blocked_users.length >= limits.list_max}
+              onAdd={(id, name) => save((p) => ({ ...p, blocked_users: withMember(p.blocked_users, name ? { open_id: id, name } : { open_id: id }) }))}
+              onRemove={(id) => save((p) => ({ ...p, blocked_users: withoutMember(p.blocked_users, id) }))}
+            />
+            <MemberRows
+              kind="chat"
+              label={t("settings-feishubot.group_access_blocked_groups")}
+              rows={policy.blocked_chats.map((c) => ({ id: c.chat_id, name: c.name }))}
+              off={off}
+              full={policy.blocked_chats.length >= limits.list_max}
+              onAdd={(id, name) => save((p) => ({ ...p, blocked_chats: withMember(p.blocked_chats, name ? { chat_id: id, name } : { chat_id: id }) }))}
+              onRemove={(id) => save((p) => ({ ...p, blocked_chats: withoutMember(p.blocked_chats, id) }))}
+            />
+            <p className="px-4 py-2 text-submeta leading-relaxed text-ink-3">{t("settings-feishubot.group_access_blocked_footer")}</p>
+          </div>
+        </DisclosureRow>
       </Group>
 
       {groupsOn && (
@@ -142,27 +176,6 @@ export function FeishuGroupAccess({ status, saving }: { status: FeishuBotStatus;
           ))}
         </Group>
       )}
-
-      <Group title={t("settings-feishubot.group_access_blocked")} footer={t("settings-feishubot.group_access_blocked_footer")}>
-        <MemberRows
-          kind="user"
-          label={t("settings-feishubot.group_access_blocked_people")}
-          rows={policy.blocked_users.map((u) => ({ id: u.open_id, name: u.name }))}
-          off={off}
-          full={policy.blocked_users.length >= limits.list_max}
-          onAdd={(id, name) => save((p) => ({ ...p, blocked_users: withMember(p.blocked_users, name ? { open_id: id, name } : { open_id: id }) }))}
-          onRemove={(id) => save((p) => ({ ...p, blocked_users: withoutMember(p.blocked_users, id) }))}
-        />
-        <MemberRows
-          kind="chat"
-          label={t("settings-feishubot.group_access_blocked_groups")}
-          rows={policy.blocked_chats.map((c) => ({ id: c.chat_id, name: c.name }))}
-          off={off}
-          full={policy.blocked_chats.length >= limits.list_max}
-          onAdd={(id, name) => save((p) => ({ ...p, blocked_chats: withMember(p.blocked_chats, name ? { chat_id: id, name } : { chat_id: id }) }))}
-          onRemove={(id) => save((p) => ({ ...p, blocked_chats: withoutMember(p.blocked_chats, id) }))}
-        />
-      </Group>
 
       {groupsOn && (
         <Group title={t("settings-feishubot.group_access_tools")} footer={t("settings-feishubot.group_access_tools_footer")}>

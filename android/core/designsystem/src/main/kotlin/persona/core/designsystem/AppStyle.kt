@@ -79,6 +79,22 @@ class AppStyleStore(context: Context) {
         currentLarkHomeMessages.value = enabled
     }
 
+    /** Settings › Appearance: auto-open the "Needs you" tray on entering Main chat (#17100); off by default. */
+    private val currentNeedsYouAutoOpen = MutableStateFlow(readNeedsYouAutoOpen())
+    val needsYouAutoOpen: StateFlow<Boolean> = currentNeedsYouAutoOpen.asStateFlow()
+    fun setNeedsYouAutoOpen(enabled: Boolean) {
+        preferences.edit().apply {
+            if (enabled) putBoolean(KEY_NEEDS_YOU_AUTO_OPEN, true) else remove(KEY_NEEDS_YOU_AUTO_OPEN)
+        }.apply()
+        currentNeedsYouAutoOpen.value = enabled
+    }
+
+    private fun readNeedsYouAutoOpen(): Boolean = try {
+        preferences.getBoolean(KEY_NEEDS_YOU_AUTO_OPEN, false)
+    } catch (_: ClassCastException) {
+        false
+    }
+
     private val currentSidebar = MutableStateFlow(SidebarLayout.fromKey(preferences.getString(KEY_SIDEBAR, null)))
     val sidebar: StateFlow<SidebarLayout> = currentSidebar.asStateFlow()
 
@@ -177,6 +193,7 @@ class AppStyleStore(context: Context) {
         const val KEY_DENSITY = "layout-density"
         const val KEY_NATIVE_INBOX_CHATS = "native-inbox-chats"
         const val KEY_LARK_HOME_MESSAGES = "integrations.lark.enabled"
+        const val KEY_NEEDS_YOU_AUTO_OPEN = "needs_you_auto_open"
     }
 }
 
