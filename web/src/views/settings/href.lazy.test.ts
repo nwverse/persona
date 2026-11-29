@@ -12,8 +12,8 @@ const read = (file: string) => readFileSync(new URL(file, import.meta.url), "utf
 describe("settingsHref", () => {
   it("keeps nav.ts and its category words off the first screen", () => {
     expect(read("../assistant/Persona.tsx")).not.toMatch(/from\s+["']\.\.\/settings\/nav["']/);
-    // The shared URL module has no runtime dependency on nav.ts.
-    expect(read("../../lib/settings-href.ts")).not.toMatch(/^import\s+(?!type\b)[^;]*from\s+["']\.\/nav["']/m);
+    // The shared URL module imports nothing, including the panel's nav.ts.
+    expect(read("../../lib/settings-href.ts")).not.toMatch(/^import\s/m);
     expect(startup.filter((key) => key === "settings-nav.hint_" || key.startsWith("settings-nav.tab_"))).toEqual([]);
   });
 

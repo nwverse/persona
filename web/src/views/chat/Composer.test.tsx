@@ -650,7 +650,7 @@ describe("Composer image limits", () => {
     for (let i = 0; i < 5; i++) putImage("a");
     await act(async () => {}); // the word comes once the tick's pictures are in
     expect(trayImages()).toBe(4);
-    expect(toast).toHaveBeenCalledWith(t("chat-composeroverlays.too_many_images", { max: 4 }), "error");
+    await until(() => expect(toast).toHaveBeenCalledWith(t("chat-composeroverlays.too_many_images", { max: 4 }), "error"));
   });
 
   it("sends a picture past the hub's count to the session's computer as a file", async () => {

@@ -1814,6 +1814,7 @@ describe("integration detail parity", () => {
     currentExt = { ...currentExt, id: "plain", contributes: { connectors: ["plain"] }, form: undefined };
     await act(async () => root.render(<IntegrationDetail target={{ kind, id: "plain", manager: "assistant" }} />));
     if (kind === "extension") expect(section("connection")).not.toBeNull();
+    expect(host.querySelector("[data-integration-hero]")).not.toBeNull();
     expect(section("inbox")).toBeNull();
   });
 
@@ -2296,6 +2297,7 @@ describe("extension auth-to-connector sync and host-auth contract (#17803)", () 
     ));
     await flush();
     expect(section("connection")!.textContent).toContain(t("settings-hubconnector.hub_side_note"));
+    expect(host.querySelector("[data-integration-hero]")?.textContent).toContain("manager.json");
   });
 });
 

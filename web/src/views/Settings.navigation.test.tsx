@@ -219,6 +219,7 @@ describe("remembering the last Settings page", () => {
     await leave();
     await enter();
     expect(currentHref()).toBe("/settings?tab=models");
+    expect(host.querySelector("[data-models-page]")?.getAttribute("data-models-page")).toBe("connections");
     expect(host.querySelector('[data-page="model-config"][data-open]')).toBeNull();
     expect(location.hash).toBe("");
   });
