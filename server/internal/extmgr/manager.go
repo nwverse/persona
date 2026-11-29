@@ -148,17 +148,22 @@ type Manager struct {
 
 	ctx context.Context
 
-	mail               Mail
-	connectors         *connector.Registry
-	larkCLIRefreshMu   sync.Mutex
-	larkCLIRecovery    larkCLIRecovery
-	imessageSettingsMu imessageContextLock
-	imessageArchive    imessageArchiveFence
-	imessageAIPending  atomic.Bool
-	subs               *subscriptions.Service // source subscriptions (subscriptions.go); nil until Run
+	// cloud is the cloud hosts' bindings lock and start-and-reconnects (extension_cloud.go).
+	cloud cloudState
+
+	mail                     Mail
+	connectors               *connector.Registry
+	connectorChanges         sync.Map // connector ID -> *connectorChange
+	connectorSettingsPending atomic.Bool
+	larkCLIRefreshMu         sync.Mutex
+	larkCLIRecovery          larkCLIRecovery
+	imessageSettingsMu       imessageContextLock
+	imessageArchive          imessageArchiveFence
+	imessageAIPending        atomic.Bool
+	subs                     *subscriptions.Service // source subscriptions (subscriptions.go); nil until Run
 	// subsLive is subs once it runs, for the connectors' events, which start before it (connectorChanged).
 	subsLive      atomic.Pointer[subscriptions.Service]
-	connectorsOff map[string]bool
+	connectorsOff sync.Map // connector ID -> true for connectors that default to off
 	migrated      sync.Map
 	media         mediaCache
 	avatars       *remoteimage.Fetcher // the avatars route's (avatars.go)
@@ -353,7 +358,12 @@ func (h *Manager) broadcast(message any) {
 // (proto.Resolution.Outcome): a refusal is the user's own decline only when it is proto.OutcomeDeclined; otherwise
 // nobody answered it (notApproved).
 func (h *Manager) approveOutcome(ctx context.Context, by asker, tool, summary string, input json.RawMessage) (bool, string) {
-	r, _ := h.approveCard(ctx, by, tool, summary, input)
+	return h.approveOutcomeWithClass(ctx, by, tool, summary, input, "")
+}
+
+// approveOutcomeWithClass is approveOutcome stamped with a trusted owner decision class.
+func (h *Manager) approveOutcomeWithClass(ctx context.Context, by asker, tool, summary string, input json.RawMessage, class proto.DecisionClass) (bool, string) {
+	r, _ := h.approveCardWithClass(ctx, by, tool, summary, input, class)
 	return r.Allow != nil && *r.Allow, r.Outcome()
 }
 
@@ -381,9 +391,15 @@ func refusalWord(outcome string) string {
 // approveCard is approveOutcome for a caller that keeps a record of the answer: it gives the answer itself and the id of the
 // card that asked.
 func (h *Manager) approveCard(ctx context.Context, by asker, tool, summary string, input json.RawMessage) (proto.Resolution, string) {
+	return h.approveCardWithClass(ctx, by, tool, summary, input, "")
+}
+
+// approveCardWithClass is approveCard stamped with a trusted owner decision class.
+func (h *Manager) approveCardWithClass(ctx context.Context, by asker, tool, summary string, input json.RawMessage, class proto.DecisionClass) (proto.Resolution, string) {
 	ix := proto.Interaction{
 		ID: "ix_" + randomHex(6), MachineID: by.machine, SessionID: by.session, Kind: proto.IxPermission, ToolName: tool, Summary: summary,
-		ToolInput: input, SessionTitle: "Persona", Cwd: h.askerCwd(by), CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().Add(15 * time.Minute).UTC(),
+		ToolInput: input, SessionTitle: "Persona", Cwd: h.askerCwd(by), DecisionClass: class, OutwardWrite: class == proto.DecisionOutward,
+		CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().Add(15 * time.Minute).UTC(),
 	}
 	r, _ := h.waitInteraction(ctx, ix)
 	return r, ix.ID

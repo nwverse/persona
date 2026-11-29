@@ -30,6 +30,11 @@ import persona.core.domain.tasks.waitsForOwner
 import persona.core.domain.tasks.checksAsOpen
 import persona.core.domain.tasks.seenCanFile
 import persona.core.domain.tasks.supersededFailedStarts
+import persona.core.domain.tasks.indexPendingCards
+import persona.core.domain.tasks.isSupervisorHandling
+import persona.core.domain.tasks.ownerPendingCards
+import persona.core.domain.tasks.todoAgentState
+import persona.core.domain.tasks.triageStatus
 import persona.core.domain.tasks.triageTodos
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Text
@@ -89,7 +94,14 @@ data class TodoMostUrgent(
     val isFailed: Boolean,
 )
 
-fun mostUrgentAgent(todo: Todo, sessionLookup: (SessionKey) -> Session?): TodoMostUrgent? {
+fun mostUrgentAgent(todo: Todo, sessionLookup: (SessionKey) -> Session?): TodoMostUrgent? =
+    mostUrgentAgent(todo, emptyMap(), sessionLookup)
+
+fun mostUrgentAgent(
+    todo: Todo,
+    pendingCards: Map<SessionKey, List<Interaction>>,
+    sessionLookup: (SessionKey) -> Session?,
+): TodoMostUrgent? {
     val active = todo.currentAgents
     if (active.isEmpty()) return null
 
@@ -107,7 +119,7 @@ fun mostUrgentAgent(todo: Todo, sessionLookup: (SessionKey) -> Session?): TodoMo
     for (a in active) {
         val isFailed = !a.startError.isNullOrBlank()
         val s = sessionLookup(a.key)
-        val st = if (isFailed) AgentState.Offline else (s?.agentState ?: AgentState.Offline)
+        val st = if (isFailed) AgentState.Offline else todoAgentState(a.key, s, pendingCards)
         val sc = score(st, isFailed)
         if (sc > bestScore || best == null) {
             bestScore = sc
@@ -154,7 +166,7 @@ fun TodosScreen(
     /** Computer display names for the task's lead-Agent metadata (#10904). */
     machines: List<Machine> = emptyList(),
 ) {
-    val cards = remember(pending) { pending.firstBySession() }
+    val (pendingCards, cards) = remember(pending) { indexPendingCards(pending) to pending.ownerPendingCards().firstBySession() }
     var query by rememberSaveable { mutableStateOf("") }
     var creating by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(newTodoRequests) {
@@ -229,12 +241,12 @@ fun TodosScreen(
     // Whether a failed start was superseded by finished work (#3713) is decided on every to-do: a search or a filter that
     // leaves the finished one out must not put it back in Needs you.
     val superseded = remember(todos) { supersededFailedStarts(todos) }
-    val triaged = remember(filtered, sessionMap, restored, nowMs, superseded) {
-        triageTodos(filtered, sessionLookup, nowMs, restored, known = superseded)
+    val triaged = remember(filtered, sessionMap, restored, nowMs, superseded, pendingCards) {
+        triageTodos(filtered, sessionLookup, nowMs, restored, known = superseded, pendingCards = pendingCards)
     }
     // With a filter, Needs you is filtered too: the line over the list says how many it leaves out.
-    val hidden = remember(searched, filtered, sessionMap, restored, nowMs, listFilter, superseded) {
-        if (listFilter == TodoListFilter.All) 0 else hiddenWaiting(searched, filtered, sessionLookup, nowMs, restored, superseded = superseded)
+    val hidden = remember(searched, filtered, sessionMap, restored, nowMs, listFilter, superseded, pendingCards) {
+        if (listFilter == TodoListFilter.All) 0 else hiddenWaiting(searched, filtered, sessionLookup, nowMs, restored, superseded = superseded, pendingCards = pendingCards)
     }
     // Which sections the user folded or unfolded: Shelved and Done start folded, the rest open (#5707).
     var toggled by rememberSaveable { mutableStateOf(emptyList<String>()) }
@@ -303,13 +315,15 @@ fun TodosScreen(
             }
         }
     }
-    val delete: (Todo) -> Unit = { todo ->
-        scope.launch {
-            try {
-                tasks?.deleteTodo(todo.id)
-            } catch (e: Exception) {
-                onError(res.getString(R.string.agents_todo_delete_failed, e.message.orEmpty()))
-            }
+    // A row swiped Done or Reopen (#18014): never a permanent delete (that is the detail's Delete…, which confirms). The
+    // row moves at once with an Undo toast; Undo waits for the write, then puts the to-do back as it was.
+    val swipeDone: (Todo, Boolean) -> Unit = swipe@{ todo, done ->
+        val store = tasks ?: return@swipe
+        store.setTodoDoneWithUndo(todo, done, onError = { e, to ->
+            if (feedback?.failure(e) != true) onError(res.getString(if (to) R.string.agents_todo_done_failed else R.string.agents_todo_reopen_failed, e.message.orEmpty()))
+        }) { undo ->
+            feedback?.notice(res.getString(if (done) R.string.agents_todo_swiped_done else R.string.agents_todo_swiped_reopened),
+                FeedbackAction(res.getString(R.string.agents_todo_done_undo), undo))
         }
     }
 
@@ -506,10 +520,11 @@ fun TodosScreen(
                                 sessionLookup = sessionLookup,
                                 machines = machineMap,
                                 cards = cards,
+                                pendingCards = pendingCards,
                                 now = now,
                                 onOpen = { onOpenTodo(todo.id) },
                                 onDone = setDone,
-                                onDelete = delete,
+                                onSwipeDone = swipeDone,
                                 onRestore = { restored = restores.restore(todo.id, System.currentTimeMillis()) },
                                 onSeen = if (seenOn && triage.section == TriageSection.JustDone && todo.seenCanFile) ({
                                     gotIt(todo, triage.last)
@@ -554,10 +569,11 @@ fun TodosScreen(
                                 sessionLookup = sessionLookup,
                                 machines = machineMap,
                                 cards = cards,
+                                pendingCards = pendingCards,
                                 now = now,
                                 onOpen = { onOpenTodo(group.lead.id) },
                                 onDone = setDone,
-                                onDelete = delete,
+                                onSwipeDone = swipeDone,
                                 onRestore = { restored = restores.restore(group.lead.id, System.currentTimeMillis()) },
                                 onSeen = if (seenOn && section == TriageSection.JustDone && group.lead.seenCanFile) ({
                                     gotIt(group.lead, group.triage.getValue(group.lead.id).last)
@@ -655,20 +671,25 @@ private fun TodoTriageRow(
     sessionLookup: (SessionKey) -> Session?,
     machines: Map<String, Machine>,
     cards: Map<SessionKey, Interaction>,
+    pendingCards: Map<SessionKey, List<Interaction>> = emptyMap(),
     now: Instant,
     onOpen: () -> Unit,
     onDone: (Todo, Boolean) -> Unit,
-    onDelete: (Todo) -> Unit,
+    /** The swipe's Done / Reopen, which says so with Undo; the tick is [onDone]. */
+    onSwipeDone: (Todo, Boolean) -> Unit,
     onRestore: () -> Unit,
     onSeen: (() -> Unit)?,
 ) {
     val res = agentResources()
     // a failed start waiting on the owner reads open, says why in red, and its checkbox closes it (#3713)
     val finished = !todo.checksAsOpen(triage)
-    val state = todo.shownState(sessionLookup)
-    val restStatus = todo.restStatus(sessionLookup, now.toEpochMilli())
-    val accepted = triage.rule == TriageRule.Accepted || todo.acceptedAtRest(sessionLookup)
-    val urgent = mostUrgentAgent(todo, sessionLookup)
+    val nowMs = now.toEpochMilli()
+    val state = todo.shownState(sessionLookup, nowMs, pendingCards)
+    val triageSt = todo.triageStatus(sessionLookup, nowMs, pendingCards)
+    val supervisorHandling = todo.isSupervisorHandling(triageSt, pendingCards)
+    val restStatus = todo.restStatus(sessionLookup, nowMs, pendingCards)
+    val accepted = triage.rule == TriageRule.Accepted || todo.acceptedAtRest(sessionLookup, nowMs, pendingCards)
+    val urgent = mostUrgentAgent(todo, pendingCards, sessionLookup)
     val lead = remember(todo, sessionLookup) { taskLeadAgent(todo, sessionLookup) }
     val leadEffort = SessionModes.effortLabel(lead?.effort, res)?.takeIf(String::isNotEmpty)
     val agentMetadata = remember(lead, machines, leadEffort) {
@@ -681,12 +702,12 @@ private fun TodoTriageRow(
         }
     }
     val lastMoved = if (triage.last > 0) Instant.ofEpochMilli(triage.last) else todo.updated ?: todo.created
+    // Only a reversible swipe (#18014): deleting is the detail's Delete…, behind its confirmation.
     JSwipeActions(
-        start = if (finished) SwipeAction(stringResource(R.string.agents_todo_reopen), PhIcons.ArrowUUpLeft, Status.Working, { onDone(todo, false) })
-        else SwipeAction(stringResource(R.string.agents_todo_done_action), PhIcons.Check, Status.Working, { onDone(todo, true) }),
-        end = SwipeAction(stringResource(R.string.agents_todo_delete_action), PhIcons.Trash, Status.NeedsYou, { onDelete(todo) }, destructive = true),
+        start = if (finished) SwipeAction(stringResource(R.string.agents_todo_reopen), PhIcons.ArrowUUpLeft, Status.Working, { onSwipeDone(todo, false) })
+        else SwipeAction(stringResource(R.string.agents_todo_done_action), PhIcons.Check, Status.Working, { onSwipeDone(todo, true) }),
     ) {
-        JCard(modifier = Modifier.fillMaxWidth(), onClick = onOpen) {
+        JCard(modifier = Modifier.fillMaxWidth().swipeActionSemantics(), onClick = onOpen) {
             Column(Modifier.padding(Tokens.Space.m), verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
                     // TalkBack reads the tick as a "Done" checkbox whose checked state says whether it is done, and the
@@ -724,12 +745,13 @@ private fun TodoTriageRow(
                         accepted && state != TodoState.Working && state != TodoState.NeedsYou ->
                             JTag(stringResource(R.string.agents_todo_state_accepted), Tone.Positive)
                         todo.waitsForOwner() -> JTag(stringResource(R.string.agents_todos_section_waiting), status = Status.NeedsYou)
-                        todo.deliveredAwaitingReview(sessionLookup) -> JTag(stringResource(R.string.agents_todos_section_awaiting_review), status = Status.Unread)
+                        todo.deliveredAwaitingReview(sessionLookup, nowMs, pendingCards) -> JTag(stringResource(R.string.agents_todos_section_awaiting_review), status = Status.Unread)
                         todo.isCancelled -> JTag(stringResource(R.string.agents_todo_cancelled))
                         finished && todo.doneBy == "auto" -> JTag(stringResource(R.string.agents_todo_auto_done))
                         finished -> {}
                         // the hub closed it, yet it waits on the owner: not Done (#3713)
                         !todo.startError.isNullOrEmpty() -> JTag(stringResource(R.string.agents_todo_state_didnt_start), Tone.Danger)
+                        supervisorHandling -> JTag(stringResource(R.string.agents_todo_state_supervisor_handling))
                         restStatus != null -> TodoRestStatusTag(restStatus)
                         else -> JTag(state.label)
                     }

@@ -146,7 +146,7 @@ export struct PhoneMessageLift {
   }
   build() {
     Stack({alignContent:Alignment.TopStart}) {
-      Rect().width('100%').height('100%').fill(this.environment.dark ? '#4D000000' : '#14000000')
+      Rect().width('100%').height('100%').fill(Colors.liftScrim)
         .opacity(this.entered ? 1 : 0).animation(Motion.reveal(this.environment.reduceMotion))
         .accessibilityText(tr('close')).accessibilityRole(AccessibilityRoleType.BUTTON).id('chat.lift.close')
         .onClick(() => { if (this.selecting) this.dismissSelection(); else this.onClose(); })
@@ -158,7 +158,7 @@ export struct PhoneMessageLift {
         }.width('100%').padding({left:8,right:8,top:12,bottom:12})
       }.width(this.frame.width).height(this.placement.height).align(Alignment.TopStart)
         .backgroundColor(this.own ? Colors.control : Colors.surface).borderRadius(16).clip(true)
-        .border({width:0.5,color:Colors.divider,radius:16}).shadow({radius:12,color:'#26000000',offsetY:4})
+        .border({width:0.5,color:Colors.divider,radius:16}).shadow({radius:12,color:Colors.liftShadow,offsetY:4})
         .scale({x:this.entered ? 1 : 0.96,y:this.entered ? 1 : 0.96}).opacity(this.entered ? 1 : 0.85)
         .animation(Motion.release(this.environment.reduceMotion))
         .position({x:this.frame.left,y:this.placement.top-this.windowTop}).id('chat.lift.message')
@@ -196,7 +196,7 @@ export struct PhoneMessageLift {
             .accessibilityText(tr('chat_lift_multiple')).id('chat.selectMessages').onClick(this.onSelectMessages)
         }
         }.width(this.barWidth).height(this.barHeight)
-          .backgroundColor(Colors.surface).borderRadius(12).shadow({radius:10,color:'#26000000',offsetY:3})
+          .backgroundColor(Colors.surface).borderRadius(12).shadow({radius:10,color:Colors.liftShadow,offsetY:3})
           .opacity(this.entered ? 1 : 0).scale({x:this.entered ? 1 : 0.94,y:this.entered ? 1 : 0.94})
           .animation(Motion.state(this.environment.reduceMotion))
           .position({x:Math.max(8,Math.min(this.own ? this.frame.left+this.frame.width-this.barWidth : this.frame.left,this.windowWidth-this.barWidth-8)),

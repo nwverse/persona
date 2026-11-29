@@ -9,7 +9,7 @@
 import { defaultKnown, defaultManager, fromDefaultManager, messageManager, onDefaultManager, otherManager } from "./manager-choice";
 import { feedCacheScope, scopedKey } from "./feed-cache";
 import { useEffect, useMemo, useSyncExternalStore } from "react";
-import { applyBadge, inboxItemPlace, placesOf, uiPlaces, type BadgeEvent, type SlotName, type UIPlace } from "./extension-ui";
+import { applyBadge, inboxItemPlace, placesOf, uiPlaces, type BadgeEvent, type SlotName, type UIPlace } from "./extension-ui-slots";
 import { isResumed } from "./reconnect";
 import { getState, onHubEvent, useStore } from "./store";
 import { extIdOf, hubHasExt, newRoutes } from "./extension-api";
@@ -39,7 +39,13 @@ function keptPlaces(): UIPlace[] {
     const v = JSON.parse(localStorage.getItem(scopedKey(placesScope, KEPT) ?? "") ?? "null");
     const list = v.places
       .filter((u: UIPlace) => [u.extension, u.id, u.title, u.placement].every((x) => typeof x === "string"))
-      .map((u: UIPlace) => (u.icon_url === undefined || typeof u.icon_url === "string" ? u : { ...u, icon_url: undefined }));
+      .map((raw: UIPlace & { icon_url?: unknown }) => {
+        const out: UIPlace & { icon_url?: unknown } = { ...raw };
+        // Strip legacy full-color icon_url from older snapshots so nav chrome stays monochrome (#18267).
+        delete out.icon_url;
+        if (typeof out.nav_icon_url !== "string") delete out.nav_icon_url;
+        return out;
+      });
     kept = String(v.manager);
     return list;
   } catch {

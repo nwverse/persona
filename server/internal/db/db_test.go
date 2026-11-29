@@ -781,6 +781,39 @@ func TestPhoneToolsRevokedCredentialKeepsPreviousTools(t *testing.T) {
 	}
 }
 
+// A reinstall keeps the credential but starts a new push id: the new registration replaces the old id's rows, and
+// leaves other credentials' and credential-less rows alone.
+func TestPhoneToolsNewDeviceIDReplacesTheSameCredentialsOlderRegistration(t *testing.T) {
+	d, ctx := open(t), context.Background()
+	for _, id := range []string{"credential-phone", "credential-pad"} {
+		if err := d.CreateDeviceToken(ctx, DeviceToken{ID: id, Name: "Device", Kind: "phone", Role: "full"}, "hash-"+id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	health := []proto.Tool{{Name: "phone_device_info"}, {Name: "phone_health_summary"}}
+	for _, r := range []PhoneToolRegistration{
+		{DeviceID: "old-push-id", Platform: "ios", CredentialID: "credential-phone", Tools: health},
+		{DeviceID: "pad-push-id", Platform: "ios", CredentialID: "credential-pad", Tools: health},
+		{DeviceID: "legacy", Tools: health},
+		{DeviceID: "new-push-id", Platform: "ios", CredentialID: "credential-phone", Tools: []proto.Tool{{Name: "phone_device_info"}}},
+	} {
+		if err := d.ReplacePhoneTools(ctx, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := d.PhoneTools(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	devices := map[string]int{}
+	for _, r := range got {
+		devices[r.DeviceID] = len(r.Tools)
+	}
+	if want := map[string]int{"new-push-id": 1, "pad-push-id": 2, "legacy": 2}; fmt.Sprint(devices) != fmt.Sprint(want) {
+		t.Fatalf("registrations = %v, want %v", devices, want)
+	}
+}
+
 func jsonEqual(t *testing.T, a, b string) bool {
 	t.Helper()
 	var x, y any
@@ -821,6 +854,36 @@ func TestNodeSessions(t *testing.T) {
 	_ = d.PutNodeSession(ctx, "server", "s1", NodeSession{Launcher: "cc_ds", Cwd: "/x", StartedAt: start, Tasks: []string{"tail log", "sleep"}})
 	if got, _ = d.NodeSessions(ctx, "server"); len(got["s1"].Tasks) != 2 || got["s1"].Tasks[0] != "tail log" {
 		t.Fatalf("tasks = %v", got["s1"].Tasks)
+	}
+}
+
+func TestNodeSessionLaunchProvenance(t *testing.T) {
+	d, ctx := open(t), t.Context()
+	const machine = "server"
+	old := time.Now().Add(-61 * 24 * time.Hour)
+	resumed := NodeSession{Launcher: "claude", ExternalResume: true}
+	put := func(machine, id string, s NodeSession) {
+		t.Helper()
+		if err := d.PutNodeSession(ctx, machine, id, s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put(machine, "external", resumed)
+	resumed.ExternalResume = false // a later writer that omits the origin
+	put(machine, "external", resumed)
+	got, err := d.NodeSessions(ctx, machine)
+	if err != nil || !got["external"].ExternalResume {
+		t.Fatalf("reloaded external resume = %+v, %v", got["external"], err)
+	}
+	put(machine, "external", NodeSession{Launcher: "claude", StartedAt: old})
+	put(machine, "runtime", NodeSession{Launcher: "claude", StartedAt: old, LaunchTranscript: "transcript"})
+	put(machine, "runtime", NodeSession{Launcher: "claude", StartedAt: old})
+	put(machine, "creation", NodeSession{Launcher: "claude", StartedAt: old, CreationID: "creation"})
+	put("another-machine", "other", NodeSession{Launcher: "claude", StartedAt: old})
+	ids, err := d.OlderPersonaStarts(ctx, machine)
+	slices.Sort(ids)
+	if err != nil || !slices.Equal(ids, []string{"runtime", "transcript"}) {
+		t.Fatalf("older starts = %v, %v", ids, err)
 	}
 }
 

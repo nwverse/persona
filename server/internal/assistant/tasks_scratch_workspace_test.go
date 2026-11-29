@@ -331,8 +331,8 @@ func TestTaskWorkspaceScratchAutoPlacementAndOldNodeFiltering(t *testing.T) {
 	})
 
 	// When NO node supports scratch, manual assign to an old node returns 422 scratch_unsupported,
-	// while fallback records concrete scratch_unsupported diagnostics (and explicit missing cwd still returns 422 directory_missing).
-	t.Run("all_old_nodes_refused_and_directory_missing_preserved", func(t *testing.T) {
+	// while fallback records concrete scratch_unsupported diagnostics. A directory is only missing when the node confirms it.
+	t.Run("all_old_nodes_refused_and_directory_diagnostics_preserved", func(t *testing.T) {
 		env := newPlacementTestEnv(t)
 		// All devices have ScratchWorkspace == false.
 		ctx := context.Background()
@@ -364,7 +364,7 @@ func TestTaskWorkspaceScratchAutoPlacementAndOldNodeFiltering(t *testing.T) {
 			t.Fatalf("expected scratch_unsupported candidate hit, got %+v", pt.Placement.Candidates)
 		}
 
-		// Existing non-scratch missing directory still returns 422 directory_missing.
+		// An empty reply from an older node cannot confirm that the directory is missing.
 		env.f.nodes = map[string]nodeAnswer{
 			"fs.stat": func(string, json.RawMessage) (any, error) {
 				return map[string]any{"stats": []any{}}, nil
@@ -380,10 +380,20 @@ func TestTaskWorkspaceScratchAutoPlacementAndOldNodeFiltering(t *testing.T) {
 				missingTodoID = td.ID
 			}
 		}
-		rec2 := env.doReq(http.MethodPost, "/api/v1/assistant/placement/"+missingTodoID+"/assign", roleExtension, "sched-ext", `{"machine":"linux-idle","version":1}`)
-		if rec2.Code != http.StatusUnprocessableEntity || !strings.Contains(rec2.Body.String(), "directory_missing") {
-			t.Fatalf("missing dir assign = %d %s, want 422 directory_missing", rec2.Code, rec2.Body.String())
+		assertAssignRefusal := func(code string) {
+			t.Helper()
+			rec := env.doReq(http.MethodPost, "/api/v1/assistant/placement/"+missingTodoID+"/assign", roleExtension, "sched-ext", `{"machine":"linux-idle","version":1}`)
+			if rec.Code != http.StatusUnprocessableEntity || !strings.Contains(rec.Body.String(), code) {
+				t.Fatalf("directory assign = %d %s, want 422 %s", rec.Code, rec.Body.String(), code)
+			}
 		}
+		assertAssignRefusal("directory_unknown")
+		env.f.mu.Lock()
+		env.f.nodes["fs.stat"] = func(_ string, raw json.RawMessage) (any, error) {
+			return directoryStats(statRequestPath(t, raw), "missing"), nil
+		}
+		env.f.mu.Unlock()
+		assertAssignRefusal("directory_missing")
 	})
 }
 

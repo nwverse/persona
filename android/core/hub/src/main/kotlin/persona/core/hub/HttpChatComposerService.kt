@@ -128,7 +128,8 @@ class HttpChatComposerService internal constructor(
                         refused[message.clientMessageId] = message
                         ComposerRefusal(message.session, message.clientMessageId, failure.code!!,
                             fields?.get("draft")?.jsonPrimitive?.contentOrNull,
-                            fields?.get("clearable")?.jsonPrimitive?.contentOrNull)
+                            fields?.get("clearable")?.jsonPrimitive?.contentOrNull,
+                            dialog = failure.dialog)
                     } else null
                     val state = when {
                         failure.delivered == "yes" -> DeliveryState.Sent
@@ -180,7 +181,8 @@ class HttpChatComposerService internal constructor(
             MessageTransportResult.NotSent -> ComposerDelivery(DeliveryState.Refused, refusal)
             is MessageTransportResult.HubError -> when {
                 result.delivered == "yes" -> ComposerDelivery(DeliveryState.Sent)
-                result.code in setOf("input_draft", "dialog_open") -> ComposerDelivery(DeliveryState.Refused, refusal)
+                result.code in setOf("input_draft", "dialog_open") ->
+                    ComposerDelivery(DeliveryState.Refused, deliveries.value[clientMessageId]?.refusal ?: refusal)
                 result.delivered == "none" || (result.code == "assistant_offline" && result.delivered == null) -> ComposerDelivery(DeliveryState.Refused)
                 else -> ComposerDelivery(DeliveryState.Unknown)
             }

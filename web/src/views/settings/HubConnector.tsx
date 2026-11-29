@@ -5,14 +5,16 @@
 // at a time (fields the hub asks for, GitHub's device code, or a QR code to scan), "Add to knowledge base" / "Add to Inbox", sign-out and delete. GitHub adds
 // where its token comes from (a computer's gh, or the device flow), the scopes it lacks, and its inbox options.
 // Messages (iMessage) adds "Hand to Persona" and deleting what the hub kept (iOS MessagesConnectorView, /api/v1/imessage…).
+import { currentAssistant, ownedAssistant, type ScopedAssistantClient } from "../../lib/scoped-assistant-api";
+import { useScopedAssistant } from "./integrations/useScopedAssistant";
 import { OwnerMark } from "./OwnerMark";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { errorText, invalidateInFlightGets } from "../../lib/api";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { errorText } from "../../lib/api";
 import { safeLink } from "../../lib/extension-auth";
-import { otherManager, ownedSub, pinManagerAt, sameManager, useChosenManager, useShownManager } from "../../lib/manager-choice";
+import { ownedSub, sameManager, useChosenManager, useShownManager } from "../../lib/manager-choice";
 import { isOpenBeside } from "./open-beside";
 import {
-  canSendStep, CI_MODES, deleteIMessageData, imessageAIFooter, imessageStatus, setIMessageAI, connectorBrand, connectorLogin, connectorLogout, connectorState, connectorSummary, connectorTone, deleteConnectorArchive,
+  canSendStep, CI_MODES, deleteIMessageData, imessageAIFooter, imessageStatus, setIMessageAI, connectorBrand, connectorLogin, connectorLogout, connectorOf, connectorState, connectorSummary, connectorTone, deleteConnectorArchive,
   deleteConnectorData, deletedLine, feedsFooter, fieldInput, githubAuth, githubInboxFooter, githubMachineLine, githubMachineWarns, githubOptions, larkcliOptions,
   githubScopeAdvice, isEnabled, isPolledStep, isSignedIn, isStarting, listConnectors, logoutMessage, mutableRepo, otherConnectors, setConnector, setGitHubAuth,
   signInFooter, signsInHere, stepView, storesData, switchFooter, switchLabel, undescribed,
@@ -36,6 +38,52 @@ import { ConnectorExternalSourceSettings } from "../../features/external-sources
 
 const DOT: Record<ConnectorTone, string> = { green: "bg-green", orange: "bg-orange", red: "bg-red", idle: "bg-line-strong" };
 const fieldClass = "h-8 w-full rounded-control bg-field px-2.5 text-[12.5px] text-ink shadow-inset-field outline-none placeholder:text-ink-3 focus:shadow-[inset_0_0_0_1px_var(--accent)] disabled:opacity-60";
+
+/** Optional host context from an owning extension view, used as fallback when an older hub omits `config_source` / `auth_mode`. */
+export interface ConnectorPresentationContext {
+  authManagedByHost?: boolean;
+  hostHasAuth?: boolean;
+  hostExtensionSource?: string;
+  hostReadOnly?: boolean;
+}
+
+function normalizePresentationContext(ctx?: boolean | ConnectorPresentationContext): ConnectorPresentationContext {
+  if (typeof ctx === "boolean") return { authManagedByHost: ctx };
+  return ctx ?? {};
+}
+
+/** Whether `c` has an account/sign-in authentication model (versus running accountless). */
+export function connectorHasAccountAuth(c: HubConnector, ctx?: boolean | ConnectorPresentationContext): boolean {
+  const host = normalizePresentationContext(ctx);
+  if (c.account?.trim()) return true;
+  if (signsInHere(c)) return true;
+  if (host.authManagedByHost || host.hostHasAuth) return true;
+  if (c.status === "not_signed_in") return true;
+  if (c.auth_mode === "account") return true;
+  if (c.auth_mode === "none") return false;
+  return false;
+}
+
+/** Row label for `c.via`: "Signed in via" in an account/sign-in context, else a neutral connection label. */
+export function connectorViaLabel(c: HubConnector, ctx?: boolean | ConnectorPresentationContext): string {
+  return connectorHasAccountAuth(c, ctx)
+    ? t("settings-hubconnector.signed_in_via")
+    : t("settings-hubconnector.connection_via");
+}
+
+/** Whether to show the hub-side `manager.json` sign-in hint (`settings-hubconnector.hub_side_note`). */
+export function showConnectorHubSideNote(c: HubConnector, ctx?: boolean | ConnectorPresentationContext): boolean {
+  const host = normalizePresentationContext(ctx);
+  if (host.authManagedByHost || c.id === "imessage" || signsInHere(c) || undescribed(c)) {
+    return false;
+  }
+  if (c.config_source) {
+    if (c.config_source !== "hub_config") return false;
+  } else if ((host.hostExtensionSource === "installed" || host.hostExtensionSource === "builtin") && !host.hostReadOnly) {
+    return false;
+  }
+  return connectorHasAccountAuth(c, host);
+}
 
 function Mark({ id, size }: { id: string; size: number }) {
   const brand = connectorBrand(id);
@@ -132,8 +180,15 @@ export function ConnectorList({ onOpen, onLarkCli, openBeside, manager }: { onOp
 /** `manager`: whose connector (another manager's, opened from its extension's page, docs/assistant/managers.md "Clients"): the
  *  merged list's copy of that manager, and every request of the page names it while it is open; none: the current assistant's (Connectors fills it in). */
 /** `onBack`: none where the page's top bar has the way back (a phone). */
-export function ConnectorDetail({ id, manager, onBack, onChannel }: { id: string; manager?: string; onBack?: () => void; onChannel?: (id: string, manager?: string) => void }) {
-  useLayoutEffect(() => pinManagerAt(id === "imessage" ? [`/connectors/${encodeURIComponent(id)}`, "/imessage"] : [`/connectors/${encodeURIComponent(id)}`], otherManager(manager)), [id, manager]);
+type ConnectorDetailProps = { id: string; manager?: string; onBack?: () => void; onChannel?: (id: string, manager?: string) => void };
+
+export function ConnectorDetail(props: ConnectorDetailProps) {
+  const { id, manager } = props;
+  const { client } = useScopedAssistant(manager ? ownedAssistant(manager) : currentAssistant, "connector", id);
+  return <ConnectorResource key={client.key} {...props} client={client} />;
+}
+
+function ConnectorResource({ id, manager, onBack, onChannel, client }: ConnectorDetailProps & { client: ScopedAssistantClient }) {
   const [c, setC] = useState<HubConnector | null>(null);
   const [failure, setFailure] = useState("");
   const [loading, setLoading] = useState(true);
@@ -147,15 +202,15 @@ export function ConnectorDetail({ id, manager, onBack, onChannel }: { id: string
     if (!quietly) setLoading(true);
     r.pending++;
     try {
-      await r.request.run(listConnectors);
+      await r.request.run(() => listConnectors(false, client));
     } finally {
       r.pending--;
     }
-  }, []);
+  }, [client]);
   useEffect(() => {
     const request = latestRequest<HubConnector[]>(
       (list) => {
-        const found = list.find((x) => x.id === id && sameManager(x.manager, manager)) ?? null;
+        const found = connectorOf(list, id, client.managerId) ?? null;
         setC(found);
         setFailure(found ? "" : t("settings-hubconnector.not_on_hub"));
         setLoading(false);
@@ -172,7 +227,7 @@ export function ConnectorDetail({ id, manager, onBack, onChannel }: { id: string
       request.dispose();
       if (reads.current === r) reads.current = null;
     };
-  }, [id, manager, load]);
+  }, [id, client, load]);
 
   // Switched on, its program takes a moment to start and say it signs in: asked again every second (15 s at most),
   // a tick skipped while the last read hasn't answered.
@@ -213,7 +268,7 @@ export function ConnectorDetail({ id, manager, onBack, onChannel }: { id: string
           </div>
           {loading && <Spinner />}
         </div>
-        {c?.via && <InfoRow k={t("settings-hubconnector.signed_in_via")} v={c.via} />}
+        {c?.via && <InfoRow k={connectorViaLabel(c)} v={c.via} />}
         {c?.last_sync && <InfoRow k={t("settings-hubconnector.last_sync")} v={ago(c.last_sync)} />}
         {err && <p className={cx("border-t border-line px-4 py-2.5 text-[12px] break-words select-text", rateLimited ? "text-ink-2" : "text-red")}>{err}</p>}
       </section>
@@ -221,13 +276,13 @@ export function ConnectorDetail({ id, manager, onBack, onChannel }: { id: string
       {/* source subscriptions (#2041) are the default manager's */}
       {c && !manager && <SubscriptionsEntry pick={(l) => l.connector === id} scope={{ c: id }} />}
       {c && <ConnectorExternalSourceSettings ids={[id]} manager={manager} />}
-      {c && id !== "imessage" && !signsInHere(c) && !undescribed(c) && (
+      {c && showConnectorHubSideNote(c) && (
         <p className="-mt-4 mb-6 px-1 text-[11.5px] leading-relaxed text-ink-3">{t("settings-hubconnector.hub_side_note")}</p>
       )}
-      {c && id === "imessage" && <IMessageSections />}
+      {c && id === "imessage" && <IMessageSections client={client} />}
 
-      {c && id === "github" && signsInHere(c) && <GitHubSections c={c} reload={reload} />}
-      {c && id !== "github" && (signsInHere(c) || undescribed(c)) && <SignInSections c={c} reload={reload} />}
+      {c && id === "github" && signsInHere(c) && <GitHubSections c={c} client={client} reload={reload} />}
+      {c && id !== "github" && id !== "imessage" && (signsInHere(c) || undescribed(c)) && <SignInSections c={c} client={client} reload={reload} />}
 
       {c && c.status !== "ok" && !!c.guide?.length && (
         <Group title={t("settings-hubconnector.fix_title")}>
@@ -243,9 +298,9 @@ export function ConnectorDetail({ id, manager, onBack, onChannel }: { id: string
         </Group>
       )}
 
-      {c && id === "github" && githubOptions(c.options) && <GitHubInbox key={JSON.stringify(c.options)} options={githubOptions(c.options)!} onSaved={setC} />}
-      {c && id === "larkcli" && larkcliOptions(c.options) && <LarkCLITriage key={`t:${JSON.stringify(c.options)}`} options={larkcliOptions(c.options)!} onSaved={setC} />}
-      {c && id === "larkcli" && larkcliOptions(c.options) && <LarkCLIDocuments key={JSON.stringify(c.options)} options={larkcliOptions(c.options)!} onSaved={setC} />}
+      {c && id === "github" && githubOptions(c.options) && <GitHubInbox key={JSON.stringify(c.options)} options={githubOptions(c.options)!} onSaved={setC} client={client} />}
+      {c && id === "larkcli" && larkcliOptions(c.options) && <LarkCLITriage key={`t:${JSON.stringify(c.options)}`} options={larkcliOptions(c.options)!} onSaved={setC} client={client} />}
+      {c && id === "larkcli" && larkcliOptions(c.options) && <LarkCLIDocuments key={JSON.stringify(c.options)} options={larkcliOptions(c.options)!} onSaved={setC} client={client} />}
     </div>
   );
 }
@@ -262,7 +317,7 @@ function InfoRow({ k, v }: { k: string; v: string }) {
 // ── switch, feeds, sign-out and delete ───────────────────
 
 /** What a page's actions share: busy while one runs, the hub's errors as toasts. */
-export function useActions(id: string, reload: () => Promise<void>) {
+export function useActions(id: string, reload: () => Promise<void>, client?: ScopedAssistantClient) {
   const [busy, setBusy] = useState("");
   const run = async (what: string, fn: () => Promise<unknown>, done?: (r: unknown) => void) => {
     setBusy(what);
@@ -276,7 +331,7 @@ export function useActions(id: string, reload: () => Promise<void>) {
       setBusy("");
     }
   };
-  return { busy, run, id };
+  return { busy, run, id, client };
 }
 type Actions = ReturnType<typeof useActions>;
 
@@ -286,13 +341,13 @@ export function SwitchGroup({ c, a }: { c: HubConnector; a: Actions }) {
       <div className="flex items-center gap-3 px-4 py-2.5">
         <span className="min-w-0 flex-1 truncate text-[13px] text-ink">{switchLabel(c)}</span>
         {a.busy === "enabled" && <Spinner />}
-        <Switch on={isEnabled(c)} disabled={!!a.busy} label={switchLabel(c)} onChange={(on) => void a.run("enabled", () => setConnector(c.id, { enabled: on }))} />
+        <Switch on={isEnabled(c)} disabled={!!a.busy} label={switchLabel(c)} onChange={(on) => void a.run("enabled", () => setConnector(c.id, { enabled: on }, c.manager, a.client))} />
       </div>
     </Group>
   );
 }
 
-export function FeedsGroup({ c, a }: { c: HubConnector; a: Actions }) {
+export function FeedsGroup({ c, a, hideDelete = false }: { c: HubConnector; a: Actions; hideDelete?: boolean }) {
   const [confirm, setConfirm] = useState(false);
   const [deleted, setDeleted] = useState("");
   if (c.archive === undefined && c.inbox === undefined) return null;
@@ -300,52 +355,53 @@ export function FeedsGroup({ c, a }: { c: HubConnector; a: Actions }) {
     <div className="flex items-center gap-3 px-4 py-2.5">
       <span className="min-w-0 flex-1 truncate text-[13px] text-ink">{title}</span>
       {a.busy === feed && <Spinner />}
-      <Switch on={on} disabled={!!a.busy} label={title} onChange={(v) => void a.run(feed, () => setConnector(c.id, { [feed]: v }))} />
+      <Switch on={on} disabled={!!a.busy} label={title} onChange={(v) => void a.run(feed, () => setConnector(c.id, { [feed]: v }, c.manager, a.client))} />
     </div>
   );
   return (
     <Group footer={<span className="whitespace-pre-line">{deleted || feedsFooter(c)}</span>}>
       {c.archive !== undefined && toggle(t("settings-hubconnector.to_knowledge"), c.archive, "archive")}
       {c.inbox !== undefined && toggle(t("settings-hubconnector.to_inbox"), c.inbox, "inbox")}
-      {c.archive !== undefined && (
+      {!hideDelete && c.archive !== undefined && (
         <div className="px-4 py-2.5">
           <button type="button" disabled={!!a.busy} onClick={() => setConfirm(true)} className="text-[13px] whitespace-nowrap text-red hover:underline disabled:opacity-50">{t("settings-hubconnector.delete_archive")}</button>
         </div>
       )}
-      <Confirm
-        open={confirm}
-        title={t("settings-hubconnector.delete_archive_title", { name: c.name })}
-        message={t("settings-hubconnector.delete_archive_message", { name: c.name })}
-        action={t("settings-hubconnector.delete")}
-        busy={a.busy === "deleteArchive"}
-        onClose={() => setConfirm(false)}
-        onConfirm={() => void a.run("deleteArchive", () => deleteConnectorArchive(c.id), (r) => (setDeleted(deletedLine(r as object, false)), setConfirm(false)))}
-      />
+      {!hideDelete && (
+        <Confirm
+          open={confirm}
+          title={t("settings-hubconnector.delete_archive_title", { name: c.name })}
+          message={t("settings-hubconnector.delete_archive_message", { name: c.name })}
+          action={t("settings-hubconnector.delete")}
+          busy={a.busy === "deleteArchive"}
+          onClose={() => setConfirm(false)}
+          onConfirm={() => void a.run("deleteArchive", () => deleteConnectorArchive(c.id, a.client), (r) => (setDeleted(deletedLine(r as object, false)), setConfirm(false)))}
+        />
+      )}
     </Group>
   );
 }
 
 /**
  * An extension's page (Settings › Extensions › …) for the connectors it contributes: each one's "Add to Inbox" switch, the hub's own
- * (the same as on the connector's page), and the way to the connector's page for the rest (persona#3178). `manager`: whose
- * extension it is (each manager has its own connectors, docs/assistant/managers.md "Clients"); none: the default's.
+ * (the same as on the connector's page), and the way to the connector's page for the rest (persona#3178).
  */
-export function ExtensionConnectorInbox({ ids, manager, onOpen, refreshKey = 0 }: { ids: string[]; manager?: string; onOpen?: (id: string, manager?: string) => void; refreshKey?: number }) {
+export function ExtensionConnectorInbox({ ids, client, onOpen, refreshKey = 0 }: {
+  ids: string[]; client: ScopedAssistantClient; onOpen?: (id: string, manager?: string) => void; refreshKey?: number;
+}) {
   const [list, setList] = useState<HubConnector[]>([]);
   const sequence = useRef(0);
   const key = ids.join(",");
   const load = useCallback(async (fresh = false) => {
     const read = ++sequence.current;
     try {
-      if (fresh) invalidateInFlightGets("/connectors");
-      const all = await listConnectors();
+      const all = await listConnectors(false, client);
       if (sequence.current !== read) return;
-      // the merged list has each manager's copy: this extension's manager's
-      setList(key.split(",").flatMap((id) => all.find((c) => c.id === id && sameManager(c.manager, manager)) ?? []));
+      setList(key.split(",").flatMap((id) => connectorOf(all, id, client.managerId) ?? []));
     } catch {
       if (sequence.current === read && !fresh) setList([]); // the connector page says what is wrong; this group just stays away
     }
-  }, [key, manager]);
+  }, [key, client]);
   useEffect(() => {
     void load(refreshKey > 0);
     return () => {
@@ -354,22 +410,24 @@ export function ExtensionConnectorInbox({ ids, manager, onOpen, refreshKey = 0 }
   }, [load, refreshKey]);
   return (
     <>
-      {list.map((c) => (c.inbox === undefined ? null : <ExtensionConnectorGroup key={`${c.manager ?? ""}:${c.id}`} c={c} reload={() => load(true)} onOpen={onOpen} />))}
+      {list.map((c) => (c.inbox === undefined ? null : <ExtensionConnectorGroup key={`${c.manager ?? ""}:${c.id}`} c={c} client={client} reload={() => load(true)} onOpen={onOpen} />))}
     </>
   );
 }
 
-export function ExtensionConnectorGroup({ c, reload, onOpen }: { c: HubConnector; reload: () => Promise<void>; onOpen?: (id: string, manager?: string) => void }) {
-  const a = useActions(c.id, reload);
+export function ExtensionConnectorGroup({ c, client, reload, onOpen }: {
+  c: HubConnector; client: ScopedAssistantClient; reload: () => Promise<void>; onOpen?: (id: string, manager?: string) => void;
+}) {
+  const a = useActions(c.id, reload, client);
   const label = t("settings-hubconnector.to_inbox");
   return (
     <Group title={t("settings-hubconnector.extension_title", { name: c.name })} footer={c.inbox ? t("settings-hubconnector.extension_inbox_on", { name: c.name }) : t("lib-connectors.feeds_inbox_off")}>
       <div className="flex items-center gap-3 px-4 py-2.5">
         <span className="min-w-0 flex-1 truncate text-[13px] text-ink">{label}</span>
         {a.busy === "inbox" && <Spinner />}
-        <Switch on={!!c.inbox} disabled={!!a.busy} label={label} onChange={(v) => void a.run("inbox", () => setConnector(c.id, { inbox: v }, c.manager))} />
+        <Switch on={!!c.inbox} disabled={!!a.busy} label={label} onChange={(v) => void a.run("inbox", () => setConnector(c.id, { inbox: v }, c.manager, a.client))} />
       </div>
-      {onOpen && <Row label={t("settings-hubconnector.extension_open")} hint={t("settings-hubconnector.extension_open_hint")} onClick={() => (otherManager(c.manager) ? onOpen(c.id, otherManager(c.manager)) : onOpen(c.id))} />}
+      {onOpen && <Row label={t("settings-hubconnector.extension_open")} hint={t("settings-hubconnector.extension_open_hint")} onClick={() => onOpen(c.id, client.managerId)} />}
     </Group>
   );
 }
@@ -399,7 +457,7 @@ export function DataGroup({ c, a, logout }: { c: HubConnector; a: Actions; logou
         action={t("settings-hubconnector.sign_out")}
         busy={a.busy === "logout"}
         onClose={() => setConfirm("")}
-        onConfirm={() => void a.run("logout", () => connectorLogout(c.id), () => setConfirm(""))}
+        onConfirm={() => void a.run("logout", () => connectorLogout(c.id, a.client), () => setConfirm(""))}
       />
       <Confirm
         open={confirm === "delete"}
@@ -408,7 +466,7 @@ export function DataGroup({ c, a, logout }: { c: HubConnector; a: Actions; logou
         action={t("settings-hubconnector.delete")}
         busy={a.busy === "delete"}
         onClose={() => setConfirm("")}
-        onConfirm={() => void a.run("delete", () => deleteConnectorData(c.id), (r) => (setDeleted(deletedLine(r as object)), setConfirm("")))}
+        onConfirm={() => void a.run("delete", () => deleteConnectorData(c.id, a.client), (r) => (setDeleted(deletedLine(r as object)), setConfirm("")))}
       />
     </Group>
   );
@@ -445,22 +503,48 @@ function Confirm({ open, title, message, action, busy, onClose, onConfirm }: {
 
 /** Messages' "Hand to Persona" switch and deleting what the hub kept (iOS MessagesConnectorView); a hub without the switch
  *  (no `ai` in GET /imessage, or no Mac chosen yet) shows only the read-only line. */
-export function IMessageSections() {
+export function IMessageSections({ client, hideDelete = false, hideReadOnlyNote = false }: {
+  client?: ScopedAssistantClient;
+  hideDelete?: boolean;
+  hideReadOnlyNote?: boolean;
+} = {}) {
+  const settings = useIMessageSettings(client);
+  return <IMessageGroups {...settings} hideDelete={hideDelete} hideReadOnlyNote={hideReadOnlyNote} />;
+}
+
+/** Both Settings hosts use the same status, deletion precondition, and Messages-specific operations. */
+export function useIMessageSettings(client?: ScopedAssistantClient, enabled = true, onChanged?: () => void) {
   const [st, setSt] = useState<IMessageStatus | null>(null);
   const [busy, setBusy] = useState<"" | "ai" | "delete">("");
   const [confirm, setConfirm] = useState(false);
   const [deleted, setDeleted] = useState("");
   const [error, setError] = useState("");
+  const reads = useRef(0);
+  const load = useCallback((fresh = false) => {
+    if (!enabled) return;
+    const read = ++reads.current;
+    void imessageStatus(client, fresh).then(
+      (next) => { if (read === reads.current) setSt(next); },
+      () => { if (read === reads.current) setSt(null); },
+    );
+  }, [client, enabled]);
   useEffect(() => {
-    imessageStatus().then(setSt, () => setSt(null));
-  }, []);
+    load();
+    return () => { reads.current++; };
+  }, [load]);
+
+  const ai = enabled ? st?.ai : undefined;
+  const canDelete = ai === false && !busy;
 
   const setAI = async (on: boolean) => {
+    if (ai === undefined || busy) return;
+    reads.current++;
     setBusy("ai");
     try {
-      setSt(await setIMessageAI(on));
+      setSt(await setIMessageAI(on, client));
       setDeleted("");
       setError("");
+      onChanged?.();
     } catch (e) {
       setError(t("settings-hubconnector.imessage_ai_failed", { error: errorText(e) }));
     } finally {
@@ -468,11 +552,13 @@ export function IMessageSections() {
     }
   };
   const remove = async () => {
+    if (!canDelete) return;
     setBusy("delete");
     try {
-      setDeleted(deletedLine(await deleteIMessageData()));
+      setDeleted(deletedLine(await deleteIMessageData(client)));
       setError("");
       setConfirm(false);
+      onChanged?.();
     } catch (e) {
       setError(t("settings-hubconnector.imessage_delete_failed", { error: errorText(e) }));
       setConfirm(false);
@@ -481,28 +567,23 @@ export function IMessageSections() {
     }
   };
 
-  return (
-    <IMessageGroups
-      ai={st?.ai}
-      busy={busy}
-      deleted={deleted}
-      error={error}
-      confirm={confirm}
-      onAI={(on) => void setAI(on)}
-      onDelete={() => setConfirm(true)}
-      onCancel={() => setConfirm(false)}
-      onConfirm={() => void remove()}
-    />
-  );
+  return { ai, busy, deleted, error, confirm, canDelete, load,
+    onAI: (on: boolean) => void setAI(on),
+    onDelete: () => { if (canDelete) setConfirm(true); },
+    onCancel: () => { if (busy !== "delete") setConfirm(false); },
+    onConfirm: () => void remove(),
+  };
 }
 
 /** The groups as drawn, apart from loading them (for the tests). */
-export function IMessageGroups({ ai, busy, deleted, error, confirm, onAI, onDelete, onCancel, onConfirm }: {
+export function IMessageGroups({ ai, busy, deleted, error, confirm, hideDelete = false, hideReadOnlyNote = false, onAI, onDelete, onCancel, onConfirm }: {
   ai?: boolean;
   busy: "" | "ai" | "delete";
   deleted: string;
   error: string;
   confirm: boolean;
+  hideDelete?: boolean;
+  hideReadOnlyNote?: boolean;
   onAI: (on: boolean) => void;
   onDelete: () => void;
   onCancel: () => void;
@@ -519,30 +600,37 @@ export function IMessageGroups({ ai, busy, deleted, error, confirm, onAI, onDele
             {busy === "ai" && <Spinner />}
             <Switch on={ai} disabled={!!busy} label={label} onChange={onAI} />
           </div>
-          <div className="px-4 py-2.5">
-            <button
-              type="button"
-              disabled={ai || !!busy}
-              onClick={onDelete}
-              className="text-[13px] whitespace-nowrap text-red enabled:hover:underline disabled:opacity-50"
-            >
-              {t("settings-hubconnector.imessage_delete")}
-            </button>
-          </div>
+          {!hideDelete && (
+            <div className="px-4 py-2.5">
+              <button
+                type="button"
+                disabled={ai || !!busy}
+                onClick={onDelete}
+                className="text-[13px] whitespace-nowrap text-red enabled:hover:underline disabled:opacity-50"
+              >
+                {t("settings-hubconnector.imessage_delete")}
+              </button>
+              {ai && <p className="mt-1 text-submeta text-ink-3">{t("settings-hubconnector.imessage_delete_blocked")}</p>}
+            </div>
+          )}
           {deleted && <p className="px-4 py-2.5 text-[12px] text-ink-2">{deleted}</p>}
           {error && <p role="alert" className="px-4 py-2.5 text-[12px] break-words text-red">{error}</p>}
-          <Confirm
-            open={confirm}
-            title={t("settings-hubconnector.imessage_delete_title")}
-            message={t("settings-hubconnector.imessage_delete_message")}
-            action={t("settings-hubconnector.delete")}
-            busy={busy === "delete"}
-            onClose={onCancel}
-            onConfirm={onConfirm}
-          />
+          {!hideDelete && (
+            <Confirm
+              open={confirm}
+              title={t("settings-hubconnector.imessage_delete_title")}
+              message={t("settings-hubconnector.imessage_delete_message")}
+              action={t("settings-hubconnector.delete")}
+              busy={busy === "delete"}
+              onClose={onCancel}
+              onConfirm={onConfirm}
+            />
+          )}
         </Group>
       )}
-      <p className="-mt-4 mb-6 px-1 text-[11.5px] leading-relaxed text-ink-3">{t("settings-hubconnector.imessage_read_only")}</p>
+      {!hideReadOnlyNote && (
+        <p className="-mt-4 mb-6 px-1 text-[11.5px] leading-relaxed text-ink-3">{t("settings-hubconnector.imessage_read_only")}</p>
+      )}
     </>
   );
 }
@@ -550,13 +638,13 @@ export function IMessageGroups({ ai, busy, deleted, error, confirm, onAI, onDele
 // ── signing in, a step at a time ─────────────────────────
 
 /** A connector the user signs in to here (Telegram, an extension's): switch, sign-in, feeds, sign-out and delete. */
-function SignInSections({ c, reload }: { c: HubConnector; reload: () => Promise<void> }) {
-  const a = useActions(c.id, reload);
+function SignInSections({ c, reload, client }: { c: HubConnector; reload: () => Promise<void>; client: ScopedAssistantClient }) {
+  const a = useActions(c.id, reload, client);
   return (
     <>
       <SwitchGroup c={c} a={a} />
       {isEnabled(c) && !isSignedIn(c) && (signsInHere(c) ? (
-        <SignInSteps c={c} reload={reload} footer={signInFooter(c)} />
+        <SignInSteps c={c} reload={reload} footer={signInFooter(c)} client={client} />
       ) : (
         // Just switched on: its program has not started yet (the page asks again every second).
         <Group><p className="px-4 py-3 text-[12.5px] text-ink-3">{t("settings-hubconnector.starting", { name: c.name })}</p></Group>
@@ -567,8 +655,9 @@ function SignInSections({ c, reload }: { c: HubConnector; reload: () => Promise<
   );
 }
 
-export function SignInSteps({ c, reload, footer, startLabel, startTone = "accent", bare, autoStart }: {
+export function SignInSteps({ c, reload, footer, startLabel, startTone = "accent", bare, autoStart, client }: {
   c: HubConnector;
+  client?: ScopedAssistantClient;
   reload: () => Promise<void>;
   footer?: string;
   startLabel?: string;
@@ -596,7 +685,7 @@ export function SignInSteps({ c, reload, footer, startLabel, startTone = "accent
   const send = useCallback(async (step: string, vals: Record<string, string>, quiet = false): Promise<boolean> => {
     if (!quiet) setBusy(true);
     try {
-      const p = await connectorLogin(c.id, step, vals);
+      const p = await connectorLogin(c.id, step, vals, client);
       if (!live.current) return false;
       if (p.done) {
         setPrompt(null);
@@ -616,7 +705,7 @@ export function SignInSteps({ c, reload, footer, startLabel, startTone = "accent
       if (!quiet && live.current) setBusy(false);
     }
     return false;
-  }, [c.id, c.name, reload]);
+  }, [c.id, c.name, client, reload]);
   const started = useRef(false);
   useEffect(() => {
     if (!autoStart || started.current) return;
@@ -750,22 +839,22 @@ export function SignInStep({ name, prompt, values, busy, isChannel, integrations
 
 // ── GitHub ───────────────────────────────────────────────
 
-export function GitHubSections({ c, reload, hideFeeds = false }: { c: HubConnector; reload: () => Promise<void>; hideFeeds?: boolean }) {
-  const a = useActions(c.id, reload);
+export function GitHubSections({ c, reload, hideFeeds = false, client }: { c: HubConnector; reload: () => Promise<void>; hideFeeds?: boolean; client?: ScopedAssistantClient }) {
+  const a = useActions(c.id, reload, client);
   const [auth, setAuth] = useState<GitHubAuth | null>(null);
   const [authError, setAuthError] = useState("");
   const [choosing, setChoosing] = useState<string | null>(null);
   const [signIn, setSignIn] = useState(0); // remounts the sign-in when the source changes
 
   const loadAuth = useCallback(() => {
-    githubAuth().then((x) => (setAuth(x), setAuthError("")), (e) => setAuthError(errorText(e)));
-  }, []);
+    githubAuth(client).then((x) => (setAuth(x), setAuthError("")), (e) => setAuthError(errorText(e)));
+  }, [client]);
   useEffect(loadAuth, [loadAuth]);
 
   const choose = async (machine: string | null) => {
     setChoosing(machine ?? "device");
     try {
-      setAuth(await setGitHubAuth(machine));
+      setAuth(await setGitHubAuth(machine, client));
       setSignIn((n) => n + 1);
       await reload();
     } catch (e) {
@@ -807,7 +896,7 @@ export function GitHubSections({ c, reload, hideFeeds = false }: { c: HubConnect
         </div>
       </Group>
       {auth?.source === "device" && isEnabled(c) && !isSignedIn(c) && (
-        <SignInSteps key={signIn} c={c} reload={async () => (await reload(), loadAuth())} footer={t("settings-hubconnector.device_flow_footer")} />
+        <SignInSteps key={signIn} c={c} client={client} reload={async () => (await reload(), loadAuth())} footer={t("settings-hubconnector.device_flow_footer")} />
       )}
       {auth && missing.length > 0 && isSignedIn(c) && (
         <Group title={t("settings-hubconnector.missing_scopes")}>
@@ -825,7 +914,21 @@ export function GitHubSections({ c, reload, hideFeeds = false }: { c: HubConnect
 }
 
 /** GitHub's "Inbox": which CI failures come in, and repositories that bring nothing in (PUT …/github/settings {options}). */
-export function GitHubInbox({ options, onSaved }: { options: GitHubInboxOptions; onSaved: (c: HubConnector) => void }) {
+export function GitHubInbox({
+  options,
+  onSaved,
+  client,
+  title,
+  extraRows,
+}: {
+  client?: ScopedAssistantClient;
+  options: GitHubInboxOptions;
+  onSaved: (c: HubConnector) => void;
+  /** Optional Group title override (defaults to `settings-hubconnector.inbox`). */
+  title?: string;
+  /** Optional extra rows appended inside the same Group (e.g. Saved repositories in v2). */
+  extraRows?: React.ReactNode;
+}) {
   const [o, setO] = useState(options);
   const [repo, setRepo] = useState("");
   const [error, setError] = useState("");
@@ -835,7 +938,7 @@ export function GitHubInbox({ options, onSaved }: { options: GitHubInboxOptions;
     setO(next);
     setSaving(true);
     try {
-      onSaved(await setConnector("github", { options: next }));
+      onSaved(await setConnector("github", { options: next }, undefined, client));
       setError("");
     } catch (e) {
       setO(before);
@@ -851,7 +954,7 @@ export function GitHubInbox({ options, onSaved }: { options: GitHubInboxOptions;
     void save({ ...o, muted_repos: [...o.muted_repos, r] });
   };
   return (
-    <Group title={t("settings-hubconnector.inbox")} footer={githubInboxFooter(o)}>
+    <Group title={title ?? t("settings-hubconnector.inbox")} footer={githubInboxFooter(o)}>
       <Row label={t("settings-hubconnector.ci_failures")}>
         {saving && <Spinner />}
         <select value={o.ci} disabled={saving} onChange={(e) => void save({ ...o, ci: e.target.value })} aria-label={t("settings-hubconnector.ci_failures")} className={cx(fieldClass, "w-auto min-w-[140px]")}>
@@ -875,6 +978,7 @@ export function GitHubInbox({ options, onSaved }: { options: GitHubInboxOptions;
         <input value={repo} onChange={(e) => setRepo(e.target.value)} placeholder={t("settings-hubconnector.mute_placeholder")} aria-label={t("settings-hubconnector.mute_repo")} spellCheck={false} autoCapitalize="off" className={cx(fieldClass, "font-mono")} />
         <Button type="submit" tone="secondary" icon="plus" disabled={!mutableRepo(repo, o.muted_repos) || saving}>{t("settings-hubconnector.add")}</Button>
       </form>
+      {extraRows}
       {error && <p className="px-4 py-2.5 text-[12px] text-red">{error}</p>}
     </Group>
   );
@@ -882,7 +986,12 @@ export function GitHubInbox({ options, onSaved }: { options: GitHubInboxOptions;
 
 /** lark-cli's watched documents (PUT …/larkcli/settings {options}, sent whole so the chat options stay): links and Wiki
  * spaces whose comments that mention you come in, and whether every comment on a document you own does. */
-export function LarkCLIDocuments({ options, onSaved }: { options: LarkCLIInboxOptions; onSaved: (c: HubConnector) => void }) {
+export function LarkCLIDocuments({ options, onSaved, client, embedded = false }: {
+  client?: ScopedAssistantClient;
+  options: LarkCLIInboxOptions;
+  onSaved: (c: HubConnector) => void;
+  embedded?: boolean;
+}) {
   const [o, setO] = useState(options);
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
@@ -891,7 +1000,7 @@ export function LarkCLIDocuments({ options, onSaved }: { options: LarkCLIInboxOp
     setO(next);
     setSaving(true);
     try {
-      onSaved(await setConnector("larkcli", { options: next }));
+      onSaved(await setConnector("larkcli", { options: next }, undefined, client));
       setError("");
     } catch (e) {
       setO(before);
@@ -900,11 +1009,25 @@ export function LarkCLIDocuments({ options, onSaved }: { options: LarkCLIInboxOp
       setSaving(false);
     }
   };
-  return (
-    <Group title={t("settings-hubconnector.lark_docs")} footer={t("settings-hubconnector.lark_docs_footer")}>
+  const body = (
+    <>
       <LinkList label={t("settings-hubconnector.lark_docs_links")} placeholder={t("settings-hubconnector.lark_docs_link_placeholder")} values={o.documents} disabled={saving} onChange={(documents) => void save({ ...o, documents })} />
       <LinkList label={t("settings-hubconnector.lark_docs_spaces")} placeholder={t("settings-hubconnector.lark_docs_space_placeholder")} values={o.wiki_spaces} disabled={saving} onChange={(wiki_spaces) => void save({ ...o, wiki_spaces })} />
       {error && <p className="px-4 py-2.5 text-[12px] text-red">{error}</p>}
+    </>
+  );
+  if (embedded) {
+    return (
+      <div className="divide-y divide-line">
+        <div className="px-4 pt-2.5 pb-1 text-label font-medium text-ink-3">{t("settings-hubconnector.lark_docs")}</div>
+        {body}
+        <p className="px-4 py-2 text-submeta leading-relaxed text-ink-3">{t("settings-hubconnector.lark_docs_footer")}</p>
+      </div>
+    );
+  }
+  return (
+    <Group title={t("settings-hubconnector.lark_docs")} footer={t("settings-hubconnector.lark_docs_footer")}>
+      {body}
     </Group>
   );
 }
@@ -940,7 +1063,12 @@ function LinkList({ label, placeholder, values, disabled, onChange }: { label: s
 }
 
 /** lark-cli's triage rules: what counts as Needs you for its items, in the user's words (sent with the other options). */
-export function LarkCLITriage({ options, onSaved }: { options: LarkCLIInboxOptions; onSaved: (c: HubConnector) => void }) {
+export function LarkCLITriage({ options, onSaved, client, embedded = false }: {
+  client?: ScopedAssistantClient;
+  options: LarkCLIInboxOptions;
+  onSaved: (c: HubConnector) => void;
+  embedded?: boolean;
+}) {
   const [text, setText] = useState(options.triage_rules);
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
@@ -948,7 +1076,7 @@ export function LarkCLITriage({ options, onSaved }: { options: LarkCLIInboxOptio
   const save = async () => {
     setSaving(true);
     try {
-      onSaved(await setConnector("larkcli", { options: { ...options, triage_rules: text } }));
+      onSaved(await setConnector("larkcli", { options: { ...options, triage_rules: text } }, undefined, client));
       setError("");
     } catch (e) {
       setError(t("settings-hubconnector.save_failed", { error: errorText(e) }));
@@ -956,15 +1084,27 @@ export function LarkCLITriage({ options, onSaved }: { options: LarkCLIInboxOptio
       setSaving(false);
     }
   };
+  const body = (
+    <div className="flex flex-col gap-2 px-4 py-3">
+      <textarea value={text} onChange={(e) => setText(e.target.value)} maxLength={4000} rows={4} placeholder={t("settings-hubconnector.lark_triage_placeholder")} aria-label={t("settings-hubconnector.lark_triage")} disabled={saving} className={cx(fieldClass, "min-h-24 resize-y py-2")} />
+      <div className="flex justify-end">
+        <Button tone="primary" busy={saving} disabled={!changed || saving} onClick={() => void save()}>{t("settings-hubconnector.lark_triage_save")}</Button>
+      </div>
+      {error && <p className="text-[12px] text-red">{error}</p>}
+    </div>
+  );
+  if (embedded) {
+    return (
+      <div>
+        <div className="px-4 pt-2.5 pb-1 text-label font-medium text-ink-3">{t("settings-hubconnector.lark_triage")}</div>
+        {body}
+        <p className="px-4 pb-2.5 text-submeta leading-relaxed text-ink-3">{t("settings-hubconnector.lark_triage_footer")}</p>
+      </div>
+    );
+  }
   return (
     <Group title={t("settings-hubconnector.lark_triage")} footer={t("settings-hubconnector.lark_triage_footer")}>
-      <div className="flex flex-col gap-2 px-4 py-3">
-        <textarea value={text} onChange={(e) => setText(e.target.value)} maxLength={4000} rows={4} placeholder={t("settings-hubconnector.lark_triage_placeholder")} aria-label={t("settings-hubconnector.lark_triage")} disabled={saving} className={cx(fieldClass, "min-h-24 resize-y py-2")} />
-        <div className="flex justify-end">
-          <Button tone="primary" busy={saving} disabled={!changed || saving} onClick={() => void save()}>{t("settings-hubconnector.lark_triage_save")}</Button>
-        </div>
-        {error && <p className="text-[12px] text-red">{error}</p>}
-      </div>
+      {body}
     </Group>
   );
 }

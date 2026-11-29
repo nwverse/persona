@@ -82,7 +82,10 @@ func (s *Service) tool(ctx context.Context, call ToolCall) proto.ToolResult {
 	if err := s.conversationAvailable(ctx, call.MachineID, call.SessionID); err != nil {
 		return proto.TextResult(err.Error(), true)
 	}
-	call.Name = compat.Tool(call.Name)
+	call.Name = compat.MCPToolIdentity(call.Name)
+	if err := s.toolVisibilityRefusal(ctx, call.MachineID, call.SessionID, call.Name); err != nil {
+		return proto.TextResult(i18n.Localize(err, s.lang(ctx)), true)
+	}
 	if err := s.guardRefusal(ctx, call.MachineID, call.SessionID, call.Name); err != nil {
 		return proto.TextResult(err.Error(), true)
 	}
@@ -810,6 +813,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			Speed             string             `json:"speed"`
 			PermissionMode    string             `json:"permission_mode"`
 			Tier              string             `json:"tier"`
+			Pool              string             `json:"pool"`
 			Host              string             `json:"host"` // agy (the Antigravity companion) or an engine host; "": the hub's choice (start_host.go)
 			Worktree          struct {
 				Branch string `json:"branch"`
@@ -836,6 +840,27 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if a.Host = strings.TrimSpace(a.Host); checkStartHostName(a.Host) != nil {
 			return "", fmt.Errorf("%w; no agent was started", checkStartHostName(a.Host))
 		}
+		if a.Pool = strings.TrimSpace(a.Pool); a.Pool != "" {
+			tmp := PlanTask{
+				Pool:       a.Pool,
+				Machine:    strings.TrimSpace(a.Machine),
+				Cwd:        strings.TrimSpace(a.Cwd), // a project route matches the directory (applyTaskPool)
+				Launcher:   strings.TrimSpace(a.Launcher),
+				Model:      strings.TrimSpace(a.Model),
+				Effort:     strings.TrimSpace(a.Effort),
+				Speed:      strings.TrimSpace(a.Speed),
+				Permission: a.PermissionMode,
+			}
+			if err := s.applyTaskPool(ctx, &tmp); err != nil {
+				return "", fmt.Errorf("%w; no agent was started", err)
+			}
+			a.Machine = tmp.Machine
+			a.Launcher = tmp.Launcher
+			a.Model = tmp.Model
+			a.Effort = tmp.Effort
+			a.Speed = tmp.Speed
+			a.PermissionMode = tmp.Permission
+		}
 		am, ok := s.machineByName(ctx, a.Machine)
 		if !ok {
 			return "", fmt.Errorf("unknown machine %q (machines: %s)", a.Machine, s.machineIDs(ctx))
@@ -861,18 +886,25 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		tier := strings.TrimSpace(a.Tier)
 		var tierChoice *tierPick // the tier's candidate when the tier gives the start its launcher
 		if tier != "" {
-			pick, err := s.pickTierCandidate(ctx, tier, tierFacts{Machine: am.ID})
+			pick, err := s.pickTierCandidate(ctx, tier, tierFacts{
+				Machine: am.ID, Launcher: strings.TrimSpace(a.Launcher), Model: a.Model,
+			})
 			if err != nil {
 				return "", fmt.Errorf("%w; no agent was started", err)
 			}
 			t := pick.Tier
 			model := a.Model
-			if !layTier(t, &a.Launcher, &a.Model, &a.Effort) {
+			layModel := a.Model
+			if a.Model != "" && pick.ResolvedModel != "" {
+				layModel = pick.ResolvedModel
+			}
+			if !layTier(t, &a.Launcher, &layModel, &a.Effort) {
 				tier = "" // a launcher of its own: the tier gives it nothing
 			} else {
+				model, a.Model = layModel, layModel
 				tierChoice = &pick
 				a.Host = cmp.Or(a.Host, t.startHost())
-				if a.Speed == "" && (model == "" || model == t.Model) {
+				if a.Speed == "" && (model == "" || proto.SameLauncherModel(model, t.Model)) {
 					a.Speed = t.Speed
 				}
 				if a.PermissionMode == "" && t.PermissionMode != "" {
@@ -940,7 +972,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		}
 		// The admission gate refuses a too-busy computer before the user is asked to approve anything.
 		gated, _ := run["launcher"].(string)
-		if err := s.checkAgentStart(ctx, am.ID, s.startLauncher(ctx, gated)); err != nil {
+		if err := s.checkAgentStartInPool(ctx, am.ID, s.startLauncher(ctx, gated), a.Pool); err != nil {
 			s.savePlacement(ctx, decision)
 			return "", fmt.Errorf("%w; no agent was started", err)
 		}
@@ -1007,7 +1039,10 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		// A launcher that failed its health check here runs on a machine where it works (launcher_health_check.go).
 		picked, _ := params["launcher"].(string)
 		launcher := s.startLauncher(ctx, picked)
-		alt, note, moved := s.healthDetour(ctx, am, launcher)
+		alt, note, moved := am, "", false
+		if a.Pool == "" { // a pool chose the computer among its own: the detour chooses among every computer
+			alt, note, moved = s.healthDetour(ctx, am, launcher)
+		}
 		decision.Reason = note
 		if moved {
 			decision.Choice = alt.ID
@@ -1138,7 +1173,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		// Last look on the machine it will really start on (a health detour may have changed am): re-check and hold
 		// its admission slot across the session.start call.
 		final, _ := params["launcher"].(string)
-		release, err := s.admitAgentStart(sctx, am.ID, s.startLauncher(ctx, final))
+		release, err := s.admitAgentStartInPool(sctx, am.ID, s.startLauncher(ctx, final), a.Pool)
 		if err != nil {
 			s.savePlacement(ctx, decision)
 			failBeforeStart(err.Error())
@@ -1521,6 +1556,9 @@ func (s *Service) toolAskUser(ctx context.Context, machine, sessionID string, ar
 	if a.DecisionScope == "internal" && (a.WhyOwner != "" || a.OwnerAction != "") {
 		return "", errors.New("an owner reason or personal action cannot be labelled internal")
 	}
+	if a.DecisionScope == "internal" && s.justMeNow(machine, sessionID) {
+		return "", errors.New("cannot route an internal ask_user during a private (Just me) turn: decide execution details yourself or supply why_owner/owner_action for an owner decision")
+	}
 	expires := now.Add(askUserWait)
 	if !deadline.At.IsZero() {
 		// The deadline is kept as a time in the question's arguments (askDeadlineOf reads it back when it expires), and
@@ -1539,7 +1577,8 @@ func (s *Service) toolAskUser(ctx context.Context, machine, sessionID string, ar
 	}
 	ix := proto.Interaction{
 		ID: "ix_" + randomHex(6), MachineID: machine, SessionID: sessionID, SessionTitle: "Persona", Kind: proto.IxQuestion, CanCancel: true,
-		ToolName: "ask_user", ToolInput: args, CreatedAt: now.UTC(), ExpiresAt: expires.UTC(),
+		ToolName: "ask_user", ToolInput: args, DecisionClass: askUserDecisionClass(a.WhyOwner, a.OwnerAction),
+		CreatedAt: now.UTC(), ExpiresAt: expires.UTC(),
 	}
 	if c, ok := s.session(ctx, machine, sessionID); ok {
 		ix.Cwd = c.Cwd
@@ -2118,7 +2157,9 @@ func (s *Service) describeAgents(ctx context.Context, state, machine, query stri
 			b.WriteString(" · muted")
 		}
 		b.WriteString("\n")
-		if (state == "done" || state == "muted") && c.Work != nil && c.Work.Phase != proto.WorkWorking && c.Work.Line != "" {
+		// The work conclusion, where the snapshot gives a count and this filter for the rows (done, muted, and unread
+		// since #16606): what the row said there is read here.
+		if (state == "done" || state == "muted" || state == proto.StateUnread) && c.Work != nil && c.Work.Phase != proto.WorkWorking && c.Work.Line != "" {
 			fmt.Fprintf(&b, "    结论：%s\n", clip(oneLine(c.Work.Line), 200)) // i18n-ignore: agents_list output for the model, as the lines around it
 		}
 		for _, w := range runningWorkflows(c, now) { // its turn ended to wait for them: not done (#2935)

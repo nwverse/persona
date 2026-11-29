@@ -17,7 +17,6 @@
   "quota_5h": "5h {percent}",
   "quota_week": "weekly {percent}",
   "quota_warn": "Quota is running low; ultracode uses it up faster",
-  "start_refused": "Couldn't start with ultracode: {error}. Retry starts without it",
   "send_waits": "Sends once the ultracode change applies after this turn",
   "plan_label_default": "ultracode default",
   "plan_default": "Uses the launch defaults. Click to request ultracode",

@@ -2,28 +2,29 @@
 // Shared framing (top navigation bar, owning assistant context, header card, projection issues)
 // and canonical capability mounting slots consumed by built-in services, extensions, standalone
 // channels/connectors, and standalone push/subscription sources.
-import { useEffect, useState, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
 import { t } from "../../../i18n";
-import { api } from "../../../lib/api";
 import { settingsTarget, type ChannelDetail } from "../../../lib/channels";
 import { connectorBrand, type ConnectorTone } from "../../../lib/connectors";
 import { ago } from "../../../lib/format";
 import type { IntegrationOrigin, IntegrationSectionKind } from "../../../lib/integrations-projection-wire";
-import { ownerHeaders, sameManager, useShownManager } from "../../../lib/manager-choice";
+import { useShownManager } from "../../../lib/manager-choice";
 import { managerOf, useRoster } from "../../../lib/managers";
 import { navigate } from "../../../lib/router";
+import { ownedAssistant } from "../../../lib/scoped-assistant-api";
 import { subscriptionsHref, type SubscriptionCounts, type SubscriptionsScope } from "../../../lib/subscriptions";
-import { Button, cx, IconButton, Spinner } from "../../../ui/atoms";
+import { Button, cx, IconButton } from "../../../ui/atoms";
 import { BrandMark } from "../../../ui/BrandMark";
 import { ChannelMark } from "../../../ui/ChannelMark";
 import { Icon } from "../../../ui/icons";
 import { countsText } from "../../subscriptions/SubscriptionsEntry";
 import { settingsHref } from "../href";
-import { OwnerMark } from "../OwnerMark";
-import { Group, Pill, Row, SettingsHint } from "../SettingsParts";
+import { Group, Row, SettingsHint } from "../SettingsParts";
 import type { IntegrationSectionId } from "./model";
+import { CrossAssistantBanner, IntegrationHero, ReadOnlyBanner, SectionHeading } from "./primitives";
 import { projectionStatus } from "./projectedCatalog";
 import { ProjectionDetailIssues, type ProjectedDetail } from "./projectedDetail";
+import { useScopedAssistant } from "./useScopedAssistant";
 
 const CONN_DOT: Record<ConnectorTone, string> = {
   green: "bg-green",
@@ -40,15 +41,47 @@ export interface IntegrationDetailSlots {
   extensionSettings?: ReactNode;
   informationAccess?: ReactNode;
   lifecycle?: ReactNode;
+  danger?: ReactNode;
+}
+
+export type IntegrationOrderedSlot = "connection" | "channel" | "inbox" | "externalSources" | "extensionSettings";
+
+const DEFAULT_SLOT_ORDER: readonly IntegrationOrderedSlot[] = [
+  "connection",
+  "channel",
+  "inbox",
+  "externalSources",
+  "extensionSettings",
+];
+
+const IntegrationDetailCloseContext = createContext<(() => void) | undefined>(undefined);
+
+/** Supplies a split-pane close handler to any nested IntegrationDetailShell without threading props through built-in details. */
+export function IntegrationDetailCloseProvider({
+  onClose,
+  children,
+}: {
+  onClose?: () => void;
+  children: ReactNode;
+}) {
+  const inherited = useContext(IntegrationDetailCloseContext);
+  const value = onClose ?? inherited;
+  return (
+    <IntegrationDetailCloseContext.Provider value={value}>
+      {children}
+    </IntegrationDetailCloseContext.Provider>
+  );
 }
 
 export interface IntegrationDetailShellProps {
   id: string;
   kind: "builtin" | "extension" | "source";
   resourceKey: string;
-  manager?: string;
+  manager: string;
   onBack?: () => void;
   backLabel?: string;
+  /** Optional desktop split-pane close action (renders an explicit ✕ button in the detail bar). */
+  onClose?: () => void;
   onSwitchAssistant?: () => void;
   onRefresh?: () => void;
   refreshDisabled?: boolean;
@@ -58,10 +91,19 @@ export interface IntegrationDetailShellProps {
   status?: ReactNode;
   headerLoading?: boolean;
   headerBody?: ReactNode;
+  heroControl?: ReactNode;
+  heroActionStrip?: ReactNode;
+  heroActionTone?: "neutral" | "caution" | "danger";
+  readOnlyNotice?: ReactNode;
+  readOnlyAction?: ReactNode;
   hideHeaderCard?: boolean;
   projection?: ProjectedDetail;
   banner?: ReactNode;
   slots: IntegrationDetailSlots;
+  /** Optional custom slot ordering for dynamic priority (e.g. GitHub connected vs disconnected). */
+  slotOrder?: readonly IntegrationOrderedSlot[];
+  /** Optional per-section heading overrides; pass `""` for `management` to omit the outer heading above a standalone DangerZone. */
+  sectionTitles?: Partial<Record<IntegrationSectionId, string>>;
   footer?: ReactNode;
   dialogs?: ReactNode;
 }
@@ -112,7 +154,7 @@ function SectionBlock({
 }) {
   return (
     <section data-integration-section={id} data-integration-slot={slot} aria-label={title} className="mb-6">
-      <h2 className="mb-2 px-1 text-label font-semibold text-ink-3">{title}</h2>
+      <SectionHeading title={title} />
       {children}
     </section>
   );
@@ -120,14 +162,15 @@ function SectionBlock({
 
 /**
  * Capability-composed detail container shell.
- * Enforces one consistent header, owning-assistant bar, and canonical capability slot order:
+ * Enforces L1-L4 attention hierarchy, one consistent header, cross-assistant/read-only framing,
+ * and canonical capability slot order:
  *   1. connection
  *   2. conversation_and_push (channel)
  *   3. inbox_and_sync (inbox)
  *   4. external_sources (ConnectorExternalSourceSettings — always after Inbox & Sync)
  *   5. extension_configuration (extension-settings)
- *   6. information_access (ExtensionInfoAccess)
- *   7. lifecycle (management)
+ *   6. information_access (ExtensionInfoAccess — folded into L4 maintenance card)
+ *   7. lifecycle & danger (L4 maintenance card + bottom DangerZone)
  */
 export function IntegrationDetailShell({
   id,
@@ -136,6 +179,7 @@ export function IntegrationDetailShell({
   manager,
   onBack,
   backLabel,
+  onClose,
   onSwitchAssistant,
   onRefresh,
   refreshDisabled = false,
@@ -145,17 +189,110 @@ export function IntegrationDetailShell({
   status,
   headerLoading = false,
   headerBody,
+  heroControl,
+  heroActionStrip,
+  heroActionTone,
+  readOnlyNotice,
+  readOnlyAction,
   hideHeaderCard = false,
   projection,
   banner,
   slots,
+  slotOrder = DEFAULT_SLOT_ORDER,
+  sectionTitles,
   footer,
   dialogs,
 }: IntegrationDetailShellProps) {
   const roster = useRoster();
   const shown = useShownManager();
-  const crossAssistant = Boolean(manager && !sameManager(manager, shown));
-  const ownerName = manager ? managerOf(roster, manager)?.name ?? manager : "";
+  const contextClose = useContext(IntegrationDetailCloseContext);
+  const closeHandler = onClose ?? contextClose;
+  const crossAssistant = manager !== shown;
+  const ownerName = managerOf(roster, manager)?.name ?? manager;
+  const headerActions = (onRefresh || closeHandler) ? (
+    <>
+      {onRefresh && (
+        <IconButton
+          icon="retry"
+          label={t("settings-integrations.refresh")}
+          onClick={onRefresh}
+          disabled={refreshDisabled}
+        />
+      )}
+      {closeHandler && (
+        <span data-integration-detail-close className="inline-flex">
+          <IconButton
+            icon="x"
+            label={t("settings-integrations.close_detail")}
+            onClick={closeHandler}
+          />
+        </span>
+      )}
+    </>
+  ) : undefined;
+  // Fold refresh and split-pane close into the Hero header; only render the top bar for single-column Back or headerless panes.
+  const showTopBar = Boolean(onBack || (hideHeaderCard && headerActions));
+  const hasManagement = Boolean(slots.informationAccess || slots.lifecycle || slots.danger);
+  const managementTitle = sectionTitles?.management !== undefined
+    ? sectionTitles.management
+    : kind === "builtin" && !slots.informationAccess && !slots.lifecycle
+      ? ""
+      : t("settings-integrations.section_management");
+
+  const renderOrderedSlot = (slotKey: IntegrationOrderedSlot) => {
+    switch (slotKey) {
+      case "connection":
+        return slots.connection ? (
+          <SectionBlock
+            key="connection"
+            id="connection"
+            slot="connection"
+            title={sectionTitles?.connection ?? t("settings-integrations.section_connection")}
+          >
+            {slots.connection}
+          </SectionBlock>
+        ) : null;
+      case "channel":
+        return slots.channel ? (
+          <SectionBlock
+            key="channel"
+            id="channel"
+            slot="conversation_and_push"
+            title={sectionTitles?.channel ?? t("settings-integrations.section_channel")}
+          >
+            {slots.channel}
+          </SectionBlock>
+        ) : null;
+      case "inbox":
+        return slots.inbox ? (
+          <SectionBlock
+            key="inbox"
+            id="inbox"
+            slot="inbox_and_sync"
+            title={sectionTitles?.inbox ?? t("settings-integrations.section_inbox")}
+          >
+            {slots.inbox}
+          </SectionBlock>
+        ) : null;
+      case "externalSources":
+        return slots.externalSources ? (
+          <div key="externalSources" data-integration-slot="external_sources">
+            {slots.externalSources}
+          </div>
+        ) : null;
+      case "extensionSettings":
+        return slots.extensionSettings ? (
+          <SectionBlock
+            key="extensionSettings"
+            id="extension-settings"
+            slot="extension_configuration"
+            title={sectionTitles?.["extension-settings"] ?? t("settings-integrations.section_extension_settings")}
+          >
+            {slots.extensionSettings}
+          </SectionBlock>
+        ) : null;
+    }
+  };
 
   return (
     <div
@@ -163,107 +300,78 @@ export function IntegrationDetailShell({
       data-integration-kind={kind}
       data-integration-resource={resourceKey}
     >
-      <div data-integration-detail-bar className="mb-3 flex flex-wrap items-center gap-2">
-        {onBack && (
-          <Button tone="quiet" icon="chevronLeft" onClick={onBack} className="touch-hit -ml-2">
-            {backLabel ?? t("settings-integrations.back")}
-          </Button>
-        )}
-        <OwnerMark manager={manager} />
-        {crossAssistant && onSwitchAssistant && ownerName && (
-          <Button
-            tone="secondary"
-            size="sm"
-            className="touch-hit"
-            testId="integration-detail-switch-assistant"
-            onClick={onSwitchAssistant}
-          >
-            {t("settings-integrations.switch_assistant_integrations", { name: ownerName })}
-          </Button>
-        )}
-        <span className="flex-1" />
-        {onRefresh && (
-          <IconButton
-            icon="retry"
-            label={t("settings-integrations.refresh")}
-            onClick={onRefresh}
-            disabled={refreshDisabled}
-          />
-        )}
-      </div>
+      {showTopBar && (
+        <div data-integration-detail-bar className="mb-3 flex flex-wrap items-center gap-2">
+          {onBack && (
+            <Button tone="quiet" icon="chevronLeft" onClick={onBack} className="touch-hit -ml-2">
+              {backLabel ?? t("settings-integrations.back")}
+            </Button>
+          )}
+          {hideHeaderCard && headerActions && (
+            <>
+              <span className="flex-1" />
+              {headerActions}
+            </>
+          )}
+        </div>
+      )}
+
+      {crossAssistant && manager && (
+        <CrossAssistantBanner
+          manager={manager}
+          ownerName={ownerName}
+          onSwitchAssistant={onSwitchAssistant}
+        />
+      )}
 
       {!hideHeaderCard && (
-        <section className="mb-6 overflow-hidden rounded-card bg-surface shadow-card">
-          <div className="flex items-center gap-3 px-4 py-3.5">
-            {mark}
-            <div className="min-w-0 flex-1">
-              <div className="flex min-w-0 items-center gap-2">
-                {title && <h1 className="truncate text-card-title font-semibold text-ink">{title}</h1>}
-                {badge && <Pill>{badge}</Pill>}
-              </div>
-              {status && (
-                <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-label text-ink-3">
-                  {status}
-                </div>
-              )}
-            </div>
-            {headerLoading && <Spinner />}
-          </div>
-          {headerBody && (
-            <div className="flex flex-col gap-1.5 border-t border-line px-4 py-3">
-              {headerBody}
-            </div>
-          )}
-        </section>
+        <IntegrationHero
+          mark={mark}
+          title={title}
+          badge={badge}
+          status={status}
+          loading={headerLoading}
+          control={heroControl}
+          actions={headerActions}
+          body={headerBody}
+          actionStrip={heroActionStrip}
+          actionTone={heroActionTone}
+        />
       )}
+
+      {readOnlyNotice && <ReadOnlyBanner reason={readOnlyNotice} action={readOnlyAction} />}
 
       <ProjectionDetailIssues projection={projection} />
       {banner}
 
-      {slots.connection && (
-        <SectionBlock id="connection" slot="connection" title={t("settings-integrations.section_connection")}>
-          {slots.connection}
-        </SectionBlock>
-      )}
+      {slotOrder.map(renderOrderedSlot)}
 
-      {slots.channel && (
-        <SectionBlock id="channel" slot="conversation_and_push" title={t("settings-integrations.section_channel")}>
-          {slots.channel}
-        </SectionBlock>
-      )}
-
-      {slots.inbox && (
-        <SectionBlock id="inbox" slot="inbox_and_sync" title={t("settings-integrations.section_inbox")}>
-          {slots.inbox}
-        </SectionBlock>
-      )}
-
-      {slots.externalSources && (
-        <div data-integration-slot="external_sources">
-          {slots.externalSources}
-        </div>
-      )}
-
-      {slots.extensionSettings && (
-        <SectionBlock
-          id="extension-settings"
-          slot="extension_configuration"
-          title={t("settings-integrations.section_extension_settings")}
+      {hasManagement && (
+        <section
+          data-integration-section="management"
+          aria-label={managementTitle || t("settings-integrations.section_management")}
+          className="mb-6"
         >
-          {slots.extensionSettings}
-        </SectionBlock>
-      )}
-
-      {slots.informationAccess && (
-        <div data-integration-slot="information_access">
-          {slots.informationAccess}
-        </div>
-      )}
-
-      {slots.lifecycle && (
-        <SectionBlock id="management" slot="lifecycle" title={t("settings-integrations.section_management")}>
-          {slots.lifecycle}
-        </SectionBlock>
+          {managementTitle && <SectionHeading title={managementTitle} />}
+          {(slots.informationAccess || slots.lifecycle) && (
+            <div
+              data-integration-maintenance
+              className="mb-6 divide-y divide-line overflow-hidden rounded-card bg-surface shadow-card"
+            >
+              {slots.informationAccess && (
+                <div data-integration-slot="information_access" className="divide-y divide-line empty:hidden">
+                  {slots.informationAccess}
+                </div>
+              )}
+              {slots.lifecycle && (
+                <div data-integration-slot="lifecycle" className="divide-y divide-line empty:hidden">
+                  {slots.lifecycle}
+                </div>
+              )}
+            </div>
+          )}
+          {slots.danger}
+        </section>
       )}
 
       {footer}
@@ -279,7 +387,7 @@ export function LastChannelEvent({ detail }: { detail: ChannelDetail | null }) {
 }
 
 export function ProjectedStatus({ projection, channel }: { projection: ProjectedDetail; channel?: ChannelDetail | null }) {
-  const status = projectionStatus(projection.detail.item.availability);
+  const status = projectionStatus(projection.detail.item.availability, projection.detail.item.ref);
   return (
     <>
       <span aria-hidden className={cx("size-1.5 shrink-0 rounded-full", CONN_DOT[status.tone])} />
@@ -323,31 +431,40 @@ export function BuiltinMark({ id, channel }: { id: string; channel?: ChannelDeta
 }
 
 // Use the same summary for the row and its section so a subscription-only section needs one read.
-export function IntegrationSubscriptions({ counts, scope, onOpen }: {
+export function IntegrationSubscriptionsRow({ counts, scope, onOpen }: {
+  counts: SubscriptionCounts;
+  scope: NonNullable<SubscriptionsScope>;
+  onOpen?: (state: string) => void;
+}) {
+  return (
+    <Row
+      icon="loop"
+      label={t("subscriptions.row")}
+      hint={countsText(counts)}
+      onClick={() => (onOpen ? onOpen(JSON.stringify(scope)) : navigate(subscriptionsHref(scope)))}
+    />
+  );
+}
+
+export function IntegrationSubscriptions(props: {
   counts: SubscriptionCounts;
   scope: NonNullable<SubscriptionsScope>;
   onOpen?: (state: string) => void;
 }) {
   return (
     <Group>
-      <Row
-        icon="loop"
-        label={t("subscriptions.row")}
-        hint={countsText(counts)}
-        onClick={() => (onOpen ? onOpen(JSON.stringify(scope)) : navigate(subscriptionsHref(scope)))}
-      />
+      <IntegrationSubscriptionsRow {...props} />
     </Group>
   );
 }
 
 export function openSettingsTarget(
   url: string,
-  manager: string | undefined,
+  manager: string,
   onSettings?: (url: string, manager?: string) => void,
 ) {
   if (onSettings) {
-    if (manager) onSettings(url, manager);
-    else onSettings(url);
+    onSettings(url, manager);
     return;
   }
   const parsed = settingsTarget(url);
@@ -359,11 +476,12 @@ export function isGitHubIntegration(id: string, connectorIds: readonly string[] 
   return id === "github" || connectorIds.includes("github") || (repoProviders?.includes("github") ?? false);
 }
 
-export function SavedRepositoriesShortcut({ manager, onSettings }: { manager?: string; onSettings?: (url: string, manager?: string) => void }) {
+export function SavedRepositoriesRow({ manager, onSettings }: { manager: string; onSettings?: (url: string, manager?: string) => void }) {
+  const { client } = useScopedAssistant(ownedAssistant(manager), "assistant-settings", "repositories");
   const [count, setCount] = useState<number | null>(null);
   useEffect(() => {
     let alive = true;
-    api<{ repositories?: unknown[] }>("/assistant/repositories", { headers: ownerHeaders(manager) })
+    client.read<{ repositories?: unknown[] }>("/assistant/repositories")
       .then((res) => {
         if (alive && Array.isArray(res?.repositories)) setCount(res.repositories.length);
       })
@@ -371,41 +489,53 @@ export function SavedRepositoriesShortcut({ manager, onSettings }: { manager?: s
     return () => {
       alive = false;
     };
-  }, [manager]);
+  }, [client]);
 
   return (
+    <Row
+      anchor="saved-repositories-shortcut"
+      icon="git"
+      label={t("settings-integrations.saved_repositories_title")}
+      hint={t("settings-integrations.saved_repositories_hint")}
+      wrapHint
+      onClick={() => openSettingsTarget("settings/persona#repositories", manager, onSettings)}
+    >
+      {count !== null ? (
+        <span className="tabular-nums">
+          {count === 0
+            ? t("settings-integrations.saved_repositories_empty")
+            : t("settings-integrations.saved_repositories_count", { count })}
+        </span>
+      ) : undefined}
+    </Row>
+  );
+}
+
+export function SavedRepositoriesShortcut(props: Parameters<typeof SavedRepositoriesRow>[0]) {
+  return (
     <Group anchor="integration-saved-repositories">
-      <Row
-        anchor="saved-repositories-shortcut"
-        icon="git"
-        label={t("settings-integrations.saved_repositories_title")}
-        hint={t("settings-integrations.saved_repositories_hint")}
-        wrapHint
-        onClick={() => openSettingsTarget("settings/persona#repositories", manager, onSettings)}
-      >
-        {count !== null ? (
-          <span className="tabular-nums">
-            {count === 0
-              ? t("settings-integrations.saved_repositories_empty")
-              : t("settings-integrations.saved_repositories_count", { count })}
-          </span>
-        ) : undefined}
-      </Row>
+      <SavedRepositoriesRow {...props} />
     </Group>
   );
 }
 
-export function KnowledgeScopeShortcut({ manager, onSettings }: { manager?: string; onSettings?: (url: string, manager?: string) => void }) {
+export function KnowledgeScopeRow({ manager, onSettings }: { manager: string; onSettings?: (url: string, manager?: string) => void }) {
+  return (
+    <Row
+      anchor="knowledge-scope-shortcut"
+      icon="filter"
+      label={t("settings-integrations.knowledge_scope_title")}
+      hint={t("settings-integrations.knowledge_scope_hint")}
+      wrapHint
+      onClick={() => openSettingsTarget("settings/knowledge#knowledge-items", manager, onSettings)}
+    />
+  );
+}
+
+export function KnowledgeScopeShortcut(props: Parameters<typeof KnowledgeScopeRow>[0]) {
   return (
     <Group anchor="integration-knowledge-scope">
-      <Row
-        anchor="knowledge-scope-shortcut"
-        icon="filter"
-        label={t("settings-integrations.knowledge_scope_title")}
-        hint={t("settings-integrations.knowledge_scope_hint")}
-        wrapHint
-        onClick={() => openSettingsTarget("settings/knowledge#knowledge-items", manager, onSettings)}
-      />
+      <KnowledgeScopeRow {...props} />
     </Group>
   );
 }

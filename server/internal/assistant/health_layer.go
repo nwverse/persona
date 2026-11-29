@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/apierr"
-	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/deeplink"
 	"net/http"
 	"slices"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/deeplink"
+	"github.com/nwverse/persona/server/internal/wireids"
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -90,6 +92,11 @@ func (h healthHost) ImportStore() healthhost.ImportStore {
 	return st
 }
 
+func (h healthHost) ArchiveStore() healthhost.ArchiveStore {
+	st, _ := h.s.store().(healthhost.ArchiveStore)
+	return st
+}
+
 func (h healthHost) WaterExtensions() healthhost.WaterExtensions {
 	e, _ := h.s.hub.(waterExtensions)
 	return e
@@ -139,7 +146,7 @@ func (h healthHost) CardShown(ctx context.Context, c assistantwire.StrengthCard)
 		h.s.logf("Health card: %v", err)
 		return
 	}
-	h.s.event(ctx, map[string]any{"type": "assistant_feed", "conversation": c.Conversation, "item": FeedItem{ID: c.FeedID, Conversation: c.Conversation, At: c.At, Kind: feedView, Ref: c.ID, Body: body}})
+	h.s.broadcastFeedItem(ctx, c.Conversation, FeedItem{ID: c.FeedID, Conversation: c.Conversation, At: c.At, Kind: feedView, Ref: c.ID, Body: body})
 }
 func (h healthHost) CardChanged(ctx context.Context, c assistantwire.StrengthCard) {
 	if c.CreatedAt.IsZero() {
@@ -157,7 +164,8 @@ func (h healthHost) CardChanged(ctx context.Context, c assistantwire.StrengthCar
 		h.s.logf("Health card: %v", err)
 		return
 	}
-	h.s.event(ctx, map[string]any{"type": "assistant_view", "conversation": c.Conversation, "view": wire.AssistantView{ID: c.ID, Conversation: c.Conversation, Version: c.Version, View: *v, CreatedAt: c.CreatedAt, UpdatedAt: c.At}})
+	h.s.conversationEvent(ctx, c.Conversation, assistantwire.AssistantViewEvent{Conversation: wireids.ConversationID(c.Conversation),
+		Type: assistantwire.AssistantViewChanged, View: wire.AssistantView{ID: c.ID, Conversation: c.Conversation, Version: c.Version, View: *v, CreatedAt: c.CreatedAt, UpdatedAt: c.At}})
 }
 func (h healthHost) PageLink(ctx context.Context, ui, state string) string {
 	base := h.s.webBase(ctx)

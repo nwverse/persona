@@ -1,4 +1,4 @@
-// More's own visibility (#13798), with synthetic extension pages and hub navigation, never a live account.
+// More's automatic visibility (#18009), with synthetic extension pages and hub navigation, never a live account.
 // Start the mock with MOCK_EXTENSIONS=1 MOCK_EXTENSION_COLUMNS=1 and a web origin pointed at it.
 // node web/e2e/sidebar-more.mjs <loopback web URL> <artifact directory> [Chromium executable]
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -44,11 +44,11 @@ const navigation = (p, method, body) => p.evaluate(async ([method, body]) => {
 }, [method, body]);
 const prefs = (p) => p.evaluate(() => JSON.parse(localStorage.getItem("sidebar.pages") ?? "{}"));
 const more = (p) => p.locator('[data-sidebar-rows] button[aria-expanded]').filter({ hasText: "更多" });
-const moreSwitch = (p) => p.locator('[data-settings-group="sidebar-pages"] [data-sidebar-more] [role="switch"]');
-async function editor(p, width) {
+async function settingsGroup(p, width) {
   await p.goto(root + (width < 640 ? "/settings?tab=general" : "/settings"));
-  await moreSwitch(p).waitFor();
-  return moreSwitch(p);
+  const group = p.locator('[data-settings-group="sidebar-pages"]');
+  await group.waitFor();
+  return group;
 }
 
 let failed = false;
@@ -61,60 +61,56 @@ try {
   await p.locator('[data-sidebar-rows]').waitFor();
   await p.waitForFunction(() => JSON.parse(localStorage.getItem("sidebar.pages") ?? "{}").hidden?.includes("kb"));
   await more(p).waitFor();
-  check("More is visible by default", await more(p).getAttribute("aria-expanded") === "false" && (await more(p).textContent()).includes("更多"), await more(p).textContent());
-
-  const sw = await editor(p, 1440);
-  await sw.click();
-  await p.waitForFunction(() => JSON.parse(localStorage.getItem("sidebar.pages") ?? "{}").more === false);
-  check("the switch hides the sidebar row immediately", await more(p).count() === 0);
+  check("More is visible while it holds a page", await more(p).getAttribute("aria-expanded") === "false" && (await more(p).textContent()).includes("更多"), await more(p).textContent());
   check("Settings stays fixed", await p.locator('[data-sidebar-rows] a').filter({ hasText: "设置" }).count() > 0);
-  await p.waitForFunction(() => JSON.parse(localStorage.getItem("sidebar.pages") ?? "{}").more === false);
-  const saved = await navigation(p, "GET");
-  check("the hub stores More off without dropping its pages", saved.pages?.more === false && saved.pages?.hidden?.includes("kb"), saved.pages);
-  const second = await device();
-  await second.p.waitForFunction(() => JSON.parse(localStorage.getItem("sidebar.pages") ?? "{}").more === false);
-  check("a second browser follows the hub", await more(second.p).count() === 0);
-  await second.context.close();
 
+  await navigation(p, "PUT", { pages: { order: [], shown: [], hidden: ["kb"], more: false } });
   await p.reload();
   await p.locator('[data-sidebar-rows]').waitFor();
-  check("the choice survives a reload", await more(p).count() === 0);
-  await p.getByRole("button", { name: "收起侧边栏" }).click();
-  await p.getByRole("button", { name: "展开侧边栏" }).waitFor();
-  check("the icon rail has no More menu", await p.locator('button[aria-label^="更多（"]').count() === 0);
-  await p.screenshot({ path: join(shots, "rail-light.png") });
-  await p.getByRole("button", { name: "展开侧边栏" }).click();
-  await editor(p, 1440);
-  await sw.click();
-  await p.waitForFunction(() => JSON.parse(localStorage.getItem("sidebar.pages") ?? "{}").more === true);
+  await p.waitForFunction(() => JSON.parse(localStorage.getItem("sidebar.pages") ?? "{}").hidden?.includes("kb"));
+  const local = await prefs(p);
+  check("a legacy More choice is dropped locally", !Object.hasOwn(local, "more"), local);
+  check("a legacy More=false record still leaves More visible", await more(p).count() === 1);
+  const saved = await navigation(p, "GET");
+  check("the page choice remains in the hub record", saved.pages?.hidden?.includes("kb"), saved.pages);
+
   await more(p).click();
   await p.locator('[data-sidebar-rows] a[href="/kb"]').waitFor();
-  check("restoring More restores its page", await p.locator('[data-sidebar-rows] a[href="/kb"]').textContent() === "知识库");
+  check("More opens its page", await p.locator('[data-sidebar-rows] a[href="/kb"]').textContent() === "知识库");
   await p.goto(`${root}/kb`);
   await p.waitForURL(`${root}/kb`);
-  await more(p).click();
-  await editor(p, 1440);
-  await sw.click();
-  await p.waitForFunction(() => JSON.parse(localStorage.getItem("sidebar.pages") ?? "{}").more === false);
-  await p.goto(`${root}/kb`);
-  await p.waitForURL(`${root}/kb`);
-  check("hiding More does not redirect an open page", new URL(p.url()).pathname === "/kb");
+  check("a direct link still opens its page", new URL(p.url()).pathname === "/kb");
+
+  const group = await settingsGroup(p, 1440);
+  check("Settings has no hide-More control", await group.locator("[data-sidebar-more]").count() === 0);
+  check("Settings has no Show More copy", !(await group.textContent()).includes("显示「更多」"));
+
+  const kbSwitch = group.locator('button[role="switch"][aria-label="在侧边栏显示「知识库」"]');
+  check("the page can return to the normal list", await kbSwitch.getAttribute("aria-checked") === "false");
+  await kbSwitch.click();
+  await p.waitForFunction(() => JSON.parse(localStorage.getItem("sidebar.pages") ?? "{}").hidden?.length === 0);
+  check("the page returns to the normal list", await p.locator('[data-sidebar-rows] a[href="/kb"]').count() === 1);
+  check("extension pages remain in the normal list", await p.locator('[data-sidebar-rows] a[href^="/extension/"]').count() > 0);
+  check("More hides when it holds no page", await more(p).count() === 0);
   await laptop.context.close();
 
   for (const theme of ["light", "dark"]) {
     for (const width of [1440, 390]) {
       const d = await device({ width, height: width === 1440 ? 900 : 844, theme, size: width === 1440 && theme === "dark" ? "large" : "standard" });
-      await d.p.waitForFunction(() => JSON.parse(localStorage.getItem("sidebar.pages") ?? "{}").more === false);
+      await navigation(d.p, "PUT", { pages: { order: [], shown: [], hidden: ["kb"], more: false } });
+      await d.p.reload();
+      await d.p.locator('[data-sidebar-rows]').waitFor();
+      await d.p.waitForFunction(() => JSON.parse(localStorage.getItem("sidebar.pages") ?? "{}").hidden?.includes("kb"));
       if (width === 390) {
         await d.p.getByRole("button", { name: /侧边栏/ }).first().click();
         await d.p.locator('nav[aria-label="页面"]').waitFor();
-        check(`${theme} phone: More's grid button is absent`, await d.p.locator('nav[aria-label="页面"] button[aria-haspopup="menu"]').count() === 0);
+        check(`${theme} phone: More's grid button is present`, await d.p.locator('nav[aria-label="页面"] button[aria-haspopup="menu"]').count() > 0);
       } else {
-        check(`${theme} wide: More's row is absent`, await more(d.p).count() === 0);
+        check(`${theme} wide: More's row is present`, await more(d.p).count() === 1);
       }
       await d.p.screenshot({ path: join(shots, `sidebar-${theme}-${width}.png`) });
-      await editor(d.p, width);
-      await d.p.locator('[data-sidebar-more]').scrollIntoViewIfNeeded();
+      const panel = await settingsGroup(d.p, width);
+      await panel.scrollIntoViewIfNeeded();
       await d.p.screenshot({ path: join(shots, `setting-${theme}-${width}.png`) });
       await d.context.close();
     }

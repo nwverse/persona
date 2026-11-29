@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // The To-dos view (#10226, docs/assistant/todo-status-sop.md "The hub's view") is the managers': each works out its own
@@ -120,11 +121,15 @@ func (h *Hub) todoImageFeatures() []string {
 }
 
 // todoListSums are the members of a merged to-dos list the hub adds up over its answers (mergeList, before the list's
-// validator is taken): counts, closed cursors and the optional todos_v2 board and shared blockers.
+// validator is taken): counts, closed cursors and the optional todos_v2 boards and shared blockers.
 func todoListSums(answers []listAnswer) map[string]json.RawMessage {
 	var all []json.RawMessage
 	var blockers []json.RawMessage
 	var boards []json.RawMessage
+	var boardsByManager map[assistantwire.ManagerID]json.RawMessage
+	if len(answers) > 1 {
+		boardsByManager = make(map[assistantwire.ManagerID]json.RawMessage)
+	}
 	for i := range answers {
 		if raw, ok := mergedMember(&answers[i], "todos", "counts"); ok {
 			all = append(all, raw)
@@ -134,6 +139,9 @@ func todoListSums(answers []listAnswer) map[string]json.RawMessage {
 		}
 		if raw, ok := mergedMember(&answers[i], "todos", "board"); ok && bytes.HasPrefix(bytes.TrimSpace(raw), []byte("{")) {
 			boards = append(boards, raw)
+			if boardsByManager != nil {
+				boardsByManager[assistantwire.ManagerID(answers[i].id)] = raw
+			}
 		}
 	}
 	var out map[string]json.RawMessage
@@ -151,6 +159,9 @@ func todoListSums(answers []listAnswer) map[string]json.RawMessage {
 			out = map[string]json.RawMessage{}
 		}
 		out["board"] = merged
+		if len(boardsByManager) > 0 {
+			out["boards_by_manager"], _ = json.Marshal(boardsByManager)
+		}
 	}
 	if cursors := todoClosedCursors(answers); len(cursors) > 0 {
 		if out == nil {
@@ -294,23 +305,14 @@ func todoClosedCursors(answers []listAnswer) map[string]todoClosedCursor {
 	return out
 }
 
-type mergedSharedBlocker struct {
-	Key     string   `json:"key"`
-	Kind    string   `json:"kind"`
-	Label   string   `json:"label"`
-	URL     string   `json:"url,omitempty"`
-	TodoIDs []string `json:"todo_ids"`
-	Count   int      `json:"count"`
-}
-
 func mergeSharedBlockers(all []json.RawMessage) (json.RawMessage, bool) {
 	if len(all) == 0 {
 		return nil, false
 	}
-	var valid [][]mergedSharedBlocker
+	var valid [][]assistantwire.TodoSharedBlocker
 	var first json.RawMessage
 	for _, raw := range all {
-		var list []mergedSharedBlocker
+		var list []assistantwire.TodoSharedBlocker
 		if json.Unmarshal(raw, &list) != nil || len(list) == 0 {
 			continue
 		}
@@ -326,8 +328,8 @@ func mergeSharedBlockers(all []json.RawMessage) (json.RawMessage, bool) {
 		return first, true
 	}
 	type group struct {
-		entry mergedSharedBlocker
-		todos map[string]bool
+		entry assistantwire.TodoSharedBlocker
+		todos map[wireids.TodoID]bool
 	}
 	groups := map[string]*group{}
 	for _, list := range valid {
@@ -337,10 +339,13 @@ func mergeSharedBlockers(all []json.RawMessage) (json.RawMessage, bool) {
 			}
 			g := groups[item.Key]
 			if g == nil {
-				g = &group{entry: item, todos: map[string]bool{}}
+				g = &group{entry: item, todos: map[wireids.TodoID]bool{}}
 				groups[item.Key] = g
-			} else if item.Label != "" && (g.entry.Label == "" || item.Label < g.entry.Label) {
-				g.entry.Label = item.Label
+			} else if item.TargetTodoID != "" && g.entry.TargetTodoID == "" {
+				g.entry = item
+			} else if (item.TargetTodoID != "") == (g.entry.TargetTodoID != "") &&
+				item.Label != "" && (g.entry.Label == "" || item.Label < g.entry.Label) {
+				g.entry.Label, g.entry.TargetStatus = item.Label, item.TargetStatus
 			}
 			for _, id := range item.TodoIDs {
 				if id != "" {
@@ -349,12 +354,12 @@ func mergeSharedBlockers(all []json.RawMessage) (json.RawMessage, bool) {
 			}
 		}
 	}
-	var merged []mergedSharedBlocker
+	var merged []assistantwire.TodoSharedBlocker
 	for _, g := range groups {
 		if len(g.todos) < 2 {
 			continue
 		}
-		ids := make([]string, 0, len(g.todos))
+		ids := make([]wireids.TodoID, 0, len(g.todos))
 		for id := range g.todos {
 			ids = append(ids, id)
 		}
@@ -366,7 +371,7 @@ func mergeSharedBlockers(all []json.RawMessage) (json.RawMessage, bool) {
 	if len(merged) == 0 {
 		return nil, false
 	}
-	slices.SortFunc(merged, func(a, b mergedSharedBlocker) int {
+	slices.SortFunc(merged, func(a, b assistantwire.TodoSharedBlocker) int {
 		return cmp.Or(cmp.Compare(b.Count, a.Count), cmp.Compare(a.Key, b.Key))
 	})
 	b, err := json.Marshal(merged)

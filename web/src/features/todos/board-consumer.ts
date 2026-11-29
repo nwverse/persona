@@ -194,17 +194,19 @@ export function consumeBoardStatusGroups(
         surfacedParent.set(sc.id, todo);
       }
 
-      const serverFoldedCount = entry.folded_count ?? 0;
+      const serverFoldedCount = entry.folded_count ?? entry.folded_child_ids?.length ?? 0;
+      // A full child summary is also present when the server leaves the children unfolded.
       if (folded.length > 0 || surfaced.length > 0 || (!matchesFilter && serverFoldedCount > 0)) {
+        const summary = matchesFilter ? undefined : entry.child_summary ?? todo.child_summary;
         const child = (todo: Todo, blocker: boolean): GoalChildEntry => {
           const section = placement.get(todo.id) ?? (blocker ? "waiting" : sec);
           return { todo, section, done: section === "done" || section === "cancelled", blocker };
         };
         const children = [...surfaced.map((c) => child(c, true)), ...folded.map((c) => child(c, false))];
-        const done = children.reduce((n, c) => n + (c.done ? 1 : 0), 0);
-        const total = matchesFilter
+        const done = summary?.done ?? children.filter((c) => c.done).length;
+        const total = summary?.total ?? (matchesFilter
           ? children.length
-          : Math.max(children.length, serverFoldedCount + surfaced.length);
+          : Math.max(children.length, serverFoldedCount + surfaced.length));
         goals.set(todo.id, {
           parentId: todo.id,
           done,
@@ -283,7 +285,7 @@ export function consumeBoardDirectionGroups({
       const td = byId.get(id);
       if (!td) continue;
       const section = sectionByTodo.get(id);
-      if (!includeDone && (section === "done" || section === "cancelled")) continue;
+      if (!includeDone && (section === "done" || section === "cancelled" || section === "shelved")) continue;
       if (matchesFilter && !matchesFilter(td)) continue;
       members.push(td);
     }
@@ -294,17 +296,32 @@ export function consumeBoardDirectionGroups({
       ? (group.label?.trim() || ungroupedLabel)
       : (group.label?.trim() || resolveFallbackName?.(group.direction_id)?.trim() || group.direction_id);
 
+    let working = group.counts.in_progress;
+    let needsYou = group.counts.needs_you;
+    let review = group.counts.pending_review;
+    if (matchesFilter) {
+      working = 0;
+      needsYou = 0;
+      review = 0;
+      for (const td of members) {
+        const sec = sectionByTodo.get(td.id);
+        if (sec === "waiting") needsYou += 1;
+        else if (sec === "working") working += 1;
+        else if (sec === "just_done") review += 1;
+      }
+    }
+
     const d: Direction = {
       id: isUngrouped ? "__ungrouped__" : group.direction_id,
       name: title,
       ...(isUngrouped ? { secretary: true } : {}),
       counts: {
-        working: group.counts.in_progress,
-        needs_you: group.counts.needs_you,
+        working,
+        needs_you: needsYou,
         stuck: 0,
-        review: group.counts.pending_review,
+        review,
       },
-      running: group.counts.in_progress > 0,
+      running: working > 0,
     };
 
     out.push({ d, todos: members, title });

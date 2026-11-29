@@ -9,7 +9,7 @@ import {
   checkUpdate, CONFIGURATION_VERSION, ConfigurationError,
   type ConfigurationDocument, type ConfigurationSource,
 } from "../../../lib/configuration/contract";
-import { fieldPath, type ExtensionField } from "../../../lib/extensions";
+import { fieldErrorPath, type ExtensionField, type ExtensionSecret } from "../../../lib/extensions";
 import { sameManager } from "../../../lib/manager-choice";
 import type { ResourceConfiguration } from "./resourceConfiguration";
 
@@ -18,14 +18,14 @@ export type BuiltinIntegrationId = "mail" | "feishu-bot" | "imessage" | "github"
 export type IntegrationResourceKind = "service" | "extension" | "channel" | "connector" | "push_source" | "subscription";
 
 export interface IntegrationResourceIdentity {
-  manager?: string;
+  manager: string;
   kind: IntegrationResourceKind;
   id: string;
 }
 
 /** Stable resource identity key `(manager, kind, id)` for mounting detail containers across layout changes. */
-export function integrationResourceKey(manager: string | undefined, kind: IntegrationResourceKind, id: string): string {
-  return JSON.stringify([manager ?? "", kind, id]);
+export function integrationResourceKey(manager: string, kind: IntegrationResourceKind, id: string): string {
+  return JSON.stringify([manager, kind, id]);
 }
 
 export type IntegrationTarget =
@@ -43,6 +43,7 @@ export type IntegrationTarget =
       id: string;
       name?: string;
       channelId?: string;
+      channelIds?: readonly string[];
       connectorId?: string;
       manager?: string;
     };
@@ -50,11 +51,11 @@ export type IntegrationTarget =
 /** Derives canonical `(manager, kind, id)` resource identity for a target and optional server projection. */
 export function resolveIntegrationResource(
   target: IntegrationTarget,
-  manager: string | undefined,
-  projectedRef?: { manager: string; kind: IntegrationResourceKind; id: string },
+  manager: string,
+  projectedRef?: { kind: IntegrationResourceKind; id: string },
 ): IntegrationResourceIdentity {
   if (projectedRef) {
-    return { manager: projectedRef.manager, kind: projectedRef.kind, id: projectedRef.id };
+    return { manager, kind: projectedRef.kind, id: projectedRef.id };
   }
   if (target.kind === "extension") {
     return { manager, kind: "extension", id: target.id };
@@ -117,22 +118,76 @@ export function partitionExtensionFields(fields: readonly ExtensionField[] | und
   return out;
 }
 
+export interface PartitionedExtensionSecrets {
+  connection: ExtensionSecret[];
+  channel: ExtensionSecret[];
+  inbox: ExtensionSecret[];
+  /** Unsectioned optional secrets, plus channel/inbox secrets when the extension has no matching section. */
+  general: ExtensionSecret[];
+  advanced: ExtensionSecret[];
+}
+
+export interface PartitionExtensionSecretsOptions {
+  hasChannelSection?: boolean;
+  hasInboxSection?: boolean;
+}
+
+/**
+ * Deterministically partitions top-level (non-list) extension secrets purely from static
+ * declarations (`section` and `required`), never from runtime `set` state:
+ * - `section === "connection"`, or omitted/empty `section` with `required === true` → `connection`
+ * - `section === "advanced"` → `advanced`
+ * - `section === "channel"` / `"inbox"` → matching section when present, otherwise safely falls back to `general`
+ * - All remaining optional/unsectioned secrets → `general` (spatially stable before and after saving)
+ */
+export function partitionExtensionSecrets(
+  secrets: readonly ExtensionSecret[] | undefined,
+  options?: PartitionExtensionSecretsOptions,
+): PartitionedExtensionSecrets {
+  const out: PartitionedExtensionSecrets = {
+    connection: [],
+    channel: [],
+    inbox: [],
+    general: [],
+    advanced: [],
+  };
+  if (!secrets?.length) return out;
+  const allowChannel = options?.hasChannelSection ?? true;
+  const allowInbox = options?.hasInboxSection ?? true;
+  for (const s of secrets) {
+    if (s.list) continue;
+    switch (s.section) {
+      case "connection":
+        out.connection.push(s);
+        break;
+      case "channel":
+        (allowChannel ? out.channel : out.general).push(s);
+        break;
+      case "inbox":
+        (allowInbox ? out.inbox : out.general).push(s);
+        break;
+      case "advanced":
+        out.advanced.push(s);
+        break;
+      default:
+        if (s.required === true) out.connection.push(s);
+        else out.general.push(s);
+        break;
+    }
+  }
+  return out;
+}
+
 /** Whether any field (or nested object field) in `fields` currently carries a validation error. */
 export function fieldsHaveError(
   fields: readonly ExtensionField[],
   errors: Record<string, string>,
   problems: Record<string, string>,
-  prefix: string[] = [],
 ): boolean {
-  for (const f of fields) {
-    const path = [...prefix, f.name];
-    const key = fieldPath(path);
-    if (errors[key] || problems[key]) return true;
-    if (f.type === "object" && f.fields?.length && fieldsHaveError(f.fields, errors, problems, path)) {
-      return true;
-    }
-  }
-  return false;
+  const paths = Object.keys({ ...errors, ...problems })
+    .filter((key) => errors[key] || problems[key])
+    .map(fieldErrorPath);
+  return fields.some(({ name }) => paths.some((path) => path === name || path.startsWith(`${name}.`) || path.startsWith(`${name}[`)));
 }
 
 /**
@@ -169,7 +224,7 @@ export function resolveBuiltinConnectorId(target: Extract<IntegrationTarget, { k
  * Builds a ConfigurationDocument for a channel's `thread_mode` and `thread_idle_hours` settings.
  * Gracefully degrades to read-only with an update hint on older hubs that omit `thread_mode`.
  */
-export function channelRoutingDocument(d: ChannelDetail, saved = false): ConfigurationDocument {
+export function channelRoutingDocument(d: ChannelDetail): ConfigurationDocument {
   const supported = supportsThreadRouting(d);
   const editable = !d.read_only && d.source !== "market";
   const readOnly = !supported || !editable;
@@ -178,6 +233,7 @@ export function channelRoutingDocument(d: ChannelDetail, saved = false): Configu
   const idleHours = typeof d.thread_idle_hours === "number" && Number.isFinite(d.thread_idle_hours)
     ? Math.max(0, Math.trunc(d.thread_idle_hours))
     : 0;
+  const showIdleHours = mode !== "channel_default";
   return {
     schema_version: CONFIGURATION_VERSION,
     id: `channel-routing-${d.id}`,
@@ -217,9 +273,9 @@ export function channelRoutingDocument(d: ChannelDetail, saved = false): Configu
               ],
             },
           },
-          {
+          ...(showIdleHours ? [{
             id: "thread_idle_hours",
-            kind: "number",
+            kind: "number" as const,
             default: 0,
             title: t("settings-integrations.thread_idle_hours_title"),
             description: t("settings-integrations.thread_idle_hours_description"),
@@ -231,29 +287,14 @@ export function channelRoutingDocument(d: ChannelDetail, saved = false): Configu
               maximum: MAX_THREAD_IDLE_HOURS,
               step: 24,
             },
-            details: [
-              {
-                title: t("settings-integrations.thread_idle_default_label"),
-                description: t("settings-integrations.thread_idle_default_value"),
-              },
-              {
-                title: t("settings-integrations.thread_idle_examples_label"),
-                description: t("settings-integrations.thread_idle_examples_value"),
-              },
-            ],
-          },
+          }] : []),
         ],
       },
     ],
     values: {
       thread_mode: mode,
-      thread_idle_hours: idleHours,
+      ...(showIdleHours && { thread_idle_hours: idleHours }),
     },
-    ...(saved && {
-      notices: {
-        thread_mode: { kind: "info", message: t("settings-integrations.routing_saved") },
-      },
-    }),
   };
 }
 
@@ -315,7 +356,7 @@ export function channelRoutingSource(resource: ResourceConfiguration<ChannelDeta
         });
         if (!next) throw new ConfigurationError("configuration_unavailable");
         forgetChannels();
-        return channelRoutingDocument(next, true);
+        return channelRoutingDocument(next);
       } catch (e) {
         if (e instanceof ApiError) throw ConfigurationError.fromBody(e.body, e.status);
         throw e;

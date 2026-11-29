@@ -18,7 +18,7 @@ struct WorktreeSidebarMenu: View, Equatable {
         }
 
         func label(_ symbol: String) -> some View {
-            Label { Text(title) } icon: { Image(systemName: symbol) }
+            Label { Text(title) } icon: { Theme.Icon.image(symbol) }
                 .lineLimit(1)
         }
     }

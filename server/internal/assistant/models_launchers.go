@@ -150,11 +150,13 @@ type LauncherView struct {
 	Definitions map[string]string `json:"definitions,omitempty"`
 	// Details per machine (zshrc launchers, detail only): what the launcher really sets when run (node/launcherprobe.go).
 	Details map[string]proto.LauncherDetail `json:"details,omitempty"`
-	// Internal provenance for model.run admission (never serialized): whether this view came from a verified built-in
-	// Antigravity companion, and which machines in Machines have a model.run-compatible entry (non-nil when built from
-	// machine snapshots).
-	builtinCompanion bool
-	modelRunMachines []string
+	// Internal provenance for model.run and assistant compatibility checks (never serialized): whether this view came
+	// from a verified built-in Antigravity companion, which machines have a model.run-compatible entry, and which
+	// machines support assistant chats (non-nil when built from machine snapshots).
+	builtinCompanion         bool
+	modelRunMachines         []string
+	assistantMachines        []string
+	assistantCheckedMachines []string
 }
 
 // launcherView is a managed launcher for the app: never the key or the headers.
@@ -283,7 +285,7 @@ func (s *Service) storedLaunchersKnown(ctx context.Context) ([]storedLauncher, b
 	if !ok {
 		return list, false
 	}
-	return withChannelAliases(list, catalog), true
+	return withChannelAliases(list, catalog, s.runtimeCaps(ctx)), true
 }
 
 var errManagedLaunchersRead = errors.New("managed provider configuration unavailable")
@@ -311,7 +313,7 @@ func (s *Service) readStoredLaunchers(ctx context.Context) (list []storedLaunche
 	if !ok {
 		return nil, errChannelsRead
 	}
-	return withChannelAliases(list, catalog), nil
+	return withChannelAliases(list, catalog, s.runtimeCaps(ctx)), nil
 }
 
 // readHiddenLaunchers reads launchers.hidden from the store itself (never a request's memo) for a change to it, made

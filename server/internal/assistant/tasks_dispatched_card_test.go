@@ -36,12 +36,19 @@ func TestAutomaticPlanCardFirstSnapshotIsDispatched(t *testing.T) {
 	}
 	var card *TaskPlan
 	for _, item := range items {
-		if item.Kind == feedPlan {
-			card = dispatchedCardPlan(t, item)
+		if item.Kind != feedPlan {
+			continue
+		}
+		if card != nil {
+			t.Fatal("automatic dispatch wrote more than one plan card")
+		}
+		card = dispatchedCardPlan(t, item)
+		if card.State != planStarted || len(card.Tasks) != 1 || card.Tasks[0].TodoID == "" || card.Start != nil {
+			t.Fatalf("first stored card should name the handoff without asking for Start: %+v", card)
 		}
 	}
-	if card == nil || card.State != planStarted || len(card.Tasks) != 1 || card.Tasks[0].TodoID == "" || card.Start != nil {
-		t.Fatalf("first stored card should name the handoff without asking for Start: %+v", card)
+	if card == nil {
+		t.Fatal("automatic dispatch did not write a plan card")
 	}
 	waitFor(t, "Codex linked after terminal fallback", func() bool { return len(onlyTodo(s).Agents) == 1 })
 	starts := startsOf(f)

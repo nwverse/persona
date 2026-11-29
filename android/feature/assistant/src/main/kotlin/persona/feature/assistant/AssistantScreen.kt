@@ -62,6 +62,7 @@ import persona.core.contracts.api.DraftKey
 import persona.core.contracts.api.ChatComposerService
 import persona.core.designsystem.row
 import persona.core.domain.ConversationTitle
+import persona.core.domain.sort.isForegroundWorking
 import persona.feature.chat.ChatComposer
 import persona.feature.chat.ChatComposerState
 import persona.feature.chat.ChatDraftEditor
@@ -423,7 +424,23 @@ fun AssistantScreen(
     }
     fun compactConversation() = mainConversation.compact(active, snapshot, shownCompaction)
     fun newMain() = mainConversation.replace(snapshot.mainSession, ::newConversation)
-    fun clearMain(onFailed: () -> Unit = {}) = mainConversation.clear(snapshot.mainSession, active, onFailed, ::newConversation, ::openConversation)
+    var mainClearAsk by remember { mutableStateOf<(() -> Unit)?>(null) }
+    fun performClearMain(onFailed: () -> Unit = {}) =
+        mainConversation.clear(snapshot.mainSession, active, onFailed, ::newConversation, ::openConversation)
+    val latestMainClearRisk = rememberUpdatedState {
+        val row = snapshot.mainSession?.let { main -> snapshot.conversations.firstOrNull { it.key == main } }
+        row?.isForegroundWorking == true || (row?.pendingInteractions ?: 0) > 0
+    }
+    val latestClearMain = rememberUpdatedState<(onFailed: () -> Unit) -> Unit> { onFailed -> performClearMain(onFailed) }
+    val latestAskMainClear = rememberUpdatedState<(accepted: () -> Unit) -> Unit> { accepted -> mainClearAsk = accepted }
+    val mainChatClear = remember {
+        persona.feature.chat.MainChatClear(
+            needsHostConfirmation = { latestMainClearRisk.value() },
+            askConfirmation = { accepted -> latestAskMainClear.value(accepted) },
+            clear = { onFailed -> latestClearMain.value(onFailed) },
+        )
+    }
+    fun clearMain(onFailed: () -> Unit = {}) = mainChatClear.request(onFailed = onFailed)
     // Hidden at once; after the hub's list is refreshed (it leaves archived ones out) the hub's word is the one kept,
     // so a later message that brings the conversation back shows it again.
     val mutations = remember(pageManagement, repository, scope, haptics, feedback, resources, toast) {
@@ -903,9 +920,9 @@ fun AssistantScreen(
                 // On Glass with lines over the composer, the dock is on the page's own backdrop (NeedsBackdrop).
                 if (shellLines.isNotEmpty()) NeedsBackdrop(NeedsFade, Modifier.matchParentSize())
                 Column {
-                    if (hasComposer && active == null && !viewingMainQueue && (sending || mainReceipts.isNotEmpty())) {
-                        StatusLine(assistantStatus(null, emptyList(),
-                            submittingId = pendingClientId.takeIf { sending }, receipts = mainReceipts))
+                    if (hasComposer) {
+                        blankPageStatusLine(active, viewingMainQueue, firstMessage, sending, pendingClientId, mainReceipts)
+                            ?.let { StatusLine(it) }
                     }
                     if (hasComposer && active == null && !viewingMainQueue) {
                         val cardModifier = (if (shellLines.isEmpty()) Modifier else Modifier.onSizeChanged { needsRoom.above = it.height })
@@ -1068,7 +1085,7 @@ fun AssistantScreen(
                             // The refusal fallback card's "New main chat" (#2528): the main conversation's own dialog.
                             CompositionLocalProvider(persona.feature.chat.LocalNewMainChat provides
                                 (if (onMain && mainActions.newMain) ({ mainConversation.newMainOpen = true }) else null),
-                                persona.feature.chat.LocalMainChatClear provides (if (onMain && mainActions.clear) persona.feature.chat.MainChatClear(::clearMain) else null),
+                                persona.feature.chat.LocalMainChatClear provides (if (onMain && mainActions.clear) mainChatClear else null),
                                 persona.feature.chat.LocalMainChatGuidance provides mainChatGuidance,
                                 persona.feature.chat.LocalComposerFocusAsk provides focusAsk) {
                                 if (assistantChatContent != null) assistantChatContent(active,
@@ -1252,6 +1269,19 @@ fun AssistantScreen(
                 subtitle = stringResource(R.string.assistant_carry_summary_hint),
                 enabled = !mainConversation.newMainBusy)
         }
+    }
+    mainClearAsk?.let { accepted ->
+        JDialog(
+            onDismiss = { mainClearAsk = null },
+            title = stringResource(persona.feature.chat.R.string.chat_composer_clear_title),
+            text = stringResource(R.string.assistant_clear_confirm_body),
+            confirm = stringResource(R.string.assistant_clear_context) to {
+                mainClearAsk = null
+                accepted()
+            },
+            destructive = true,
+            confirmEnabled = !mainConversation.clearBusy,
+        )
     }
     ending?.let { session ->
         JDialog(onDismiss = { if (!endingBusy) ending = null }, title = stringResource(R.string.assistant_end_title),
@@ -2085,11 +2115,12 @@ internal fun ConversationRow(
     val swipe = onArchive?.takeIf { menuEnabled }?.let {
         SwipeAction(stringResource(R.string.assistant_archive), PersonaIcons.archive, Status.Working, it)
     }
+    val deliveryHint = if (said == null) assistantDeliveryHint(session) else null
     val openMenu: (() -> Unit)? = if (menuEnabled) ({ menu = true }) else null
     if (LocalHomeDrawer.current) JSwipeActions(modifier, end = swipe) {
         Column {
             JSidebarHistoryRow(dated?.topic ?: title, ownStatus, selected, onOpen, openMenu,
-                stringResource(R.string.assistant_conversation_actions), hint = if (said == null) counts else null, hintMark = said,
+                stringResource(R.string.assistant_conversation_actions), hint = if (said == null) deliveryHint ?: counts else null, hintMark = said,
                 titleAccessory = accessory, titleLead = dated?.head, trailingAccessory = disclosure, working = leadActive)
             ConversationTagLabels(session, Modifier.padding(horizontal = Tokens.Space.l).padding(bottom = Tokens.Space.xs))
         }
@@ -2098,7 +2129,7 @@ internal fun ConversationRow(
         // characters in the wide window's 300dp list (2026-11-02), and a narrow drawer cut it short too.
         JRow(dated?.topic ?: title, onClick = onOpen, onLongClick = openMenu,
             titleAccessory = accessory, titleLead = dated?.head,
-            subtitle = if (said == null) session.lastText?.takeIf { it.isNotBlank() } else null,
+            subtitle = if (said == null) deliveryHint ?: session.lastText?.takeIf { it.isNotBlank() } else null,
             subtitleMark = said,
             leading = {
                 if (leadActive) JSpinner(Modifier.size(Tokens.Size.iconXS), color = PersonaTheme.palette.accent, stroke = SpinnerTokens.compactStroke)

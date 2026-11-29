@@ -85,7 +85,9 @@ type PlanTask struct {
 	Effort             string `json:"effort,omitempty"`
 	Speed              string `json:"speed,omitempty"`
 	Tier               string `json:"tier,omitempty"`
-	Permission         string `json:"permission,omitempty"`
+	// Pool names an execution pool (execution_pools.go) that resolves the target machine and execution spec.
+	Pool       string `json:"pool,omitempty"`
+	Permission string `json:"permission,omitempty"`
 	// Dispatch is the hub's record of the candidate the tier gave the task's latest start (tier_pick.go, #14700):
 	// written when it starts, never taken from a tool call, and never read back as the task's own launch (storedLaunch).
 	Dispatch *TaskDispatch `json:"dispatch,omitempty"`
@@ -325,15 +327,8 @@ const (
 	planDismissed = "dismissed"
 )
 
-// FeedItem is one item the hub inserted into an assistant conversation; clients merge them with the transcript by At.
-type FeedItem struct {
-	ID           string          `json:"id"`
-	Conversation string          `json:"conversation"`
-	At           time.Time       `json:"at"`
-	Kind         string          `json:"kind"` // feedPlan, feedTask, feedAnswered, feedReceipt, feedRouted
-	Ref          string          `json:"ref,omitempty"`
-	Body         json.RawMessage `json:"body,omitempty"`
-}
+// FeedItem is the conversation feed item shared by live events and feed reads.
+type FeedItem = assistantwire.FeedItem
 
 const (
 	feedPlan     = "plan"     // ref: the plan id
@@ -421,10 +416,9 @@ type tasksState struct {
 	// planEdits: a plan's lock, by its id, while one of its started tasks changes (patchPlanTask; kept only while held or
 	// waited on, as a card's). The tasks are one blob that movePlan writes whole, so two tasks changing at once (their
 	// starts failing together) would each write back the other's old fields.
-	planEdits   cardLocks
-	planStarts  cardLocks
-	reviews     cardLocks
-	writeScopes map[string]plannedWriteAssignment // by open task ID, guarded by mu
+	planEdits  cardLocks
+	planStarts cardLocks
+	reviews    cardLocks
 	// trustMu serializes the read-modify-writes of tasks.trust (trustKinds, forgetTrust), so that two plans
 	// remembered at once, or a forget racing a remember, do not drop each other's kinds.
 	trustMu sync.Mutex
@@ -666,11 +660,24 @@ func (s *Service) appendFeedItem(ctx context.Context, id string, once bool, conv
 			return FeedItem{}, false, err
 		}
 	}
-	s.event(ctx, map[string]any{"type": "assistant_feed", "conversation": conversation, "item": s.presentPlanFeed(ctx, it, nil)})
+	s.broadcastFeedItem(ctx, conversation, s.presentPlanFeed(ctx, it, nil))
 	if kind == feedReceipt {
 		s.interruptsSoon() // a task went on after being cut off (interruptions.go)
 	}
 	return it, true, nil
+}
+
+// broadcastFeedItem tells the apps of a feed item, unless its conversation is deleted (as event does). The message is a
+// literal with its event type, so the hub's TestBroadcastTypes reads it.
+func (s *Service) broadcastFeedItem(ctx context.Context, conversation string, item FeedItem) {
+	if s.conversationIDAvailable(ctx, conversation) != nil {
+		return
+	}
+	s.broadcastEvent(ctx, assistantwire.FeedEvent{
+		Conversation: conversation,
+		Item:         item,
+		Type:         assistantwire.FeedItemChanged,
+	})
 }
 
 const feedPage = 500
@@ -1005,7 +1012,7 @@ func (c *taskMetaCache[T]) getOrFetch(
 
 type taskDirRPCCache struct {
 	now       func() time.Time // tests override to advance cache expiry deterministically
-	dirExists taskMetaCache[bool]
+	dirStatus taskMetaCache[string]
 	worktree  taskMetaCache[proto.WorktreeStatus]
 	workspace taskMetaCache[proto.Workspace]
 }
@@ -1346,6 +1353,10 @@ func (s *Service) taskRoutes() {
 			apierr.Write(w, http.StatusBadRequest, errFeedCursor)
 			return
 		}
+		// Continuation pages may opt out of repeating the conversation-wide snapshot (views, view_actions,
+		// view_blocks, and main pending plans) that page 1 already delivered. Honored only with cursor so
+		// first-page reads and legacy clients without snapshot=0 stay unchanged.
+		skipSnapshot := query.Has("cursor") && query.Get("snapshot") == "0"
 		ext := r.Header.Get(RoleHeader) == roleExtension
 		if ext && s.feedHiddenFromExtension(r.Context(), r.PathValue("id")) { // feed_scope.go
 			apierr.Write(w, http.StatusNotFound, errNoSuchConversation)
@@ -1371,7 +1382,7 @@ func (s *Service) taskRoutes() {
 		var pendingIDs []string
 		// Main watches pending plans from every conversation of this manager. Extension
 		// tokens retain their existing conversation-only feed and visibility rules.
-		if !ext && r.PathValue("id") == s.settings(r.Context()).Main {
+		if !skipSnapshot && !ext && r.PathValue("id") == s.settings(r.Context()).Main {
 			pending, readErr := s.mainPendingPlans(r.Context())
 			if readErr != nil {
 				apierr.Write(w, http.StatusServiceUnavailable, readErr)
@@ -1406,21 +1417,6 @@ func (s *Service) taskRoutes() {
 		if items == nil {
 			items = []FeedItem{}
 		}
-		views, err := s.conversationViews(r.Context(), r.PathValue("id"))
-		if err != nil {
-			apierr.Write(w, http.StatusServiceUnavailable, err)
-			return
-		}
-		actions, err := s.conversationViewActions(r.Context(), r.PathValue("id"))
-		if err != nil {
-			apierr.Write(w, http.StatusServiceUnavailable, err)
-			return
-		}
-		blocks, err := s.conversationViewBlockKeys(r.Context(), r.PathValue("id"))
-		if err != nil {
-			apierr.Write(w, http.StatusServiceUnavailable, err)
-			return
-		}
 		cards, cardErr := s.taskCards(r.Context(), items, plans)
 		if cardErr != nil {
 			s.logf("feed: task card projection: %v", cardErr)
@@ -1428,7 +1424,27 @@ func (s *Service) taskRoutes() {
 		if shown != nil && cards != nil {
 			cards = slices.DeleteFunc(cards, func(c TaskCard) bool { return !shown(c) })
 		}
-		out := map[string]any{"items": items, "plans": plans, "task_cards": cards, "views": views, "view_actions": actions, "view_blocks": blocks}
+		out := map[string]any{"items": items, "plans": plans, "task_cards": cards}
+		if !skipSnapshot {
+			views, err := s.conversationViews(r.Context(), r.PathValue("id"))
+			if err != nil {
+				apierr.Write(w, http.StatusServiceUnavailable, err)
+				return
+			}
+			actions, err := s.conversationViewActions(r.Context(), r.PathValue("id"))
+			if err != nil {
+				apierr.Write(w, http.StatusServiceUnavailable, err)
+				return
+			}
+			blocks, err := s.conversationViewBlockKeys(r.Context(), r.PathValue("id"))
+			if err != nil {
+				apierr.Write(w, http.StatusServiceUnavailable, err)
+				return
+			}
+			out["views"] = views
+			out["view_actions"] = actions
+			out["view_blocks"] = blocks
+		}
 		if pendingIDs != nil {
 			out["pending_plan_ids"] = pendingIDs
 		}
