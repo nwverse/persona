@@ -138,7 +138,9 @@ func restartAutoResumeFixture(t *testing.T, autoResume bool) (*Service, *fakeHub
 	s, f := newQuietServiceOn(t, nil)
 	s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
 	task := setupSupervisedRecoveryTask(t, s, f, "Restart auto-resume task", "s-auto", "assistant", []string{"All checks pass."})
-	now := time.Date(2026, 11, 29, 2, 0, 0, 0, time.UTC)
+	// Cap escalation uses the sweep time for its gather window. Keep that window
+	// open so the test can inspect the pending signal before it is delivered.
+	now := time.Now().UTC()
 	f.mu.Lock()
 	known := false
 	for i := range f.devices {
