@@ -2298,6 +2298,7 @@ clients' fallbacks are in [counts.md](counts.md); the hub's part is its "The hub
 | GET | `/api/v1/machines/{mid}/file/convert?path=&cwd=&to=pdf` | Convert a document to PDF with that computer's LibreOffice (hub feature `file_convert`, node `file.convert`, the web's Office fallback, #1345): returns `{"path","size","mime"}`, where `path` is the PDF in the node's cache, then read with `/file/download?path=<it>&inline=1`. Cached per file version, cleared 7 days after its last use; one conversion at a time, 90-second timeout; the input is first copied to a fixed file name and a temporary profile directory is used, so it doesn't fight with a LibreOffice the user has open. Not installed 404 `no_converter`, old node 409 `node_outdated` |
 | POST / GET / DELETE | `/api/v1/files/transfer`, `/api/v1/files/transfer/{id}` | Copy a file from one computer into another's receive folder (feature `file_transfer`; the manager does it, the hub relays), follow it, cancel it; see "Sending files between computers" |
 | GET | `/api/v1/files/transfer-audit?machine=&limit=` | The audit of the Agents' and the assistant's `file_transfer` calls (#14683, [file-transfer.md](file-transfer.md) "Agents and the assistant"): `{transfers: [{id, at, caller_machine, caller_session?, caller_kind, direction, from_machine, from_path, to_machine, to_path?, result_path?, kind?, bytes, files?, skipped?, sha256?, state, code?, error?, elapsed_ms}]}`, newest first, one machine's (as either end) with `machine`, at most `limit` (1–500, default 100). Full devices only (403 otherwise); relayed to the manager the request names, else the default |
+| GET | `/api/v1/net/audit?machine=&limit=` | The audit of tunnels between computers (#18406, "Tunnels between computers (net.*)"): `{rows: [{id, started_at, ended_at?, from_machine, to_machine, port, via?, bytes_out, bytes_in, state, code?, error?}]}`, newest first, one machine's (as either end) with `machine`, at most `limit` (1–500, default 100). Full devices only (403 otherwise); relayed to the manager the request names, else the default |
 | GET / PUT | `/api/v1/machines/{mid}/file-transfer/settings` | The computer's file transfer switch, off by default (the manager's, settings key `machine_file_transfer`): `{"enabled": bool}` → `{enabled, inbox?}`; full devices only; see "Sending files between computers" |
 | GET / PUT | `/api/v1/machines/{mid}/orca-chat-starts` | "Start new Agents as Orca chats", off by default (#17650, the manager's, settings key `machine_orca_chat_starts`): PUT `{"on": bool}` → `{on, applies}`; GET also returns `{on, applies}`, `applies` while Orca is in the computer's engine set. Stored while the computer is offline, and while Orca is not in its set (it applies once it is). PUT from full devices only (403 `read_only`); missing `on` 400. The machine carries it as `orca_chat_starts` (see "Engines"); where a start goes is in [engines.md](../integrations/engines.md) "Orca chats as New Agent's default" |
 | GET | `/api/v1/machines/{mid}/git/blob?cwd=&path=&rev=` | A file's content at some revision (hub feature `git_blob`, node `git.blob`, for the web's diff, #1437): `rev` is `HEAD`, `INDEX` (the staging area), a commit hash or "hash^" (its parent), `path` is relative to the repo root. Returns `{"path","size"}`, where `path` is a file in the node's cache named by blob id (with the original extension), then read with `/file/download`; if the file doesn't exist at that revision, `{"missing":true}`. Up to 200 MB, cleaned 7 days after its last use |
@@ -5325,6 +5326,52 @@ Directional EOF is negotiated separately for each `port.dial`. A hub with a TCP 
 The hub registers the stream before `port.dial`, and the node registers it before replying. The hub can queue bytes and EOF received before the reply, then start pumping in the selected mode. Each sender places its EOF after its last data in the same ordered queue. After sending its own EOF and applying the peer's EOF to its socket, each endpoint can release the stream. The dialing node then sends a full `stream.close` so the manager retires its tracking. A single EOF leaves that tracking in place. On cancellation and errors, a version 1 endpoint can send `stream.close` with `abort: true` even after sending EOF. RPC disconnect closes the local sockets.
 
 A full close may arrive before the node opens a stream, for example when the hub gives up on a slow `port.dial` or `preview.open`. Each side remembers for 2 minutes (at most 1024 ids) the ids it heard closed without holding them and refuses to register them. The first data or EOF for an unknown id gets a full close back. The hub's stream ids include a process token so a surviving node never sees an id reused after a hub restart.
+
+### Tunnels between computers (net.*)
+
+Phase 1 of #18406: a TCP connection from one of the user's computers to a loopback port of another, carried as a stream
+(above) on each node's connection with its manager. The manager bridges the two streams in memory; the hub carries none
+of it, and nothing needs root, a TUN device or a new port. Both sides announce `net_tunnel_v1` (`nodeproto.NetTunnel`):
+the node in `node.info`'s capabilities, the manager in `node.info`'s `manager_features`. Neither sends a `net.*`
+message to a peer that did not (`net_outdated`). The names, messages and limits are in `server/internal/nodeproto/net.go`.
+
+| Direction | Method / event | Params → result |
+| --- | --- | --- |
+| node → manager | `net.dial` | `{id, machine, port, via, stream_version}` → `{tunnel, stream_version}`. `id` is the asking node's stream, opened on its Mux before asking and started (half-close) only after the answer; `via` is `ssh-proxy`, `forward` or `socks`; `stream_version` is 1. |
+| manager → node | `net.accept` | `{id, port, from, tunnel, stream_version}` → `{stream_version}`. The target checks its exposed list again, dials `127.0.0.1` then `::1` (there is no host field), opens `id` and starts it in half-close mode, reporting the finished stream, before answering. |
+| node → manager | `net.list` | `{}` → `{self, computers: [{id, name, online, ports}]}`: the manager's other confirmed personal computers and their last reported ports (empty while offline). |
+| node → manager | `net.audit` | `{limit?}` → `{rows: [...]}`: the audit rows where the asking computer is either end, newest first. |
+| manager → node | `net.exposed` | `{}` → `{ports}`: asked after each connection. |
+| node → manager | event `net.exposed` | `{ports}`: the list changed. |
+
+Rules, all decided by the manager from the hub's configuration (never from `node.info`), in this order: both computers
+announce `net_tunnel_v1`; neither is a work computer (trust `work` on any of its paths); neither waits to be confirmed
+(and the hub has said which do); the target is another computer of this manager and is connected; the port is in the
+target's last `net.exposed`; neither computer has 16 tunnels and the manager has fewer than 64 (`nodeproto.NetMax*`,
+counted apart from the hub's forwarded-port streams). Refusals are `rpc.Error` codes: `net_work`, `net_pending`,
+`net_offline`, `net_unknown_machine`, `net_same_computer`, `net_not_exposed`, `net_port_closed`, `net_limit`,
+`net_outdated`, `net_bad_request`, `net_failed`. A live tunnel is cut (both streams get `stream.close {abort: true}`)
+when either computer becomes work or pending, is removed (`net_removed`), goes offline, or has the credential of its live
+link revoked (`credential.revoked`, `net_credential_revoked`); a node ends its own tunnels to a port it no longer lists.
+
+Tunnel stream ids start with `net-`: the asking node names its stream `net-n<token>-<seq>`, the manager the target's
+`net-m<token>-<seq>`. The manager never forwards such a stream's events to the hub. It relays `stream.data`,
+`stream.ack`, `stream.eof` and `stream.close` between the two ends with the id rewritten, through each computer's
+ordered note queue, so a stream's data, EOF and close stay in order; it holds no bytes of its own, so the 512 KiB window
+holds end to end. It counts the bytes each way. Data or EOF for a `net-` id it has no tunnel for gets
+`stream.close {abort: true}` back; anything else for one is dropped.
+
+Each computer lists its own exposed ports in `~/.persona/net-expose.json` (`{"ports": [...]}`, mode 0600, edited with
+`persona-node net expose`); no file is no port. The `persona-node net` commands reach their resident node through
+`node.sock` with one JSON line (`nodeproto.NetSockRequest`, kinds `net.dial`, `net.list`, `net.audit`, `net.expose`)
+and get one line back (`nodeproto.NetSockReply`); after `{"ok": true}` to `net.dial` the socket carries the tunnel's
+bytes, each side ending its direction with `CloseWrite`.
+
+Every `net.dial` that reaches the manager leaves a row in its `net_tunnel_audit` table and a line in its log: the
+machines, the port, `via`, the start and end, the bytes each way, the state (`open`, `done`, `refused`, `cut`,
+`failed`), the code and the error. A refusal is one finished row; an accepted tunnel is written `open` and ended once;
+rows a stopped manager left `open` are cut with `net_manager_restart` when the next one starts. Read them with
+`GET /api/v1/net/audit` (REST table) or, for one computer's own, `persona-node net audit`.
 
 ### External adapter advertisements and execution (#7940)
 
