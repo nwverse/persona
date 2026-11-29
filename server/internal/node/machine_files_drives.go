@@ -5,6 +5,8 @@ import (
 	"strings"
 )
 
+var logicalDriveRoots = enumerateLogicalDriveRoots
+
 // machineDriveRootsFromUTF16 decodes GetLogicalDriveStringsW's NUL-separated list and normalizes each drive root.
 func machineDriveRootsFromUTF16(raw []uint16) []string {
 	var roots []string

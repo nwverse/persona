@@ -151,6 +151,26 @@ func TestMachineDriveRootsFromWindowsList(t *testing.T) {
 	}
 }
 
+func TestMachineFileRootsIncludeExistingDrivesOnly(t *testing.T) {
+	existing := t.TempDir()
+	missing := filepath.Join(t.TempDir(), "not-a-drive")
+	previous := logicalDriveRoots
+	logicalDriveRoots = func() []string { return []string{missing, existing} }
+	t.Cleanup(func() { logicalDriveRoots = previous })
+
+	n := &Node{home: t.TempDir()}
+	roots := n.machineFileRoots(context.Background())
+	var drives []proto.MachineFileRoot
+	for _, root := range roots.Roots {
+		if root.Kind == "drive" {
+			drives = append(drives, root)
+		}
+	}
+	if len(drives) != 1 || filepath.Clean(drives[0].Path) != filepath.Clean(existing) || !drives[0].Exists {
+		t.Fatalf("drive roots = %+v, want only existing %q", drives, existing)
+	}
+}
+
 func TestMachineFilesSingleLevelReadDirAndLabels(t *testing.T) {
 	home := t.TempDir()
 	ws := filepath.Join(home, "project")

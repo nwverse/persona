@@ -34,6 +34,11 @@ describe("pathBreadcrumbs", () => {
       { label: "alice", path: "C:\\Users\\alice" },
       { label: "Code", path: "C:\\Users\\alice\\Code" },
     ]);
+    expect(pathBreadcrumbs("\\\\server\\share\\Code")).toEqual([
+      { label: "server", path: "\\\\server\\share" },
+      { label: "share", path: "\\\\server\\share" },
+      { label: "Code", path: "\\\\server\\share\\Code" },
+    ]);
     expect(pathBreadcrumbs("")).toEqual([]);
   });
 });

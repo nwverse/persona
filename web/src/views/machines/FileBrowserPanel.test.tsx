@@ -38,6 +38,7 @@ let writeMode: "ok" | "conflict" | "plain-409" = "ok";
 let listDirPath = "/home/dev";
 let listParent = "/home";
 let windowsMode = false;
+let rootsMode: "ok" | "empty" | "error" = "ok";
 let createRequire412Once = false;
 
 const WINDOWS_FOLDERS: Record<string, { parent: string; entries: Array<{ name: string; path: string }> }> = {
@@ -71,13 +72,16 @@ function stubHub(input: RequestInfo | URL, init?: RequestInit): Promise<Response
 
   if (url.includes("/files/roots")) {
     if (windowsMode) {
+      if (rootsMode === "error") return Promise.resolve(json({ error: "drives unavailable" }, 503));
       return Promise.resolve(json({
         home: "C:\\Users\\dev",
         os: "windows",
         roots: [
           { id: "home", label: "$HOME", path: "C:\\Users\\dev", kind: "home", exists: true },
-          { id: "drive:c", label: "C:", path: "C:\\", kind: "drive", exists: true },
-          { id: "drive:d", label: "D:", path: "D:\\", kind: "drive", exists: true },
+          ...(rootsMode === "empty" ? [] : [
+            { id: "drive:c", label: "C:", path: "C:\\", kind: "drive", exists: true },
+            { id: "drive:d", label: "D:", path: "D:\\", kind: "drive", exists: true },
+          ]),
         ],
       }));
     }
@@ -307,6 +311,7 @@ beforeEach(() => {
   listDirPath = "/home/dev";
   listParent = "/home";
   windowsMode = false;
+  rootsMode = "ok";
   createRequire412Once = false;
   FakeXHR.last = null;
   setToken("tok-test");
@@ -442,6 +447,34 @@ describe("FileBrowserPanel", () => {
     await flush();
     expect(pathInput.value).toBe("D:\\");
     expect(calls.some((call) => call.url.includes("/files/list?path=D%3A%5C"))).toBe(true);
+  });
+
+  it("shows a dedicated empty state when Windows reports no drives", async () => {
+    windowsMode = true;
+    rootsMode = "empty";
+    act(() => root.render(<FileBrowserPanel machines={[{ id: "m1", name: "Windows", online: true, os: "windows" }]} path={"C:\\Users\\dev"} />));
+    await flush();
+    await act(async () => [...host.querySelectorAll<HTMLButtonElement>("[data-machine-crumb]")].find((node) => node.textContent === t("machines-files.this_pc"))!.click());
+    expect(host.textContent).toContain(t("machines-files.drives_empty"));
+  });
+
+  it("shows a roots failure with Retry and clears the old directory filter in This PC", async () => {
+    windowsMode = true;
+    rootsMode = "error";
+    act(() => root.render(<FileBrowserPanel machines={[{ id: "m1", name: "Windows", online: true, os: "windows" }]} path={"C:\\Users\\dev"} />));
+    await flush();
+    const filter = host.querySelector<HTMLInputElement>(`input[aria-label="${t("machines-files.filter_label")}"]`)!;
+    await act(async () => setNativeValue(filter, "project"));
+    await act(async () => [...host.querySelectorAll<HTMLButtonElement>("[data-machine-crumb]")].find((node) => node.textContent === t("machines-files.this_pc"))!.click());
+    expect(host.textContent).toContain("drives unavailable");
+    expect(host.textContent).toContain(t("machines-files.retry"));
+    expect(filter.value).toBe("");
+
+    rootsMode = "ok";
+    await act(async () => findButton(new RegExp(`^${t("machines-files.retry")}$`)).click());
+    await flush();
+    expect(host.querySelector('[data-testid="machine-drives"]')).not.toBeNull();
+    expect(host.textContent).not.toContain("drives unavailable");
   });
 
   it("edits text with pre-save diff confirmation, sensitive warning gate, CAS tokens, and conflict handling", async () => {

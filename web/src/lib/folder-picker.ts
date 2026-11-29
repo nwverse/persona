@@ -76,6 +76,23 @@ export function pathBreadcrumbs(dirPath: string): BreadcrumbSegment[] {
     return out;
   }
 
+  const unc = /^[\\/]{2}([^\\/]+)[\\/]+([^\\/]+)(.*)$/.exec(raw);
+  if (unc) {
+    const [, server, share, tail] = unc;
+    const root = `\\\\${server}\\${share}`;
+    const rest = (tail ?? "").replace(/[\\/]+$/, "").split(/[\\/]+/).filter(Boolean);
+    const out: BreadcrumbSegment[] = [
+      { label: server, path: root },
+      { label: share, path: root },
+    ];
+    let acc = root;
+    for (const part of rest) {
+      acc = `${acc}\\${part}`;
+      out.push({ label: part, path: acc });
+    }
+    return out;
+  }
+
   const win = WINDOWS_DRIVE.exec(raw);
   if (win) {
     const drive = win[1];

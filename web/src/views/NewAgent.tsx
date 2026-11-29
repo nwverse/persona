@@ -4,7 +4,7 @@
 // engine come with it; views/NewAgentModel.tsx), where the profile's presets (#2225), the thinking effort and Claude Code's
 // ultracode switch (#3428: off each time, never remembered) also are. On top, the recent setups (#2134): a tap fills every
 // field with one that started an agent before, and never starts.
-import { Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { hubLabel } from "../lib/mesh";
 import { api, ApiError, credentialOwner, enc, errorText, getToken, isAbort, subscribeCredentialOwner } from "../lib/api";
 import { defaultManager, otherManager, useKnownDefault } from "../lib/manager-choice";
@@ -196,6 +196,11 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   const [folderView, setFolderView] = useState<"browse" | "recent">("browse");
   const [driveRoots, setDriveRoots] = useState<DriveRoot[]>([]);
   const [drivesView, setDrivesView] = useState(false);
+  const [driveRootsLoading, setDriveRootsLoading] = useState(false);
+  const [driveRootsError, setDriveRootsError] = useState("");
+  const [driveRootsRetry, setDriveRootsRetry] = useState(0);
+  const driveRequest = useRef(0);
+  const driveMachine = useRef(mid);
   const breadcrumbRef = useRef<HTMLElement>(null);
   // The folder the list follows (#9452, lib/typed-folder.ts): the folder field's text, filled in (the last start's, a card's, a
   // recent row's) or typed once typing pauses. Browsing from the list takes over until the field changes again.
@@ -227,6 +232,17 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
     setDrivesView(false);
     setFolderView("browse");
   };
+  const resetDriveChoices = useCallback(() => {
+    driveRequest.current++;
+    setDriveRoots([]);
+    setDriveRootsLoading(false);
+    setDriveRootsError("");
+    setDrivesView(false);
+  }, []);
+  useLayoutEffect(() => {
+    driveMachine.current = mid;
+    resetDriveChoices();
+  }, [mid, resetDriveChoices]);
   const clearCwd = () => {
     setCwd("");
     setCwdPicked(false);
@@ -731,24 +747,39 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   const nearPath = near?.path;
   const nearPrefix = near?.prefix ?? "";
   useEffect(() => {
-    setDrivesView(false);
     if (!open || !mid || !windowsMachine || workspace) {
-      setDriveRoots([]);
+      if (!windowsMachine) {
+        driveRequest.current++;
+        setDriveRoots([]);
+        setDriveRootsLoading(false);
+        setDriveRootsError("");
+        setDrivesView(false);
+      }
       return;
     }
+    const machine = mid;
+    const request = ++driveRequest.current;
+    setDriveRoots([]);
+    setDriveRootsLoading(true);
+    setDriveRootsError("");
     const controller = new AbortController();
     api<{ roots?: { label?: string; path?: string; kind?: string }[] }>(`/machines/${enc(mid)}/files/roots`, { signal: controller.signal })
       .then((res) => {
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || request !== driveRequest.current || driveMachine.current !== machine) return;
         setDriveRoots((res.roots ?? []).flatMap((root) => root.kind === "drive" && root.path
           ? [{ path: normalizeWindowsFolder(root.path), label: root.label?.trim() || root.path }]
           : []));
       })
       .catch((error) => {
-        if (!controller.signal.aborted && !isAbort(error)) setDriveRoots([]);
+        if (controller.signal.aborted || request !== driveRequest.current || driveMachine.current !== machine || isAbort(error)) return;
+        setDriveRoots([]);
+        setDriveRootsError(errorText(error));
+      })
+      .finally(() => {
+        if (!controller.signal.aborted && request === driveRequest.current && driveMachine.current === machine) setDriveRootsLoading(false);
       });
     return () => controller.abort();
-  }, [open, mid, windowsMachine, workspace, manager, credential]);
+  }, [open, mid, windowsMachine, workspace, manager, credential, driveRootsRetry]);
   useEffect(() => {
     if (!open || !mid || workspace || drivesView) return;
     const controller = new AbortController();
@@ -1103,6 +1134,7 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
                   onClick={() => {
                     if (m.id === mid) return;
                     if (workspacePicked) clearWorkspace();
+                    resetDriveChoices();
                     setMid(m.id);
                   }}
                   className={cx(
@@ -1180,7 +1212,7 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
                         {breadcrumbs.map((seg, i) => {
                           const last = i === breadcrumbs.length - 1;
                           return (
-                            <span key={seg.path} className="flex shrink-0 items-center gap-0.5">
+                            <span key={`${seg.path}:${i}`} className="flex shrink-0 items-center gap-0.5">
                               {i > 0 && <span aria-hidden className="px-0.5 text-ink-3">{windowsMachine ? "\\" : "/"}</span>}
                               <button
                                 type="button"
@@ -1251,10 +1283,21 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
               </div>
               <div className="min-h-0 flex-1 overflow-y-auto p-1">
                 {drivesView ? (
-                  <div data-testid="new-agent-drives">
-                    {driveRoots.map((drive) => (
-                      <DirRow key={drive.path} name={drive.label} path={drive.path} sub={drive.path} selected={cwd === drive.path} onPick={() => navigateFolder(drive.path)} />
-                    ))}
+                  <div data-testid="new-agent-drives" className="flex flex-col">
+                    {driveRootsLoading ? (
+                      <div className="flex items-center justify-center px-2 py-4"><Spinner size={14} /></div>
+                    ) : driveRootsError ? (
+                      <div role="alert" className="flex items-center gap-2 px-2 py-2 text-label text-red">
+                        <span className="min-w-0 flex-1">{t("newagent.drives_load_failed", { error: driveRootsError })}</span>
+                        <Button tone="quiet" onClick={() => setDriveRootsRetry((n) => n + 1)}>{t("newagent.retry")}</Button>
+                      </div>
+                    ) : driveRoots.length === 0 ? (
+                      <p className="px-2 py-4 text-center text-label text-ink-3">{t("newagent.drives_empty")}</p>
+                    ) : (
+                      driveRoots.map((drive) => (
+                        <DirRow key={drive.path} name={drive.label} path={drive.path} sub={drive.path} selected={cwd === drive.path} onPick={() => navigateFolder(drive.path)} />
+                      ))
+                    )}
                   </div>
                 ) : showRecent ? (
                   recentFolders.map((d) => (

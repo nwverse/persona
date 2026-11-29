@@ -281,6 +281,9 @@ export function FileBrowserPanel({ path, routed, ...props }: MachineToolProps & 
 
 function FileBrowser({ machine, path, routed }: { machine?: Machine } & DirectoryTarget) {
   const [roots, setRoots] = useState<MachineFileRoot[]>([]);
+  const [rootsLoading, setRootsLoading] = useState(false);
+  const [rootsError, setRootsError] = useState("");
+  const [rootsReload, setRootsReload] = useState(0);
   const [dir, setDir] = useState<MachineFileListResponse | null>(null);
   const [drivesView, setDrivesView] = useState(false);
   const [legacy, setLegacy] = useState(false);
@@ -454,7 +457,6 @@ function FileBrowser({ machine, path, routed }: { machine?: Machine } & Director
     setInfo(null);
     setPermissions(null);
     setMenu(null);
-    setRoots([]);
     setDir(null);
     setDrivesView(false);
     setDirError("");
@@ -473,22 +475,41 @@ function FileBrowser({ machine, path, routed }: { machine?: Machine } & Director
     resetEditor();
     if (!machine?.online) return;
 
-    const ctrl = new AbortController();
     void loadDirectory(machine.id, path || "~");
-    api<MachineFileRootsResponse>(`/machines/${enc(machine.id)}/files/roots`, { signal: ctrl.signal })
-      .then((res) => {
-        if (ctrl.signal.aborted) return;
-        setRoots(res.roots ?? []);
-      })
-      .catch(() => {}); // Root shortcuts are optional. Directory failures appear in the listing.
 
     return () => {
-      ctrl.abort();
       dirAbort.current?.abort();
       fileAbort.current?.abort();
       uploadXhrRef.current?.abort();
     };
   }, [machine?.id, machine?.online, loadDirectory, resetEditor, path]);
+
+  useEffect(() => {
+    if (!machine?.online) {
+      setRoots([]);
+      setRootsLoading(false);
+      setRootsError("");
+      return;
+    }
+    const ctrl = new AbortController();
+    setRoots([]);
+    setRootsLoading(true);
+    setRootsError("");
+    api<MachineFileRootsResponse>(`/machines/${enc(machine.id)}/files/roots`, { signal: ctrl.signal })
+      .then((res) => {
+        if (!ctrl.signal.aborted) setRoots(res.roots ?? []);
+      })
+      .catch((error) => {
+        if (!ctrl.signal.aborted && !isAbort(error)) {
+          setRoots([]);
+          setRootsError(errorText(error));
+        }
+      })
+      .finally(() => {
+        if (!ctrl.signal.aborted) setRootsLoading(false);
+      });
+    return () => ctrl.abort();
+  }, [machine?.id, machine?.online, rootsReload]);
 
   const browse = useCallback((mid: string, next: string) => {
     const target = windowsFiles ? normalizeWindowsFolder(next) : next;
@@ -501,6 +522,7 @@ function FileBrowser({ machine, path, routed }: { machine?: Machine } & Director
     dirAbort.current?.abort();
     setLoadingDir(false);
     setDrivesView(true);
+    setFilter("");
     setSelectedEntry(null);
     setPreview(null);
     setTail(null);
@@ -967,6 +989,12 @@ function FileBrowser({ machine, path, routed }: { machine?: Machine } & Director
           </p>
         ) : (
           <>
+            {rootsError && (
+              <div role="alert" className="mt-3 flex items-center gap-2 rounded-control bg-red-tint px-3 py-2 text-xs text-red">
+                <span className="min-w-0 flex-1">{t("machines-files.drives_load_failed", { error: rootsError })}</span>
+                <Button tone="quiet" onClick={() => setRootsReload((n) => n + 1)}>{t("machines-files.retry")}</Button>
+              </div>
+            )}
             {quickRoots.length > 0 && (
               <div className="mt-3 flex flex-wrap items-center gap-1.5" aria-label={t("machines-files.roots_label")}>
                 <span className="mr-1 text-xs text-ink-3">{t("machines-files.roots_label")}</span>
@@ -1066,7 +1094,7 @@ function FileBrowser({ machine, path, routed }: { machine?: Machine } & Director
                 </button>
               )}
               {!drivesView && breadcrumbs.map((seg, i) => (
-                <span key={seg.path} className="flex min-w-0 items-center gap-1">
+                <span key={`${seg.path}:${i}`} className="flex min-w-0 items-center gap-1">
                   {(windowsFiles || i > 0) && <span aria-hidden className="text-ink-3">›</span>}
                   <button
                     type="button"
@@ -1418,7 +1446,16 @@ function FileBrowser({ machine, path, routed }: { machine?: Machine } & Director
             )}
 
             {drivesView ? (
-              visibleDrives.length > 0 ? (
+              rootsLoading ? (
+                <div className="flex h-32 items-center justify-center"><Loading /></div>
+              ) : rootsError ? (
+                <div role="alert" className="m-3 flex items-center gap-2 rounded-control bg-red-tint px-3 py-2 text-xs text-red">
+                  <span className="min-w-0 flex-1">{t("machines-files.drives_load_failed", { error: rootsError })}</span>
+                  <Button tone="quiet" onClick={() => setRootsReload((n) => n + 1)}>{t("machines-files.retry")}</Button>
+                </div>
+              ) : driveRoots.length === 0 ? (
+                <p className="px-4 py-8 text-center text-xs text-ink-3">{t("machines-files.drives_empty")}</p>
+              ) : visibleDrives.length > 0 ? (
                 <div className="divide-y divide-line" data-testid="machine-drives">
                   {visibleDrives.map((drive) => (
                     <button

@@ -2,4 +2,4 @@
 
 package node
 
-func logicalDriveRoots() []string { return nil }
+func enumerateLogicalDriveRoots() []string { return nil }

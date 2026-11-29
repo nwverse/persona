@@ -45,10 +45,14 @@ const FOLDERS: Record<string, unknown> = {
   "C:\\": { path: "C:\\", parent: "", entries: [{ name: "Users", path: "C:\\Users" }] },
   "C:\\Users\\me\\code": { path: "C:\\Users\\me\\code", parent: "C:\\Users\\me", entries: [] },
   "D:\\": { path: "D:\\", parent: "", entries: [{ name: "Projects", path: "D:\\Projects" }] },
+  "E:\\": { path: "E:\\", parent: "", entries: [{ name: "Work", path: "E:\\Work" }] },
+  "E:\\Work": { path: "E:\\Work", parent: "E:\\", entries: [] },
 };
 let asked: string[];
 let host: HTMLDivElement;
 let root: Root;
+let rootResponses: Record<string, { body: unknown; status?: number; defer?: boolean }>;
+let deferredRoots: Array<(response: Response) => void>;
 const tick = (ms = 0) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
 const field = () => [...host.querySelectorAll<HTMLInputElement>("input")].find((i) =>
   i.placeholder === t("newagent.folder_placeholder") || i.placeholder === t("newagent.folder_placeholder_windows"))!;
@@ -78,6 +82,8 @@ beforeEach(async () => {
   state.machines = [{ id: "computer", name: "Computer", online: true }];
   localStorage.clear();
   asked = [];
+  rootResponses = {};
+  deferredRoots = [];
   recentList = [
     { path: "/srv/app_worktrees/feat-1", name: "feat-1" },
     { path: "/srv/work/recent-repo", name: "recent-repo" },
@@ -86,6 +92,12 @@ beforeEach(async () => {
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
     const url = new URL(String(input), "http://hub.invalid");
     if (url.pathname.endsWith("/files/roots")) {
+      const mid = url.pathname.split("/")[4] ?? "";
+      const configured = rootResponses[mid];
+      if (configured?.defer) {
+        return new Promise((resolve) => deferredRoots.push(resolve));
+      }
+      if (configured) return json(configured.body, configured.status ?? 200);
       return json({
         home: "C:\\Users\\me",
         os: "windows",
@@ -96,6 +108,7 @@ beforeEach(async () => {
         ],
       });
     }
+    if (url.pathname.includes("/model-config/purposes/")) return json({ error: "not configured" }, 404);
     if (!url.pathname.endsWith("/dirs")) return json({});
     const path = url.searchParams.get("path") ?? "";
     asked.push(path);
@@ -291,5 +304,109 @@ describe("NewAgent folder list follows the folder field (#9452)", () => {
     await tick();
     expect(field().value).toBe("D:\\");
     expect(asked.at(-1)).toBe("D:\\");
+  });
+
+  it("clears old machine drives immediately when switching Windows computers", async () => {
+    state.machines = [
+      { id: "win-a", name: "Windows A", online: true, os: "windows" },
+      { id: "win-b", name: "Windows B", online: true, os: "windows" },
+    ];
+    localStorage.setItem("new.machine", "win-a");
+    localStorage.setItem("new.cwd.win-a", "C:\\Users\\me");
+    localStorage.setItem("new.cwd.win-b", "E:\\Work");
+    recentList = [];
+    rootResponses["win-a"] = {
+      body: { home: "C:\\Users\\me", os: "windows", roots: [
+        { id: "home", label: "$HOME", path: "C:\\Users\\me", kind: "home" },
+        { id: "drive:c", label: "C:", path: "C:\\", kind: "drive" },
+      ] },
+    };
+    rootResponses["win-b"] = {
+      defer: true,
+      body: { home: "E:\\Work", os: "windows", roots: [
+        { id: "home", label: "$HOME", path: "E:\\Work", kind: "home" },
+        { id: "drive:e", label: "E:", path: "E:\\", kind: "drive" },
+      ] },
+    };
+    await reopen();
+    expect(rows()).toEqual(["code"]);
+    expect(host.querySelector(`select[aria-label="${t("newagent.drive_selector")}"]`)).not.toBeNull();
+
+    const machineB = [...host.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent?.includes("Windows B"))!;
+    await act(async () => machineB.click());
+    await tick();
+    expect(host.querySelector(`select[aria-label="${t("newagent.drive_selector")}"]`)).toBeNull();
+    expect(field().value).toBe("E:\\Work");
+
+    await act(async () => deferredRoots[0](json(rootResponses["win-b"].body, 200)));
+    await tick();
+    const drives = host.querySelector<HTMLSelectElement>(`select[aria-label="${t("newagent.drive_selector")}"]`)!;
+    expect([...drives.options].map((option) => option.value)).toEqual(["", "E:\\"]);
+  });
+
+  it("ignores a late roots response from the previous machine", async () => {
+    state.machines = [
+      { id: "win-a", name: "Windows A", online: true, os: "windows" },
+      { id: "win-b", name: "Windows B", online: true, os: "windows" },
+    ];
+    localStorage.setItem("new.machine", "win-a");
+    localStorage.setItem("new.cwd.win-a", "C:\\Users\\me");
+    localStorage.setItem("new.cwd.win-b", "E:\\Work");
+    recentList = [];
+    rootResponses["win-a"] = {
+      defer: true,
+      body: { home: "C:\\Users\\me", os: "windows", roots: [
+        { id: "home", label: "$HOME", path: "C:\\Users\\me", kind: "home" },
+        { id: "drive:c", label: "C:", path: "C:\\", kind: "drive" },
+      ] },
+    };
+    rootResponses["win-b"] = {
+      body: { home: "E:\\Work", os: "windows", roots: [
+        { id: "home", label: "$HOME", path: "E:\\Work", kind: "home" },
+        { id: "drive:e", label: "E:", path: "E:\\", kind: "drive" },
+      ] },
+    };
+    await reopen();
+
+    const machineB = [...host.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent?.includes("Windows B"))!;
+    await act(async () => machineB.click());
+    await tick();
+    expect(field().value).toBe("E:\\Work");
+    await act(async () => deferredRoots[0](json(rootResponses["win-a"].body, 200)));
+    await tick();
+
+    const drives = host.querySelector<HTMLSelectElement>(`select[aria-label="${t("newagent.drive_selector")}"]`)!;
+    expect([...drives.options].map((option) => option.value)).toEqual(["", "E:\\"]);
+    expect(field().value).toBe("E:\\Work");
+  });
+
+  it("shows roots loading failures with Retry and an explicit empty drive state", async () => {
+    state.machines = [{ id: "computer", name: "Windows", online: true, os: "windows" }];
+    localStorage.setItem("new.cwd.computer", "C:\\Users\\me");
+    recentList = [];
+    rootResponses.computer = { status: 503, body: { error: "drives unavailable" } };
+    await reopen();
+    await act(async () => breadcrumbButtons().find((button) => button.textContent === t("newagent.this_pc"))!.click());
+    expect(host.textContent).toContain("drives unavailable");
+    expect(host.textContent).toContain(t("newagent.retry"));
+
+    rootResponses.computer = {
+      body: { home: "C:\\Users\\me", os: "windows", roots: [
+        { id: "home", label: "$HOME", path: "C:\\Users\\me", kind: "home" },
+        { id: "drive:c", label: "C:", path: "C:\\", kind: "drive" },
+      ] },
+    };
+    await act(async () => [...host.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent === t("newagent.retry"))!.click());
+    await tick();
+    expect(rows()).toEqual(["C:"]);
+
+    rootResponses.computer = {
+      body: { home: "C:\\Users\\me", os: "windows", roots: [
+        { id: "home", label: "$HOME", path: "C:\\Users\\me", kind: "home" },
+      ] },
+    };
+    await reopen();
+    await act(async () => breadcrumbButtons().find((button) => button.textContent === t("newagent.this_pc"))!.click());
+    expect(host.textContent).toContain(t("newagent.drives_empty"));
   });
 });

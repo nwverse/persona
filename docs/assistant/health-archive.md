@@ -9,8 +9,9 @@ the same anchor for what changed, and uploads the result in batches. The manager
 by its HealthKit UUID in Postgres and hands consumers an ordered change feed. Nothing is converted on the way: the hub keeps
 what HealthKit gave the phone, and every consumer decides its own units, day boundaries and source preference.
 
-Status: the contract (#18135) and its storage (#18136: `server/internal/db/health_archive.go`, the manager migration
-`*_health_archive.sql`) are in; the HTTP API is #18137; the iPhone side follows them.
+Status: the contract (#18135), its storage (#18136: `server/internal/db/health_archive.go`, the manager migration
+`*_health_archive.sql`) and the HTTP API (#18137: `server/internal/modules/health/health_archive.go`) are in; the iPhone side
+follows them. The hub's hello does not announce the archive yet: a client that finds the routes 404 is on an older hub.
 
 ## The rules the contract keeps
 
@@ -96,7 +97,8 @@ per period. Summing raw samples across sources double counts; pick a source per 
 - `tz` on a sample is the sample's own `HKTimeZone`; when absent the stream's `time_zone` is stored with `tz_source: stream`.
 - The answer: `{batch_id, duplicate, inserted, unchanged, revised, revived, deleted, reconcile, swept, seq_max}`. `reconcile` is
   `none`, `swept` or `held`.
-- Limits: at most 5000 samples plus deletions per batch, 4 MiB on the wire, 24 MiB decoded. A batch that breaks them or the
+- Limits: at most 5000 samples plus deletions per batch, 4 MiB gzip-encoded or 24 MiB plain, and 24 MiB once decoded (a body
+  that inflates past it is refused, 413; an unknown `Content-Encoding` is 415). A batch that breaks them or the
   shape is refused with 400 or 413 and the phone drops it (as workout reports do); 409 `health_archive_disabled` when the owner
   switched the archive off.
 
@@ -123,7 +125,8 @@ per period. Summing raw samples across sources double counts; pick a source per 
 
 `Authorization: Bearer <token>`: the owner's full credential, a scoped device token or an extension granted
 `health.archive.read`. That scope is granted by name only (it is not part of an extension's token of every scope) and opens
-nothing but the read routes below. Times are RFC 3339 UTC.
+nothing but the read routes below; read-only and answer-only (watch) devices are refused, and only a full credential uploads or
+switches the archive. Times are RFC 3339 UTC.
 
 ### Changes
 
