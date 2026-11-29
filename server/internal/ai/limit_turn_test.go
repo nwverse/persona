@@ -327,6 +327,11 @@ func TestTheGateCountsRightInAnyOrder(t *testing.T) {
 				problem = "who is finding out does not match the requests out"
 			case limit < 0:
 				problem = "a negative cap"
+			default:
+				// Every request here gives up the moment it would wait, so nobody waits between steps.
+				if wake, waiting := wakeState(g); wake || waiting != 0 {
+					problem = "a wake channel kept with no request waiting"
+				}
 			}
 			if problem == "" && len(out) == 0 && (!held || !now().Before(g.pause.Until)) {
 				// Nothing out and no pause running: a request goes out at once. It ends as a dropped connection, which
