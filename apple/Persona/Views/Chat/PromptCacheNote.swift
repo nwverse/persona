@@ -17,7 +17,7 @@ struct PromptCacheNote: View {
     /// Opens the new chat (the Agents chat switches to it in place).
     var opened: (SessionKey) -> Void
     var catalog: @MainActor ([String]) async throws -> [String: ModelPrice?]
-    @AppStorage private var dismissed: String
+    @StoredValue private var dismissed: String
     @State private var price: ModelPrice?
     @State private var priced = false
     @State private var starting = false
@@ -30,7 +30,7 @@ struct PromptCacheNote: View {
         self.compact = compact
         self.opened = opened
         self.catalog = catalog
-        _dismissed = AppStorage(wrappedValue: "", PromptCacheText.dismissedKey(key))
+        _dismissed = StoredValue(wrappedValue: "", PromptCacheText.dismissedKey(key))
     }
 
     private var catalogID: String { modelID.map(bareModel) ?? "" }
@@ -59,7 +59,7 @@ struct PromptCacheNote: View {
     private var card: some View {
         VStack(alignment: .leading, spacing: Theme.Space.s) {
             HStack(alignment: .firstTextBaseline, spacing: Theme.Space.s) {
-                ThemedIcon(Theme.Icon.time).font(Theme.Font.labelStrong).foregroundStyle(Theme.warning)
+                ThemedIcon(Theme.Icon.time).font(Theme.Font.labelStrong).foregroundStyle(Theme.caution)
                     .accessibilityHidden(true)
                 Text(PromptCacheText.line(cache, extra: PromptCacheText.extraUSD(cache, price: price)))
                     .font(Theme.Font.secondary).foregroundStyle(.secondary)
