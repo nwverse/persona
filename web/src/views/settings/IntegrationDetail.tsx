@@ -58,7 +58,7 @@ import {
 } from "./integrations/ChannelSection";
 import { ConnectorConnectionBlock, connectorHasInbox, ConnectorInboxBlock } from "./integrations/ConnectorSection";
 import {
-  BuiltinMark, ConnectorReadError, IntegrationDetailShell, IntegrationSubscriptions,
+  BuiltinMark, ConnectorReadError, IntegrationDetailCloseProvider, IntegrationDetailShell, IntegrationSubscriptions,
   isGitHubIntegration, KnowledgeScopeShortcut, LastChannelEvent, originBadgeLabel,
   ProjectedStatus, SavedRepositoriesShortcut, type IntegrationDetailSlots, type IntegrationOrderedSlot,
 } from "./integrations/DetailShell";
@@ -83,6 +83,8 @@ export interface IntegrationDetailProps {
   prefill?: JsonObject;
   /** Back action; omit when the top bar (phone) or desktop split-pane list already provides navigation. */
   onBack?: () => void;
+  /** Desktop split-pane close action; renders an explicit close button in the detail bar. */
+  onClose?: () => void;
   /** Way back from a disabled integration that has no row in the split-pane catalog. */
   onUnavailableBack?: () => void;
   /** Explicit user-initiated switch to this integration's owning assistant (cross-assistant deep links). */
@@ -241,8 +243,12 @@ export function IntegrationDetail(props: IntegrationDetailProps) {
     }
   }
 
+  const withClose = (node: ReactNode) => (
+    <IntegrationDetailCloseProvider onClose={props.onClose}>{node}</IntegrationDetailCloseProvider>
+  );
+
   if (target.kind === "extension") {
-    return (
+    return withClose(
       <ExtensionCapabilityDetail
         key={resourceKey}
         resourceKey={resourceKey}
@@ -258,12 +264,12 @@ export function IntegrationDetail(props: IntegrationDetailProps) {
         onSettings={props.onSettings}
         onOpenSources={props.onOpenSources}
         onOpenChannel={props.onOpenChannel}
-      />
+      />,
     );
   }
 
   if (target.id === "feishu-bot" && (!projection || projection.detail.item.ref.kind === "service")) {
-    return (
+    return withClose(
       <FeishuBotDetail
         key={resourceKey}
         resourceKey={resourceKey}
@@ -274,7 +280,7 @@ export function IntegrationDetail(props: IntegrationDetailProps) {
         onSwitchAssistant={props.onSwitchAssistant}
         onSettings={props.onSettings}
         onOpenSources={props.onOpenSources}
-      />
+      />,
     );
   }
 
@@ -282,7 +288,7 @@ export function IntegrationDetail(props: IntegrationDetailProps) {
   const isPersonaApp = target.id === "apps" ||
     (projection?.detail.item.ref.kind === "channel" && projection.detail.item.ref.id === "apps");
   if (isPersonaApp) {
-    return (
+    return withClose(
       <PersonaAppDetail
         key={resourceKey}
         resourceKey={resourceKey}
@@ -293,11 +299,11 @@ export function IntegrationDetail(props: IntegrationDetailProps) {
         onSwitchAssistant={props.onSwitchAssistant}
         onSettings={props.onSettings}
         onOpenSources={props.onOpenSources}
-      />
+      />,
     );
   }
   if (isServiceRef && target.id === "mail") {
-    return (
+    return withClose(
       <MailBuiltinDetail
         key={resourceKey}
         resourceKey={resourceKey}
@@ -308,11 +314,11 @@ export function IntegrationDetail(props: IntegrationDetailProps) {
         onSwitchAssistant={props.onSwitchAssistant}
         onSettings={props.onSettings}
         onOpenSources={props.onOpenSources}
-      />
+      />,
     );
   }
   if (isServiceRef && target.id === "lark") {
-    return (
+    return withClose(
       <LarkGatewayDetail
         key={resourceKey}
         resourceKey={resourceKey}
@@ -323,14 +329,14 @@ export function IntegrationDetail(props: IntegrationDetailProps) {
         onSwitchAssistant={props.onSwitchAssistant}
         onSettings={props.onSettings}
         onOpenSources={props.onOpenSources}
-      />
+      />,
     );
   }
   const isGitHubBuiltin = target.id === "github" ||
     target.connectorId === "github" ||
     (projection?.detail.item.ref.kind === "connector" && projection.detail.item.ref.id === "github");
   if (isGitHubBuiltin) {
-    return (
+    return withClose(
       <GitHubBuiltinDetail
         key={resourceKey}
         resourceKey={resourceKey}
@@ -341,14 +347,14 @@ export function IntegrationDetail(props: IntegrationDetailProps) {
         onSwitchAssistant={props.onSwitchAssistant}
         onSettings={props.onSettings}
         onOpenSources={props.onOpenSources}
-      />
+      />,
     );
   }
   const isIMessageBuiltin = target.id === "imessage" ||
     target.connectorId === "imessage" ||
     (projection?.detail.item.ref.kind === "connector" && projection.detail.item.ref.id === "imessage");
   if (isIMessageBuiltin) {
-    return (
+    return withClose(
       <IMessageBuiltinDetail
         key={resourceKey}
         resourceKey={resourceKey}
@@ -359,11 +365,11 @@ export function IntegrationDetail(props: IntegrationDetailProps) {
         onSwitchAssistant={props.onSwitchAssistant}
         onSettings={props.onSettings}
         onOpenSources={props.onOpenSources}
-      />
+      />,
     );
   }
 
-  return (
+  return withClose(
     <BuiltinCapabilityDetail
       key={resourceKey}
       resourceKey={resourceKey}
@@ -376,7 +382,7 @@ export function IntegrationDetail(props: IntegrationDetailProps) {
       onSettings={props.onSettings}
       onOpenBuiltin={props.onOpenBuiltin}
       onOpenSources={props.onOpenSources}
-    />
+    />,
   );
 }
 

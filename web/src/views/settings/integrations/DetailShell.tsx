@@ -2,7 +2,7 @@
 // Shared framing (top navigation bar, owning assistant context, header card, projection issues)
 // and canonical capability mounting slots consumed by built-in services, extensions, standalone
 // channels/connectors, and standalone push/subscription sources.
-import { useEffect, useState, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
 import { t } from "../../../i18n";
 import { api } from "../../../lib/api";
 import { settingsTarget, type ChannelDetail } from "../../../lib/channels";
@@ -53,6 +53,25 @@ const DEFAULT_SLOT_ORDER: readonly IntegrationOrderedSlot[] = [
   "extensionSettings",
 ];
 
+const IntegrationDetailCloseContext = createContext<(() => void) | undefined>(undefined);
+
+/** Supplies a split-pane close handler to any nested IntegrationDetailShell without threading props through built-in details. */
+export function IntegrationDetailCloseProvider({
+  onClose,
+  children,
+}: {
+  onClose?: () => void;
+  children: ReactNode;
+}) {
+  const inherited = useContext(IntegrationDetailCloseContext);
+  const value = onClose ?? inherited;
+  return (
+    <IntegrationDetailCloseContext.Provider value={value}>
+      {children}
+    </IntegrationDetailCloseContext.Provider>
+  );
+}
+
 export interface IntegrationDetailShellProps {
   id: string;
   kind: "builtin" | "extension" | "source";
@@ -60,6 +79,8 @@ export interface IntegrationDetailShellProps {
   manager?: string;
   onBack?: () => void;
   backLabel?: string;
+  /** Optional desktop split-pane close action (renders an explicit ✕ button in the detail bar). */
+  onClose?: () => void;
   onSwitchAssistant?: () => void;
   onRefresh?: () => void;
   refreshDisabled?: boolean;
@@ -157,6 +178,7 @@ export function IntegrationDetailShell({
   manager,
   onBack,
   backLabel,
+  onClose,
   onSwitchAssistant,
   onRefresh,
   refreshDisabled = false,
@@ -182,9 +204,11 @@ export function IntegrationDetailShell({
 }: IntegrationDetailShellProps) {
   const roster = useRoster();
   const shown = useShownManager();
+  const contextClose = useContext(IntegrationDetailCloseContext);
+  const closeHandler = onClose ?? contextClose;
   const crossAssistant = Boolean(manager && !sameManager(manager, shown));
   const ownerName = manager ? managerOf(roster, manager)?.name ?? manager : "";
-  const showTopBar = Boolean(onBack || onRefresh);
+  const showTopBar = Boolean(onBack || onRefresh || closeHandler);
   const hasManagement = Boolean(slots.informationAccess || slots.lifecycle || slots.danger);
   const managementTitle = sectionTitles?.management !== undefined
     ? sectionTitles.management
@@ -268,6 +292,15 @@ export function IntegrationDetailShell({
               onClick={onRefresh}
               disabled={refreshDisabled}
             />
+          )}
+          {closeHandler && (
+            <span data-integration-detail-close className="inline-flex">
+              <IconButton
+                icon="x"
+                label={t("settings-integrations.close_detail")}
+                onClick={closeHandler}
+              />
+            </span>
           )}
         </div>
       )}
