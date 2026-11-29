@@ -314,6 +314,9 @@ func (d *DB) Feed(ctx context.Context, conversation string, since time.Time, lim
 		(SELECT f.id, f.conversation, f.at, f.kind, f.ref, f.body FROM task_plans p
 			JOIN assistant_feed f ON f.ref = p.id AND f.conversation = p.conversation
 			WHERE p.conversation = $1 AND f.kind = 'plan' AND f.at <= $2 AND p.updated_at > $2)
+		UNION ALL
+		(SELECT id, conversation, at, kind, ref, body FROM assistant_feed
+			WHERE conversation = $1 AND kind = 'machine_handoff' AND updated_at > $2 AND at <= $2)
 		ORDER BY at, id LIMIT $3`
 	}
 	rows, err := d.pool.Query(ctx, q, conversation, since, limit)
