@@ -198,9 +198,11 @@ const compareTaskQueueSQL = `UPDATE task_plans SET tasks = jsonb_set(tasks, ARRA
 	CASE WHEN $7::jsonb IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('placement',$7::jsonb) END), updated_at = $6
 	WHERE id = $1 AND state = 'started' AND tasks->$2::integer->>'todo_id' = $3 AND tasks->$2::integer->'queue' = $4::jsonb`
 
-// CompareTaskQueue changes one authorized start's queue only if it is still the entry the dispatcher read.
-func (d *DB) CompareTaskQueue(ctx context.Context, id string, index int, todoID string, before, after, placement json.RawMessage, at time.Time) (bool, error) {
-	tag, err := d.pool.Exec(ctx, compareTaskQueueSQL, id, index, todoID, []byte(before), []byte(after), at, []byte(placement))
+// CompareTaskQueue changes a queued start only if both its queue and run still match.
+func (d *DB) CompareTaskQueue(ctx context.Context, id string, index int, todoID string, before, after, placement json.RawMessage, run *TodoRun, at time.Time) (bool, error) {
+	observed, _ := json.Marshal(run)
+	tag, err := d.pool.Exec(ctx, compareTaskQueueSQL+` AND COALESCE(tasks->$2::integer->'todo_run', 'null'::jsonb) = $8::jsonb`,
+		id, index, todoID, []byte(before), []byte(after), at, []byte(placement), observed)
 	return tag.RowsAffected() == 1, err
 }
 

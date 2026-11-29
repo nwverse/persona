@@ -222,6 +222,10 @@ func TestAdmissionQueueTimeoutCannotFailNewRun(t *testing.T) {
 		t.Fatalf("retry = %v, run = %+v, error = %v", retried, run, err)
 	}
 	timeOutQueue(t, s, plan.ID)
+	loaded, err := s.loadPlan(ctx, plan.ID)
+	if err != nil || loaded.Tasks[0].Queue != nil {
+		t.Fatalf("obsolete queue was kept: %+v, %v", loaded, err)
+	}
 	state, err := database.ReadTodoState(ctx, todo.ID)
 	if err != nil || state.State.RunEpoch != run.RunEpoch || state.State.ExecutionState != "queued" || state.Legacy.StartError != "" {
 		t.Fatalf("the saved queue failed the new attempt: %+v, %v", state, err)

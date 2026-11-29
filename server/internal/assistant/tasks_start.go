@@ -1336,6 +1336,9 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 		return
 	}
 	if err := s.queuePlanTodo(ctx, &t); err != nil {
+		if t.Queue != nil && errors.Is(err, db.ErrTodoRunChanged) {
+			s.replaceTaskQueue(ctx, t, nil, queueCAS)
+		}
 		s.logf("task %s: dispatch round: %v", t.TodoID, err)
 		return
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -12,6 +13,9 @@ import (
 // ErrTodoStateConflict means the to-do, its supervision round, or its repository associations changed after the
 // caller read them. The caller must read again before attempting a new transition.
 var ErrTodoStateConflict = errors.New("todo state changed")
+
+// ErrTodoRunChanged identifies a dispatch that belongs to an obsolete execution attempt.
+var ErrTodoRunChanged = fmt.Errorf("%w: execution run changed", ErrTodoStateConflict)
 
 // TodoStateRecord holds the persisted FSM columns and the current repository association revision.
 type TodoStateRecord struct {
@@ -306,7 +310,7 @@ func (e todoStateEdit) run() TodoRun {
 
 func (e todoStateEdit) checkRun(expected *TodoRun) error {
 	if expected != nil && e.run() != *expected {
-		return ErrTodoStateConflict
+		return ErrTodoRunChanged
 	}
 	return nil
 }
