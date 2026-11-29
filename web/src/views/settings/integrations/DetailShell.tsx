@@ -43,6 +43,16 @@ export interface IntegrationDetailSlots {
   danger?: ReactNode;
 }
 
+export type IntegrationOrderedSlot = "connection" | "channel" | "inbox" | "externalSources" | "extensionSettings";
+
+const DEFAULT_SLOT_ORDER: readonly IntegrationOrderedSlot[] = [
+  "connection",
+  "channel",
+  "inbox",
+  "externalSources",
+  "extensionSettings",
+];
+
 export interface IntegrationDetailShellProps {
   id: string;
   kind: "builtin" | "extension" | "source";
@@ -68,6 +78,10 @@ export interface IntegrationDetailShellProps {
   projection?: ProjectedDetail;
   banner?: ReactNode;
   slots: IntegrationDetailSlots;
+  /** Optional custom slot ordering for dynamic priority (e.g. GitHub connected vs disconnected). */
+  slotOrder?: readonly IntegrationOrderedSlot[];
+  /** Optional per-section heading overrides; pass `""` for `management` to omit the outer heading above a standalone DangerZone. */
+  sectionTitles?: Partial<Record<IntegrationSectionId, string>>;
   footer?: ReactNode;
   dialogs?: ReactNode;
 }
@@ -161,6 +175,8 @@ export function IntegrationDetailShell({
   projection,
   banner,
   slots,
+  slotOrder = DEFAULT_SLOT_ORDER,
+  sectionTitles,
   footer,
   dialogs,
 }: IntegrationDetailShellProps) {
@@ -170,6 +186,66 @@ export function IntegrationDetailShell({
   const ownerName = manager ? managerOf(roster, manager)?.name ?? manager : "";
   const showTopBar = Boolean(onBack || onRefresh);
   const hasManagement = Boolean(slots.informationAccess || slots.lifecycle || slots.danger);
+  const managementTitle = sectionTitles?.management !== undefined
+    ? sectionTitles.management
+    : kind === "builtin" && !slots.informationAccess && !slots.lifecycle
+      ? ""
+      : t("settings-integrations.section_management");
+
+  const renderOrderedSlot = (slotKey: IntegrationOrderedSlot) => {
+    switch (slotKey) {
+      case "connection":
+        return slots.connection ? (
+          <SectionBlock
+            key="connection"
+            id="connection"
+            slot="connection"
+            title={sectionTitles?.connection ?? t("settings-integrations.section_connection")}
+          >
+            {slots.connection}
+          </SectionBlock>
+        ) : null;
+      case "channel":
+        return slots.channel ? (
+          <SectionBlock
+            key="channel"
+            id="channel"
+            slot="conversation_and_push"
+            title={sectionTitles?.channel ?? t("settings-integrations.section_channel")}
+          >
+            {slots.channel}
+          </SectionBlock>
+        ) : null;
+      case "inbox":
+        return slots.inbox ? (
+          <SectionBlock
+            key="inbox"
+            id="inbox"
+            slot="inbox_and_sync"
+            title={sectionTitles?.inbox ?? t("settings-integrations.section_inbox")}
+          >
+            {slots.inbox}
+          </SectionBlock>
+        ) : null;
+      case "externalSources":
+        return slots.externalSources ? (
+          <div key="externalSources" data-integration-slot="external_sources">
+            {slots.externalSources}
+          </div>
+        ) : null;
+      case "extensionSettings":
+        return slots.extensionSettings ? (
+          <SectionBlock
+            key="extensionSettings"
+            id="extension-settings"
+            slot="extension_configuration"
+            title={sectionTitles?.["extension-settings"] ?? t("settings-integrations.section_extension_settings")}
+          >
+            {slots.extensionSettings}
+          </SectionBlock>
+        ) : null;
+    }
+  };
 
   return (
     <div
@@ -223,47 +299,15 @@ export function IntegrationDetailShell({
       <ProjectionDetailIssues projection={projection} />
       {banner}
 
-      {slots.connection && (
-        <SectionBlock id="connection" slot="connection" title={t("settings-integrations.section_connection")}>
-          {slots.connection}
-        </SectionBlock>
-      )}
-
-      {slots.channel && (
-        <SectionBlock id="channel" slot="conversation_and_push" title={t("settings-integrations.section_channel")}>
-          {slots.channel}
-        </SectionBlock>
-      )}
-
-      {slots.inbox && (
-        <SectionBlock id="inbox" slot="inbox_and_sync" title={t("settings-integrations.section_inbox")}>
-          {slots.inbox}
-        </SectionBlock>
-      )}
-
-      {slots.externalSources && (
-        <div data-integration-slot="external_sources">
-          {slots.externalSources}
-        </div>
-      )}
-
-      {slots.extensionSettings && (
-        <SectionBlock
-          id="extension-settings"
-          slot="extension_configuration"
-          title={t("settings-integrations.section_extension_settings")}
-        >
-          {slots.extensionSettings}
-        </SectionBlock>
-      )}
+      {slotOrder.map(renderOrderedSlot)}
 
       {hasManagement && (
         <section
           data-integration-section="management"
-          aria-label={t("settings-integrations.section_management")}
+          aria-label={managementTitle || t("settings-integrations.section_management")}
           className="mb-6"
         >
-          <SectionHeading title={t("settings-integrations.section_management")} />
+          {managementTitle && <SectionHeading title={managementTitle} />}
           {(slots.informationAccess || slots.lifecycle) && (
             <div
               data-integration-maintenance
@@ -298,7 +342,7 @@ export function LastChannelEvent({ detail }: { detail: ChannelDetail | null }) {
 }
 
 export function ProjectedStatus({ projection, channel }: { projection: ProjectedDetail; channel?: ChannelDetail | null }) {
-  const status = projectionStatus(projection.detail.item.availability);
+  const status = projectionStatus(projection.detail.item.availability, projection.detail.item.ref);
   return (
     <>
       <span aria-hidden className={cx("size-1.5 shrink-0 rounded-full", CONN_DOT[status.tone])} />
@@ -342,19 +386,29 @@ export function BuiltinMark({ id, channel }: { id: string; channel?: ChannelDeta
 }
 
 // Use the same summary for the row and its section so a subscription-only section needs one read.
-export function IntegrationSubscriptions({ counts, scope, onOpen }: {
+export function IntegrationSubscriptionsRow({ counts, scope, onOpen }: {
+  counts: SubscriptionCounts;
+  scope: NonNullable<SubscriptionsScope>;
+  onOpen?: (state: string) => void;
+}) {
+  return (
+    <Row
+      icon="loop"
+      label={t("subscriptions.row")}
+      hint={countsText(counts)}
+      onClick={() => (onOpen ? onOpen(JSON.stringify(scope)) : navigate(subscriptionsHref(scope)))}
+    />
+  );
+}
+
+export function IntegrationSubscriptions(props: {
   counts: SubscriptionCounts;
   scope: NonNullable<SubscriptionsScope>;
   onOpen?: (state: string) => void;
 }) {
   return (
     <Group>
-      <Row
-        icon="loop"
-        label={t("subscriptions.row")}
-        hint={countsText(counts)}
-        onClick={() => (onOpen ? onOpen(JSON.stringify(scope)) : navigate(subscriptionsHref(scope)))}
-      />
+      <IntegrationSubscriptionsRow {...props} />
     </Group>
   );
 }
@@ -378,7 +432,7 @@ export function isGitHubIntegration(id: string, connectorIds: readonly string[] 
   return id === "github" || connectorIds.includes("github") || (repoProviders?.includes("github") ?? false);
 }
 
-export function SavedRepositoriesShortcut({ manager, onSettings }: { manager?: string; onSettings?: (url: string, manager?: string) => void }) {
+export function SavedRepositoriesRow({ manager, onSettings }: { manager?: string; onSettings?: (url: string, manager?: string) => void }) {
   const [count, setCount] = useState<number | null>(null);
   useEffect(() => {
     let alive = true;
@@ -393,38 +447,50 @@ export function SavedRepositoriesShortcut({ manager, onSettings }: { manager?: s
   }, [manager]);
 
   return (
+    <Row
+      anchor="saved-repositories-shortcut"
+      icon="git"
+      label={t("settings-integrations.saved_repositories_title")}
+      hint={t("settings-integrations.saved_repositories_hint")}
+      wrapHint
+      onClick={() => openSettingsTarget("settings/persona#repositories", manager, onSettings)}
+    >
+      {count !== null ? (
+        <span className="tabular-nums">
+          {count === 0
+            ? t("settings-integrations.saved_repositories_empty")
+            : t("settings-integrations.saved_repositories_count", { count })}
+        </span>
+      ) : undefined}
+    </Row>
+  );
+}
+
+export function SavedRepositoriesShortcut(props: { manager?: string; onSettings?: (url: string, manager?: string) => void }) {
+  return (
     <Group anchor="integration-saved-repositories">
-      <Row
-        anchor="saved-repositories-shortcut"
-        icon="git"
-        label={t("settings-integrations.saved_repositories_title")}
-        hint={t("settings-integrations.saved_repositories_hint")}
-        wrapHint
-        onClick={() => openSettingsTarget("settings/persona#repositories", manager, onSettings)}
-      >
-        {count !== null ? (
-          <span className="tabular-nums">
-            {count === 0
-              ? t("settings-integrations.saved_repositories_empty")
-              : t("settings-integrations.saved_repositories_count", { count })}
-          </span>
-        ) : undefined}
-      </Row>
+      <SavedRepositoriesRow {...props} />
     </Group>
   );
 }
 
-export function KnowledgeScopeShortcut({ manager, onSettings }: { manager?: string; onSettings?: (url: string, manager?: string) => void }) {
+export function KnowledgeScopeRow({ manager, onSettings }: { manager?: string; onSettings?: (url: string, manager?: string) => void }) {
+  return (
+    <Row
+      anchor="knowledge-scope-shortcut"
+      icon="filter"
+      label={t("settings-integrations.knowledge_scope_title")}
+      hint={t("settings-integrations.knowledge_scope_hint")}
+      wrapHint
+      onClick={() => openSettingsTarget("settings/knowledge#knowledge-items", manager, onSettings)}
+    />
+  );
+}
+
+export function KnowledgeScopeShortcut(props: { manager?: string; onSettings?: (url: string, manager?: string) => void }) {
   return (
     <Group anchor="integration-knowledge-scope">
-      <Row
-        anchor="knowledge-scope-shortcut"
-        icon="filter"
-        label={t("settings-integrations.knowledge_scope_title")}
-        hint={t("settings-integrations.knowledge_scope_hint")}
-        wrapHint
-        onClick={() => openSettingsTarget("settings/knowledge#knowledge-items", manager, onSettings)}
-      />
+      <KnowledgeScopeRow {...props} />
     </Group>
   );
 }

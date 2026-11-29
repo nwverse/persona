@@ -212,7 +212,7 @@ internal fun earlierEngineLines(
         } ?: listOf(item.asLineItem())
     }
     val openWork = open.filter { it.window == window }.mapTo(mutableSetOf()) { it.item }
-    val lines = chatLines(rows, LineOptions(openWork = openWork)).lines
+    val lines = chatLines(rows, LineOptions(openWork = openWork, stale = true)).lines
     val marked = EngineChanges.mark(if (showModelChanges) ModelChanges.mark(lines) else lines)
     marked.asReversed().map { EarlierEngineLine(window, it) }
 }

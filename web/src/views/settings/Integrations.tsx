@@ -19,7 +19,7 @@ import { extensionDetail, extensionTone, listExtensionsInfo, type HubExtension, 
 import { ExtensionOwnerScope } from "../../lib/extension-owner";
 import { botStatus, type FeishuBotStatus } from "../../lib/feishu-bot";
 import { lazyPage } from "../../lib/lazy-page";
-import { chooseManager, defaultManager, otherManager, useShownManager } from "../../lib/manager-choice";
+import { chooseManager, defaultManager, otherManager, sameManager, useShownManager } from "../../lib/manager-choice";
 import { managerOf, useRoster } from "../../lib/managers";
 import { isResumed } from "../../lib/reconnect";
 import { onHubEvent, useLarkOn, useStore } from "../../lib/store";
@@ -1099,6 +1099,12 @@ function IntegrationsForManager({
         onUpgrade={(market, id, manager) => go({ kind: "item", market, id }, manager)}
         onSettings={onSettings}
         onOpenConnector={(id, manager) => go({ kind: "connector", id }, manager)}
+        onOpenBuiltin={(id, manager) => go({ kind: "builtin", id }, manager)}
+        hasFeishuBot={
+          loaded
+            ? items.some((it) => it.kind === "builtin" && it.id === "feishu-bot" && sameManager(it.manager, detailOwner))
+            : undefined
+        }
         onOpenChannel={(id, manager) => go({ kind: "channel", id }, manager)}
         onOpenSources={(state, manager) => go(state ? { kind: "source", state } : { kind: "data-flow" }, manager)}
       />

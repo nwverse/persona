@@ -131,9 +131,10 @@ profiles and test/lint reports are uploaded for diagnosis. An independent exact-
 both lanes and publishes one aggregate artifact even when a lane fails or disappears; missing receipts are recorded as unavailable rather
 than as passes or ordinary test failures, and release signing consumes only a verified aggregate. Local entry points without lane
 options still run complete verification.
-The chat module's single-JVM tests use a 1 GB heap because their Robolectric native-graphics classes accumulate resource/theme
-tables in the shared test process. A two-worker lane can run at most two test JVMs, a 2 GB combined test-heap cap when both use that
-setting; the 4 GB Gradle daemon and non-heap allocations are separate.
+The Robolectric-heavy feature modules (`:feature:chat`, `:feature:agents`, `:feature:inbox`, `:feature:settings`) run unit tests
+with a `1536m` heap, `forkEvery = 40`, and `-XX:+ExitOnOutOfMemoryError` so accumulated Robolectric resource/theme tables and
+Compose state are periodically reclaimed instead of stalling in Full GC. A two-worker lane runs at most two test JVMs at once
+(3 GB combined test-heap cap); the 4 GB Gradle daemon and non-heap allocations are separate.
 
 | Platform / reusable workflow | Local entry | Checks | Hosted runner | Planning duration (warm / cold) |
 | --- | --- | --- | --- | --- |

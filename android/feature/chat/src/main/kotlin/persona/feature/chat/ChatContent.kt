@@ -550,6 +550,7 @@ internal fun ChatLineContent(
         is ChatLine.End -> TimelineMark(pluralStringResource(R.plurals.chat_content_collapse_steps, line.count, line.count),
             Modifier.heightIn(min = 44.dp.row).clickable(role = Role.Button) { onToggle(line.groupId) })
         is ChatLine.Wakes -> ChatSystemLine(pluralStringResource(R.plurals.chat_content_wakes, line.turn.wakes.size, line.turn.wakes.size))
+        is ChatLine.EmptyResponse -> EmptyResponseRow(line)
     } }
     val blocks = LocalViewBlocks.current
     val views = remember(line, showToolViews) { if (showToolViews) line.toolViews() else emptyList() }

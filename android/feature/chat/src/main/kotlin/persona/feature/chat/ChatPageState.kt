@@ -40,7 +40,10 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import persona.core.domain.ChatTaps
 import persona.core.domain.chatBubbles
 import persona.core.domain.shownUndelivered
+import persona.core.contracts.generated.AgentPhase
 import persona.core.domain.lines.ChatLine
+import persona.core.domain.lines.EmptyResponseGuards
+import persona.core.domain.lines.emptyResponseGuards
 import persona.core.domain.models.AgentModelPanel
 import persona.core.domain.lines.isLiveStatus
 import persona.core.domain.lines.placeFailed
@@ -593,7 +596,7 @@ internal fun rememberChatPageAwait(snapshot: persona.core.contracts.api.ChatSnap
         delay(left + 10)
         awaitNow = java.time.Instant.now()
     }
-    val live = isLiveStatus(session?.status) || awaiting
+    val live = isLiveStatus(session?.status) || session?.agentState == AgentState.Working || session?.view?.phase == AgentPhase.Working || awaiting
     return ChatPageAwait(timelineVersionState, projectionVersionState, timeline, awaiting, awaitingStatus, live)
 }
 
@@ -1084,19 +1087,39 @@ internal class ChatPageModelActions(
  * that runs now and its open work lines (moved as is, #17578). [projectedFrom] records which items the lines were last
  * built from: until the first build finishes, the page is still loading, not empty. */
 @Composable
-internal fun rememberChatPageProjection(items: List<Item>, live: Boolean, openWork: Set<String>, timeline: ChatTimeline,
-    projectionVersion: Int, projectedFrom: MutableState<List<Item>?>): ChatPageProjection {
+internal fun rememberChatPageProjection(
+    snapshot: persona.core.contracts.api.ChatSnapshot,
+    session: Session?,
+    key: SessionKey,
+    requests: List<Interaction>,
+    live: Boolean,
+    openWork: Set<String>,
+    timeline: ChatTimeline,
+    projectionVersion: Int,
+    projectedFrom: MutableState<List<Item>?>,
+): ChatPageProjection {
+    val items = snapshot.items
+    val emptyGuards = emptyResponseGuards(
+        session = session,
+        sessionKey = key,
+        pendingInteractions = requests,
+        verified = snapshot.verified,
+        loading = snapshot.loading,
+        hasError = snapshot.error != null,
+        streaming = snapshot.streamingItemIds.isNotEmpty(),
+    )
+    val currentEmptyGuards = rememberUpdatedState(emptyGuards)
     val projection by produceState(persona.core.domain.lines.ChatSnapshot(emptyList(), emptyList(), persona.core.domain.lines.TaskIndex()),
-        items, live, openWork, projectionVersion) {
+        items, live, openWork, emptyGuards, projectionVersion) {
         value = withContext(Dispatchers.Default) {
-            timeline.lines(items, live, openWork.toSet())
+            timeline.lines(items, live, openWork.toSet(), emptyGuards)
         }
         projectedFrom.value = items
     }
     // Where the header counts "Working 22 min" from: the start of the turn that runs now (iOS `Turn.startedAt`).
     val runningSince = remember(projection) { projection.liveTurnId?.let { id -> projection.turns.firstOrNull { it.id == id }?.start } }
     val liveWorkLines = remember(projection) { liveWorkIds(projection.lines) }
-    return ChatPageProjection(projection, runningSince, liveWorkLines)
+    return ChatPageProjection(projection, runningSince, liveWorkLines, emptyGuards, currentEmptyGuards)
 }
 
 /** What [rememberChatPageProjection] hands back to ChatPage. */
@@ -1104,6 +1127,8 @@ internal class ChatPageProjection(
     val projection: persona.core.domain.lines.ChatSnapshot,
     val runningSince: java.time.Instant?,
     val liveWorkLines: Set<String>,
+    val emptyGuards: EmptyResponseGuards,
+    val currentEmptyGuards: State<EmptyResponseGuards>,
 )
 
 /** This conversation's feed, task plans and task cards from the tasks store, empty without one (moved as is, #17578). */

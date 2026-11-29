@@ -25,7 +25,7 @@ const fieldClass = "h-8 w-full rounded-control bg-field px-2.5 text-[12.5px] tex
  * The "Sign in" group: the state, "Sign in" ("Sign in again" once signed in to) and "Sign out". `enabled` false: a switched-off extension
  * cannot sign in. `start` opens the dialog once (an install whose next step is to sign in). `onChange` takes the new state.
  */
-export function AuthGroup({ id, auth, enabled, start, onChange, client, hideHeader = false }: {
+export function AuthGroup({ id, auth, enabled, start, onChange, client, hideHeader = false, hideSignOut = false }: {
   id: string;
   client?: ScopedAssistantClient;
   auth: ExtensionAuth;
@@ -33,6 +33,7 @@ export function AuthGroup({ id, auth, enabled, start, onChange, client, hideHead
   start?: boolean;
   onChange: (a?: ExtensionAuth) => void;
   hideHeader?: boolean;
+  hideSignOut?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const [leaving, setLeaving] = useState(false);
@@ -66,7 +67,7 @@ export function AuthGroup({ id, auth, enabled, start, onChange, client, hideHead
           </span>
         </span>
         <span className="flex shrink-0 items-center gap-2">
-          {canSignOut(auth) && (
+          {!hideSignOut && canSignOut(auth) && (
             <Button tone="quiet" icon="logout" busy={leaving} disabled={!enabled} onClick={() => void signOut()}>
               {t("settings-extensionauth.sign_out")}
             </Button>

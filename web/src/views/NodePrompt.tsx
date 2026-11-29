@@ -11,7 +11,8 @@ const NodeAskDialog = lazyOverlay(() => import("./NodeAskDialog").then((m) => m.
 function cancel(ask: NodeAsk) {
   answerAsk();
   if (ask.kind === "text") ask.resolve(null);
-  else ask.resolve(false);
+  else if (ask.kind === "confirm") ask.resolve(false);
+  else ask.resolve(null);
 }
 
 export function NodePrompt() {

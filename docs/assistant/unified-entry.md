@@ -434,6 +434,11 @@ keeps one outage from filling the chat:
 - By default, messages go to Persona, which decides whether to answer, start a task, or forward to an existing task with `agent_send`. A follow-up that only asks about work a task has already done (how far it got, its conclusion, a PR link, why it stopped) is answered from the snapshot and `agent_read`, not sent to the agent: a send queues behind its turn or resumes a closed agent, and the user waits for that extra turn (#2124). The snapshot's line for tasks and the `agent_read` tool description say the same, so the assistant is not pointed at `agent_send` there. When the input contains text, a gray label above it says "Persona decides who handles this."
 - To speak directly to a task, type `@` for a list (tasks, computers, projects, people) and select a task, or tap Message on its card. A purple routing label appears above the input,
   "To ‘xx’ ×." The App sends directly to that Agent, bypassing Persona. The chat bubble carries the same label (`routed` chat-activity entry).
+- **Attachments with a route (#18013)**: `POST /assistant/conversations/{id}/route` carries text only. An image or file
+  picked while the chip is active therefore opens the in-app choice **Send to Persona** or **Open task chat** instead of
+  silently taking the main-chat path. The first clears the route and sends the message and attachments to Persona; the
+  second opens that task and leaves the route and draft in place. Cancelling sends nothing. The rule is the same on Web,
+  iOS, and Android.
 
 ### Messages to agents (#1542)
 

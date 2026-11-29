@@ -19,6 +19,7 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.captureToImage
+import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
@@ -64,6 +65,7 @@ import persona.core.contracts.TaskPlan
 import persona.core.contracts.Todo
 import persona.core.contracts.TodoAgent
 import persona.core.contracts.api.ConnectionState
+import persona.core.contracts.api.DraftUploadState
 import persona.core.contracts.api.HubConnection
 import persona.core.contracts.api.InteractionCenter
 import persona.core.contracts.api.MessageSender
@@ -165,6 +167,12 @@ class TaskRouteShotsTest {
         File(output, "$name.png").outputStream().use { image.compress(Bitmap.CompressFormat.PNG, 100, it) }
     }
 
+    private fun dialogShot(name: String) {
+        val image = rule.onNode(isDialog()).captureToImage().asAndroidBitmap()
+        val output = File("build/task-route-shots").also { it.mkdirs() }
+        File(output, "$name.png").outputStream().use { image.compress(Bitmap.CompressFormat.PNG, 100, it) }
+    }
+
     @Test fun aDisconnectedRoutedSendKeepsTheDraftAndRouteForRetry() {
         val tasks = TasksStore(api, connection, scope).also { it.reloadTodos() }
         tasks.setRoute("main", "task-release")
@@ -213,6 +221,39 @@ class TaskRouteShotsTest {
         assertEquals(emptyMap<String, String>(), tasks.routes.value)
         assertEquals("", observed.last().text)
         assertTrue(ordinarySends.isEmpty())
+    }
+
+    @Test fun aRoutedAttachmentAsksAndCanGoThroughPersonaInstead() {
+        val tasks = TasksStore(api, connection, scope).also { it.reloadTodos() }
+        tasks.setRoute("main", "task-release")
+        val composer = ChatComposerState(ChatComposerDraft("Look at this", listOf(
+            ComposerAttachment("a", "notes.pdf", "", image = false, path = "/uploads/notes.pdf",
+                uploadState = DraftUploadState.Uploaded),
+        )))
+        var dark by mutableStateOf(false)
+        rule.setContent {
+            PersonaTheme(darkTheme = dark, reduceMotion = true, style = AppStyle.Glass) {
+                Box(Modifier.width(400.dp).height(760.dp).background(PersonaTheme.palette.background).testTag("task-route-shot")) {
+                    ChatScreen(main, chats, sender, interactions, sessions, {},
+                        chrome = ChatChromeBindings(tasks = tasks, onOpenSession = {}),
+                        renderStyle = ChatRenderStyle.Assistant, composerState = composer, embedded = true, showTopBar = false)
+                }
+            }
+        }
+        settle()
+
+        rule.onNodeWithContentDescription("Send").performClick()
+        rule.onNodeWithText("Attachments can't be sent straight to this task yet. Send through Persona to forward, or open the task chat and attach them there.").assertExists()
+        for (isDark in listOf(false, true)) {
+            dark = isDark
+            settle()
+            dialogShot("route-attachment-dialog-glass-${if (isDark) "dark" else "light"}")
+        }
+        rule.onNodeWithText("Send to Persona").performClick()
+        rule.waitUntil(10_000) { ordinarySends.isNotEmpty() }
+        settle()
+        assertEquals(emptyMap<String, String>(), tasks.routes.value)
+        assertTrue(routed.isEmpty())
     }
 
     @Test fun theRouteChipAndTheTaskListInEveryStyle() {
