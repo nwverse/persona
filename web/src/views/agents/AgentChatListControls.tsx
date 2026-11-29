@@ -403,7 +403,7 @@ export const AgentChatListRow = memo(function AgentChatListRow({
         <CodingAgentAvatar
           session={row}
           size={28}
-          markSize={26}
+          markSize={25}
           ring="canvas"
           status={{ state: stateOf(row), awaiting, finished, waiting: backgroundWaiting(row) }}
           className="mt-0.5"

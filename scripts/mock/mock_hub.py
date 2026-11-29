@@ -22299,8 +22299,9 @@ def mock_files(p, q):
     if what in ("file", "fs"):
         home, path = mock_abs(mid, arg("path"), arg("cwd"))
         rel = mock_rel(home, path)
-        if rel is None: return {"error": "open %s: no such file or directory" % path}, 502
-        if MOCK_LINKS.get(rel, ("", ""))[1] is None: return {"error": "open %s: no such file or directory" % path}, 502
+        # Not there (or a link to nothing): the node's not_found, which the hub answers 404 (#18227).
+        if rel is None or MOCK_LINKS.get(rel, ("", ""))[1] is None:
+            return {"error": "lstat %s: no such file or directory" % path, "code": "not_found", "retryable": False}, 404
         rel = link_real(rel)
         is_dir = rel == "" or rel.endswith("/")
         if what == "fs":
@@ -27946,7 +27947,7 @@ class H(BaseHTTPRequestHandler):
             return
         if p.startswith("/api/v1/machines/") and p.endswith("/file") and FILES:
             f = file_read(q.get("path", [""])[0], q.get("cwd", [""])[0], int(q.get("offset", ["0"])[0] or 0), q.get("stream", [""])[0] == "1")
-            if not f: return self.send_json({"error": "stat %s: no such file or directory" % q.get("path", [""])[0]}, 404)
+            if not f: return self.send_json({"error": "stat %s: no such file or directory" % q.get("path", [""])[0], "code": "not_found", "retryable": False}, 404)
             return self.send_json(file_streamed(f, q))
         # Personal Agent entry fixtures expose setup and sessions consistently, with live availability changes.
         if p == "/api/v1/agents":

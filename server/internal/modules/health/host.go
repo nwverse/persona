@@ -74,6 +74,8 @@ type Service struct {
 	// intakeMu serializes health items, intake settings, reminder state and local intake mutations.
 	intakeMu   sync.Mutex
 	strengthMu sync.Mutex
+	// archiveMu serializes the Health archive's switch.
+	archiveMu sync.Mutex
 }
 
 // New makes the module's layer on h.
@@ -82,6 +84,7 @@ func New(h Host) *Service { return &Service{h: h} }
 // Routes registers the module's HTTP routes through handle.
 func (s *Service) Routes(handle func(pattern string, fn http.HandlerFunc)) {
 	s.intakeRoutes(handle)
+	s.archiveRoutes(handle)
 	handle("GET /api/v1/assistant/health/items", s.getHealthItems)
 	handle("PUT /api/v1/assistant/health/items", s.putHealthItems)
 }

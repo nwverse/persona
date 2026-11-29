@@ -65,7 +65,8 @@ class AskPersonaWidget : GlanceAppWidget() {
                 runCatching { GlanceAppWidgetManager(context).getAppWidgetId(id) }
                     .getOrDefault(AppWidgetManager.INVALID_APPWIDGET_ID)
             }
-            val binding = remember(activePairing, appWidgetId, revision) {
+            val bindingRevision by ConversationWidgetPrefs.revision.collectAsState()
+            val binding = remember(activePairing, appWidgetId, bindingRevision) {
                 ConversationWidgetPrefs.read(context, appWidgetId, activePairing)
             }
             val target = remember(paired, binding, assistantSnapshot, sessionList) {
@@ -180,11 +181,21 @@ class AskPersonaWidget : GlanceAppWidget() {
     }
 
     companion object {
-        /** Redraws every placed Ask Persona widget (cheap when none is placed). */
-        suspend fun refresh(context: Context) {
-            WidgetLook.invalidate()
+        /** Redraws placed Ask Persona widgets for data/binding changes without invalidating shared appearance tokens. */
+        suspend fun refreshData(context: Context) {
+            if (!hasPlacedAppWidgets(context, AskPersonaWidgetReceiver::class.java)) return
             val _ = runCatching { AskPersonaWidget().updateAll(context.applicationContext) }
         }
+
+        /** Invalidates appearance tokens and redraws placed Ask Persona widgets when style, color, or persona changes. */
+        suspend fun refreshAppearance(context: Context) {
+            WidgetLook.invalidate()
+            if (!hasPlacedAppWidgets(context, AskPersonaWidgetReceiver::class.java)) return
+            val _ = runCatching { AskPersonaWidget().updateAll(context.applicationContext) }
+        }
+
+        /** Redraws every placed Ask Persona widget (no-op when none is placed). */
+        suspend fun refresh(context: Context) = refreshData(context)
     }
 }
 

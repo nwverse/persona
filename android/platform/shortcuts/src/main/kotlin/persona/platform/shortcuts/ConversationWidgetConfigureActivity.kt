@@ -278,8 +278,8 @@ class ConversationWidgetConfigureActivity : ComponentActivity() {
                         val binding = option.toBinding(activePairing.orEmpty())
                         ConversationWidgetPrefs.save(this@ConversationWidgetConfigureActivity, appWidgetId, binding)
                         lifecycleScope.launch {
-                            MainChatWidget.refresh(this@ConversationWidgetConfigureActivity)
-                            AskPersonaWidget.refresh(this@ConversationWidgetConfigureActivity)
+                            MainChatWidget.refreshData(this@ConversationWidgetConfigureActivity)
+                            AskPersonaWidget.refreshData(this@ConversationWidgetConfigureActivity)
                         }
                         setResult(
                             RESULT_OK,

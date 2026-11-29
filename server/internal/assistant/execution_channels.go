@@ -794,6 +794,7 @@ func (s *Service) saveChannel(ctx context.Context, in proto.ChannelConfig, revis
 	if err != nil {
 		return err
 	}
+	foldedKeys := s.readFoldedKeys(ctx, in) // the launchers' keys that are references, read now: the channel keeps values
 	caps := s.runtimeCaps(ctx)
 	s.models.mu.Lock()
 	defer s.models.mu.Unlock()
@@ -844,7 +845,14 @@ func (s *Service) saveChannel(ctx context.Context, in proto.ChannelConfig, revis
 		}
 		folded = append(folded, c.AliasNames[len(c.AliasNames)-1])
 		removed = append(removed, l)
-		if c.KeySealed == "" && l.KeySealed != "" {
+		if fk, ok := foldedKeys[name]; ok && c.KeySealed == "" && fk.was == l.KeySealed {
+			// a reference: the channel keeps the value read for it, and the reference to rotate from
+			k, err := s.sealChannelKey(fk.value, "", channelCredential{Source: channelKeyReference, Provider: fk.provider}, now)
+			if err != nil {
+				return err
+			}
+			c.KeySealed, c.KeyReferenceSealed, c.Credential = k.keySealed, l.KeySealed, &k.credential
+		} else if c.KeySealed == "" && l.KeySealed != "" {
 			// a launcher's key moves into the channel as it is: the Hub-held key a launcher had stays the channel's
 			c.KeySealed, c.KeyReferenceSealed, c.Credential = l.KeySealed, "", s.foldedCredential(l.KeySealed, now)
 		}
