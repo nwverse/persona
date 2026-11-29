@@ -240,11 +240,25 @@ func TestExtensionConfigHTTPChecksRevisionAtCommit(t *testing.T) {
 	checkConflict(loser.code, loser.body)
 	code, out = call(t, mux, http.MethodPut, path+"config", first, change(`{"second":"late"}`))
 	checkConflict(code, out)
-	code, out = call(t, mux, http.MethodPut, path+"config", first, `{"config":{"second":"legacy"}}`)
-	checkConflict(code, out)
+	for _, empty := range []string{`""`, "null"} {
+		code, out = call(t, mux, http.MethodPut, path+"config", first,
+			fmt.Sprintf(`{"config":{"second":"empty revision"},"expected_revision":%s}`, empty))
+		checkConflict(code, out)
+	}
 	code, out = call(t, mux, http.MethodGet, path, first, "")
 	if code != http.StatusOK || out["revision"] != winner["revision"] || !reflect.DeepEqual(out["config"], winner["config"]) {
 		t.Fatalf("current config: %d %v", code, out)
+	}
+
+	code, legacy := call(t, mux, http.MethodPut, path+"config?entry_lists=1", first, `{"config":{"first":"kept","second":"legacy"}}`)
+	want := map[string]any{"first": "kept", "second": "legacy"}
+	if code != http.StatusOK || legacy["revision"] == nil || legacy["revision"] == winner["revision"] ||
+		!reflect.DeepEqual(legacy["config"], want) {
+		t.Fatalf("legacy save without a revision: %d %v", code, legacy)
+	}
+	code, out = call(t, mux, http.MethodGet, path, first, "")
+	if code != http.StatusOK || out["revision"] != legacy["revision"] || !reflect.DeepEqual(out["config"], want) {
+		t.Fatalf("saved legacy config: %d %v", code, out)
 	}
 }
 

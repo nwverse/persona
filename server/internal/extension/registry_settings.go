@@ -175,7 +175,7 @@ func (r *Registry) SetConfigClearing(ctx context.Context, id string, raw json.Ra
 }
 
 // SaveConfig commits a draft at its expected revision and checks it under the operation lock. An empty revision
-// from a legacy draft conflicts because the server cannot tell an intended edit from stale fields or deletions.
+// never matches a saved configuration.
 func (r *Registry) SaveConfig(ctx context.Context, id string, raw json.RawMessage, actor string, preserveLists bool, expected string) ([]string, error) {
 	return r.saveConfig(ctx, id, raw, actor, preserveLists, &expected)
 }

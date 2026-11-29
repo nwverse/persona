@@ -233,17 +233,9 @@ func TestExtensionEntryListAPICompatibility(t *testing.T) {
 	}
 	stale := fmt.Sprintf(`{"config":{"accounts":[{"_id":%q,"name":"One","address":"https://one.example.com"}],"include_shared":false}}`, first)
 	code, legacy = call(t, mux, "PUT", "/api/v1/extensions/example-notes/-/config", master, stale)
-	if code != 409 || legacy["code"] != "settings_moved" {
-		t.Fatalf("stale native save: %d %v", code, legacy)
-	}
-	current := objectAt(t, legacy, "current")
-	if current["revision"] != detail["revision"] || objectAt(t, current, "config")["include_shared"] != true {
-		t.Fatalf("stale native draft changed saved settings: %v", current)
-	}
-	// A current client without entry-list editing can still save other settings with the revision.
-	code, legacy = putTestExtensionConfig(t, mux, "/api/v1/extensions/example-notes/-/config", master, stale)
-	if code != 200 || objectAt(t, legacy, "config")["include_shared"] != false {
-		t.Fatalf("versioned save without entry-list editing: %d %v", code, legacy)
+	if code != 200 || legacy["revision"] == nil || legacy["revision"] == detail["revision"] ||
+		objectAt(t, legacy, "config")["include_shared"] != false {
+		t.Fatalf("legacy save without entry-list editing: %d %v", code, legacy)
 	}
 	entries = arrayAt(t, objectAt(t, legacy, "config"), "accounts")
 	if len(entries) != 2 {
