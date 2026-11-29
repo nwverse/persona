@@ -1,29 +1,29 @@
-package peerwire_test
+package hub
 
 import (
 	"encoding/json"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/buswire"
-	"github.com/nwverse/persona/server/internal/peerwire"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
-func TestHelloMethodKeepsLegacyWire(t *testing.T) {
+// The peer-link calls keep the wire they had before they were typed (#18101).
+func TestPeerHelloMethodKeepsLegacyWire(t *testing.T) {
 	t.Run("with version", func(t *testing.T) {
-		checkPeerWire(t, peerwire.HelloMethod, "hello",
-			peerwire.Hello{HubID: wireids.HubID("hub-test"), Name: "Test Hub", Version: "1.2.3", Epoch: 42},
+		checkPeerWire(t, peerHelloMethod, "hello",
+			peerHello{HubID: wireids.HubID("hub-test"), Name: "Test Hub", Version: "1.2.3", Epoch: 42},
 			`{"hub_id":"hub-test","name":"Test Hub","version":"1.2.3","epoch":42}`)
 	})
 	t.Run("without version", func(t *testing.T) {
-		checkPeerWire(t, peerwire.HelloMethod, "hello",
-			peerwire.Hello{HubID: wireids.HubID("hub-test"), Name: "Test Hub"},
+		checkPeerWire(t, peerHelloMethod, "hello",
+			peerHello{HubID: wireids.HubID("hub-test"), Name: "Test Hub"},
 			`{"hub_id":"hub-test","name":"Test Hub","epoch":0}`)
 	})
 }
 
-func TestUnpairMethodKeepsLegacyWire(t *testing.T) {
-	checkPeerWire(t, peerwire.UnpairMethod, "unpair", buswire.None{}, `{}`)
+func TestPeerUnpairMethodKeepsLegacyWire(t *testing.T) {
+	checkPeerWire(t, peerUnpairMethod, "unpair", buswire.None{}, `{}`)
 }
 
 // Both directions use the same wire type for each of these methods.
