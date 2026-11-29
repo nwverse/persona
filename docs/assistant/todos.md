@@ -303,6 +303,13 @@ Link/release semantics:
 | POST | `/api/v1/sessions` | Create session, optional `todo_id`: after successful creation, automatically link within the same request; missing to-do 404, completed 409, read-only role 403 |
 | POST | `/api/v1/sessions/{mid}/{sid}/messages` | Send message, optional `todo_id`: automatically link after success; missing to-do 404, completed 409, read-only role 403 |
 
+For `todos_v2` reads, the manager uses one settings snapshot for rows, counts, the board, and the list revision.
+The optional `child_summary` counts direct children across the full history using the same views as the list.
+`parent_title` names the direct parent when the manager can resolve it. Both fields can appear on rows and on
+their entries in `board.status_groups` and `board.sidebar_tree`, even when `closed_limit` omits the related to-dos.
+When the hub merges several managers' lists, `boards_by_manager` maps the IDs of managers that supplied a board to
+their complete board objects. A request scoped to one manager can use its existing `board` field.
+
 ### Session decoration fields
 In session lists (`GET /api/v1/sessions` and WebSocket `sessions` pushes), hub injects to-do fields using the assistant snapshot's report (`todos.links`):
 ```jsonc
