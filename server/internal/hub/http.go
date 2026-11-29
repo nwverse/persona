@@ -365,6 +365,11 @@ func (h *Hub) auth(next http.Handler) http.Handler {
 			writeErr(w, http.StatusForbidden, errors.New(msg))
 			return
 		}
+		// A message, reply, attachment, reaction or comment to other people: the user's own device only
+		// (messaging_write_gate.go), never the hub's token on loopback or an extension's whatever it was granted.
+		if refuseMessagingWrite(w, r, p) {
+			return
+		}
 		r = r.WithContext(context.WithValue(r.Context(), principalKey{}, p))
 		if p.PairHash != "" && r.URL.Path == "/api/v1/ws" {
 			ctx, cancel := h.pairContext(r.Context(), p)
