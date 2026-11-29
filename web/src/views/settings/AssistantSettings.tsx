@@ -26,6 +26,7 @@ import { Button, cx, Dialog, Loading, toast } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { Markdown } from "../../ui/Markdown";
 import { Group, Pill, Row, settingsInputClass, Switch } from "../settings/SettingsParts";
+import { SettingsChapter } from "./SettingsToc";
 import { SkillsGroup } from "./Skills";
 import { lazyPage } from "../../lib/lazy-page";
 import { Tag, textareaClass } from "../assistant/parts";
@@ -540,6 +541,11 @@ function AssistantSettingsForManager({ manager, owner, bare }: { manager: string
   const deduplicateInboxForward = info?.integrations_v2 === true && hasInboxSources;
   const inboxForwardSourcesHref = integrationHref({ scope: integrationScope(manager), view: { kind: "data-flow" }, filter: "all" });
 
+  const hasMeetingsOrRecordings =
+    typeof info?.meeting_attendance_default === "string" ||
+    (typeof info?.recording_text_days === "number" && typeof info.recording_audio_days === "number") ||
+    typeof info?.recording_days === "number";
+
   if (!info && !error) return <Loading />;
 
   return (
@@ -564,6 +570,7 @@ function AssistantSettingsForManager({ manager, owner, bare }: { manager: string
         <Button icon="retry" onClick={load}>{t("settings-assistantsettings.retry")}</Button>
       </div>}
 
+      <SettingsChapter id="proactive" title={t("settings-toc.assistant_proactive")}>
       <Group title={t("settings-assistantsettings.proactive_title")} footer={t("settings-assistantsettings.proactive_footer")}>
         <Row
           anchor="routines"
@@ -621,7 +628,9 @@ function AssistantSettingsForManager({ manager, owner, bare }: { manager: string
           </Row>
         </Group>
       )}
+      </SettingsChapter>
 
+      <SettingsChapter id="tasks-agents" title={t("settings-toc.assistant_tasks_agents")}>
       <Group anchor="dispatch-tasks" title={t("settings-assistantsettings.start_title")} footer={t("settings-assistantsettings.start_footer")}>
         <Row label={t("settings-assistantsettings.start_requested")} anchor="start-requested">
           <Switch on={info?.start_requested_tasks ?? true} onChange={(on) => void setStartRequested(on)} disabled={!info || startBusy} label={t("settings-assistantsettings.start_requested")} />
@@ -742,7 +751,9 @@ function AssistantSettingsForManager({ manager, owner, bare }: { manager: string
           )}
         </Group>
       )}
+      </SettingsChapter>
 
+      <SettingsChapter id="models-permissions" title={t("settings-toc.assistant_models_permissions")}>
       <Group title={t("settings-nav.tab_model_config")}>
         <a href={BASE + settingsHref("models", "agent.new", false, null, "model-config")} className="flex items-center justify-between px-4 py-3 text-[13px] text-ink hover:bg-hover">
           <span>{t("settings-assistantsettings.task_models")}</span><Icon name="chevronRight" size={12} className="text-ink-3" />
@@ -785,7 +796,9 @@ function AssistantSettingsForManager({ manager, owner, bare }: { manager: string
           </Row>
         </Group>
       )}
+      </SettingsChapter>
 
+      <SettingsChapter id="outbound-auth" title={t("settings-toc.assistant_outbound_auth")}>
       <PageBoundary page="outbound-messages">
         <Suspense fallback={<Loading />}>
           <OutboundMessages manager={manager} changed={outboundChanged} />
@@ -808,43 +821,49 @@ function AssistantSettingsForManager({ manager, owner, bare }: { manager: string
           <StandingAuthorizations key={outboundRevision} manager={manager} />
         </Suspense>
       </PageBoundary>
+      </SettingsChapter>
 
-      {typeof info?.meeting_attendance_default === "string" && (
-        <Group anchor="meetings" title={t("settings-assistantsettings.meetings_title")} footer={t("settings-assistantsettings.meeting_attendance_footer")}>
-          <Row label={t("settings-assistantsettings.meeting_attendance")}>
-            <select aria-label={t("settings-assistantsettings.meeting_attendance")} value={info.meeting_attendance_default} disabled={info.manager !== manager || meetingBusy}
-              className="min-w-0 max-w-full rounded-control bg-field px-3 py-2 text-[13px] text-ink shadow-inset-field"
-              onChange={(e) => void setMeetingRole(e.target.value)}>
-              {/* A role this page does not know yet stays shown as it is, not as the first option. */}
-              {!(MEETING_ROLES as readonly string[]).includes(info.meeting_attendance_default) && <option value={info.meeting_attendance_default} disabled>{info.meeting_attendance_default}</option>}
-              {MEETING_ROLES.map((role) => <option key={role} value={role}>{t(`settings-assistantsettings.meeting_attendance_${role}`)}</option>)}
-            </select>
-          </Row>
-        </Group>
+      {hasMeetingsOrRecordings && (
+        <SettingsChapter id="meetings-recordings" title={t("settings-toc.assistant_meetings_recordings")}>
+          {typeof info?.meeting_attendance_default === "string" && (
+            <Group anchor="meetings" title={t("settings-assistantsettings.meetings_title")} footer={t("settings-assistantsettings.meeting_attendance_footer")}>
+              <Row label={t("settings-assistantsettings.meeting_attendance")}>
+                <select aria-label={t("settings-assistantsettings.meeting_attendance")} value={info.meeting_attendance_default} disabled={info.manager !== manager || meetingBusy}
+                  className="min-w-0 max-w-full rounded-control bg-field px-3 py-2 text-[13px] text-ink shadow-inset-field"
+                  onChange={(e) => void setMeetingRole(e.target.value)}>
+                  {/* A role this page does not know yet stays shown as it is, not as the first option. */}
+                  {!(MEETING_ROLES as readonly string[]).includes(info.meeting_attendance_default) && <option value={info.meeting_attendance_default} disabled>{info.meeting_attendance_default}</option>}
+                  {MEETING_ROLES.map((role) => <option key={role} value={role}>{t(`settings-assistantsettings.meeting_attendance_${role}`)}</option>)}
+                </select>
+              </Row>
+            </Group>
+          )}
+
+          {typeof info?.recording_text_days === "number" && typeof info.recording_audio_days === "number" ? (
+            // A hub with separate audio and text retentions (#16412).
+            <Group anchor="recordings" title={t("settings-assistantsettings.recordings_title")} footer={t("settings-assistantsettings.recordings_footer_split")}>
+              <DaysRow field="recording_audio_days" label={t("settings-assistantsettings.recording_audio_days")} value={info.recording_audio_days} tries={retentionTries}
+                disabled={info.manager !== manager || retentionBusy} onSave={(days) => void setRetention("recording_audio_days", days)} />
+              <DaysRow field="recording_text_days" label={t("settings-assistantsettings.recording_text_days")} value={info.recording_text_days} tries={retentionTries}
+                disabled={info.manager !== manager || retentionBusy} onSave={(days) => void setRetention("recording_text_days", days)} />
+              {typeof info.minutes_days === "number" && <DaysRow field="minutes_days" label={t("settings-assistantsettings.minutes_days")} value={info.minutes_days} tries={retentionTries}
+                disabled={info.manager !== manager || retentionBusy} onSave={(days) => void setRetention("minutes_days", days)} />}
+            </Group>
+          ) : typeof info?.recording_days === "number" && (
+            // A manager from before minutes_days (#3780) deletes a recording's minutes with it: only one that says the minutes'
+            // days promises they stay longer.
+            <Group anchor="recordings" title={t("settings-assistantsettings.recordings_title")}
+              footer={t(typeof info.minutes_days === "number" ? "settings-assistantsettings.recordings_footer" : "settings-assistantsettings.recordings_footer_with_minutes")}>
+              <DaysRow field="recording_days" label={t("settings-assistantsettings.recording_days")} value={info.recording_days} tries={retentionTries}
+                disabled={info.manager !== manager || retentionBusy} onSave={(days) => void setRetention("recording_days", days)} />
+              {typeof info.minutes_days === "number" && <DaysRow field="minutes_days" label={t("settings-assistantsettings.minutes_days")} value={info.minutes_days} tries={retentionTries}
+                disabled={info.manager !== manager || retentionBusy} onSave={(days) => void setRetention("minutes_days", days)} />}
+            </Group>
+          )}
+        </SettingsChapter>
       )}
 
-      {typeof info?.recording_text_days === "number" && typeof info.recording_audio_days === "number" ? (
-        // A hub with separate audio and text retentions (#16412).
-        <Group anchor="recordings" title={t("settings-assistantsettings.recordings_title")} footer={t("settings-assistantsettings.recordings_footer_split")}>
-          <DaysRow field="recording_audio_days" label={t("settings-assistantsettings.recording_audio_days")} value={info.recording_audio_days} tries={retentionTries}
-            disabled={info.manager !== manager || retentionBusy} onSave={(days) => void setRetention("recording_audio_days", days)} />
-          <DaysRow field="recording_text_days" label={t("settings-assistantsettings.recording_text_days")} value={info.recording_text_days} tries={retentionTries}
-            disabled={info.manager !== manager || retentionBusy} onSave={(days) => void setRetention("recording_text_days", days)} />
-          {typeof info.minutes_days === "number" && <DaysRow field="minutes_days" label={t("settings-assistantsettings.minutes_days")} value={info.minutes_days} tries={retentionTries}
-            disabled={info.manager !== manager || retentionBusy} onSave={(days) => void setRetention("minutes_days", days)} />}
-        </Group>
-      ) : typeof info?.recording_days === "number" && (
-        // A manager from before minutes_days (#3780) deletes a recording's minutes with it: only one that says the minutes'
-        // days promises they stay longer.
-        <Group anchor="recordings" title={t("settings-assistantsettings.recordings_title")}
-          footer={t(typeof info.minutes_days === "number" ? "settings-assistantsettings.recordings_footer" : "settings-assistantsettings.recordings_footer_with_minutes")}>
-          <DaysRow field="recording_days" label={t("settings-assistantsettings.recording_days")} value={info.recording_days} tries={retentionTries}
-            disabled={info.manager !== manager || retentionBusy} onSave={(days) => void setRetention("recording_days", days)} />
-          {typeof info.minutes_days === "number" && <DaysRow field="minutes_days" label={t("settings-assistantsettings.minutes_days")} value={info.minutes_days} tries={retentionTries}
-            disabled={info.manager !== manager || retentionBusy} onSave={(days) => void setRetention("minutes_days", days)} />}
-        </Group>
-      )}
-
+      <SettingsChapter id="memory-repos" title={t("settings-toc.assistant_memory_repos")}>
       <Group anchor="knows" title={t("settings-assistantsettings.knows_title")} footer={t("settings-assistantsettings.knows_footer")}>
         {info && <AboutMe notesSaves={notesSaves} info={info} onSaved={(notes) => setInfo((i) => (i ? { ...i, notes, notes_effective: notes.trim() } : i))} />}
         <div className="flex items-center gap-2 px-4 pt-3 pb-1.5">
@@ -950,6 +969,7 @@ function AssistantSettingsForManager({ manager, owner, bare }: { manager: string
           </Row>
         </Group>
       )}
+      </SettingsChapter>
 
       {open && (
         <MemoryDialog

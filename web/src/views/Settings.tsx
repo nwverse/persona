@@ -20,6 +20,7 @@ import { Icon, type IconName } from "../ui/icons";
 import { ExtensionThemePicker } from "../ui/ExtensionThemePicker";
 import { setTheme, useTheme, type Theme } from "./theme";
 import { Group, Row, Pill, RowConfirm, SettingsHint, Switch } from "./settings/SettingsParts";
+import { SettingsChapter, SettingsTocLayout } from "./settings/SettingsToc";
 import { LanguageRow } from "./settings/LanguageRow";
 import { AgentIconStyleRows, FontRows, PhoneNavRow, RecentChatsRow, SidebarIconsRow, SidebarUsageRow, SurfaceStyleRow, TextSizeRow, ThemeColorPicker } from "./settings/LookSettings";
 import { UsageSettingsRow } from "./settings/UsageSettingsRow";
@@ -505,58 +506,18 @@ export function Settings({ onToggleSidebar }: { onToggleSidebar: () => void }) {
     tab === "integrations" &&
     canShowIntegration &&
     Boolean(integration && isIntegrationDetailRoute(integration.view));
-  return (
-    <div className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden">
-      <header className="flex h-14 shrink-0 items-center gap-2 border-b border-line px-3 sm:px-4">
-        {phone && at.tab ? (
-          <>
-            <IconButton icon="chevronLeft" label={backLabel} onClick={goBack} />
-            <h1 className="min-w-0 truncate text-[14px] font-semibold text-ink">{tabInfo(tab).label}</h1>
-          </>
-        ) : (
-          <>
-            <IconButton icon="sidebar" label={t("settings.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />
-            <h1 className="shrink-0 whitespace-nowrap text-[14px] font-semibold text-ink">{t("settings.title")}</h1>
-          </>
-        )}
-      </header>
-      <div className="flex min-h-0 min-w-0 flex-1">
-        {!phone && (
-          <SettingsNav tab={tab} query={query} onQuery={setQuery} search={search} shown={shown} integrationsV2={integrationsV2} onPick={pick} onGroup={goGroup} contentId={contentId} />
-        )}
-        <div
-          ref={scroller}
-          id={contentId}
-          role={listed ? undefined : "region"}
-          aria-label={listed ? undefined : tabInfo(tab).label}
-          tabIndex={0}
-          data-integrations-split-host={integrationsSplit ? "" : undefined}
-          className={cx(
-            "min-h-0 min-w-0 flex-1 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent",
-            integrationsSplit ? "flex h-full overflow-hidden" : "overflow-y-auto overscroll-contain",
-          )}
-        >
-          {listed ? (
-            <div className="px-4 py-5" style={{ animation: `fade-up 320ms ${EASE} both` }}>
-              <SettingsList shown={shown} integrationsV2={integrationsV2} onPick={pick} />
-            </div>
-          ) : (
-            <div
-              key={ASSISTANT_TABS.has(tab) ? `${tab}@${namedManager ?? linkedManager ?? targetManager}` : tab}
-              className={
-                integrationsSplit
-                  ? "flex h-full min-h-0 min-w-0 flex-1 overflow-hidden"
-                  : cx(
-                      "mx-auto px-5 py-6 sm:px-8",
-                      onExtensionPage && extensionPageWide
-                        ? "max-w-[1680px]"
-                        : tab === "integrations" || tab === "channels" || tab === "connectors" || tab === "extensions" || (tab === "sources" && sourcesGraph)
-                          ? "max-w-[1120px]"
-                          : "max-w-[760px]",
-                    )
-              }
-              style={{ animation: `fade-up 320ms ${EASE} both` }}
-            >
+  const pageKey = ASSISTANT_TABS.has(tab) ? `${tab}@${namedManager ?? linkedManager ?? targetManager}` : tab;
+  const widePage =
+    (onExtensionPage && extensionPageWide) ||
+    tab === "integrations" ||
+    tab === "channels" ||
+    tab === "connectors" ||
+    tab === "extensions" ||
+    (tab === "sources" && sourcesGraph);
+  const useTocLayout = !listed && !integrationsSplit && !widePage;
+  const pageAnimation = { animation: `fade-up 320ms ${EASE} both` };
+  const tabBody = (
+    <>
               {tab === "general" && <General onModel={() => pick("models", "translate", "model-config")} />}
               {tab === "appearance" && <Appearance />}
               {tab === "messaging" && <Suspense fallback={<Loading />}><MessagesSettings /></Suspense>}
@@ -585,20 +546,32 @@ export function Settings({ onToggleSidebar }: { onToggleSidebar: () => void }) {
                 </Suspense>
               )}
               {tab === "models" && <>
-                <section id="settings-providers" className="scroll-mt-4">
-                  <h2 className="mb-2 px-1 text-[15px] font-semibold text-ink">{TAB_INFO.models.label}</h2>
-                  <Models />
-                </section>
+                <SettingsChapter id="providers" title={t("settings-nav.tab_providers")} showHeading={false}>
+                  <section id="settings-providers" className="scroll-mt-4">
+                    <h2 className="mb-2 px-1 text-[15px] font-semibold text-ink">{TAB_INFO.models.label}</h2>
+                    <Models />
+                  </section>
+                </SettingsChapter>
                 {/* the four dimensions (docs/assistant/execution-spec.md): the engines, then the channels they run on */}
-                <section id="settings-runtimes" className="scroll-mt-4"><RuntimesCard /></section>
-                <section id="settings-execution-channels" className="scroll-mt-4"><ExecutionChannelsCard /></section>
-                <section id="settings-model-config" className="scroll-mt-4">
-                  {/* no section: the row is on the page in view, which stays where it is (#4282) */}
-                  <ModelConfiguration open={sub} onOpen={(id) => pick("models", id)} onProviders={() => pick("models", null, "providers")} />
-                </section>
+                <SettingsChapter id="runtimes" title={t("execution.runtimes_title")} showHeading={false}>
+                  <section id="settings-runtimes" className="scroll-mt-4"><RuntimesCard /></section>
+                </SettingsChapter>
+                <SettingsChapter id="execution-channels" title={t("execution.channels_title")} showHeading={false}>
+                  <section id="settings-execution-channels" className="scroll-mt-4"><ExecutionChannelsCard /></section>
+                </SettingsChapter>
+                <SettingsChapter id="model-config" title={t("settings-nav.tab_model_config")} showHeading={false}>
+                  <section id="settings-model-config" className="scroll-mt-4">
+                    {/* no section: the row is on the page in view, which stays where it is (#4282) */}
+                    <ModelConfiguration open={sub} onOpen={(id) => pick("models", id)} onProviders={() => pick("models", null, "providers")} />
+                  </section>
+                </SettingsChapter>
               </>}
               {tab === "agents" && <>
-                <Group title={t("settings.agent_preferences")} anchor="agents-display"><AgentsDisplayRow /></Group>
+                <SettingsChapter id="agents-general" title={t("settings-toc.agents_general")}>
+                  <Group title={t("settings.agent_preferences")} anchor="agents-display"><AgentsDisplayRow /></Group>
+                  <HiddenAgentDirs />
+                  <HerdrSessions />
+                </SettingsChapter>
                 <AgentSections section={at.section} />
               </>}
               {unavailable && (
@@ -656,10 +629,69 @@ export function Settings({ onToggleSidebar }: { onToggleSidebar: () => void }) {
               {tab === "devices" && <Devices />}
               {tab === "hub" && (sub === "recovery" ? <RecoverySettings onBack={() => pick("hub")} /> : <>
                 <HubSettings onOpenRecovery={() => pick("hub", "recovery")} />
-                <AgentGroup />
+                <SettingsChapter id="hub-agents" title={t("workspace-board.setting_group")} showHeading={false}>
+                  <AgentGroup />
+                </SettingsChapter>
               </>)}
               {tab === "managers" && <ManagersSettings />}
               {!isCoreTab(tab) && <ModuleSettingsPage tab={tab} />}
+    </>
+  );
+  return (
+    <div className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden">
+      <header className="flex h-14 shrink-0 items-center gap-2 border-b border-line px-3 sm:px-4">
+        {phone && at.tab ? (
+          <>
+            <IconButton icon="chevronLeft" label={backLabel} onClick={goBack} />
+            <h1 className="min-w-0 truncate text-[14px] font-semibold text-ink">{tabInfo(tab).label}</h1>
+          </>
+        ) : (
+          <>
+            <IconButton icon="sidebar" label={t("settings.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />
+            <h1 className="shrink-0 whitespace-nowrap text-[14px] font-semibold text-ink">{t("settings.title")}</h1>
+          </>
+        )}
+      </header>
+      <div className="flex min-h-0 min-w-0 flex-1">
+        {!phone && (
+          <SettingsNav tab={tab} query={query} onQuery={setQuery} search={search} shown={shown} integrationsV2={integrationsV2} onPick={pick} onGroup={goGroup} contentId={contentId} />
+        )}
+        <div
+          ref={scroller}
+          id={contentId}
+          role={listed ? undefined : "region"}
+          aria-label={listed ? undefined : tabInfo(tab).label}
+          tabIndex={0}
+          data-integrations-split-host={integrationsSplit ? "" : undefined}
+          className={cx(
+            "min-h-0 min-w-0 flex-1 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent",
+            integrationsSplit ? "flex h-full overflow-hidden" : "overflow-y-auto overscroll-contain",
+          )}
+        >
+          {listed ? (
+            <div className="px-4 py-5" style={pageAnimation}>
+              <SettingsList shown={shown} integrationsV2={integrationsV2} onPick={pick} />
+            </div>
+          ) : useTocLayout ? (
+            <SettingsTocLayout key={pageKey} scrollerRef={scroller} activeAnchor={scrollAnchor} contentStyle={pageAnimation}>
+              {tabBody}
+            </SettingsTocLayout>
+          ) : (
+            <div
+              key={pageKey}
+              className={
+                integrationsSplit
+                  ? "flex h-full min-h-0 min-w-0 flex-1 overflow-hidden"
+                  : cx(
+                      "mx-auto px-5 py-6 sm:px-8",
+                      onExtensionPage && extensionPageWide
+                        ? "max-w-[1680px]"
+                        : "max-w-[1120px]",
+                    )
+              }
+              style={pageAnimation}
+            >
+              {tabBody}
             </div>
           )}
         </div>
@@ -703,27 +735,27 @@ function AgentSections({ section }: { section: SettingsSection | null }) {
   };
   return (
     <>
-      <HiddenAgentDirs />
-      <HerdrSessions />
       {AGENT_KINDS.map((id) => {
         const shown = !closed.has(id);
         return (
-          <section key={id} id={`settings-${id}`} className="scroll-mt-4">
-            <button
-              type="button"
-              aria-expanded={shown}
-              aria-controls={`settings-${id}-body`}
-              aria-label={t(shown ? "settings-agentsettings.hide_agent" : "settings-agentsettings.show_agent", { agent: AGENT_LABEL[id] })}
-              onClick={() => toggle(id)}
-              className="mb-2 flex w-full items-center gap-1 px-1 py-0.5 text-left"
-            >
-              <h2 className="text-[15px] font-semibold text-ink">{AGENT_LABEL[id]}</h2>
-              <Icon name="chevronRight" size={14} className={cx("shrink-0 text-ink-3 transition-transform", shown && "rotate-90")} />
-            </button>
-            <div id={`settings-${id}-body`} hidden={!shown}>
-              <AgentSettings agent={id} />
-            </div>
-          </section>
+          <SettingsChapter key={id} id={`agent-${id}`} title={AGENT_LABEL[id]} showHeading={false}>
+            <section id={`settings-${id}`} className="scroll-mt-4">
+              <button
+                type="button"
+                aria-expanded={shown}
+                aria-controls={`settings-${id}-body`}
+                aria-label={t(shown ? "settings-agentsettings.hide_agent" : "settings-agentsettings.show_agent", { agent: AGENT_LABEL[id] })}
+                onClick={() => toggle(id)}
+                className="mb-2 flex w-full items-center gap-1 px-1 py-0.5 text-left"
+              >
+                <h2 className="text-[15px] font-semibold text-ink">{AGENT_LABEL[id]}</h2>
+                <Icon name="chevronRight" size={14} className={cx("shrink-0 text-ink-3 transition-transform", shown && "rotate-90")} />
+              </button>
+              <div id={`settings-${id}-body`} hidden={!shown}>
+                <AgentSettings agent={id} />
+              </div>
+            </section>
+          </SettingsChapter>
         );
       })}
     </>
@@ -883,39 +915,45 @@ function Appearance() {
 
   return (
     <>
-      <Group title={t("settings.appearance")} anchor="appearance">
-        <div className="flex gap-2 p-3" data-settings-row="theme">
-          {themes.map((th) => (
-            <button
-              key={th.k}
-              type="button"
-              onClick={() => setTheme(th.k)}
-              aria-pressed={theme === th.k}
-              className={cx(
-                "flex flex-1 items-center justify-center gap-2 whitespace-nowrap rounded-control px-3 py-2 text-[12.5px] transition-[background-color,box-shadow,color] duration-150",
-                theme === th.k ? "bg-accent-tint font-medium text-accent-ink shadow-[inset_0_0_0_1px_var(--accent)]" : "text-ink-2 shadow-hairline hover:bg-hover",
-              )}
-            >
-              <Icon name={th.icon} size={14} />
-              {th.label}
-            </button>
-          ))}
-        </div>
-        <SurfaceStyleRow />
-        <ThemeColorPicker />
-        <ExtensionThemePicker />
-      </Group>
+      <SettingsChapter id="appearance-theme" title={t("settings.appearance")} showHeading={false}>
+        <Group title={t("settings.appearance")} anchor="appearance">
+          <div className="flex gap-2 p-3" data-settings-row="theme">
+            {themes.map((th) => (
+              <button
+                key={th.k}
+                type="button"
+                onClick={() => setTheme(th.k)}
+                aria-pressed={theme === th.k}
+                className={cx(
+                  "flex flex-1 items-center justify-center gap-2 whitespace-nowrap rounded-control px-3 py-2 text-[12.5px] transition-[background-color,box-shadow,color] duration-150",
+                  theme === th.k ? "bg-accent-tint font-medium text-accent-ink shadow-[inset_0_0_0_1px_var(--accent)]" : "text-ink-2 shadow-hairline hover:bg-hover",
+                )}
+              >
+                <Icon name={th.icon} size={14} />
+                {th.label}
+              </button>
+            ))}
+          </div>
+          <SurfaceStyleRow />
+          <ThemeColorPicker />
+          <ExtensionThemePicker />
+        </Group>
+      </SettingsChapter>
 
-      <Group title={t("ui-look.typography")} anchor="typography">
-        <TextSizeRow />
-        <FontRows />
-      </Group>
+      <SettingsChapter id="appearance-typography" title={t("ui-look.typography")} showHeading={false}>
+        <Group title={t("ui-look.typography")} anchor="typography">
+          <TextSizeRow />
+          <FontRows />
+        </Group>
+      </SettingsChapter>
 
-      <Group title={t("ui-look.icons_and_nav")} anchor="icons-nav">
-        <AgentIconStyleRows />
-        <SidebarIconsRow />
-        <PhoneNavRow />
-      </Group>
+      <SettingsChapter id="appearance-icons-nav" title={t("ui-look.icons_and_nav")} showHeading={false}>
+        <Group title={t("ui-look.icons_and_nav")} anchor="icons-nav">
+          <AgentIconStyleRows />
+          <SidebarIconsRow />
+          <PhoneNavRow />
+        </Group>
+      </SettingsChapter>
     </>
   );
 }
@@ -928,46 +966,56 @@ function General({ onModel }: { onModel: () => void }) {
 
   return (
     <>
-      <Group title={t("settings-nav.tab_general")} anchor="general-basics">
-        <LanguageRow />
-        <Row label={t("settings.reply_motion")} hint={t("settings.reply_motion_hint")} wrapHint anchor="reply-motion">
-          <Switch on={replyMotion} onChange={setReplyMotionEnabled} label={t("settings.reply_motion")} />
-        </Row>
-        <RecentChatsRow />
-        <Row label={t("settings.starred_messages")} hint={t("settings.starred_messages_hint")} wrapHint anchor="starred-messages">
-          <Switch on={starred} onChange={setStarredEnabled} label={t("settings.starred_messages")} />
-        </Row>
-        <SidebarUsageRow />
-        <UsageSettingsRow />
-        <Row label={t("settings.needs_you_auto_open")} hint={t("settings.needs_you_auto_open_hint")} wrapHint stackOnNarrow anchor="needs-you-auto-open">
-          <Switch on={autoOpenNeedsYou} onChange={setNeedsYouAutoOpen} label={t("settings.needs_you_auto_open")} />
-        </Row>
-      </Group>
+      <SettingsChapter id="general-basics" title={t("settings-toc.general_basics")}>
+        <Group title={t("settings-nav.tab_general")} anchor="general-basics">
+          <LanguageRow />
+          <Row label={t("settings.reply_motion")} hint={t("settings.reply_motion_hint")} wrapHint anchor="reply-motion">
+            <Switch on={replyMotion} onChange={setReplyMotionEnabled} label={t("settings.reply_motion")} />
+          </Row>
+          <RecentChatsRow />
+          <Row label={t("settings.starred_messages")} hint={t("settings.starred_messages_hint")} wrapHint anchor="starred-messages">
+            <Switch on={starred} onChange={setStarredEnabled} label={t("settings.starred_messages")} />
+          </Row>
+          <SidebarUsageRow />
+          <UsageSettingsRow />
+          <Row label={t("settings.needs_you_auto_open")} hint={t("settings.needs_you_auto_open_hint")} wrapHint stackOnNarrow anchor="needs-you-auto-open">
+            <Switch on={autoOpenNeedsYou} onChange={setNeedsYouAutoOpen} label={t("settings.needs_you_auto_open")} />
+          </Row>
+        </Group>
 
-      <DesktopSettings />
-      <StartPageGroup />
-      <SidebarPagesGroup />
-      {features && (
-        <div className="mb-6">
-          <Suspense fallback={<Loading />}><ModuleFeaturesForm source={features} /></Suspense>
-        </div>
-      )}
+        <DesktopSettings />
+        <StartPageGroup />
+        <SidebarPagesGroup />
+      </SettingsChapter>
 
-      <section id="settings-translation" className="scroll-mt-4">
-        <TranslationSettings onConfigure={onModel} />
-      </section>
+      <SettingsChapter id="general-features" title={t("settings-toc.general_features")}>
+        {features && (
+          <div className="mb-6">
+            <Suspense fallback={<Loading />}><ModuleFeaturesForm source={features} /></Suspense>
+          </div>
+        )}
 
-      <AgentPreferences />
-      <HubList />
-      <About />
-      <Group title={t("settings.about_persona")} anchor="about-persona">
-        <Row label={t("settings.source_code")} stackOnNarrow>
-          <a href="https://github.com/nwverse/persona" target="_blank" rel="noopener noreferrer" className="touch-hit break-all text-accent-ink underline underline-offset-2">
-            github.com/nwverse/persona
-          </a>
-        </Row>
-        <DevModeRows />
-      </Group>
+        <section id="settings-translation" className="scroll-mt-4">
+          <TranslationSettings onConfigure={onModel} />
+        </section>
+      </SettingsChapter>
+
+      <SettingsChapter id="general-agents" title={t("settings.agent_preferences")} showHeading={false}>
+        <AgentPreferences />
+      </SettingsChapter>
+
+      <SettingsChapter id="general-hub-about" title={t("settings-toc.general_hub_about")}>
+        <HubList />
+        <About />
+        <Group title={t("settings.about_persona")} anchor="about-persona">
+          <Row label={t("settings.source_code")} stackOnNarrow>
+            <a href="https://github.com/nwverse/persona" target="_blank" rel="noopener noreferrer" className="touch-hit break-all text-accent-ink underline underline-offset-2">
+              github.com/nwverse/persona
+            </a>
+          </Row>
+          <DevModeRows />
+        </Group>
+      </SettingsChapter>
     </>
   );
 }
