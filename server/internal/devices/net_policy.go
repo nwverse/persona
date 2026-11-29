@@ -106,14 +106,6 @@ func (m *Machine) netTargetState() (peer *rpc.Peer, info proto.NodeInfo, exposed
 	return peer, info, slices.Clone(m.netExposed), true
 }
 
-// netIsWork reports whether m is a work computer according to the hub's configuration (never node.info).
-func (d *Devices) netIsWork(m *Machine) bool {
-	if m == nil {
-		return false
-	}
-	return d.IsWork(m.cfg.ID) || d.machineTrust(m) == "work"
-}
-
 // netIsPending reports whether m (or any of its physical aliases) is in the hub's pending list.
 func (d *Devices) netIsPending(m *Machine, pending []string) bool {
 	if m == nil || len(pending) == 0 {
@@ -181,10 +173,8 @@ func (m *Machine) onNetDial(ctx context.Context, params json.RawMessage) (any, e
 		return refuse(nodeproto.NetCodeBadRequest, fmt.Sprintf("Unsupported tunnel stream version %d.", req.StreamVersion))
 	}
 
-	// 2. Asking computer policy (work, then pending / pending unknown).
-	if d.netIsWork(m) || d.netIsWork(fromResolved) {
-		return refuse(nodeproto.NetCodeWork, fmt.Sprintf("%s is a work computer and cannot open tunnels.", fromResolved.name()))
-	}
+	// 2. Asking computer policy (pending / pending unknown). A computer's trust label is no tunnel gate (#18462): a
+	// tunnel only reaches ports the target exposes on its loopback.
 	pending, err := d.PendingMachineIDs(ctx)
 	if err != nil {
 		return refuse(nodeproto.NetCodePending, "The hub has not confirmed which computers are pending; tunnels are refused until it does.")
@@ -206,9 +196,6 @@ func (m *Machine) onNetDial(ctx context.Context, params json.RawMessage) (any, e
 	toUID := to.nodeUID()
 	if to == fromResolved || to == m || (fromUID != "" && fromUID == toUID) {
 		return refuse(nodeproto.NetCodeSameComputer, fmt.Sprintf("%s cannot open a tunnel to itself.", fromResolved.name()))
-	}
-	if d.netIsWork(to) {
-		return refuse(nodeproto.NetCodeWork, fmt.Sprintf("%s is a work computer and cannot be reached by a tunnel.", to.name()))
 	}
 	if d.netIsPending(to, pending) {
 		return refuse(nodeproto.NetCodePending, fmt.Sprintf("%s is waiting to be confirmed and cannot be reached by a tunnel.", to.name()))
@@ -325,15 +312,12 @@ func (m *Machine) onNetDial(ctx context.Context, params json.RawMessage) (any, e
 	}, nil
 }
 
-// onNetList answers a computer's net.list request with the manager's other confirmed personal computers, sorted by id.
+// onNetList answers a computer's net.list request with the manager's other confirmed computers, sorted by id.
 func (m *Machine) onNetList(ctx context.Context, _ json.RawMessage) (any, error) {
 	d := m.d
 	fromResolved := d.machineByID(m.cfg.ID)
 	if fromResolved == nil {
 		fromResolved = m
-	}
-	if d.netIsWork(m) || d.netIsWork(fromResolved) {
-		return nil, &rpc.Error{Code: string(nodeproto.NetCodeWork), Message: fmt.Sprintf("%s is a work computer and cannot list tunnel peers.", fromResolved.name())}
 	}
 	pending, err := d.PendingMachineIDs(ctx)
 	if err != nil {
@@ -358,7 +342,7 @@ func (m *Machine) onNetList(ctx context.Context, _ json.RawMessage) (any, error)
 		if otherUID := other.nodeUID(); fromUID != "" && fromUID == otherUID {
 			continue
 		}
-		if d.netIsWork(other) || d.netIsPending(other, pending) {
+		if d.netIsPending(other, pending) {
 			continue
 		}
 		_, _, exposed, online := other.netTargetState()

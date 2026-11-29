@@ -5349,14 +5349,17 @@ message to a peer that did not (`net_outdated`). The names, messages and limits 
 | node → manager | event `net.exposed` | `{ports}`: the list changed. |
 
 Rules, all decided by the manager from the hub's configuration (never from `node.info`), in this order: both computers
-announce `net_tunnel_v1`; neither is a work computer (trust `work` on any of its paths); neither waits to be confirmed
-(and the hub has said which do); the target is another computer of this manager and is connected; the port is in the
+announce `net_tunnel_v1`; neither waits to be confirmed (and the hub has said which do); the target is another computer of this manager and is connected; the port is in the
 target's last `net.exposed`; neither computer has 16 tunnels and the manager has fewer than 64 (`nodeproto.NetMax*`,
-counted apart from the hub's forwarded-port streams). Refusals are `rpc.Error` codes: `net_work`, `net_pending`,
-`net_offline`, `net_unknown_machine`, `net_same_computer`, `net_not_exposed`, `net_port_closed`, `net_limit`,
-`net_outdated`, `net_bad_request`, `net_failed`. A live tunnel is cut (both streams get `stream.close {abort: true}`)
-when either computer becomes work or pending, is removed (`net_removed`), goes offline, or has the credential of its live
-link revoked (`credential.revoked`, `net_credential_revoked`); a node ends its own tunnels to a port it no longer lists.
+counted apart from the hub's forwarded-port streams). A computer's trust label (personal or work) is not a tunnel gate
+(#18462): tunnels only reach ports the target explicitly exposes on loopback. Refusals are `rpc.Error` codes:
+`net_pending`, `net_offline`, `net_unknown_machine`, `net_same_computer`, `net_not_exposed`, `net_port_closed`,
+`net_limit`, `net_outdated`, `net_bad_request`, `net_failed`; `net_work` is no longer produced (an older manager may
+still send it, and clients keep reading it). A live tunnel is cut (both streams get `stream.close {abort: true}`) when
+either computer becomes pending, is removed (`net_removed`), goes offline, or has the credential of its live link
+revoked (`credential.revoked`, `net_credential_revoked`); a node ends its own tunnels to a port it no longer lists.
+When a computer's configuration entry changes, the manager may connect to it again; a live tunnel then ends with that
+connection (`net_offline`) and can be opened again at once.
 
 Tunnel stream ids start with `net-`: the asking node names its stream `net-n<token>-<seq>`, the manager the target's
 `net-m<token>-<seq>`. The manager never forwards such a stream's events to the hub. It relays `stream.data`,

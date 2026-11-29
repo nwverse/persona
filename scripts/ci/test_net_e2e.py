@@ -19,14 +19,14 @@ class TestNetE2EHelpers(unittest.TestCase):
     def test_parse_table_handles_spaces_in_last_column(self):
         sample = (
             "STARTED  ENDED  FROM  TO  PORT  VIA  STATE  OUT  IN  FAILURE\n"
-            "2026-11-29T12:00:00Z  2026-11-29T12:00:01Z  alpha  beta  22  ssh-proxy  refused  0  0  net_work: gamma is a work computer\n"
+            "2026-11-29T12:00:00Z  2026-11-29T12:00:01Z  alpha  beta  22  ssh-proxy  refused  0  0  net_pending: delta is waiting to be confirmed\n"
             "2026-11-29T12:00:02Z  2026-11-29T12:00:03Z  alpha  beta  8080  forward  done  120  340  -\n"
         )
         rows = net_e2e.parse_table(sample)
         self.assertEqual(len(rows), 2)
         self.assertEqual(rows[0]["FROM"], "alpha")
         self.assertEqual(rows[0]["STATE"], "refused")
-        self.assertEqual(rows[0]["FAILURE"], "net_work: gamma is a work computer")
+        self.assertEqual(rows[0]["FAILURE"], "net_pending: delta is waiting to be confirmed")
         self.assertEqual(rows[1]["VIA"], "forward")
         self.assertEqual(rows[1]["IN"], "340")
 
