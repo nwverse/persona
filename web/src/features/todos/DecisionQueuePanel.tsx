@@ -408,7 +408,7 @@ export function DecisionQueuePanel({
             className={cx(
               "rounded-control border px-3 py-2 text-submeta",
               lastSummary.failed > 0
-                ? "border-orange/40 bg-orange-tint text-ink"
+                ? "border-attention/40 bg-field text-attention shadow-hairline"
                 : "border-green/30 bg-inset text-green",
             )}
           >
@@ -450,13 +450,13 @@ export function DecisionQueuePanel({
                     data-todo-id={td.id}
                     data-settled={settled ? "true" : undefined}
                     className={cx(
-                      "rounded-control border p-3 transition-opacity",
+                      "rounded-control border p-3 transition-colors",
                       settled
-                        ? "border-green/30 bg-inset/60 opacity-60"
+                        ? "border-green/30 bg-inset"
                         : result && !result.ok
                           ? "border-red/40 bg-surface"
                           : choice || willUseSharedReply
-                            ? "border-accent/50 bg-accent-tint/20"
+                            ? "border-accent/50 bg-accent-tint"
                             : "border-line bg-surface",
                     )}
                   >
@@ -473,7 +473,7 @@ export function DecisionQueuePanel({
                       />
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center justify-between gap-2">
-                          <span className="min-w-0 truncate text-meta font-semibold text-ink">
+                          <span className={cx("min-w-0 truncate text-meta font-semibold", settled ? "text-ink-2" : "text-ink")}>
                             {td.title}
                           </span>
                           {settled && (
@@ -515,7 +515,7 @@ export function DecisionQueuePanel({
                                   className={cx(
                                     "touch-hit inline-flex max-w-full items-center gap-1.5 rounded-control border px-2.5 py-1 text-submeta font-medium whitespace-nowrap transition-colors focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-50",
                                     selected
-                                      ? "border-accent bg-accent text-white"
+                                      ? "border-accent-ink bg-accent-ink text-surface"
                                       : "border-line bg-inset text-ink hover:border-line-strong hover:bg-hover",
                                   )}
                                 >
@@ -526,8 +526,8 @@ export function DecisionQueuePanel({
                                       className={cx(
                                         "rounded-chip px-1 text-xs font-normal whitespace-nowrap",
                                         selected
-                                          ? "bg-white/20 text-white"
-                                          : "bg-orange-tint text-attention",
+                                          ? "bg-surface text-accent-ink"
+                                          : "bg-field text-attention shadow-hairline",
                                       )}
                                     >
                                       {t("todos.decision_queue_recommended")}

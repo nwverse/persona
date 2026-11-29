@@ -381,4 +381,50 @@ describe("DecisionQueuePanel (#15757)", () => {
     expect(document.querySelectorAll('[data-testid="decision-queue-group"]').length).toBe(0);
     expect(document.querySelectorAll('[data-testid="decision-queue-item"]').length).toBe(2);
   });
+
+  it("uses AA accent-ink/surface selected pills and neutral attention badges without bg-orange-tint (#18345)", async () => {
+    const items = [makeDecisionTodo("t1", "PR A", { options: ["Merge", "Hold"], recommend: "Merge" })];
+    const onSubmitBatch = vi.fn(async () => ({
+      results: [{ todo_id: "t1", ok: true }],
+      succeeded: 1,
+      failed: 0,
+    }));
+
+    await act(async () => {
+      root.render(
+        <DecisionQueuePanel
+          open
+          items={items}
+          onClose={() => {}}
+          onSubmitBatch={onSubmitBatch}
+          onFetchGroups={async () => ({ groups: [], total_pending: 1 })}
+        />,
+      );
+    });
+    await flush();
+
+    const optMerge = document.querySelector<HTMLButtonElement>('[data-testid="decision-queue-option"][data-option="Merge"]')!;
+    const recBadge = optMerge.querySelector<HTMLElement>('[data-testid="decision-queue-recommended-badge"]')!;
+    expect(recBadge.className).toContain("bg-field");
+    expect(recBadge.className).toContain("text-attention");
+    expect(recBadge.className).not.toContain("bg-orange-tint");
+
+    await act(async () => optMerge.click());
+    await flush();
+
+    expect(optMerge.className).toContain("bg-accent-ink");
+    expect(optMerge.className).toContain("text-surface");
+    expect(optMerge.className).not.toContain("text-white");
+    expect(recBadge.className).toContain("bg-surface");
+    expect(recBadge.className).toContain("text-accent-ink");
+    expect(recBadge.className).not.toContain("bg-white/20");
+
+    const itemCard = document.querySelector<HTMLElement>('[data-testid="decision-queue-item"]')!;
+    expect(itemCard.className).toContain("bg-accent-tint");
+    expect(itemCard.className).not.toContain("bg-accent-tint/20");
+
+    await act(async () => document.querySelector<HTMLButtonElement>('[data-testid="decision-queue-submit"]')!.click());
+    await flush();
+    expect(itemCard.className).not.toContain("opacity-60");
+  });
 });
