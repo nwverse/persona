@@ -163,6 +163,19 @@ function runningConnectionProvider(c: AssistantChat, info: AssistantLaunchers | 
 }
 
 /** The setup the chat's next message runs on (as the hub decides it, assistant/start.go sendModel). */
+/** Whether `s`, on the default's launcher, was started with what `def` runs: the launcher's own default (the purpose names
+ *  no model), or the very model `def` names. Then the model its transcript says answered is the one the default runs,
+ *  whatever the gateway calls it, and the pill names that, not the configured name. */
+function runsDefault(s: Session, def: LauncherDefault | null | undefined): boolean {
+  if (!s.model) return false;
+  if (!def?.model || def.model_from_launcher) return s.requested_model === undefined || s.requested_model === "" || !def?.model || sameId(s.requested_model, def.model);
+  return s.requested_model !== undefined && sameId(s.requested_model, def.model);
+}
+
+function sameId(a: string | undefined, b: string | undefined): boolean {
+  return Boolean(a && b && a.trim().toLowerCase() === b.trim().toLowerCase());
+}
+
 export function assistantSetup(c: AssistantChat, info: AssistantLaunchers | undefined): AssistantSetup {
   const s = c.session;
   const pick = assistantPick(c);
@@ -180,7 +193,7 @@ export function assistantSetup(c: AssistantChat, info: AssistantLaunchers | unde
     const actual = s ? sessionActualLauncher(s) : undefined;
     const provider = def?.provider || c.config || actual || "claude";
     const sameActual = Boolean(s && (s.launcher === provider || (!s.launcher && actual && canonicalLauncher(actual) === canonicalLauncher(provider))));
-    const model = def?.model || (sameActual ? s?.model : undefined);
+    const model = (sameActual && s && runsDefault(s, def) ? s.model : undefined) || def?.model || (sameActual ? s?.model : undefined);
     const effort = sessionEffort(model);
     return { provider, model, effort: c.isMain ? def?.effort || effort : effort ?? (def?.effort || undefined), ...speed, source: "default" };
   }
