@@ -72,6 +72,51 @@ func TestConversationSwitchPreparesClaudeInAssistantProfile(t *testing.T) {
 	}
 }
 
+func TestConversationSwitchPreservesExplicitConfigDir(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		op       string
+		binding  string
+		launcher string
+		engine   string
+		request  string
+		want     string
+	}{
+		{name: "explicit legacy beside default binding", op: "explicit-config-legacy", launcher: "claude", engine: "claude", request: assistantConfigDirLegacy, want: assistantConfigDirLegacy},
+		{name: "explicit default beside legacy binding", op: "explicit-config-default", binding: assistantConfigDirLegacy, launcher: "claude", engine: "claude", request: "default", want: "default"},
+		{name: "runtime drops explicit profile", op: "explicit-config-runtime", launcher: "claude-runtime", engine: "claude|runtime:runtime-other", request: assistantConfigDirLegacy},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newConversationSwitchTestRig(t)
+			setModel(t, r.s, "assistant", ModelBinding{ConfigDir: tc.binding})
+			r.f.answerNode("assistant.segment.check", func(_ string, raw json.RawMessage) (any, error) {
+				var p map[string]any
+				_ = json.Unmarshal(raw, &p)
+				return segmentTarget{Registered: true, Engine: tc.engine, SupervisionPolicy: true, Prepare: true}, nil
+			})
+
+			p := logicalSwitchRequest{
+				OperationID: tc.op, ExpectedEpoch: 1, MachineID: "server",
+				Launcher: tc.launcher, Model: "new-model", ConfigDir: tc.request,
+			}
+			if _, err := r.s.beginLogicalSwitch(t.Context(), "server", "fresh-chat", p); err != nil {
+				t.Fatal(err)
+			}
+			sw, err := r.d.ConversationSwitch(t.Context(), "server", "fresh-chat", p.OperationID)
+			if err != nil || sw == nil {
+				t.Fatalf("stored switch: %+v %v", sw, err)
+			}
+			var stored logicalSwitchRequest
+			if err := json.Unmarshal(sw.Request, &stored); err != nil {
+				t.Fatal(err)
+			}
+			if stored.ConfigDir != tc.want {
+				t.Fatalf("stored config_dir = %q, want %q", stored.ConfigDir, tc.want)
+			}
+		})
+	}
+}
+
 func TestZeroTurnRecoveryCarriesClaudeProfile(t *testing.T) {
 	rig := setupZeroTurnPlaceholderRig(t, 6, "not_found", false)
 	ctx := t.Context()
