@@ -180,4 +180,52 @@ describe("a connector's page while it starts", () => {
     expect(text()).toContain("登录方式");
     expect(text()).toContain("manager.json");
   });
+
+  it("polls starting connectors every 3 seconds calmly until ready, without masking read failures", async () => {
+    const startingWithError: HubConnector = {
+      id: "extchat",
+      name: "Extension Chat",
+      status: "starting",
+      error: "正在准备运行环境，第一次要一两分钟。",
+      guide: ["检查进程日志"],
+      enabled: true,
+      capabilities: ["status", "login"],
+    };
+    draw("extchat");
+    await answer(0, [startingWithError]);
+    expect(text()).toContain("正在启动");
+    expect(text()).toContain("正在准备运行环境，第一次要一两分钟。");
+    expect(host.querySelector(".bg-red")).toBeNull();
+    expect(host.querySelector(".text-red")).toBeNull();
+    expect(text()).not.toContain("修复方式");
+
+    await tick(2900);
+    expect(reads).toHaveLength(1);
+    await tick(100);
+    expect(reads).toHaveLength(2);
+
+    await answer(1, [{ ...startingWithError, status: "ok", account: "User A", error: undefined, guide: undefined }]);
+    expect(text()).toContain("已连接");
+    await tick(10_000);
+    expect(reads).toHaveLength(2);
+  });
+
+  it("keeps read failure text red even when last known connector status was starting", async () => {
+    draw("extchat");
+    await answer(0, [{
+      id: "extchat",
+      name: "Extension Chat",
+      status: "starting",
+      error: "正在准备运行环境，第一次要一两分钟。",
+      enabled: true,
+      capabilities: ["status"],
+    }]);
+    expect(host.querySelector(".text-red")).toBeNull();
+
+    await tick(3000);
+    await answer(1, []);
+    const redError = host.querySelector("p.text-red");
+    expect(redError).not.toBeNull();
+    expect(redError?.textContent).toContain("hub 上没有这个连接器");
+  });
 });
