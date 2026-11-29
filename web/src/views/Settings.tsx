@@ -35,10 +35,8 @@ import { useDisconnect } from "./DisconnectBrowser";
 import { KnowledgeSelection } from "./settings/KnowledgeSelection";
 import { SavedPrompts } from "./settings/SavedPrompts";
 import { useInboxSourcesShown } from "../lib/subscriptions";
-import { ModelConfiguration } from "./settings/ModelConfiguration";
-import { RuntimesCard } from "./settings/RuntimesCard";
-import { ExecutionChannelsCard } from "./settings/ExecutionChannelsCard";
-import { ExecutionPoolsCard } from "./settings/ExecutionPoolsCard";
+import { ModelsSettings } from "./settings/ModelsSettings";
+import { MODELS_VIEW_PARAM, modelsPageOfAnchor, requestedModelsPage, type ModelsPage } from "./settings/models-pages";
 import { ChannelAliasNote, ChannelAliasPill, launcherWriteFailed } from "./settings/ChannelAliasNote";
 import { HiddenAgentDirs } from "./settings/HiddenAgentDirs";
 import { HerdrSessions } from "./settings/HerdrSessions";
@@ -255,8 +253,10 @@ export function Settings({ onToggleSidebar }: { onToggleSidebar: () => void }) {
   // An item that opens in a dialog over its category's page (a model purpose) is not a page: the key leaves it out, so
   // opening and closing it leave the page where it was (#4282).
   const scroller = useRef<HTMLDivElement>(null);
-  useScrollMemory(scroller, listed ? "settings" : `settings/${tab}/${namedManager ? `${namedManager}/` : ""}${itemIsPage(tab) ? (at.sub ?? "") : ""}`);
   const { sub } = at;
+  // Settings › Models is pages (settings/models-pages.ts): the one this address asks for, each with its own spot.
+  const modelsPage = tab === "models" ? requestedModelsPage(canonical.search, canonical.hash, sub) : null;
+  useScrollMemory(scroller, listed ? "settings" : `settings/${tab}/${namedManager ? `${namedManager}/` : ""}${itemIsPage(tab) ? (at.sub ?? "") : (modelsPage ?? "")}`);
   const view = integration?.view;
   const legacyChannel = view?.kind === "channel" || view?.kind === "builtin"
     ? view.id === "feishu-bot" ? "feishu" : view.id
@@ -339,7 +339,7 @@ export function Settings({ onToggleSidebar }: { onToggleSidebar: () => void }) {
     }
     setAddress(readSettingsLocation());
   };
-  const pick = (k: Tab, id: string | null = null, section?: SettingsSection, options?: { anchor?: string; manager?: string }) => {
+  const pick = (k: Tab, id: string | null = null, section?: SettingsSection, options?: { anchor?: string; manager?: string; view?: ModelsPage }) => {
     configurationOwner.current = new URLSearchParams(location.search).get("manager") ?? configurationOwner.current;
     if (isIntegrationTab(k)) {
       if (k === tab && !id && parent?.view.kind === "list" && parent.scope.kind === "current") return popSettingsItem();
@@ -356,6 +356,8 @@ export function Settings({ onToggleSidebar }: { onToggleSidebar: () => void }) {
     }
     // the hub's page keeps its own choice of manager (the download mirrors); the current assistant's pages follow the pick
     let to = settingsHref(k, id, phone, k === "hub" ? configurationOwner.current : options?.manager, section);
+    // a section's fragment names its own page, so the page is named only without one
+    if (k === "models" && options?.view && !section) to += `&${MODELS_VIEW_PARAM}=${options.view}`;
     if (options?.anchor) to += `#${options.anchor}`;
     // from the phone's list the category goes on top of it, and an item's page on top of its category's page, so Back
     // returns to each; another item of the category keeps the entry's way back, another category only the way to the list
@@ -482,7 +484,8 @@ export function Settings({ onToggleSidebar }: { onToggleSidebar: () => void }) {
   const goGroup = (g: SearchGroup) => {
     setQuery("");
     const agent = g.tab === "agents" ? AGENT_KINDS.find((id) => g.anchor === `settings-${id}`) : undefined;
-    pick(g.tab, g.sub ?? null, agent);
+    const view = g.tab === "models" && g.anchor ? modelsPageOfAnchor(g.anchor) ?? undefined : undefined;
+    pick(g.tab, g.sub ?? null, agent, view ? { view } : undefined);
     setScrollAnchor(g.anchor);
   };
   const openSettingsUrl = (url: string, manager?: string) => {
@@ -547,28 +550,17 @@ export function Settings({ onToggleSidebar }: { onToggleSidebar: () => void }) {
                 </Suspense>
               )}
               {tab === "models" && <>
-                <SettingsChapter id="providers" title={t("settings-nav.tab_providers")} showHeading={false}>
-                  <section id="settings-providers" className="scroll-mt-4">
-                    <h2 className="mb-2 px-1 text-[15px] font-semibold text-ink">{TAB_INFO.models.label}</h2>
-                    <Models />
-                  </section>
-                </SettingsChapter>
-                {/* the four dimensions (docs/assistant/execution-spec.md): the engines, then the channels they run on */}
-                <SettingsChapter id="runtimes" title={t("execution.runtimes_title")} showHeading={false}>
-                  <section id="settings-runtimes" className="scroll-mt-4"><RuntimesCard /></section>
-                </SettingsChapter>
-                <SettingsChapter id="execution-channels" title={t("execution.channels_title")} showHeading={false}>
-                  <section id="settings-execution-channels" className="scroll-mt-4"><ExecutionChannelsCard /></section>
-                </SettingsChapter>
-                <SettingsChapter id="execution-pools" title={t("execution.pools_title")} showHeading={false}>
-                  <section id="settings-execution-pools" className="scroll-mt-4"><ExecutionPoolsCard /></section>
-                </SettingsChapter>
-                <SettingsChapter id="model-config" title={t("settings-nav.tab_model_config")} showHeading={false}>
-                  <section id="settings-model-config" className="scroll-mt-4">
-                    {/* no section: the row is on the page in view, which stays where it is (#4282) */}
-                    <ModelConfiguration open={sub} onOpen={(id) => pick("models", id)} onProviders={() => pick("models", null, "providers")} />
-                  </section>
-                </SettingsChapter>
+                <h2 className="mb-2 px-1 text-[15px] font-semibold text-ink">{TAB_INFO.models.label}</h2>
+                {/* one page per layer of execution (#18378); a use that closes stays on its page */}
+                <ModelsSettings
+                  requested={modelsPage}
+                  onPage={(view) => pick("models", null, undefined, { view })}
+                  manager={manager}
+                  providers={<Models />}
+                  purpose={sub}
+                  onPurpose={(id) => pick("models", id, undefined, id ? undefined : { view: "uses" })}
+                  onProviders={() => pick("models", null, "providers")}
+                />
               </>}
               {tab === "agents" && <>
                 <SettingsChapter id="agents-general" title={t("settings-toc.agents_general")}>

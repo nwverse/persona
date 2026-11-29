@@ -1,11 +1,11 @@
 // @vitest-environment jsdom
-// Settings › Models › Execution Pools: renders lazily inherited legacy pools + 3 default slots,
-// saves default slots and custom pools with revision checking, resolves pool targets, and hides cleanly on 404.
+// Settings › Models › Execution Pools: separate defaults and pools groups, lazy inherited legacy pools,
+// default-slot and custom-pool saves with revision checking, routing tests, and clean 404 handling.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { initI18n, t } from "../../i18n";
-import type { ExecutionPoolCatalogView, ExecutionTopologyView } from "../../lib/execution-pools";
+import type { ExecutionPoolCatalogView } from "../../lib/execution-pools";
 import { ExecutionPoolsCard } from "./ExecutionPoolsCard";
 
 const toast = vi.hoisted(() => vi.fn());
@@ -28,9 +28,7 @@ vi.mock("../execution/hooks", () => ({
 type Call = { url: string; method: string; body?: Record<string, unknown> };
 let calls: Call[];
 let poolsStatus: number;
-let topologyStatus: number;
 let view: ExecutionPoolCatalogView;
-let topology: ExecutionTopologyView;
 let host: HTMLDivElement;
 let root: Root;
 
@@ -46,7 +44,6 @@ beforeEach(async () => {
   toast.mockClear();
   calls = [];
   poolsStatus = 200;
-  topologyStatus = 200;
   view = {
     revision: 3,
     default_slots: { chat: "claude-local", agent: "core" },
@@ -79,20 +76,12 @@ beforeEach(async () => {
     ],
     rollbacks: [{ revision: 2, at: "2026-11-28T00:00:00Z", action: "save", pool: "claude-local", ids: ["claude-local"] }],
   };
-  topology = {
-    revision: 1,
-    zones: [{ id: "corp-lan", name: "Corp LAN", machines: ["m1"] }],
-    project_routes: [],
-  };
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     const call: Call = { url, method: init?.method ?? "GET", body: init?.body ? JSON.parse(String(init.body)) : undefined };
     calls.push(call);
     if (call.method === "GET" && url.endsWith("/execution/pools")) {
       return poolsStatus === 200 ? json(view) : json({ error: "not found" }, poolsStatus);
-    }
-    if (call.method === "GET" && url.endsWith("/execution/topology")) {
-      return topologyStatus === 200 ? json(topology) : json({ error: "unavailable" }, topologyStatus);
     }
     if (call.method === "POST" && url.endsWith("/execution/pools/resolve")) {
       return json({
@@ -122,11 +111,36 @@ afterEach(() => {
 });
 
 describe("ExecutionPoolsCard", () => {
-  it("hides cleanly on older hubs returning 404", async () => {
+  it("hides cleanly and reports older hubs returning 404", async () => {
     poolsStatus = 404;
-    await act(async () => { root.render(<ExecutionPoolsCard />); });
+    const onMissing = vi.fn();
+    await act(async () => { root.render(<ExecutionPoolsCard onMissing={onMissing} />); });
     await flush();
     expect(host.textContent).toBe("");
+    expect(onMissing).toHaveBeenCalledTimes(1);
+  });
+
+  it("renders separate defaults and pools groups without loading topology", async () => {
+    await act(async () => { root.render(<ExecutionPoolsCard />); });
+    await flush();
+
+    expect(host.querySelector('[data-settings-group="execution-pool-defaults"]')).not.toBeNull();
+    expect(host.querySelector('[data-settings-group="execution-pools"]')).not.toBeNull();
+    expect(host.querySelector('[data-settings-group="execution-zones"]')).toBeNull();
+    expect(host.textContent).not.toContain(t("execution.zones_title"));
+    expect(calls.some((c) => c.url.endsWith("/execution/topology"))).toBe(false);
+  });
+
+  it("opens model-provider setup from the empty state", async () => {
+    view.pools = [];
+    const onConnections = vi.fn();
+    await act(async () => { root.render(<ExecutionPoolsCard onConnections={onConnections} />); });
+    await flush();
+
+    const connectBtn = Array.from(host.querySelectorAll("button")).find((b) => b.textContent?.trim() === t("execution.pool_empty_connections"));
+    expect(connectBtn).toBeTruthy();
+    await act(async () => { connectBtn!.click(); });
+    expect(onConnections).toHaveBeenCalledTimes(1);
   });
 
   it("renders pools, updates default slots, and tests routing", async () => {
@@ -386,49 +400,4 @@ describe("ExecutionPoolsCard", () => {
     expect(calls.filter((c) => c.method === "PUT" && c.url.includes("/execution/pools/") && !c.url.endsWith("/slots"))).toHaveLength(0);
   });
 
-  it("gives a new zone with a non-ASCII name an unused id without dropping topology", async () => {
-    topology = {
-      revision: 7,
-      zones: [{ id: "zone", name: "第一个区域", machines: ["m1"] }],
-      project_routes: [{ id: "route", match: "repo", zone: "zone" }],
-    };
-    await act(async () => { root.render(<ExecutionPoolsCard />); });
-    await flush();
-
-    const addBtn = Array.from(host.querySelectorAll("button")).find((b) => b.textContent?.includes(t("execution.pool_topology_add")));
-    await act(async () => { addBtn!.click(); });
-    const nameInput = host.querySelector('input[placeholder="corp-lan / personal-mac"]') as HTMLInputElement;
-    await act(async () => {
-      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
-      setter.call(nameInput, "第二个区域");
-      nameInput.dispatchEvent(new Event("input", { bubbles: true }));
-    });
-    const saveBtn = Array.from(host.querySelectorAll("button")).find((b) => b.textContent?.trim() === t("execution.channel_save"));
-    await act(async () => { saveBtn!.click(); });
-    await flush();
-
-    const putCall = calls.find((c) => c.method === "PUT" && c.url.endsWith("/execution/topology"));
-    expect(putCall?.body).toEqual({
-      revision: 7,
-      zones: [
-        { id: "zone", name: "第一个区域", machines: ["m1"] },
-        { id: "zone-2", name: "第二个区域", machines: [] },
-      ],
-      project_routes: [{ id: "route", match: "repo", zone: "zone" }],
-    });
-  });
-
-  it("blocks topology writes when the topology did not load", async () => {
-    topologyStatus = 500;
-    await act(async () => { root.render(<ExecutionPoolsCard />); });
-    await flush();
-
-    const addBtn = Array.from(host.querySelectorAll("button")).find((b) => b.textContent?.includes(t("execution.pool_topology_add"))) as HTMLButtonElement;
-    expect(addBtn.disabled).toBe(true);
-    await act(async () => { addBtn.click(); });
-    await flush();
-
-    expect(host.querySelector('input[placeholder="corp-lan / personal-mac"]')).toBeNull();
-    expect(calls.filter((c) => c.method === "PUT" && c.url.endsWith("/execution/topology"))).toHaveLength(0);
-  });
 });

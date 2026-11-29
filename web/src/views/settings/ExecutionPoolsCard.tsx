@@ -1,20 +1,18 @@
 // Settings › Models › Execution Pools (docs/assistant/execution-pools.md):
 // Manages 3 default pool slots (chat, background, agent), cross-machine hybrid pools (mixing local CLI sign-ins and
-// shared API gateways with optional late-bound runtime), undoable rollback history, live routing test, and pure
-// Device Topology Zones. Hides silently on older hubs (404).
-import { useEffect, useMemo, useState } from "react";
+// shared API gateways with optional late-bound runtime), undoable rollback history and a live routing test.
+// Hides silently on older hubs (404).
+import { useEffect, useMemo, useRef, useState } from "react";
 import { t } from "../../i18n";
 import { ApiError, errorText } from "../../lib/api";
 import { isRevisionConflict, runtimeLabel, type ExecutionCatalog } from "../../lib/execution";
 import {
   deleteExecutionPool,
   executionPools,
-  executionTopology,
   resolveExecutionPool,
   rollbackExecutionPools,
   saveExecutionPool,
   saveExecutionPoolSlots,
-  saveExecutionTopology,
   type ExecutionPoolCandidate,
   type ExecutionPoolCatalogView,
   type ExecutionPoolConfig,
@@ -23,14 +21,13 @@ import {
   type ExecutionPoolMemberMode,
   type ExecutionPoolResolveResult,
   type ExecutionPoolView,
-  type ExecutionTopologyView,
-  type TopologyZone,
 } from "../../lib/execution-pools";
 import { ago } from "../../lib/format";
 import { useStore } from "../../lib/store";
 import { Button, Loading, Pill, toast } from "../../ui/atoms";
 import { useExecutionCatalog } from "../execution/hooks";
-import { Group, SettingsHint } from "./SettingsParts";
+import { slugify, unusedId } from "./execution-pool-ids";
+import { Group, Row, SettingsHint } from "./SettingsParts";
 
 const POOL_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const RESERVED_POOL_IDS = new Set(["slots", "rollback", "resolve"]);
@@ -64,27 +61,6 @@ interface PoolDraft {
   maxConcurrent: number;
   materialized: boolean;
   legacyRef: string;
-}
-
-function slugify(text: string, fallback: string): string {
-  const s = text
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9_-]+/g, "-")
-    .replace(/^[^a-z0-9]+/, "")
-    .replace(/-+$/, "")
-    .slice(0, 32);
-  return s || fallback;
-}
-
-function unusedId(text: string, fallback: string, taken: ReadonlySet<string>, reserved?: ReadonlySet<string>): string {
-  const base = slugify(text, fallback);
-  for (let n = 1; ; n++) {
-    const suffix = n === 1 ? "" : `-${n}`;
-    const stem = base.slice(0, 32 - suffix.length).replace(/-+$/, "");
-    const id = `${stem}${suffix}`;
-    if (!taken.has(id) && !reserved?.has(id)) return id;
-  }
 }
 
 function routeFromCandidate(c: ExecutionPoolCandidate, kind: ExecutionPoolKind): RouteRow {
@@ -220,19 +196,20 @@ function poolSubtitle(p: ExecutionPoolView): string {
   return `${model} · ${hostText}`;
 }
 
-export function ExecutionPoolsCard() {
+export function ExecutionPoolsCard({ onMissing, onConnections }: { onMissing?: () => void; onConnections?: () => void } = {}) {
+  const onMissingRef = useRef(onMissing);
+  useEffect(() => {
+    onMissingRef.current = onMissing;
+  }, [onMissing]);
   const machines = useStore((s) => s.machines);
   const { catalog } = useExecutionCatalog(undefined, true);
   const [view, setView] = useState<ExecutionPoolCatalogView | null>(null);
-  const [topo, setTopo] = useState<ExecutionTopologyView | null>(null);
   const [error, setError] = useState("");
   const [missing, setMissing] = useState(false);
   const [selectedID, setSelectedID] = useState<string | null>(null);
   const [draft, setDraft] = useState<PoolDraft | null>(null);
   const [dirty, setDirty] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
-  const [showTopology, setShowTopology] = useState(false);
-  const [zoneDraft, setZoneDraft] = useState<{ name: string; machines: string[] } | null>(null);
   const [resolveResult, setResolveResult] = useState<ExecutionPoolResolveResult | null>(null);
   const [resolving, setResolving] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -242,11 +219,8 @@ export function ExecutionPoolsCard() {
 
   useEffect(() => {
     let live = true;
-    Promise.all([
-      executionPools(),
-      executionTopology().catch(() => null),
-    ])
-      .then(([v, tp]) => {
+    executionPools()
+      .then((v) => {
         if (!live) return;
         const normalized: ExecutionPoolCatalogView = {
           revision: v.revision ?? 0,
@@ -255,13 +229,16 @@ export function ExecutionPoolsCard() {
           rollbacks: v.rollbacks ?? [],
         };
         setView(normalized);
-        if (tp) setTopo({ revision: tp.revision ?? 0, zones: tp.zones ?? [], project_routes: tp.project_routes ?? [] });
         setError("");
       })
       .catch((e) => {
         if (!live) return;
-        if (e instanceof ApiError && e.status === 404) setMissing(true);
-        else setError(errorText(e));
+        if (e instanceof ApiError && e.status === 404) {
+          setMissing(true);
+          onMissingRef.current?.();
+        } else {
+          setError(errorText(e));
+        }
       });
     return () => {
       live = false;
@@ -295,9 +272,25 @@ export function ExecutionPoolsCard() {
   );
 
   if (missing) return null;
+  if (error) {
+    return (
+      <Group title={t("execution.pools_title")} footer={t("execution.pools_footer")} anchor="execution-pools">
+        <SettingsHint>{error}</SettingsHint>
+      </Group>
+    );
+  }
+  if (!view) {
+    return (
+      <Group title={t("execution.pools_title")} footer={t("execution.pools_footer")} anchor="execution-pools">
+        <div className="px-4 py-4">
+          <Loading />
+        </div>
+      </Group>
+    );
+  }
 
-  const nodePools = (view?.pools ?? []).filter((p) => (p.kind || "node") === "node");
-  const allPools = view?.pools ?? [];
+  const nodePools = view.pools.filter((p) => (p.kind || "node") === "node");
+  const allPools = view.pools;
 
   const updateSlot = async (key: keyof ExecutionPoolDefaultSlots, value: string) => {
     if (!view) return;
@@ -410,89 +403,37 @@ export function ExecutionPoolsCard() {
     }
   };
 
-  const handleAddZone = async () => {
-    if (!zoneDraft || !zoneDraft.name.trim() || !topo) return;
-    const id = unusedId(zoneDraft.name, "zone", new Set(topo.zones.map((z) => z.id)));
-    const nextZones: TopologyZone[] = [
-      ...topo.zones,
-      { id, name: zoneDraft.name.trim(), machines: zoneDraft.machines },
-    ];
-    setBusy(true);
-    try {
-      const saved = await saveExecutionTopology(
-        { zones: nextZones, project_routes: topo.project_routes },
-        topo.revision,
-      );
-      setTopo({ revision: saved.revision, zones: saved.zones ?? [], project_routes: saved.project_routes ?? [] });
-      setZoneDraft(null);
-      toast(t("execution.pool_topology_saved"));
-    } catch (e) {
-      toast(errorText(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleDeleteZone = async (id: string) => {
-    if (!topo) return;
-    setBusy(true);
-    try {
-      const saved = await saveExecutionTopology(
-        { zones: topo.zones.filter((z) => z.id !== id), project_routes: topo.project_routes },
-        topo.revision,
-      );
-      setTopo({ revision: saved.revision, zones: saved.zones ?? [], project_routes: saved.project_routes ?? [] });
-      toast(t("execution.pool_topology_saved"));
-    } catch (e) {
-      toast(errorText(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-
   return (
-    <Group title={t("execution.pools_title")} footer={t("execution.pools_footer")}>
-      {error && (
-        <div className="px-4 py-3">
-          <SettingsHint>{error}</SettingsHint>
-        </div>
-      )}
-      {!view && !error && (
-        <div className="px-4 py-4">
-          <Loading />
-        </div>
-      )}
-      {view && (
-        <div className="flex flex-col divide-y divide-line">
-          {/* 3 System Default Pool Slots */}
-          <div className="grid grid-cols-1 gap-2 px-4 py-3 sm:grid-cols-3">
-            {(
-              [
-                { key: "chat", label: t("execution.pool_slot_chat"), opts: nodePools },
-                { key: "background", label: t("execution.pool_slot_background"), opts: allPools },
-                { key: "agent", label: t("execution.pool_slot_agent"), opts: nodePools },
-              ] as const
-            ).map((slot) => (
-              <label key={slot.key} className="flex flex-col gap-1">
-                <span className="text-submeta font-medium text-ink-3">{slot.label}</span>
-                <select
-                  aria-label={slot.label}
-                  className={inputCls}
-                  disabled={busy}
-                  value={view.default_slots?.[slot.key] ?? ""}
-                  onChange={(e) => void updateSlot(slot.key, e.target.value)}
-                >
-                  <option value="">{t("execution.pool_slot_unset")}</option>
-                  {slot.opts.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name || p.id}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            ))}
-          </div>
+    <>
+      <Group title={t("execution.pool_defaults_title")} footer={t("execution.pool_defaults_footer")} anchor="execution-pool-defaults">
+        {(
+          [
+            { key: "chat", label: t("execution.pool_slot_chat"), hint: t("execution.pool_slot_chat_hint"), opts: nodePools },
+            { key: "background", label: t("execution.pool_slot_background"), hint: t("execution.pool_slot_background_hint"), opts: allPools },
+            { key: "agent", label: t("execution.pool_slot_agent"), hint: t("execution.pool_slot_agent_hint"), opts: nodePools },
+          ] as const
+        ).map((slot) => (
+          <Row key={slot.key} label={slot.label} hint={slot.hint} wrapHint stackOnNarrow>
+            <select
+              aria-label={slot.label}
+              className="w-full min-w-0 max-w-full rounded-control bg-field px-3 py-2 text-meta text-ink shadow-inset-field pointer-coarse:min-h-11 sm:w-auto"
+              disabled={busy}
+              value={view.default_slots?.[slot.key] ?? ""}
+              onChange={(e) => void updateSlot(slot.key, e.target.value)}
+            >
+              <option value="">{t("execution.pool_slot_unset")}</option>
+              {slot.opts.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name || p.id}
+                </option>
+              ))}
+            </select>
+          </Row>
+        ))}
+      </Group>
 
+      <Group title={t("execution.pools_title")} footer={t("execution.pools_footer")} anchor="execution-pools">
+        <div className="flex flex-col divide-y divide-line">
           {/* Two-Column Pool List & Inline Editor */}
           <div className="flex flex-col md:flex-row">
             <div className="flex flex-col border-b border-line md:shrink-0 md:border-r md:border-b-0" style={{ minWidth: 220 }}>
@@ -857,93 +798,19 @@ export function ExecutionPoolsCard() {
                   )}
                 </>
               ) : (
-                <div className="py-6 text-center text-meta text-ink-3">{t("execution.pools_empty")}</div>
+                <div className="flex flex-col items-center gap-3 py-6 text-center text-meta text-ink-3">
+                  <span>{t("execution.pools_empty")}</span>
+                  {allPools.length === 0 && onConnections && (
+                    <Button size="sm" tone="quiet" onClick={onConnections}>
+                      {t("execution.pool_empty_connections")}
+                    </Button>
+                  )}
+                </div>
               )}
             </div>
           </div>
-
-          {/* Pure Device Topology Zones (collapsible, zero project rules mixed in) */}
-          <div className="px-4 py-3">
-            <div className="flex items-center justify-between gap-2">
-              <button
-                type="button"
-                className="text-meta font-medium text-ink hover:underline"
-                onClick={() => setShowTopology((v) => !v)}
-              >
-                {t("execution.pool_topology_title")} ({topo?.zones.length ?? 0})
-              </button>
-              <Button
-                size="sm"
-                tone="quiet"
-                disabled={!topo}
-                onClick={() => {
-                  setShowTopology(true);
-                  setZoneDraft({ name: "", machines: [] });
-                }}
-              >
-                + {t("execution.pool_topology_add")}
-              </Button>
-            </div>
-            {showTopology && (
-              <div className="mt-2.5 flex flex-col gap-2">
-                {(topo?.zones ?? []).map((z) => (
-                  <div key={z.id} className="flex items-center justify-between gap-2 rounded-control bg-inset px-3 py-2 text-submeta">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-medium text-ink">{z.name || z.id}</span>
-                      <span className="font-mono text-submeta text-ink-3">
-                        {(z.machines ?? []).join(", ") || "-"}
-                      </span>
-                    </div>
-                    <Button size="sm" tone="quiet" disabled={busy} onClick={() => void handleDeleteZone(z.id)}>
-                      {t("execution.pool_delete")}
-                    </Button>
-                  </div>
-                ))}
-                {(topo?.zones ?? []).length === 0 && !zoneDraft && (
-                  <div className="text-submeta text-ink-3">{t("execution.pool_topology_empty")}</div>
-                )}
-                {zoneDraft && (
-                  <div className="flex flex-col gap-2 rounded-control bg-inset p-2.5">
-                    <input
-                      className={inputCls}
-                      value={zoneDraft.name}
-                      onChange={(e) => setZoneDraft({ ...zoneDraft, name: e.target.value })}
-                      placeholder="corp-lan / personal-mac"
-                    />
-                    {machines.length > 0 && (
-                      <div className="flex flex-wrap gap-2">
-                        {machines.map((m) => (
-                          <label key={m.id} className="inline-flex cursor-pointer items-center gap-1.5 text-submeta">
-                            <input
-                              type="checkbox"
-                              checked={zoneDraft.machines.includes(m.id)}
-                              onChange={(e) => {
-                                const next = e.target.checked
-                                  ? [...zoneDraft.machines, m.id]
-                                  : zoneDraft.machines.filter((x) => x !== m.id);
-                                setZoneDraft({ ...zoneDraft, machines: next });
-                              }}
-                            />
-                            <span>{m.name || m.id}</span>
-                          </label>
-                        ))}
-                      </div>
-                    )}
-                    <div className="flex gap-2">
-                      <Button size="sm" tone="primary" disabled={busy || !zoneDraft.name.trim()} onClick={() => void handleAddZone()}>
-                        {t("execution.channel_save")}
-                      </Button>
-                      <Button size="sm" tone="quiet" onClick={() => setZoneDraft(null)}>
-                        {t("execution.pool_remove")}
-                      </Button>
-                    </div>
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
         </div>
-      )}
-    </Group>
+      </Group>
+    </>
   );
 }

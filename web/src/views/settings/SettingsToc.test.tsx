@@ -609,19 +609,19 @@ describe("SettingsToc integration with real Settings pages", () => {
     ]);
     expect(host.querySelector('[data-settings-toc="rail"]')).not.toBeNull();
 
-    // Models (5 chapters) -> preserves existing #settings-* anchors.
+    // Models is pages, not one long scroll (#18378, ModelsSettings.test.tsx): each has under three chapters, so its
+    // page control stands in for the outline. A hub that has not announced pools opens on the providers, and their
+    // #settings-* anchors stay.
     await mountTab("models", 1200);
+    expect(host.querySelector("[data-models-page]")?.getAttribute("data-models-page")).toBe("connections");
     expect([...host.querySelectorAll<HTMLElement>("[data-settings-chapter]")].map((el) => el.dataset.settingsChapter)).toEqual([
       "providers",
-      "runtimes",
       "execution-channels",
-      "execution-pools",
-      "model-config",
     ]);
-    for (const id of ["settings-providers", "settings-runtimes", "settings-execution-channels", "settings-execution-pools", "settings-model-config"]) {
+    for (const id of ["settings-providers", "settings-execution-channels"]) {
       expect(document.getElementById(id), `missing #${id}`).not.toBeNull();
     }
-    expect(host.querySelector('[data-settings-toc="rail"]')).not.toBeNull();
+    expect(host.querySelector("[data-settings-toc]")).toBeNull();
 
     // Agents (6 chapters: Display & filters + 5 agent runtimes) -> preserves #settings-claude etc.
     await mountTab("agents", 1200);

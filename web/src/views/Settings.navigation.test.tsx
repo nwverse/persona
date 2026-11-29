@@ -537,7 +537,8 @@ describe("Settings category navigation", () => {
     // the page scrolled to a section; the sidebar keeping its current category in view (block "nearest") is not one
     const toSection = () => scroll.mock.calls.filter(([options]) => options?.block === "start").length;
     vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
-    await mount("/settings?tab=models");
+    // the uses are on their own page of the tab (#18378): a use that opens and closes stays on it
+    await mount("/settings?tab=models&view=uses");
     const page = host.querySelector<HTMLElement>('[role="region"]')!;
     const purpose = (name: string) => host.querySelector<HTMLButtonElement>(`[data-purpose="${name}"]`)!;
     page.scrollTop = 400;
@@ -548,9 +549,40 @@ describe("Settings category navigation", () => {
     expect(page.scrollTop).toBe(400);
     await act(async () => purpose("close").click());
     expect(host.querySelector('[data-page="model-config"]')?.hasAttribute("data-open")).toBe(false);
-    expect(location.search + location.hash).toBe("?tab=models");
+    expect(location.search + location.hash).toBe("?tab=models&view=uses");
     expect(page.scrollTop).toBe(400);
     expect(toSection()).toBe(0);
+  });
+
+  it("opens a page of Models from its control, at an address of its own (#18378)", async () => {
+    await mount("/settings?tab=models");
+    const shown = () => host.querySelector("[data-models-page]")?.getAttribute("data-models-page");
+    const segment = (label: string) => [...host.querySelectorAll<HTMLButtonElement>('[role="radio"]')].find((b) => b.textContent === label)!;
+    // this hub announces no pools: the tab opens on the providers, as it did
+    expect(shown()).toBe("connections");
+    expect(host.querySelector('[data-page="model-config"]')).toBeNull();
+    await act(async () => segment(t("execution.models_page_uses")).click());
+    expect(location.search + location.hash).toBe("?tab=models&view=uses");
+    expect(shown()).toBe("uses");
+    expect(host.querySelector('[data-page="model-config"]')).not.toBeNull();
+    expect(category(t("settings-nav.tab_models")).getAttribute("aria-current")).toBe("page");
+    await act(async () => segment(t("execution.models_page_connections")).click());
+    expect(location.search + location.hash).toBe("?tab=models&view=connections");
+    expect(shown()).toBe("connections");
+  });
+
+  it.each([
+    ["/settings?tab=models#settings-model-config", "uses"],
+    ["/settings?tab=model-config", "uses"], // the tab from before the categories were combined
+    ["/settings?tab=models&view=uses#settings-providers", "connections"],
+    ["/settings?tab=models&add=1", "connections"],
+    ["/settings?tab=models&view=pools", "connections"], // a page this hub does not have
+  ])("opens %s on the page that holds what it names", async (address, page) => {
+    Element.prototype.scrollIntoView = vi.fn();
+    vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+    await mount(address);
+    await act(async () => {});
+    expect(host.querySelector("[data-models-page]")?.getAttribute("data-models-page")).toBe(page);
   });
 
   it("scrolls a link to a model purpose to its section once, and closing the dialog leaves the page there", async () => {
