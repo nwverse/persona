@@ -1253,10 +1253,14 @@ extension AssistantSidebar {
             }
         } else {
             HStack {
-                if model.showsAssistantSwitcher, let current = model.currentAssistant {
-                    // One installed assistant uses the switcher too; only a missing roster or current assistant keeps the persona title.
-                    AssistantSwitcherHeader(manager: current, nameFont: Theme.Font.title,
-                                            faceGap: part == .header ? Self.headFaceGap : Theme.Space.m, openSettings: showSettings)
+                if model.showsAssistantHeader, let current = model.currentAssistant {
+                    if model.showsAssistantSwitcher {
+                        AssistantSwitcherHeader(manager: current, nameFont: Theme.Font.title,
+                                                faceGap: part == .header ? Self.headFaceGap : Theme.Space.m, openSettings: showSettings)
+                    } else {
+                        AssistantStaticHeader(manager: current, nameFont: Theme.Font.title,
+                                              faceGap: part == .header ? Self.headFaceGap : Theme.Space.m)
+                    }
                 } else {
                     // A hub without a roster has no switcher: with several hubs the title keeps a hub menu under it (#12594).
                     VStack(alignment: .leading, spacing: Theme.Space.xxs) {

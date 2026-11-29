@@ -115006,6 +115006,29 @@
         }
       }
     },
+    "Needs Your Answer": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Needs Your Answer"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "回答が必要です"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "需要你的回复"
+          }
+        }
+      }
+    },
     "Needs a tap from you": {
       "localizations": {
         "en": {
@@ -172138,6 +172161,29 @@
       },
       "extractionState": "manual"
     },
+    "Share with others": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Share with others"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "他の人と共有"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "与他人共享"
+          }
+        }
+      }
+    },
     "Share as Image…": {
       "localizations": {
         "en": {
@@ -206862,6 +206908,29 @@
         }
       }
     },
+    "This is a plan approval. Send it back to stop it from going ahead.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This is a plan approval. Send it back to stop it from going ahead."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "これは計画の承認です。実行しない場合は計画を差し戻してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这是计划审批。若要停止执行，请退回计划。"
+          }
+        }
+      }
+    },
     "This is a plan approval and can't be skipped. To not go ahead, send it back.": {
       "extractionState": "manual",
       "localizations": {
@@ -208202,6 +208271,52 @@
           "stringUnit": {
             "state": "translated",
             "value": "这个仓库没有 GitHub 远端"
+          }
+        }
+      }
+    },
+    "This request can't be skipped here. Choose Reply in Chat to answer it.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This request can't be skipped here. Choose Reply in Chat to answer it."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このリクエストはスキップできません。「チャットで返信」から回答してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此请求无法跳过，请在「对话」中回复。"
+          }
+        }
+      }
+    },
+    "This request can't be skipped. Choose Deny to stop it.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This request can't be skipped. Choose Deny to stop it."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このリクエストはスキップできません。実行を止めるには「拒否」を選んでください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此请求无法跳过。若要阻止运行，请选择「拒绝」。"
           }
         }
       }
