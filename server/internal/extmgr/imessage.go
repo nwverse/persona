@@ -54,6 +54,10 @@ func (h *Manager) imessageAI(ctx context.Context) (bool, error) {
 	if h.inboxVisibilityBlocksSource(imessagewire.ID) {
 		return false, nil
 	}
+	return h.savedIMessageAI(ctx)
+}
+
+func (h *Manager) savedIMessageAI(ctx context.Context) (bool, error) {
 	if h.store == nil {
 		return true, nil
 	}
@@ -224,7 +228,9 @@ func (h *Manager) imessageRoutes(api *http.ServeMux) {
 	})
 	// DELETE /api/v1/imessage/data: what the hub kept of iMessage (the knowledge base's chats and people, inbox items),
 	// once "Hand to Persona" is off — on, the next sync would bring it back.
-	api.HandleFunc("DELETE /api/v1/imessage/data", h.deleteIMessageData)
+	api.HandleFunc("DELETE /api/v1/imessage/data", func(w http.ResponseWriter, r *http.Request) {
+		h.deleteIMessage(w, r, false)
+	})
 	api.HandleFunc("GET /api/v1/imessage/chats", func(w http.ResponseWriter, r *http.Request) {
 		c := h.imessage()
 		if c == nil {
@@ -255,7 +261,9 @@ func (h *Manager) imessageRoutes(api *http.ServeMux) {
 	})
 }
 
-func (h *Manager) deleteIMessageData(w http.ResponseWriter, r *http.Request) {
+// deleteIMessage serves both deletion routes. Hold the AI transition until
+// cleanup returns so another device cannot enable it during deletion.
+func (h *Manager) deleteIMessage(w http.ResponseWriter, r *http.Request, archiveOnly bool) {
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 	if err := h.imessageSettingsMu.lock(ctx); err != nil {
@@ -268,18 +276,24 @@ func (h *Manager) deleteIMessageData(w http.ResponseWriter, r *http.Request) {
 		writeCode(w, http.StatusNotFound, "not_configured", i18n.T(h.requestLang(r), "hub-imessage.not_configured"), nil)
 		return
 	}
-	on, err := h.imessageAI(ctx)
+	on, err := h.savedIMessageAI(ctx)
 	if err != nil {
-		writeErr(w, http.StatusServiceUnavailable, errors.New(http.StatusText(http.StatusServiceUnavailable)))
+		writeErr(w, http.StatusServiceUnavailable, err)
 		return
 	}
-	if on || c.AI() {
+	if on {
 		writeCode(w, http.StatusConflict, "ai_on", i18n.T(h.requestLang(r), "hub-imessage.ai_on"), nil)
 		return
 	}
-	// An interrupted off write can leave archive commits pending. Keep settings locked through cleanup.
+	c.SetAI(false)
 	if err := h.imessageArchive.disable(ctx); err != nil {
+		h.logf("imessage: archive disable did not finish: %v", err)
 		writeErrCode(w, http.StatusServiceUnavailable, "imessage_archive_pending", i18n.Err("hub-imessage.archive_pending"))
+		return
+	}
+	h.imessageAIPending.Store(false)
+	if archiveOnly {
+		h.deleteConnectorArchive(w, r.Context(), imessagewire.ID)
 		return
 	}
 	res, err := h.forgetSource(r.Context(), imessagewire.ID)
