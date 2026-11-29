@@ -115,11 +115,13 @@ type execReason struct {
 
 // execVerdict is a judgement before it is worded.
 type execVerdict struct {
-	spec         proto.ExecutionSpec
-	tier         proto.EdgeTier
-	protocol     proto.WireProtocol
-	wireModel    string
-	wireEffort   string
+	spec       proto.ExecutionSpec
+	tier       proto.EdgeTier
+	protocol   proto.WireProtocol
+	wireModel  string
+	wireEffort string
+	// folded: the effort is wireModel's suffix, so the runtime gets none of its own.
+	folded       bool
 	launcher     string
 	reasons      []execReason
 	alternatives []proto.ExecutionSpec
@@ -172,7 +174,7 @@ func (v execVerdict) err() error {
 // wire is the verdict worded in lang, blocking reasons first.
 func (v execVerdict) wire(lang i18n.Lang) proto.CombinationVerdict {
 	out := proto.CombinationVerdict{Spec: v.spec, Level: v.level(), Tier: v.tier, Protocol: v.protocol, WireModel: v.wireModel,
-		WireEffort: v.wireEffort, Launcher: v.launcher, Recommended: v.recommended(), Alternatives: v.alternatives}
+		WireEffort: v.wireEffort, Recommended: v.recommended(), Alternatives: v.alternatives}
 	reasons := slices.Clone(v.reasons)
 	slices.SortStableFunc(reasons, func(a, b execReason) int {
 		return cmp.Compare(blockOrder(a.code), blockOrder(b.code))
@@ -414,7 +416,7 @@ func (d execDecl) judge(in proto.ExecutionSpec, machine string) execVerdict {
 	v.wireModel = cmp.Or(edge.WireModel, v.spec.Model)
 	if suffixed && v.wireEffort != "" && v.spec.Model != "" {
 		// the effort is the model id's suffix: the runtime gets the suffixed id and no effort of its own
-		v.wireModel, v.wireEffort = wire.WireModel(v.wireModel, v.wireEffort), ""
+		v.wireModel, v.wireEffort, v.folded = wire.WireModel(v.wireModel, v.wireEffort), "", true
 	}
 	v.launcher = d.launcherFor(v.spec.Runtime, v.spec.Channel)
 	if machine != "" {

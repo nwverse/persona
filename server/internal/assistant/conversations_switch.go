@@ -40,7 +40,11 @@ const (
 )
 
 type conversationExecution struct {
-	Machine        string `json:"machine"`
+	Machine string `json:"machine"`
+	// Runtime and Channel with Model and Effort are the spec (docs/assistant/execution-spec.md "Execution identity");
+	// Launcher is its alias, or what an item planned before specs names alone.
+	Runtime        string `json:"runtime,omitempty"`
+	Channel        string `json:"channel,omitempty"`
 	Launcher       string `json:"launcher"`
 	Model          string `json:"model,omitempty"`
 	Effort         string `json:"effort,omitempty"`
@@ -109,6 +113,8 @@ func (b *conversationSwitchBook) settle(state conversationSwitchState) {
 type conversationsSwitchArgs struct {
 	ConversationIDs []string `json:"conversation_ids,omitempty"`
 	Machine         string   `json:"machine_id,omitempty"`
+	Runtime         string   `json:"runtime,omitempty"`
+	Channel         string   `json:"channel,omitempty"`
 	Launcher        string   `json:"launcher,omitempty"`
 	Model           string   `json:"model,omitempty"`
 	Effort          string   `json:"effort,omitempty"`
@@ -130,6 +136,7 @@ type conversationSwitchConfirm func(string) (bool, string, error)
 func (a *conversationsSwitchArgs) validate(status bool) error {
 	a.Machine = strings.TrimSpace(a.Machine)
 	a.Launcher = strings.TrimSpace(a.Launcher)
+	a.Runtime, a.Channel = strings.TrimSpace(a.Runtime), strings.TrimSpace(a.Channel)
 	a.Model = strings.TrimSpace(a.Model)
 	a.Effort = strings.TrimSpace(a.Effort)
 	a.PermissionMode = strings.TrimSpace(a.PermissionMode)
@@ -139,7 +146,7 @@ func (a *conversationsSwitchArgs) validate(status bool) error {
 		a.ConversationIDs[i] = strings.TrimSpace(a.ConversationIDs[i])
 	}
 	if status {
-		if a.BatchID == "" || a.RestoreBatchID != "" || len(a.ConversationIDs) != 0 || a.Machine != "" || a.Launcher != "" || a.Model != "" || a.Effort != "" || a.PermissionMode != "" || a.Preview {
+		if a.BatchID == "" || a.RestoreBatchID != "" || len(a.ConversationIDs) != 0 || a.Machine != "" || a.Launcher != "" || a.Runtime != "" || a.Channel != "" || a.Model != "" || a.Effort != "" || a.PermissionMode != "" || a.Preview {
 			return errors.New("batch_id alone selects a batch status")
 		}
 		return nil
@@ -148,7 +155,7 @@ func (a *conversationsSwitchArgs) validate(status bool) error {
 		return errors.New("batch_id is only for status; use restore_batch_id to restore")
 	}
 	if a.RestoreBatchID != "" {
-		if len(a.ConversationIDs) != 0 || a.Machine != "" || a.Launcher != "" || a.Model != "" || a.Effort != "" || a.PermissionMode != "" {
+		if len(a.ConversationIDs) != 0 || a.Machine != "" || a.Launcher != "" || a.Runtime != "" || a.Channel != "" || a.Model != "" || a.Effort != "" || a.PermissionMode != "" {
 			return errors.New("restore_batch_id cannot be combined with conversation IDs or a target")
 		}
 		return nil
@@ -156,8 +163,8 @@ func (a *conversationsSwitchArgs) validate(status bool) error {
 	if len(a.ConversationIDs) == 0 || len(a.ConversationIDs) > 50 {
 		return errors.New("name 1 to 50 conversation_ids, or use restore_batch_id")
 	}
-	if a.Launcher == "" {
-		return errors.New("launcher is required for a forward switch")
+	if a.Launcher == "" && a.Runtime == "" && a.Channel == "" {
+		return errors.New("a runtime and channel, or a launcher, is required for a forward switch")
 	}
 	seen := map[string]bool{}
 	for _, id := range a.ConversationIDs {
@@ -199,7 +206,8 @@ func conversationSwitchStateIdle(state conversationSwitchState) bool {
 func conversationExecutionNow(machine string, row proto.Session, c *db.LogicalConversation) conversationExecution {
 	if c != nil && c.Epoch > 1 {
 		if active, ok := c.Active(); ok {
-			return conversationExecution{Machine: active.MachineID, Launcher: active.Launcher, Model: active.Model, Effort: active.Effort, PermissionMode: active.PermissionMode}
+			route := c.Route(active.ID)
+			return conversationExecution{Machine: active.MachineID, Runtime: route.Runtime, Channel: route.Channel, Launcher: active.Launcher, Model: active.Model, Effort: active.Effort, PermissionMode: active.PermissionMode}
 		}
 	}
 	model := row.Model
@@ -211,7 +219,9 @@ func conversationExecutionNow(machine string, row proto.Session, c *db.LogicalCo
 
 func sameConversationExecution(a, b conversationExecution) bool {
 	permission := func(v string) string { return cmp.Or(v, "default") }
-	return a.Machine == b.Machine && a.Launcher == b.Launcher && a.Model == b.Model && a.Effort == b.Effort && permission(a.PermissionMode) == permission(b.PermissionMode)
+	// An item planned before specs names no runtime or channel: its launcher alone says what it ran.
+	sameSpec := a.Runtime == "" || b.Runtime == "" || a.Runtime == b.Runtime && a.Channel == b.Channel
+	return a.Machine == b.Machine && sameSpec && a.Launcher == b.Launcher && a.Model == b.Model && a.Effort == b.Effort && permission(a.PermissionMode) == permission(b.PermissionMode)
 }
 
 func conversationSwitchPending(state conversationSwitchState, machine, id string) bool {
@@ -297,7 +307,15 @@ func (s *Service) planConversationSwitches(ctx context.Context, state conversati
 		return nil, logicalRefusal(ctx, "unavailable")
 	}
 	if a.RestoreBatchID == "" {
-		target := conversationExecution{Launcher: a.Launcher, Model: a.Model, Effort: a.Effort, PermissionMode: a.PermissionMode}
+		target := conversationExecution{Runtime: a.Runtime, Channel: a.Channel, Launcher: a.Launcher, Model: a.Model, Effort: a.Effort, PermissionMode: a.PermissionMode}
+		if !proto.IsExternalLauncher(a.Launcher) {
+			// The target is a spec: its alias and its empty dimensions are filled once, here, for every item.
+			got, err := s.execDecl(ctx).projectSpec(a.Launcher, proto.ExecutionSpec{Runtime: a.Runtime, Channel: a.Channel, Model: a.Model, Effort: a.Effort}, a.Machine)
+			if err != nil {
+				return nil, fmt.Errorf("%w: %v", errConversationSwitchInvalid, err)
+			}
+			target.Launcher, target.Runtime, target.Channel, target.Model, target.Effort = got.launcher, got.spec.Runtime, got.spec.Channel, got.spec.Model, got.spec.Effort
+		}
 		items := make([]conversationSwitchItem, 0, len(a.ConversationIDs))
 		for _, id := range a.ConversationIDs {
 			items = append(items, s.planConversationSwitchItem(ctx, state, st, a.Machine, id, target, nil, resolve))
@@ -573,7 +591,7 @@ func (s *Service) runConversationSwitchItem(ctx context.Context, st logicalSwitc
 	}
 	_, err = s.beginLogicalSwitch(ctx, item.Machine, item.ConversationID, logicalSwitchRequest{
 		OperationID: item.OperationID, ExpectedEpoch: item.ExpectedEpoch, MachineID: item.Target.Machine,
-		Launcher: item.Target.Launcher, Model: item.Target.Model, Effort: item.Target.Effort, PermissionMode: permission,
+		Runtime: item.Target.Runtime, Channel: item.Target.Channel, Launcher: item.Target.Launcher, Model: item.Target.Model, Effort: item.Target.Effort, PermissionMode: permission,
 		AllowOfflineSource: machineFallback,
 	})
 	// The row can still be cached when the original launcher's live check finds its link down.
