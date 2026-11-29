@@ -188,6 +188,11 @@ import { dueChoices, dueOn, duePatch, MORNING_HOUR, remindChoices, todoRowMenu }
 import { PageBoundary } from "./PageBoundary";
 import { imagePayload, pickAttachment, releaseAttachments, type LocalAttachment } from "../lib/attachments";
 import { AttachmentTray } from "../ui/AttachmentTray";
+import { askText } from "../features/todos/ask-text";
+import { localParts, safeISO, validDay } from "../features/todos/date-fields";
+import { TODO_IMAGE_LIMIT } from "../features/todos/image-limits";
+import { hasOpenOverlayModal, isEditableTarget } from "../features/todos/keyboard";
+export { localParts, safeISO, validDay } from "../features/todos/date-fields";
 
 /** What this browser was last on (#2029): the list or the calendar, the calendar's mode, and whether it shows done ones. */
 const VIEW_KEY = "persona.todos.view";
@@ -2584,18 +2589,6 @@ function TodoListView({
 function sectionSize(r: TriageResult, sec: TriageSection): number {
   return r.sections[sec].reduce((n, g) => n + g.members.length, 0);
 }
-
-function hasOpenOverlayModal(): boolean {
-  return [...document.querySelectorAll("[role=menu],[role=dialog],[role=alertdialog]")].some(
-    (el) => !el.closest("[data-closing],[inert]"),
-  );
-}
-
-function isEditableTarget(target: EventTarget | null): boolean {
-  if (!(target instanceof Element)) return false;
-  return Boolean(target.closest('input,textarea,select,[contenteditable="true"],[contenteditable=""]'));
-}
-
 /** The list's scroller: restores scroll position on return (audit item 88) and provides roving keyboard triage
  *  (ArrowUp/ArrowDown/j/k + Enter) across visible todo rows (#18345). */
 function TodoListScroller({
@@ -4617,29 +4610,6 @@ function SeenButton({ onClick }: { onClick: () => void }) {
 }
 
 const PLAN_FIELD = "rounded-control border border-line bg-canvas px-2 py-1 text-[12.5px] text-ink outline-none focus:border-accent";
-
-/** "YYYY-MM-DD", "HH:MM" and "YYYY-MM-DDTHH:MM" of a moment in local time, as date / time inputs take them. */
-export function localParts(ms: number): { day: string; time: string } {
-  const d = new Date(ms);
-  if (!Number.isFinite(d.getTime())) return { day: "", time: "" };
-  const y = d.getFullYear();
-  if (y < 0 || y > 9999) return { day: "", time: "" };
-  const p = (n: number) => String(n).padStart(2, "0");
-  return { day: `${String(y).padStart(4, "0")}-${p(d.getMonth() + 1)}-${p(d.getDate())}`, time: `${p(d.getHours())}:${p(d.getMinutes())}` };
-}
-
-const LOCAL_DATETIME_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?$/;
-
-/** Validates a 4-digit calendar YYYY-MM-DD string, rejecting rollover dates (e.g. 2026-02-30) and out-of-range years. */
-export function validDay(day: string): boolean {
-  const ms = parseDayKey(day);
-  if (ms === undefined) return false;
-  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(day);
-  if (!m) return false;
-  const d = new Date(ms);
-  return d.getFullYear() === Number(m[1]) && d.getMonth() + 1 === Number(m[2]) && d.getDate() === Number(m[3]);
-}
-
 /**
  * A date or time field of the detail's plan (audit item 2): it saves when the editing is done, not on each typed
  * digit. A day typed segment by segment is a valid date after its first digit, so saving then stored a day the user
@@ -4647,17 +4617,6 @@ export function validDay(day: string): boolean {
  * changes save when the field is left or on Enter; a change made without typing (a pick in the browser's picker) saves
  * at once. What was typed shows until the save is through.
  */
-export function safeISO(raw: string): string | undefined {
-  const s = raw.trim();
-  const m = LOCAL_DATETIME_RE.exec(s);
-  if (!m) return undefined;
-  const y = Number(m[1]), mo = Number(m[2]), da = Number(m[3]), hh = Number(m[4]), mi = Number(m[5]), ss = Number(m[6] ?? "0");
-  if (hh > 23 || mi > 59 || ss > 59) return undefined;
-  const d = new Date(s);
-  if (!Number.isFinite(d.getTime()) || d.getFullYear() !== y || d.getMonth() + 1 !== mo || d.getDate() !== da) return undefined;
-  return d.toISOString();
-}
-
 function PlanField({ value, onCommit, ...field }: { value: string; onCommit: (value: string) => Promise<void> } & Omit<InputHTMLAttributes<HTMLInputElement>, "value" | "onChange">) {
   const [draft, setDraft] = useState<string>();
   const mountedRef = useRef(true);
@@ -4983,13 +4942,6 @@ function TodoPlanLine({ todo }: { todo: Todo }) {
     </div>
   );
 }
-
-/** What a waiting agent's card asks, as one line of plain text; empty for a plan (its kicker says it) or no card. */
-function askText(ix: Interaction | undefined): string {
-  if (!ix || ix.kind === "plan") return "";
-  return plainMarkdown(interactionAsk(ix)).replace(/\s+/g, " ").trim();
-}
-
 // ── Todo Detail ──────────────────────────────────────────────
 
 // A task's brief (#3822) comes with the first to-do that has one, not with the page.
@@ -5000,8 +4952,6 @@ const TaskBriefHistory = lazy(() => import("./assistant/TaskBrief").then((m) => 
 // the question a failed start's tab stopped on, answered on its page (#10365): only for such a failure
 const ShellQuestion = lazy(() => import("./ShellQuestionCard"));
 const TodoImageViewer = lazyPage(() => import("./chat/ImageViewer").then((m) => m.ImageViewer));
-
-const TODO_IMAGE_LIMIT = 50;
 const TODO_IMAGE_PARALLEL = 3;
 
 /** A picture picked for a new to-do and still being made ready to go with it (NewTodoDialog). */
