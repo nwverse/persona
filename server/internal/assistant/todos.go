@@ -189,15 +189,15 @@ type todoStore interface {
 	SetTodoSomeday(ctx context.Context, id string, until *time.Time) (*db.TodoRow, error)
 	ClaimTodoReminder(ctx context.Context, id string, remindAt, now time.Time) (bool, error)
 	RetitleTodo(ctx context.Context, id, from, to string, at time.Time) (*db.TodoRow, bool, error)
-	FailTodo(ctx context.Context, id, startError string, at time.Time) (*db.TodoRow, error)
-	AutoDoneTodo(ctx context.Context, id, reason string, at, workSince time.Time, guard func() error) (*db.TodoRow, bool, error)
-	RetryTodo(ctx context.Context, id string, at time.Time) (*db.TodoRow, bool, error)
+	FailTodo(ctx context.Context, id, startError string, at time.Time, runs ...*db.TodoRun) (*db.TodoRow, error)
+	AutoDoneTodo(ctx context.Context, id, reason string, at, workSince time.Time, guard func() error, runs ...*db.TodoRun) (*db.TodoRow, bool, error)
+	RetryTodo(ctx context.Context, id string, at time.Time, failureAt ...time.Time) (*db.TodoRow, bool, error)
 	DeleteTodo(ctx context.Context, id string) error
 	LinkTodoSpace(ctx context.Context, todoID, machineID, space string, linkedAt time.Time, keep db.KeptLinks) (string, error)
 	UnlinkTodoSpace(ctx context.Context, todoID, machineID, space string, keep db.KeptLinks) error
 	RenameTodoSpace(ctx context.Context, machineID, oldSpace, newSpace string, keep db.KeptLinks) (bool, error)
-	LinkTodoAgentWithSource(ctx context.Context, todoID, machineID, sessionID, title, cwd, agent, startError, source, via string, linkedAt time.Time) ([]string, error)
-	LinkTodoAgentOfDoneTask(ctx context.Context, todoID, machineID, sessionID, title, cwd, agent, startError, source, via string, linkedAt time.Time) ([]string, error)
+	LinkTodoAgentWithSource(ctx context.Context, todoID, machineID, sessionID, title, cwd, agent, startError, source, via string, linkedAt time.Time, runs ...*db.TodoRun) ([]string, error)
+	LinkTodoAgentOfDoneTask(ctx context.Context, todoID, machineID, sessionID, title, cwd, agent, startError, source, via string, linkedAt time.Time, runs ...*db.TodoRun) ([]string, error)
 	AutoLinkUnlinkedTodoAgent(ctx context.Context, todoID, machineID, sessionID, title, cwd, agent, startError, source, via string, linkedAt time.Time) (bool, []string, error)
 	UnlinkTodoAgent(ctx context.Context, todoID, machineID, sessionID string) error
 	UpdateTodoAgentSnapshot(ctx context.Context, machineID, sessionID, title, startError string) error
@@ -2085,7 +2085,7 @@ func (s *Service) linkTodoAgentWithSource(ctx context.Context, todoID, mid, sid,
 
 // linkTodoAgentWithSourceAllowingDone links the agent, refusing a todo that is done (db.ErrTodoCompleted) unless
 // allowDone: agents of done tasks stay linked (tasks_close.go retires them), new ones are not attached by hand.
-func (s *Service) linkTodoAgentWithSourceAllowingDone(ctx context.Context, todoID, mid, sid, title, cwd, agent, startError, source, via string, allowDone bool) error {
+func (s *Service) linkTodoAgentWithSourceAllowingDone(ctx context.Context, todoID, mid, sid, title, cwd, agent, startError, source, via string, allowDone bool, runs ...*db.TodoRun) error {
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return err
 	}
@@ -2096,7 +2096,7 @@ func (s *Service) linkTodoAgentWithSourceAllowingDone(ctx context.Context, todoI
 	} else {
 		s.todos.writing.Lock()
 	}
-	err := s.writeTodoAgentLink(ctx, todoID, mid, sid, title, cwd, agent, startError, source, via, allowDone)
+	err := s.writeTodoAgentLink(ctx, todoID, mid, sid, title, cwd, agent, startError, source, via, allowDone, runs...)
 	s.todos.writing.Unlock()
 	if err != nil {
 		return err
@@ -2135,7 +2135,7 @@ func (s *Service) linkTodoSpaceAgent(ctx context.Context, todoID, mid, key strin
 
 // writeTodoAgentLink writes and publishes a membership with todoBook.writing held.
 // Callers release it before notifying the hub or contacting nodes.
-func (s *Service) writeTodoAgentLink(ctx context.Context, todoID, mid, sid, title, cwd, agent, startError, source, via string, allowDone bool) error {
+func (s *Service) writeTodoAgentLink(ctx context.Context, todoID, mid, sid, title, cwd, agent, startError, source, via string, allowDone bool, runs ...*db.TodoRun) error {
 	now := time.Now().UTC()
 	// A link keeps a directory in a space (identity.InSpace): a run's directory follows its shell's cd, and where it
 	// worked tells the to-do's history as the space's for good (todosHidden, #10941).
@@ -2156,7 +2156,7 @@ func (s *Service) writeTodoAgentLink(ctx context.Context, todoID, mid, sid, titl
 		if allowDone {
 			link = st.LinkTodoAgentOfDoneTask
 		}
-		if _, err := link(ctx, todoID, mid, sid, title, cwd, agent, startError, source, via, now); err != nil {
+		if _, err := link(ctx, todoID, mid, sid, title, cwd, agent, startError, source, via, now, runs...); err != nil {
 			return err
 		}
 	} else {
@@ -2227,15 +2227,15 @@ func (s *Service) writeTodoAgentLink(ctx context.Context, todoID, mid, sid, titl
 	return nil
 }
 
-// failTodo ends a todo whose agent did not start: done, with why, and its agents no longer count for it.
-func (s *Service) failTodo(ctx context.Context, id, reason string) error {
-	_, err := s.failTodoIf(ctx, id, reason, nil)
+// failTodo records a launch failure and retires the failed attempt’s work.
+func (s *Service) failTodo(ctx context.Context, id, reason string, runs ...*db.TodoRun) error {
+	_, err := s.failTodoIf(ctx, id, reason, nil, runs...)
 	return err
 }
 
 // failTodoIf checks keep under the same write lock as completion and agent linking. Startup recovery must not
 // turn a task the user just completed, or one whose agent was just linked, into a failed start.
-func (s *Service) failTodoIf(ctx context.Context, id, reason string, keep func(Todo) bool) (bool, error) {
+func (s *Service) failTodoIf(ctx context.Context, id, reason string, keep func(Todo) bool, runs ...*db.TodoRun) (bool, error) {
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return false, err
 	}
@@ -2252,16 +2252,20 @@ func (s *Service) failTodoIf(ctx context.Context, id, reason string, keep func(T
 		}
 	}
 	now := time.Now().UTC()
-	doneAt := now
+	var row db.TodoRow
 	if st := s.todoDB(); st != nil {
-		row, err := st.FailTodo(ctx, id, reason, now)
+		saved, err := st.FailTodo(ctx, id, reason, now, runs...)
 		if err != nil {
 			s.todos.writing.Unlock()
 			return false, err
 		}
-		if row.DoneAt != nil {
-			doneAt = *row.DoneAt
-		}
+		row = *saved
+	} else if cur, ok := s.todoNow(id); ok && cur.closedForGood() {
+		s.todos.writing.Unlock()
+		return false, db.ErrTodoCompleted
+	} else {
+		row = todoRowOf(cur)
+		row.ProjectStartFailure(reason, now)
 	}
 	s.todos.mu.Lock()
 	t := s.todos.todos[id]
@@ -2271,11 +2275,7 @@ func (s *Service) failTodoIf(ctx context.Context, id, reason string, keep func(T
 	if t != nil {
 		before = copyTodoLocked(t)
 		closing = threadClosing(t.DoneAt == nil, reason, "")
-		if t.DoneAt == nil {
-			t.DoneAt = &doneAt
-		}
-		t.StartError = reason
-		t.UpdatedAt = now
+		t.DoneAt, t.StartError, t.UpdatedAt = row.DoneAt, row.StartError, row.UpdatedAt
 		for _, a := range t.Agents {
 			key := [2]string{a.MachineID, a.SessionID}
 			if s.todos.activeBySession[key] == id {
@@ -2305,7 +2305,7 @@ func (s *Service) failTodoIf(ctx context.Context, id, reason string, keep func(T
 // autoDoneTodo marks todo id done by the assistant's judge when it is still open and was not reopened after work
 // began; false when the user got there first (done it, reopened it), it is gone, or it is a concern (never closed on
 // its own, concerns.go).
-func (s *Service) autoDoneTodo(ctx context.Context, id, reason string, work time.Time) (bool, error) {
+func (s *Service) autoDoneTodo(ctx context.Context, id, reason string, work time.Time, runs ...*db.TodoRun) (bool, error) {
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return false, err
 	}
@@ -2343,7 +2343,7 @@ func (s *Service) autoDoneTodo(ctx context.Context, id, reason string, work time
 	var row db.TodoRow
 	st := s.todoDB()
 	if st != nil {
-		r, ok, err := st.AutoDoneTodo(ctx, id, reason, now, work, guard)
+		r, ok, err := st.AutoDoneTodo(ctx, id, reason, now, work, guard, runs...)
 		if errors.Is(err, db.ErrTodoNotFound) {
 			return false, nil
 		}
@@ -2417,7 +2417,7 @@ func (s *Service) reopenTodo(ctx context.Context, id string) error {
 
 // reopenFailedTodo reopens a task whose agent did not start, for its start again (retryTask): its error cleared, the
 // same todo; not ok when another assistant sharing the store reopened it first (the todo as it is then).
-func (s *Service) reopenFailedTodo(ctx context.Context, id string) (Todo, bool, error) {
+func (s *Service) reopenFailedTodo(ctx context.Context, id string, failureAt ...time.Time) (Todo, bool, error) {
 	cur, ok, err := s.todo(ctx, id)
 	if err != nil {
 		return Todo{}, false, err
@@ -2435,7 +2435,7 @@ func (s *Service) reopenFailedTodo(ctx context.Context, id string) (Todo, bool, 
 	row.SomedayUntil = nil // retried: out of Someday, as db.RetryTodo does on the store
 	row.SeenAt, row.AutoSeenUndone = nil, false
 	if st := s.todoDB(); st != nil {
-		r, ok, err := st.RetryTodo(ctx, id, now)
+		r, ok, err := st.RetryTodo(ctx, id, now, failureAt...)
 		if err != nil {
 			s.todos.writing.Unlock()
 			return Todo{}, false, err

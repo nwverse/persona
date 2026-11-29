@@ -243,8 +243,13 @@ func (s *Service) failQueuedStart(ctx context.Context, p *TaskPlan, i int, pt Pl
 	reason := i18n.T(s.lang(ctx), "assistant-tasks.admission_queue_timeout", i18n.Args{
 		"limit": admissionQueueMaxWait.Round(time.Minute).String(), "reason": q.Reason})
 	remedied := pt.Start != nil && pt.Start.State == remedying
-	if err := s.failTodo(ctx, pt.TodoID, reason); err != nil {
+	if err := s.queuePlanTodo(ctx, &pt); err != nil {
+		s.logf("task %s: admission queue: check round: %v", pt.TodoID, err)
+		return
+	}
+	if err := s.failTodo(ctx, pt.TodoID, reason, pt.run); err != nil {
 		s.logf("task %s: admission queue: fail: %v", pt.TodoID, err)
+		return
 	}
 	if err := s.patchPlanTask(ctx, p.ID, i, func(t *PlanTask) {
 		t.Queue = nil

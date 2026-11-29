@@ -185,8 +185,8 @@ func (s *Service) ownAskOf(row, id string) (ownAsk, error) {
 
 // expectedDecisionRound pins a batch item to the current decision while its action lock is held.
 // Older callers leave both expectations empty. If both are supplied, both must match.
-func (s *Service) expectedDecisionRound(todo, askID, askedAt string) (string, error) {
-	ask, err := s.askRound(todo, askedAt)
+func (s *Service) expectedDecisionRound(ctx context.Context, todo, askID, askedAt string) (string, error) {
+	ask, err := s.askRound(ctx, todo, askedAt)
 	if err != nil {
 		return "", err
 	}
@@ -256,7 +256,7 @@ func (s *Service) answerDecision(ctx context.Context, ask ownAsk, in assistantwi
 // (awaitingAcceptance, so whatever leaves one out of the view leaves it out here too); nil otherwise. errAcceptStore
 // when the asks cannot be read.
 func (s *Service) openOwnAsk(ctx context.Context, id, asked string) (*acceptAsk, error) {
-	if a, err := s.askRound(id, asked); err != nil || a != nil {
+	if a, err := s.askRound(ctx, id, asked); err != nil || a != nil {
 		return a, err
 	}
 	at, err := time.Parse(timeKeyLayout, asked)

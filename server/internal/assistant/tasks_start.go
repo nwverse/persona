@@ -376,6 +376,11 @@ func (s *Service) startPlan(ctx context.Context, id string, edits []PlanTask, re
 				continue
 			}
 		}
+		if err := s.queuePlanTodo(ctx, t); err != nil {
+			t.Error = err.Error()
+			s.releaseTakenTodo(firstNonEmpty(t.ReuseTodo, t.TodoID))
+			continue
+		}
 		if t.Parent != "" { // a task leader's worker: supervised by its leader's agent, with no conversation to show a card in
 			continue
 		}
@@ -1252,6 +1257,32 @@ func (s *Service) deferBlockedTaskStart(ctx context.Context, t PlanTask, blocked
 	s.replaceTaskQueue(ctx, t, q, policy)
 }
 
+type todoRunStore interface {
+	ReadTodoRun(context.Context, string) (db.TodoRun, error)
+	QueueTodoRun(context.Context, string, bool, *db.TodoRun) (db.TodoRun, error)
+}
+
+func (s *Service) readTodoRun(ctx context.Context, id string) (*db.TodoRun, error) {
+	st, ok := s.store().(todoRunStore)
+	if !ok {
+		return nil, nil
+	}
+	run, err := st.ReadTodoRun(ctx, id)
+	return &run, err
+}
+
+func (s *Service) queuePlanTodo(ctx context.Context, t *PlanTask) error {
+	st, ok := s.store().(todoRunStore)
+	if !ok {
+		return nil
+	}
+	run, err := st.QueueTodoRun(ctx, t.TodoID, t.ReuseTodo != "" && t.run == nil, t.run)
+	if err == nil {
+		t.run = &run
+	}
+	return err
+}
+
 // runPlanTaskStart is the shared start body; its caller owns the idle reservation through every return path.
 func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTask, retry bool) {
 	t.planID, t.planIndex = planID, i
@@ -1269,6 +1300,10 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 		}
 	} else if s.planRequestGate(t) != "" {
 		s.logf("task %s: prerequisites changed before dispatch; make a new plan", t.TodoID)
+		return
+	}
+	if err := s.queuePlanTodo(ctx, &t); err != nil {
+		s.logf("task %s: dispatch round: %v", t.TodoID, err)
 		return
 	}
 	defer s.releaseTaskWorkspace(t.TodoID)
@@ -1524,6 +1559,10 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 	if !t.usesPreparedWorkspace() && t.RequestGate == "" && s.beginRemedy(ctx, planID, i, t, err, code, args, reason) {
 		return
 	}
+	if ferr := s.failTodo(ctx, t.TodoID, reason, t.run); ferr != nil {
+		s.logf("task %s: fail: %v", t.TodoID, ferr)
+		return
+	}
 	// A retry the assistant asked for that failed so its tab is gone: the start fails for good, and the supervisor and
 	// the user hear of it as of a first failure.
 	remedied := t.Start != nil && t.Start.State == remedying
@@ -1549,9 +1588,6 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 		}
 	}); perr != nil {
 		s.logf("plan %s: task %d's start error: %v", planID, i, perr)
-	}
-	if ferr := s.failTodo(ctx, t.TodoID, reason); ferr != nil {
-		s.logf("task %s: fail: %v", t.TodoID, ferr)
 	}
 	if t.HandoffID != "" {
 		_, _ = s.recordTodoHandoffDelivery(ctx, t.HandoffID, t.Machine, "", "", handoffDeliveryRejected, err.Error())
@@ -1805,7 +1841,7 @@ func (s *Service) retryTaskStart(ctx context.Context, todoID string, with retryW
 			t.LauncherDefaultModel = with.model == ""
 			t.RetryWith = nil
 		}
-		reopened, ok, err := s.reopenFailedTodo(ctx, todoID)
+		reopened, ok, err := s.reopenFailedTodo(ctx, todoID, *cur.DoneAt)
 		if err != nil {
 			return nil, false, err
 		}
@@ -1868,7 +1904,7 @@ func (s *Service) retryTaskStart(ctx context.Context, todoID string, with retryW
 			return nil, false, err
 		}
 	}
-	reopened, ok, err := s.reopenFailedTodo(ctx, todoID)
+	reopened, ok, err := s.reopenFailedTodo(ctx, todoID, *cur.DoneAt)
 	if err != nil {
 		return nil, false, err
 	}

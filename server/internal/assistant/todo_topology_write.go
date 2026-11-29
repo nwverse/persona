@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -134,7 +135,7 @@ func sameStoredTodoTime(stored, inMemory *time.Time) bool {
 func (w *todoTopologyWrite) edit(ctx context.Context, cur Todo, edit db.TodoEdit) (db.TodoRow, error) {
 	row := todoRowOf(cur)
 	if w.tx != nil {
-		saved, err := db.EditTodoTx(ctx, w.tx, cur.ID, edit, w.at)
+		saved, err := db.EditTodoTx(ctx, w.tx, cur.ID, edit, w.at, statestore.Machine{})
 		if err != nil {
 			return db.TodoRow{}, err
 		}

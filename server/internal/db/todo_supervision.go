@@ -42,8 +42,9 @@ type TodoSupervisionRow struct {
 	FollowedUpAt *time.Time `json:"followed_up_at,omitempty"`
 	// CardlessToldAt is when the watch handed the current pending_review round back to its supervisor because it waits
 	// on the owner with no card (supervise_cardless.go); nil when this review round was never handed back that way.
-	CardlessToldAt *time.Time `json:"cardless_told_at,omitempty"`
-	UpdatedAt      time.Time  `json:"updated_at"`
+	CardlessToldAt *time.Time           `json:"cardless_told_at,omitempty"`
+	UpdatedAt      time.Time            `json:"updated_at"`
+	StateGuard     TodoSupervisionGuard `json:"-"`
 }
 
 // TodoCriterion is the latest report or check of one done_when entry. At and By
@@ -111,10 +112,45 @@ func (d *DB) ListTodoSupervision(ctx context.Context) ([]TodoSupervisionRow, err
 	return out, rows.Err()
 }
 
-// PutTodoSupervision writes a task's ledger whole (the assistant keeps it and writes it as it changes).
-// ErrTodoNotFound when the todo is gone.
+// TodoSupervisionGuard binds an asynchronous update or answer to its observed execution.
+type TodoSupervisionGuard struct {
+	Run         *TodoRun
+	AnswerAskID string
+}
+
+// PutTodoSupervision commits a ledger change and any execution transition it describes together.
 func (d *DB) PutTodoSupervision(ctx context.Context, r TodoSupervisionRow) error {
-	return putTodoSupervision(ctx, d.pool, r)
+	return d.Transaction(ctx, func(tx pgx.Tx) error {
+		_, edit, err := lockTodoStateEdit(ctx, tx, r.TodoID, d.todoState)
+		if err != nil {
+			return err
+		}
+		if err := edit.checkRun(r.StateGuard.Run); err != nil {
+			return err
+		}
+		var change TodoStateRecord
+		answer := r.StateGuard.AnswerAskID
+		if !edit.completed() && edit.record.ExecutionState != "start_failed" {
+			change, err = d.todoState.SupervisionChange(edit.row, r)
+			if err != nil {
+				return err
+			}
+			if answer == "" && change.ExecutionState != "" {
+				answer = edit.record.AskID // the supervisor's ledger can explicitly supersede the observed wait
+			}
+		}
+		return edit.write(ctx, tx, change, answer, TodoStateProjection{Todo: edit.row.Legacy, Supervision: &r})
+	})
+}
+
+// CheckTodoAsk verifies an exact outstanding ask before sending an answer to an Agent.
+func (d *DB) CheckTodoAsk(ctx context.Context, id, ask string) error {
+	edit, err := readTodoStateEdit(ctx, d.pool, id, d.todoState)
+	if err != nil {
+		return err
+	}
+	_, err = edit.observed.Transition(TodoStateRecord{}, ask)
+	return err
 }
 
 // TransferTodoSupervisionTx changes only assignment columns and checks the ledger read by the caller.
@@ -165,84 +201,86 @@ func putTodoSupervision(ctx context.Context, q execer, r TodoSupervisionRow) err
 	return nil
 }
 
-// ReviewDoneTodo closes todo id after an accepted review (DoneByReview) or cancellation (DoneByCancelled), with
-// reason while it is open or its start failed, clearing StartError in the same write; false when it was ordinarily
-// done already or it is a concern (only its report closes it). ErrTodoNotFound when it is gone.
+// TodoReviewGuard binds acceptance to the execution and delivery evidence the reviewer checked.
+type TodoReviewGuard struct {
+	Run          *TodoRun
+	RepoRevision *int64
+	OwnerPassAt  *time.Time
+}
+
+// ReviewDoneTodo delivers an accepted task or cancels it. An ordinary close or a concern is left alone.
 func (d *DB) ReviewDoneTodo(ctx context.Context, id, reason string, accepted bool, at time.Time) (*TodoRow, bool, error) {
-	return reviewDoneTodo(ctx, d.pool, id, reason, accepted, at)
+	return d.ReviewTodo(ctx, id, reason, accepted, at, nil, nil, TodoReviewGuard{}, nil)
 }
 
 // ReviewDoneTodoTx stages the same closure in a caller's transaction.
-func ReviewDoneTodoTx(ctx context.Context, tx pgx.Tx, id, reason string, accepted bool, at time.Time) (*TodoRow, bool, error) {
-	return reviewDoneTodo(ctx, tx, id, reason, accepted, at)
+func ReviewDoneTodoTx(ctx context.Context, tx pgx.Tx, id, reason string, accepted bool, at time.Time, machine TodoStateMachine) (*TodoRow, bool, error) {
+	return reviewDoneTodo(ctx, tx, id, reason, accepted, at, nil, TodoReviewGuard{}, machine)
 }
 
 // ReviewTodo checks the repository revision used to verify delivery, then commits the ledger, closure and result
 // notice together. The final guard runs after the tentative writes, so a refusal also rolls back the notice.
-func (d *DB) ReviewTodo(ctx context.Context, id, reason string, accepted bool, at time.Time, ledger *TodoSupervisionRow, notice *FeedRow, repoRevision *int64, guard func() error) (*TodoRow, bool, error) {
-	tx, err := d.pool.Begin(ctx)
-	if err != nil {
-		return nil, false, err
-	}
-	defer tx.Rollback(context.WithoutCancel(ctx))
-	if repoRevision != nil {
-		if _, err := LockTodoTx(ctx, tx, id); err != nil {
-			return nil, false, err
-		}
-		current, err := todoRepositoryRevision(ctx, tx, id)
+func (d *DB) ReviewTodo(ctx context.Context, id, reason string, accepted bool, at time.Time, ledger *TodoSupervisionRow, notice *FeedRow, expected TodoReviewGuard, guard func() error) (row *TodoRow, closed bool, err error) {
+	err = d.Transaction(ctx, func(tx pgx.Tx) error {
+		var err error
+		row, closed, err = reviewDoneTodo(ctx, tx, id, reason, accepted, at, ledger, expected, d.todoState)
 		if err != nil {
-			return nil, false, err
+			return err
 		}
-		if current != *repoRevision {
-			return nil, false, ErrTodoRepositoryRevision
+		if closed && notice != nil {
+			if err := insertFeed(ctx, tx, *notice); err != nil {
+				return err
+			}
 		}
-	}
-	row, closed, err := reviewDoneTodo(ctx, tx, id, reason, accepted, at)
+		if guard != nil {
+			return guard()
+		}
+		return nil
+	})
 	if err != nil {
-		return nil, false, err
-	}
-	if ledger != nil {
-		if err := putTodoSupervision(ctx, tx, *ledger); err != nil {
-			return nil, false, err
-		}
-	}
-	if closed && notice != nil {
-		if err := insertFeed(ctx, tx, *notice); err != nil {
-			return nil, false, err
-		}
-	}
-	if err := guard(); err != nil {
-		return nil, false, err
-	}
-	if err := tx.Commit(ctx); err != nil {
 		return nil, false, err
 	}
 	return row, closed, nil
 }
 
-func reviewDoneTodo(ctx context.Context, q queryRower, id, reason string, accepted bool, at time.Time) (*TodoRow, bool, error) {
-	doneBy := DoneByCancelled
-	if accepted {
-		doneBy = DoneByReview
-	}
-	var r TodoRow
-	err := q.QueryRow(ctx, `UPDATE todos SET done_at = $2, done_by = $3, done_reason = $4, start_error = '', updated_at = $2
-		WHERE id = $1 AND (done_at IS NULL OR start_error <> '') AND kind <> 'concern' RETURNING `+todoColumns, id, at, doneBy, reason).
-		Scan(todoDest(&r)...)
-	if errors.Is(err, pgx.ErrNoRows) {
-		var exists bool
-		if err := q.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM todos WHERE id = $1)`, id).Scan(&exists); err != nil {
-			return nil, false, err
-		}
-		if !exists {
-			return nil, false, ErrTodoNotFound
-		}
-		return nil, false, nil
-	}
+func reviewDoneTodo(ctx context.Context, tx pgx.Tx, id, reason string, accepted bool, at time.Time, ledger *TodoSupervisionRow, expected TodoReviewGuard, machine TodoStateMachine) (*TodoRow, bool, error) {
+	cur, edit, err := lockTodoStateEdit(ctx, tx, id, machine)
 	if err != nil {
 		return nil, false, err
 	}
-	return &r, true, nil
+	if err := edit.checkRun(expected.Run); err != nil {
+		return nil, false, err
+	}
+	if expected.RepoRevision != nil && edit.record.RepoRevision != *expected.RepoRevision {
+		return nil, false, ErrTodoRepositoryRevision
+	}
+	if edit.completed() || cur.Kind == KindConcern {
+		if ledger != nil {
+			err = edit.write(ctx, tx, TodoStateRecord{}, "", TodoStateProjection{Todo: legacyTodo(cur), Supervision: ledger})
+		}
+		return nil, false, err
+	}
+	if expected.OwnerPassAt != nil {
+		var sameAsk bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM settings WHERE key = 'assistant.acceptance'
+			AND value->$1::text->>'asked_at' = $2 AND value->$1::text->>'accepted_at' IS NOT NULL FOR UPDATE)`,
+			id, expected.OwnerPassAt.UTC().Format(time.RFC3339Nano)).Scan(&sameAsk); err != nil {
+			return nil, false, err
+		}
+		if !sameAsk {
+			return nil, false, ErrTodoStateConflict
+		}
+		seen := at.Truncate(time.Microsecond)
+		cur.SeenAt = &seen
+	}
+	by := DoneByCancelled
+	if accepted {
+		by = DoneByReview
+	}
+	if err := writeTodoCompletion(ctx, tx, cur, edit, by, reason, at, ledger); err != nil {
+		return nil, false, err
+	}
+	return cur, true, nil
 }
 
 // LinkTodoReviewer records the independent reviewer of a supervised task's change (#2173) on its todo: source

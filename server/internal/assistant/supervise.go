@@ -162,6 +162,7 @@ type TaskReview struct {
 	Recommend     string           `json:"recommend,omitempty"`
 	Options       []DecisionOption `json:"options,omitempty"`
 	CostOfWaiting string           `json:"cost_of_waiting,omitempty"`
+	CanWait       bool             `json:"can_wait,omitempty"`
 	// Deadline and Reversible: the needs_user decision's deadline and whether its recommendation can be undone, as the
 	// supervisor's task_review said them (decision_deadline.go); absent when it gave none, and on reviews from before
 	// they were kept.
@@ -354,7 +355,7 @@ func (t *Todo) resetReopenedUserCheck() {
 type supervisionStore interface {
 	ListTodoSupervision(ctx context.Context) ([]db.TodoSupervisionRow, error)
 	PutTodoSupervision(ctx context.Context, r db.TodoSupervisionRow) error
-	ReviewTodo(ctx context.Context, id, reason string, accepted bool, at time.Time, ledger *db.TodoSupervisionRow, notice *db.FeedRow, repoRevision *int64, guard func() error) (*db.TodoRow, bool, error)
+	ReviewTodo(ctx context.Context, id, reason string, accepted bool, at time.Time, ledger *db.TodoSupervisionRow, notice *db.FeedRow, expected db.TodoReviewGuard, guard func() error) (*db.TodoRow, bool, error)
 	LinkTodoReviewer(ctx context.Context, todoID, machineID, sessionID, title, cwd, agent, via string, at time.Time) error
 }
 
@@ -573,7 +574,7 @@ type taskReviewClose struct {
 	closed        bool
 	row           *db.TodoRow
 	after         func()
-	repoRevision  *int64
+	expected      db.TodoReviewGuard
 }
 
 // updateSupervisionWithClose validates on a private ledger, then commits it with a terminal review's closure before
@@ -584,16 +585,16 @@ func (s *Service) updateSupervisionWithClose(ctx context.Context, id string, cha
 
 // updateSupervisionGuardedWithClose validates a current-todo guard and a private ledger in one write boundary,
 // committing a terminal review's closure before any post-commit effects run.
-func (s *Service) updateSupervisionGuardedWithClose(ctx context.Context, id string, guard func(Todo) bool, change func(*Supervision) bool, closing *taskReviewClose) (Supervision, bool, error) {
+func (s *Service) updateSupervisionGuardedWithClose(ctx context.Context, id string, guard func(Todo) bool, change func(*Supervision) bool, closing *taskReviewClose, guards ...db.TodoSupervisionGuard) (Supervision, bool, error) {
 	if closing == nil {
-		return s.updateSupervisionGuarded(ctx, id, guard, change)
+		return s.updateSupervisionGuarded(ctx, id, guard, change, guards...)
 	}
 	s.loadSeen(ctx)
 	_ = s.loadTaskActivity(ctx)
 	// Match guarded supervision writes: the to-do writer must be acquired before the ledger writer.
 	s.todos.writing.Lock()
 	s.supervise.writeMu.Lock()
-	v, changed, err := s.updateSupervisionGuardedLockedAt(ctx, id, time.Now().UTC(), guard, change, closing)
+	v, changed, err := s.updateSupervisionGuardedLockedAt(ctx, id, time.Now().UTC(), guard, change, closing, guards...)
 	s.supervise.writeMu.Unlock()
 	s.todos.writing.Unlock()
 	if closing.after != nil {
@@ -608,12 +609,12 @@ func (s *Service) updateSupervisionAt(ctx context.Context, id string, now time.T
 }
 
 // updateSupervisionGuarded is updateSupervision with a current-todo guard evaluated in the same write boundary.
-func (s *Service) updateSupervisionGuarded(ctx context.Context, id string, guard func(Todo) bool, change func(*Supervision) bool) (Supervision, bool, error) {
-	return s.updateSupervisionGuardedAt(ctx, id, time.Now().UTC(), guard, change)
+func (s *Service) updateSupervisionGuarded(ctx context.Context, id string, guard func(Todo) bool, change func(*Supervision) bool, guards ...db.TodoSupervisionGuard) (Supervision, bool, error) {
+	return s.updateSupervisionGuardedAt(ctx, id, time.Now().UTC(), guard, change, guards...)
 }
 
 // updateSupervisionGuardedAt preserves both the caller's supervision-pass time and the guarded write boundary.
-func (s *Service) updateSupervisionGuardedAt(ctx context.Context, id string, now time.Time, guard func(Todo) bool, change func(*Supervision) bool) (Supervision, bool, error) {
+func (s *Service) updateSupervisionGuardedAt(ctx context.Context, id string, now time.Time, guard func(Todo) bool, change func(*Supervision) bool, guards ...db.TodoSupervisionGuard) (Supervision, bool, error) {
 	if guard != nil {
 		// Match editTodo's write boundary. The guard, stored receipt and in-memory mirror are one admission relative
 		// to a user close; taking writeMu first would invert the todos.writing → writeMu order used by other writers.
@@ -623,7 +624,7 @@ func (s *Service) updateSupervisionGuardedAt(ctx context.Context, id string, now
 	b := &s.supervise
 	b.writeMu.Lock()
 	defer b.writeMu.Unlock()
-	return s.updateSupervisionGuardedLockedAt(ctx, id, now, guard, change, nil)
+	return s.updateSupervisionGuardedLockedAt(ctx, id, now, guard, change, nil, guards...)
 }
 
 // updateSupervisionLockedAt is updateSupervisionAt with supervise.writeMu already held.
@@ -632,7 +633,7 @@ func (s *Service) updateSupervisionLockedAt(ctx context.Context, id string, now 
 }
 
 // updateSupervisionGuardedLockedAt is the guarded form with supervise.writeMu already held.
-func (s *Service) updateSupervisionGuardedLockedAt(ctx context.Context, id string, now time.Time, guard func(Todo) bool, change func(*Supervision) bool, closing *taskReviewClose) (Supervision, bool, error) {
+func (s *Service) updateSupervisionGuardedLockedAt(ctx context.Context, id string, now time.Time, guard func(Todo) bool, change func(*Supervision) bool, closing *taskReviewClose, guards ...db.TodoSupervisionGuard) (Supervision, bool, error) {
 	t, ok := s.todoNow(id)
 	if !ok {
 		return Supervision{}, false, db.ErrTodoNotFound
@@ -685,7 +686,11 @@ func (s *Service) updateSupervisionGuardedLockedAt(ctx context.Context, id strin
 		}
 		// ReviewTodo also commits the ledger when the task was already closed.
 	} else if st := s.supervisionDB(); st != nil && s.todoDB() != nil {
-		if err := st.PutTodoSupervision(ctx, v.row(id)); err != nil {
+		row := v.row(id)
+		if len(guards) > 0 {
+			row.StateGuard = guards[0]
+		}
+		if err := st.PutTodoSupervision(ctx, row); err != nil {
 			return Supervision{}, false, err
 		}
 	}

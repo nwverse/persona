@@ -107,7 +107,7 @@ func (st *workspaceStore) UnlinkTodoSpace(_ context.Context, todo, mid, space st
 	}
 	return nil
 }
-func (st *workspaceStore) LinkTodoAgentWithSource(_ context.Context, todo, mid, sid, title, cwd, agent, startError, source, via string, at time.Time) ([]string, error) {
+func (st *workspaceStore) LinkTodoAgentWithSource(_ context.Context, todo, mid, sid, title, cwd, agent, startError, source, via string, at time.Time, _ ...*db.TodoRun) ([]string, error) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	for i := range st.agents {

@@ -1379,7 +1379,7 @@ func (f *failingHandoffStore) ListTodoDecisions(_ context.Context, _ string, _ b
 	return nil, nil
 }
 
-func (f *failingHandoffStore) LinkTodoAgentWithSource(_ context.Context, _, _, _, _, _, _, _, _, _ string, _ time.Time) ([]string, error) {
+func (f *failingHandoffStore) LinkTodoAgentWithSource(_ context.Context, _, _, _, _, _, _, _, _, _ string, _ time.Time, _ ...*db.TodoRun) ([]string, error) {
 	f.mu.Lock()
 	f.linkAttempts++
 	err := f.failLinkAgent
