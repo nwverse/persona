@@ -62,7 +62,7 @@ func isValidPersonaLabel(s string) bool {
 func socksReplyForNetCode(code nodeproto.NetCode) byte {
 	switch code {
 	case nodeproto.NetCodeNotExposed,
-		nodeproto.NetCodeWork,
+		nodeproto.NetCodeWork, // no longer produced (#18462); an older manager may still send it
 		nodeproto.NetCodePending,
 		nodeproto.NetCodeSameComputer,
 		nodeproto.NetCodeLimit,

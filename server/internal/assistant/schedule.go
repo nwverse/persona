@@ -3120,7 +3120,7 @@ func (s *Service) waitTurnEndOnReady(ctx context.Context, machine, sid string, o
 		if !ok {
 			continue // not read: no sight of idle (and the debounce does not count it)
 		}
-		if c.Assistant && turnErrorTransient(c) && s.triageSwitches(ctx).transientOn() {
+		if c.Status != proto.StatusOffline && c.Assistant && turnErrorTransient(c) && s.triageSwitches(ctx).transientOn() {
 			if e, exists := s.workEntry([2]string{machine, sid}); !exists || e.WakeAt != nil && e.Work.On == proto.WaitTransient && e.Work.RetiredAt == nil {
 				// Recovery continues this conversation. Never let the schedule
 				// watcher replay the task prompt while a model retry is pending.
