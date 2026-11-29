@@ -133,6 +133,7 @@ type Devices struct {
 	logf func(format string, args ...any)
 
 	transfers  transfers     // computer to computer file transfers running or just over (transfer.go)
+	net        netBridge     // tunnels between computers bridged in memory (net_bridge.go)
 	held       heldBook      // the owner's messages held for Agents whose computer is away (held.go)
 	heldStarts heldStartBook // the owner's new-Agent starts held while their computer is away (held_starts.go)
 
@@ -222,6 +223,7 @@ func New(o Options) *Devices {
 	d := &Devices{opts: o, logf: o.Logf, gotCh: make(chan struct{}), ready: make(chan struct{}), byID: map[string]*Machine{}, ownWait: ownListWait,
 		reportDue: make(chan struct{}, 1), usageWrites: make(chan usageWrite, 1024), usageWait: usageGather,
 		metricWrites: make(chan db.MachineSample, metricsQueue), metricsWait: metricsGather, reqPrefix: strconv.FormatInt(time.Now().UnixNano(), 36)}
+	d.net.token = randomHex(6)
 	// The account-pool gateways' usage windows (usagegateways.go, #2595): manager.json's usage section as it is now.
 	var usage UsageConfig
 	if o.ConfigFile != "" {
@@ -255,6 +257,7 @@ func (d *Devices) Run(ctx context.Context) error {
 	d.mu.Lock()
 	d.ctx = mctx
 	d.mu.Unlock()
+	d.closeOpenNetTunnels(ctx)
 	d.loadWarm(ctx)
 	d.loadPathUIDs(ctx)
 	d.restoreRuntimeUsage(ctx, time.Now())
@@ -295,6 +298,7 @@ func (d *Devices) Run(ctx context.Context) error {
 	}
 	<-ctx.Done()
 	d.stopping.Store(true)
+	d.netCutAll(nodeproto.NetCutManagerRestart)
 	sctx, cancel := context.WithTimeout(mctx, 5*time.Second)
 	d.saveWarm(sctx)
 	cancel()
@@ -342,6 +346,7 @@ func (d *Devices) Configure(cfg devicewire.Config) {
 		}
 	}
 	d.fleetRegroup()
+	d.netRecheckConfig()
 	// Where the hub is, what it is called, whether the computer waits to be confirmed: Persona Link shows them.
 	if was := linkSays(old); was != linkSays(cfg) {
 		d.links.sendEndpoints(d.linkEndpoints)
@@ -486,6 +491,7 @@ func (d *Devices) startMachines(ctx context.Context) {
 	}
 	d.entries = keep
 	d.mu.Unlock()
+	d.netCutBeforeStop(gone, replaced)
 	for _, m := range gone {
 		d.logf("[%s] no longer in the list: let go", m.cfg.ID)
 		m.stop()
