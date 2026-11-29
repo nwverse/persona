@@ -234,7 +234,9 @@ func (s *Service) finishChannelAdmission(ctx context.Context, binding threadBind
 	var run *channel.Run
 	var state channelsState
 	if next.State == assistantwire.ChannelDelivered && d.result.run != nil {
-		run = new(*d.result.run)
+		// Folding changes the staged run. Keep the dispatch result for a retry.
+		stagedRun := *d.result.run
+		run = &stagedRun
 		state = c.st
 		state.Runs, folded = c.foldChannelRun(run)
 		settings = map[string]any{channelsStateKey: state}
