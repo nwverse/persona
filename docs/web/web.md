@@ -719,6 +719,7 @@ use it only on the intranet / VPN, and put an HTTPS reverse proxy in front befor
   - **Comments** (#2437, Moshi's "Comment", `lib/comments.ts`, `views/chat/CommentCard.tsx`, `CommentMarks.tsx`, `views/session/files/LineComment.tsx`): comments are not a second quoting system but another kind of entry in the quote bar's list (above), with the same `lib/drafts.ts` storage (`quote:<draft key>`, one per input, surviving reload; single objects saved by older versions are still read) and the same send path. There is still at most one quote (quoting again replaces it), but there can be many comments, numbered in the order added.
     The entire quote/comment list is capped at one quarter of the dynamic viewport height and scrolls internally (#4549), so stacked or long notes leave the conversation visible. Cards keep their full content; opening or adding a comment reveals its note inside that list without moving the conversation. Short quotes retain their natural height. Browser regression: `node web/e2e/composer-quote-overflow.mjs <web origin> <artifact directory> [before|after]` uses invented conversations and intercepts all hub HTTP and WebSocket traffic, including when checking deployed assets.
     - **Selecting text in the chat**: select text in the chat (within one message, across paragraphs is fine) and a small "Comment  C" strip appears below the selection. Click it, or press C (when focus is not in the input), to add a comment card above the input: number, the two selected lines, and a comment box (Enter saves, Shift+Enter adds a line, Esc cancels; Esc on a new card removes it, on an existing card restores the old text; limit 4000 characters, with a counter shown past 3200). While the card exists, those words in the chat are marked with a light blue background and a numbered dot at the end (clicking the dot returns to that card's comment box). The position is recorded as "message id + text offset + the preceding 16 characters" (`lib/comment-marks.ts`), re-measured after the chat re-renders, streams or expands / folds, and follows the content when scrolling (marks are drawn inside the scroll area's own content); if the text changes it searches nearby by the preceding text, and if not found it is not marked. Marks disappear when the card is removed or sent. Clicking the card header returns to those words (scrolls there and flashes).
+    - **Commenting on a reply image** (#5785): open an image in an Assistant or Agent reply and choose **Comment on image**. Save adds the note to the conversation’s comments in the order it was written. The draft keeps the source reply and the image’s original path or URL, even after paging or zooming. Edit or remove it from the comments list. Send delivers the remaining notes together.
     - **Selecting text in the file viewer** (#11039): select text in rendered Markdown, code, or HTML in **Source** to open the floating comment bar (press C to focus it; Enter or ✓ saves, Esc cancels). The rendered HTML frame keeps an opaque origin and offers no comment action. For paged source, choose **Load more** before selecting text on the next page. Saved comments carry the selection and file path, plus the line range for source selections, in the composer's comments chip. On narrow screens saving a comment closes the file panel to return to the composer. Comments from files and chat share the numbering and can be sent together.
     - **Lines in files and Git diffs**: in the line-number gutter of the file viewer (code, source mode) and Git diffs (unstaged / staged / a file in a commit), the number turns into + when the pointer is on a line; click to select one line, hold and drag on line numbers or Shift-click to select several (tap to select one line on touch screens). A comment box appears below the code (titled `path:line · diff name`; Ctrl/⌘+Enter or **Add** puts it above the input, Esc cancels). Lines that already have comments show the card's number instead of the line number. Diff line numbers are the new file's; if only deleted lines are selected they are the old file's and `Side: old` is written. Which input the comment goes to: session panels (files, Git) go to that session's input; a file panel opened from a path in the chat has no session and goes to the most recently used input; read-only sources have no input, so the gutter shows no +. When adding a comment in the **Terminal** view, the hint strip includes **Show chat**.
     - **Sending**: code sent with a message is at most 60 lines (the rest is counted in `Truncated`); the format is in `docs/protocol/protocol.md` ("Quote and comment blocks at the start of messages"). In the user bubble, each comment is a card (number, location or original text, the first three lines of code, the comment); file / diff cards can be clicked to go back to the file or diff. Clicking a card goes back to the spot: files open at those lines (highlighted), diffs open at that line (the hint **That change is no longer in the diff** means the file is no longer among the changes).
@@ -3271,6 +3272,48 @@ runtime, channel, model, effort). A hub without the routes (404) keeps the launc
   only what was typed. Writes carry the catalog's revision; a 409 says another change came first and reads the catalog
   again. Delete asks once. **History** lists the last 10 points with **Roll back** each and **Undo last change**. The
   card says a save never stops a running session (new sessions and each running one's next turn use it).
+- **Settings › Models is four pages** (`views/settings/ModelsSettings.tsx`, `views/settings/models-pages.ts`, #18378), one
+  per layer of execution, chosen with one segmented control under the tab's title, each with a line saying what it is for:
+  **Pools** (the defaults, then the pools), **Connections** (model providers, channels), **Computers** (engines, computer
+  groups) and **By use** (model profiles, model configuration). A page is drawn, and read from the hub, when it is
+  first opened; it is then kept, hidden, while the tab is open, so a pool or a group being edited and the provider
+  wizard are as they were left when the person comes back, as on the one long page. Another assistant's pages start over.
+  - Which pages a hub has: Pools once it announces `execution_pools` (and its manager answers the pools route), Computers
+    once it has the execution catalog. Until a hub says it has pools the tab opens on Connections, the provider list first,
+    as before the pages; with pools it opens on Pools. With one page there is no control.
+  - Address: `/settings?tab=models&view=<pools|connections|computers|uses>`; the plain tab opens the hub's first page.
+    Every link from before the pages opens the page that holds what it names: a section's fragment (`#settings-providers`,
+    `#settings-execution-channels`, `#settings-runtimes`, `#settings-model-config`, and the new
+    `#settings-execution-pools`, `#settings-execution-zones`), an open use (`?purpose=<id>`), a provider to add or open
+    (`?add=1`, `?launcher=<name>`; once its dialog closes the address is left at `view=connections`), and a provider
+    import link, which `lib/import-link.ts` now leaves at `view=connections`, without any `purpose`. A fragment wins
+    over a page named beside it; an open use wins over both. A use that closes
+    stays on By use. A Settings search result under Models opens its page first (`modelsPageOfAnchor`; the test
+    checks every Models entry of the index has one). Each page keeps its own scroll position. A link from elsewhere
+    in the app names the section it means, never the plain tab, whose first page differs by hub: `lib/readiness.ts`
+    keeps `PROVIDERS_PATH` and `MODEL_CONFIG_PATH` for "edit a provider" and "the main chat's model".
+  - The tab has no chapters (`SettingsChapter`), so the in-page outline never shows on it: the page control is its
+    outline, and a kept page's chapters would list what is not on screen.
+- **Settings › Models › Pools** (`views/settings/ExecutionPoolsCard.tsx`, anchor `#settings-execution-pools`,
+  chapter `execution-pools`; [execution-pools.md](../assistant/execution-pools.md)): two groups. **Defaults**: the three
+  default slots as rows, each with a line saying what it decides and its select; a select sends only its own slot.
+  **Execution pools**: the pools with their ordered routes (a local sign-in or a gateway), computers and concurrency
+  cap, **Test routing** and the last 10 rollback points. Saving a pool keeps every field of a
+  route the editor does not show (its launcher, effort, speed and permission mode); changing a route's mode, runtime or
+  channel drops its launcher, which the hub names again on save, and clicking the mode a route already has changes
+  nothing. A new pool gets an ID nothing uses (`-2`, `-3` after a name already taken; never `slots`, `rollback` or
+  `resolve`), and a typed ID that exists is refused before anything is sent. Writes carry the loaded revision. With no
+  pool at all, the empty state offers **Add a model provider**, which opens Connections.
+- **Settings › Models › Computers › Computer groups** (`views/settings/TopologyZonesCard.tsx`, anchor
+  `#settings-execution-zones`): the topology zones, out of the pools card and always open. A group lists its computers
+  by name; a new one gets an ID nothing uses. A save replaces the whole document, so it carries the loaded revision and
+  the project routes unchanged, and nothing can be added or deleted until the topology has loaded. Not drawn on a hub
+  that answers 404.
+- **New Agent's execution pool** (`views/NewAgent.tsx`, `lib/new-agent-delivery.ts`): shown when the hub lists
+  computers' pools; **Manual computer & model** stays the default. A start with a pool sends `pool` and the chosen
+  computer as `sticky_machine`; once the form names a folder, workspace or project on that computer it also sends
+  `allowed_machines` with only that computer, so the pool chooses what runs there and never another computer where
+  the folder may not exist.
 - **Read-only aliases in Providers**: a launcher that is a channel's alias carries a "Channel gw · read only" mark; its details hide
   Edit and Delete and point to the channel (**Edit in Channels** opens its editor). A refusal from the hub (400,
   `err_alias_read_only`) comes with the same action.

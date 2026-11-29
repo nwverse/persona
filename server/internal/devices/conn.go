@@ -367,7 +367,7 @@ func (m *Machine) establishViaOnce(ctx context.Context, p *nodePath, via string,
 	// The engine first. An explicit reload refusal or closed handshake is retried; old nodes keep their fallback.
 	err = m.useEngine(ictx, peer)
 	if !handshakeInterrupted(err) {
-		err = peer.Call(ictx, "node.info", nodeproto.NodeInfoQuery{ManagerFeatures: []string{nodeproto.SourcePermissions, nodeproto.ToolVisibility}}, &c.info)
+		err = peer.Call(ictx, "node.info", nodeproto.NodeInfoQuery{ManagerFeatures: []string{nodeproto.SourcePermissions, nodeproto.ToolVisibility, nodeproto.NetTunnel}}, &c.info)
 	}
 	if off := m.lanesOff(); err == nil && nodeHas(c.info, nodeproto.NodeLanes) && !off.IsZero() {
 		m.d.logf("[%s] lanes over %s: not asked until %s (frames broke this computer's connections)", m.cfg.ID, via, off.Format(time.TimeOnly))
@@ -427,6 +427,7 @@ func (m *Machine) serve(ctx context.Context, c *nodeConn) error {
 	m.reloadUntil = time.Time{}
 	m.connectedAt = m.lastSeen
 	m.forgetOpenedLocked()     // a new connection has nothing of the hub's open yet
+	m.forgetNetExposedLocked() // a new connection has not reported its exposed tunnel ports yet
 	m.herdrAsked = time.Time{} // node.info just said; this node may answer herdr.server.status where the last did not
 	m.endWarmLocked()
 	m.via, m.path = via, ""
@@ -503,6 +504,9 @@ func (m *Machine) serve(ctx context.Context, c *nodeConn) error {
 			m.configureNode(ctx, c.peer, m.d.withOwn(ctx, m.cfg.ID, reply), true)
 		}
 		close(launchersReady)
+		if nodeHas(info, nodeproto.NetTunnel) {
+			m.fetchNetExposed(sctx, c.peer)
+		}
 		var list struct {
 			Sessions []proto.Session `json:"sessions"`
 		}
@@ -776,11 +780,13 @@ func (m *Machine) takeNext() *nodeConn {
 // ones come back through the next connection). Unless another connection takes over at once (planned), the machine is
 // offline.
 func (m *Machine) detach(err error, planned bool) {
+	m.netOnDetach()
 	if m.stopped() {
 		// Its entry changed or went away: the machine taking its id (or none) speaks for that computer now. Reporting
 		// this connection's end would be read as the replacement's, ending the questions waiting on it (#1949).
 		m.mu.Lock()
 		m.peer, m.active, m.transport = nil, nil, ""
+		m.forgetNetExposedLocked()
 		m.mu.Unlock()
 		return
 	}
@@ -789,6 +795,7 @@ func (m *Machine) detach(err error, planned bool) {
 		// (warm.go). Telling the apps it went offline, or ending its questions, would only be noise.
 		m.mu.Lock()
 		m.peer, m.active, m.transport = nil, nil, ""
+		m.forgetNetExposedLocked()
 		m.mu.Unlock()
 		return
 	}
@@ -796,6 +803,7 @@ func (m *Machine) detach(err error, planned bool) {
 	m.mu.Lock()
 	m.peer = nil
 	m.active, m.transport = nil, ""
+	m.forgetNetExposedLocked()
 	if !planned && m.online && m.reconnectGrace > 0 && m.cfg.Kind != kindLink {
 		// A node the hub reaches itself that comes straight back (a resident node exec'ing a new binary, a relay
 		// replaced) is not news: the machine shows as it was for reconnectGrace, then offline as below if it is still
