@@ -941,8 +941,12 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 			return beforeNodeWrite(method, errors.New("the channel start's computer changed"))
 		}
 		if a.epoch != "" {
+			var payload assistantwire.ChannelStartPayload
+			if err := json.Unmarshal(raw, &payload); err != nil {
+				return beforeNodeWrite(method, err)
+			}
 			p.Method = assistantwire.DeviceChannelStart
-			p.Params, err = json.Marshal(assistantwire.ChannelStartRequest{Epoch: a.epoch, ID: a.id, Params: raw})
+			p.Params, err = json.Marshal(assistantwire.ChannelStartRequest{Epoch: a.epoch, ID: a.id, Params: &payload})
 			if err != nil {
 				return beforeNodeWrite(method, err)
 			}

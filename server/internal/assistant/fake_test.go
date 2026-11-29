@@ -319,7 +319,11 @@ func (f *fakeHub) DeviceCall(ctx context.Context, p DeviceCall) (json.RawMessage
 		if request.ID == "" {
 			return json.RawMessage(`{"epoch":"test-node"}`), nil
 		}
-		p.Method, p.Params = DeviceAssistantSend, request.Params
+		raw, err := json.Marshal(request.Params)
+		if err != nil {
+			return nil, err
+		}
+		p.Method, p.Params = DeviceAssistantSend, raw
 	}
 	if p.Method == DeviceSessionsList {
 		f.mu.Lock()
