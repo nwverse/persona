@@ -491,9 +491,10 @@ function AssistantModelPanelView({
   const activeLauncher = launcher?.name ?? setup.provider;
   const activeModel = state.current?.model ?? setup.model;
   const activeEffort = state.current?.effort ?? setup.effort;
+  const lastGoodLauncher = lastGood ? (aliasFor(exec.catalog, lastGood.spec) ?? "") : "";
   const matchesLastGood = Boolean(
     lastGood &&
-    (lastGood.launcher || "") === (activeLauncher || "") &&
+    (!lastGoodLauncher || lastGoodLauncher === (activeLauncher || "")) &&
     (lastGood.spec.model || "") === (activeModel || "") &&
     (lastGood.spec.effort || "") === (activeEffort || ""),
   );
@@ -516,7 +517,10 @@ function AssistantModelPanelView({
     </div>
   ) : undefined;
 
-  const picks = useMemo(() => recommendedPicks(exec.catalog), [exec.catalog]);
+  const picks = useMemo(
+    () => recommendedPicks(exec.catalog).map((p) => ({ ...p, launcher: aliasFor(exec.catalog, p.spec) })),
+    [exec.catalog],
+  );
   const handleInspect = useCallback((config: PanelConfig | null, view: "models" | "routes") => {
     setInspected({ config, view });
   }, []);
@@ -529,8 +533,8 @@ function AssistantModelPanelView({
     return cleanSpec({ ...inspectedAlias, ...(m ? { model: m } : {}), ...(e ? { effort: e } : {}) });
   }, [inspectedAlias, inspected.config?.model, inspected.config?.effort]);
   const catalogVerdict = useMemo(() => {
-    if (!exec.catalog?.combinations || !inspectedSpec) return null;
-    return exec.catalog.combinations.find((c) => sameSpec(c.spec, inspectedSpec)) ?? null;
+    if (!exec.catalog?.verdicts || !inspectedSpec) return null;
+    return exec.catalog.verdicts.find((c) => sameSpec(c.spec, inspectedSpec)) ?? null;
   }, [exec.catalog, inspectedSpec]);
   const shouldValidateLive = Boolean(exec.catalog && inspectedSpec && !catalogVerdict && inspected.view === "routes");
   const { verdict: liveVerdict } = useVerdict(shouldValidateLive ? inspectedSpec : null, mid, catalogVerdict, "assistant");

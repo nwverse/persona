@@ -143,10 +143,21 @@ func (s *Service) hydrateChannelModels(ctx context.Context, ch proto.ChannelSupp
 // sign-ins are the launchers the hub last saw there (as launcherProvider reads them), a managed channel's scope is
 // its own. A store that cannot be read gives what could be read.
 func (s *Service) execDecl(ctx context.Context) execDecl {
-	return s.execDeclFor(ctx, "")
+	return s.execDeclOf(ctx, true, "")
+}
+
+// execDeclStored is execDecl from the hub's own launchers alone: no computer's readiness and no launcher a computer
+// reported, so it lists no devices. A turn on a managed channel needs no more; the turn paths use it first and
+// read the whole declarations only for a launcher or channel it does not know (withExecTurn, withBindingTurn).
+func (s *Service) execDeclStored(ctx context.Context) execDecl {
+	return s.execDeclOf(ctx, false, "")
 }
 
 func (s *Service) execDeclFor(ctx context.Context, purpose string) execDecl {
+	return s.execDeclOf(ctx, true, purpose)
+}
+
+func (s *Service) execDeclOf(ctx context.Context, computers bool, purpose string) execDecl {
 	ctx = withSettingsMemo(ctx)
 	modelCtx := withLauncherPurpose(ctx, purpose)
 	d := execDecl{
@@ -204,8 +215,13 @@ func (s *Service) execDeclFor(ctx context.Context, purpose string) execDecl {
 		d.assistantAllowed = map[string]map[string]bool{}
 		d.assistantRuntimes = map[string]map[string]bool{}
 	}
-	seen, _ := s.zshrcLaunchersLastSeen(ctx)
-	for _, dev := range s.devices(ctx) {
+	var seen []zshrcLaunchers
+	var devs []Device
+	if computers {
+		seen, _ = s.zshrcLaunchersLastSeen(ctx)
+		devs = s.devices(ctx)
+	}
+	for _, dev := range devs {
 		mr := proto.MachineReadiness{Machine: dev.ID, Name: dev.Name, Online: dev.Online}
 		for _, l := range stored {
 			if l.Kind == "api" && !messagesAPI(l.API) || s.scopeReason(l, dev.ID) != "" {

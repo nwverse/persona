@@ -188,7 +188,7 @@ func (h *Hub) applyResumeLauncher(ctx context.Context, m *Machine, sid string, p
 		h.logf("resume %s: the manager did not say what it runs on: %v", sid, err)
 		return
 	}
-	for _, k := range []string{"launcher", "model", "effort", "model_fingerprint"} {
+	for _, k := range []string{"launcher", "model", "effort", "model_fingerprint", "proc_fingerprint"} {
 		if v, ok := res.Params[k]; ok {
 			p[k] = v
 		}

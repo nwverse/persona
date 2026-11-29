@@ -22,9 +22,8 @@ import {
   type PanelState,
 } from "../../lib/model-panel";
 import { launcherSections, launcherSearch, quickPicks } from "../../lib/launcher-column";
-import { modelFirstView } from "../../lib/model-first";
+import { modelFirstView, type ModelFirstRecommendation } from "../../lib/model-first";
 import type { PanelBlock } from "../../lib/model-families";
-import type { RecommendedPick } from "../../lib/execution";
 import { navigate } from "../../lib/router";
 import { weeklyQuota, type LauncherQuotaAnswer } from "../../lib/quota";
 import { hasFinePointer, keyboardFrame } from "../../lib/viewport";
@@ -87,7 +86,7 @@ export interface ModelPanelProps {
   /** Enables dual-view mode starting on the specified view ("models" = deduplicated model-first, "routes" = 3-column routes). */
   initialView?: "models" | "routes";
   /** Server-recommended execution combinations used to prefer the best runnable route in model-first view. */
-  recommended?: readonly RecommendedPick[];
+  recommended?: readonly ModelFirstRecommendation[];
   /** Compact banner rendered above the search bar (e.g. last-known-good recovery bar). */
   banner?: ReactNode;
   /** Inline combination verdict rendered above the model list. */

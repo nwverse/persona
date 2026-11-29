@@ -1,10 +1,10 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from "vitest";
-import type { CombinationVerdict, RecommendedPick } from "./execution";
-import { modelFirstView } from "./model-first";
+import type { CombinationVerdict } from "./execution";
+import { modelFirstView, type ModelFirstRecommendation } from "./model-first";
 import type { PanelProvider, PanelState } from "./model-panel";
 
-const rec = (model: string, effort: string, launcher: string, runtime: string, channel = `native:${runtime}`): RecommendedPick => ({
+const rec = (model: string, effort: string, launcher: string, runtime: string, channel = `native:${runtime}`): ModelFirstRecommendation => ({
   model,
   effort,
   launcher,
@@ -13,7 +13,6 @@ const rec = (model: string, effort: string, launcher: string, runtime: string, c
     spec: { runtime, channel, model, effort },
     level: "allowed",
     tier: "native",
-    launcher,
     recommended: true,
   },
 });
@@ -64,7 +63,7 @@ describe("modelFirstView", () => {
       current: { provider: "codex", model: "gpt-6.2-sol", effort: "low" },
       recommended: ["codex"],
     };
-    const recommended: RecommendedPick[] = [
+    const recommended: ModelFirstRecommendation[] = [
       rec("gpt-6.2-sol", "low", "codex", "codex"),
       rec("claude-sonnet-4-6", "high", "claude", "claude"),
       {
@@ -76,7 +75,6 @@ describe("modelFirstView", () => {
           spec: { runtime: "claude", channel: "relay", model: "claude-opus-4-6", effort: "high" },
           level: "notice",
           tier: "bridged_experimental",
-          launcher: "relay",
           recommended: false,
         } satisfies CombinationVerdict,
       },

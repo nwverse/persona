@@ -1,5 +1,5 @@
 // Pure data model and helpers for the lazy-loaded unified Integration Detail view (integrations_v2, #14847).
-import { currentLanguage, t } from "../../../i18n";
+import { t } from "../../../i18n";
 import { ApiError } from "../../../lib/api";
 import {
   forgetChannels, MAX_THREAD_IDLE_HOURS, normalizeThreadMode, supportsThreadRouting, updateChannel,
@@ -220,9 +220,20 @@ export function resolveBuiltinConnectorId(target: Extract<IntegrationTarget, { k
   return target.id;
 }
 
+/** Returns the server-computed channel revision when present (omitted on older hubs). */
+export function channelServerRevision(d?: Pick<ChannelDetail, "revision"> | null): string | undefined {
+  return typeof d?.revision === "string" && d.revision.trim() !== "" ? d.revision : undefined;
+}
+
+/** Whether a channel save was rejected because settings changed elsewhere (HTTP 409 settings_moved). */
+export function isChannelSettingsMoved(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 409 && error.code === "settings_moved";
+}
+
 /**
  * Builds a ConfigurationDocument for a channel's `thread_mode` and `thread_idle_hours` settings.
- * Gracefully degrades to read-only with an update hint on older hubs that omit `thread_mode`.
+ * Passes through the server-computed `revision` directly when present, and falls back to a local change-detection
+ * key on older hubs (which is never transmitted as `expected_revision`).
  */
 export function channelRoutingDocument(d: ChannelDetail): ConfigurationDocument {
   const supported = supportsThreadRouting(d);
@@ -234,10 +245,11 @@ export function channelRoutingDocument(d: ChannelDetail): ConfigurationDocument 
     ? Math.max(0, Math.trunc(d.thread_idle_hours))
     : 0;
   const showIdleHours = mode !== "channel_default";
+  const revision = channelServerRevision(d) ?? `legacy:${supported ? "v2" : "ro"}:${mode}:${idleHours}:${editable ? "rw" : "ro"}`;
   return {
     schema_version: CONFIGURATION_VERSION,
     id: `channel-routing-${d.id}`,
-    revision: `${supported ? "v2" : "legacy"}:${mode}:${idleHours}:${editable ? "rw" : "ro"}:${currentLanguage()}`,
+    revision,
     title: t("settings-integrations.routing_title"),
     groups: [
       {
@@ -301,13 +313,19 @@ export function channelRoutingDocument(d: ChannelDetail): ConfigurationDocument 
 export function saveChannelFields(
   resource: ResourceConfiguration<ChannelDetail>, label: string, body: ChannelUpdateBody,
   check?: (remote: ChannelDetail) => void,
+  expectedRevision?: string,
 ) {
   return resource.save({
     label, key: JSON.stringify(body),
     prepare: (remote) => {
       check?.(remote);
+      const revision = expectedRevision && expectedRevision.trim() !== ""
+        ? expectedRevision
+        : channelServerRevision(remote);
+      const payload: ChannelUpdateBody = revision ? { ...body, expected_revision: revision } : body;
       return {
-        send: () => updateChannel(resource.id, body, resource.client),
+        send: () => updateChannel(resource.id, payload, resource.client),
+        conflictRemote: (_error, previous) => previous,
         matches: (d) =>
           (body.enabled === undefined || d.enabled === body.enabled) &&
           (!body.target || (d.target?.kind === body.target.kind && d.target.machine_id === body.target.machine_id && d.target.session_id === body.target.session_id)) &&
@@ -331,9 +349,12 @@ export function channelRoutingSource(resource: ResourceConfiguration<ChannelDeta
     subscribe: resource.subscribeRemote,
     read: async () => read(),
     update: async (update) => {
-      const doc = read();
+      const remoteAtStart = resource.snapshot().remote;
+      if (!remoteAtStart) throw new ConfigurationError("configuration_unavailable");
+      const doc = channelRoutingDocument(remoteAtStart);
       const refused = checkUpdate(doc, update);
       if (refused) throw refused;
+      const expectedRevision = channelServerRevision(remoteAtStart);
       const body: { thread_mode?: ChannelThreadMode; thread_idle_hours?: number } = {};
       if (update.reset?.includes("thread_mode")) {
         body.thread_mode = "channel_default";
@@ -353,11 +374,14 @@ export function channelRoutingSource(resource: ResourceConfiguration<ChannelDeta
           }
           const refused = checkUpdate(latest, { ...update, revision: latest.revision });
           if (refused) throw refused;
-        });
+        }, expectedRevision);
         if (!next) throw new ConfigurationError("configuration_unavailable");
         forgetChannels();
         return channelRoutingDocument(next);
       } catch (e) {
+        if (isChannelSettingsMoved(e)) {
+          throw new ConfigurationError("configuration_conflict", e instanceof Error ? e.message : "");
+        }
         if (e instanceof ApiError) throw ConfigurationError.fromBody(e.body, e.status);
         throw e;
       }

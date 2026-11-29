@@ -664,7 +664,7 @@ describe("AssistantModelPanel default fallback compatibility", () => {
     mocks.assistantSetup.mockReturnValue({ provider: "codex", model: "gpt-fast", effort: "high", source: "default" });
     mocks.api.mockImplementation(async (path: string) => {
       if (path.endsWith("/model/last-good")) {
-        return { last_good: { launcher: "claude", machine: "example-machine", at: "2026-11-29T00:00:00Z", spec: { runtime: "claude", channel: "native:claude", model: "opus", effort: "high" } } };
+        return { last_good: { machine: "example-machine", at: "2026-11-29T00:00:00Z", spec: { runtime: "claude", channel: "native:claude", model: "opus", effort: "high" } } };
       }
       return { ok: true };
     });
@@ -676,8 +676,8 @@ describe("AssistantModelPanel default fallback compatibility", () => {
         { launcher: "claude", spec: { runtime: "claude", channel: "native:claude" } },
         { launcher: "codex", spec: { runtime: "codex", channel: "native:codex" } },
       ],
-      combinations: [
-        { spec: { runtime: "claude", channel: "native:claude", model: "opus", effort: "high" }, level: "allowed", tier: "native", launcher: "claude", recommended: true },
+      verdicts: [
+        { spec: { runtime: "claude", channel: "native:claude", model: "opus", effort: "high" }, level: "allowed", tier: "native", recommended: true },
       ],
     };
 

@@ -29,7 +29,7 @@ const { AssistantModelPanel } = await import("../chat/AssistantModelPanel");
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-const allowed = (spec: CombinationVerdict["spec"], launcher: string): CombinationVerdict => ({ spec, level: "allowed", tier: "native", recommended: true, launcher });
+const allowed = (spec: CombinationVerdict["spec"]): CombinationVerdict => ({ spec, level: "allowed", tier: "native", recommended: true });
 
 const catalog: ExecutionCatalog = {
   runtimes: [
@@ -47,11 +47,11 @@ const catalog: ExecutionCatalog = {
     { launcher: "gw-claude", spec: { runtime: "claude", channel: "gw" } },
     { launcher: "gw-codex", spec: { runtime: "codex", channel: "gw" } },
   ],
-  combinations: [
-    allowed({ runtime: "claude", channel: "native:claude", model: "opus", effort: "high" }, "claude"),
-    allowed({ runtime: "claude", channel: "native:claude", model: "opus", effort: "low" }, "claude"),
-    allowed({ runtime: "codex", channel: "gw", model: "m1", effort: "high" }, "gw-codex"),
-    { spec: { runtime: "claude", channel: "gw", model: "m1", effort: "high" }, level: "notice", tier: "bridged_experimental", recommended: false, launcher: "gw-claude" },
+  verdicts: [
+    allowed({ runtime: "claude", channel: "native:claude", model: "opus", effort: "high" }),
+    allowed({ runtime: "claude", channel: "native:claude", model: "opus", effort: "low" }),
+    allowed({ runtime: "codex", channel: "gw", model: "m1", effort: "high" }),
+    { spec: { runtime: "claude", channel: "gw", model: "m1", effort: "high" }, level: "notice", tier: "bridged_experimental", recommended: false },
   ],
 };
 
@@ -213,7 +213,7 @@ describe("a Persona chat's model panel", () => {
       const spec = body.spec as CombinationVerdict["spec"];
       return spec.runtime === "agy"
         ? { spec, level: "blocked", recommended: false, reasons: [{ code: "not_assistant_capable", dimension: "runtime", text: "Antigravity cannot run assistant chats." }], alternatives: [{ runtime: "claude", channel: "native:claude", model: "opus", effort: "high" }] }
-        : { spec, level: "allowed", recommended: true, launcher: "claude" };
+        : { spec, level: "allowed", recommended: true };
     };
     const agyCatalog: ExecutionCatalog = {
       ...catalog,
@@ -261,7 +261,7 @@ describe("a Persona chat's model panel", () => {
   });
 
   it("brings back the last working setup of a kept chat in one click", async () => {
-    lastGood = { spec: { runtime: "claude", channel: "native:claude", model: "opus", effort: "low" }, launcher: "claude", machine: "mac", at: "2026-11-27T00:00:00Z" };
+    lastGood = { spec: { runtime: "claude", channel: "native:claude", model: "opus", effort: "low" }, machine: "mac", at: "2026-11-27T00:00:00Z" };
     restore = () => json({ ok: true, model_pick: { launcher: "claude", model: "opus", effort: "low" }, last_good: lastGood });
     const onNotice = vi.fn();
     const { onClose } = await openPanel({ kept: session, onNotice });
@@ -273,7 +273,7 @@ describe("a Persona chat's model panel", () => {
   });
 
   it("hides last-good banner when no restore point differs from current setup", async () => {
-    lastGood = { spec: { runtime: "claude", channel: "native:claude", model: "opus", effort: "high" }, launcher: "claude", machine: "mac", at: "2026-11-27T00:00:00Z" };
+    lastGood = { spec: { runtime: "claude", channel: "native:claude", model: "opus", effort: "high" }, machine: "mac", at: "2026-11-27T00:00:00Z" };
     await openPanel({ kept: session });
     expect(testId("panel-last-good")).toBeNull();
   });
@@ -317,7 +317,7 @@ describe("a combination's three levels", () => {
   });
 
   it("picks another route through the engine and channel fields", async () => {
-    validate = (body) => ({ spec: body.spec as CombinationVerdict["spec"], level: "allowed", recommended: true, launcher: "gw-claude" });
+    validate = (body) => ({ spec: body.spec as CombinationVerdict["spec"], level: "allowed", recommended: true });
     const onPick = vi.fn();
     await act(async () => root.render(<ExecutionCheck machine="mac" launcher="claude" model="m1" effort="high" catalog={catalog} onPick={onPick} />));
     await settle();
@@ -328,6 +328,18 @@ describe("a combination's three levels", () => {
     await settle();
     await click(testId("execution-route-use"));
     expect(onPick).toHaveBeenCalledWith({ launcher: "gw-claude", runtime: "claude", channel: "gw", model: "m1", effort: "high" });
+  });
+
+  it("never falls back to the form's launcher for a route no alias runs", async () => {
+    validate = (body) => ({ spec: body.spec as CombinationVerdict["spec"], level: "allowed", recommended: true });
+    const onPick = vi.fn();
+    await act(async () => root.render(<ExecutionCheck machine="mac" launcher="claude" model="m9" catalog={catalog} onPick={onPick} />));
+    await settle();
+    await click(testId("execution-route-toggle"));
+    await choose("route-channel", "solo");
+    await settle();
+    await click(testId("execution-route-use"));
+    expect(onPick).not.toHaveBeenCalled();
   });
 
   it("checks nothing for a launcher the hub doesn't know as an alias", async () => {

@@ -204,8 +204,9 @@ func TestAPIPurposeRunsOnALauncher(t *testing.T) {
 		}
 	}
 
-	// No main chat computer (the only one is a work computer): still offered, and the status names the setting.
-	f.hello.Assistant.WorkMachines = []string{"server"}
+	// No main chat computer configured: still offered, and the status names the setting.
+	f.hello.Assistant.MachineID = ""
+	f.hello.Assistant.Machines = nil
 	s.settingsChanged(context.Background())
 	if p := purposeOf(t, s, "kb"); !slices.Contains(p.ProviderIDs, "launcher.claude") || p.Status != i18n.T(lang, "assistant-models.err_run_no_machine") {
 		t.Fatalf("no machine: %v %q", p.ProviderIDs, p.Status)

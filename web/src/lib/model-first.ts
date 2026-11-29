@@ -18,6 +18,8 @@ import {
 } from "./model-panel";
 import { isCurrentModel } from "./model-switch";
 
+export type ModelFirstRecommendation = RecommendedPick & { launcher?: string };
+
 export interface ModelFirstInput {
   providers: PanelProvider[];
   state: PanelState;
@@ -26,7 +28,7 @@ export interface ModelFirstInput {
   recent: PanelConfig[];
   overrides: PanelOverrides;
   openFamilies: ReadonlySet<string>;
-  recommended?: readonly RecommendedPick[];
+  recommended?: readonly ModelFirstRecommendation[];
 }
 
 export interface ModelFirstResult {
@@ -50,7 +52,7 @@ function canonicalModelKey(row: Pick<PanelRow, "model">): string {
   return raw.toLowerCase();
 }
 
-function matchesRecommended(pick: RecommendedPick, row: PanelRow): boolean {
+function matchesRecommended(pick: ModelFirstRecommendation, row: PanelRow): boolean {
   if (pick.verdict.level === "blocked" || !pick.verdict.recommended || pick.verdict.tier === "bridged_experimental") {
     return false;
   }
