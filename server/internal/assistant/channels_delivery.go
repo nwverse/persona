@@ -215,6 +215,10 @@ func (s *Service) applyChannelRouteCommand(ctx context.Context, r *threadBinding
 func (s *Service) finishChannelAdmission(ctx context.Context, binding threadBindingRef, d *channelDelivery) error {
 	c := &s.chans
 	c.mu.Lock()
+	if !c.loaded || !c.stLoaded {
+		c.mu.Unlock()
+		return errChannelsUnread
+	}
 	next := d.row
 	next.Generation = binding.generation
 	next.State, next.Notice, next.Checkpoint = d.result.state, d.result.notice, nil
