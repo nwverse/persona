@@ -3053,8 +3053,9 @@ Full glossary: `docs/protocol/i18n.md`. Languages: en, zh-Hans, ja. Apple string
 
 ### 5.6 Objects, titles and state words
 
-- An unavailable agent service needs a plain notice on Agents that names the computer and offers Restart if the app can
-  do it. If the computer's agent app must be opened there, the notice gives that step. Details from a failed restart
+- An unavailable agent service needs a plain notice on Agents that names the computer, identifies the tool after its
+  role in parentheses, and offers Restart if the app can do it. If the computer's agent app must be opened there, the
+  notice names the app in that step. The chat app sessions switches name BotMux in parentheses. Details from a failed restart
   are available through Copy Details. Desktop's connection card keeps command names, ports and certificate diagnostics
   under Technical Details. In Agents settings, the bot owner and named session controls open from plain, collapsed
   labels (#18015).

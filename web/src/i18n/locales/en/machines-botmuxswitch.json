@@ -1,6 +1,6 @@
 {
-  "label": "Also show chat app sessions",
-  "footer": "Includes sessions started from chat apps on this computer. Turning this off stops showing and running those sessions here.",
+  "label": "Also show chat app sessions (BotMux)",
+  "footer": "Includes chat app sessions started through BotMux on this computer. Turning this off stops showing and running those sessions here.",
   "save_failed": "Couldn't save: {error}",
   "on": "on",
   "off": "off"

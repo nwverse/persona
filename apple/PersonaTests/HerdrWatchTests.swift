@@ -140,16 +140,16 @@ import Testing
     }
 
     @Test func knownFailuresInWords() {
-        #expect(HerdrFailure.says("herdr server stopped right after starting: exit status 1") == String(localized: "The service closed right after starting."))
-        #expect(HerdrFailure.says("herdr is not installed") == String(localized: "The agent service is missing on this computer."))
-        #expect(HerdrFailure.says("herdr did not answer on /tmp/demo.sock within 20s") == String(localized: "The agent service didn't respond after starting."))
+        #expect(HerdrFailure.says("herdr server stopped right after starting: exit status 1") == String(localized: "The agent service (herdr) closed right after starting."))
+        #expect(HerdrFailure.says("herdr is not installed") == String(localized: "The agent service (herdr) is missing on this computer."))
+        #expect(HerdrFailure.says("herdr did not answer on /tmp/demo.sock within 20s") == String(localized: "The agent service (herdr) didn't respond after starting."))
         #expect(HerdrFailure.says("unknown method herdr.server.start") == String(localized: "Update Persona on this computer and try again."))
-        #expect(HerdrFailure.says("unknown herdr error") == String(localized: "Couldn't restart the agent service. Try again."))
+        #expect(HerdrFailure.says("unknown herdr error") == String(localized: "Couldn't restart the agent service (herdr). Try again."))
     }
 
     @Test func theRequestIDIsInTheDetailNotTheRow() {
         let f = HerdrFailure(APIError(status: 502, message: "herdr server stopped right after starting: exit status 1", requestID: "r-1"))
-        #expect(f.text == String(localized: "The service closed right after starting."))
+        #expect(f.text == String(localized: "The agent service (herdr) closed right after starting."))
         #expect(!f.text.contains("r-1"))
         #expect(f.detail.contains("exit status 1") && f.detail.contains("请求 r-1"))
     }

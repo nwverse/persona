@@ -150,8 +150,7 @@ internal class HerdrStarter(
 internal fun HerdrNotice(machineName: String, starting: Boolean, onStart: () -> Unit, failure: HerdrFailure? = null) {
     Column {
         JNotice(
-            text = stringResource(if (starting) R.string.agents_herdr_starting else R.string.agents_herdr_stopped),
-            title = machineName,
+            text = stringResource(if (starting) R.string.agents_herdr_starting else R.string.agents_herdr_stopped, machineName),
             status = Status.Unknown,
             actionLabel = if (starting) null else stringResource(R.string.agents_herdr_start),
             onAction = if (starting) null else onStart,
@@ -179,5 +178,5 @@ internal fun HerdrNotice(machineName: String, starting: Boolean, onStart: () -> 
  */
 @Composable
 internal fun OrcaNotice(machineName: String) {
-    JNotice(text = stringResource(R.string.agents_orca_stopped), title = machineName, status = Status.Unknown)
+    JNotice(text = stringResource(R.string.agents_orca_stopped, machineName), status = Status.Unknown)
 }

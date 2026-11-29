@@ -84,9 +84,8 @@ it("shows the Orca row while the node says Orca is installed and stopped, and dr
   await act(async () => applyMachine(orca("stopped")));
   await act(async () => root.render(<Notices watch={watch} />));
   const row = host.querySelector('[data-testid="orca-notice"]');
-  expect(row?.textContent).toContain("Laptop");
-  expect(row?.textContent).toContain("Open the agent app on that computer to reconnect.");
-  expect(row?.textContent).not.toContain("Orca");
+  expect(row?.textContent).toContain("The agent app (Orca) on Laptop has stopped.");
+  expect(row?.textContent).toContain("Open Orca on that computer to reconnect.");
   expect(row?.querySelector("button")).toBeNull(); // Orca is opened on the computer, not from here
   expect(read).not.toHaveBeenCalled(); // no herdr in the set: herdr is not asked
 
@@ -103,7 +102,7 @@ it("restarts the service from its recovery row", async () => {
   const start = vi.fn(async () => ({ autostart: false, running: true, known: true }));
   await act(async () => root.render(<Notices watch={new HerdrWatch({ read, start })} />));
   const row = host.querySelector('[data-testid="herdr-notice"]');
-  expect(row?.textContent).toContain("The agent service on Laptop has stopped.");
+  expect(row?.textContent).toContain("The agent service (herdr) on Laptop has stopped.");
   const action = row?.querySelector("button");
   expect(action?.textContent).toBe("Restart");
   await act(async () => action?.click());

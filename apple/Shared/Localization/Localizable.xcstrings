@@ -1,25 +1,25 @@
 {
   "sourceLanguage": "en",
   "strings": {
-    "Also Show Chat App Sessions": {
+    "Also show chat app sessions (BotMux)": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Also Show Chat App Sessions"
+            "value": "Also show chat app sessions (BotMux)"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "同时显示聊天应用会话"
+            "value": "同时显示聊天应用会话（BotMux）"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "チャットアプリのセッションも表示"
+            "value": "チャットアプリセッション（BotMux）も表示"
           }
         }
       }
@@ -116,25 +116,25 @@
         }
       }
     },
-    "Couldn't restart the agent service. Try again.": {
+    "Couldn't restart the agent service (herdr). Try again.": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Couldn't restart the agent service. Try again."
+            "value": "Couldn't restart the agent service (herdr). Try again."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "无法重启 Agent 服务。请重试。"
+            "value": "无法重启 Agent 服务（herdr）。请重试。"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "エージェントサービスを再起動できませんでした。もう一度お試しください。"
+            "value": "エージェントサービス（herdr）を再起動できませんでした。もう一度お試しください。"
           }
         }
       }
@@ -300,25 +300,25 @@
         }
       }
     },
-    "Includes sessions started from chat apps on this computer. Turning this off stops showing and running those sessions here.": {
+    "Includes chat app sessions started through BotMux on this computer. Turning this off stops showing and running those sessions here.": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Includes sessions started from chat apps on this computer. Turning this off stops showing and running those sessions here."
+            "value": "Includes chat app sessions started through BotMux on this computer. Turning this off stops showing and running those sessions here."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "显示在这台电脑上由聊天应用启动的会话。关闭后，这些会话将不再显示或运行。"
+            "value": "显示在这台电脑上通过 BotMux 从聊天应用启动的会话。关闭后，这些会话将不再显示或运行。"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "このコンピューターでチャットアプリから開始したセッションも表示します。オフにすると、ここでの表示と実行が停止します。"
+            "value": "このコンピューターでBotMux経由で開始したチャットアプリのセッションを表示します。オフにすると、ここでの表示と実行が停止します。"
           }
         }
       }
@@ -369,25 +369,25 @@
         }
       }
     },
-    "Open the agent app on that computer to reconnect.": {
+    "Open Orca on that computer to reconnect.": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Open the agent app on that computer to reconnect."
+            "value": "Open Orca on that computer to reconnect."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "在那台电脑上打开 Agent 应用即可重新连接。"
+            "value": "在那台电脑上打开 Orca 即可重新连接。"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "そのコンピューターでエージェントアプリを開くと再接続できます。"
+            "value": "そのコンピューターでOrcaを開くと再接続できます。"
           }
         }
       }
@@ -484,25 +484,25 @@
         }
       }
     },
-    "Restarting the agent service on %@…": {
+    "Restarting the agent service (herdr) on %@…": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Restarting the agent service on %@…"
+            "value": "Restarting the agent service (herdr) on %@…"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "正在重启 %@ 上的 Agent 服务…"
+            "value": "正在重启 %@ 上的 Agent 服务（herdr）…"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "%@ のエージェントサービスを再起動中…"
+            "value": "%@のエージェントサービス（herdr）を再起動中…"
           }
         }
       }
@@ -576,140 +576,140 @@
         }
       }
     },
-    "The agent app on %@ has stopped.": {
+    "The agent app (Orca) on %@ has stopped.": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "The agent app on %@ has stopped."
+            "value": "The agent app (Orca) on %@ has stopped."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "%@ 上的 Agent 应用已停止。"
+            "value": "%@ 上的 Agent 应用（Orca）已停止。"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "%@ のエージェントアプリが停止しました。"
+            "value": "%@のエージェントアプリ（Orca）が停止しました。"
           }
         }
       }
     },
-    "The agent service didn't respond after starting.": {
+    "The agent service (herdr) didn't respond after starting.": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "The agent service didn't respond after starting."
+            "value": "The agent service (herdr) didn't respond after starting."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "Agent 服务启动后没有响应。"
+            "value": "Agent 服务（herdr）启动后没有响应。"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "エージェントサービスが起動後に応答しませんでした。"
+            "value": "エージェントサービス（herdr）が起動後に応答しませんでした。"
           }
         }
       }
     },
-    "The agent service is missing on this computer.": {
+    "The agent service (herdr) is missing on this computer.": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "The agent service is missing on this computer."
+            "value": "The agent service (herdr) is missing on this computer."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "这台电脑缺少 Agent 服务。"
+            "value": "这台电脑缺少 Agent 服务（herdr）。"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "このコンピューターにエージェントサービスがありません。"
+            "value": "このコンピューターにエージェントサービス（herdr）がありません。"
           }
         }
       }
     },
-    "The agent service is taking longer than usual. Check again in a moment.": {
+    "The agent service (herdr) is taking longer than usual. Check again in a moment.": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "The agent service is taking longer than usual. Check again in a moment."
+            "value": "The agent service (herdr) is taking longer than usual. Check again in a moment."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "Agent 服务启动时间比平时长。请稍后查看。"
+            "value": "Agent 服务（herdr）启动时间比平时长。请稍后查看。"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "エージェントサービスの起動に時間がかかっています。少し待ってから確認してください。"
+            "value": "エージェントサービス（herdr）の起動に時間がかかっています。少し待ってから確認してください。"
           }
         }
       }
     },
-    "The agent service on %@ has stopped.": {
+    "The agent service (herdr) on %@ has stopped.": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "The agent service on %@ has stopped."
+            "value": "The agent service (herdr) on %@ has stopped."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "%@ 上的 Agent 服务已停止。"
+            "value": "%@ 上的 Agent 服务（herdr）已停止。"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "%@ のエージェントサービスが停止しました。"
+            "value": "%@のエージェントサービス（herdr）が停止しました。"
           }
         }
       }
     },
-    "The service closed right after starting.": {
+    "The agent service (herdr) closed right after starting.": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "The service closed right after starting."
+            "value": "The agent service (herdr) closed right after starting."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "服务刚启动就退出了。"
+            "value": "Agent 服务（herdr）刚启动就退出了。"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "サービスが起動直後に終了しました。"
+            "value": "エージェントサービス（herdr）が起動直後に終了しました。"
           }
         }
       }

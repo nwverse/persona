@@ -99,7 +99,7 @@ struct EngineSelectionView: View {
                     // Saved as soon as it is flipped, not with Save: it is not part of the engine choice (#2575).
                     Section {
                         Toggle(isOn: Binding(get: { on }, set: { next in Task { await botmux.set(next) } })) {
-                            Text("Also Show Chat App Sessions").font(Theme.Font.body).lineLimit(1)
+                            Text("Also show chat app sessions (BotMux)").font(Theme.Font.body)
                         }
                         .disabled(botmux.saving)
                         .accessibilityIdentifier("engine.botmux")
@@ -107,7 +107,7 @@ struct EngineSelectionView: View {
                             Text(error).font(Theme.Font.secondary).foregroundStyle(Theme.danger)
                         }
                     } footer: {
-                        Text("Includes sessions started from chat apps on this computer. Turning this off stops showing and running those sessions here.")
+                        Text("Includes chat app sessions started through BotMux on this computer. Turning this off stops showing and running those sessions here.")
                     }
                 }
             } else {

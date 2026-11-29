@@ -46,13 +46,13 @@ nonisolated struct HerdrFailure: Equatable, Sendable {
 
     /// Keep the computer's own error available through Copy Details.
     static func says(_ message: String) -> String {
-        if message.contains("herdr server stopped right after starting") { return String(localized: "The service closed right after starting.") }
-        if message.contains("herdr is not installed") { return String(localized: "The agent service is missing on this computer.") }
-        if message.contains("herdr did not answer on") { return String(localized: "The agent service didn't respond after starting.") }
+        if message.contains("herdr server stopped right after starting") { return String(localized: "The agent service (herdr) closed right after starting.") }
+        if message.contains("herdr is not installed") { return String(localized: "The agent service (herdr) is missing on this computer.") }
+        if message.contains("herdr did not answer on") { return String(localized: "The agent service (herdr) didn't respond after starting.") }
         if message.contains("unknown method herdr.server.start") { return String(localized: "Update Persona on this computer and try again.") }
         if message.contains("machine is offline") { return String(localized: "This computer is offline.") }
-        if APIError.isTimeoutText(message) { return String(localized: "The agent service is taking longer than usual. Check again in a moment.") }
-        return String(localized: "Couldn't restart the agent service. Try again.")
+        if APIError.isTimeoutText(message) { return String(localized: "The agent service (herdr) is taking longer than usual. Check again in a moment.") }
+        return String(localized: "Couldn't restart the agent service (herdr). Try again.")
     }
 }
 
@@ -132,7 +132,7 @@ nonisolated struct HerdrFailure: Equatable, Sendable {
                 started.insert(m.ref)
                 withAnimation(Theme.Motion.state) { _ = stopped.remove(m.ref) }
             } else {
-                failures[m.ref] = HerdrFailure(text: String(localized: "The agent service didn't respond after starting."), detail: "herdr.server.start: running false")
+                failures[m.ref] = HerdrFailure(text: String(localized: "The agent service (herdr) didn't respond after starting."), detail: "herdr.server.start: running false")
             }
         } catch {
             failures[m.ref] = HerdrFailure(error)
@@ -177,7 +177,7 @@ struct HerdrNoticeRow: View {
             // Square: the Mac's spinner asks for more height than it draws, and the row grew by a line while it starts.
             .scaledFrame(width: Theme.Size.iconS, height: Theme.Size.iconS)
             VStack(alignment: .leading, spacing: Theme.Space.xxs) {
-                Text(starting ? String(localized: "Restarting the agent service on \(machine.title)…") : String(localized: "The agent service on \(machine.title) has stopped."))
+                Text(starting ? String(localized: "Restarting the agent service (herdr) on \(machine.title)…") : String(localized: "The agent service (herdr) on \(machine.title) has stopped."))
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
                 if !starting, let failure = watch.failures[machine.ref] {
@@ -247,8 +247,8 @@ struct OrcaNoticeRow: View {
                 .foregroundStyle(Theme.caution)
                 .scaledFrame(width: Theme.Size.iconS, height: Theme.Size.iconS)
             VStack(alignment: .leading, spacing: Theme.Space.xxs) {
-                Text("The agent app on \(machine.title) has stopped.").foregroundStyle(.secondary)
-                Text("Open the agent app on that computer to reconnect.").foregroundStyle(.secondary).font(Theme.Font.caption)
+                Text("The agent app (Orca) on \(machine.title) has stopped.").foregroundStyle(.secondary)
+                Text("Open Orca on that computer to reconnect.").foregroundStyle(.secondary).font(Theme.Font.caption)
             }
         }
         .font(Theme.Font.secondary)
