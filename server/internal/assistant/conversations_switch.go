@@ -60,6 +60,9 @@ type conversationSwitchItem struct {
 	OperationID    string                `json:"operation_id,omitempty"`
 	Outcome        string                `json:"outcome"`
 	Reason         string                `json:"reason,omitempty"`
+	// Level is how it switched (classifySwitch), once it started: a live switch or a resume keeps the epoch, a
+	// handoff (and an item saved before levels) begins the next one.
+	Level proto.SwitchLevel `json:"level,omitempty"`
 
 	// Cancel marks a restore of an item whose switch has not activated: it cancels the original operation
 	// OperationID instead of starting a switch back. It is saved with its batch before the cancel runs, so a restart
@@ -276,7 +279,7 @@ func (s *Service) planConversationSwitchItem(ctx context.Context, state conversa
 	if c != nil && c.Switch != nil {
 		return refuse("another logical switch is still running")
 	}
-	if require != nil && !sameConversationExecution(item.Before, *require) {
+	if require != nil && !s.sameExecutionNow(ctx, item.Before, *require) {
 		return refuse("the conversation changed independently; its newer settings were left untouched")
 	}
 	if s.conversationSwitchBusy(machine, id, row) {
@@ -380,7 +383,7 @@ func (s *Service) planConversationSwitchCancel(ctx context.Context, st logicalSw
 	if err != nil {
 		return refuse(err.Error())
 	}
-	if !sameConversationExecution(conversationExecutionNow(old.Machine, row, c), old.Before) {
+	if !s.sameExecutionNow(ctx, conversationExecutionNow(old.Machine, row, c), old.Before) {
 		return refuse("the conversation changed independently; its newer settings were left untouched")
 	}
 	item.Outcome, item.Cancel = conversationSwitchReady, true
@@ -581,7 +584,7 @@ func (s *Service) runConversationSwitchItem(ctx context.Context, st logicalSwitc
 		epoch = c.Epoch
 	}
 	current := conversationExecutionNow(item.Machine, row, c)
-	if epoch != item.ExpectedEpoch || !sameConversationExecution(current, item.Before) || (automaticRestore && !limitFallbackOwnsEpoch(state, batch.RestoreOf, epoch)) {
+	if epoch != item.ExpectedEpoch || !s.sameExecutionNow(ctx, current, item.Before) || (automaticRestore && !limitFallbackOwnsEpoch(state, batch.RestoreOf, epoch)) {
 		item.Outcome, item.Reason = conversationSwitchRefused, "the conversation changed independently; its newer settings were left untouched"
 		return true
 	}
@@ -589,6 +592,12 @@ func (s *Service) runConversationSwitchItem(ctx context.Context, st logicalSwitc
 	if batch.RestoreOf != "" && permission == "" {
 		permission = "default"
 	}
+	target := item.Target
+	target.PermissionMode = permission
+	if level := s.execDecl(ctx).classifySwitch(current, target); level != switchHandoff {
+		return s.runConversationSwitchInPlace(ctx, item, level)
+	}
+	item.Level = switchHandoff
 	_, err = s.beginLogicalSwitch(ctx, item.Machine, item.ConversationID, logicalSwitchRequest{
 		OperationID: item.OperationID, ExpectedEpoch: item.ExpectedEpoch, MachineID: item.Target.Machine,
 		Runtime: item.Target.Runtime, Channel: item.Target.Channel, Launcher: item.Target.Launcher, Model: item.Target.Model, Effort: item.Target.Effort, PermissionMode: permission,
@@ -614,6 +623,37 @@ func (s *Service) runConversationSwitchItem(ctx context.Context, st logicalSwitc
 	s.logicalChanged()
 	s.historyWake()
 	return true
+}
+
+// runConversationSwitchInPlace switches item without a new segment (classifySwitch: live or resume): its target goes
+// on the conversation as its pick does, so the next turn runs on it in the same session and epoch, and the computer
+// switches the running process or restarts it on the same session. No summary is made, so it is switched at once.
+func (s *Service) runConversationSwitchInPlace(ctx context.Context, item *conversationSwitchItem, level proto.SwitchLevel) bool {
+	_, err := s.pickModel(ctx, item.ConversationID, item.Machine, proto.ModelPick{
+		Runtime: item.Target.Runtime, Channel: item.Target.Channel, Launcher: item.Target.Launcher,
+		Model: item.Target.Model, Effort: item.Target.Effort,
+	}, s.lang(ctx))
+	if conversationSwitchBusyError(err) {
+		item.Outcome = conversationSwitchQueued
+		return false
+	}
+	if err != nil {
+		item.Outcome, item.Reason = conversationSwitchRefused, err.Error()
+		return true
+	}
+	item.Outcome, item.Reason, item.Level = conversationSwitchSwitched, "", level
+	s.logicalChanged()
+	s.historyWake()
+	return true
+}
+
+// epochAfter is the conversation's epoch once item switched: a handoff begins a new segment, a live switch or a
+// resume keeps the one it ran on.
+func (item conversationSwitchItem) epochAfter() int64 {
+	if item.Level == switchLive || item.Level == switchResume {
+		return item.ExpectedEpoch
+	}
+	return item.ExpectedEpoch + 1
 }
 
 func (s *Service) runConversationSwitchesLocked(ctx context.Context, state *conversationSwitchState) bool {

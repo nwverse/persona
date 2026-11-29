@@ -1335,6 +1335,7 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 			// even if Models › Agents happens to configure the same launcher.
 			delete(params, "model")
 			delete(params, "model_fingerprint")
+			delete(params, "proc_fingerprint")
 		}
 		if p.Effort == "" {
 			delete(params, "effort")

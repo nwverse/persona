@@ -290,6 +290,10 @@ type ManagedLauncher struct {
 	Withheld bool `json:"withheld,omitempty"`
 	// Rev changes whenever the provider is saved: a node drops what it pulled of an older one.
 	Rev string `json:"rev,omitempty"`
+	// ProcRev (launchers.catalog only) changes when what a running process was started with does: everything Rev
+	// follows but the model list (docs/assistant/execution-spec.md, "Switch levels"). A node keys its processes by it,
+	// so a change of the models alone restarts none; "" (an older hub) keys them by the whole entry, as before.
+	ProcRev string `json:"proc_rev,omitempty"`
 	// Channel is the managed channel this launcher is a read-only alias of (docs/assistant/execution-spec.md): its key,
 	// Base URL, headers, proxy and scope are the channel's, shared by every runtime the channel runs. "" is a launcher
 	// of its own, as before channels.

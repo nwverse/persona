@@ -3,6 +3,8 @@ package assistant
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"slices"
@@ -74,6 +76,15 @@ func (l storedLauncher) ownService() string {
 
 // rev is what changes when the provider is saved (a key for one computer too: that saves it).
 func (l storedLauncher) rev() string { return strconv.FormatInt(l.Updated.UnixNano(), 36) }
+
+// procRev is proto.ManagedLauncher.ProcRev: l as stored (its sealed secrets, keySealed the key machine uses) without
+// its model list and save times, so a change of the models alone leaves it.
+func (l storedLauncher) procRev(keySealed string) string {
+	l.Models, l.Rev, l.ProcRev, l.Created, l.Updated, l.KeySealed = nil, "", "", time.Time{}, time.Time{}, keySealed
+	raw, _ := json.Marshal(l)
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:12])
+}
 
 // readMachineKeys is every provider's keys for single computers; a failed read fails the operation.
 func (s *Service) readMachineKeys(ctx context.Context) ([]machineKey, error) {
@@ -371,7 +382,7 @@ func (s *Service) nodeLaunchersFor(ctx context.Context, stored []storedLauncher,
 			continue
 		}
 		pub := l.ManagedLauncher
-		pub.BaseURL, pub.Rev = pub.LaunchBaseURL(), l.rev()
+		pub.BaseURL, pub.Rev, pub.ProcRev = pub.LaunchBaseURL(), l.rev(), l.procRev(s.keySealedFor(l, keys, machine))
 		catalog = append(catalog, pub.Public())
 		if l.SkipsOwnService() {
 			if st, ok := s.ownServiceCached(machine, l.AgentType()); ok && st.Known && st.Own {

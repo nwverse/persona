@@ -614,6 +614,9 @@ type CombinationVerdict struct {
 	Reasons []CombinationReason `json:"reasons,omitempty"`
 	// Alternatives are combinations that would run instead, best first (a blocked verdict's suggestions).
 	Alternatives []ExecutionSpec `json:"alternatives,omitempty"`
+	// SwitchLevel is, when the request named the execution it switches from (ExecutionValidateRequest.From), what
+	// switching to this one takes.
+	SwitchLevel SwitchLevel `json:"switch_level,omitempty"`
 }
 
 // ExecutionCatalog is GET /api/v1/execution/catalog: the three declarations the matrix is computed from, so a client
@@ -648,6 +651,8 @@ type ExecutionValidateRequest struct {
 	Spec ExecutionSpec `json:"spec"`
 	// Machine is the computer to judge it on; empty: on none (no readiness checks).
 	Machine string `json:"machine,omitempty"`
+	// From is the execution a conversation runs now; given, the verdict says what switching from it takes.
+	From *ExecutionSpec `json:"from,omitempty"`
 }
 
 // LastGoodSpec is a conversation's last known good execution: the four dimensions its last turn that ended without an
@@ -673,3 +678,17 @@ type ExecTurn struct {
 	// WireEffort is the effort the runtime gets; empty when the effort is in WireModel or the model's default.
 	WireEffort string `json:"wire_effort,omitempty"`
 }
+
+// SwitchLevel is what switching a conversation from one execution to another takes (docs/assistant/execution-spec.md
+// "Switch levels"): the hub decides it, clients only show it.
+type SwitchLevel string
+
+// SwitchLive: the running process takes the new model or effort; nothing restarts, nothing is summarized.
+const SwitchLive SwitchLevel = "live"
+
+// SwitchResume: the process restarts on the same session (another channel of the same runtime, or a change the runtime
+// does not switch live); nothing is summarized and no segment is made.
+const SwitchResume SwitchLevel = "resume"
+
+// SwitchHandoff: another computer or runtime: a summary goes to a new segment.
+const SwitchHandoff SwitchLevel = "handoff"
