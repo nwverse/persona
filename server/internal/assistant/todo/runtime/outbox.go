@@ -14,12 +14,13 @@ import (
 // Purpose distinguishes deliveries that can share a fact round.
 type Purpose struct{ name string }
 
-func BlockerWake() Purpose  { return Purpose{"blockers_unblocked"} }
-func UpstreamWake() Purpose { return Purpose{"todo_ready"} }
-func ParentWake() Purpose   { return Purpose{"parent_closeout"} }
-func PRMergeWake() Purpose  { return Purpose{"pr_merged"} }
-func PREvent() Purpose      { return Purpose{"pr_event"} }
-func PRStatusWake() Purpose { return Purpose{"pr_status_wake"} }
+func BlockerWake() Purpose     { return Purpose{"blockers_unblocked"} }
+func UpstreamWake() Purpose    { return Purpose{"todo_ready"} }
+func ParentWake() Purpose      { return Purpose{"parent_closeout"} }
+func PRMergeWake() Purpose     { return Purpose{"pr_merged"} }
+func PREvent() Purpose         { return Purpose{"pr_event"} }
+func PRStatusWake() Purpose    { return Purpose{"pr_status_wake"} }
+func RestartRecovery() Purpose { return Purpose{"restart_recovery"} }
 
 type Key struct {
 	todoID  string
