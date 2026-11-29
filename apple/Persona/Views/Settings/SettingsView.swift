@@ -244,7 +244,10 @@ struct SettingsView: View {
         else if d.bool(forKey: "openAdvancedSettings") { p.append(SettingsPage.advanced) } // Settings › Advanced (#13395)
         else if d.bool(forKey: "openStorage") { p.append(SettingsPage.storage) }
         else if d.bool(forKey: "openNotificationSettings") { p.append(SettingsPage.notifications) }
-        else if d.string(forKey: "openAssistantPage") != nil { p.append(SettingsPage.assistant) }
+        else if let page = d.string(forKey: "openAssistantPage") {
+            p.append(SettingsPage.assistant)
+            if let sub = AssistantProfileRoute(debugPage: page) { p.append(sub) }
+        }
         else if d.bool(forKey: "openDevices") { p.append(SettingsPage.devices) }
         else if d.bool(forKey: "openHubs") || d.bool(forKey: "openSSHTunnel") || d.bool(forKey: "openLocalProxy") || d.bool(forKey: "openCloudflareAccess")
                     || d.bool(forKey: "openHubAddresses") {
@@ -461,6 +464,7 @@ private struct SettingsDestinations: ViewModifier {
     func body(content: Content) -> some View {
         content
             .navigationDestination(for: SettingsPage.self) { destination($0).splitDetailPage() }
+            .navigationDestination(for: AssistantProfileRoute.self) { $0.destination.splitDetailPage() }
             .navigationDestination(for: MachineListRoute.self) { _ in MachinesView(settingsScope: true).splitDetailPage() }
             .navigationDestination(for: ModelLaunchersRoute.self) { r in ModelLaunchersView(route: r).splitDetailPage() }
             .navigationDestination(for: ModelPurposeRoute.self) { r in ModelPurposeEditorView(purposeID: r.id).splitDetailPage() }
