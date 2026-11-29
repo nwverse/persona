@@ -92,7 +92,7 @@ describe("HerdrWatch", () => {
     await w.refresh([m("mac")]);
     await w.start("mac");
     const failure = w.snapshot().failures.get("mac")!;
-    expect(failure.text).toBe("herdr 启动后立即退出（退出码 1）");
+    expect(failure.text).toBe("服务刚启动就退出了。");
     expect(failure.text).not.toContain("req-42");
     expect(failure.detail).toContain("exit status 1");
     expect(failure.detail).toContain("req-42");
