@@ -72,7 +72,7 @@ func TestMemoryCardRoundTrip(t *testing.T) {
 	}
 	oldNote, newNote := readMemoryCardNote(rawBodyEdit), readMemoryCardNote(read(path))
 	if !strings.Contains(newNote.header, "# Keep this comment") || newNote.body != oldNote.body {
-		t.Fatal("editing metadata lost a comment or changed the note's text")
+		t.Fatalf("editing metadata changed the comment or body: header %q, body %q", newNote.header, newNote.body)
 	}
 	decode := func(note memoryCardNote) map[string]any {
 		t.Helper()

@@ -29,6 +29,7 @@ var memoryCardUnescapes = strings.NewReplacer("\\\\", "\\", "\\[", "[", "\\]", "
 type memoryCardNote struct {
 	open, header, close, body string
 	root                      *yaml.Node
+	document                  *yaml.Node
 	editable                  bool
 	commentsOnly              bool
 }
@@ -55,6 +56,7 @@ func readMemoryCardNote(raw string) memoryCardNote {
 			n.root, n.editable = nil, false
 		} else if len(doc.Content) == 1 {
 			n.root = doc.Content[0]
+			n.document = &doc
 			n.editable = memoryFieldsEditable(n.root)
 		} else {
 			n.commentsOnly = true
@@ -225,7 +227,12 @@ func (n *memoryCardNote) apply(edit assistantwire.MemoryEdit, card assistantwire
 			}
 			setMemoryString(n.categoryParent(), "type", *edit.Category)
 		}
-		header, err := yaml.Marshal(n.root)
+		// YAML keeps comments before and after the mapping on the document itself.
+		node := n.root
+		if n.document != nil {
+			node = n.document
+		}
+		header, err := yaml.Marshal(node)
 		if err != nil {
 			return memoryCardRefusal(assistantwire.MemoryMetadataUnavailable)
 		}
