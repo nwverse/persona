@@ -21,6 +21,21 @@ type TodoRecoveryState struct {
 	UpdatedAt           time.Time
 }
 
+const todoRecoveryColumns = `todo_id, machine_id, session_id, last_active_boot_epoch,
+	recovery_attempts, last_recovered_at, updated_at`
+
+// An older manager can move its single checkpoint to a session with a separate row.
+// Prefer its checkpoint for that session, and read the other sessions independently.
+const todoRecoveryCheckpoints = `(
+	SELECT ` + todoRecoveryColumns + ` FROM todo_recovery_state
+	UNION ALL
+	SELECT ` + todoRecoveryColumns + ` FROM todo_recovery_session_state s
+	WHERE NOT EXISTS (
+		SELECT 1 FROM todo_recovery_state l
+		WHERE (l.todo_id, l.machine_id, l.session_id) = (s.todo_id, s.machine_id, s.session_id)
+	)
+) AS checkpoints`
+
 // RecordTodoActiveCheckpoint upserts the active supervised run checkpoint for a linked session.
 // Existing recovery_attempts and last_recovered_at are preserved when updating an existing row.
 func (d *DB) RecordTodoActiveCheckpoint(ctx context.Context, row TodoRecoveryState) error {
@@ -65,9 +80,8 @@ func (d *DB) GetTodoRecoveryState(ctx context.Context, todoID string) (TodoRecov
 		return TodoRecoveryState{}, false, nil
 	}
 	var row TodoRecoveryState
-	err := d.pool.QueryRow(ctx, `SELECT todo_id, machine_id, session_id, last_active_boot_epoch,
-			recovery_attempts, last_recovered_at, updated_at
-		FROM todo_recovery_checkpoints WHERE todo_id = $1
+	err := d.pool.QueryRow(ctx, `SELECT `+todoRecoveryColumns+`
+		FROM `+todoRecoveryCheckpoints+` WHERE todo_id = $1
 		ORDER BY updated_at DESC, machine_id DESC, session_id DESC LIMIT 1`, todoID).Scan(
 		&row.TodoID, &row.MachineID, &row.SessionID, &row.LastActiveBootEpoch,
 		&row.RecoveryAttempts, &row.LastRecoveredAt, &row.UpdatedAt)
@@ -82,9 +96,7 @@ func (d *DB) GetTodoRecoveryState(ctx context.Context, todoID string) (TodoRecov
 
 // ListTodoRecoveryStates returns all persisted restart recovery checkpoints ordered deterministically.
 func (d *DB) ListTodoRecoveryStates(ctx context.Context) ([]TodoRecoveryState, error) {
-	rows, err := d.pool.Query(ctx, `SELECT todo_id, machine_id, session_id, last_active_boot_epoch,
-			recovery_attempts, last_recovered_at, updated_at
-		FROM todo_recovery_checkpoints
+	rows, err := d.pool.Query(ctx, `SELECT `+todoRecoveryColumns+` FROM `+todoRecoveryCheckpoints+`
 		ORDER BY updated_at, todo_id, machine_id, session_id`)
 	if err != nil {
 		return nil, err
