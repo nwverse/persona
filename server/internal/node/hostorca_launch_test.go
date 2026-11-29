@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -882,8 +883,11 @@ func TestOrcaRetryLeavesATabWhoseAgentCameUp(t *testing.T) {
 
 // A start never adds a repository in the temporary folder or the home folder to Orca, whichever of a link or its target
 // spells the folder: callers pass paths with links resolved, and on macOS $TMPDIR (/var/folders/…) is a link's
-// spelling of /private/var/folders/… (#18539).
-func TestOrcaCanAutoRegisterSeesThroughLinks(t *testing.T) {
+// spelling of /private/var/folders/… (#18539). A sibling whose name only starts like the temporary folder's may be.
+func TestOrcaRegisterableSeesThroughLinks(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix folders and links")
+	}
 	base := t.TempDir()
 	tempReal := mkdir(t, filepath.Join(base, "temp"))
 	homeReal := mkdir(t, filepath.Join(base, "home"))
@@ -893,8 +897,6 @@ func TestOrcaCanAutoRegisterSeesThroughLinks(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	t.Setenv("TMPDIR", tempLink)
-	t.Setenv("HOME", homeLink)
 	for _, p := range []string{
 		filepath.Join(realPath(tempReal), "repo"), // what orcaLaunchPath hands over
 		filepath.Join(tempLink, "repo"),
@@ -902,11 +904,16 @@ func TestOrcaCanAutoRegisterSeesThroughLinks(t *testing.T) {
 		homeLink,
 		"/",
 	} {
-		if orcaCanAutoRegister(p) {
+		if orcaRegisterable(p, homeLink, tempLink) {
 			t.Errorf("%s may be added to Orca", p)
 		}
 	}
-	if p := filepath.Join(string(filepath.Separator), "srv", "example", "repo"); !orcaCanAutoRegister(p) {
-		t.Errorf("an ordinary folder %s may not be added to Orca", p)
+	for _, p := range []string{
+		mkdir(t, filepath.Join(base, "temp-project")),
+		mkdir(t, filepath.Join(homeReal, "proj")),
+	} {
+		if !orcaRegisterable(realPath(p), homeLink, tempLink) {
+			t.Errorf("%s may not be added to Orca", p)
+		}
 	}
 }
