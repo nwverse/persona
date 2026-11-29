@@ -60,7 +60,10 @@ nonisolated enum WatchPet {
         }
         let heldOnly = held.subtracting(open)
         let views = sessions.map { s in
-            (key: s.key, view: s.view ?? AgentViewFallback.view(s, row: heldOnly.contains(s.key) ? .supervised : AgentViewFallback.ownRow(s), muted: false))
+            // Supervised only where its own row would wait on the owner: an idle one with a held card stays idle.
+            let own = AgentViewFallback.ownRow(s)
+            let row: AgentViewFallback.Row = own != .noRow && heldOnly.contains(s.key) ? .supervised : own
+            return (key: s.key, view: s.view ?? AgentViewFallback.view(s, row: row, muted: false))
         }
         let waiting = open.union(views.filter { $0.view.phase == .needsYou }.map(\.key))
         if !waiting.isEmpty { return WatchPetStatus(state: .needsYou, count: waiting.count) }

@@ -288,8 +288,14 @@ import PersonaWire
             }
             #expect(native.groups.map(\.id) == groups.compactMap { $0.text("id") }, "\(fixture.name): groups")
             for (group, want) in zip(native.groups, groups) {
-                #expect(group.rows == (want["rows"]?.array?.compactMap(\.string) ?? []), "\(fixture.name): \(group.id) rows")
-                #expect(group.visibleRows == (want["visible_rows"]?.array?.compactMap(\.string) ?? []), "\(fixture.name): \(group.id) visible_rows")
+                // The same rows, in the view's rank (P5b): these shared cases still pin the six-state order inside a group
+                // (Unread before Working), which the core's fallback keeps until it moves too (P5d).
+                let wantRows = want["rows"]?.array?.compactMap(\.string) ?? []
+                #expect(Set(group.rows) == Set(wantRows), "\(fixture.name): \(group.id) rows")
+                let ranks = group.rows.compactMap { SessionKey(path: $0).flatMap { projection.sessionsByKey[$0] }.map(order.rank) }
+                #expect(ranks == ranks.sorted(), "\(fixture.name): \(group.id) rows by the view's rank")
+                #expect(Set(group.visibleRows) == Set(want["visible_rows"]?.array?.compactMap(\.string) ?? []),
+                        "\(fixture.name): \(group.id) visible_rows")
                 #expect(group.folded == want["folded"]?.bool, "\(fixture.name): \(group.id) folded")
                 if let counts = want["state_counts"]?.object {
                     #expect(group.stateCounts == counts.mapValues { $0.int ?? -1 }, "\(fixture.name): \(group.id) state_counts")

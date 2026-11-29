@@ -138,7 +138,12 @@ nonisolated enum AssistantEntries {
             switch view.phase {
             case .needsYou: return .needsYou
             case .error:
-                if case .usageLimit = view.reason { limit = true } else { interrupted = true }
+                // A usage limit says so; an invalid turn stops the task; a replacement of several that will be woken
+                // again only waits (a transient error).
+                if case .usageLimit = view.reason { limit = true }
+                else if TurnErrorReason.invalid(s) { interrupted = true }
+                else if active.count > 1, s.waitsToBeWoken { waiting = true }
+                else { interrupted = true }
             case .working:
                 if s.waitsToBeWoken { waiting = true } else { working = true }
             case .done:

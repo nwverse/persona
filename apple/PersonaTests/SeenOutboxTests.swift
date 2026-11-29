@@ -302,7 +302,9 @@ import PersonaWire
         #expect(o.unanswered(group: "", at: t0 + 60) == [key]) // the request failed: the next socket sends it
         o.answered(key, markID: markID)
         #expect(o.unanswered(group: "", at: t0 + 60).isEmpty)
-        #expect(state(o.land([machine: [session(state: "unread")]], at: t0 + 61)) == .idle) // its list is not here yet
+        // Its list is not here yet: the row stays the hub's (no optimistic state), and the mark waits for that list.
+        #expect(state(o.land([machine: [session(state: "unread")]], at: t0 + 61)) == .unread)
+        #expect(o.marks[key] != nil)
     }
 
     @Test func eachGroupSendsItsOwn() {
