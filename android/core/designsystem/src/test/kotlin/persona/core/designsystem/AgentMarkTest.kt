@@ -13,6 +13,7 @@ import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -223,5 +224,17 @@ class AgentMarkTest {
         reloaded.setAgentEngineBadge(true)
         assertEquals(AgentIconBackdrop.None, AppStyleStore(context).agentIconBackdrop.value)
         assertEquals(true, AppStyleStore(context).agentEngineBadge.value)
+    }
+
+    @Test fun engineBadgeScalesProportionallyWithMinAndMaxBounds() {
+        assertEquals(8.dp, engineBadgeSize(16.dp))
+        assertEquals(26.dp * 0.48f, engineBadgeSize(26.dp))
+        assertEquals(16.dp, engineBadgeSize(40.dp))
+
+        val hosted = session(agent = "claude", host = "orca").agentMark!!
+        rule.setContent {
+            PersonaTheme { JAgentMark(hosted, size = Tokens.Size.icon + Tokens.Space.Standard.xxs, showEngineBadge = true) }
+        }
+        rule.onAllNodesWithContentDescription("Claude Code · Orca", useUnmergedTree = true).assertCountEquals(1)
     }
 }

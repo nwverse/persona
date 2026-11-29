@@ -362,15 +362,25 @@ struct CodingAgentAvatar: View {
         (engineBadgeOverride ?? engineBadgePref) ? model.engine : nil
     }
 
-    private var badgeSide: CGFloat {
+    static func markSide(for side: CGFloat) -> CGFloat {
+        let ratio = side >= Theme.Size.avatar ? EngineBadgeTokens.largeMarkRatio : EngineBadgeTokens.markRatio
+        return side * ratio
+    }
+
+    static func badgeSide(for side: CGFloat) -> CGFloat {
         min(EngineBadgeTokens.badgeMaxSide, max(EngineBadgeTokens.badgeMinSide, side * EngineBadgeTokens.badgeRatio))
+    }
+
+    static func badgeOffset(for side: CGFloat) -> CGFloat {
+        side <= Theme.Size.iconXS ? EngineBadgeTokens.compactCornerOffset : EngineBadgeTokens.cornerOffset
     }
 
     var body: some View {
         let usesCircle = effectiveBackdrop == .circle
-        let rawMarkSide = side * EngineBadgeTokens.markRatio
+        let rawMarkSide = Self.markSide(for: side)
         let glyphSide = usesCircle ? rawMarkSide * 0.72 : rawMarkSide
         let tileSide = glyphSide * 0.92
+        let badgeOffset = Self.badgeOffset(for: side)
         ZStack {
             if usesCircle {
                 Circle()
@@ -410,8 +420,8 @@ struct CodingAgentAvatar: View {
         }
         .overlay(alignment: .bottomTrailing) {
             if let engine = effectiveEngine {
-                HostingEngineBadge(engine: engine, side: badgeSide, ringColor: ringColor)
-                    .offset(x: EngineBadgeTokens.cornerOffset, y: EngineBadgeTokens.cornerOffset)
+                HostingEngineBadge(engine: engine, side: Self.badgeSide(for: side), ringColor: ringColor)
+                    .offset(x: badgeOffset, y: badgeOffset)
             }
         }
     }
