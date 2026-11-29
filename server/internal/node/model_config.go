@@ -28,6 +28,9 @@ type modelExecution struct {
 	TaskAttachments     string `json:"-"`
 	Model               string
 	Effort              string
+	// Exec is the spec this turn runs and its wire values (proto.ExecTurn, the send's "exec"), from a hub that sends
+	// one; Model and Effort are then its wire values (withExec). Not part of the fingerprint: Model and Effort are.
+	Exec *proto.ExecTurn `json:"-"`
 	// Speed is a one-shot Agent start choice, resolved only against the actual terminal dispatch. FastMode is the
 	// Claude Code form. Neither is kept as process state or included in the execution fingerprint.
 	Speed    string `json:"-"`
@@ -235,6 +238,20 @@ func executionOption(options []modelExecution) modelExecution {
 		return options[0]
 	}
 	return modelExecution{}
+}
+
+// withExec is m on the turn exec says (nil: a hub that sends none, m as it is): the model the runtime gets is exec's
+// wire model, never the spec's canonical one, and the spec rides along for the process to keep.
+func (m modelExecution) withExec(exec *proto.ExecTurn) modelExecution {
+	if exec == nil {
+		return m
+	}
+	e := *exec
+	m.Exec = &e
+	if e.WireModel != "" {
+		m.Model = e.WireModel
+	}
+	return m
 }
 
 func (m modelExecution) withSupervision(policy *string) modelExecution {

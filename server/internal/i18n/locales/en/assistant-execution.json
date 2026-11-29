@@ -26,6 +26,7 @@
   "err_alias_taken": "Launcher name \"{launcher}\" is already used by \"{channel}\". Choose another alias.",
   "err_replace": "\"{launcher}\" can't be folded into channel \"{channel}\": it must be a launcher of its own whose runtime speaks one of the channel's protocols (or a direct API it serves), at most one per runtime, at the same address.",
   "err_no_last_good": "This conversation has no record of a run that went well yet.",
+  "err_no_alias": "{runtime} can't run on \"{channel}\" on this computer yet: it has no launcher for it.",
   "err_channel_key_is_reference": "Channel \"{channel}\": the key field takes the key itself, not a secret reference. Put the reference in the reference field, and it is read once while you save.",
   "reason_runtime_unmanaged": "\"{runtime}\" can't run as a managed launcher, so it can't use channel \"{channel}\".",
   "err_channel_runs_nothing": "No runtime speaks what channel \"{channel}\" offers ({offers}), and it has no direct API endpoint.",

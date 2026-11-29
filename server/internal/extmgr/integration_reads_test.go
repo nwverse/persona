@@ -17,9 +17,36 @@ type integrationMail struct {
 	Mail
 	accounts []mailwire.MailAccount
 	err      error
+	onRead   func()
 }
 
-func (m integrationMail) ListAccounts() ([]mailwire.MailAccount, error) { return m.accounts, m.err }
+func (m integrationMail) ListAccounts() ([]mailwire.MailAccount, error) {
+	if m.onRead != nil {
+		m.onRead()
+	}
+	return m.accounts, m.err
+}
+
+func TestIntegrationServiceRegistrationsDoNotReadMailAccounts(t *testing.T) {
+	needsMailModule(t)
+	h := newTestManager(t)
+	reads := 0
+	h.mail = integrationMail{accounts: []mailwire.MailAccount{{Status: "ok"}}, onRead: func() { reads++ }}
+	services := h.IntegrationServiceRegistrations(t.Context())
+	if reads != 0 {
+		t.Fatalf("registration lookup read mail accounts %d times", reads)
+	}
+	for _, service := range services {
+		if service.ID != "mail" {
+			continue
+		}
+		if service.Connector != "mail" || service.Read(t.Context()).Availability != integrationAvailable() || reads != 1 {
+			t.Fatalf("mail registration or probe failed, reads: %d", reads)
+		}
+		return
+	}
+	t.Fatal("mail registration is missing")
+}
 
 func TestIntegrationMailAccountErrorPreservesSources(t *testing.T) {
 	needsMailModule(t)

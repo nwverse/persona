@@ -144,6 +144,9 @@ func (s *Service) finishModel(ctx context.Context, id string, params map[string]
 	if b.PermissionMode != "" {
 		params["permission_mode"] = b.PermissionMode
 	}
+	if _, done := params["exec"]; !done && !externalProvider(b.Provider) {
+		s.withBindingTurn(ctx, params, name, b.Model, b.Effort)
+	}
 	// The profile and permission mode new conversations start in are not what a running process runs on (#4633): choosing one restarts nothing.
 	b.ConfigDir = ""
 	b.PermissionMode = ""

@@ -176,17 +176,28 @@ beside `<model>`) is the wire model's suffix and no effort of the runtime's own 
 `execDecl.resolve` first fills an empty runtime or channel with the best runnable pair of runtimes × channels
 (silent before noticed, then by edge tier, then by name); `alternatives` walk the same pairs.
 
-## Records that name a launcher
+## Execution identity
 
-A model profile's tier and its candidates, and a conversation's pick, keep `launcher` and may also keep `runtime` and
-`channel`:
+The spec is what a record runs: a conversation's pick, a model profile's tier and each of its candidates, a
+`conversations_switch` target, a logical switch request (`logicalSwitchRequest`) and a logical segment
+(`conversation_segments.runtime` / `channel`, beside `model` and `effort`) keep the four dimensions, the model
+**canonical**. A launcher is only the alias that runs a (runtime, channel) pair on a computer.
 
-- Given without a launcher, a save fills the alias that runs them (`projectTiers`, `projectPick`); a combination that
-  can't run is refused with the blocking reason.
-- Given with a launcher, the launcher wins.
-- At dispatch, a candidate that keeps a runtime and channel whose launcher no longer runs them (an alias renamed, a
-  channel rebound) runs on the alias that does now (`reprojectCandidates`).
-- A record with neither is read and written exactly as before.
+- **Coming in** (`projectSpec`): a record that names a runtime or a channel is that spec, its empty dimensions filled
+  as the hub would run it, and its launcher is the alias that runs them; given with a launcher too, the dimensions win.
+  A combination that can't run is refused with the blocking reason, and a pair no alias runs with
+  `err_no_alias`. A record that names only a launcher (an older client, `personad launch`, a record from before) is
+  read once, there, as the spec its alias stands for. A launcher no declaration stands for (an external adapter, a
+  computer's own) is kept as it is.
+- **Going out** (`execTurnOf`): a turn on a spec is sent to its computer with `exec` (`proto.ExecTurn {spec,
+  wire_model, wire_effort}`) and, beside it, the alias as `launcher`, the upstream's id as `model` (a suffixed effort
+  folded in) and the runtime's `effort` (none when folded), which is all an older computer reads. The node runs the
+  wire model and keeps the spec (`modelExecution.Exec`); `exec` is not part of the execution fingerprint. The same goes
+  for a switch's target segment (`assistant.segment.prepare` / `receipt`) and every input that segment runs.
+- At dispatch, a candidate that keeps a runtime and channel runs on the alias that runs them now
+  (`reprojectCandidates`), whatever launcher it was saved with.
+- Clients never fall back to the launcher a chat ran before: the Web sends the spec with the catalog's alias for it,
+  or none (`pickOfSpec`); a form that starts by launcher takes no spec without an alias.
 
 ## Usage source
 
@@ -197,7 +208,9 @@ accounts, and the model under the channel's `quota_pool` name for it when it dec
 ## Last known good
 
 When a turn ends without an error on a launcher, the conversation's execution is kept as its last known good
-(`assistant.last_good_specs`, at most 512, the same one rewritten at most hourly). `POST …/model/restore` makes it the
+(`assistant.last_good_specs`, at most 512, the same one rewritten at most hourly): the spec its launcher alias stands
+for, the model canonical, and no launcher. A turn on a launcher no declaration stands for keeps nothing, and a record
+kept before specs (no runtime or channel) cannot be restored. `POST …/model/restore` makes it the
 conversation's pick with every check a pick gets: like any pick, it stops nothing that runs and the next message runs
 on it.
 
@@ -210,9 +223,9 @@ on it.
 | `DELETE /api/v1/execution/channels/{name}?revision=` | `{ok, revision}`; 404 for an unknown channel. Full role. |
 | `POST /api/v1/execution/channels/rollback` | `{revision?}`; `{ok, revision}`; 404 with no such point. Full role. |
 | `POST /api/v1/execution/channels/{name}/rotate-key` | `{revision?}`; `{ok, channel, revision, changed}`; 400 for a key typed in, 404 for an unknown channel, 409 / 503 `launcher_key_unresolved` when the provider does not answer ("Channel credentials"). Full role. |
-| `GET /api/v1/execution/catalog?machine=` | `ExecutionCatalog {runtimes, channels, machines, aliases, combinations?}`; with `machine`, every alias's verdict there |
+| `GET /api/v1/execution/catalog?machine=` | `ExecutionCatalog {runtimes, channels, machines, aliases, verdicts?}`; `aliases` read-only; with `machine`, every runtime × channel pair's verdict there, per listed model and effort |
 | `POST /api/v1/execution/validate` | `ExecutionValidateRequest {spec, machine?}` → `CombinationVerdict` |
-| `PUT /api/v1/assistant/conversations/{id}/model` | also takes `runtime` and `channel` (with or without `launcher`); `model_pick` carries them back |
+| `PUT /api/v1/assistant/conversations/{id}/model` | takes `runtime` and `channel` (the launcher optional, the dimensions win); `model_pick` carries the spec and its alias back ("Execution identity") |
 | `GET /api/v1/assistant/conversations/{id}/model/last-good` | `{last_good: LastGoodSpec \| null}` |
 | `POST /api/v1/assistant/conversations/{id}/model/restore` | `{ok, model_pick, last_good}`; 404 when none is kept. Full role. |
 

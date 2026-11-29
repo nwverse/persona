@@ -364,6 +364,17 @@ reads each binding's alias as the name of its runtime or direct API, its Base UR
 and a bare name as `{protocol}`, and never writes `bindings` again. Older computers and `personad launch <alias>` keep
 seeing one managed launcher per runtime and direct API (the channel's `aliases`, read-only), named as before.
 
+### The spec as the execution identity
+
+A pick, a tier candidate, a switch request and a logical segment keep the spec (runtime, channel, canonical model,
+effort); the launcher is the alias that runs it. Older clients that send only `launcher` are read once as the spec it
+stands for. A send, a warm and a segment preparation carry `exec` (`proto.ExecTurn`) beside `launcher`, `model` and
+`effort`, which the hub sets to the alias and the upstream's values: an older computer ignores `exec` and runs exactly
+what it ran before. The catalog's `combinations` (one verdict per alias) became `verdicts` (one per runtime × channel
+pair), and `CombinationVerdict.launcher` and `LastGoodSpec.launcher` are gone; the Web that reads them ships with the
+hub, and the apps never read them. Segments written before carry an empty `runtime` and `channel` and are read through
+their launcher.
+
 ### New omp sessions in herdr and Orca (#11964)
 
 Both old and new nodes can return an empty model list for `omp`. New clients request the launcher models for the

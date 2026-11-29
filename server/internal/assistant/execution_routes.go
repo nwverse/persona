@@ -152,11 +152,7 @@ func (s *Service) executionRoutes() {
 		d := s.execDecl(r.Context())
 		out := d.catalog()
 		if machine := strings.TrimSpace(r.URL.Query().Get("machine")); machine != "" {
-			lang := s.requestLang(r)
-			out.Combinations = []proto.CombinationVerdict{}
-			for _, a := range d.aliases {
-				out.Combinations = append(out.Combinations, d.judge(a.spec, machine).wire(lang))
-			}
+			out.Verdicts = d.verdicts(machine, s.requestLang(r))
 		}
 		apierr.WriteJSON(w, out)
 	})
