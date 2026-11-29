@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync"
@@ -331,5 +333,66 @@ func TestIMessageDelete(t *testing.T) {
 	a.on(assistantwire.MethodKBForget, func(json.RawMessage) (any, error) { return nil, errAssistantOffline })
 	if code, out := call(t, mux, "DELETE", "/api/v1/imessage/data", h.cfg.Token, ""); code != 503 {
 		t.Fatalf("assistant away: %d %v", code, out)
+	}
+}
+
+func TestIMessageDeleteWaitsForAdmittedArchives(t *testing.T) {
+	needsIMessageModule(t)
+	h := newTestManager(t)
+	h.store = newMemStore()
+	h.connectors = connector.NewRegistry(nil)
+	a := withAssistant(h)
+	a.on(assistantwire.MethodKBForget, func(json.RawMessage) (any, error) {
+		return assistantwire.KBForgotten{}, nil
+	})
+	a.on(assistantwire.MethodInboxForget, func(json.RawMessage) (any, error) { return map[string]any{"deleted": 0}, nil })
+	imessageNode(t, h, func(string, json.RawMessage) (any, error) { return nil, nil })
+	if err := h.addIMessage(imessagewire.Config{Machine: "mac"}); err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	generation, err := h.imessageArchive.snapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := randomHex(16)
+	if err := h.imessageArchive.begin(ctx, generation, token); err != nil {
+		t.Fatal(err)
+	}
+	// Model an off write whose wait was interrupted after persisting the choice.
+	h.imessage().SetAI(false)
+	if err := h.store.PutSetting(ctx, imessageAIKey, false); err != nil {
+		t.Fatal(err)
+	}
+	mux := h.routes()
+	canceled, cancel := context.WithCancel(ctx)
+	defer cancel()
+	req := httptest.NewRequestWithContext(canceled, http.MethodDelete, "/api/v1/imessage/data", nil)
+	req.Header.Set("Authorization", "Bearer "+h.cfg.Token)
+	w := httptest.NewRecorder()
+	finished := make(chan struct{})
+	go func() {
+		mux.ServeHTTP(w, req)
+		close(finished)
+	}()
+	waitLong(t, "cleanup reached the archive fence or returned", func() bool {
+		select {
+		case <-finished:
+			return true
+		default:
+			return h.imessageArchive.revoked.Load()
+		}
+	})
+	cancel()
+	<-finished
+	if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "imessage_archive_pending") ||
+		len(a.got(assistantwire.MethodKBForget)) != 0 {
+		t.Fatalf("cleanup began before the pending archive finished: %d %s", w.Code, w.Body)
+	}
+	if err := h.imessageArchive.end(ctx, token); err != nil {
+		t.Fatal(err)
+	}
+	if code, out := call(t, mux, http.MethodDelete, "/api/v1/imessage/data", h.cfg.Token, ""); code != http.StatusOK {
+		t.Fatalf("retry after the archive finished: %d %v", code, out)
 	}
 }
