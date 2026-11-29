@@ -110,6 +110,11 @@ nonisolated struct CodingAgentIdentity: Equatable, Sendable {
             return hint
         }
         switch brand {
+        case Theme.Brand.claude: return "Claude Code"
+        case Theme.Brand.openAI: return "Codex"
+        case Theme.Brand.trae:
+            let lowered = rawName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return lowered == "trae" ? "TRAE" : Session.traeCLIName
         case Theme.Brand.agy: return "Antigravity CLI"
         case Theme.Brand.cursor: return "Cursor"
         case Theme.Brand.gemini: return "Gemini CLI"

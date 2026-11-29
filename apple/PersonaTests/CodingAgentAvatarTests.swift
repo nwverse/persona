@@ -115,6 +115,20 @@ struct CodingAgentAvatarTests {
         #expect(paseoEngineOnlyHint.identity.brand == Theme.Brand.claude)
         #expect(paseoEngineOnlyHint.identity.name == "Claude Code")
         #expect(paseoEngineOnlyHint.spokenLabel == "Claude Code · Paseo")
+
+        let paseoCodexLauncher = CodingAgentAvatarModel(
+            Self.session(#","agent":"paseo","agent_label":"Paseo","launcher":"codex","host":"paseo""#)
+        )
+        #expect(paseoCodexLauncher.identity.brand == Theme.Brand.openAI)
+        #expect(paseoCodexLauncher.identity.name == "Codex")
+        #expect(paseoCodexLauncher.spokenLabel == "Codex · Paseo")
+
+        let paseoTraeLauncher = CodingAgentAvatarModel(
+            Self.session(#","agent":"paseo","agent_label":"Paseo","launcher":"traecli","host":"paseo""#)
+        )
+        #expect(paseoTraeLauncher.identity.brand == Theme.Brand.trae)
+        #expect(paseoTraeLauncher.identity.name == "TRAE CLI")
+        #expect(paseoTraeLauncher.spokenLabel == "TRAE CLI · Paseo")
     }
 
     @Test func knownEnginesExposeDistinctTokensForHerdrAndHerdrApp() {
