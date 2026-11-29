@@ -2644,4 +2644,32 @@ describe("L1-L4 declarative detail shell (Phase 3 PR 1, #18077)", () => {
     act(() => setupBtn.click());
     expect(document.querySelector('[role="dialog"]')?.textContent).toContain("API Key");
   });
+
+  it("renders an explicit accessible Close button in DetailShell when onClose is provided for both extensions and built-ins", async () => {
+    const onClose = vi.fn();
+    await act(async () => root.render(<IntegrationDetail target={{ kind: "extension", id: "larkx" }} onClose={onClose} />));
+    await flush();
+
+    const extCloseBtn = host.querySelector<HTMLButtonElement>("[data-integration-detail-close] button")!;
+    expect(extCloseBtn).not.toBeNull();
+    expect(extCloseBtn.getAttribute("aria-label")).toBe(t("settings-integrations.close_detail"));
+    expect(extCloseBtn.getAttribute("title")).toBe(t("settings-integrations.close_detail"));
+    await act(async () => extCloseBtn.click());
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    // Built-in detail (Mail) inherits onClose automatically through IntegrationDetailCloseProvider.
+    onClose.mockClear();
+    await act(async () => root.render(<IntegrationDetail target={{ kind: "builtin", id: "mail" }} onClose={onClose} />));
+    await flush();
+
+    const mailCloseBtn = host.querySelector<HTMLButtonElement>("[data-integration-detail-close] button")!;
+    expect(mailCloseBtn).not.toBeNull();
+    await act(async () => mailCloseBtn.click());
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    // Omitting onClose hides the Close button.
+    await act(async () => root.render(<IntegrationDetail target={{ kind: "builtin", id: "mail" }} />));
+    await flush();
+    expect(host.querySelector("[data-integration-detail-close]")).toBeNull();
+  });
 });
