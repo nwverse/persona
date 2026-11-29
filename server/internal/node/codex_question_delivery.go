@@ -27,7 +27,7 @@ func (n *Node) deliverCodexQuestion(ctx context.Context, session string, card *c
 		return err
 	}
 	joined := n.codexJoined(session)
-	busy := a.AgentStatus == proto.StatusWorking && !n.codexTurnOver(session, time.Now())
+	busy := a.AgentStatus == proto.StatusWorking
 	if joined {
 		busy, _ = n.compactBusy(session)
 	}
@@ -48,19 +48,25 @@ func (n *Node) deliverCodexQuestion(ctx context.Context, session string, card *c
 	tail.mu.Lock()
 	read := tail.read()
 	open := hasCodexQuestion(tail.asks.Open(), card)
-	tail.asks.ExpectReply(msg)
+	working := tail.asks.TurnWorking()
+	if read && open && !working {
+		tail.asks.ExpectReply(msg)
+	}
 	tail.mu.Unlock()
-	defer func() {
-		tail.mu.Lock()
-		tail.asks.ExpectReply("")
-		tail.mu.Unlock()
-	}()
 	if !read {
 		return refusal(proto.CodexAnswerBusy, "The conversation record is temporarily unavailable.", nil)
 	}
 	if !open {
 		return refusal(proto.CodexAnswerGone, "The question is no longer open.", nil)
 	}
+	if working {
+		return refusal(proto.CodexAnswerBusy, "The Agent's turn is still running.", nil)
+	}
+	defer func() {
+		tail.mu.Lock()
+		tail.asks.ExpectReply("")
+		tail.mu.Unlock()
+	}()
 	if joined {
 		err = n.sendCodex(ctx, session, msg, nil)
 	} else {

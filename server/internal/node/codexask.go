@@ -462,6 +462,8 @@ func (c *codexCards) asks(id, path string) []transcript.CodexAsk {
 	defer t.mu.Unlock()
 	t.read()
 	open := t.asks.Open()
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	now := time.Now().UTC()
 	seen := map[[2]string]bool{}
 	for i := range open {

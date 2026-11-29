@@ -791,3 +791,23 @@ func TestTerminalCodexAnswerRequiresMatchingReceipt(t *testing.T) {
 		})
 	}
 }
+
+func TestTerminalCodexAnswerChecksRolloutWhileScreenLooksIdle(t *testing.T) {
+	const start = `{"type":"event_msg","payload":{"type":"task_started","turn_id":"busy"}}`
+	const done = `{"type":"event_msg","payload":{"type":"task_complete","turn_id":"busy"}}`
+	n, f, path := codexNode(t, proto.StatusIdle, cxAsyncCall, cxAsyncOut, start)
+	f.setScreen(cxPane, cxEmpty)
+	card := onlyCard(t, n).ix
+	answers := proto.Resolution{Answers: map[string]string{"Which color should the banner be?": "Green"}}
+	if err := n.codexAnswerAtMode(t.Context(), cxID, card.ID, card.CreatedAt, answers, true); refusalCode(err) != proto.CodexAnswerBusy {
+		t.Fatalf("active rollout answer = %v (%s)", err, refusalCode(err))
+	}
+	if got := f.trace("pane.send_text", "pane.send_keys"); len(got) != 0 {
+		t.Fatalf("typed during a running rollout: %v", got)
+	}
+	appendLine(t, path, done)
+	sent := codexTUI(t, f, path)
+	if err := n.codexAnswerAtMode(t.Context(), cxID, card.ID, card.CreatedAt, answers, true); err != nil || len(*sent) != 1 {
+		t.Fatalf("idle answer = %v, sent %q", err, *sent)
+	}
+}
