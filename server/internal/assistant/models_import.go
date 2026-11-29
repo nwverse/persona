@@ -803,7 +803,7 @@ func (s *Service) assistantPickerDefaultFor(ctx context.Context, picker []Config
 	if followsLauncher && b.Model != "" {
 		// the model is the launcher's own default, not one the purpose names: what a session started on it answers as
 		// (its transcript's model) is what this default runs, which clients show over this name
-		out["model_from_launcher"] = true
+		out["model_source"] = "launcher"
 	}
 	return out
 }

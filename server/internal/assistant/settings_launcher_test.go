@@ -248,11 +248,11 @@ func TestAssistantPickerDefaultSaysWhenItFollowsTheLauncher(t *testing.T) {
 		return out.Default
 	}
 	setModel(t, s, "assistant", ModelBinding{Provider: "launcher.gate"})
-	if d := read(); d["model"] != "claude-opus-5-5" || d["model_from_launcher"] != true {
+	if d := read(); d["model"] != "claude-opus-5-5" || d["model_source"] != "launcher" {
 		t.Fatalf("a launcher's own default = %v", d)
 	}
 	setModel(t, s, "assistant", ModelBinding{Provider: "launcher.gate", Model: "claude-opus-5-5"})
-	if d := read(); d["model"] != "claude-opus-5-5" || d["model_from_launcher"] != nil {
+	if d := read(); d["model"] != "claude-opus-5-5" || d["model_source"] != nil {
 		t.Fatalf("a purpose naming its model = %v", d)
 	}
 }

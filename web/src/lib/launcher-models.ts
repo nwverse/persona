@@ -69,7 +69,7 @@ export interface LauncherDefault {
   permission_mode?: string;
   /** The purpose names no model and `model` is its launcher's own default: a session running on that launcher answers
    *  as its transcript's model, which is what this default runs (`assistantSetup`). */
-  model_from_launcher?: boolean;
+  model_source?: string;
   /** Main chat only: cli or agentsdk. */
   runtime?: string;
 }

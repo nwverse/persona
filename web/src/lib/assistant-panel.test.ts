@@ -84,7 +84,7 @@ describe("the setup a Persona chat's next message runs on", () => {
 
   it("the main chat names the model its transcript says answered when it runs what the default asks, not the configured name", () => {
     const gw: AssistantLaunchers = { ...info, launchers: [...info.launchers, { name: "gate", source: "persona", model: "claude-opus-5-5" }] };
-    const onGate = (x: Partial<Session>) => chat({ isMain: true, def: { provider: "gate", model: "claude-opus-5-5", effort: "high", model_from_launcher: true }, session: session({ launcher: "gate", ...x }) });
+    const onGate = (x: Partial<Session>) => chat({ isMain: true, def: { provider: "gate", model: "claude-opus-5-5", effort: "high", model_source: "launcher" }, session: session({ launcher: "gate", ...x }) });
     // the launcher's own default, answered by another model on its gateway
     expect(assistantSetup(onGate({ model: "gemini-4-neon", requested_model: "" }), gw)).toMatchObject({ provider: "gate", model: "gemini-4-neon", source: "default" });
     expect(assistantPillView(onGate({ model: "gemini-4-neon", requested_model: "" }), assistantSetup(onGate({ model: "gemini-4-neon", requested_model: "" }), gw), gw, { list: { agent: "claude", models: [] } }).model).toBe("gemini-4-neon");

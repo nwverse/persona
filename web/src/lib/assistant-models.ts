@@ -168,7 +168,7 @@ function runningConnectionProvider(c: AssistantChat, info: AssistantLaunchers | 
  *  whatever the gateway calls it, and the pill names that, not the configured name. */
 function runsDefault(s: Session, def: LauncherDefault | null | undefined): boolean {
   if (!s.model) return false;
-  if (!def?.model || def.model_from_launcher) return s.requested_model === undefined || s.requested_model === "" || !def?.model || sameId(s.requested_model, def.model);
+  if (!def?.model || def.model_source === "launcher") return s.requested_model === undefined || s.requested_model === "" || !def?.model || sameId(s.requested_model, def.model);
   return s.requested_model !== undefined && sameId(s.requested_model, def.model);
 }
 
