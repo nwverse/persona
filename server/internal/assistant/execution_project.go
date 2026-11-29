@@ -177,6 +177,29 @@ func (s *Service) withExecTurn(ctx context.Context, p map[string]any, pick model
 	return pick
 }
 
+// withBindingTurn does for a start or message that runs on launcher with model and effort (a configured purpose, a
+// default, a launcher-only pick: finishModel) what withExecTurn does for a spec pick: "exec", the spec they stand
+// for with its model canonical. Only an effort the channel takes as the model id's suffix changes what goes out (the
+// suffixed id as the model, no effort of the runtime's own: docs/assistant/execution-spec.md "Effort on the wire"); the
+// launcher, model and effort beside it are otherwise left as they are. A launcher no declaration stands for, or a
+// combination that no longer runs, is left alone.
+func (s *Service) withBindingTurn(ctx context.Context, p map[string]any, launcher, model, effort string) {
+	d := s.execDecl(ctx)
+	spec, ok := d.specOfLauncher(launcher, model, effort)
+	if !ok {
+		return
+	}
+	out, ok := d.execTurnOf(spec)
+	if !ok {
+		return
+	}
+	p["exec"] = out.turn
+	if out.folded && out.turn.WireModel != "" {
+		p["model"] = out.turn.WireModel
+		delete(p, "effort")
+	}
+}
+
 // specSwitchRequest is p with its spec and alias (projectSpec) on its target computer: a switch that names a runtime
 // or a channel runs that spec, one that names only a launcher the spec it stands for. A switch to a launcher no
 // declaration stands for (an external adapter, a computer's own) is p as it is.

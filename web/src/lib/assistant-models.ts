@@ -9,7 +9,7 @@ import { assistantSwitchNeeded } from "./assistant-execution";
 import { agentId, isMarked, providerAgent, sessionAgent } from "./agent-kind";
 import { explicitLauncherModel } from "./compatibility";
 import { conversationKey, launcherOffered, NEW_CONVERSATION, pickedEffort, pickedLauncher, pickedModel, pickedServiceTier, type AssistantLauncher } from "./assistant-chat";
-import type { LauncherDefault } from "./launcher-models";
+import { effortOfModel, type LauncherDefault } from "./launcher-models";
 import { providerTitle } from "./provider-names";
 import { currentModelRow, pillModel, sessionModelHost, type AssistantLaunchers, type ModelList, type PillView } from "./session-models";
 import { speedId, startSpeedTier } from "./session-speed";
@@ -242,7 +242,8 @@ export function assistantPillView(c: AssistantChat, setup: AssistantSetup, info:
     failed: e.list === undefined && Boolean(e.error),
   };
   if (c.session?.agent_label && matchesSession && engine === agentId(sessionEng)) out.engineLabel = c.session.agent_label;
-  if (setup.effort) out.effort = setup.effort;
+  // a suffixed id says its effort itself (the runtime is passed none of its own): that is what the next message runs at
+  if (setup.effort && !effortOfModel(row, displayActive)) out.effort = setup.effort;
   if (setup.speed && (c.session || startSpeedTier(row, setup.speed))) out.speed = setup.speed;
   return out;
 }
