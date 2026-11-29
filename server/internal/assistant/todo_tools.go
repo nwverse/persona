@@ -311,8 +311,6 @@ func (s *Service) toolTodoCreate(ctx context.Context, machine, self string, args
 		PartOf             json.RawMessage `json:"part_of"`
 		After              json.RawMessage `json:"after"`
 		BlockedByPR        []string        `json:"blocked_by_pr"`
-		UnlockStage        string          `json:"unlock_stage"`
-		UnlockContracts    []string        `json:"unlock_contracts"`
 		RepositoryBindings json.RawMessage `json:"repository_bindings"`
 		TopicMessageID     string          `json:"topic_message_id"`
 	}
@@ -326,7 +324,7 @@ func (s *Service) toolTodoCreate(ctx context.Context, machine, self string, args
 	if a.TopicMessageID != "" {
 		if a.Due != "" || a.Remind != "" || a.Priority != "" || a.Project != "" || a.Kind != "" ||
 			a.Audience != "" || a.DirectionID != "" || a.PartOf != nil || a.After != nil || a.RepositoryBindings != nil ||
-			len(a.BlockedByPR) > 0 || a.UnlockStage != "" || len(a.UnlockContracts) > 0 {
+			len(a.BlockedByPR) > 0 {
 			return "", errors.New("creating a Lark topic to-do takes only title, notes and topic_message_id")
 		}
 		run, ok := s.decidingTopicRun(ctx, machine, self, a.TopicMessageID)
@@ -377,10 +375,6 @@ func (s *Service) toolTodoCreate(ctx context.Context, machine, self string, args
 	blockers := todoBlockerBindings{mirrorAfter: cfg.todosV2On()}
 	if cfg.todosV2On() {
 		blockers.prs, err = parseBlockedByPRURLs(a.BlockedByPR)
-		if err != nil {
-			return "", err
-		}
-		blockers.unlock.stage, blockers.unlock.contracts, err = parseUnlockStageRule(a.UnlockStage, a.UnlockContracts)
 		if err != nil {
 			return "", err
 		}

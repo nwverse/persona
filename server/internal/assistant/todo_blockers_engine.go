@@ -55,14 +55,12 @@ type todoBlockerRecord struct {
 }
 
 type todoBlockerTodoFact struct {
-	ID              string   `json:"id"`
-	Done            bool     `json:"done,omitempty"`
-	Accepted        bool     `json:"accepted,omitempty"`
-	Cancelled       bool     `json:"cancelled,omitempty"`
-	Stage           string   `json:"stage,omitempty"`
-	Contracts       []string `json:"contracts,omitempty"`
-	HasActiveAgent  bool     `json:"has_active_agent,omitempty"`
-	HasOpenDecision bool     `json:"has_open_decision,omitempty"`
+	ID              string `json:"id"`
+	Done            bool   `json:"done,omitempty"`
+	Accepted        bool   `json:"accepted,omitempty"`
+	Cancelled       bool   `json:"cancelled,omitempty"`
+	HasActiveAgent  bool   `json:"has_active_agent,omitempty"`
+	HasOpenDecision bool   `json:"has_open_decision,omitempty"`
 	reopenedAt      time.Time
 }
 
@@ -120,7 +118,8 @@ func newBlockerRegistry() *blockerRegistry {
 func defaultBlockerRegistry() *blockerRegistry {
 	r := newBlockerRegistry()
 	_ = r.register(todoBlockerKindTodoDone, blockerResolverFunc(resolveTodoDoneBlocker))
-	_ = r.register(todoBlockerKindTodoStage, blockerResolverFunc(resolveTodoStageBlocker))
+	// Older rows still bind a prerequisite. The saved stage and contract names are context.
+	_ = r.register(todoBlockerKindTodoStage, blockerResolverFunc(resolveTodoDoneBlocker))
 	_ = r.register(todoBlockerKindExternalPR, blockerResolverFunc(resolveExternalPRBlocker))
 	_ = r.register(todoBlockerKindWriteConflict, blockerResolverFunc(resolveWriteConflictBlocker))
 	_ = r.register(todoBlockerKindMergeTrain, blockerResolverFunc(resolveMergeTrainBlocker))
@@ -401,86 +400,6 @@ func resolveTodoDoneBlocker(b todoBlockerRecord, facts todoBlockerFactSnapshot) 
 		return todoBlockerResolution{Resolved: true, Reason: "todo_done"}, nil
 	}
 	return todoBlockerResolution{Resolved: false, Reason: "todo_not_done"}, nil
-}
-
-var todoBlockerStageRank = map[string]int{
-	"plan":           0,
-	"contract_ready": 1,
-	"develop":        2,
-	"pr_open":        3,
-	"merged":         4,
-	"done":           5,
-}
-
-func normalizeTodoBlockerStage(raw string) (string, int, bool) {
-	s := strings.ToLower(strings.TrimSpace(raw))
-	rank, ok := todoBlockerStageRank[s]
-	return s, rank, ok
-}
-
-func resolveTodoStageBlocker(b todoBlockerRecord, facts todoBlockerFactSnapshot) (todoBlockerResolution, error) {
-	var cond struct {
-		RequiredStage     string   `json:"required_stage"`
-		RequiredContracts []string `json:"required_contracts"`
-	}
-	if err := decodeTodoBlockerCondition(b.ConditionJSON, &cond); err != nil {
-		return todoBlockerResolution{}, fmt.Errorf("todo_stage condition_json: %w", err)
-	}
-
-	reqStageRaw := strings.TrimSpace(cond.RequiredStage)
-	var reqContracts []string
-	for _, c := range cond.RequiredContracts {
-		if norm := strings.ToLower(strings.TrimSpace(c)); norm != "" {
-			reqContracts = append(reqContracts, norm)
-		}
-	}
-	if reqStageRaw == "" && len(reqContracts) == 0 {
-		return todoBlockerResolution{Resolved: false, Reason: "empty_stage_condition"}, nil
-	}
-
-	target := strings.TrimSpace(b.TargetRef)
-	todo, ok := facts.Todos[target]
-	if !ok {
-		return todoBlockerResolution{Resolved: false, Reason: "todo_not_found"}, nil
-	}
-	if todo.Cancelled {
-		return todoBlockerResolution{Resolved: false, Escalate: true, Reason: "prerequisite_cancelled"}, nil
-	}
-
-	if reqStageRaw != "" {
-		_, reqRank, ok := normalizeTodoBlockerStage(reqStageRaw)
-		if !ok {
-			return todoBlockerResolution{Resolved: false, Reason: "unknown_required_stage"}, nil
-		}
-		curStage := todo.Stage
-		if todo.Done && curStage == "" {
-			curStage = "done"
-		}
-		_, curRank, curOK := normalizeTodoBlockerStage(curStage)
-		if todo.Done && (!curOK || curRank < todoBlockerStageRank["done"]) {
-			curRank = todoBlockerStageRank["done"]
-			curOK = true
-		}
-		if !curOK || curRank < reqRank {
-			return todoBlockerResolution{Resolved: false, Reason: "stage_not_reached"}, nil
-		}
-	}
-
-	if len(reqContracts) > 0 && !todo.Done {
-		have := make(map[string]struct{}, len(todo.Contracts))
-		for _, c := range todo.Contracts {
-			if norm := strings.ToLower(strings.TrimSpace(c)); norm != "" {
-				have[norm] = struct{}{}
-			}
-		}
-		for _, req := range reqContracts {
-			if _, present := have[req]; !present {
-				return todoBlockerResolution{Resolved: false, Reason: "missing_contracts"}, nil
-			}
-		}
-	}
-
-	return todoBlockerResolution{Resolved: true, Reason: "stage_satisfied"}, nil
 }
 
 func normalizeTodoBlockerPRRef(raw string) string {

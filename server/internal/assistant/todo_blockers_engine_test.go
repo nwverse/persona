@@ -62,42 +62,21 @@ func TestTodoBlockersEngineBuiltinResolvers(t *testing.T) {
 		}
 	})
 
-	t.Run("todo_stage", func(t *testing.T) {
-		facts := todoBlockerFactSnapshot{
-			Todos: map[string]todoBlockerTodoFact{
-				"t_api":       {ID: "t_api", Stage: "contract_ready", Contracts: []string{"api_v1"}},
-				"t_cancelled": {ID: "t_cancelled", Stage: "done", Contracts: []string{"api_v1"}, Cancelled: true},
-			},
-		}
+	t.Run("legacy todo_stage", func(t *testing.T) {
+		facts := todoBlockerFactSnapshot{Todos: map[string]todoBlockerTodoFact{
+			"upstream": {ID: "upstream"},
+		}}
 		r, _ := reg.lookup(todoBlockerKindTodoStage)
-
-		res, err := r.Resolve(todoBlockerRecord{
-			ID: "s1", TodoID: "web", Kind: todoBlockerKindTodoStage, TargetRef: "t_api",
-			ConditionJSON: `{"required_stage":"contract_ready","required_contracts":["api_v1"]}`,
-		}, facts)
+		blocker := todoBlockerRecord{ID: "s1", TodoID: "child", Kind: todoBlockerKindTodoStage, TargetRef: "upstream",
+			ConditionJSON: `{"required_stage":"contract_ready","required_contracts":["api_v1"]}`}
+		res, err := r.Resolve(blocker, facts)
+		if err != nil || res.Resolved {
+			t.Fatalf("waiting prerequisite: got (%+v, %v)", res, err)
+		}
+		facts.Todos["upstream"] = todoBlockerTodoFact{ID: "upstream", Done: true}
+		res, err = r.Resolve(blocker, facts)
 		if err != nil || !res.Resolved {
-			t.Fatalf("matching stage+contracts: got (%+v, %v)", res, err)
-		}
-		res, err = r.Resolve(todoBlockerRecord{
-			ID: "s2", TodoID: "web", Kind: todoBlockerKindTodoStage, TargetRef: "t_api",
-			ConditionJSON: `{"required_stage":"pr_open"}`,
-		}, facts)
-		if err != nil || res.Resolved {
-			t.Fatalf("stage not reached: got (%+v, %v)", res, err)
-		}
-		res, err = r.Resolve(todoBlockerRecord{
-			ID: "s3", TodoID: "web", Kind: todoBlockerKindTodoStage, TargetRef: "t_api",
-			ConditionJSON: `{"required_contracts":["api_v1","schema_frozen"]}`,
-		}, facts)
-		if err != nil || res.Resolved {
-			t.Fatalf("missing contract: got (%+v, %v)", res, err)
-		}
-		res, err = r.Resolve(todoBlockerRecord{
-			ID: "s4", TodoID: "web", Kind: todoBlockerKindTodoStage, TargetRef: "t_cancelled",
-			ConditionJSON: `{"required_stage":"contract_ready"}`,
-		}, facts)
-		if err != nil || res.Resolved || !res.Escalate {
-			t.Fatalf("cancelled stage prereq: got (%+v, %v)", res, err)
+			t.Fatalf("completed prerequisite: got (%+v, %v)", res, err)
 		}
 	})
 
