@@ -122,7 +122,7 @@ artifact: pr https://github.com/example/app/pull/45
 	f.mu.Lock()
 	before := f.itemReads
 	f.mu.Unlock()
-	if _, err := s.acceptedDeliveryError(ctx, todoNow(s, todo.ID), "", ""); err != nil {
+	if _, _, err := s.acceptedDeliveryError(ctx, todoNow(s, todo.ID), "", ""); err != nil {
 		t.Fatalf("the recorded merged PR did not satisfy the contract: %v", err)
 	}
 	f.mu.Lock()
