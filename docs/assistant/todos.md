@@ -832,8 +832,9 @@ The assistant's snapshot says it on the task's line, and a supervised task's sup
 
 `assistant.restart_auto_resume` (also `GET/PUT /api/v1/assistant` `{"restart_auto_resume": true}`) is off by default.
 When on, `server/internal/assistant/restart_auto_resume.go` turns a durable supervised-run checkpoint into one bounded
-resume after a manager boot change or a node restart. The checkpoint records the acting boot epoch and whether the last
-recovery attempt succeeded; it is written only while a supervised Agent is working.
+resume after a manager boot change or a node restart. Each linked Agent session has its own checkpoint and attempt
+history. Recovery sends to the recorded computer and session. The original single checkpoint remains readable and
+writable by older managers. Additional sessions keep their histories in separate rows.
 
 A manager restart is evidence when the checkpoint names another boot epoch. A node restart is evidence only when the
 session is `interrupted`, or is `idle` / `done` with `stop_cause: "restart"`, and its update is newer than the last
@@ -841,8 +842,9 @@ recovery attempt. Both paths fail closed for an offline computer, a closed task,
 Agent, any review / needs-user / parked state, an owner wait, or a concluded task. A working, blocked, needs-you, user
 stopped or otherwise unproven session is not resumed.
 
-The attempt is recorded durably before the resume is sent, so a crash cannot produce a second automatic send for the
-same restart. Attempts are capped at two, with a one-hour cooldown per task. Past the cap, the task's supervisor gets
+The manager reserves an attempt before sending and refunds it when the node definitely did not take the message.
+A confirmed or unconfirmed delivery keeps the reservation so a sweep cannot replay it for the same restart.
+Attempts are capped at two, with a one-hour cooldown per session. Past the cap, the task's supervisor gets
 the normal `recovered` signal for review instead of another resume. Every resumed, escalated or failed attempt emits a
 structured audit log line with the task, computer, session, attempt and reason; no message content is logged. The resume
 instruction tells the Agent to verify the workspace and delivery state, avoid repeating completed work or uncertain

@@ -1187,6 +1187,11 @@ the same comment, and the row can collect a later comment while the first is wai
 source receipt with the Inbox write. Reserve only one action owner and pin the delivery before contacting the
 Agent. Record uncertain delivery against that recipient so a restarted worker does not try another one.
 
+## Recovery attempts follow the checkpointed session (#18343)
+
+A to-do can have several live Agents. An automatic resume reserves the exact checkpoint before contacting its
+node. Refund a definite refusal against that same reservation. Keep the reservation when delivery is uncertain.
+
 ## Check-time `@file` content is not what an Auth-less gate sends (#8413)
 
 A command gate without `Auth` has no local proxy to inspect the HTTP body at send time, so check-time `@file` content
