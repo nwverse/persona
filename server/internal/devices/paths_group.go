@@ -58,7 +58,7 @@ func (d *Devices) learnUID(p *nodePath, uid string) {
 		go d.savePathUIDs()
 	}
 	d.fleetRegroup()
-	// A path joined to a computer can make it a work computer (machineTrust): its summary is taken back and its tunnels cut.
+	// A path joined to a computer may change which pending status applies; refresh attention and recheck tunnels.
 	d.spreadAttention()
 	d.netRecheckConfig()
 }

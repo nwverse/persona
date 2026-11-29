@@ -2725,7 +2725,9 @@ Who it serves: everyday people who keep one part of their life (family, money, a
 health space does. The iOS / iPadOS app follows the web (`docs/web/web.md`, "Domain spaces"); the server side is in
 `docs/assistant/health.md` ("Tracks and kinds").
 
-- **Optional extension (#14574)**: the domain-space product surface belongs to `space-conversations`, not the schema-driven `spaces` extension. Core has no default Spaces entry. `ExtensionSlots.spaceConversationsEnabled` is true only while that extension's `home` navigation contribution is enabled; the sidebar shows its Spaces section only then. A hub with no spaces or no extension installs nothing automatically. Existing tracks and conversations are retained when the extension is off.
+- **Native navigation**: active tracks in the spaces sidebar group control the native Spaces section. It does not require
+  the `space-conversations/home` navigation contribution. Turning that contribution off leaves native spaces and their
+  conversations available; it does not remove the extension's track-kind support. No extension is installed by this UI.
 - **Upgrade**: an installation with existing non-health tracks gets the extension once from the signed official marketplace and starts it. An installed or disabled extension is never replaced by migration. The health space's own entry and pages are unchanged.
 - **Extension handoff** (`ExtensionConversationLink`): the extension page can open only a bounded `persona://tracks/<machine>/<space>/<session>` link. It resolves to the existing `openAssistantConversation` host, with no WebView or general internal-link grant; Health and arbitrary app links are refused.
 
@@ -2735,8 +2737,10 @@ health space does. The iOS / iPadOS app follows the web (`docs/web/web.md`, "Dom
   answer without `tracks`) has no spaces: the section stays out and nothing else changes. `SpaceStore.shared` keeps the
   list, read again when the hub or its hello changes (`RootView`).
 - **Sidebar and drawer**: a Spaces section lists the tracks of the `spaces` sidebar group by their order (built-in health
-  and archived ones left out), then New space; in the Sidebar layout it is a folding section after Pages. A tap opens the
-  space's latest conversation, else its home (`SpaceHomeModel.entry`). Health keeps its own row and pages unchanged.
+  and archived ones left out), then New space; in the Sidebar layout it is a folding section after Pages. Each space
+  independently expands to its conversations and remembers its disclosure choice per hub and space. Conversation rows
+  open the ordinary chat directly; About this space and New Chat open the native home and its space-bound composer.
+  A collapsed space retains conversations needing the user. Health keeps its own row and pages unchanged.
 - **Space home** (`apple/Persona/Views/Spaces/SpaceHomeView.swift`): the name, a composer whose conversation starts in the
   space, a plain privacy line, its conversations (swipe to archive), About this space (the user's part of `SPACE.md` as
   formatted text, a leading heading repeating the name dropped, folded past a height) with Where things stand (the state

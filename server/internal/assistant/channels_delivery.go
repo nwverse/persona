@@ -184,6 +184,10 @@ func (s *Service) applyChannelRouteCommand(ctx context.Context, r *threadBinding
 		return nil
 	}
 	c := &s.chans
+	if !r.isThread() || target != channel.TargetNew {
+		c.routingMu.Lock()
+		defer c.routingMu.Unlock()
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !c.bindingCurrent(*r) {
@@ -213,11 +217,34 @@ func (s *Service) applyChannelRouteCommand(ctx context.Context, r *threadBinding
 }
 
 func (s *Service) finishChannelAdmission(ctx context.Context, binding threadBindingRef, d *channelDelivery) error {
+	run, folded, gone, err := s.commitChannelAdmission(ctx, binding, d)
+	if err != nil {
+		return err
+	}
+	if run != nil {
+		s.followChannelRun(run, folded, gone)
+	}
+	if d.result.notice != "" {
+		// A failed outbound notice remains retriable with the same provider ref.
+		noticeCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		s.sweepChannelAdmissionNotices(noticeCtx, d.store)
+	}
+	return nil
+}
+
+func (s *Service) commitChannelAdmission(ctx context.Context, binding threadBindingRef, d *channelDelivery) (*channel.Run, []*channel.Run, map[string]*chanLive, error) {
 	c := &s.chans
+	turn := d.checkpoint.Turn
+	saveTarget := !binding.isThread() && turn != nil && turn.Start != nil && !turn.Start.Main
+	if saveTarget && d.result.state == assistantwire.ChannelDelivered && d.result.run != nil {
+		c.routingMu.Lock()
+		defer c.routingMu.Unlock()
+	}
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	if !c.loaded || !c.stLoaded {
-		c.mu.Unlock()
-		return errChannelsUnread
+		return nil, nil, nil, errChannelsUnread
 	}
 	next := d.row
 	next.Generation = binding.generation
@@ -243,7 +270,7 @@ func (s *Service) finishChannelAdmission(ctx context.Context, binding threadBind
 		if binding.isThread() {
 			p, _ := c.refreshedThreadPrefs(binding, run.MachineID, run.SessionID)
 			prefs = c.prefsWith(binding.channel, p)
-		} else if d.checkpoint.Turn.Start != nil && !d.checkpoint.Turn.Start.Main {
+		} else if saveTarget {
 			p := c.prefsForUpdate(binding.channel)
 			p.Target = &channel.Target{Kind: channel.TargetConversation, MachineID: run.MachineID, SessionID: run.SessionID}
 			prefs = c.prefsWith(binding.channel, p)
@@ -256,8 +283,7 @@ func (s *Service) finishChannelAdmission(ctx context.Context, binding threadBind
 	err := writeChannelAdmission(write, d, next, settings)
 	cancel()
 	if err != nil {
-		c.mu.Unlock()
-		return err
+		return nil, nil, nil, err
 	}
 	var gone map[string]*chanLive
 	if run != nil {
@@ -267,17 +293,7 @@ func (s *Service) finishChannelAdmission(ctx context.Context, binding threadBind
 	if prefs != nil {
 		c.prefs = prefs
 	}
-	c.mu.Unlock()
-	if run != nil {
-		s.followChannelRun(run, folded, gone)
-	}
-	if next.Notice != "" {
-		// A failed outbound notice remains retriable with the same provider ref.
-		noticeCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		defer cancel()
-		s.sweepChannelAdmissionNotices(noticeCtx, d.store)
-	}
-	return nil
+	return run, folded, gone, nil
 }
 
 type preparedChannelTurn struct {

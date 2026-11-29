@@ -6,9 +6,10 @@ package nodeproto
 // carries none of it. These are the names, the messages and the limits both sides keep to.
 //
 // A tunnel reaches only 127.0.0.1 or ::1 on the target (its dialer takes a port, never a host) and only a port the
-// target listed itself (its net-expose.json, which is empty until its owner adds one). A work computer, a computer
-// waiting to be confirmed and an offline one can neither open a tunnel nor be reached by one: the manager decides
-// that from the hub's configuration, never from what a node says of itself.
+// target listed itself (its net-expose.json, which is empty until its owner adds one). A computer waiting to be
+// confirmed and an offline one can neither open a tunnel nor be reached by one: the manager decides that from the
+// hub's configuration, never from what a node says of itself. A computer's trust label (personal or work) is not a
+// tunnel gate (#18462): the exposed loopback ports are the boundary.
 
 // NetTunnel is the node capability (node.info, Announced) and the manager feature (NodeInfoQuery.ManagerFeatures)
 // for tunnels: a node with it answers net.accept and net.exposed and takes the net.* socket kinds; a manager with it
@@ -84,12 +85,12 @@ const (
 )
 
 // NetCode says why a net.* request was refused or a tunnel ended: an rpc.Error's Code, and the audit row's code. A
-// tunnel cut while it ran takes the code of why: NetCodeWork, NetCodePending, NetCodeOffline, NetCodeNotExposed, or
-// one of the NetCut* codes.
+// tunnel cut while it ran takes the code of why: NetCodePending, NetCodeOffline, NetCodeNotExposed, or one of the
+// NetCut* codes.
 type NetCode string
 
 const (
-	NetCodeWork           NetCode = "net_work"            // either computer is a work computer
+	NetCodeWork           NetCode = "net_work"            // no longer produced (#18462); an older manager may still send it
 	NetCodePending        NetCode = "net_pending"         // either computer waits to be confirmed, or the hub has not said which do
 	NetCodeOffline        NetCode = "net_offline"         // the target is not connected now
 	NetCodeUnknownMachine NetCode = "net_unknown_machine" // this manager has no such computer
@@ -173,9 +174,9 @@ type NetExposed struct {
 // NetListQuery asks for the computers the asking one can open tunnels to.
 type NetListQuery struct{}
 
-// NetList: Self is the asking computer's id; Computers are the other confirmed personal computers of this manager,
-// online or not, by id (work computers and ones waiting to be confirmed are left out). A work or pending computer
-// asking gets a refusal (NetCodeWork, NetCodePending) instead.
+// NetList: Self is the asking computer's id; Computers are the other confirmed computers of this manager, online or
+// not, by id (ones waiting to be confirmed are left out). A pending computer asking gets a refusal (NetCodePending)
+// instead.
 type NetList struct {
 	Self      NetMachineID  `json:"self"`
 	Computers []NetComputer `json:"computers"`

@@ -559,7 +559,7 @@ func TestNetSOCKSRefusalCodeMapping(t *testing.T) {
 		wantRep byte
 	}{
 		{nodeproto.NetCodeNotExposed, 0x02},
-		{nodeproto.NetCodeWork, 0x02},
+		{nodeproto.NetCodeWork, 0x02}, // no longer produced (#18462); an older manager may still send it
 		{nodeproto.NetCodePending, 0x02},
 		{nodeproto.NetCodeSameComputer, 0x02},
 		{nodeproto.NetCodeLimit, 0x02},
@@ -789,7 +789,7 @@ func TestNetSSHProxyRefusalPrintsManagerMessageAndExits1(t *testing.T) {
 	sockPath, _ := startFakeNodeSock(t, func(_ nodeproto.NetSockRequest, c *net.UnixConn, _ *bufio.Reader) {
 		writeSockReply(t, c, nodeproto.NetSockReply{
 			OK:    false,
-			Error: &nodeproto.NetFailure{Code: nodeproto.NetCodeWork, Message: "Work computers cannot use tunnels."},
+			Error: &nodeproto.NetFailure{Code: nodeproto.NetCodePending, Message: "Lab is waiting to be confirmed and cannot open tunnels."},
 		})
 	})
 
@@ -803,7 +803,7 @@ func TestNetSSHProxyRefusalPrintsManagerMessageAndExits1(t *testing.T) {
 	if stdout.Len() != 0 {
 		t.Fatalf("stdout = %q, want empty", stdout.String())
 	}
-	wantErr := "persona-node net: Work computers cannot use tunnels. (net_work)\n"
+	wantErr := "persona-node net: Lab is waiting to be confirmed and cannot open tunnels. (net_pending)\n"
 	if stderr.String() != wantErr {
 		t.Fatalf("stderr = %q, want %q", stderr.String(), wantErr)
 	}

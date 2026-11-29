@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
+	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -497,5 +498,40 @@ func TestChannelReceiveIgnoresUnknownChatKind(t *testing.T) {
 	}
 	if got.ChatKind != "" || got.Thread != "legacy" || got.ChatID != "chat" {
 		t.Fatalf("forwarded %+v", got)
+	}
+}
+
+type startingChannelConnector struct{ id string }
+
+func (c *startingChannelConnector) ID() string   { return c.id }
+func (c *startingChannelConnector) Name() string { return "Example" }
+func (c *startingChannelConnector) Manifest() connector.Manifest {
+	return connector.Manifest{Capabilities: []connector.Capability{connector.CapStatus}}
+}
+func (c *startingChannelConnector) Status(context.Context) connector.Status {
+	return connector.Status{State: connector.StateStarting, Error: "Preparing runtime."}
+}
+
+func TestExtensionChannelStartingIsNotError(t *testing.T) {
+	w := newChannelWorld(t)
+	w.h.connectors = connector.NewRegistry(nil)
+	if err := w.h.connectors.Add(&startingChannelConnector{id: "example"}); err != nil {
+		t.Fatal(err)
+	}
+	ext := w.h.extensions.reg.Snapshot("example-chat")
+	if ext == nil {
+		t.Fatal("missing example-chat extension")
+	}
+	view := w.h.extensionChannelView(context.Background(), extensionChannel{
+		item: channel.Item{
+			ID:        "examplechat",
+			Name:      "Example Chat",
+			Kind:      channel.KindIM,
+			Connector: "example",
+		},
+		extension: ext,
+	})
+	if view.State != channel.StateNotConnected || view.Error != "Preparing runtime." {
+		t.Fatalf("got state=%q error=%q, want %q / %q", view.State, view.Error, channel.StateNotConnected, "Preparing runtime.")
 	}
 }
