@@ -220,3 +220,18 @@ it("uses the Hub's alert count and severity and keeps file-managed credential fi
   expect(legacy.credentials_read_only).toBeUndefined();
   expect(projection.detail.item.subscription_alert).toEqual(withAlert.subscription_alert);
 });
+
+it("maps projected needs_setup items to neutral idle tone without an orange alert", () => {
+  const unconfigured: IntegrationCatalogItem = {
+    ref: { manager: integrationManagerID(work.id), kind: "extension", id: integrationResourceID("optional-ext") },
+    name: "Optional Ext",
+    origin: "installed_extension",
+    availability: { state: "needs_setup" },
+    capabilities: ["tools"],
+  };
+  const row = projectedCatalogItem(unconfigured);
+  expect(row.tone).toBe("idle");
+  expect(row.alertTone).toBeUndefined();
+  expect(row.availabilityState).toBe("needs_setup");
+  expect(row.statusText).toBe(t("settings-integrations.status_not_configured"));
+});
