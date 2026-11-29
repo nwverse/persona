@@ -21,39 +21,8 @@ import { Icon } from "../../../ui/icons";
 import { StatusMark } from "../../../ui/StatusMark";
 import { repoGatePRLook } from "../repo-gate";
 
-export function TodoDetailHierarchy({
-  todo,
-  owner,
-  lookup,
-  open,
-  todosV2,
-  isWorkGoalV2,
-  effectiveDirectionId,
-  allTodos,
-  allTodosById,
-  openChildren,
-  doneChildren,
-  childCount,
-  resolveChildDirection,
-  onToggleSubtaskDone,
-  onOpenTodo,
-}: {
-  todo: Todo;
-  owner: string;
-  lookup: SessionLookup;
-  open: boolean;
-  todosV2?: boolean;
-  isWorkGoalV2: boolean;
-  effectiveDirectionId?: string;
-  allTodos: readonly Todo[];
-  allTodosById: ReadonlyMap<string, Todo>;
-  openChildren: Todo[];
-  doneChildren: Todo[];
-  childCount: number;
-  resolveChildDirection?: (todo: Todo) => EffectiveDirection | undefined;
-  onToggleSubtaskDone?: (child: Todo, open: boolean) => void;
-  onOpenTodo: (id: string) => void;
-}) {
+/** The selected to-do owns these edits across changes to the surrounding detail template. */
+export function useTodoDetailHierarchy(todo: Todo, owner: string, todosV2?: boolean) {
   // Inline subtask quick-create and prerequisite (after) editor under todos_v2 (#18345).
   const [addingSubtask, setAddingSubtask] = useState(false);
   const [subtaskTitle, setSubtaskTitle] = useState("");
@@ -122,9 +91,54 @@ export function TodoDetailHierarchy({
     }
   };
 
+  const [doneSubtasksOverride, setDoneSubtasksOverride] = useState<{ todoId: string; open: boolean } | null>(null);
+  return {
+    addingSubtask, setAddingSubtask, subtaskTitle, setSubtaskTitle, subtaskBusy, subtaskError, setSubtaskError,
+    afterEditing, setAfterEditing, afterDraft, setAfterDraft, afterQuery, setAfterQuery, afterBusy, afterError, setAfterError,
+    submitSubtask, openAfterEditor, savePrerequisites, doneSubtasksOverride, setDoneSubtasksOverride,
+  };
+}
+
+export function TodoDetailHierarchy({
+  todo,
+  state,
+  lookup,
+  open,
+  todosV2,
+  isWorkGoalV2,
+  effectiveDirectionId,
+  allTodos,
+  allTodosById,
+  openChildren,
+  doneChildren,
+  childCount,
+  resolveChildDirection,
+  onToggleSubtaskDone,
+  onOpenTodo,
+}: {
+  todo: Todo;
+  state: ReturnType<typeof useTodoDetailHierarchy>;
+  lookup: SessionLookup;
+  open: boolean;
+  todosV2?: boolean;
+  isWorkGoalV2: boolean;
+  effectiveDirectionId?: string;
+  allTodos: readonly Todo[];
+  allTodosById: ReadonlyMap<string, Todo>;
+  openChildren: Todo[];
+  doneChildren: Todo[];
+  childCount: number;
+  resolveChildDirection?: (todo: Todo) => EffectiveDirection | undefined;
+  onToggleSubtaskDone?: (child: Todo, open: boolean) => void;
+  onOpenTodo: (id: string) => void;
+}) {
+  const {
+    addingSubtask, setAddingSubtask, subtaskTitle, setSubtaskTitle, subtaskBusy, subtaskError, setSubtaskError,
+    afterEditing, setAfterEditing, afterDraft, setAfterDraft, afterQuery, setAfterQuery, afterBusy, afterError, setAfterError,
+    submitSubtask, openAfterEditor, savePrerequisites, doneSubtasksOverride, setDoneSubtasksOverride,
+  } = state;
   const doneChildCount = doneChildren.length;
   const defaultDoneSubtasksOpen = openChildren.length === 0 && doneChildren.length <= 3;
-  const [doneSubtasksOverride, setDoneSubtasksOverride] = useState<{ todoId: string; open: boolean } | null>(null);
   const doneSubtasksOpen =
     doneSubtasksOverride?.todoId === todo.id ? doneSubtasksOverride.open : defaultDoneSubtasksOpen;
   const prerequisiteIds = todo.after ?? [];

@@ -753,6 +753,29 @@ describe("TodosView Sub-PR 3 scene-based detail workspace, sticky bar, subtasks/
     expect(api).toHaveBeenCalledWith("/todos/goal_main", expect.objectContaining({ method: "PATCH", json: { remind_at: null } }));
   });
 
+  it("keeps the completed subtasks disclosure choice across Labs toggles", async () => {
+    const goal: Todo = {
+      id: "goal", title: "Ship the update", item_type: "task", created_at: iso(4 * HOUR),
+    };
+    const pending: Todo = {
+      id: "pending", title: "Check the release notes", part_of: goal.id, created_at: iso(3 * HOUR),
+    };
+    const completed: Todo = {
+      id: "completed", title: "Check the build", part_of: goal.id, created_at: iso(2 * HOUR), done_at: iso(HOUR),
+    };
+    const toggle = () => host.querySelector<HTMLButtonElement>("[data-testid=todo-detail-subtasks-done-toggle]");
+
+    await render({ todos: [goal, pending, completed], todosV2: true, selectedId: goal.id });
+    expect(toggle()?.getAttribute("aria-expanded")).toBe("false");
+    await act(async () => toggle()!.click());
+    expect(toggle()?.getAttribute("aria-expanded")).toBe("true");
+
+    await act(async () => patchAssistant({ todos_v2: false }));
+    expect(toggle()).toBeNull();
+    await act(async () => patchAssistant({ todos_v2: true }));
+    expect(toggle()?.getAttribute("aria-expanded")).toBe("true");
+  });
+
   it("maintains full en/zh-Hans/ja parity for all Sub-PR 3 localization keys", async () => {
     const [enTodos, zhTodos, jaTodos, enRepos, zhRepos, jaRepos] = await Promise.all([
       import("../../../i18n/locales/en/todos.json"),

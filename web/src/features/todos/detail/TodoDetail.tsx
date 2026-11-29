@@ -70,7 +70,7 @@ import { HeldForBriefing } from "./HeldForBriefing";
 import { TodoDetailActions } from "./TodoDetailActions";
 import { DetailAuditDisclosure, ResponsibleSection, ThreadSection } from "./TodoDetailAudit";
 import { TodoAddPRBlockerForm, TodoDetailFocusBanner } from "./TodoDetailFocusBanner";
-import { TodoDetailHierarchy } from "./TodoDetailHierarchy";
+import { TodoDetailHierarchy, useTodoDetailHierarchy } from "./TodoDetailHierarchy";
 import { TodoImages } from "./TodoImages";
 import { TodoPlanEditor } from "./TodoPlanEditor";
 
@@ -206,6 +206,8 @@ export function TodoDetail({
     setPrBlockerBusy(false);
     setCancellingBlockerId(null);
   }, [todo.id, todosV2]);
+
+  const hierarchy = useTodoDetailHierarchy(todo, owner, todosV2);
 
   const hasActiveBlockers = Boolean(todo.active_blockers && todo.active_blockers.length > 0);
   const canAddPRBlocker = todosV2 === true && open;
@@ -1038,7 +1040,7 @@ export function TodoDetail({
       </ExternalSourcesEntry>
       <TodoDetailHierarchy
         todo={todo}
-        owner={owner}
+        state={hierarchy}
         lookup={lookup}
         open={open}
         todosV2={todosV2}
