@@ -1,112 +1,80 @@
-import { decisionSourceLabel } from "../lib/todo-decision-label";
-import { NewTodoRepositoryBindings, TodoRepositoryBindings, useRepositoryRequestContext } from "../ui/TaskRepositoryBindingsEditor";
-import { cleanRepositoryDraft, createTodoWithRepositories, repositoryDuplicateLink, validRepositoryDraft, type CreateRepositoryBindings, type RepositoryCatalog } from "../lib/task-repositories";
-import { hasRequestPieces } from "../lib/request-pieces";
-import { ExternalSourcesEntry } from "../features/external-sources/ExternalSourcesEntry";
-import { defaultManager, MANAGER_HEADER, sameManager, useShownManager } from "../lib/manager-choice";
-// Beautiful UI Todos View: left list (sorted by status & created_at), right detail, handover dialog.
-import { createContext, lazy, memo, Suspense, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type InputHTMLAttributes, type ReactNode, type RefObject } from "react";
-import { api, apiBlob, credentialOwner, enc, errorText, getToken, subscribeCredentialOwner } from "../lib/api";
-import { ago, clock, safeWebURL, sessionCan, shortPath, activityOf, tabLabel, uuid } from "../lib/format";
-import { foldedState } from "../lib/child-sessions";
-import { sessionCard } from "../lib/folded-rows";
-import { byTime, timeMs } from "../lib/times";
-import { TaskWaitInfo } from "./assistant/TaskWaitInfo";
-import { launchAgent } from "../lib/new-agent";
-import { currentHosts } from "../lib/engines";
-import { initialLauncher, launcherBlock, usableFirst } from "../lib/launcher-health";
-import { defaultLabel, inlineTextStart, machineLaunchers, type LauncherDefault } from "../lib/launcher-models";
-import { providerLabel } from "../lib/provider-names";
-import { navigate } from "../lib/router";
-import { openFromPage } from "../lib/handoff";
-import { ONE_PANE, useMedia } from "../lib/viewport";
-import { settingsHref } from "./settings/nav";
-import { interactionAsk } from "../lib/inbox";
-import { usageLimitLabel } from "../lib/usage-limit";
-import { plainMarkdown } from "../lib/plain-markdown";
-import { composing } from "../lib/send-history";
-import { useScrollMemory } from "../lib/scroll-memory";
-import { useAgentSessions, useFullAgentSessions } from "../lib/sessions";
-import { scoped, useScope } from "../lib/current-assistant";
-import { lazyPage } from "../lib/lazy-page";
-import { dropTodo, getState, putTodo, refresh, refreshTodos, useStore } from "../lib/store";
 import {
-  addTodoDecision,
-  addTodoExternalPRBlocker,
-  cancelTodoBlocker,
-  createTodo,
-  DECISIONS_FIRST,
-  type DecisionsView,
-  deleteTodo,
-  fetchTodoDecisions,
-  fetchTodoMergeTrain,
-  setDecisionSupersedes,
-  supersedeCandidates,
-  shownDecisions,
-  isLegacySpacesRouteError,
-  makeSessionLookup,
-  mostUrgentAgent,
-  normalizedPR,
-  openAsk,
-  orphanedLine,
-  reportConcern,
-  responsibleOf,
-  sortTodos,
-  heldDelivery,
-  TODO_TONE_CLASS,
-  isAutoDone,
-  isCancelled,
-  isOverdue,
-  todoDueDay,
-  todoDueText,
-  shownStatus,
-  strikesThrough,
-  todoRestLook,
-  todoAgentState,
-  todoStatus,
-  todoSupervisorLabel,
-  unlinkAgentFromTodo,
-  unlinkSpaceFromTodo,
-  unseeTodo,
-  updateTodo,
-  type Todo,
-  type MergeTrainTodoBadge,
-  type PRFacts,
-  type TodoActiveBlocker,
-  type TodoAgent,
-  type TodoImage,
-  type TodoPatch,
-  type TodoDecision,
-  type TodoStatus,
-  type SessionLookup,
-  taskNow,
-} from "../lib/todos";
-import { todoLook, waitOf, type WaitReason } from "../lib/todo-wait-reason";
-import type { Interaction, Launcher, Machine, StatusMarkState } from "../lib/types";
-import { Button, cx, Dialog, IconButton, Loading, Menu, Spinner, toast, useMenu } from "../ui/atoms";
-import { contextMenuProps } from "../ui/context-menu";
-import { SHEET_QUERY } from "../ui/overlay";
-import type { MenuAt } from "../ui/menu-model";
-import { SearchField } from "../ui/SearchField";
-import { StatusMark } from "../ui/StatusMark";
-import { scrollBehavior } from "../ui/stream/motion";
-import { Icon } from "../ui/icons";
-import { FoldAllButton } from "../ui/FoldAllButton";
-import { SESSION_LIST_STYLE } from "../ui/list-metrics";
-import { formatDate, t } from "../i18n";
-import { treeStateLabel, type TreeState } from "../lib/todo-tree";
-import { groupTodosByProject, type TodoProjectGroup } from "../features/todos/project-groups";
-import { cancellationReason, formatAgentSource, formatTodoContext } from "../lib/todo-details";
-import { useCachedDirectionNames } from "../lib/direction-names";
-import { directionTitle, groupsByDirection, refreshDirectionTree, useDirectionTree, type Direction } from "../lib/direction-tree";
-import { DirectionCountsText } from "./DirectionMarks";
-import { FOLDED_SECTIONS, TRIAGE_SECTIONS, checksAsOpen, countsAsOpen, lastActivity, openMergePRs, sectionStartsFolded, supersededFailedStarts, triage, triageTodos, type OwnerNeed, type Triage, type TriageGroup, type TriageResult, type TriageRule, type TriageSection } from "../lib/todo-triage";
-import { orderWaitGroups } from "../lib/task-wait";
+  createContext,
+  lazy,
+  memo,
+  Suspense,
+  useCallback,
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type InputHTMLAttributes,
+  type ReactNode,
+  type RefObject,
+} from "react";
+import { BatchReorganizeBar } from "../components/BatchReorganizeBar";
+import { SharedBlockersStrip } from "../components/SharedBlockersStrip";
+import { TodoDirectionPicker } from "../components/TodoDirectionPicker";
+import { TodoParentPicker } from "../components/TodoParentPicker";
+import { ExternalSourcesEntry } from "../features/external-sources/ExternalSourcesEntry";
+import {
+  boardAttention,
+  boardSectionMap,
+  consumeBoardDirectionGroups,
+  consumeBoardStatusGroups,
+  isBoardOpen,
+} from "../features/todos/board-consumer";
+import { loadOlderClosed } from "../features/todos/closed-history";
 import { viewDrawOn } from "../features/todos/model/view-gates";
 import { drawnFromView, openAsDrawn } from "../features/todos/model/view-triage";
+import { pref, setPref, useTodoPreference } from "../features/todos/preferences";
+import { groupTodosByProject, type TodoProjectGroup } from "../features/todos/project-groups";
 import {
-  TODO_LIST_FILTERS,
-  TODO_LIST_SORTS,
+  formatRowRepoGate,
+  formatRowRepoGateTitle,
+  repoGatePRLabel,
+  repoGatePRLook,
+  repoGateReasonLabel,
+  repoGateTone,
+  shouldShowRowRepoGate,
+  type RepoGateTone,
+} from "../features/todos/repo-gate";
+import { TodoCausalTraceSection } from "../features/todos/TodoCausalTraceSection";
+import { formatDate, t } from "../i18n";
+import { api, apiBlob, credentialOwner, enc, errorText, getToken, subscribeCredentialOwner } from "../lib/api";
+import { foldedState } from "../lib/child-sessions";
+import { scoped, useScope } from "../lib/current-assistant";
+import { useCachedDirectionNames } from "../lib/direction-names";
+import { directionTitle, groupsByDirection, refreshDirectionTree, useDirectionTree, type Direction } from "../lib/direction-tree";
+import { retryKey, retryTask, useFeed } from "../lib/feed";
+import { sessionCard } from "../lib/folded-rows";
+import { activityOf, ago, clock, safeWebURL, shortPath, tabLabel } from "../lib/format";
+import { openFromPage } from "../lib/handoff";
+import { lazyPage } from "../lib/lazy-page";
+import { defaultManager, MANAGER_HEADER, sameManager, useShownManager } from "../lib/manager-choice";
+import { plainMarkdown } from "../lib/plain-markdown";
+import { hasRequestPieces } from "../lib/request-pieces";
+import type { Route } from "../lib/router";
+import { navigate } from "../lib/router";
+import { useScrollMemory } from "../lib/scroll-memory";
+import { composing } from "../lib/send-history";
+import { useAgentSessions } from "../lib/sessions";
+import { planTaskOf, retryLauncher, retryOnLauncher } from "../lib/start-retry";
+import { stateName, waitSummary } from "../lib/state-labels";
+import { dropTodo, getState, putTodo, refresh, refreshTodos, useStore } from "../lib/store";
+import { parkedLine, progressLine, reviewState } from "../lib/supervision";
+import { orderWaitGroups } from "../lib/task-wait";
+import { timeMs } from "../lib/times";
+import { dayKey, isCalendarMode, parseDayKey, startOfDay, type CalendarMode } from "../lib/todo-calendar";
+import { decisionSourceLabel } from "../lib/todo-decision-label";
+import { classifyTodoDetailTemplate, resolveWorkGoalActions } from "../lib/todo-detail-template";
+import { cancellationReason, formatAgentSource, seenCanFile } from "../lib/todo-details";
+import { createEffectiveDirectionResolver, type EffectiveDirection } from "../lib/todo-effective-direction";
+import { foldGoalTasks, nestSectionHierarchy, type GoalFoldResult, type GoalSummary, type SectionHierarchyEntry } from "../lib/todo-goal-fold";
+import {
   hiddenWaiting,
   isTodoKindFilter,
   isTodoListFilter,
@@ -116,15 +84,14 @@ import {
   matchesListFilter,
   sortTodosForList,
   sortTriageGroups,
+  TODO_LIST_FILTERS,
+  TODO_LIST_SORTS,
   type TodoKindFilter,
   type TodoListFilter,
   type TodoListSort,
 } from "../lib/todo-list-filter";
-import type { MenuItem } from "../ui/menu-model";
-import { foldGoalTasks, nestSectionHierarchy, type GoalFoldResult, type GoalSummary, type SectionHierarchyEntry } from "../lib/todo-goal-fold";
-import { createEffectiveDirectionResolver, type EffectiveDirection } from "../lib/todo-effective-direction";
-import { findSelectedBlocker, matchesSharedBlocker, parseSharedBlockers } from "../lib/todo-shared-blockers";
-import { SharedBlockersStrip } from "../components/SharedBlockersStrip";
+import { useOwnerNeeds, useTodoBoard, useTodoLookup, useTodoMinute } from "../lib/todo-owner-needs";
+import { projectChoices, projectNames, useTodoProjects } from "../lib/todo-projects";
 import {
   eligibleParentTargets,
   reorganizeDirectionOptions,
@@ -133,13 +100,9 @@ import {
   type ReorganizeDirectionOption,
   type TodoReorganizeRequest,
 } from "../lib/todo-reorganize";
-import { BatchReorganizeBar } from "../components/BatchReorganizeBar";
-import { TodoDirectionPicker } from "../components/TodoDirectionPicker";
-import { TodoParentPicker } from "../components/TodoParentPicker";
-import {
-  classifyTodoDetailTemplate,
-  resolveWorkGoalActions,
-} from "../lib/todo-detail-template";
+import { useRestoredTodos } from "../lib/todo-restore";
+import { setTodoSeen, todoSeenOn } from "../lib/todo-seen";
+import { findSelectedBlocker, matchesSharedBlocker, parseSharedBlockers } from "../lib/todo-shared-blockers";
 import {
   isPersonalSlimRow,
   repoCountOf,
@@ -149,50 +112,118 @@ import {
   type SlimCueTone,
   type SlimLine2BadgeKind,
 } from "../lib/todo-slim-row";
-import { DecisionQueuePanel, decisionQueueCandidates } from "../features/todos/DecisionQueuePanel";
-import { TodoCausalTraceSection } from "../features/todos/TodoCausalTraceSection";
-import { boardAttention, boardSectionMap, consumeBoardDirectionGroups, consumeBoardStatusGroups, isBoardOpen } from "../features/todos/board-consumer";
-import { loadOlderClosed } from "../features/todos/closed-history";
-import { pref, setPref, useTodoPreference } from "../features/todos/preferences";
-import { formatRowRepoGate, formatRowRepoGateTitle, repoGatePRLabel, repoGatePRLook, repoGateReasonLabel, repoGateTone, shouldShowRowRepoGate, type RepoGateTone } from "../features/todos/repo-gate";
-import { useRestoredTodos } from "../lib/todo-restore";
 import { stepsWords } from "../lib/todo-steps";
-import { useOwnerNeeds, useTodoBoard, useTodoLookup, useTodoMinute } from "../lib/todo-owner-needs";
-import { ReviewChecklist } from "./assistant/ReviewChecklist";
-import { VerificationReport } from "./assistant/VerificationReport";
-export { ReviewChecklist } from "./assistant/ReviewChecklist";
-import { parkedLine, progressLine, reviewState } from "../lib/supervision";
-import { prLink } from "./TodoStageBar";
-import { projectChoices, projectNames, useTodoProjects } from "../lib/todo-projects";
-import { useFolded } from "../lib/use-folded";
-import { stateName, waitSummary } from "../lib/state-labels";
-import { Empty, Segmented, Tag } from "./assistant/parts";
-import { OfflineState, useShownOffline } from "./ManagerParts";
-import { TodoCalendar, type CalendarSlot } from "./TodoCalendar";
-import { TodoBoard } from "./TodoBoard";
-import { dayKey, isCalendarMode, parseDayKey, startOfDay, type CalendarMode } from "../lib/todo-calendar";
-import type { Route } from "../lib/router";
-import { LatestReport, ReviewBadge } from "./assistant/Supervision";
-import { TodoStageBar } from "./TodoStageBar";
-import { TodoAskLine, TodoAskPanel } from "./TodoAsk";
-import { TaskCompletionCheck } from "./TaskCompletionCheck";
-import { useTodoField } from "./use-todo-field";
-import { todoUltracode } from "../lib/ultracode";
-import { UltraMark } from "./chat/Ultracode";
 import { boundThread, threadLine, threadName, todoThreadsOn, unbindTodoThread } from "../lib/todo-thread";
-import { setTodoSeen, todoSeenOn } from "../lib/todo-seen";
-import { seenCanFile } from "../lib/todo-details";
-import { retryKey, retryTask, useFeed } from "../lib/feed";
-import { planTaskOf, retryLauncher, retryOnLauncher } from "../lib/start-retry";
-import { dueChoices, dueOn, duePatch, MORNING_HOUR, remindChoices, todoRowMenu } from "./todo-row-menu";
-import { PageBoundary } from "./PageBoundary";
-import { imagePayload, pickAttachment, releaseAttachments, type LocalAttachment } from "../lib/attachments";
+import { treeStateLabel, type TreeState } from "../lib/todo-tree";
+import {
+  checksAsOpen,
+  countsAsOpen,
+  FOLDED_SECTIONS,
+  lastActivity,
+  openMergePRs,
+  sectionStartsFolded,
+  supersededFailedStarts,
+  triage,
+  TRIAGE_SECTIONS,
+  triageTodos,
+  type OwnerNeed,
+  type Triage,
+  type TriageGroup,
+  type TriageResult,
+  type TriageRule,
+  type TriageSection,
+} from "../lib/todo-triage";
+import { todoLook, waitOf, type WaitReason } from "../lib/todo-wait-reason";
+import {
+  addTodoExternalPRBlocker,
+  cancelTodoBlocker,
+  createTodo,
+  DECISIONS_FIRST,
+  deleteTodo,
+  fetchTodoDecisions,
+  fetchTodoMergeTrain,
+  heldDelivery,
+  isAutoDone,
+  isCancelled,
+  isLegacySpacesRouteError,
+  isOverdue,
+  makeSessionLookup,
+  mostUrgentAgent,
+  normalizedPR,
+  openAsk,
+  orphanedLine,
+  responsibleOf,
+  setDecisionSupersedes,
+  shownDecisions,
+  shownStatus,
+  sortTodos,
+  strikesThrough,
+  supersedeCandidates,
+  taskNow,
+  TODO_TONE_CLASS,
+  todoAgentState,
+  todoDueDay,
+  todoDueText,
+  todoRestLook,
+  todoStatus,
+  todoSupervisorLabel,
+  unlinkAgentFromTodo,
+  unlinkSpaceFromTodo,
+  unseeTodo,
+  updateTodo,
+  type DecisionsView,
+  type MergeTrainTodoBadge,
+  type PRFacts,
+  type SessionLookup,
+  type Todo,
+  type TodoActiveBlocker,
+  type TodoAgent,
+  type TodoDecision,
+  type TodoImage,
+  type TodoPatch,
+  type TodoStatus,
+} from "../lib/todos";
+import type { Interaction, Machine, StatusMarkState } from "../lib/types";
+import { todoUltracode } from "../lib/ultracode";
+import { usageLimitLabel } from "../lib/usage-limit";
+import { useFolded } from "../lib/use-folded";
+import { ONE_PANE, useMedia } from "../lib/viewport";
+import { Button, cx, Dialog, IconButton, Loading, Menu, Spinner, toast, useMenu } from "../ui/atoms";
 import { AttachmentTray } from "../ui/AttachmentTray";
+import { contextMenuProps } from "../ui/context-menu";
+import { FoldAllButton } from "../ui/FoldAllButton";
+import { Icon } from "../ui/icons";
+import { SESSION_LIST_STYLE } from "../ui/list-metrics";
+import type { MenuAt, MenuItem } from "../ui/menu-model";
+import { SearchField } from "../ui/SearchField";
+import { StatusMark } from "../ui/StatusMark";
+import { scrollBehavior } from "../ui/stream/motion";
+import { TodoRepositoryBindings } from "../ui/TaskRepositoryBindingsEditor";
+import { Empty, Segmented, Tag } from "./assistant/parts";
+import { ReviewChecklist } from "./assistant/ReviewChecklist";
+import { LatestReport, ReviewBadge } from "./assistant/Supervision";
+import { TaskWaitInfo } from "./assistant/TaskWaitInfo";
+import { VerificationReport } from "./assistant/VerificationReport";
+import { UltraMark } from "./chat/Ultracode";
+import { DirectionCountsText } from "./DirectionMarks";
+import { OfflineState, useShownOffline } from "./ManagerParts";
+import { PageBoundary } from "./PageBoundary";
+import { settingsHref } from "./settings/nav";
+import { TaskCompletionCheck } from "./TaskCompletionCheck";
+import { dueChoices, duePatch, MORNING_HOUR, remindChoices, todoRowMenu } from "./todo-row-menu";
+import { TodoAskLine, TodoAskPanel } from "./TodoAsk";
+import { TodoBoard } from "./TodoBoard";
+import { TodoCalendar, type CalendarSlot } from "./TodoCalendar";
+import { prLink, TodoStageBar } from "./TodoStageBar";
+import { useTodoField } from "./use-todo-field";
+
 import { askText } from "../features/todos/ask-text";
 import { localParts, safeISO, validDay } from "../features/todos/date-fields";
+import { decisionQueueCandidates } from "../features/todos/dialogs/decision-queue-candidates";
+import { DecisionQueuePanel, HandoverDialog, NewTodoDialog } from "../features/todos/dialogs/lazy-dialogs";
+import { DecisionDialog, ReportConcernDialog, TodoDueDialog } from "../features/todos/dialogs/TodoActionDialogs";
 import { TODO_IMAGE_LIMIT } from "../features/todos/image-limits";
 import { hasOpenOverlayModal, isEditableTarget } from "../features/todos/keyboard";
-export { localParts, safeISO, validDay } from "../features/todos/date-fields";
 
 /** What this browser was last on (#2029): the list or the calendar, the calendar's mode, and whether it shows done ones. */
 const VIEW_KEY = "persona.todos.view";
@@ -2589,6 +2620,7 @@ function TodoListView({
 function sectionSize(r: TriageResult, sec: TriageSection): number {
   return r.sections[sec].reduce((n, g) => n + g.members.length, 0);
 }
+
 /** The list's scroller: restores scroll position on return (audit item 88) and provides roving keyboard triage
  *  (ArrowUp/ArrowDown/j/k + Enter) across visible todo rows (#18345). */
 function TodoListScroller({
@@ -4574,7 +4606,6 @@ const TodoListItem = memo(function TodoListItem({
           </div>
         )}
 
-
         {/* Shelved: one tap brings it back (#3156); nothing is deleted */}
         {section === "shelved" && onRestore && (
           <div className="relative z-10 mt-1.5" onClick={(e) => e.stopPropagation()}>
@@ -4610,6 +4641,7 @@ function SeenButton({ onClick }: { onClick: () => void }) {
 }
 
 const PLAN_FIELD = "rounded-control border border-line bg-canvas px-2 py-1 text-[12.5px] text-ink outline-none focus:border-accent";
+
 /**
  * A date or time field of the detail's plan (audit item 2): it saves when the editing is done, not on each typed
  * digit. A day typed segment by segment is a valid date after its first digit, so saving then stored a day the user
@@ -4617,6 +4649,7 @@ const PLAN_FIELD = "rounded-control border border-line bg-canvas px-2 py-1 text-
  * changes save when the field is left or on Enter; a change made without typing (a pick in the browser's picker) saves
  * at once. What was typed shows until the save is through.
  */
+
 function PlanField({ value, onCommit, ...field }: { value: string; onCommit: (value: string) => Promise<void> } & Omit<InputHTMLAttributes<HTMLInputElement>, "value" | "onChange">) {
   const [draft, setDraft] = useState<string>();
   const mountedRef = useRef(true);
@@ -4942,6 +4975,7 @@ function TodoPlanLine({ todo }: { todo: Todo }) {
     </div>
   );
 }
+
 // ── Todo Detail ──────────────────────────────────────────────
 
 // A task's brief (#3822) comes with the first to-do that has one, not with the page.
@@ -4952,10 +4986,8 @@ const TaskBriefHistory = lazy(() => import("./assistant/TaskBrief").then((m) => 
 // the question a failed start's tab stopped on, answered on its page (#10365): only for such a failure
 const ShellQuestion = lazy(() => import("./ShellQuestionCard"));
 const TodoImageViewer = lazyPage(() => import("./chat/ImageViewer").then((m) => m.ImageViewer));
-const TODO_IMAGE_PARALLEL = 3;
 
-/** A picture picked for a new to-do and still being made ready to go with it (NewTodoDialog). */
-type PreparingImage = { id: string; name: string; file: File };
+const TODO_IMAGE_PARALLEL = 3;
 
 type TodoImageEntry = {
   id: string;
@@ -8285,1002 +8317,8 @@ function DecisionsSection({
   );
 }
 
-/** ⌘↩ / Ctrl+↩ anywhere in a dialog's form submits it (audit item 70), as New Agent, Compose and the inbox's hand-off do
- *  (lib/shortcuts.ts keeps Mod+Enter for dialogs); a multi-line field keeps Enter for its new lines. The form's own
- *  submit decides, so one busy or incomplete stays as it is. */
-function submitOnModEnter(e: React.KeyboardEvent<HTMLFormElement>) {
-  if (e.defaultPrevented || e.key !== "Enter" || !(e.metaKey || e.ctrlKey) || composing(e.nativeEvent)) return;
-  e.preventDefault();
-  e.currentTarget.requestSubmit();
-}
+export { ReviewChecklist } from "./assistant/ReviewChecklist";
 
-function ReportConcernDialog({ todo, onClose }: { todo: Todo; onClose: () => void }) {
-  const [report, setReport] = useState("");
-  const [busy, setBusy] = useState(false);
-  const fieldId = useId();
-  const hintId = useId();
-  const canSubmit = report.trim().length > 0 && !busy;
-  const close = () => { if (!busy) onClose(); };
+export { localParts, safeISO, validDay } from "../features/todos/date-fields";
 
-  const submit = async (e: React.FormEvent<HTMLFormElement>) => {
-    e.preventDefault();
-    if (!canSubmit) return;
-    setBusy(true);
-    try {
-      await reportConcern(todo.id, report);
-      await refreshTodos();
-      await refresh();
-      onClose();
-      toast(t("todos.report_concern_success"), "ok");
-    } catch (err) {
-      toast(t("todos.action_failed", { error: errorText(err) }), "error");
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <Dialog open onClose={close} title={t("todos.report_concern_title")}>
-      <form onSubmit={submit} onKeyDown={submitOnModEnter} className="flex flex-col gap-3.5">
-        <p id={hintId} className="wrap-break-word text-meta text-ink-3">{t("todos.report_concern_hint", { title: todo.title })}</p>
-        <div>
-          <label htmlFor={fieldId} className="mb-1 block text-label font-medium text-ink-2">{t("todos.report_concern_label")}</label>
-          <textarea
-            id={fieldId}
-            aria-describedby={hintId}
-            rows={3}
-            required
-            autoFocus
-            readOnly={busy}
-            value={report}
-            onChange={(e) => setReport(e.target.value)}
-            placeholder={t("todos.report_concern_placeholder")}
-            className="w-full resize-y rounded-control border border-line bg-canvas px-3 py-1.5 text-meta text-ink outline-none focus:border-accent"
-          />
-        </div>
-        <div className="mt-2 flex flex-wrap justify-end gap-2">
-          <Button tone="secondary" disabled={busy} onClick={close}>{t("common.cancel")}</Button>
-          <Button tone="accent" type="submit" disabled={!canSubmit} busy={busy}>{t("todos.report_concern_submit")}</Button>
-        </div>
-      </form>
-    </Dialog>
-  );
-}
-
-function DecisionDialog({
-  open,
-  todoId,
-  supersedes,
-  onClose,
-  onSaved,
-}: {
-  open: boolean;
-  todoId: string;
-  supersedes?: TodoDecision;
-  onClose: () => void;
-  onSaved: () => Promise<void>;
-}) {
-  const [question, setQuestion] = useState("");
-  const [choice, setChoice] = useState("");
-  const [reason, setReason] = useState("");
-  const [busy, setBusy] = useState(false);
-
-  useEffect(() => {
-    if (open) {
-      setQuestion(supersedes?.question ?? "");
-      setChoice("");
-      setReason("");
-    }
-  }, [open, supersedes]);
-
-  const submit = async (e?: React.FormEvent) => {
-    e?.preventDefault();
-    if (!question.trim() || !choice.trim() || busy) return;
-    setBusy(true);
-    try {
-      await addTodoDecision(todoId, { question, choice, reason, supersedes_id: supersedes?.id });
-      await onSaved();
-      toast(supersedes ? t("todos.superseded_toast") : t("todos.recorded"), "ok");
-      onClose();
-    } catch (err) {
-      toast(t("todos.save_failed", { error: errorText(err) }), "error");
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const field = "w-full rounded-control border border-line bg-canvas px-3 py-1.5 text-[13.5px] text-ink outline-none focus:border-accent";
-  return (
-    <Dialog open={open} onClose={onClose} title={supersedes ? t("todos.supersede") : t("todos.decision_title")}>
-      <form onSubmit={submit} onKeyDown={submitOnModEnter} className="flex flex-col gap-3.5">
-        {supersedes && (
-          <p className="text-[12.5px] leading-[1.6] text-ink-3">
-            {t("todos.supersede_hint", { choice: supersedes.choice })}
-          </p>
-        )}
-        <div>
-          <label htmlFor="decision-question" className="mb-1 block text-[12px] font-medium text-ink-2">{t("todos.question")}</label>
-          <input id="decision-question" type="text" required autoFocus={!supersedes} value={question}
-            onChange={(e) => setQuestion(e.target.value)} placeholder={t("todos.question_placeholder")} className={field} />
-        </div>
-        <div>
-          <label htmlFor="decision-choice" className="mb-1 block text-[12px] font-medium text-ink-2">{t("todos.choice")}</label>
-          <input id="decision-choice" type="text" required autoFocus={Boolean(supersedes)} value={choice}
-            onChange={(e) => setChoice(e.target.value)} placeholder={t("todos.choice_placeholder")} className={field} />
-        </div>
-        <div>
-          <label htmlFor="decision-reason" className="mb-1 block text-[12px] font-medium text-ink-2">{t("todos.reason_optional")}</label>
-          <textarea id="decision-reason" rows={2} value={reason} onChange={(e) => setReason(e.target.value)}
-            placeholder={t("todos.reason_placeholder")} className={cx(field, "resize-y text-[13px]")} />
-        </div>
-        <div className="mt-2 flex justify-end gap-2">
-          <Button tone="secondary" onClick={onClose}>
-            {t("common.cancel")}
-          </Button>
-          <Button tone="accent" type="submit" disabled={!question.trim() || !choice.trim() || busy} busy={busy}>
-            {supersedes ? t("todos.supersede") : t("todos.record")}
-          </Button>
-        </div>
-      </form>
-    </Dialog>
-  );
-}
-
-// ── New Todo Dialog ──────────────────────────────────────────
-
-function NewTodoDialog({
-  open,
-  manager,
-  owner,
-  slot,
-  todosV2,
-  directions = [],
-  onClose,
-  onCreated,
-}: {
-  open: boolean;
-  manager: string;
-  owner: string;
-  /** Made on the calendar (#2029): due there, a moment or a whole day; the calendar stays in front once it is saved. */
-  slot?: CalendarSlot;
-  todosV2?: boolean;
-  directions?: readonly ReorganizeDirectionOption[];
-  onClose: () => void;
-  onCreated: (id: string) => void;
-}) {
-  const repositoryContext = useRepositoryRequestContext(manager, owner);
-  const [repositoryBindings, setRepositoryBindings] = useState<CreateRepositoryBindings>();
-  const [repositoryCatalog, setRepositoryCatalog] = useState<RepositoryCatalog>();
-  const creating = useRef(false);
-  const [title, setTitle] = useState("");
-  const [notes, setNotes] = useState("");
-  const [v2ItemType, setV2ItemType] = useState<"" | "personal" | "task">("");
-  const [v2DirectionId, setV2DirectionId] = useState("");
-  const [v2Priority, setV2Priority] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [failure, setFailure] = useState("");
-  const [attachments, setAttachments] = useState<LocalAttachment[]>([]);
-  const imagesSupported = useStore((s) => s.features.includes("todo_images"));
-  const keptAttachments = useRef<LocalAttachment[]>([]);
-  // pictures picked and still being made ready (lib/todo-image.ts, #13797), in the order picked; the tray shows them by
-  // name until they are
-  const [preparing, setPreparing] = useState<PreparingImage[]>([]);
-  const queued = useRef<PreparingImage[]>([]);
-  const pumping = useRef(false);
-  const operationId = useRef(uuid());
-  const operationKey = useRef("");
-  const imageInput = useRef<HTMLInputElement>(null);
-  const [dueDay, setDueDay] = useState("");
-  const [dueTime, setDueTime] = useState("");
-  const [allDay, setAllDay] = useState(true);
-  const repositoryIdentities = useMemo(() => new Map((repositoryCatalog?.repositories ?? []).map((entry) => [entry.id, entry] as const)), [repositoryCatalog]);
-  const cleanBindings = repositoryBindings ? cleanRepositoryDraft(repositoryBindings.repositories) : [];
-  const duplicateLinks = repositoryBindings ? repositoryDuplicateLink(cleanBindings, repositoryIdentities) : false;
-  const bindingsValid = !repositoryBindings || validRepositoryDraft(cleanBindings, repositoryIdentities);
-
-  useEffect(() => () => {
-    queued.current = [];
-    releaseAttachments(keptAttachments.current);
-  }, []);
-  useEffect(() => {
-    if (!open) return;
-    operationId.current = uuid();
-    operationKey.current = "";
-    setFailure("");
-    queued.current = [];
-    setPreparing([]);
-    releaseAttachments(keptAttachments.current);
-    keptAttachments.current = [];
-    setAttachments([]);
-  }, [open]);
-
-  useEffect(() => {
-    if (open) {
-      setTitle("");
-      setNotes("");
-      setV2ItemType("");
-      setV2DirectionId("");
-      setV2Priority("");
-      if (slot) {
-        setDueDay(dayKey(slot.at ?? slot.day));
-        setDueTime(slot.at !== undefined ? localParts(slot.at).time : "09:00");
-        setAllDay(slot.at === undefined);
-      } else {
-        setDueDay("");
-        setDueTime("");
-        setAllDay(true);
-      }
-    }
-  }, [open, slot]);
-
-  const discardImages = () => {
-    queued.current = [];
-    setPreparing([]);
-    releaseAttachments(keptAttachments.current);
-    keptAttachments.current = [];
-    setAttachments([]);
-  };
-  const cancel = () => {
-    if (creating.current) return;
-    discardImages();
-    onClose();
-  };
-  const addImages = (files: FileList | File[]) => {
-    if (creating.current) return;
-    const picked: PreparingImage[] = [];
-    let problem = "";
-    for (const file of Array.from(files)) {
-      if (keptAttachments.current.length + queued.current.length + picked.length >= TODO_IMAGE_LIMIT) {
-        problem = t("todos.images_limit", { max: TODO_IMAGE_LIMIT });
-        break;
-      }
-      if (file.type !== "image/png" && file.type !== "image/jpeg") {
-        problem = t("todos.image_type", { name: file.name });
-        continue;
-      }
-      picked.push({ id: uuid(), name: file.name || "image.png", file });
-    }
-    setFailure(problem);
-    if (!picked.length) return;
-    queued.current = [...queued.current, ...picked];
-    setPreparing(queued.current);
-    void prepareQueued();
-  };
-  /** Makes the queued pictures ready one at a time (a large one is decoded whole, so never several at once). One removed
-   *  meanwhile, or picked before the dialog closed, is dropped when it is done; one that cannot be made ready says so
-   *  under the others, which stay, as does the draft. */
-  const prepareQueued = async () => {
-    if (pumping.current) return;
-    pumping.current = true;
-    try {
-      for (let next = queued.current[0]; next; next = queued.current[0]) {
-        let done: { file: File } | { error: string };
-        try {
-          const { prepareTodoImage } = await import("../lib/todo-image");
-          done = await prepareTodoImage(next.file);
-        } catch (error) {
-          done = { error: errorText(error) };
-        }
-        if (queued.current[0] !== next) continue;
-        queued.current = queued.current.slice(1);
-        setPreparing(queued.current);
-        if ("error" in done) {
-          const error = done.error;
-          setFailure((shown) => (shown ? `${shown}\n${error}` : error));
-          continue;
-        }
-        keptAttachments.current = [...keptAttachments.current, pickAttachment(done.file)];
-        setAttachments(keptAttachments.current);
-      }
-    } finally {
-      pumping.current = false;
-    }
-  };
-  const removeImage = (id: string) => {
-    if (creating.current) return;
-    queued.current = queued.current.filter((image) => image.id !== id);
-    setPreparing(queued.current);
-    releaseAttachments(keptAttachments.current.filter((image) => image.id === id));
-    const next = keptAttachments.current.filter((image) => image.id !== id);
-    keptAttachments.current = next;
-    setAttachments(next);
-    setFailure("");
-  };
-
-  /** What the due input says: due on the day, or at the calendar slot's time. */
-  const due = (): { due_at?: string; due_date?: string } | undefined => {
-    if (!parseDayKey(dueDay)) return undefined;
-    if (!slot) return todosV2 ? { due_date: dueDay } : undefined;
-    if (allDay || !/^\d{2}:\d{2}$/.test(dueTime)) return { due_date: dueDay };
-    const [h, m] = dueTime.split(":").map(Number);
-    const at = new Date(parseDayKey(dueDay)!);
-    at.setHours(h, m, 0, 0);
-    return { due_at: at.toISOString() };
-  };
-
-  const v2Plan = () => {
-    if (!todosV2) return undefined;
-    const plan: { item_type?: "personal" | "task"; direction_id?: string; priority?: string } = {};
-    if (v2ItemType) plan.item_type = v2ItemType;
-    if (v2DirectionId) plan.direction_id = v2DirectionId;
-    if (v2Priority) plan.priority = v2Priority;
-    return Object.keys(plan).length > 0 ? plan : undefined;
-  };
-
-  const submit = async (e?: React.FormEvent) => {
-    e?.preventDefault();
-    if (!title.trim() || creating.current || queued.current.length || !bindingsValid || !repositoryContext.isCurrent()) return;
-    if (keptAttachments.current.length > 0 && !imagesSupported) {
-      setFailure(t("lib-todos.images_unsupported"));
-      return;
-    }
-    const plan = v2Plan();
-    const nextOperationKey = JSON.stringify({
-      title: title.trim(), notes: notes.trim(), due: due(), plan, repositoryBindings,
-      images: keptAttachments.current.map((image) => image.id),
-    });
-    if (nextOperationKey !== operationKey.current) {
-      operationKey.current = nextOperationKey;
-      operationId.current = uuid();
-    }
-    creating.current = true;
-    setBusy(true);
-    setFailure("");
-    try {
-      const imagesPayload = keptAttachments.current.length
-        ? await Promise.all(keptAttachments.current.map(async (image) => ({
-            id: image.id,
-            name: image.name,
-            ...await imagePayload(image.file),
-          })))
-        : undefined;
-      const creation = imagesPayload || plan
-        ? {
-            ...(imagesPayload ? { operationId: operationId.current, images: imagesPayload } : {}),
-            ...(plan ? { plan } : {}),
-          }
-        : undefined;
-      const duePayload = due();
-      const repoDue = plan ? ({ ...(duePayload ?? {}), ...plan } as { due_at?: string; due_date?: string }) : duePayload;
-      const todo = repositoryBindings
-        ? await createTodoWithRepositories(repositoryContext, title, notes, repoDue, repositoryBindings, repositoryIdentities, creation)
-        : await createTodo(title, notes, duePayload, creation);
-      if (!repositoryContext.isCurrent()) return;
-      putTodo({ ...todo, manager: todo.manager || repositoryContext.manager }, true);
-      void refreshTodos().catch(() => {});
-      toast(t("todos.created"), "ok");
-      discardImages();
-      onClose();
-      if (slot) return; // the calendar stays, the new one on it
-      onCreated(todo.id);
-      navigate(`/todos?id=${encodeURIComponent(todo.id)}`);
-    } catch (err) {
-      if (repositoryContext.isCurrent()) {
-        const message = t("todos.create_failed", { error: errorText(err) });
-        setFailure(message);
-        toast(message, "error");
-      }
-    } finally {
-      creating.current = false;
-      setBusy(false);
-    }
-  };
-
-  return (
-    <Dialog open={open} onClose={cancel} title={t("todos.new_todo")}>
-      <form onSubmit={submit} onKeyDown={submitOnModEnter} className="flex flex-col gap-3.5">
-        <div>
-          <label className="mb-1 block text-[12px] font-medium text-ink-2">{t("todos.title_label")}</label>
-          <input
-            type="text"
-            required
-            autoFocus
-            value={title}
-            onChange={(e) => setTitle(e.target.value)}
-            placeholder={t("todos.new_title_placeholder")}
-            className="w-full rounded-control border border-line bg-canvas px-3 py-1.5 text-[13.5px] text-ink outline-none focus:border-accent"
-          />
-        </div>
-
-        {todosV2 && (
-          <div
-            data-testid="todo-new-v2-strip"
-            className="flex flex-wrap items-center gap-1.5"
-          >
-            <select
-              aria-label={t("todos.detail_item_type_label")}
-              data-testid="todo-new-item-type"
-              value={v2ItemType}
-              onChange={(e) => setV2ItemType(e.target.value as "" | "personal" | "task")}
-              className="h-7.5 rounded-control border border-line bg-inset px-2 text-submeta text-ink outline-none focus:border-accent"
-            >
-              <option value="">{t("todos.v2_new_type_auto")}</option>
-              <option value="personal">{t("todos.item_type_personal")}</option>
-              <option value="task">{t("todos.item_type_task")}</option>
-            </select>
-            {directions.length > 0 && (
-              <select
-                aria-label={t("todos.detail_change_direction")}
-                data-testid="todo-new-direction"
-                value={v2DirectionId}
-                onChange={(e) => setV2DirectionId(e.target.value)}
-                className="h-7.5 max-w-44 rounded-control border border-line bg-inset px-2 text-submeta text-ink outline-none focus:border-accent"
-              >
-                <option value="">{t("todos.v2_new_direction_none")}</option>
-                {directions.map((d) => (
-                  <option key={d.id} value={d.id}>{d.label}</option>
-                ))}
-              </select>
-            )}
-            {!slot && (
-              <input
-                type="date"
-                aria-label={t("todos.due_label")}
-                data-testid="todo-new-due-day"
-                value={dueDay}
-                onChange={(e) => setDueDay(e.target.value)}
-                className="h-7.5 rounded-control border border-line bg-inset px-2 text-submeta text-ink outline-none focus:border-accent"
-              />
-            )}
-            <select
-              aria-label={t("todos.priority_label")}
-              data-testid="todo-new-priority"
-              value={v2Priority}
-              onChange={(e) => setV2Priority(e.target.value)}
-              className="h-7.5 rounded-control border border-line bg-inset px-2 text-submeta text-ink outline-none focus:border-accent"
-            >
-              <option value="">{t("todos.priority_normal")}</option>
-              <option value="high">{t("todos.priority_option_high")}</option>
-              <option value="low">{t("todos.priority_low")}</option>
-            </select>
-          </div>
-        )}
-
-        {slot && (
-          <div data-testid="todo-new-due">
-            <label className="mb-1 block text-[12px] font-medium text-ink-2">{t("todos.due_label")}</label>
-            <div className="flex flex-wrap items-center gap-2">
-              <input
-                type="date"
-                data-testid="todo-new-due-day"
-                value={dueDay}
-                onChange={(e) => setDueDay(e.target.value)}
-                className="rounded-control border border-line bg-canvas px-2.5 py-1.5 text-[13px] text-ink outline-none focus:border-accent"
-              />
-              {!allDay && (
-                <input
-                  type="time"
-                  data-testid="todo-new-due-time"
-                  value={dueTime}
-                  onChange={(e) => setDueTime(e.target.value)}
-                  className="rounded-control border border-line bg-canvas px-2.5 py-1.5 text-[13px] text-ink outline-none focus:border-accent"
-                />
-              )}
-              <label className="flex cursor-pointer items-center gap-1.5 text-[12.5px] text-ink-2">
-                <input type="checkbox" data-testid="todo-new-all-day" checked={allDay} onChange={(e) => setAllDay(e.target.checked)} className="accent-accent" />
-                {t("todos.calendar_all_day")}
-              </label>
-            </div>
-          </div>
-        )}
-
-        <div>
-          <label className="mb-1 block text-[12px] font-medium text-ink-2">{t("todos.notes_optional")}</label>
-          <textarea
-            rows={3}
-            value={notes}
-            onChange={(e) => setNotes(e.target.value)}
-            placeholder={t("todos.new_notes_placeholder")}
-            className="w-full resize-y rounded-control border border-line bg-canvas px-3 py-1.5 text-[13px] text-ink outline-none focus:border-accent"
-          />
-        </div>
-
-        {imagesSupported && (
-        <div>
-          <input
-            ref={imageInput}
-            type="file"
-            accept="image/jpeg,image/png"
-            multiple
-            hidden
-            disabled={busy}
-            aria-label={t("todos.add_images")}
-            onChange={(e) => {
-              if (e.currentTarget.files) addImages(e.currentTarget.files);
-              e.currentTarget.value = "";
-            }}
-          />
-          <Button tone="quiet" icon="plus" className="touch-hit whitespace-nowrap" disabled={busy || attachments.length + preparing.length >= TODO_IMAGE_LIMIT} onClick={() => imageInput.current?.click()}>
-            {t("todos.add_images")}
-          </Button>
-          <p className="mt-1 text-submeta text-ink-3">{t("todos.images_hint", { max: TODO_IMAGE_LIMIT })}</p>
-          {attachments.length + preparing.length > 0 && (
-            <div className="mt-2">
-              <AttachmentTray attachments={[...attachments, ...preparing]} onRemove={busy ? undefined : removeImage} />
-              {preparing.length > 0 && (
-                <p role="status" data-testid="todo-images-preparing" className="mt-1.5 flex items-center gap-1.5 text-submeta text-ink-3">
-                  <Spinner />
-                  {t("todos.images_preparing", { count: preparing.length })}
-                </p>
-              )}
-            </div>
-          )}
-        </div>
-        )}
-
-        <NewTodoRepositoryBindings context={repositoryContext} value={repositoryBindings} onChange={setRepositoryBindings} pending={busy} onCatalog={setRepositoryCatalog} />
-        {!bindingsValid && <p role="alert" className="text-submeta text-red">{t(duplicateLinks ? "task-repositories.duplicate_link" : "task-repositories.draft_invalid")}</p>}
-        {failure && <p role="alert" className="whitespace-pre-line text-meta text-red">{failure}</p>}
-
-        <div className="mt-2 flex justify-end gap-2">
-          <Button tone="secondary" disabled={busy} onClick={cancel}>
-            {t("common.cancel")}
-          </Button>
-          <Button tone="accent" type="submit" disabled={!title.trim() || busy || preparing.length > 0 || !bindingsValid} busy={busy}>
-            {busy && attachments.length > 0 ? t("todos.images_uploading") : t("todos.create")}
-          </Button>
-        </div>
-      </form>
-    </Dialog>
-  );
-}
-
-// ── Due Date Dialog ──────────────────────────────────────────
-
-/** A row menu's Due date › Pick a date… (#4429): any day, starting from the one it is due on (else today). A to-do due
- *  at a time keeps the time (`duePatch`). It stays open, with the toast, when the save fails. */
-function TodoDueDialog({ todo, onClose, onSave }: { todo: Todo; onClose: () => void; onSave: (patch: TodoPatch) => Promise<boolean> }) {
-  const [day, setDay] = useState(() => dayKey(dueOn(todo) ?? Date.now()));
-  const [busy, setBusy] = useState(false);
-  const picked = parseDayKey(day);
-  const submit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (picked === undefined || busy) return;
-    setBusy(true);
-    if (await onSave(duePatch(todo, picked))) onClose();
-    else setBusy(false);
-  };
-  return (
-    <Dialog open onClose={onClose} title={t("todos-menu.due")}>
-      <form onSubmit={submit} className="flex flex-col gap-3.5">
-        <div>
-          <label htmlFor="todo-due-pick" className="mb-1 block text-[12px] font-medium text-ink-2">{t("todos.due_label")}</label>
-          <input
-            id="todo-due-pick"
-            type="date"
-            required
-            autoFocus
-            data-testid="todo-due-pick"
-            value={day}
-            onChange={(e) => setDay(e.target.value)}
-            className="rounded-control border border-line bg-canvas px-2.5 py-1.5 text-[13px] text-ink outline-none focus:border-accent"
-          />
-        </div>
-        <div className="mt-2 flex justify-end gap-2">
-          <Button tone="secondary" onClick={onClose}>
-            {t("common.cancel")}
-          </Button>
-          <Button tone="accent" type="submit" disabled={picked === undefined || busy} busy={busy}>
-            {t("common.save")}
-          </Button>
-        </div>
-      </form>
-    </Dialog>
-  );
-}
-
-// ── Handover to Agent Dialog ─────────────────────────────────
-
-export function HandoverDialog({
-  open,
-  todo,
-  machines,
-  onClose,
-}: {
-  open: boolean;
-  todo: Todo;
-  machines: Machine[];
-  onClose: () => void;
-}) {
-  const [tab, setTab] = useState<"new" | "existing">("new");
-  const [prompt, setPrompt] = useState("");
-  const [busy, setBusy] = useState(false);
-  const mountedRef = useRef(true);
-  const sessionGenRef = useRef(0);
-  const inFlightGenRef = useRef(-1);
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      sessionGenRef.current += 1;
-      inFlightGenRef.current = -1;
-    };
-  }, []);
-  useEffect(() => {
-    sessionGenRef.current += 1;
-    inFlightGenRef.current = -1;
-    setBusy(false);
-  }, [open, todo.id]);
-  const phone = useMedia(SHEET_QUERY);
-  const pickLabel = useId();
-
-  // For "new":
-  const onlineMachines = useMemo(() => machines.filter((m) => m.online), [machines]);
-  const [mid, setMid] = useState(() => onlineMachines[0]?.id ?? "");
-  const machine = onlineMachines.find((m) => m.id === mid);
-  const [cwd, setCwd] = useState("");
-  const [launchers, setLaunchers] = useState<Launcher[]>([]);
-  const [launchersOf, setLaunchersOf] = useState("");
-  // What Model settings › Agents runs on this computer, as the hub says (null: no launcher default); undefined until the list
-  // is in, and from an older hub, which has no default to follow.
-  const [hubDefault, setHubDefault] = useState<LauncherDefault | null | undefined>(undefined);
-  // "": the default (the hub resolves it at the start, as New Agent's "Default: …")
-  const [launcher, setLauncher] = useState("");
-
-  // For "existing":
-  const { sessions: allSessions } = useFullAgentSessions(open);
-  const eligibleSessions = useMemo(() => {
-    const online = new Set(onlineMachines.map((m) => m.id));
-    const linked = new Set((todo.agents ?? []).filter((a) => !a.released_at).map((a) => `${a.machine_id}/${a.session_id}`));
-    return allSessions.filter((s) => !s.assistant && online.has(s.machine_id) && sessionCan(s, "send")).sort((a, b) =>
-      Number(linked.has(`${b.machine_id}/${b.session_id}`)) - Number(linked.has(`${a.machine_id}/${a.session_id}`))
-      || byTime(b.updated_at, a.updated_at)
-      || a.machine_id.localeCompare(b.machine_id) || a.session_id.localeCompare(b.session_id));
-  }, [allSessions, onlineMachines, todo.agents]);
-  const [selectedKey, setSelectedKey] = useState("");
-
-  // The form starts over when the dialog opens. While it is open the lists change with every push of a session or a
-  // machine: what is typed stays, and the picked agent / computer changes only once it is gone from its list.
-  const wasOpen = useRef(false);
-  useEffect(() => {
-    const opening = open && !wasOpen.current;
-    wasOpen.current = open;
-    if (!open) return;
-    if (opening) setPrompt("");
-    if (!mid || !onlineMachines.some((m) => m.id === mid)) {
-      setMid(onlineMachines[0]?.id ?? "");
-    }
-    const first = eligibleSessions[0];
-    setSelectedKey((key) => opening || !eligibleSessions.some((s) => `${s.machine_id}/${s.session_id}` === key)
-      ? first ? `${first.machine_id}/${first.session_id}` : ""
-      : key);
-  }, [open, onlineMachines, eligibleSessions]);
-
-  useEffect(() => {
-    if (!open) return;
-    // another computer's list is not this one's; an empty computer selection clears it
-    setLaunchers([]);
-    setLaunchersOf("");
-    setHubDefault(undefined);
-    setLauncher("");
-    if (!mid) return;
-    const controller = new AbortController();
-    const owner = credentialOwner();
-    machineLaunchers(mid, { signal: controller.signal })
-      .then((r) => {
-        if (controller.signal.aborted || owner !== credentialOwner()) return;
-        setLaunchersOf(JSON.stringify([mid, owner]));
-        const ls = r.launchers ?? [];
-        setLaunchers(ls);
-        setHubDefault(r.default);
-        // the default the user configured, as New Agent starts from it (#4384); an older hub has none: the first this computer
-        // can start now, not one its terminal can't run (#1643)
-        setLauncher(r.default !== undefined ? "" : initialLauncher(null, ls));
-      })
-      .catch((e) => { if (!controller.signal.aborted) toast(errorText(e), "error"); });
-    return () => controller.abort();
-  }, [open, mid]);
-
-  const previewCard = useMemo(() => {
-    return formatTodoContext(todo.title, todo.notes);
-  }, [todo]);
-  // the default is held to what it runs here
-  const pickedBlock = launcherBlock(launchers.find((l) => l.name === (launcher || hubDefault?.provider)));
-  const defaultChoice = hubDefault ? defaultLabel(hubDefault, "", launchers) : t("newagent.follow_model_settings");
-
-  // A failed start (#3713) is closed on the hub, which refuses a hand-over to a done to-do (#1856): handing it over reopens
-  // it first, only then, so a dialog closed without a choice leaves it as it was.
-  const reopenFailed = async () => {
-    if (todo.done_at && todo.start_error) await updateTodo(todo.id, { done: false });
-  };
-
-  const submitNew = async () => {
-    const gen = sessionGenRef.current;
-    if (!machine || inFlightGenRef.current === gen) return;
-    inFlightGenRef.current = gen;
-    setBusy(true);
-    let succeeded = false;
-    try {
-      await reopenFailed();
-      if (!mountedRef.current || sessionGenRef.current !== gen) return;
-      const fullText = [previewCard, prompt.trim()].filter(Boolean).join("\n\n");
-      // It only queues the start and opens the new agent's page, which says how it went: no success toast before the hub
-      // has answered (#1856).
-      const inline = launchersOf === JSON.stringify([mid, credentialOwner()])
-        ? inlineTextStart(launchers.find((l) => l.name === (launcher || hubDefault?.provider)), currentHosts(machine).default, fullText, 0)
-        : undefined;
-      launchAgent({
-        machineId: mid,
-        cwd: cwd.trim(),
-        launcher,
-        text: fullText,
-        attachments: [],
-        todoId: todo.id,
-        ...inline,
-      });
-      succeeded = true;
-      onClose();
-    } catch (e) {
-      if (mountedRef.current && sessionGenRef.current === gen) toast(t("todos.launch_failed", { error: errorText(e) }), "error");
-    } finally {
-      if (!succeeded) {
-        if (inFlightGenRef.current === gen) inFlightGenRef.current = -1;
-        if (mountedRef.current && sessionGenRef.current === gen) setBusy(false);
-      }
-    }
-  };
-
-  const submitExisting = async () => {
-    const gen = sessionGenRef.current;
-    const s = eligibleSessions.find((x) => `${x.machine_id}/${x.session_id}` === selectedKey);
-    if (!s || inFlightGenRef.current === gen) return;
-    inFlightGenRef.current = gen;
-    setBusy(true);
-    let succeeded = false;
-    try {
-      await reopenFailed();
-      if (!mountedRef.current || sessionGenRef.current !== gen) return;
-      const fullText = [previewCard, prompt.trim()].filter(Boolean).join("\n\n");
-      const clientMsgId = uuid();
-      await api(`/sessions/${enc(s.machine_id)}/${enc(s.session_id)}/messages`, {
-        method: "POST",
-        json: {
-          text: fullText,
-          client_msg_id: clientMsgId,
-          todo_id: todo.id,
-        },
-      });
-      await refreshTodos();
-      await refresh();
-      if (!mountedRef.current || sessionGenRef.current !== gen) return;
-      succeeded = true;
-      toast(t("todos.sent"), "ok");
-      onClose();
-      openFromPage({ name: "session", mid: s.machine_id, sid: s.session_id });
-    } catch (e) {
-      if (mountedRef.current && sessionGenRef.current === gen) toast(t("todos.send_failed", { error: errorText(e) }), "error");
-    } finally {
-      if (!succeeded) {
-        if (inFlightGenRef.current === gen) inFlightGenRef.current = -1;
-        if (mountedRef.current && sessionGenRef.current === gen) setBusy(false);
-      }
-    }
-  };
-
-  const actions = (
-    <>
-      <Button tone="secondary" onClick={onClose}>
-        {t("common.cancel")}
-      </Button>
-      {tab === "new" ? (
-        <Button tone="accent" onClick={submitNew} disabled={!machine || busy} busy={busy}>
-          {t("todos.launch_and_hand")}
-        </Button>
-      ) : (
-        <Button
-          tone="accent"
-          onClick={submitExisting}
-          disabled={!selectedKey || busy || eligibleSessions.length === 0}
-          busy={busy}
-        >
-          {t("todos.send_and_hand")}
-        </Button>
-      )}
-    </>
-  );
-
-  // The arrows move the pick through the Existing agent rows, and the focus with it, round from the last to the first.
-  const pickByArrow = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    const step = e.key === "ArrowDown" || e.key === "ArrowRight" ? 1 : e.key === "ArrowUp" || e.key === "ArrowLeft" ? -1 : 0;
-    if (!step) return;
-    e.preventDefault();
-    const n = eligibleSessions.length;
-    const at = eligibleSessions.findIndex((s) => `${s.machine_id}/${s.session_id}` === selectedKey);
-    const i = at < 0 ? (step > 0 ? 0 : n - 1) : (at + step + n) % n;
-    setSelectedKey(`${eligibleSessions[i].machine_id}/${eligibleSessions[i].session_id}`);
-    e.currentTarget.querySelector<HTMLElement>(`[data-choice="${i}"]`)?.focus();
-  };
-
-  // On a phone the buttons are the sheet's footer, above the keyboard as in the other sheets; wide, they end the form.
-  return (
-    <Dialog open={open} onClose={onClose} title={t("todos.hand_over")} width={520} footer={phone ? actions : undefined}>
-      <div className="flex flex-col gap-4">
-        {/* Tab Switcher: a finger's height on a touch screen, not touch-hit, whose reach would cover the title's ✕ */}
-        <div className="flex rounded-control bg-field p-0.5">
-          <button
-            type="button"
-            onClick={() => setTab("new")}
-            className={cx(
-              "flex-1 rounded-[6px] py-1 text-[13px] font-medium transition-colors pointer-coarse:min-h-11",
-              tab === "new" ? "bg-surface text-ink shadow-hairline" : "text-ink-3 hover:text-ink-2",
-            )}
-          >
-            {t("todos.tab_new")}
-          </button>
-          <button
-            type="button"
-            onClick={() => setTab("existing")}
-            className={cx(
-              "flex-1 rounded-[6px] py-1 text-[13px] font-medium transition-colors pointer-coarse:min-h-11",
-              tab === "existing" ? "bg-surface text-ink shadow-hairline" : "text-ink-3 hover:text-ink-2",
-            )}
-          >
-            {t("todos.tab_existing")}
-          </button>
-        </div>
-
-        {/* Tab 1: New Agent */}
-        {tab === "new" && (
-          <div className="flex flex-col gap-3">
-            <div>
-              <label className="mb-1 block text-[12px] font-medium text-ink-2">{t("todos.computer")}</label>
-              <select
-                value={mid}
-                onChange={(e) => setMid(e.target.value)}
-                className="w-full rounded-control border border-line bg-canvas px-2.5 py-1.5 text-[13px] text-ink outline-none"
-              >
-                {onlineMachines.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.name}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div>
-              <label className="mb-1 block text-[12px] font-medium text-ink-2">{t("todos.cwd_optional")}</label>
-              <input
-                type="text"
-                placeholder={t("todos.cwd_placeholder")}
-                value={cwd}
-                onChange={(e) => setCwd(e.target.value)}
-                className="w-full rounded-control border border-line bg-canvas px-2.5 py-1.5 text-[13px] text-ink outline-none focus:border-accent"
-              />
-            </div>
-
-            {(launchers.length > 0 || hubDefault !== undefined) && (
-              <div>
-                <label className="mb-1 block text-[12px] font-medium text-ink-2">{t("todos.launcher")}</label>
-                <select
-                  data-testid="todo-handoff-launcher"
-                  value={launcher}
-                  onChange={(e) => setLauncher(e.target.value)}
-                  className="w-full rounded-control border border-line bg-canvas px-2.5 py-1.5 text-[13px] text-ink outline-none"
-                >
-                  {hubDefault !== undefined && <option value="">{defaultChoice}</option>}
-                  {usableFirst(launchers).map((l) => {
-                    const block = launcherBlock(l);
-                    // still a choice (a start that works clears it), with why, after the ones that can start (#1643)
-                    return (
-                      <option key={l.name} value={l.name}>
-                        {block ? `${providerLabel(l)} · ${block.reason}` : providerLabel(l)}
-                      </option>
-                    );
-                  })}
-                </select>
-                {pickedBlock && (
-                  <p data-testid="todo-handoff-blocked" className="mt-1.5 flex min-w-0 items-start gap-1.5 text-[11.5px] leading-snug text-ink-3">
-                    <Icon name="warning" size={12} className="mt-px shrink-0 text-orange" />
-                    <span className="min-w-0">{pickedBlock.reason}</span>
-                  </p>
-                )}
-                {/* add, hide or restore launchers (#4384): Settings › Model providers, as New Agent's entry */}
-                <button
-                  type="button"
-                  data-testid="todo-handoff-manage-launchers"
-                  onClick={() => {
-                    onClose();
-                    navigate(settingsHref("models", null, false, null, "providers"));
-                  }}
-                  className="mt-1.5 inline-flex items-center gap-1 text-[11.5px] font-medium whitespace-nowrap text-accent-ink hover:underline"
-                >
-                  <Icon name="gear" size={11} />
-                  {t("newagent.manage_launchers")}
-                </button>
-              </div>
-            )}
-          </div>
-        )}
-
-        {/* Tab 2: Existing Agent */}
-        {tab === "existing" && (
-          <div>
-            <label id={pickLabel} className="mb-1 block text-[12px] font-medium text-ink-2">{t("todos.pick_agent")}</label>
-            {eligibleSessions.length === 0 ? (
-              <div className="py-6 text-center text-[12.5px] text-ink-3">{t("todos.no_live_agents")}</div>
-            ) : (
-              // one radio group: Tab reaches the picked agent, the arrows move the pick
-              <div role="radiogroup" aria-labelledby={pickLabel} onKeyDown={pickByArrow} className="max-h-44 overflow-y-auto rounded-control border border-line p-1">
-                {eligibleSessions.map((s, i) => {
-                  const key = `${s.machine_id}/${s.session_id}`;
-                  const isSel = key === selectedKey;
-                  const st = activityOf(s);
-                  return (
-                    <button
-                      type="button"
-                      role="radio"
-                      aria-checked={isSel}
-                      tabIndex={isSel || (!selectedKey && i === 0) ? 0 : -1}
-                      data-choice={i}
-                      key={key}
-                      onClick={() => setSelectedKey(key)}
-                      className={cx(
-                        "flex w-full cursor-pointer items-center justify-between gap-2 rounded px-2.5 py-1.5 text-left text-[12.5px] transition-colors pointer-coarse:min-h-11",
-                        isSel ? "bg-accent-ink text-surface" : "hover:bg-hover text-ink",
-                      )}
-                      // the page's text rendering, which a browser resets on a button: the rows look as they did as divs
-                      // (inline, so the first screen's stylesheet gets no rule for one dialog)
-                      style={{ textRendering: "inherit" }}
-                    >
-                      <span className="block min-w-0">
-                        <span className="flex min-w-0 items-center gap-2">
-                          <StatusMark state={st} size="sm" />
-                          <span className="truncate font-medium">{s.title || s.cwd || t("todos.unnamed")}</span>
-                          <span className={cx("text-[11px]", isSel ? "text-surface" : "text-ink-3")}>
-                            {s.space_name || s.machine_id}
-                          </span>
-                        </span>
-                        {st === "offline" && (
-                          <span className={cx("block text-[11px]", isSel ? "text-surface" : "text-ink-3")}>
-                            {t("todos.closed_resume")}
-                          </span>
-                        )}
-                      </span>
-                      {isSel && <Icon name="check" size={13} stroke={2.5} />}
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        )}
-
-        {/* Prompt Input */}
-        <div>
-          <label className="mb-1 block text-[12px] font-medium text-ink-2">{t("todos.prompt_label")}</label>
-          <textarea
-            rows={2}
-            value={prompt}
-            onChange={(e) => setPrompt(e.target.value)}
-            // ⌘↩ / Ctrl+↩ hands it over, as the dialog's button (submitOnModEnter)
-            onKeyDown={(e) => {
-              if (e.key !== "Enter" || !(e.metaKey || e.ctrlKey) || composing(e.nativeEvent)) return;
-              e.preventDefault();
-              if (busy) return;
-              if (tab === "new") void (machine && submitNew());
-              else void submitExisting();
-            }}
-            placeholder={t("todos.prompt_placeholder")}
-            className="w-full resize-none rounded-control border border-line bg-canvas px-3 py-1.5 text-[13px] text-ink outline-none focus:border-accent"
-          />
-        </div>
-
-        {/* Context Preview Card */}
-        <div>
-          <label className="mb-1 block text-[11px] font-medium text-ink-3">{t("todos.preview")}</label>
-          <div className="flex flex-col gap-1 rounded-control bg-field p-2.5 shadow-hairline">
-            <div className="rounded border-l-2 border-accent bg-surface px-2.5 py-1.5 text-left shadow-hairline">
-              <div className="text-[11.5px] font-medium text-ink-2">{t("todos.preview_todo", { title: todo.title })}</div>
-              {todo.notes && <div className="mt-0.5 line-clamp-2 text-[12px] text-ink-3">{todo.notes}</div>}
-            </div>
-            {prompt.trim() && (
-              <div className="mt-1 px-1 text-[13px] whitespace-pre-wrap text-ink">{prompt.trim()}</div>
-            )}
-          </div>
-        </div>
-
-        {!phone && <div className="mt-2 flex justify-end gap-2">{actions}</div>}
-      </div>
-    </Dialog>
-  );
-}
+export { HandoverDialog } from "../features/todos/dialogs/lazy-dialogs";
