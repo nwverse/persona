@@ -262,6 +262,8 @@ final class AppModel {
     @ObservationIgnored private var sessionIndex: [SessionKey: Session] = [:]
     /// Sessions a Branch to New Chat is being made from (fork): a second tap waits for the first.
     @ObservationIgnored private var forking: Set<SessionKey> = []
+    /// Continue in a New Chat's op id per session, kept until the hub answers so a retry is the same start.
+    @ObservationIgnored private var continuing: [SessionKey: UUID] = [:]
     /// Sessions a Rewind to Here is running in (#2915): the node drives Claude's /rewind, up to a minute and a half.
     private(set) var rewinding: Set<SessionKey> = []
     /// One observable cell per session a view has looked up (`session(_:)`): a view showing one session is drawn again
@@ -4935,6 +4937,31 @@ final class AppModel {
             Haptics.success()
             return new
         } catch {
+            show(error)
+            return nil
+        }
+    }
+
+    /// Continue in a New Chat (#18249, the web's `useContinueInNewChat`): a fresh Agent on the same computer, folder and
+    /// launcher that carries this one's latest compact summary or recent messages, listed at once. The previous Agent stays
+    /// as it is. Returns the new session's key; the Agents chat switches to it itself.
+    @discardableResult
+    func continueInNewChat(_ key: SessionKey) async -> SessionKey? {
+        guard let api = api(key.group), forking.insert(key).inserted else { return nil } // one at a time per session
+        defer { forking.remove(key) }
+        let opID = continuing[key] ?? UUID()
+        continuing[key] = opID
+        do {
+            let next = try await api.continueInNewChat(key, opID: opID)
+            continuing[key] = nil
+            adopt(next)
+            toast = Toast(String(localized: "The new chat is ready. You can archive the previous one."), style: .success)
+            Haptics.success()
+            return next.key
+        } catch {
+            // A refusal (4xx) is final: the next tap starts afresh. A lost or still-running answer (202, 5xx, no answer)
+            // keeps the op id.
+            if let e = error as? APIError, (400..<500).contains(e.status) { continuing[key] = nil }
             show(error)
             return nil
         }

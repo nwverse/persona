@@ -247404,6 +247404,215 @@
           }
         }
       }
+    },
+    "Idle for over 5 minutes, so its cache has likely expired.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Idle for over 5 minutes, so its cache has likely expired."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "5 分以上操作がなかったため、キャッシュは期限切れの可能性が高いです。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "闲置超过 5 分钟，缓存多半已过期。"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Idle for over an hour, so its cache has likely expired.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Idle for over an hour, so its cache has likely expired."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1 時間以上操作がなかったため、キャッシュは期限切れの可能性が高いです。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "闲置超过 1 小时，缓存多半已过期。"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Idle for a while, so its cache may have expired.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Idle for a while, so its cache may have expired."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "しばらく操作がなかったため、キャッシュが期限切れの可能性があります。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "闲置较久，缓存可能已过期。"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "%@ The next message rewrites about %@ tokens, about %@ more at list prices.": {
+      "comment": "The expired prompt cache line: the first sentence (idle for how long), the tokens, the extra cost",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ The next message rewrites about %2$@ tokens, about %3$@ more at list prices."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@次のメッセージで約 %2$@ トークンを再書き込みし、定価で約 %3$@ 多くかかります。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@下一条消息要重写约 %2$@ token，按标价约多花 %3$@。"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "%@ The next message rewrites about %@ tokens and costs much more than usual.": {
+      "comment": "The expired prompt cache line without a price: the first sentence (idle for how long), the tokens",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ The next message rewrites about %2$@ tokens and costs much more than usual."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@次のメッセージで約 %2$@ トークンを再書き込みするため、普段よりかなり高くなります。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@下一条消息要重写约 %2$@ token，会比平时贵很多。"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Dismiss cache notice": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dismiss cache notice"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "キャッシュの通知を閉じる"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "关闭缓存提醒"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Continue in a New Chat": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Continue in a New Chat"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新しいチャットで続ける"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在新会话中继续"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Compact First": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Compact First"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "先に圧縮"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "先压缩"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "The new chat is ready. You can archive the previous one.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The new chat is ready. You can archive the previous one."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新しいチャットができました。前のチャットをアーカイブできます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新会话已创建，你可以归档之前的会话。"
+          }
+        }
+      },
+      "extractionState": "manual"
     }
   },
   "version": "1.0"
