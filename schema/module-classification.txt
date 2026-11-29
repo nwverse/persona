@@ -268,6 +268,8 @@ go server/internal/shareproof core
 go server/internal/shareproxy core
 go server/internal/shellcmd core
 go server/internal/slowlinksoak core
+go server/internal/startdir core
+go server/internal/startdir/settle core
 go server/internal/streams core
 go server/internal/subscriptions core
 go server/internal/subscriptionsui core
@@ -406,6 +408,7 @@ web web/src/i18n/locales core
 web web/src/lib core
 web web/src/lib/configuration core
 web web/src/lib/html-runtime core
+web web/src/lib/testdata core
 web web/src/modules core
 web web/src/sharing core
 web web/src/showcase core
@@ -415,6 +418,7 @@ web web/src/test core
 web web/src/text-lookup core
 web web/src/ui core
 web web/src/ui/brands core
+web web/src/ui/engines core
 web web/src/ui/font-assets core
 web web/src/ui/model-panel core
 web web/src/ui/stream core
