@@ -28,7 +28,7 @@ func TestUpdateSettingSerializesIndependentPools(t *testing.T) {
 		}
 	}
 
-	firstEntered, releaseFirst, secondStarted := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	firstEntered, releaseFirst := make(chan struct{}), make(chan struct{})
 	first, second := make(chan error, 1), make(chan error, 1)
 	go func() {
 		_, err := db.UpdateSetting(ctx, key, func(raw json.RawMessage) (json.RawMessage, error) {
@@ -50,7 +50,6 @@ func TestUpdateSettingSerializesIndependentPools(t *testing.T) {
 		t.Fatal(ctx.Err())
 	}
 	go func() {
-		close(secondStarted)
 		raw, err := other.UpdateSetting(ctx, key, patch("inbox", true))
 		if err == nil {
 			var committed map[string]bool
@@ -62,7 +61,28 @@ func TestUpdateSettingSerializesIndependentPools(t *testing.T) {
 		}
 		second <- err
 	}()
-	<-secondStarted
+	check := time.NewTicker(5 * time.Millisecond)
+	defer check.Stop()
+	for {
+		var blocked bool
+		err := db.pool.QueryRow(ctx, `SELECT EXISTS (
+			SELECT 1 FROM pg_stat_activity WHERE datname = current_database()
+				AND cardinality(pg_blocking_pids(pid)) > 0
+		)`).Scan(&blocked)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if blocked {
+			break
+		}
+		select {
+		case err := <-second:
+			t.Fatalf("a second writer finished before the first released its transaction: %v", err)
+		case <-check.C:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
 	close(releaseFirst)
 	if err := <-first; err != nil {
 		t.Fatal(err)
