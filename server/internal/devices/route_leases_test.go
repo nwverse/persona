@@ -23,6 +23,7 @@ type routeLeaseTestNode struct {
 	epochPrefix  string
 	sends        []map[string]any
 	events       []nodeNote
+	eventCh      chan nodeNote
 	doctorResp   map[string]any
 	sendErr      error
 	sendHook     func(attempt int, params map[string]any) error
@@ -35,7 +36,7 @@ func startRouteLeaseFixture(t *testing.T, caps []string) (*Devices, *Machine, *f
 	store := newMemStore()
 	d := New(Options{Hub: host, Store: store})
 	fullCaps := append(slices.Clone(nodeproto.Required), caps...)
-	tn := &routeLeaseTestNode{capabilities: slices.Clone(fullCaps)}
+	tn := &routeLeaseTestNode{capabilities: slices.Clone(fullCaps), eventCh: make(chan nodeNote, 32)}
 
 	c2sR, c2sW := io.Pipe()
 	s2cR, s2cW := io.Pipe()
@@ -95,9 +96,14 @@ func startRouteLeaseFixture(t *testing.T, caps []string) (*Devices, *Machine, *f
 	m.mu.Unlock()
 	mgrPeer.OnEvent = m.onEvent
 	nodePeer.OnEvent = func(event string, params json.RawMessage) {
+		note := nodeNote{event: event, params: slices.Clone(params)}
 		tn.mu.Lock()
-		tn.events = append(tn.events, nodeNote{event: event, params: slices.Clone(params)})
+		tn.events = append(tn.events, note)
 		tn.mu.Unlock()
+		select {
+		case tn.eventCh <- note:
+		default:
+		}
 	}
 
 	d.mu.Lock()
@@ -680,34 +686,28 @@ func TestRouteEpochFencingAndSingleReroute(t *testing.T) {
 		d, m, _, tn, _, _ := startRouteLeaseFixture(t, caps)
 		pushSessions(t, m, makeMultiAppServerRow("c0de-ev", r1, r2))
 
-		waitFenceEvents := func(want int) []nodeNote {
+		waitFenceEvent := func() nodeNote {
 			t.Helper()
-			deadline := time.Now().Add(2 * time.Second)
-			for time.Now().Before(deadline) {
-				tn.mu.Lock()
-				var got []nodeNote
-				for _, ev := range tn.events {
+			timer := time.NewTimer(2 * time.Second)
+			defer timer.Stop()
+			for {
+				select {
+				case ev := <-tn.eventCh:
 					if ev.event == nodeproto.EventRouteFence {
-						got = append(got, ev)
+						return ev
 					}
+				case <-timer.C:
+					t.Fatalf("timed out waiting for %s event", nodeproto.EventRouteFence)
+					return nodeNote{}
 				}
-				tn.mu.Unlock()
-				if len(got) >= want {
-					return got
-				}
-				time.Sleep(5 * time.Millisecond)
 			}
-			tn.mu.Lock()
-			defer tn.mu.Unlock()
-			t.Fatalf("timed out waiting for %d %s events, got %d", want, nodeproto.EventRouteFence, len(tn.events))
-			return nil
 		}
 
 		// Initial lease emits 1 fence event.
-		evs := waitFenceEvents(1)
+		ev1 := waitFenceEvent()
 		l1, _ := d.SessionRouteLease("box", "c0de-ev")
-		if !strings.Contains(string(evs[0].params), string(l1.Epoch)) {
-			t.Fatalf("initial fence event = %s, want epoch %s", evs[0].params, l1.Epoch)
+		if !strings.Contains(string(ev1.params), string(l1.Epoch)) {
+			t.Fatalf("initial fence event = %s, want epoch %s", ev1.params, l1.Epoch)
 		}
 
 		// Unchanged list push emits zero additional fence events.
@@ -715,10 +715,10 @@ func TestRouteEpochFencingAndSingleReroute(t *testing.T) {
 		// Failover to as-2 emits a second fence event with the new epoch.
 		r1Dead := proto.SessionRoute{Kind: proto.SessionRouteAppServer, ID: "as-1", Live: false, Loaded: false}
 		pushSessions(t, m, makeMultiAppServerRow("c0de-ev", r1Dead, r2))
-		evs = waitFenceEvents(2)
+		ev2 := waitFenceEvent()
 		l2, _ := d.SessionRouteLease("box", "c0de-ev")
-		if !strings.Contains(string(evs[1].params), string(l2.Epoch)) || !strings.Contains(string(evs[1].params), `"as-2"`) {
-			t.Fatalf("failover fence event = %s, want as-2 epoch %s", evs[1].params, l2.Epoch)
+		if !strings.Contains(string(ev2.params), string(l2.Epoch)) || !strings.Contains(string(ev2.params), `"as-2"`) {
+			t.Fatalf("failover fence event = %s, want as-2 epoch %s", ev2.params, l2.Epoch)
 		}
 	})
 }
