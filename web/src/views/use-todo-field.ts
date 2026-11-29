@@ -5,13 +5,19 @@ import { refreshTodos } from "../lib/store";
 function newDraft(remote: string) {
   return {
     value: remote, remote, revision: 0, savedRevision: 0, sentRevision: -1,
-    saving: false, queued: undefined as { revision: number; leaving: boolean } | undefined,
+    saving: false, saved: false, savedTimer: undefined as ReturnType<typeof setTimeout> | undefined,
+    queued: undefined as { revision: number; leaving: boolean } | undefined,
     listeners: new Set<() => void>(),
   };
 }
 
 const drafts = new Map<string, ReturnType<typeof newDraft>>();
-onCredentialChange(() => drafts.clear());
+onCredentialChange(() => {
+  for (const draft of drafts.values()) {
+    if (draft.savedTimer) clearTimeout(draft.savedTimer);
+  }
+  drafts.clear();
+});
 
 /** A keyed edit survives selection changes until its own revision is acknowledged. */
 export function useTodoField({
@@ -25,9 +31,16 @@ export function useTodoField({
   onError: (error: unknown) => void;
 }) {
   const [draft] = useState(() => drafts.get(key) ?? newDraft(remote));
-  const [state, setState] = useState(() => ({ value: draft.value, saving: draft.saving }));
+  const [state, setState] = useState(() => ({ value: draft.value, saving: draft.saving, saved: draft.saved }));
   const publish = () => draft.listeners.forEach((listener) => listener());
   const current = () => owner === credentialOwner();
+  const clearSavedFlag = () => {
+    if (draft.savedTimer) {
+      clearTimeout(draft.savedTimer);
+      draft.savedTimer = undefined;
+    }
+    draft.saved = false;
+  };
   const keepDraft = () => {
     if (draft.savedRevision === draft.revision) drafts.delete(key);
     else drafts.set(key, draft);
@@ -40,8 +53,18 @@ export function useTodoField({
   }, [draft, remote]);
 
   const edit = (value: string) => {
+    clearSavedFlag();
     draft.value = value;
     draft.revision++;
+    draft.queued = undefined;
+    keepDraft();
+    publish();
+  };
+
+  const revert = () => {
+    clearSavedFlag();
+    draft.value = draft.remote;
+    draft.savedRevision = draft.revision;
     draft.queued = undefined;
     keepDraft();
     publish();
@@ -66,6 +89,7 @@ export function useTodoField({
     // A failed write stays available to retry when the field is opened again.
     if (leaving && revision === draft.sentRevision) return;
     draft.sentRevision = revision;
+    clearSavedFlag();
     draft.saving = true;
     publish();
     let succeeded = false;
@@ -74,7 +98,17 @@ export function useTodoField({
       if (!current()) return;
       draft.remote = saved;
       draft.savedRevision = revision;
-      if (draft.revision === revision) draft.value = saved;
+      if (draft.revision === revision) {
+        draft.value = saved;
+        if (!leaving) {
+          draft.saved = true;
+          draft.savedTimer = setTimeout(() => {
+            draft.saved = false;
+            draft.savedTimer = undefined;
+            publish();
+          }, 2000);
+        }
+      }
       keepDraft();
       succeeded = true;
     } catch (error) {
@@ -94,7 +128,7 @@ export function useTodoField({
   const flush = useRef(save);
   flush.current = save;
   useEffect(() => {
-    const update = () => setState({ value: draft.value, saving: draft.saving });
+    const update = () => setState({ value: draft.value, saving: draft.saving, saved: draft.saved });
     draft.listeners.add(update);
     update();
     return () => {
@@ -103,5 +137,5 @@ export function useTodoField({
     };
   }, [draft]);
 
-  return { value: state.value, saving: state.saving, edit, save: () => save() };
+  return { value: state.value, saving: state.saving, saved: state.saved, edit, revert, save: () => save() };
 }

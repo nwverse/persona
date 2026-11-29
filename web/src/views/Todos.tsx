@@ -183,7 +183,7 @@ import { setTodoSeen, todoSeenOn } from "../lib/todo-seen";
 import { seenCanFile } from "../lib/todo-details";
 import { retryKey, retryTask, useFeed } from "../lib/feed";
 import { planTaskOf, retryLauncher, retryOnLauncher } from "../lib/start-retry";
-import { dueOn, duePatch, todoRowMenu } from "./todo-row-menu";
+import { dueChoices, dueOn, duePatch, MORNING_HOUR, remindChoices, todoRowMenu } from "./todo-row-menu";
 import { PageBoundary } from "./PageBoundary";
 import { imagePayload, pickAttachment, releaseAttachments, type LocalAttachment } from "../lib/attachments";
 import { AttachmentTray } from "../ui/AttachmentTray";
@@ -1495,6 +1495,7 @@ function TodoListView({
                 onToggleReleased={() => setShowReleased((v) => !v)}
                 open={checksAsOpen(selectedTodo, sectionOf.get(selectedTodo.id))}
                 onToggleDone={(open) => toggleDone(selectedTodo, open)}
+                onToggleSubtaskDone={(child, open) => toggleDone(child, open)}
                 onOpenHandover={() => openHandover()}
                 onOpenTodo={(id) => navigate(calendarRoute(calendarMode, anchor, id))}
                 onDeleteClick={() => askDelete(selectedTodo.id)}
@@ -2130,6 +2131,7 @@ function TodoListView({
               onToggleReleased={() => setShowReleased((v) => !v)}
               open={checksAsOpen(activeTodo, sectionOf.get(activeTodo.id))}
               onToggleDone={(open) => toggleDone(activeTodo, open)}
+              onToggleSubtaskDone={(child, open) => toggleDone(child, open)}
               onOpenHandover={() => openHandover()}
               onOpenTodo={openFromList}
               onDeleteClick={() => askDelete(activeTodo.id)}
@@ -4222,6 +4224,23 @@ function TodoPlanEditor({ todo: confirmed, todosV2, owner }: { todo: Todo; todos
   const remindParts = Number.isFinite(remindAt) ? localParts(remindAt) : undefined;
   const remind = remindParts?.day ? `${remindParts.day}T${remindParts.time}` : "";
   const moment = (day: string, time: string) => safeISO(`${day}T${time}`);
+  const now = Date.now();
+  const duePreset = todosV2 ? dueChoices(now) : undefined;
+  const remindPreset = todosV2 ? remindChoices(now) : undefined;
+  const remindNextWeekMs = duePreset
+    ? (() => {
+        const d = new Date(duePreset.nextWeek);
+        d.setHours(MORNING_HOUR, 0, 0, 0);
+        return d.getTime();
+      })()
+    : 0;
+  const presetBtnClass = (active: boolean) =>
+    cx(
+      "touch-hit inline-flex h-6 items-center rounded-chip px-1.5 text-submeta whitespace-nowrap transition-colors focus-visible:outline-2 focus-visible:outline-accent",
+      active
+        ? "bg-field font-medium text-ink shadow-hairline"
+        : "text-ink-3 hover:bg-hover hover:text-ink-2",
+    );
   return (
     <div
       className={cx(
@@ -4231,7 +4250,7 @@ function TodoPlanEditor({ todo: confirmed, todosV2, owner }: { todo: Todo; todos
       data-testid="todo-plan"
       aria-busy={pending.length > 0}
     >
-      <span className="inline-flex items-center gap-1.5">
+      <span className={cx("inline-flex flex-wrap items-center gap-1.5", todosV2 && !due.day && "text-ink-3")}>
         <Icon name="calendar" size={13} stroke={2} />
         <span className="whitespace-nowrap">{t("todos.due_label")}</span>
         <PlanField
@@ -4262,8 +4281,48 @@ function TodoPlanEditor({ todo: confirmed, todosV2, owner }: { todo: Todo; todos
             data-testid="todo-plan-due-time"
           />
         )}
+        {todosV2 && duePreset && (
+          <span className="inline-flex items-center gap-0.5" data-testid="todo-plan-due-presets">
+            <button
+              type="button"
+              data-testid="todo-plan-due-today"
+              onClick={() => void save(duePatch(todo, duePreset.today))}
+              className={presetBtnClass(due.day === dayKey(duePreset.today))}
+            >
+              {t("todos-menu.due_today")}
+            </button>
+            <button
+              type="button"
+              data-testid="todo-plan-due-tomorrow"
+              onClick={() => void save(duePatch(todo, duePreset.tomorrow))}
+              className={presetBtnClass(due.day === dayKey(duePreset.tomorrow))}
+            >
+              {t("todos-menu.due_tomorrow")}
+            </button>
+            <button
+              type="button"
+              data-testid="todo-plan-due-next-week"
+              onClick={() => void save(duePatch(todo, duePreset.nextWeek))}
+              className={presetBtnClass(due.day === dayKey(duePreset.nextWeek))}
+            >
+              {t("todos-menu.due_next_week")}
+            </button>
+            {due.day && (
+              <button
+                type="button"
+                data-testid="todo-plan-due-clear"
+                aria-label={t("todos.due_clear")}
+                title={t("todos.due_clear")}
+                onClick={() => void save({ due_at: null })}
+                className="touch-hit inline-flex h-6 w-6 items-center justify-center rounded-chip text-ink-3 transition-colors hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-accent"
+              >
+                <Icon name="x" size={11} stroke={2} />
+              </button>
+            )}
+          </span>
+        )}
       </span>
-      <span className="inline-flex items-center gap-1.5">
+      <span className={cx("inline-flex flex-wrap items-center gap-1.5", todosV2 && !remind && "text-ink-3")}>
         <Icon name="bell" size={13} stroke={2} />
         <span className="whitespace-nowrap">{t("todos.remind_label")}</span>
         <PlanField
@@ -4278,6 +4337,46 @@ function TodoPlanEditor({ todo: confirmed, todosV2, owner }: { todo: Todo; todos
           }}
           data-testid="todo-plan-remind"
         />
+        {todosV2 && remindPreset && (
+          <span className="inline-flex items-center gap-0.5" data-testid="todo-plan-remind-presets">
+            <button
+              type="button"
+              data-testid="todo-plan-remind-today"
+              onClick={() => void save({ remind_at: new Date(remindPreset.inHour).toISOString() })}
+              className={presetBtnClass(Boolean(remindParts?.day && duePreset && remindParts.day === dayKey(duePreset.today)))}
+            >
+              {t("todos-menu.due_today")}
+            </button>
+            <button
+              type="button"
+              data-testid="todo-plan-remind-tomorrow"
+              onClick={() => void save({ remind_at: new Date(remindPreset.tomorrow).toISOString() })}
+              className={presetBtnClass(Boolean(remindParts?.day && duePreset && remindParts.day === dayKey(duePreset.tomorrow)))}
+            >
+              {t("todos-menu.due_tomorrow")}
+            </button>
+            <button
+              type="button"
+              data-testid="todo-plan-remind-next-week"
+              onClick={() => void save({ remind_at: new Date(remindNextWeekMs).toISOString() })}
+              className={presetBtnClass(Boolean(remindParts?.day && duePreset && remindParts.day === dayKey(duePreset.nextWeek)))}
+            >
+              {t("todos-menu.due_next_week")}
+            </button>
+            {remind && (
+              <button
+                type="button"
+                data-testid="todo-plan-remind-clear"
+                aria-label={t("todos.remind_clear")}
+                title={t("todos.remind_clear")}
+                onClick={() => void save({ remind_at: null })}
+                className="touch-hit inline-flex h-6 w-6 items-center justify-center rounded-chip text-ink-3 transition-colors hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-accent"
+              >
+                <Icon name="x" size={11} stroke={2} />
+              </button>
+            )}
+          </span>
+        )}
       </span>
       <span className={cx("inline-flex items-center gap-1.5", todosV2 && "text-ink-3")}>
         <Icon name="flag" size={13} stroke={2} />
@@ -4294,14 +4393,14 @@ function TodoPlanEditor({ todo: confirmed, todosV2, owner }: { todo: Todo; todos
           <option value="low">{t("todos.priority_low")}</option>
         </select>
       </span>
-      <span className={cx("inline-flex min-w-0 items-center gap-1.5", todosV2 && "max-w-full")}>
+      <span className={cx("inline-flex min-w-0 items-center gap-1.5", todosV2 && "max-w-full", todosV2 && !todo.project && "text-ink-3")}>
         <Icon name="folder" size={13} stroke={2} className="shrink-0" />
         <span className="whitespace-nowrap">{t("todos.project_label")}</span>
         <select
           aria-label={t("todos.project_label")}
           value={todo.project ?? ""}
           onChange={(e) => void save({ project: e.target.value })}
-          className={cx(PLAN_FIELD, todosV2 ? "min-w-0 max-w-md truncate" : "max-w-56 truncate")}
+          className={cx(PLAN_FIELD, todosV2 ? "min-w-0 max-w-md truncate" : "max-w-56 truncate", todosV2 && !todo.project && "text-ink-3")}
           data-testid="todo-plan-project"
         >
           <option value="">{t("todos.project_none")}</option>
@@ -4566,8 +4665,18 @@ export function activeBlockerLink(raw: string): { url: string; label: string } |
   return { url: u.href, label: path ? `${u.host}${path}` : u.host };
 }
 
+const EXTERNAL_PR_PATH_RE = /^\/[^/]+\/.+\/(?:pull|merge_requests)\/[1-9]\d*\/?$/i;
+
 export function validateExternalPRUrl(raw: string): string | null {
-  return safeWebURL(raw, true) ?? null;
+  const safe = safeWebURL(raw, true);
+  if (!safe) return null;
+  try {
+    const u = new URL(safe);
+    if (!EXTERNAL_PR_PATH_RE.test(u.pathname)) return null;
+    return safe;
+  } catch {
+    return null;
+  }
 }
 
 /** Compact inline form to add an external PR blocker edge under todos_v2 (#16199). */
@@ -4874,22 +4983,26 @@ function TodoActiveBlockersStrip({
  */
 function TodoDetailFocusBanner({
   todo,
+  lookup,
   allTodosById,
   onOpenTodo,
   mergeTrainBadge,
   canAddPR,
   addingPROpen,
   onToggleAddPR,
+  prBlockerForm,
   cancellingBlockerId,
   onCancelBlocker,
 }: {
   todo: Todo;
+  lookup?: SessionLookup;
   allTodosById?: ReadonlyMap<string, Todo>;
   onOpenTodo?: (id: string) => void;
   mergeTrainBadge?: MergeTrainTodoBadge;
   canAddPR: boolean;
   addingPROpen: boolean;
   onToggleAddPR: () => void;
+  prBlockerForm?: ReactNode;
   cancellingBlockerId: string | null;
   onCancelBlocker: (blockerId: string) => void;
 }) {
@@ -4902,6 +5015,9 @@ function TodoDetailFocusBanner({
   const blockers = todo.active_blockers && todo.active_blockers.length > 0 ? todo.active_blockers : undefined;
   const repoGate = todo.repo_gate;
   const hasWait = todo.wait != null;
+  const legacyParkedMerges = !hasWait && !repoGate && triage(todo, lookup, Date.now()).section === "parked"
+    ? openMergePRs(todo, Date.now())
+    : [];
   const waitMergedIntoBlockers = Boolean(
     hasWait && todo.wait && blockers && waitDuplicatesActiveBlockers(todo.wait, blockers, allTodosById),
   );
@@ -5069,13 +5185,33 @@ function TodoDetailFocusBanner({
         </div>
       ),
     });
+  } else if (legacyParkedMerges.length > 0) {
+    entries.push({
+      key: "wait",
+      priority: 3,
+      chip: t("todos.status_pr_waiting_merge"),
+      render: () => (
+        <div className="select-text">
+          <TaskWaitInfo todo={todo} merges={legacyParkedMerges} expanded />
+        </div>
+      ),
+    });
   }
 
   if (entries.length === 0) return null;
 
   entries.sort((a, b) => a.priority - b.priority);
-  const [primary, ...secondary] = entries;
-  const blockersHidden = secondary.some((e) => e.key === "blockers") && !expanded;
+  // Keep active_blockers always visible alongside a red repo_gate so clickable blockers and cancel controls are never hidden (#18345).
+  const visibleEntries: FocusEntry[] = [entries[0]!];
+  const secondary: FocusEntry[] = [];
+  for (const entry of entries.slice(1)) {
+    if (entry.key === "blockers") {
+      visibleEntries.push(entry);
+    } else {
+      secondary.push(entry);
+    }
+  }
+  const hasVisibleBlockers = visibleEntries.some((e) => e.key === "blockers");
 
   return (
     <section
@@ -5084,22 +5220,31 @@ function TodoDetailFocusBanner({
       aria-label={t("todos.detail_focus_region")}
       className="mt-3 rounded-control border border-line bg-inset px-3 py-2.5 text-meta text-ink-2"
     >
-      <div>{primary.render()}</div>
-      {secondary.length > 0 && (
+      <div className="flex flex-col gap-2">
+        {visibleEntries.map((entry, index) => (
+          <div key={entry.key} className={index > 0 ? "border-t border-line/70 pt-2" : undefined}>
+            {entry.render()}
+          </div>
+        ))}
+      </div>
+      {(secondary.length > 0 || (canAddPR && !hasVisibleBlockers)) && (
         <>
           <div className="mt-2 flex flex-wrap items-center gap-1.5 border-t border-line/70 pt-2">
             {secondary.map((item) => (
-              <span
+              <button
                 key={item.key}
+                type="button"
                 data-testid={`todo-detail-focus-chip-${item.key}`}
+                aria-expanded={expanded}
                 title={item.chip}
-                className="min-w-0 max-w-md truncate rounded-chip bg-surface px-1.5 py-0.5 text-submeta text-ink-2 shadow-hairline"
+                onClick={() => setExpanded((v) => !v)}
+                className="touch-hit min-w-0 max-w-md truncate rounded-chip bg-surface px-1.5 py-0.5 text-submeta text-ink-2 shadow-hairline transition-colors hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-accent"
               >
                 {item.chip}
-              </span>
+              </button>
             ))}
             <div className="ml-auto flex shrink-0 items-center gap-1.5">
-              {canAddPR && blockersHidden && (
+              {canAddPR && !hasVisibleBlockers && (
                 <Button
                   tone="quiet"
                   size="sm"
@@ -5112,28 +5257,30 @@ function TodoDetailFocusBanner({
                   {t("todos.active_blocker_add_pr")}
                 </Button>
               )}
-              <button
-                type="button"
-                data-testid="todo-detail-focus-more"
-                aria-expanded={expanded}
-                onClick={() => setExpanded((v) => !v)}
-                className="touch-hit inline-flex h-6 shrink-0 items-center gap-1 rounded-chip px-1.5 text-submeta font-medium whitespace-nowrap text-accent-ink hover:bg-hover focus-visible:outline-2 focus-visible:outline-accent"
-              >
-                <span>
-                  {expanded
-                    ? t("todos.detail_focus_less")
-                    : t("todos.detail_focus_more", { count: secondary.length })}
-                </span>
-                <Icon
-                  name="chevron"
-                  size={10}
-                  stroke={2.2}
-                  className={cx("shrink-0 transition-transform", expanded ? "" : "-rotate-90")}
-                />
-              </button>
+              {secondary.length > 0 && (
+                <button
+                  type="button"
+                  data-testid="todo-detail-focus-more"
+                  aria-expanded={expanded}
+                  onClick={() => setExpanded((v) => !v)}
+                  className="touch-hit inline-flex h-6 shrink-0 items-center gap-1 rounded-chip px-1.5 text-submeta font-medium whitespace-nowrap text-accent-ink hover:bg-hover focus-visible:outline-2 focus-visible:outline-accent"
+                >
+                  <span>
+                    {expanded
+                      ? t("todos.detail_focus_less")
+                      : t("todos.detail_focus_more", { count: secondary.length })}
+                  </span>
+                  <Icon
+                    name="chevron"
+                    size={10}
+                    stroke={2.2}
+                    className={cx("shrink-0 transition-transform", expanded ? "" : "-rotate-90")}
+                  />
+                </button>
+              )}
             </div>
           </div>
-          {expanded && (
+          {expanded && secondary.length > 0 && (
             <div data-testid="todo-detail-focus-extra" className="mt-2 flex flex-col gap-2 border-t border-line/70 pt-2">
               {secondary.map((item) => (
                 <div key={item.key}>{item.render()}</div>
@@ -5142,6 +5289,7 @@ function TodoDetailFocusBanner({
           )}
         </>
       )}
+      {addingPROpen && prBlockerForm}
     </section>
   );
 }
@@ -5180,7 +5328,7 @@ function DetailAuditDisclosure({
           data-testid={toggleTestId}
           aria-expanded={expanded}
           onClick={onToggle}
-          className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-label font-medium text-ink-2 transition-colors hover:text-ink focus-visible:outline-2 focus-visible:outline-accent"
+          className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-label font-medium whitespace-nowrap text-ink-2 transition-colors hover:text-ink focus-visible:outline-2 focus-visible:outline-accent"
         >
           <Icon
             name="chevron"
@@ -5219,6 +5367,7 @@ function TodoDetail({
   onToggleReleased,
   open,
   onToggleDone,
+  onToggleSubtaskDone,
   onOpenHandover,
   onOpenTodo,
   onDeleteClick,
@@ -5246,6 +5395,8 @@ function TodoDetail({
   open: boolean;
   /** Closes it when `open`, reopens it otherwise: the row's checkbox. */
   onToggleDone: (open: boolean) => void;
+  /** Inline completion toggle for a subtask row under todos_v2. */
+  onToggleSubtaskDone?: (child: Todo, open: boolean) => void;
   onOpenHandover: () => void;
   onOpenTodo: (id: string) => void;
   onDeleteClick: () => void;
@@ -5280,6 +5431,26 @@ function TodoDetail({
     write: (value) => saveField("notes", value),
     onError: (error) => toast(t("todos.save_notes_failed", { error: errorText(error) }), "error"),
   });
+  const titleRef = useRef<HTMLTextAreaElement | null>(null);
+  const notesRef = useRef<HTMLTextAreaElement | null>(null);
+  useLayoutEffect(() => {
+    const el = titleRef.current;
+    if (!el || todosV2 !== true) return;
+    el.style.height = "auto";
+    if (el.scrollHeight > 0) el.style.height = `${el.scrollHeight}px`;
+  }, [title.value, todosV2]);
+  useLayoutEffect(() => {
+    const el = notesRef.current;
+    if (!el || todosV2 !== true) return;
+    const minPx = 68;
+    const maxPx = 268;
+    el.style.height = "auto";
+    const measured = el.scrollHeight;
+    if (measured > 0) {
+      el.style.height = `${Math.min(Math.max(measured, minPx), maxPx)}px`;
+      el.style.overflowY = measured > maxPx ? "auto" : "hidden";
+    }
+  }, [notes.value, todosV2]);
   const menu = useMenu();
   const allSessions = useAgentSessions();
   const spacesSupported = useStore((s) => s.spacesSupported);
@@ -5291,6 +5462,17 @@ function TodoDetail({
   const [parentPickerOpen, setParentPickerOpen] = useState(false);
   const [itemTypeBusy, setItemTypeBusy] = useState(false);
   const [unseeing, setUnseeing] = useState(false);
+  const [somedayBusy, setSomedayBusy] = useState(false);
+  // Inline subtask quick-create and prerequisite (after) editor under todos_v2 (#18345).
+  const [addingSubtask, setAddingSubtask] = useState(false);
+  const [subtaskTitle, setSubtaskTitle] = useState("");
+  const [subtaskBusy, setSubtaskBusy] = useState(false);
+  const [subtaskError, setSubtaskError] = useState<string | null>(null);
+  const [afterEditing, setAfterEditing] = useState(false);
+  const [afterDraft, setAfterDraft] = useState<string[]>([]);
+  const [afterQuery, setAfterQuery] = useState("");
+  const [afterBusy, setAfterBusy] = useState(false);
+  const [afterError, setAfterError] = useState<string | null>(null);
   // Manual external PR blocker add & active blocker cancel strictly gated behind todos_v2 (#16199).
   const [prBlockerOpen, setPrBlockerOpen] = useState(false);
   const [prBlockerUrl, setPrBlockerUrl] = useState("");
@@ -5307,6 +5489,15 @@ function TodoDetail({
     setPrBlockerError(null);
     setPrBlockerBusy(false);
     setCancellingBlockerId(null);
+    setAddingSubtask(false);
+    setSubtaskTitle("");
+    setSubtaskBusy(false);
+    setSubtaskError(null);
+    setAfterEditing(false);
+    setAfterDraft(todo.after ?? []);
+    setAfterQuery("");
+    setAfterBusy(false);
+    setAfterError(null);
   }, [todo.id, todosV2]);
 
   const hasActiveBlockers = Boolean(todo.active_blockers && todo.active_blockers.length > 0);
@@ -5417,6 +5608,73 @@ function TodoDetail({
     }
   };
 
+  const isSomeday = Boolean(todo.someday_until && Date.parse(todo.someday_until) > Date.now());
+  const handleToggleSomeday = async (nextSomeday: boolean) => {
+    if (somedayBusy) return;
+    setSomedayBusy(true);
+    try {
+      const headers = todo.manager ? { [MANAGER_HEADER]: todo.manager } : undefined;
+      const res = nextSomeday
+        ? await api<{ todo?: Todo }>(`/todos/${enc(todo.id)}/someday`, { method: "PUT", headers, json: {} })
+        : await api<{ todo?: Todo }>(`/todos/${enc(todo.id)}/someday`, { method: "DELETE", headers });
+      const updated = res?.todo;
+      if (updated && owner === credentialOwner()) putTodo({ ...updated, manager: todo.manager });
+      await refreshTodos();
+      toast(t(nextSomeday ? "todos.detail_someday_set" : "todos.detail_someday_cleared"), "ok");
+    } catch (e) {
+      toast(t("todos.action_failed", { error: errorText(e) }), "error");
+    } finally {
+      setSomedayBusy(false);
+    }
+  };
+
+  const submitSubtask = async () => {
+    const trimmed = subtaskTitle.trim();
+    if (!trimmed || subtaskBusy) return;
+    setSubtaskBusy(true);
+    setSubtaskError(null);
+    try {
+      const created = await createTodo(trimmed);
+      const linked = await updateTodo(created.id, { part_of: todo.id }, todo.manager);
+      if (owner === credentialOwner()) {
+        putTodo({ ...linked, manager: todo.manager });
+      }
+      await refreshTodos();
+      setSubtaskTitle("");
+      setAddingSubtask(false);
+      toast(t("todos.detail_subtask_created"), "ok");
+    } catch (e) {
+      setSubtaskError(errorText(e));
+    } finally {
+      setSubtaskBusy(false);
+    }
+  };
+
+  const openAfterEditor = () => {
+    setAfterDraft([...(todo.after ?? [])]);
+    setAfterQuery("");
+    setAfterError(null);
+    setAfterEditing(true);
+  };
+
+  const savePrerequisites = async () => {
+    if (afterBusy) return;
+    setAfterBusy(true);
+    setAfterError(null);
+    try {
+      const updated = await updateTodo(todo.id, { after: afterDraft }, todo.manager);
+      if (owner === credentialOwner()) putTodo({ ...updated, manager: todo.manager });
+      await refreshTodos();
+      setAfterEditing(false);
+      toast(t("todos.detail_prerequisites_saved"), "ok");
+    } catch (e) {
+      setAfterError(errorText(e));
+    } finally {
+      setAfterBusy(false);
+    }
+  };
+
+  const isPersonalV2 = todosV2 === true && template === "personal";
   const isWorkGoalV2 = todosV2 === true && template === "work_goal";
   const { openChildren, doneChildren } = useMemo(() => {
     const openList: Todo[] = [];
@@ -5525,19 +5783,14 @@ function TodoDetail({
   const hasLinkedAgents = activeAgents.length > 0 || releasedAgents.length > 0;
   const completeLabel = todo.kind === "concern" ? t("todos.report_concern_action") : t("todos.complete");
   const hasChildSummary = Boolean(todo.child_summary && todo.child_summary.total > 0);
-  const showOverviewPrimaryAgent =
-    isWorkGoalV2 && open && workGoalActions?.primaryAction === "open_agent" && Boolean(workGoalActions.activeAgent);
-  const showOwnershipStrip =
+  const hasOwnershipData =
     todosV2 === true &&
     (Boolean(effectiveDirectionId) ||
       Boolean(todo.part_of) ||
       childTodos.length > 0 ||
-      hasChildSummary ||
-      canChangeParent ||
-      canChangeDirection ||
-      showOverviewPrimaryAgent);
+      hasChildSummary);
   const overviewItems: ReactNode[] = [];
-  if (showOwnershipStrip) {
+  if (hasOwnershipData) {
     const dirLabel = effectiveDirectionId ? (resolvedDirectionLabel || effectiveDirectionId) : undefined;
     const parentTitle = parentTodo?.title || todo.parent_title;
     const parentNode = todo.part_of ? (
@@ -5658,154 +5911,284 @@ function TodoDetail({
     }
     v2MetaItems.push(<span key="created">{t("todos.created_at", { time: clock(todo.created_at) })}</span>);
   }
+  const hasFocusBanner =
+    todosV2 === true &&
+    Boolean(
+      todo.repo_gate ||
+        mergeTrainBadge ||
+        hasActiveBlockers ||
+        todo.wait != null ||
+        (!todo.wait && !todo.repo_gate && triage(todo, lookup, Date.now()).section === "parked" && openMergePRs(todo, Date.now()).length > 0),
+    );
+  const prBlockerFormNode =
+    canAddPRBlocker && prBlockerOpen ? (
+      <TodoAddPRBlockerForm
+        value={prBlockerUrl}
+        error={prBlockerError}
+        busy={prBlockerBusy}
+        onChange={(next) => {
+          setPrBlockerUrl(next);
+          if (prBlockerError) setPrBlockerError(null);
+        }}
+        onSubmit={() => void submitExternalPRBlocker()}
+        onCancel={() => {
+          setPrBlockerOpen(false);
+          setPrBlockerUrl("");
+          setPrBlockerError(null);
+        }}
+      />
+    ) : null;
+  const hasPersonalRepoHistory = Boolean(
+    legacyPR ||
+      todo.pr_status ||
+      (todo.other_prs && todo.other_prs.length > 0) ||
+      repoCountOf(todo) > 0 ||
+      todo.repo_gate,
+  );
+  const prerequisiteIds = todo.after ?? [];
+  const canAddSubtask = todosV2 === true && open && todo.kind !== "concern" && !todo.part_of;
+  const showSubtasksSection = todosV2 === true && (childTodos.length > 0 || (isWorkGoalV2 && canAddSubtask));
+  const showPrerequisitesSection =
+    todosV2 === true && todo.kind !== "concern" && (prerequisiteIds.length > 0 || (isWorkGoalV2 && open));
+  const eligibleAfterCandidates = useMemo(() => {
+    if (!afterEditing) return [];
+    const q = afterQuery.trim().toLowerCase();
+    return allTodos.filter((td) => {
+      if (td.id === todo.id || td.kind === "concern") return false;
+      if (afterDraft.includes(td.id)) return false;
+      if (q && !td.title.toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }, [afterEditing, afterQuery, allTodos, todo.id, afterDraft]);
+  const v2MenuItems: MenuItem[] = useMemo(() => {
+    if (todosV2 !== true) return [];
+    const items: MenuItem[] = [];
+    if (isWorkGoalV2 && open && workGoalActions?.primaryAction === "open_agent") {
+      items.push({
+        key: "add-agent",
+        label: t("todos.detail_add_agent"),
+        icon: "plus",
+        onSelect: onOpenHandover,
+      });
+    }
+    if (open) {
+      items.push({
+        key: isSomeday ? "clear-someday" : "set-someday",
+        label: t(isSomeday ? "todos.detail_remove_someday" : "todos.detail_set_someday"),
+        icon: isSomeday ? "undo" : "clock",
+        disabled: somedayBusy,
+        onSelect: () => void handleToggleSomeday(!isSomeday),
+      });
+    }
+    if (canUnsee) {
+      items.push({
+        key: "unsee",
+        label: t("todos.detail_mark_unread"),
+        icon: "undo",
+        disabled: unseeing,
+        onSelect: () => void handleUnsee(),
+      });
+    }
+    let addedOrgGroup = false;
+    if (canChangeDirection) {
+      items.push({
+        key: "change-direction",
+        label: t("todos.detail_change_direction"),
+        icon: "target",
+        divider: items.length > 0,
+        onSelect: () => {
+          setDirectionPickerOpen((v) => !v);
+          setParentPickerOpen(false);
+        },
+      });
+      addedOrgGroup = true;
+    }
+    if (canChangeParent) {
+      items.push({
+        key: "change-parent",
+        label: t("todos.detail_change_parent"),
+        icon: "layers",
+        divider: !addedOrgGroup && items.length > 0,
+        onSelect: () => {
+          setParentPickerOpen((v) => !v);
+          setDirectionPickerOpen(false);
+        },
+      });
+      addedOrgGroup = true;
+    }
+    if (canAddPRBlocker) {
+      items.push({
+        key: "wait-pr",
+        label: t("todos.active_blocker_add_pr"),
+        icon: "pullRequest",
+        divider: !addedOrgGroup && items.length > 0,
+        onSelect: () => {
+          setPrBlockerOpen(true);
+          setPrBlockerError(null);
+        },
+      });
+    }
+    items.push({
+      key: "delete",
+      label: t("todos.delete_menu"),
+      icon: "trash",
+      danger: true,
+      divider: items.length > 0,
+      onSelect: onDeleteClick,
+    });
+    return items;
+  }, [
+    todosV2,
+    isWorkGoalV2,
+    open,
+    workGoalActions?.primaryAction,
+    isSomeday,
+    somedayBusy,
+    canUnsee,
+    unseeing,
+    canChangeDirection,
+    canChangeParent,
+    canAddPRBlocker,
+    onOpenHandover,
+    onDeleteClick,
+  ]);
   const notesBlock = (
     <div className={todosV2 === true ? "mt-3" : "mt-4"} data-testid={todosV2 === true ? "todo-detail-notes" : undefined}>
-      <div className="relative rounded-control bg-inset p-3.5 shadow-hairline">
+      <div
+        className={cx(
+          "relative rounded-control bg-inset p-3.5 shadow-hairline",
+          todosV2 === true && "transition-shadow focus-within:ring-2 focus-within:ring-accent/40",
+        )}
+      >
         <textarea
+          ref={todosV2 === true ? notesRef : undefined}
           rows={3}
           value={notes.value}
+          aria-label={todosV2 === true ? t("todos.notes_label") : undefined}
           aria-busy={notes.saving}
+          data-testid={todosV2 === true ? "todo-detail-notes-input" : undefined}
           onChange={(e) => notes.edit(e.target.value)}
           onBlur={notes.save}
           placeholder={t("todos.notes_placeholder")}
           className="w-full resize-none bg-transparent text-[13.5px] leading-[1.65] text-ink outline-none placeholder:text-ink-3"
         />
+        {todosV2 === true && (notes.saving || notes.saved) && (
+          <div
+            data-testid="todo-notes-status"
+            aria-live="polite"
+            className="mt-1 flex justify-end text-submeta text-ink-3"
+          >
+            {notes.saving ? t("todos.notes_saving") : t("todos.notes_saved")}
+          </div>
+        )}
       </div>
     </div>
   );
+  const hasAuditGroupV2 =
+    todosV2 === true &&
+    (isWorkGoalV2 || releasedAgents.length > 0 || Boolean(responsible) || Boolean(boundThread(todo)));
 
-  return (
-    // a page's reading width (DESIGN_SYSTEM 2.5 "Widths", as the inbox's detail): a wide window centers it (audit item 75)
-    <div
-      className={cx(
-        "mx-auto flex min-h-full w-full flex-col",
-        todosV2 === true ? "max-w-[880px] px-5 py-5 sm:px-7 sm:py-6" : "max-w-[760px] p-6 sm:p-8",
-      )}
-      data-testid="todo-detail"
-    >
-      {/* Single consolidated top overview strip under todos_v2 (#17696) */}
-      {showOwnershipStrip && (
-        <>
-          <div
-            data-testid="todo-detail-ownership"
-            aria-label={t("todos.detail_ownership_region")}
-            className="mb-3 flex flex-wrap items-center gap-x-2 gap-y-1.5 rounded-control border border-line bg-inset px-3 py-2 text-label text-ink-2"
-          >
-            {overviewItems.flatMap((node, index) =>
-              index === 0 ? [node] : [<span key={`sep-${index}`} className="text-ink-3" aria-hidden>·</span>, node],
-            )}
-            {(canChangeParent || canChangeDirection || showOverviewPrimaryAgent) && (
-              <div className={cx("flex shrink-0 flex-wrap items-center gap-1.5", overviewItems.length > 0 && "ml-auto")}>
-                {canChangeParent && (
-                  <Button
-                    tone="quiet"
-                    size="sm"
-                    icon="layers"
-                    expanded={showParentPicker}
-                    testId="todo-detail-change-parent"
-                    onClick={() => {
-                      setParentPickerOpen((v) => !v);
-                      setDirectionPickerOpen(false);
-                    }}
-                    className="h-6 shrink-0 border border-line bg-surface px-2 text-label whitespace-nowrap text-ink-2 hover:bg-hover"
-                  >
-                    {t("todos.detail_change_parent")}
-                  </Button>
-                )}
-                {canChangeDirection && (
-                  <Button
-                    tone="quiet"
-                    size="sm"
-                    icon="target"
-                    expanded={showDirectionPicker}
-                    testId="todo-detail-change-direction"
-                    onClick={() => {
-                      setDirectionPickerOpen((v) => !v);
-                      setParentPickerOpen(false);
-                    }}
-                    className="h-6 shrink-0 border border-line bg-surface px-2 text-label whitespace-nowrap text-ink-2 hover:bg-hover"
-                  >
-                    {t("todos.detail_change_direction")}
-                  </Button>
-                )}
-                {showOverviewPrimaryAgent && workGoalActions?.activeAgent && (
-                  <Button
-                    tone={instead || canRetry ? "secondary" : "accent"}
-                    icon="terminal"
-                    testId="todo-summary-open-active-agent"
-                    onClick={() => openFromPage({ name: "session", mid: workGoalActions.activeAgent!.machineId, sid: workGoalActions.activeAgent!.sessionId })}
-                    className="h-6 shrink-0 px-2.5 text-label whitespace-nowrap"
-                  >
-                    {t("todos.detail_open_active_agent")}
-                  </Button>
-                )}
-              </div>
-            )}
-          </div>
-          {showParentPicker && onReorganizeDirection && (
-            <TodoParentPicker
-              key={`${todo.id}:${todo.part_of ?? ""}`}
-              todoId={todo.id}
-              currentParentId={todo.part_of}
-              currentParentTitle={parentTodo?.title || todo.parent_title}
-              todos={allTodos}
-              onApply={onReorganizeDirection}
-              onClose={() => setParentPickerOpen(false)}
-            />
-          )}
-          {showDirectionPicker && onReorganizeDirection && (
-            <TodoDirectionPicker
-              key={`${todo.id}:${effectiveDirectionId ?? ""}:${directionInherited ? "1" : "0"}`}
-              todoId={todo.id}
-              currentDirectionId={effectiveDirectionId}
-              currentDirectionLabel={resolvedDirectionLabel}
-              currentDirectionInherited={directionInherited}
-              childCount={childTodos.length}
-              directions={directions}
-              onApply={onReorganizeDirection}
-              onClose={() => setDirectionPickerOpen(false)}
-            />
-          )}
-        </>
-      )}
-
-      {/* Title Row with ⋯ menu */}
-      <div className="flex items-center justify-between gap-3">
-        <input
-          type="text"
-          value={title.value}
-          aria-busy={title.saving}
-          onChange={(e) => title.edit(e.target.value)}
-          onBlur={title.save}
-          onKeyDown={(e) => {
-            if (composing(e.nativeEvent)) return;
-            if (e.key === "Enter") {
-              e.currentTarget.blur();
-            }
-          }}
-          placeholder={t("todos.title_placeholder")}
-          className="min-w-0 flex-1 bg-transparent text-[22px] font-bold text-ink outline-none transition-colors focus:border-b focus:border-accent"
+  const detailBody = (
+    <>
+      {todosV2 === true && showParentPicker && onReorganizeDirection && (
+        <TodoParentPicker
+          key={`${todo.id}:${todo.part_of ?? ""}`}
+          todoId={todo.id}
+          currentParentId={todo.part_of}
+          currentParentTitle={parentTodo?.title || todo.parent_title}
+          todos={allTodos}
+          onApply={onReorganizeDirection}
+          onClose={() => setParentPickerOpen(false)}
         />
-        <IconButton icon="more" label={t("todos.more_options")} onClick={menu.open} active={Boolean(menu.anchor)} />
-        {menu.anchor && (
-          <Menu
-            anchor={menu.anchor}
-            onClose={menu.close}
-            align="right"
-            items={[
-              {
-                key: "delete",
-                label: t("todos.delete_menu"),
-                icon: "x" as const,
-                danger: true,
-                onSelect: onDeleteClick,
-              },
-            ]}
-          />
-        )}
-      </div>
+      )}
+      {todosV2 === true && showDirectionPicker && onReorganizeDirection && (
+        <TodoDirectionPicker
+          key={`${todo.id}:${effectiveDirectionId ?? ""}:${directionInherited ? "1" : "0"}`}
+          todoId={todo.id}
+          currentDirectionId={effectiveDirectionId}
+          currentDirectionLabel={resolvedDirectionLabel}
+          currentDirectionInherited={directionInherited}
+          childCount={childTodos.length}
+          directions={directions}
+          onApply={onReorganizeDirection}
+          onClose={() => setDirectionPickerOpen(false)}
+        />
+      )}
 
-      {/* Meta Line: under todos_v2 work goals, status and agent count live solely in the top overview strip (#17696) */}
+      {/* Title Row: auto-grow multiline textarea under todos_v2; single-line input + ⋯ menu on v1 */}
+      {todosV2 === true ? (
+        <div className="flex items-start gap-2">
+          <textarea
+            ref={titleRef}
+            rows={1}
+            value={title.value}
+            aria-label={t("todos.title_label")}
+            aria-busy={title.saving}
+            data-testid="todo-detail-title"
+            onChange={(e) => title.edit(e.target.value.replace(/\r?\n/g, " "))}
+            onBlur={title.save}
+            onKeyDown={(e) => {
+              if (composing(e.nativeEvent)) return;
+              if (e.key === "Enter") {
+                e.preventDefault();
+                e.currentTarget.blur();
+              } else if (e.key === "Escape") {
+                e.preventDefault();
+                title.revert();
+                e.currentTarget.blur();
+              }
+            }}
+            placeholder={t("todos.title_placeholder")}
+            className="min-w-0 flex-1 resize-none overflow-hidden bg-transparent text-[22px] leading-snug font-bold text-ink outline-none transition-colors focus:border-b focus:border-accent"
+          />
+          {(title.saving || title.saved) && (
+            <span
+              data-testid="todo-title-status"
+              aria-live="polite"
+              className="mt-2 shrink-0 text-submeta whitespace-nowrap text-ink-3"
+            >
+              {title.saving ? t("todos.notes_saving") : t("todos.notes_saved")}
+            </span>
+          )}
+        </div>
+      ) : (
+        <div className="flex items-center justify-between gap-3">
+          <input
+            type="text"
+            value={title.value}
+            aria-busy={title.saving}
+            onChange={(e) => title.edit(e.target.value)}
+            onBlur={title.save}
+            onKeyDown={(e) => {
+              if (composing(e.nativeEvent)) return;
+              if (e.key === "Enter") {
+                e.currentTarget.blur();
+              }
+            }}
+            placeholder={t("todos.title_placeholder")}
+            className="min-w-0 flex-1 bg-transparent text-[22px] font-bold text-ink outline-none transition-colors focus:border-b focus:border-accent"
+          />
+          <IconButton icon="more" label={t("todos.more_options")} onClick={menu.open} active={Boolean(menu.anchor)} />
+          {menu.anchor && (
+            <Menu
+              anchor={menu.anchor}
+              onClose={menu.close}
+              align="right"
+              items={[
+                {
+                  key: "delete",
+                  label: t("todos.delete_menu"),
+                  icon: "x" as const,
+                  danger: true,
+                  onSelect: onDeleteClick,
+                },
+              ]}
+            />
+          )}
+        </div>
+      )}
+
+      {/* Meta Line */}
       {todosV2 === true ? (
         <div className="mt-2.5 flex flex-wrap items-center gap-2 text-meta text-ink-2" data-testid="todo-detail-meta">
           {v2MetaItems.flatMap((node, index) =>
@@ -5839,21 +6222,7 @@ function TodoDetail({
               );
             })}
           </div>
-          {canUnsee && (
-            <Button
-              tone="quiet"
-              size="sm"
-              icon="undo"
-              busy={unseeing}
-              disabled={unseeing}
-              testId="todo-unsee-btn"
-              onClick={() => void handleUnsee()}
-              className="h-6 shrink-0 border border-line bg-surface px-2 text-label whitespace-nowrap text-ink-2 hover:bg-hover"
-            >
-              {t("todos.detail_mark_unread")}
-            </Button>
-          )}
-          {canAddPRBlocker && !hasActiveBlockers && (
+          {isWorkGoalV2 && canAddPRBlocker && !hasFocusBanner && (
             <Button
               tone="quiet"
               size="sm"
@@ -5935,37 +6304,23 @@ function TodoDetail({
       )}
       {!askAnswered && <HeldForBriefing todo={todo} />}
 
-      {/* Single progressive focus banner unifying wait, active blockers, repo gate, and merge train under todos_v2 (#17696, #17938) */}
+      {/* Single progressive focus banner unifying wait, active blockers, repo gate, and merge train under todos_v2 (#17696, #17938, #18345) */}
       {todosV2 === true && (
         <TodoDetailFocusBanner
           todo={todo}
+          lookup={lookup}
           allTodosById={allTodosById}
           onOpenTodo={onOpenTodo}
           mergeTrainBadge={mergeTrainBadge}
           canAddPR={open}
           addingPROpen={prBlockerOpen}
           onToggleAddPR={toggleAddPRBlocker}
+          prBlockerForm={prBlockerFormNode}
           cancellingBlockerId={cancellingBlockerId}
           onCancelBlocker={(blockerId) => void handleCancelBlocker(blockerId)}
         />
       )}
-      {canAddPRBlocker && prBlockerOpen && (
-        <TodoAddPRBlockerForm
-          value={prBlockerUrl}
-          error={prBlockerError}
-          busy={prBlockerBusy}
-          onChange={(next) => {
-            setPrBlockerUrl(next);
-            if (prBlockerError) setPrBlockerError(null);
-          }}
-          onSubmit={() => void submitExternalPRBlocker()}
-          onCancel={() => {
-            setPrBlockerOpen(false);
-            setPrBlockerUrl("");
-            setPrBlockerError(null);
-          }}
-        />
-      )}
+      {!hasFocusBanner && prBlockerFormNode}
 
       {/* Elevate Notes / Description directly beneath header + focus banner under todos_v2 (#17938) */}
       {todosV2 === true && notesBlock}
@@ -5980,7 +6335,9 @@ function TodoDetail({
         </Suspense>
       )}
       {todosV2 !== true && todo.wait != null && <div className="mt-2 select-text"><TaskWaitInfo todo={todo} expanded /></div>}
-      {reviewState(todo) !== "user_check" && <ReviewChecklist todo={todo} lookup={lookup} compact={todosV2 === true} />}
+      {reviewState(todo) !== "user_check" && (
+        <ReviewChecklist todo={todo} lookup={lookup} compact={todosV2 === true} hideWaitInfo={todosV2 === true} />
+      )}
       {todo.brief && (
         <Suspense fallback={null}>
           <TaskBriefHistory todo={todo} onOpenTodo={onOpenTodo} />
@@ -5999,13 +6356,34 @@ function TodoDetail({
 
       <TodoImages todo={todo} owner={owner} />
 
-      <ExternalSourcesEntry manager={todo.manager ?? defaultManager()} kind="todo" id={todo.id} title={todo.title}>
-        <TodoRepositoryBindings key={`${owner}:${todo.manager ?? defaultManager()}:${todo.id}`} manager={todo.manager ?? defaultManager()} owner={owner} todoId={todo.id}
-          prStatus={todo.pr_status} otherPRs={todo.other_prs} legacyPRs={legacyPR ? [legacyPR] : []} version={todo.updated_at} todosV2={todosV2}
+      {/* External sources & Repository bindings: full on v1, compact-when-empty on v2 work goals, hidden unless non-empty on v2 personal */}
+      <ExternalSourcesEntry
+        manager={todo.manager ?? defaultManager()}
+        kind="todo"
+        id={todo.id}
+        title={todo.title}
+        compactEmpty={isWorkGoalV2}
+        hideWhenEmpty={isPersonalV2 && !hasPersonalRepoHistory}
+      >
+        <TodoRepositoryBindings
+          key={`${owner}:${todo.manager ?? defaultManager()}:${todo.id}`}
+          manager={todo.manager ?? defaultManager()}
+          owner={owner}
+          todoId={todo.id}
+          prStatus={todo.pr_status}
+          otherPRs={todo.other_prs}
+          legacyPRs={legacyPR ? [legacyPR] : []}
+          version={todo.updated_at}
+          todosV2={todosV2}
           repoGate={todosV2 ? todo.repo_gate : undefined}
-          hideRepoGateBanner={todosV2 === true} />
+          hideRepoGateBanner={todosV2 === true}
+          compactEmpty={isWorkGoalV2}
+          hideWhenEmpty={isPersonalV2 && !hasPersonalRepoHistory}
+        />
       </ExternalSourcesEntry>
-      {todosV2 === true && childTodos.length > 0 && (() => {
+
+      {/* Subtasks section with isolated sibling completion checkboxes and inline quick-create under todos_v2 (#18345) */}
+      {showSubtasksSection && (() => {
         const renderSubtaskItem = (child: Todo) => {
           const childDone = Boolean(child.done_at);
           const childStatus = todoStatus(child, lookup);
@@ -6024,52 +6402,153 @@ function TodoDetail({
             childDirection && childDirection.id !== effectiveDirectionId,
           );
           return (
-            <button
+            <div
               key={child.id}
-              type="button"
-              data-testid="todo-detail-subtask-item"
+              data-testid="todo-detail-subtask-row"
               data-subtask-id={child.id}
-              onClick={() => onOpenTodo(child.id)}
-              className="flex items-center gap-2.5 rounded-control border border-line bg-canvas px-3 py-2 text-left transition-colors hover:bg-hover focus-visible:outline-2 focus-visible:outline-accent"
+              className="flex items-center gap-2 rounded-control border border-line bg-canvas px-2.5 py-1.5 transition-colors hover:bg-hover"
             >
-              {childDone ? (
-                <span className="flex size-3.5 shrink-0 items-center justify-center rounded-full bg-accent-ink text-surface">
-                  <Icon name="check" size={9} stroke={2.6} />
-                </span>
-              ) : (
-                <StatusMark state={childDot} size="sm" />
-              )}
-              <span className={cx("min-w-0 flex-1 truncate text-meta", childDone ? "text-ink-3 line-through" : "font-medium text-ink")}>
-                {child.title}
-              </span>
-              {showDirectionMismatch && childDirection && (
-                <span
-                  data-testid="todo-detail-subtask-direction"
-                  title={t("todos.detail_subtask_direction_mismatch", { direction: childDirection.label })}
-                  className="inline-flex max-w-28 shrink-0 items-center gap-1 truncate rounded-chip bg-field px-1.5 py-0.5 text-submeta whitespace-nowrap text-ink-2"
-                >
-                  <Icon name="target" size={10} stroke={2} className="shrink-0 text-ink-3" />
-                  <span className="truncate">{childDirection.label}</span>
-                </span>
-              )}
-              <span
-                data-testid="todo-detail-subtask-status"
-                className={cx("shrink-0 text-submeta whitespace-nowrap", TONE_CLASS[childLook.tone])}
+              <button
+                type="button"
+                data-testid="todo-detail-subtask-toggle"
+                data-subtask-id={child.id}
+                aria-pressed={childDone}
+                aria-label={childDone ? t("todos.reopen_todo") : t("todos.complete_todo")}
+                onClick={() => onToggleSubtaskDone?.(child, !childDone)}
+                className={cx(
+                  "touch-hit flex size-4 shrink-0 items-center justify-center rounded-full transition-colors focus-visible:outline-2 focus-visible:outline-accent",
+                  childDone
+                    ? "bg-accent-ink text-surface"
+                    : "border border-line-strong bg-surface hover:border-accent-ink",
+                )}
               >
-                {todoSupervisorLabel(child, childStatus, lookup) ?? childLook.label}
-              </span>
-              <Icon name="chevronRight" size={12} stroke={2} className="shrink-0 text-ink-3" />
-            </button>
+                {childDone && <Icon name="check" size={9} stroke={2.8} />}
+              </button>
+              <button
+                type="button"
+                data-testid="todo-detail-subtask-item"
+                data-subtask-id={child.id}
+                onClick={() => onOpenTodo(child.id)}
+                className="flex min-w-0 flex-1 items-center gap-2 py-0.5 text-left focus-visible:outline-2 focus-visible:outline-accent"
+              >
+                {!childDone && <StatusMark state={childDot} size="sm" />}
+                <span className={cx("min-w-0 flex-1 truncate text-meta", childDone ? "text-ink-3 line-through" : "font-medium text-ink")}>
+                  {child.title}
+                </span>
+                {showDirectionMismatch && childDirection && (
+                  <span
+                    data-testid="todo-detail-subtask-direction"
+                    title={t("todos.detail_subtask_direction_mismatch", { direction: childDirection.label })}
+                    className="inline-flex max-w-28 shrink-0 items-center gap-1 truncate rounded-chip bg-field px-1.5 py-0.5 text-submeta whitespace-nowrap text-ink-2"
+                  >
+                    <Icon name="target" size={10} stroke={2} className="shrink-0 text-ink-3" />
+                    <span className="truncate">{childDirection.label}</span>
+                  </span>
+                )}
+                <span
+                  data-testid="todo-detail-subtask-status"
+                  className={cx("shrink-0 text-submeta whitespace-nowrap", TONE_CLASS[childLook.tone])}
+                >
+                  {todoSupervisorLabel(child, childStatus, lookup) ?? childLook.label}
+                </span>
+                <Icon name="chevronRight" size={12} stroke={2} className="shrink-0 text-ink-3" />
+              </button>
+            </div>
           );
         };
         return (
           <section className="mt-6" data-testid="todo-detail-subtasks">
-            <div className="mb-2 text-submeta font-medium tracking-[0.04em] text-ink-3">
-              {t("todos.detail_subtasks_section", {
-                done: doneChildCount,
-                total: childTodos.length,
-              })}
+            <div className="mb-2 flex items-center justify-between gap-2">
+              <span className="text-submeta font-medium tracking-[0.04em] text-ink-3">
+                {t("todos.detail_subtasks_section", {
+                  done: doneChildCount,
+                  total: childTodos.length,
+                })}
+              </span>
+              {canAddSubtask && (
+                <Button
+                  tone="quiet"
+                  size="sm"
+                  icon="plus"
+                  expanded={addingSubtask}
+                  testId="todo-detail-add-subtask-btn"
+                  onClick={() => {
+                    setAddingSubtask((v) => !v);
+                    setSubtaskError(null);
+                  }}
+                  className="h-6 shrink-0 px-2 text-submeta whitespace-nowrap text-ink-2 hover:text-ink"
+                >
+                  {t("todos.detail_add_subtask")}
+                </Button>
+              )}
             </div>
+            {addingSubtask && (
+              <form
+                noValidate
+                data-testid="todo-detail-add-subtask-form"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void submitSubtask();
+                }}
+                className="mb-2 rounded-control border border-line bg-inset/70 p-2"
+              >
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <input
+                    type="text"
+                    autoFocus
+                    value={subtaskTitle}
+                    disabled={subtaskBusy}
+                    data-testid="todo-detail-add-subtask-input"
+                    aria-label={t("todos.detail_add_subtask")}
+                    placeholder={t("todos.detail_add_subtask_placeholder")}
+                    onChange={(e) => {
+                      setSubtaskTitle(e.target.value);
+                      if (subtaskError) setSubtaskError(null);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Escape" && !subtaskBusy && !composing(e.nativeEvent)) {
+                        e.preventDefault();
+                        setAddingSubtask(false);
+                        setSubtaskTitle("");
+                        setSubtaskError(null);
+                      }
+                    }}
+                    className="h-7 min-w-0 flex-1 rounded-control border border-line bg-surface px-2 text-meta text-ink outline-none placeholder:text-ink-3 focus:border-accent disabled:opacity-50"
+                  />
+                  <Button
+                    type="submit"
+                    tone="accent"
+                    size="sm"
+                    busy={subtaskBusy}
+                    disabled={subtaskBusy || !subtaskTitle.trim()}
+                    testId="todo-detail-add-subtask-submit"
+                    className="h-7 shrink-0 px-2.5 text-label whitespace-nowrap"
+                  >
+                    {t("todos.active_blocker_pr_submit")}
+                  </Button>
+                  <Button
+                    type="button"
+                    tone="quiet"
+                    size="sm"
+                    disabled={subtaskBusy}
+                    testId="todo-detail-add-subtask-cancel"
+                    onClick={() => {
+                      setAddingSubtask(false);
+                      setSubtaskTitle("");
+                      setSubtaskError(null);
+                    }}
+                    className="h-7 shrink-0 px-2 text-label whitespace-nowrap"
+                  >
+                    {t("common.cancel")}
+                  </Button>
+                </div>
+                {subtaskError && (
+                  <p role="alert" data-testid="todo-detail-add-subtask-error" className="mt-1 text-submeta text-red">
+                    {subtaskError}
+                  </p>
+                )}
+              </form>
+            )}
             <div className="flex flex-col gap-1.5">
               {openChildren.map(renderSubtaskItem)}
               {doneChildren.length > 0 && (
@@ -6103,11 +6582,183 @@ function TodoDetail({
           </section>
         );
       })()}
-      <PageBoundary page="workspace-naming">
-        <Suspense fallback={<Loading />}>
-          <WorkspaceNaming manager={todo.manager ?? defaultManager()} owner={owner} todoId={todo.id} />
-        </Suspense>
-      </PageBoundary>
+
+      {/* Compact Prerequisites (after) viewer & inline editor directly beneath subtasks under todos_v2 (#18345) */}
+      {showPrerequisitesSection && (
+        <section className="mt-4" data-testid="todo-detail-prerequisites" aria-label={t("todos.detail_prerequisites_title")}>
+          <div className="mb-1.5 flex items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 text-submeta font-medium tracking-[0.04em] text-ink-3">
+              <span>{t("todos.detail_prerequisites_title")}</span>
+              {prerequisiteIds.length > 0 && (
+                <span className="rounded-chip bg-field px-1.5 py-0.5 text-submeta text-ink-3 tabular-nums">
+                  {prerequisiteIds.length}
+                </span>
+              )}
+            </span>
+            {open && !afterEditing && (
+              <Button
+                tone="quiet"
+                size="sm"
+                icon={prerequisiteIds.length > 0 ? "pencil" : "plus"}
+                testId="todo-detail-prerequisites-edit-btn"
+                onClick={openAfterEditor}
+                className="h-6 shrink-0 px-2 text-submeta whitespace-nowrap text-ink-2 hover:text-ink"
+              >
+                {prerequisiteIds.length > 0 ? t("todos.detail_prerequisites_edit") : t("todos.detail_prerequisites_add")}
+              </Button>
+            )}
+          </div>
+          {!afterEditing ? (
+            prerequisiteIds.length > 0 ? (
+              <div className="flex flex-wrap gap-1.5">
+                {prerequisiteIds.map((afterId) => {
+                  const target = allTodosById.get(afterId);
+                  const targetDone = Boolean(target?.done_at);
+                  const label = target?.title?.trim() || t("todos.active_blocker_linked_todo");
+                  return target ? (
+                    <button
+                      key={afterId}
+                      type="button"
+                      data-testid="todo-detail-prerequisite-item"
+                      data-prerequisite-id={afterId}
+                      onClick={() => onOpenTodo(afterId)}
+                      className="touch-hit inline-flex max-w-full items-center gap-1.5 rounded-control border border-line bg-canvas px-2.5 py-1 text-left text-label transition-colors hover:bg-hover focus-visible:outline-2 focus-visible:outline-accent"
+                    >
+                      {targetDone ? (
+                        <Icon name="check" size={11} stroke={2.4} className="shrink-0 text-green" />
+                      ) : (
+                        <Icon name="clock" size={11} stroke={2} className="shrink-0 text-ink-3" />
+                      )}
+                      <span className={cx("truncate", targetDone ? "text-ink-3 line-through" : "font-medium text-ink")}>
+                        {label}
+                      </span>
+                      <Icon name="chevronRight" size={11} stroke={2} className="shrink-0 text-ink-3" />
+                    </button>
+                  ) : (
+                    <span
+                      key={afterId}
+                      data-testid="todo-detail-prerequisite-item"
+                      data-prerequisite-id={afterId}
+                      className="inline-flex max-w-full items-center gap-1.5 rounded-control border border-line bg-canvas px-2.5 py-1 text-label text-ink-3"
+                    >
+                      <Icon name="clock" size={11} stroke={2} className="shrink-0" />
+                      <span className="truncate">{label}</span>
+                    </span>
+                  );
+                })}
+              </div>
+            ) : null
+          ) : (
+            <div
+              data-testid="todo-detail-prerequisites-editor"
+              className="rounded-control border border-line bg-surface p-2.5"
+            >
+              {afterDraft.length > 0 && (
+                <div className="mb-2 flex flex-wrap gap-1.5">
+                  {afterDraft.map((afterId) => {
+                    const target = allTodosById.get(afterId);
+                    const label = target?.title?.trim() || t("todos.active_blocker_linked_todo");
+                    return (
+                      <span
+                        key={afterId}
+                        data-testid="todo-detail-prerequisite-draft"
+                        data-prerequisite-id={afterId}
+                        className="inline-flex max-w-full items-center gap-1 rounded-chip border border-line bg-inset px-2 py-0.5 text-submeta text-ink"
+                      >
+                        <span className="truncate">{label}</span>
+                        <button
+                          type="button"
+                          disabled={afterBusy}
+                          data-testid={`todo-detail-prerequisite-remove-${afterId}`}
+                          aria-label={t("todos.detail_prerequisites_remove", { title: label })}
+                          onClick={() => setAfterDraft((prev) => prev.filter((id) => id !== afterId))}
+                          className="touch-hit inline-flex size-4 shrink-0 items-center justify-center rounded-full text-ink-3 hover:bg-hover hover:text-ink"
+                        >
+                          <Icon name="x" size={10} stroke={2.2} />
+                        </button>
+                      </span>
+                    );
+                  })}
+                </div>
+              )}
+              <input
+                type="search"
+                value={afterQuery}
+                disabled={afterBusy}
+                data-testid="todo-detail-prerequisites-search"
+                aria-label={t("todos.detail_prerequisites_search")}
+                placeholder={t("todos.detail_prerequisites_search")}
+                onChange={(e) => setAfterQuery(e.target.value)}
+                className="h-7 w-full min-w-0 rounded-control border border-line bg-inset px-2 text-xs text-ink outline-none placeholder:text-ink-3 focus-visible:ring-2 focus-visible:ring-accent/40 disabled:opacity-50"
+              />
+              <div className="mt-1.5 max-h-36 overflow-y-auto rounded-control border border-line bg-canvas">
+                {eligibleAfterCandidates.length === 0 ? (
+                  <p className="px-2.5 py-2 text-submeta text-ink-3">{t("todos.detail_prerequisites_empty")}</p>
+                ) : (
+                  eligibleAfterCandidates.slice(0, 30).map((cand) => (
+                    <button
+                      key={cand.id}
+                      type="button"
+                      disabled={afterBusy}
+                      data-testid="todo-detail-prerequisite-candidate"
+                      data-candidate-id={cand.id}
+                      onClick={() => {
+                        setAfterDraft((prev) => (prev.includes(cand.id) ? prev : [...prev, cand.id]));
+                        setAfterError(null);
+                      }}
+                      className="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-xs text-ink transition-colors hover:bg-hover focus-visible:bg-hover"
+                    >
+                      <span className={cx("min-w-0 flex-1 truncate", cand.done_at && "text-ink-3 line-through")}>
+                        {cand.title}
+                      </span>
+                      <Icon name="plus" size={11} stroke={2} className="shrink-0 text-ink-3" />
+                    </button>
+                  ))
+                )}
+              </div>
+              {afterError && (
+                <p role="alert" data-testid="todo-detail-prerequisites-error" className="mt-1.5 text-submeta text-red">
+                  {afterError}
+                </p>
+              )}
+              <div className="mt-2 flex items-center justify-end gap-1.5">
+                <Button
+                  tone="quiet"
+                  size="sm"
+                  disabled={afterBusy}
+                  testId="todo-detail-prerequisites-cancel"
+                  onClick={() => {
+                    setAfterEditing(false);
+                    setAfterError(null);
+                  }}
+                  className="h-7 px-2 text-xs whitespace-nowrap"
+                >
+                  {t("common.cancel")}
+                </Button>
+                <Button
+                  tone="accent"
+                  size="sm"
+                  busy={afterBusy}
+                  disabled={afterBusy}
+                  testId="todo-detail-prerequisites-apply"
+                  onClick={() => void savePrerequisites()}
+                  className="h-7 px-2.5 text-xs whitespace-nowrap"
+                >
+                  {t("todos.reorganize_apply")}
+                </Button>
+              </div>
+            </div>
+          )}
+        </section>
+      )}
+
+      {todosV2 !== true && (
+        <PageBoundary page="workspace-naming">
+          <Suspense fallback={<Loading />}>
+            <WorkspaceNaming manager={todo.manager ?? defaultManager()} owner={owner} todoId={todo.id} />
+          </Suspense>
+        </PageBoundary>
+      )}
 
       {todosV2 !== true && (
         <>
@@ -6158,283 +6809,468 @@ function TodoDetail({
         </div>
       )}
 
-      {/* Current Agents */}
-      <div className="mt-6 flex-1">
-        <div className="mb-2 text-[11.5px] font-medium tracking-[0.04em] text-ink-3">
-          {t("todos.agents_section", { count: activeAgents.length })}
-        </div>
-
-        {activeAgents.length === 0 ? (
-          <div className="rounded-control border border-dashed border-line p-6 text-center text-[13px] text-ink-3">
-            {open ? (responsible ? t("todos.no_agents_responsible", { name: responsible.name }) : t("todos.no_agents")) : t("todos.no_agents_done")}
+      {/* Current Agents: omitted on v2 personal todos when 0; no flex-1 blank void under todos_v2 */}
+      {(!isPersonalV2 || activeAgents.length > 0) && (
+        <div className={todosV2 === true ? "mt-6" : "mt-6 flex-1"} data-testid="todo-current-agents">
+          <div className="mb-2 text-[11.5px] font-medium tracking-[0.04em] text-ink-3">
+            {t("todos.agents_section", { count: activeAgents.length })}
           </div>
-        ) : (
-          <div className="flex flex-col gap-2">
-            {activeAgents.map((agent) => {
-              const session = lookup(agent.machine_id, agent.session_id);
-              const st = todoAgentState(agent, session, lookup);
-              const now = taskNow(session, st === "working");
-              const isExpired = !session && !agent.start_error;
-              const displayTitle = session?.title || agent.title || t("lib-format.untitled_session");
 
-              // computer · space › tab (the computer's name is its display name in machines)
-              const mName = machines.find((m) => m.id === agent.machine_id)?.name || agent.machine_id;
-              const spaceTab = session ? [session.space_name, tabLabel(session)].filter(Boolean).join(" › ") : "";
-              const displaySub = spaceTab
-                ? `${mName} · ${spaceTab}`
-                : `${mName} · ${shortPath(session?.cwd || agent.cwd)}`;
+          {activeAgents.length === 0 ? (
+            <div
+              className={cx(
+                "rounded-control border border-dashed border-line text-center text-[13px] text-ink-3",
+                todosV2 === true ? "px-3 py-3" : "p-6",
+              )}
+            >
+              {open ? (responsible ? t("todos.no_agents_responsible", { name: responsible.name }) : t(todosV2 === true ? "todos.no_agents_v2" : "todos.no_agents")) : t("todos.no_agents_done")}
+            </div>
+          ) : (
+            <div className="flex flex-col gap-2">
+              {activeAgents.map((agent) => {
+                const session = lookup(agent.machine_id, agent.session_id);
+                const st = todoAgentState(agent, session, lookup);
+                const now = taskNow(session, st === "working");
+                const isExpired = !session && !agent.start_error;
+                const displayTitle = session?.title || agent.title || t("lib-format.untitled_session");
 
-              const ix = st === "needs_you" ? ownerCard(interactions, agent, lookup) : undefined;
-              const kicker = ix?.kind === "plan" ? t("todos.kicker_plan") : ix?.kind === "permission" ? t("todos.kicker_permission") : ix?.kind === "screen" ? t("todos.kicker_screen") : ix?.kind === "elicitation" ? t("todos.kicker_elicitation") : t("todos.kicker_question");
-              const sourceLabel = formatAgentSource(agent, todo.spaces, lookup);
+                // computer · space › tab (the computer's name is its display name in machines)
+                const mName = machines.find((m) => m.id === agent.machine_id)?.name || agent.machine_id;
+                const spaceTab = session ? [session.space_name, tabLabel(session)].filter(Boolean).join(" › ") : "";
+                const displaySub = spaceTab
+                  ? `${mName} · ${spaceTab}`
+                  : `${mName} · ${shortPath(session?.cwd || agent.cwd)}`;
 
-              const openAgent = () => {
-                // a drill-down: Back and the sidebar stay with this to-do (#12055)
-                if (session) {
-                  openFromPage({ name: "session", mid: agent.machine_id, sid: agent.session_id });
-                }
-              };
-              const cardBody = (
-                <>
-                  <div className="mt-1">
-                    <StatusMark state={agent.start_error ? "offline" : isExpired ? "offline" : st} />
-                  </div>
-                  <div className="min-w-0 flex-1">
-                    {/* The source tag leads the title line (as on iOS, #3150) and is never squeezed; a long one
-                        ("Spawned by …") stops at 45% of the line, so the title keeps the rest and truncates (#3577). */}
-                    <div className="flex min-w-0 items-center gap-2">
-                      {sourceLabel && (
-                        <span
-                          data-testid="todo-agent-source"
-                          title={sourceLabel}
-                          className="max-w-[45%] shrink-0 truncate rounded bg-hover px-1.5 py-0.5 text-[10.5px] text-ink-3"
-                        >
-                          {sourceLabel}
-                        </span>
-                      )}
-                      <span data-testid="todo-agent-title" title={displayTitle} className="min-w-0 flex-1 truncate text-[13.5px] font-semibold text-ink">
-                        {displayTitle}
-                      </span>
-                      {isExpired && (
-                        <span className="shrink-0 whitespace-nowrap rounded bg-hover px-1.5 py-0.5 text-[10.5px] text-ink-3">{t("todos.ended")}</span>
-                      )}
+                const ix = st === "needs_you" ? ownerCard(interactions, agent, lookup) : undefined;
+                const kicker = ix?.kind === "plan" ? t("todos.kicker_plan") : ix?.kind === "permission" ? t("todos.kicker_permission") : ix?.kind === "screen" ? t("todos.kicker_screen") : ix?.kind === "elicitation" ? t("todos.kicker_elicitation") : t("todos.kicker_question");
+                const sourceLabel = formatAgentSource(agent, todo.spaces, lookup);
+
+                const openAgent = () => {
+                  // a drill-down: Back and the sidebar stay with this to-do (#12055)
+                  if (session) {
+                    openFromPage({ name: "session", mid: agent.machine_id, sid: agent.session_id });
+                  }
+                };
+                const cardBody = (
+                  <>
+                    <div className="mt-1">
+                      <StatusMark state={agent.start_error ? "offline" : isExpired ? "offline" : st} />
                     </div>
-                    <div className="mt-0.5 truncate text-[12px] text-ink-3">{displaySub}</div>
+                    <div className="min-w-0 flex-1">
+                      {/* The source tag leads the title line (as on iOS, #3150) and is never squeezed; a long one
+                          ("Spawned by …") stops at 45% of the line, so the title keeps the rest and truncates (#3577). */}
+                      <div className="flex min-w-0 items-center gap-2">
+                        {sourceLabel && (
+                          <span
+                            data-testid="todo-agent-source"
+                            title={sourceLabel}
+                            className="max-w-[45%] shrink-0 truncate rounded bg-hover px-1.5 py-0.5 text-[10.5px] text-ink-3"
+                          >
+                            {sourceLabel}
+                          </span>
+                        )}
+                        <span data-testid="todo-agent-title" title={displayTitle} className="min-w-0 flex-1 truncate text-[13.5px] font-semibold text-ink">
+                          {displayTitle}
+                        </span>
+                        {isExpired && (
+                          <span className="shrink-0 whitespace-nowrap rounded bg-hover px-1.5 py-0.5 text-[10.5px] text-ink-3">{t("todos.ended")}</span>
+                        )}
+                      </div>
+                      <div className="mt-0.5 truncate text-[12px] text-ink-3">{displaySub}</div>
 
-                    {/* Error / Last Text */}
-                    {agent.start_error ? (
-                      <div className="mt-1.5 flex items-center justify-between gap-2 rounded bg-red-tint/50 px-2 py-1 text-[12px] text-red">
-                        <span className="truncate">{t("todos.start_failed", { error: agent.start_error })}</span>
-                        <button
-                          type="button"
+                      {/* Error / Last Text */}
+                      {agent.start_error ? (
+                        <div className="mt-1.5 flex items-center justify-between gap-2 rounded bg-red-tint/50 px-2 py-1 text-[12px] text-red">
+                          <span className="truncate">{t("todos.start_failed", { error: agent.start_error })}</span>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void unlinkAgent(agent);
+                            }}
+                            className="shrink-0 font-medium hover:underline"
+                          >
+                            {t("todos.remove")}
+                          </button>
+                        </div>
+                      ) : now || (st === "needs_you" && askText(ix)) ? (
+                        <div className="mt-1 line-clamp-2 text-[12.5px] text-ink-2">
+                          {st === "needs_you" && (
+                            <span className="font-medium text-attention">{t("todos.kicker_line", { kicker })}</span>
+                          )}
+                          {(st === "needs_you" && askText(ix)) || (now && (now.kind === "words" ? plainMarkdown(now.text) : now.text))}
+                        </div>
+                      ) : null}
+                    </div>
+                  </>
+                );
+
+                return (
+                  <div
+                    key={`${agent.machine_id}/${agent.session_id}`}
+                    data-testid="todo-agent-card"
+                    className={cx(
+                      "flex items-start gap-3 rounded-control border border-line bg-canvas p-3 transition-colors",
+                      session ? "hover:bg-hover" : "",
+                    )}
+                  >
+                    {session ? (
+                      <button
+                        type="button"
+                        data-testid="todo-agent-open"
+                        onClick={openAgent}
+                        className="flex min-w-0 flex-1 cursor-pointer items-start gap-3 rounded-chip text-left focus-visible:outline-2 focus-visible:outline-accent"
+                      >
+                        {cardBody}
+                      </button>
+                    ) : (
+                      <div className="flex min-w-0 flex-1 items-start gap-3">
+                        {cardBody}
+                      </div>
+                    )}
+                    <div className="flex shrink-0 items-center gap-1">
+                      <span data-testid="todo-agent-time" className="whitespace-nowrap text-[11px] text-ink-3">
+                        {ago(session?.updated_at || agent.linked_at)}
+                      </span>
+                      {!agent.start_error && (
+                        <IconButton
+                          icon="x"
+                          label={t("todos.unlink_agent", { name: displayTitle })}
+                          size={24}
+                          iconSize={12}
                           onClick={(e) => {
                             e.stopPropagation();
                             void unlinkAgent(agent);
                           }}
-                          className="shrink-0 font-medium hover:underline"
-                        >
-                          {t("todos.remove")}
-                        </button>
-                      </div>
-                    ) : now || (st === "needs_you" && askText(ix)) ? (
-                      <div className="mt-1 line-clamp-2 text-[12.5px] text-ink-2">
-                        {st === "needs_you" && (
-                          <span className="font-medium text-attention">{t("todos.kicker_line", { kicker })}</span>
-                        )}
-                        {(st === "needs_you" && askText(ix)) || (now && (now.kind === "words" ? plainMarkdown(now.text) : now.text))}
-                      </div>
-                    ) : null}
-                  </div>
-                </>
-              );
-
-              return (
-                <div
-                  key={`${agent.machine_id}/${agent.session_id}`}
-                  data-testid="todo-agent-card"
-                  className={cx(
-                    "flex items-start gap-3 rounded-control border border-line bg-canvas p-3 transition-colors",
-                    session ? "hover:bg-hover" : "",
-                  )}
-                >
-                  {session ? (
-                    <button
-                      type="button"
-                      data-testid="todo-agent-open"
-                      onClick={openAgent}
-                      className="flex min-w-0 flex-1 cursor-pointer items-start gap-3 rounded-chip text-left focus-visible:outline-2 focus-visible:outline-accent"
-                    >
-                      {cardBody}
-                    </button>
-                  ) : (
-                    <div className="flex min-w-0 flex-1 items-start gap-3">
-                      {cardBody}
+                        />
+                      )}
                     </div>
-                  )}
-                  <div className="flex shrink-0 items-center gap-1">
-                    <span data-testid="todo-agent-time" className="whitespace-nowrap text-[11px] text-ink-3">
-                      {ago(session?.updated_at || agent.linked_at)}
-                    </span>
-                    {!agent.start_error && (
-                      <IconButton
-                        icon="x"
-                        label={t("todos.unlink_agent", { name: displayTitle })}
-                        size={24}
-                        iconSize={12}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          void unlinkAgent(agent);
-                        }}
-                      />
-                    )}
                   </div>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Legacy Released Agents (Participated) when todos_v2 is off */}
+          {todosV2 !== true && releasedAgents.length > 0 && (
+            <div className="mt-4">
+              <button
+                type="button"
+                aria-expanded={releasedVisible}
+                onClick={onToggleReleased}
+                className="flex items-center gap-1 text-[12px] whitespace-nowrap text-ink-3 hover:text-ink-2 focus-visible:outline-2 focus-visible:outline-accent"
+              >
+                <Icon
+                  name="chevron"
+                  size={11}
+                  className={cx("transition-transform duration-200", releasedVisible ? "rotate-180" : "")}
+                />
+                <span>{t("todos.released_section", { count: releasedAgents.length })}</span>
+              </button>
+              {releasedVisible && (
+                <div className="mt-2 flex flex-col gap-1.5">
+                  {releasedAgents.map((agent) => {
+                    const mName = machines.find((m) => m.id === agent.machine_id)?.name || agent.machine_id;
+                    const displaySub = `${mName} · ${shortPath(agent.cwd)}`;
+                    return (
+                      <div
+                        key={`${agent.machine_id}/${agent.session_id}`}
+                        className="flex items-center justify-between rounded-control border border-line/60 bg-hover/40 px-3 py-2 text-[12px] text-ink-3"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <span className="truncate font-medium text-ink-2">{agent.title || agent.session_id}</span>
+                          <div className="text-[11px] text-ink-3">{displaySub}</div>
+                        </div>
+                        <span className="shrink-0 text-[11px]">{t("todos.left_at", { time: ago(agent.released_at ?? undefined) })}</span>
+                      </div>
+                    );
+                  })}
                 </div>
-              );
-            })}
-          </div>
-        )}
+              )}
+            </div>
+          )}
+        </div>
+      )}
 
-        {/* Released Agents (Participated) */}
-        {releasedAgents.length > 0 && (
-          <div className="mt-4">
-            <button
-              type="button"
-              aria-expanded={releasedVisible}
-              onClick={todosV2 === true ? () => setReleasedOpenV2((v) => !v) : onToggleReleased}
-              className="flex items-center gap-1 text-[12px] whitespace-nowrap text-ink-3 hover:text-ink-2 focus-visible:outline-2 focus-visible:outline-accent"
-            >
-              <Icon
-                name="chevron"
-                size={11}
-                className={cx("transition-transform duration-200", releasedVisible ? "rotate-180" : "")}
-              />
-              <span>{t("todos.released_section", { count: releasedAgents.length })}</span>
-            </button>
-            {releasedVisible && (
-              <div className="mt-2 flex flex-col gap-1.5">
-                {releasedAgents.map((agent) => {
-                  const mName = machines.find((m) => m.id === agent.machine_id)?.name || agent.machine_id;
-                  const displaySub = `${mName} · ${shortPath(agent.cwd)}`;
-                  return (
-                    <div
-                      key={`${agent.machine_id}/${agent.session_id}`}
-                      className="flex items-center justify-between rounded-control border border-line/60 bg-hover/40 px-3 py-2 text-[12px] text-ink-3"
-                    >
-                      <div className="min-w-0 flex-1">
-                        <span className="truncate font-medium text-ink-2">{agent.title || agent.session_id}</span>
-                        <div className="text-[11px] text-ink-3">{displaySub}</div>
-                      </div>
-                      <span className="shrink-0 text-[11px]">{t("todos.left_at", { time: ago(agent.released_at ?? undefined) })}</span>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        )}
-      </div>
-
-      {/* Secondary audit & traceback sections: collapsed by default with count/summary under todos_v2 (#17696) */}
-      {todosV2 === true && (
+      {/* Secondary audit & traceback sections: unified DetailAuditDisclosure group under todos_v2 (#17696, #18345) */}
+      {hasAuditGroupV2 && (
         <div
           data-testid="todo-detail-audit-group"
           aria-label={t("todos.detail_audit_group")}
           className="mt-6 flex flex-col gap-2"
         >
-          <DecisionsSection todo={todo} lookup={lookup} defaultCollapsed />
+          {releasedAgents.length > 0 && (
+            <DetailAuditDisclosure
+              testId="todo-released-agents"
+              toggleTestId="todo-released-agents-toggle"
+              title={t("todos.released_title")}
+              count={releasedAgents.length}
+              expanded={releasedOpenV2}
+              onToggle={() => setReleasedOpenV2((v) => !v)}
+            >
+              <div className="flex flex-col gap-1.5">
+                {releasedAgents.map((agent) => {
+                  const mName = machines.find((m) => m.id === agent.machine_id)?.name || agent.machine_id;
+                  const displaySub = `${mName} · ${shortPath(agent.cwd)}`;
+                  const canInspect = Boolean(agent.machine_id && agent.session_id);
+                  return canInspect ? (
+                    <button
+                      key={`${agent.machine_id}/${agent.session_id}`}
+                      type="button"
+                      data-testid="todo-released-agent-open"
+                      onClick={() => openFromPage({ name: "session", mid: agent.machine_id, sid: agent.session_id })}
+                      className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-control border border-line/60 bg-hover/40 px-3 py-2 text-left text-label text-ink-3 transition-colors hover:bg-hover focus-visible:outline-2 focus-visible:outline-accent"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <span className="block truncate font-medium text-ink-2">{agent.title || agent.session_id}</span>
+                        <div className="truncate text-submeta text-ink-3">{displaySub}</div>
+                      </div>
+                      <span className="shrink-0 text-submeta whitespace-nowrap">{t("todos.left_at", { time: ago(agent.released_at ?? undefined) })}</span>
+                      <Icon name="chevronRight" size={12} stroke={2} className="shrink-0 text-ink-3" />
+                    </button>
+                  ) : (
+                    <div
+                      key={`${agent.machine_id}/${agent.session_id}`}
+                      className="flex items-center justify-between rounded-control border border-line/60 bg-hover/40 px-3 py-2 text-label text-ink-3"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <span className="block truncate font-medium text-ink-2">{agent.title || agent.session_id}</span>
+                        <div className="truncate text-submeta text-ink-3">{displaySub}</div>
+                      </div>
+                      <span className="shrink-0 text-submeta whitespace-nowrap">{t("todos.left_at", { time: ago(agent.released_at ?? undefined) })}</span>
+                    </div>
+                  );
+                })}
+              </div>
+            </DetailAuditDisclosure>
+          )}
+          {isWorkGoalV2 && <DecisionsSection todo={todo} lookup={lookup} defaultCollapsed />}
           <ResponsibleSection todo={todo} machines={machines} defaultCollapsed />
-          <ThreadSection todo={todo} defaultCollapsed />
-          <TodoCausalTraceSection todoId={todo.id} enabled compact />
+          <ThreadSection todo={todo} defaultCollapsed hideWhenEmpty={isPersonalV2} />
+          {isWorkGoalV2 && <TodoCausalTraceSection todoId={todo.id} enabled compact />}
+          {isWorkGoalV2 && (
+            <div className="rounded-control border border-line bg-canvas" data-testid="todo-workspace-naming-disclosure">
+              <PageBoundary page="workspace-naming">
+                <Suspense fallback={null}>
+                  <WorkspaceNaming manager={todo.manager ?? defaultManager()} owner={owner} todoId={todo.id} />
+                </Suspense>
+              </PageBoundary>
+            </div>
+          )}
         </div>
       )}
 
-      {/* Bottom Action Bar. A done to-do can't be handed over (the hub refuses, #1856): Reopen next to it comes first. A
-          failed start is open: Retry (or Hand to agent, which reopens it first) and Complete, which closes it for good as
-          its row's checkbox does. */}
-      <div className="mt-8 flex flex-wrap items-center gap-2.5 border-t border-line pt-4">
-        {instead && (
-          <Button
-            tone="accent"
-            icon="retry"
-            busy={retrying}
-            disabled={retrying}
-            onClick={() => void retry(instead)}
-            testId="todo-retry-launcher"
-            className="h-8.5 px-3.5 text-meta whitespace-nowrap"
-          >
-            {t("assistant-task-actions.use_launcher_instead", { launcher: instead })}
-          </Button>
-        )}
-        {canRetry && (
-          <Button
-            tone={instead ? "secondary" : "accent"}
-            icon="retry"
-            busy={retrying}
-            disabled={retrying}
-            onClick={() => void retry()}
-            className="h-8.5 px-3.5 text-meta whitespace-nowrap"
-          >
-            {t("todos.retry")}
-          </Button>
-        )}
-        {isWorkGoalV2 && open && workGoalActions?.primaryAction === "open_agent" && workGoalActions.activeAgent ? (
-          <>
+      {/* Legacy Bottom Action Bar (removed under todos_v2 where actions live in the sticky top bar) */}
+      {todosV2 !== true && (
+        <div className="mt-8 flex flex-wrap items-center gap-2.5 border-t border-line pt-4">
+          {instead && (
             <Button
-              tone={instead || canRetry ? "secondary" : "accent"}
-              icon="terminal"
-              testId="todo-open-active-agent"
-              onClick={() => openFromPage({ name: "session", mid: workGoalActions.activeAgent!.machineId, sid: workGoalActions.activeAgent!.sessionId })}
+              tone="accent"
+              icon="retry"
+              busy={retrying}
+              disabled={retrying}
+              onClick={() => void retry(instead)}
+              testId="todo-retry-launcher"
               className="h-8.5 px-3.5 text-meta whitespace-nowrap"
             >
-              {t("todos.detail_open_active_agent")}
+              {t("assistant-task-actions.use_launcher_instead", { launcher: instead })}
             </Button>
-            {workGoalActions.prUrl && (
-              <a
-                href={workGoalActions.prUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                data-testid="todo-open-pr"
-                className="inline-flex h-8.5 items-center gap-1.5 rounded-control border border-line bg-surface px-3.5 text-meta font-medium whitespace-nowrap text-ink transition-colors hover:bg-hover focus-visible:outline-2 focus-visible:outline-accent"
+          )}
+          {canRetry && (
+            <Button
+              tone={instead ? "secondary" : "accent"}
+              icon="retry"
+              busy={retrying}
+              disabled={retrying}
+              onClick={() => void retry()}
+              className="h-8.5 px-3.5 text-meta whitespace-nowrap"
+            >
+              {t("todos.retry")}
+            </Button>
+          )}
+          {open && (
+            <Button tone={canRetry ? "secondary" : "accent"} icon="hand" onClick={onOpenHandover} className="h-8.5 px-3.5 text-[13px] whitespace-nowrap">
+              {t("todos.hand_over")}
+            </Button>
+          )}
+          <Button tone="secondary" icon="check" onClick={() => onToggleDone(open)} className="h-8.5 px-3 text-[13px] whitespace-nowrap">
+            {open ? completeLabel : t("todos.reopen")}
+          </Button>
+        </div>
+      )}
+    </>
+  );
+
+  if (todosV2 === true) {
+    return (
+      <div
+        className="mx-auto flex min-h-full w-full max-w-[880px] flex-col"
+        data-testid="todo-detail"
+        data-detail-template={template}
+      >
+        {/* Sticky Top Action Bar: breadcrumbs on left, single primary CTA + secondary actions + enriched ⋯ menu on right (#18345) */}
+        <header
+          data-testid="todo-detail-sticky-bar"
+          className="sticky top-0 z-10 flex flex-wrap items-center justify-between gap-2 border-b border-line bg-surface/95 px-5 py-2.5 backdrop-blur-xs sm:px-7"
+        >
+          {overviewItems.length > 0 && (
+            <div
+              data-testid="todo-detail-ownership"
+              aria-label={t("todos.detail_ownership_region")}
+              className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-label text-ink-2"
+            >
+              {overviewItems.flatMap((node, index) =>
+                index === 0 ? [node] : [<span key={`sep-${index}`} className="text-ink-3" aria-hidden>·</span>, node],
+              )}
+            </div>
+          )}
+          <div data-testid="todo-detail-sticky-actions" className="ml-auto flex shrink-0 flex-wrap items-center gap-1.5">
+            {instead && (
+              <Button
+                tone="accent"
+                size="sm"
+                icon="retry"
+                busy={retrying}
+                disabled={retrying}
+                onClick={() => void retry(instead)}
+                testId="todo-retry-launcher"
+                className="h-7.5 px-3 text-label whitespace-nowrap"
               >
-                <Icon name="external" size={13} stroke={2} />
-                <span>{t("todos.detail_open_pr")}</span>
-              </a>
-            )}
-            <Button
-              tone="secondary"
-              icon="plus"
-              testId="todo-add-agent"
-              onClick={onOpenHandover}
-              className="h-8.5 px-3.5 text-meta whitespace-nowrap"
-            >
-              {t("todos.detail_add_agent")}
-            </Button>
-          </>
-        ) : (
-          <>
-            {open && (
-              <Button tone={canRetry ? "secondary" : "accent"} icon="hand" onClick={onOpenHandover} className="h-8.5 px-3.5 text-[13px] whitespace-nowrap">
-                {t("todos.hand_over")}
+                {t("assistant-task-actions.use_launcher_instead", { launcher: instead })}
               </Button>
             )}
-            {isWorkGoalV2 && workGoalActions?.prUrl && (
-              <a
-                href={workGoalActions.prUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                data-testid="todo-open-pr"
-                className="inline-flex h-8.5 items-center gap-1.5 rounded-control border border-line bg-surface px-3.5 text-meta font-medium whitespace-nowrap text-ink transition-colors hover:bg-hover focus-visible:outline-2 focus-visible:outline-accent"
+            {canRetry && (
+              <Button
+                tone={instead ? "secondary" : "accent"}
+                size="sm"
+                icon="retry"
+                busy={retrying}
+                disabled={retrying}
+                onClick={() => void retry()}
+                className="h-7.5 px-3 text-label whitespace-nowrap"
               >
-                <Icon name="external" size={13} stroke={2} />
-                <span>{t("todos.detail_open_pr")}</span>
-              </a>
+                {t("todos.retry")}
+              </Button>
             )}
-          </>
-        )}
-        <Button tone="secondary" icon="check" onClick={() => onToggleDone(open)} className="h-8.5 px-3 text-[13px] whitespace-nowrap">
-          {open ? completeLabel : t("todos.reopen")}
-        </Button>
+            {isWorkGoalV2 ? (
+              <>
+                {open && workGoalActions?.primaryAction === "open_agent" && workGoalActions.activeAgent ? (
+                  <Button
+                    tone={instead || canRetry ? "secondary" : "accent"}
+                    size="sm"
+                    icon="terminal"
+                    testId="todo-open-active-agent"
+                    onClick={() => openFromPage({ name: "session", mid: workGoalActions.activeAgent!.machineId, sid: workGoalActions.activeAgent!.sessionId })}
+                    className="h-7.5 px-3 text-label whitespace-nowrap"
+                  >
+                    {t("todos.detail_open_active_agent")}
+                  </Button>
+                ) : open ? (
+                  <Button
+                    tone={instead || canRetry ? "secondary" : "accent"}
+                    size="sm"
+                    icon="hand"
+                    testId="todo-hand-over"
+                    onClick={onOpenHandover}
+                    className="h-7.5 px-3 text-label whitespace-nowrap"
+                  >
+                    {t("todos.hand_over")}
+                  </Button>
+                ) : (
+                  <Button
+                    tone="accent"
+                    size="sm"
+                    icon="undo"
+                    testId="todo-toggle-done"
+                    onClick={() => onToggleDone(false)}
+                    className="h-7.5 px-3 text-label whitespace-nowrap"
+                  >
+                    {t("todos.reopen")}
+                  </Button>
+                )}
+                {workGoalActions?.prUrl && (
+                  <a
+                    href={workGoalActions.prUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    data-testid="todo-open-pr"
+                    className="inline-flex h-7.5 items-center gap-1.5 rounded-control border border-line bg-surface px-2.5 text-label font-medium whitespace-nowrap text-ink transition-colors hover:bg-hover focus-visible:outline-2 focus-visible:outline-accent"
+                  >
+                    <Icon name="external" size={12} stroke={2} />
+                    <span>{t("todos.detail_open_pr")}</span>
+                  </a>
+                )}
+                {open && (
+                  <Button
+                    tone="secondary"
+                    size="sm"
+                    icon="check"
+                    testId="todo-toggle-done"
+                    onClick={() => onToggleDone(true)}
+                    className="h-7.5 px-2.5 text-label whitespace-nowrap"
+                  >
+                    {completeLabel}
+                  </Button>
+                )}
+              </>
+            ) : (
+              <>
+                <Button
+                  tone={instead || canRetry ? "secondary" : "accent"}
+                  size="sm"
+                  icon={open ? "check" : "undo"}
+                  testId="todo-toggle-done"
+                  onClick={() => onToggleDone(open)}
+                  className="h-7.5 px-3 text-label whitespace-nowrap"
+                >
+                  {open ? completeLabel : t("todos.reopen")}
+                </Button>
+                {open && (
+                  <Button
+                    tone="secondary"
+                    size="sm"
+                    icon="hand"
+                    testId="todo-hand-over"
+                    onClick={onOpenHandover}
+                    className="h-7.5 px-2.5 text-label whitespace-nowrap"
+                  >
+                    {t("todos.hand_over")}
+                  </Button>
+                )}
+              </>
+            )}
+            <span data-testid="todo-detail-more-menu" className="inline-flex">
+              <IconButton
+                icon="more"
+                label={t("todos.more_options")}
+                onClick={menu.open}
+                active={Boolean(menu.anchor)}
+              />
+            </span>
+            {menu.anchor && (
+              <Menu
+                anchor={menu.anchor}
+                onClose={menu.close}
+                align="right"
+                items={v2MenuItems}
+              />
+            )}
+          </div>
+        </header>
+        <div className="flex flex-1 flex-col px-5 pt-4 pb-6 sm:px-7">
+          {detailBody}
+        </div>
       </div>
+    );
+  }
+
+  return (
+    // a page's reading width (DESIGN_SYSTEM 2.5 "Widths", as the inbox's detail): a wide window centers it (audit item 75)
+    <div
+      className="mx-auto flex min-h-full w-full max-w-[760px] flex-col p-6 sm:p-8"
+      data-testid="todo-detail"
+    >
+      {detailBody}
     </div>
   );
 }
@@ -6556,7 +7392,15 @@ function ResponsibleSection({
  * with a route-level 404: the section then goes away without a word, as the decisions do. It shows only when the hub says it
  * has to-do threads (feature `todo_threads`): an older hub never sends a thread, so an "unbound" note there would be false.
  */
-function ThreadSection({ todo, defaultCollapsed = false }: { todo: Todo; defaultCollapsed?: boolean }) {
+function ThreadSection({
+  todo,
+  defaultCollapsed = false,
+  hideWhenEmpty = false,
+}: {
+  todo: Todo;
+  defaultCollapsed?: boolean;
+  hideWhenEmpty?: boolean;
+}) {
   const thread = boundThread(todo);
   const threadsOn = useStore((s) => todoThreadsOn(s.features));
   const [confirm, setConfirm] = useState(false);
@@ -6590,7 +7434,7 @@ function ThreadSection({ todo, defaultCollapsed = false }: { todo: Todo; default
     }
   };
 
-  if (!threadsOn || unsupported) return null;
+  if (!threadsOn || unsupported || (hideWhenEmpty && !thread)) return null;
 
   const dialog = thread && (
     <Dialog open={confirm} onClose={() => !busy && setConfirm(false)} title={t("todos.thread_unbind_title")}>
@@ -6698,6 +7542,7 @@ function DecisionsSection({
   defaultCollapsed?: boolean;
 }) {
   const [all, setAll] = useState<TodoDecision[] | null>(null);
+  const [loading, setLoading] = useState(false);
   const [failed, setFailed] = useState("");
   const [unsupported, setUnsupported] = useState(false);
   const [showAll, setShowAll] = useState(false);
@@ -6711,6 +7556,7 @@ function DecisionsSection({
 
   const load = useCallback(async () => {
     const n = ++loads.current;
+    setLoading(true);
     try {
       const list = await fetchTodoDecisions(todo.id);
       if (n !== loads.current) return;
@@ -6721,21 +7567,27 @@ function DecisionsSection({
       if (n !== loads.current) return;
       if (isLegacySpacesRouteError(e)) setUnsupported(true); // a hub from before decisions: no route
       else setFailed(errorText(e));
+    } finally {
+      if (n === loads.current) setLoading(false);
     }
   }, [todo.id]);
 
   useEffect(() => {
-    void load();
-  }, [load, todo.updated_at]);
-
-  useEffect(() => {
+    loads.current++;
     setAll(null);
+    setLoading(false);
     setFailed("");
     setShowAll(false);
     setView("first");
     setExpanded(!defaultCollapsed);
     setForm(null);
   }, [todo.id, defaultCollapsed]);
+
+  // Under todos_v2 (defaultCollapsed), fetch /decisions?all=1 lazily on expand like TodoCausalTraceSection (#18345).
+  useEffect(() => {
+    if (defaultCollapsed && !expanded) return;
+    void load();
+  }, [load, todo.updated_at, defaultCollapsed, expanded]);
 
   if (unsupported) return null;
   const effective = (all ?? []).filter((d) => !d.superseded_by);
@@ -6757,7 +7609,12 @@ function DecisionsSection({
 
   const listContent = (
     <>
-      {failed && all === null ? (
+      {loading && all === null && defaultCollapsed ? (
+        <div data-testid="todo-decisions-loading" className="flex items-center gap-2 py-2 text-submeta text-ink-3">
+          <Spinner size={12} />
+          <span>{t("todos.decisions_loading")}</span>
+        </div>
+      ) : failed && all === null ? (
         <div className="flex items-center justify-between gap-3 rounded-control border border-dashed border-line p-4 text-[12.5px] text-ink-3">
           <span className="min-w-0 truncate">{t("todos.decisions_failed", { error: failed })}</span>
           <Button tone="quiet" className="shrink-0 whitespace-nowrap px-2 py-1 text-[12px]" onClick={() => void load()}>
@@ -6885,7 +7742,8 @@ function DecisionsSection({
         <DetailAuditDisclosure
           testId="todo-decisions"
           toggleTestId="todo-decisions-toggle"
-          title={t("todos.decisions_section", { count: effective.length })}
+          title={t("todos.decisions_title")}
+          count={all !== null ? effective.length : undefined}
           expanded={expanded}
           onToggle={() => setExpanded((v) => !v)}
           right={

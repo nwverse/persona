@@ -1397,6 +1397,9 @@ export interface TodoPatch {
   project?: string;
   /** A responsible party that is not a Persona-started agent (#12712); null clears it. */
   responsible?: TodoResponsible | null;
+  /** Parent goal ID ("" clears it) and prerequisite to-do IDs ([] clears them). */
+  part_of?: string;
+  after?: string[];
   /** Explicit 2-type classification under todos_v2 (#15758, #16100). */
   item_type?: "personal" | "task";
 }
