@@ -331,7 +331,7 @@ func TestTodosV2AfterBlockerMirrorTaskPlanUnlockStage(t *testing.T) {
 	})
 
 	t.Run("saved_plan_keeps_its_unlock_rule_after_service_recreation", func(t *testing.T) {
-		st := newMemBlockerQueueStore()
+		st := todoTestDB(t)
 		f := newFakeHub().withMachine()
 		first := newServiceOn(t, f, st)
 		first.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
@@ -361,15 +361,11 @@ func TestTodosV2AfterBlockerMirrorTaskPlanUnlockStage(t *testing.T) {
 		if _, err := first.toolTaskPlanFrom(ctx, "server", "conv1", planArgs); err != nil {
 			t.Fatalf("toolTaskPlanFrom: %v", err)
 		}
-		var planID string
-		st.planMu.Lock()
-		for id := range st.plans {
-			planID = id
+		plans, err := first.conversationPlans(ctx, "conv1")
+		if err != nil || len(plans) != 1 {
+			t.Fatalf("expected one saved plan, got %v, err=%v", plans, err)
 		}
-		st.planMu.Unlock()
-		if planID == "" {
-			t.Fatal("expected saved plan")
-		}
+		planID := plans[0].ID
 
 		// A fresh Service has none of first's in-memory plan unlock hooks.
 		second := newServiceOn(t, f, st)

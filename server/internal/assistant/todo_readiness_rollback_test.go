@@ -44,7 +44,7 @@ func TestTodoExplicitStageWaitSurvivesLabsRollbackPostgres(t *testing.T) {
 	if task := plan.Tasks[0]; task.Error != "" || task.TodoID != item.ID || task.Queue == nil {
 		t.Fatalf("expected the approved start to wait on the existing bindings, got %+v", task)
 	}
-	setBlockersTodosV2Flag(t, s, false, false)
+	setBlockersTodosV2Flag(t, s, false, true)
 	restarted, f := newQuietServiceTimed(t, st, heldSuperviseTimings())
 	restarted.briefsOptional = true
 	if err := restarted.ensureTodosLoaded(ctx); err != nil {

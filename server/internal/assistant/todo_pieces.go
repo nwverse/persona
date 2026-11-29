@@ -404,9 +404,8 @@ func (s *Service) planPieces(t *PlanTask) error {
 	return nil
 }
 
-// startPieces writes task t's links on its to-do as it starts. Checked again (and once more by editTodo as it writes):
-// the request may have changed since the plan was made; a link that no longer holds is left out (and logged) rather
-// than failing a start the owner approved.
+// startPieces checks the current request graph and commits the task's links with its blockers.
+// An invalid link blocks an explicit wait from being approved with a different contract.
 func (s *Service) startPieces(ctx context.Context, t PlanTask, todo Todo) (Todo, error) {
 	p := t.pieceEdit()
 	blockers := s.approvedTaskBlockerBindings(ctx, t)
