@@ -295,7 +295,7 @@ var larkCLIReadBoolFlags = map[string]bool{
 }
 
 // larkCLISensitiveFlags decide the actor, HTTP method, profile, or whether a write runs for real; an expansion in
-// their value keeps the call unclassifiable (#15860).
+// their value keeps the call unclassifiable (#16755).
 var larkCLISensitiveFlags = map[string]bool{
 	"--as": true, "--method": true, "-X": true, "--request": true, "--profile": true,
 	"--dry-run": true, "--help": true, "-h": true, "--version": true, "-v": true,
