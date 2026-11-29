@@ -1238,7 +1238,7 @@ func (m *Machine) onRequest(ctx context.Context, method string, params json.RawM
 			}
 		}
 		answer := map[string]any{"sessions": out}
-		if m.personaSessionFilter() {
+		if m.personaSessionFilter(ctx) {
 			ids, err := m.olderPersonaStarts(ctx)
 			if err != nil {
 				return nil, err

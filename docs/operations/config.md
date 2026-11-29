@@ -309,7 +309,8 @@ The sections that are a manager's (whose assistant it is, `ai`, `agents`, `inbox
   It is now only a default: "Also Show botmux Sessions" in machine details (the web in the page header, iOS under "Engine") is stored per machine in settings (`botmux/<machine id>`) and wins once set (#2575).
 - `machines[].persona_started_sessions_only` sets a computer's file default until you use **Only show Persona
   sessions** under **Machines → [computer] → Management** on the web. It defaults to off. The first switch change
-  saves one choice for every computer on this hub and overrides the file defaults. Turning it on limits Agents and
+  saves one choice for every computer of the manager that keeps it (on a hub with one manager, every computer) and
+  overrides the file defaults. Turning it on limits Agents and
   node-backed History to sessions Persona can identify as its own starts and branches. Resuming an external session
   keeps its original attribution. The switch applies to connected, updated nodes and to other nodes on reconnect
   once they support the setting. Turn it off from any computer's page to show discovered sessions again.

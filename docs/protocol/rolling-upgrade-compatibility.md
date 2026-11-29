@@ -74,10 +74,14 @@ the current value. An older node continues to list all discovered sessions until
 Session state carries optional `external_resume` and `launch_transcript` provenance. When the filter is enabled,
 `state.load` also returns `older_persona_starts`, a list of session and transcript IDs outside the full session-state
 window. Enabling the option on a connected node includes that list in the partial `node.configure` update.
-`GET` and `PUT /api/v1/machines/persona-session-filter` return `{on, configured}`. `PUT` accepts `{on}` from a
-full-credential device and saves one override for all of the hub's computers. The hub sends the optional
-`persona_session_filter_mode` value (`on` or `off`) to each manager in the hello and `devices.config`. Omission
-and unknown modes keep the machines' file defaults. A client hides the control when the route is absent.
+`GET` and `PUT /api/v1/machines/persona-session-filter` return `{on, configured}`. They are a devices manager's
+routes (`devicewire.Routes`): the hub relays them to the manager the request names, else the default one, and
+answers 503 `assistant_offline` while it is away. `PUT` accepts `{on}` from a full-credential device and saves one
+override, in that manager's settings, for all of its computers; the manager then tells the apps
+`persona_session_filter`. Until the switch is first changed, the machines' file defaults hold. A client hides the
+control when the route is absent. Hubs built between #18350 and #18480 answered these routes themselves and sent
+the choice to the managers as `persona_session_filter_mode` in the hello and `devices.config`; no released hub did,
+and a current manager ignores that field.
 
 ### Agent tab naming (#15387)
 
