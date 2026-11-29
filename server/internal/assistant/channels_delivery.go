@@ -33,7 +33,7 @@ type channelDeliveryCheckpoint struct {
 }
 
 type channelDeliveryResult struct {
-	state  db.ChannelAdmissionState
+	state  assistantwire.ChannelAdmissionState
 	notice string
 	run    *channel.Run
 }
@@ -46,7 +46,7 @@ func (s *Service) deliverChannelAdmission(ctx context.Context, d *channelDeliver
 	read, cancel := context.WithTimeout(ctx, 10*time.Second)
 	row, err := d.store.ChannelAdmission(read, d.sequence)
 	cancel()
-	if err != nil || row.State != db.ChannelAccepted {
+	if err != nil || row.State != assistantwire.ChannelAccepted {
 		return err
 	}
 	d.row = row
@@ -80,7 +80,7 @@ func (s *Service) deliverChannelAdmission(ctx context.Context, d *channelDeliver
 	channelCurrent := c.bindings.generation(binding.channel) == binding.channelGeneration
 	c.mu.Unlock()
 	if !current {
-		d.result = &channelDeliveryResult{state: db.ChannelFailed}
+		d.result = &channelDeliveryResult{state: assistantwire.ChannelFailed}
 		if channelCurrent {
 			d.result.notice = i18n.T(s.botLang(ctx), "http-status.unavailable")
 		}
@@ -99,10 +99,10 @@ func (s *Service) deliverChannelAdmission(ctx context.Context, d *channelDeliver
 		if errors.Is(err, errChannelAdmissionChanged) {
 			return err
 		}
-		d.result = &channelDeliveryResult{state: db.ChannelDelivered, run: run, notice: d.notice}
+		d.result = &channelDeliveryResult{state: assistantwire.ChannelDelivered, run: run, notice: d.notice}
 		if err != nil {
 			s.logf("channels: admission %d: %v", d.sequence, err)
-			d.result.state = db.ChannelFailed
+			d.result.state = assistantwire.ChannelFailed
 			if d.result.notice == "" {
 				if errors.Is(err, errChannelExecutionUnconfirmed) {
 					d.result.notice = i18n.T(s.botLang(ctx), "hub-assistant_channels.send_in_doubt")
@@ -223,7 +223,7 @@ func (s *Service) finishChannelAdmission(ctx context.Context, binding threadBind
 	next.Generation = binding.generation
 	next.State, next.Notice, next.Checkpoint = d.result.state, d.result.notice, nil
 	if !c.bindingCurrent(binding) {
-		next.State = db.ChannelFailed
+		next.State = assistantwire.ChannelFailed
 		if c.bindings.generation(binding.channel) != binding.channelGeneration {
 			next.Notice = ""
 		}
@@ -233,7 +233,7 @@ func (s *Service) finishChannelAdmission(ctx context.Context, binding threadBind
 	var folded []*channel.Run
 	var run *channel.Run
 	var state channelsState
-	if next.State == db.ChannelDelivered && d.result.run != nil {
+	if next.State == assistantwire.ChannelDelivered && d.result.run != nil {
 		run = new(*d.result.run)
 		state = c.st
 		state.Runs, folded = c.foldChannelRun(run)
@@ -291,14 +291,15 @@ type channelFirstTurn struct {
 	Public bool          `json:"public,omitempty"`
 	// Epoch is the connected node's receipt lifetime. An older node can be
 	// called once, but its lost reply cannot authorize another start.
-	Epoch string `json:"epoch,omitempty"`
-	ID    string `json:"id,omitempty"`
+	Epoch string                       `json:"epoch,omitempty"`
+	ID    assistantwire.ChannelStartID `json:"id,omitempty"`
 }
 
 type channelStartKey struct{}
 
 type channelStartAttempt struct {
-	machine, epoch, id string
+	machine, epoch string
+	id             assistantwire.ChannelStartID
 }
 
 func (s *Service) prepareChannelFirstTurn(ctx context.Context, machine string, turn *channelFirstTurn) error {
@@ -307,7 +308,7 @@ func (s *Service) prepareChannelFirstTurn(ctx context.Context, machine string, t
 	var re *rpc.Error
 	if err != nil && (errors.As(err, &re) && re.Code == "unknown_method" ||
 		err.Error() == "unknown method "+assistantwire.DeviceChannelStart) {
-		turn.ID = newGuestSessionID()
+		turn.ID = assistantwire.ChannelStartID(newGuestSessionID())
 		return nil
 	}
 	if err != nil {
@@ -316,7 +317,7 @@ func (s *Service) prepareChannelFirstTurn(ctx context.Context, machine string, t
 	if res.Epoch == "" {
 		return errors.New("the node returned no channel start epoch")
 	}
-	turn.Epoch, turn.ID = res.Epoch, newGuestSessionID()
+	turn.Epoch, turn.ID = res.Epoch, assistantwire.ChannelStartID(newGuestSessionID())
 	return nil
 }
 

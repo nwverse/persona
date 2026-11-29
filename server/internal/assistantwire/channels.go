@@ -210,15 +210,26 @@ type ChannelReceive struct {
 	Action string `json:"action,omitempty"`
 }
 
+type ChannelStartID string
+
 type ChannelStartRequest struct {
 	Epoch  string          `json:"epoch"`
-	ID     string          `json:"id"`
+	ID     ChannelStartID  `json:"id"`
 	Params json.RawMessage `json:"params"`
 }
 
 type ChannelStartResult struct {
 	Epoch string `json:"epoch"`
 }
+
+// ChannelAdmissionState is the durable handoff state of a plugin input.
+type ChannelAdmissionState string
+
+const (
+	ChannelAccepted  ChannelAdmissionState = "accepted"
+	ChannelDelivered ChannelAdmissionState = "delivered"
+	ChannelFailed    ChannelAdmissionState = "failed"
+)
 
 // ChannelUnbound is channels.unbound's params.
 type ChannelUnbound struct {

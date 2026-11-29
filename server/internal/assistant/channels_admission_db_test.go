@@ -36,7 +36,7 @@ func TestPluginChannelRecoversCommittedAdmission(t *testing.T) {
 	close(node.release)
 	after.channelsReconnected(t.Context())
 	waitAdmissionDrained(t, after)
-	if row := channelReceipt(t, store, accepted.seq); row.State != db.ChannelDelivered || f.sent() != 1 || boundThread(after, "topic") == "" {
+	if row := channelReceipt(t, store, accepted.seq); row.State != assistantwire.ChannelDelivered || f.sent() != 1 || boundThread(after, "topic") == "" {
 		t.Fatalf("recovered receipt state %q, sent %d", row.State, f.sent())
 	}
 }
@@ -64,7 +64,7 @@ func TestPluginChannelCrashReplaysTopicInOrder(t *testing.T) {
 	topic := pending[0].Topic
 	for i, want := range []string{"first", "bridge", "reset", "after", "failure"} {
 		row := channelReceipt(t, store, pending[i].Seq)
-		if row.State != db.ChannelAccepted || row.Topic == "" || row.Topic != topic || row.Generation != 1 || row.MessageID != want {
+		if row.State != assistantwire.ChannelAccepted || row.Topic == "" || row.Topic != topic || row.Generation != 1 || row.MessageID != want {
 			t.Fatalf("queued receipt %d = %q, %q, generation %d, topic %q", i, row.MessageID, row.State, row.Generation, row.Topic)
 		}
 		var payload channelAdmissionPayload
@@ -103,7 +103,7 @@ func TestPluginChannelCrashReplaysTopicInOrder(t *testing.T) {
 	after.channelsReconnected(t.Context())
 	waitAdmissionDrained(t, after)
 	after.recoverChannelAdmissions(t.Context())
-	for i, want := range []db.ChannelAdmissionState{db.ChannelDelivered, db.ChannelDelivered, db.ChannelDelivered, db.ChannelDelivered, db.ChannelFailed} {
+	for i, want := range []assistantwire.ChannelAdmissionState{assistantwire.ChannelDelivered, assistantwire.ChannelDelivered, assistantwire.ChannelDelivered, assistantwire.ChannelDelivered, assistantwire.ChannelFailed} {
 		row := channelReceipt(t, store, pending[i].Seq)
 		wantGeneration := uint64(1)
 		if i >= 2 {
@@ -254,7 +254,7 @@ func TestPluginChannelReplaysDeliveryCheckpoint(t *testing.T) {
 			stop()
 			waitAdmissionDrained(t, before)
 			row := channelReceipt(t, store, seq)
-			if row.State != db.ChannelAccepted || row.Generation != generation || len(row.Checkpoint) == 0 {
+			if row.State != assistantwire.ChannelAccepted || row.Generation != generation || len(row.Checkpoint) == 0 {
 				t.Fatalf("interrupted commit left receipt %q, generation %d, checkpoint=%t", row.State, row.Generation, len(row.Checkpoint) > 0)
 			}
 
@@ -262,7 +262,7 @@ func TestPluginChannelReplaysDeliveryCheckpoint(t *testing.T) {
 			after.channelsReconnected(t.Context())
 			waitAdmissionDrained(t, after)
 			row = channelReceipt(t, store, seq)
-			if row.State != db.ChannelDelivered || row.Generation != generation || boundThread(after, "topic") != want {
+			if row.State != assistantwire.ChannelDelivered || row.Generation != generation || boundThread(after, "topic") != want {
 				t.Fatalf("recovered receipt %q, generation %d, binding %q", row.State, row.Generation, boundThread(after, "topic"))
 			}
 			if runs := after.channelRuns("examplechat"); len(runs) != 1 || runs[0].SessionID != want || runs[0].ReplyTo != m.ID {
@@ -289,7 +289,7 @@ type blockedChannelSettlement struct {
 }
 
 func (s *blockedChannelSettlement) UpdateChannelAdmission(ctx context.Context, row db.ChannelAdmission, settings map[string]any) (bool, error) {
-	if row.State != db.ChannelDelivered {
+	if row.State != assistantwire.ChannelDelivered {
 		return s.Store.UpdateChannelAdmission(ctx, row, settings)
 	}
 	s.reached <- row.Seq
@@ -313,7 +313,7 @@ func (h *channelReceiptTestHub) DeviceCall(ctx context.Context, call DeviceCall)
 		var p assistantwire.ChannelStartRequest
 		_ = json.Unmarshal(call.Params, &p)
 		if p.ID != "" {
-			key = p.Epoch + "/" + p.ID
+			key = p.Epoch + "/" + string(p.ID)
 		}
 	case DeviceSessionSendOnce:
 		var p struct {

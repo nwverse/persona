@@ -7,6 +7,7 @@ import (
 	"maps"
 	"slices"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/db"
 )
@@ -43,7 +44,7 @@ func (m *memStore) InsertChannelAdmission(ctx context.Context, r db.ChannelAdmis
 	if m.channelAdmissions == nil {
 		m.channelAdmissions = make(map[int64]db.ChannelAdmission)
 	}
-	r.Seq, r.State = int64(len(m.channelAdmissions)+1), db.ChannelAccepted
+	r.Seq, r.State = int64(len(m.channelAdmissions)+1), assistantwire.ChannelAccepted
 	m.channelAdmissions[r.Seq] = r
 	return r.Seq, nil
 }
@@ -53,7 +54,7 @@ func (m *memStore) PendingChannelAdmissions(_ context.Context) ([]db.ChannelAdmi
 	defer m.mu.Unlock()
 	var out []db.ChannelAdmissionRef
 	for _, seq := range slices.Sorted(maps.Keys(m.channelAdmissions)) {
-		if r := m.channelAdmissions[seq]; r.State == db.ChannelAccepted {
+		if r := m.channelAdmissions[seq]; r.State == assistantwire.ChannelAccepted {
 			out = append(out, r.ChannelAdmissionRef)
 		}
 	}
@@ -74,13 +75,13 @@ func (m *memStore) UpdateChannelAdmission(ctx context.Context, r db.ChannelAdmis
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	old := m.channelAdmissions[r.Seq]
-	if old.State != db.ChannelAccepted || old.Revision != r.Revision {
+	if old.State != assistantwire.ChannelAccepted || old.Revision != r.Revision {
 		return false, nil
 	}
 	if err := m.saveChannelSettingsLocked(ctx, settings); err != nil {
 		return false, err
 	}
-	if r.State != db.ChannelAccepted {
+	if r.State != assistantwire.ChannelAccepted {
 		r.Payload = nil
 	}
 	r.Revision++
@@ -98,8 +99,8 @@ func (m *memStore) CancelChannelAdmissions(ctx context.Context, id string, setti
 		if r.Channel != id {
 			continue
 		}
-		if r.State == db.ChannelAccepted {
-			r.State, r.Payload, r.Checkpoint = db.ChannelFailed, nil, nil
+		if r.State == assistantwire.ChannelAccepted {
+			r.State, r.Payload, r.Checkpoint = assistantwire.ChannelFailed, nil, nil
 		}
 		r.Notice = ""
 		r.Revision++

@@ -6,14 +6,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-)
-
-type ChannelAdmissionState string
-
-const (
-	ChannelAccepted  ChannelAdmissionState = "accepted"
-	ChannelDelivered ChannelAdmissionState = "delivered"
-	ChannelFailed    ChannelAdmissionState = "failed"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
 // ChannelAdmissionRef is the part of a pending receipt needed to rebuild its topic queue.
@@ -30,7 +23,7 @@ type ChannelAdmission struct {
 	IdleTTL             time.Duration
 	Payload, Checkpoint []byte
 	Revision            int64
-	State               ChannelAdmissionState
+	State               assistantwire.ChannelAdmissionState
 	Notice              string
 }
 

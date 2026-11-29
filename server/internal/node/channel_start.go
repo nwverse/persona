@@ -12,6 +12,14 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
+func init() { nodeRPC(assistantwire.DeviceChannelStart, (*Node).startChannelTurn) }
+
+func (n *Node) startChannelTurn(ctx context.Context, req assistantwire.ChannelStartRequest) (any, error) {
+	return n.channelStarts.call(ctx, req, func(ctx context.Context, raw json.RawMessage) (any, error) {
+		return n.handleMethod(ctx, "assistant.send", raw)
+	})
+}
+
 // A channel starts through a dedicated method so an older node cannot silently
 // ignore a replay guard. The epoch fences retries across a node restart. Within
 // an epoch, keep the actual returned session, including runtimes that name
@@ -19,7 +27,7 @@ import (
 type channelStartBook struct {
 	mu       sync.Mutex
 	epoch    string
-	receipts map[string]*channelStartReceipt
+	receipts map[assistantwire.ChannelStartID]*channelStartReceipt
 }
 
 type channelStartReceipt struct {
@@ -28,15 +36,11 @@ type channelStartReceipt struct {
 	err    error
 }
 
-func (b *channelStartBook) call(ctx context.Context, raw json.RawMessage, start func(context.Context, json.RawMessage) (any, error)) (any, error) {
-	var req assistantwire.ChannelStartRequest
-	if err := json.Unmarshal(raw, &req); err != nil {
-		return nil, err
-	}
+func (b *channelStartBook) call(ctx context.Context, req assistantwire.ChannelStartRequest, start func(context.Context, json.RawMessage) (any, error)) (any, error) {
 	b.mu.Lock()
 	if b.epoch == "" {
 		b.epoch = newUUID()
-		b.receipts = make(map[string]*channelStartReceipt)
+		b.receipts = make(map[assistantwire.ChannelStartID]*channelStartReceipt)
 	}
 	if req.ID == "" && req.Epoch == "" && len(req.Params) == 0 {
 		epoch := b.epoch
@@ -47,7 +51,7 @@ func (b *channelStartBook) call(ctx context.Context, raw json.RawMessage, start 
 		b.mu.Unlock()
 		return nil, &rpc.Error{Code: assistantwire.CodeChannelStartEpoch, Message: "the channel start receipt belongs to a different node process"}
 	}
-	if !validID(req.ID) {
+	if !validID(string(req.ID)) {
 		b.mu.Unlock()
 		return nil, errors.New("invalid channel start id")
 	}

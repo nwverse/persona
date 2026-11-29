@@ -888,11 +888,6 @@ func (n *Node) handle(ctx context.Context, method string, params json.RawMessage
 }
 
 func (n *Node) handleMethod(ctx context.Context, method string, params json.RawMessage) (result any, resultErr error) {
-	if method == assistantwire.DeviceChannelStart {
-		return n.channelStarts.call(ctx, params, func(ctx context.Context, raw json.RawMessage) (any, error) {
-			return n.handleMethod(ctx, "assistant.send", raw)
-		})
-	}
 	if strings.HasPrefix(method, "agentbot.") {
 		return n.handleAgentBot(ctx, method, params)
 	}

@@ -25,16 +25,14 @@ func TestPluginChannelStartReceiptSurvivesLostManagerReply(t *testing.T) {
 			return "runtime-assigned-session", nil
 		}
 	}
-	probe, err := book.call(t.Context(), json.RawMessage(`{}`), start)
+	probe, err := book.call(t.Context(), assistantwire.ChannelStartRequest{}, start)
 	if err != nil {
 		t.Fatal(err)
 	}
-	request, err := json.Marshal(assistantwire.ChannelStartRequest{
-		Epoch: probe.(assistantwire.ChannelStartResult).Epoch,
-		ID:    newUUID(), Params: json.RawMessage(`{"text":"first message"}`),
-	})
-	if err != nil {
-		t.Fatal(err)
+	request := assistantwire.ChannelStartRequest{
+		Epoch:  probe.(assistantwire.ChannelStartResult).Epoch,
+		ID:     assistantwire.ChannelStartID(newUUID()),
+		Params: json.RawMessage(`{"text":"first message"}`),
 	}
 	ctx, disconnect := context.WithCancel(t.Context())
 	defer disconnect()
