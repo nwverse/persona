@@ -163,7 +163,7 @@ if args == ['tool', 'dist', 'list']:
             progress = webdev.Progress("backing_up", events.append)
             progress.step("archive_files")
             archive = self.root / "files.tar.gz"
-            webdev.archive_history([root], {root / "skip"}, archive, progress)
+            webdev.archive_history(webdev.HistoryScope((root,)), {root / "skip"}, archive, progress)
         first = next(event for event in events if "bytes_total" in event)
         self.assertEqual((first["bytes_done"], first["bytes_total"], first["item_total"]), (0, 2 * 1024 * 1024, 2))
         self.assertTrue(any(0 < event.get("percent", 0) < 100 and event["bytes_per_second"] > 0 for event in events))
@@ -320,14 +320,25 @@ pathlib.Path({str(resumed)!r}).touch()
         request = self.history_fixture()
         runtime = Path(request["runtime"])
         previous = runtime / "web.prev"
-        previous.mkdir()
-        (previous / "index.html").write_text("stale")
-        kept = ["managers/assistant/manager.json", "profiles/default/model", "personas/custom/look",
-                "skills/custom/SKILL.md", "uploads/image", "data/web.prev/note", "unknown/state"]
+        active = previous / "active"
+        active.mkdir(parents=True)
+        (active / "index.html").write_text("active web override")
+        (previous / "stale.html").write_text("stale")
+        kept = ["managers/assistant/manager.json", "managers/assistant/secret.key", "profiles/default/model",
+                "personas/custom/look", "assistant/AGENTS.md", "assistant-settings.json", "mcp.json",
+                "assistant-m-a1b2c3/AGENTS.md", "assistant-hooks/hooks/hooks.json",
+                "tracks/a/SPACE.md", "tracks-m-a1b2c3/b/inbox/note.md",
+                "extensions/installed/fixture/manifest.json", "extensions/data/fixture/state",
+                "skills/custom/SKILL.md", "plugin-skills/shared/SKILL.md", "uploads/image", "data/web.prev/note",
+                "data/notes/meeting.log", "tls/hub.crt", "docker/db-password", "hub.machines_kept/entry.json",
+                "secret.key.prev", "secret.key.next-fixture", "apns.json", "apns_key.p8", "tailcat-hub.json",
+                "handles.key", "devices.json", "phone_tools.json", "mail_accounts.json"]
         for name in kept:
             path = runtime / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("{}" if name.endswith(".json") else name)
+        (runtime / "plugins").symlink_to("extensions")
+        kept.append("plugins/installed/fixture/manifest.json")
         backup = request["config"]["backup"]
         original_quiesce = backup["quiesce"]
         for layout in ("default", "extra-root", "knowledge", "active-web"):
@@ -347,16 +358,121 @@ pathlib.Path({str(resumed)!r}).touch()
                         str(manager), json.dumps({"kb_dir": str(kb)})]
                 elif layout == "active-web":
                     (runtime / "web").rename(runtime / "unused-web")
-                    (runtime / "web").symlink_to(previous)
+                    (previous / "current").symlink_to(active.name)
+                    (runtime / "web").symlink_to(previous / "current")
                 receipt = webdev.snapshot(request)
                 snapshot = runtime / "update/development-backups" / receipt["id"]
                 destination = self.root / layout
                 webdev.extract_history(snapshot, destination)
                 restored = destination / "root-0"
                 self.assertEqual((restored / "web.prev").exists(), layout != "default")
+                self.assertEqual((restored / "web.prev/stale.html").exists(), layout == "extra-root")
+                if layout == "active-web":
+                    self.assertEqual(os.readlink(restored / "web"), "web.prev/active")
                 for name in [*kept, "hub.json", "data/history.txt", "secret.key", "web/index.html"]:
                     self.assertEqual((restored / name).read_bytes(), (runtime / name).read_bytes())
                 self.assertEqual((snapshot / "database-0.dump").read_bytes()[5:], (self.root / "database.json").read_bytes())
+
+    def test_runtime_allowlist_prunes_excluded_and_undeclared_subtrees(self):
+        request = self.history_fixture()
+        runtime = Path(request["runtime"])
+        excluded = (
+            "task-workspaces/task/git/repo.git/objects/pack/tmp_pack_fixture", "repos/mirror/data",
+            "runtime-packages/bridge/assets", "cache/thumb", "logs/old", "run/pid", "hub.log.1",
+            "node-attach.sock", "shell.lock", "resident.run", "backups/old.tar", "releases/dist",
+            "update/development/old", "future-feature/large-file", "unknown.json", "docker/unrelated/state",
+            "assistant-m-added-feature/unrelated", "tracks-m-abcdex/unrelated",
+            "extensions/cache/packages/cached", "extensions/run/worker/state", "data/.search/index",
+            "managers/assistant/cache/remote-images/image", "managers/assistant/manager.log",
+            "managers/assistant/.manager-update.lock", "data/.lock",
+            "uploads/terminal/expired", "uploads/snapshots/earlier-backup",
+        )
+        for name in excluded:
+            path = runtime / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("out of scope")
+        (runtime / "uploads/image").write_text("stored upload")
+        store = runtime / "uploads/snapshots"
+        store.chmod(0o700)
+        request["config"]["backup"]["directory"] = str(store)
+
+        # Fail if collection even enters unrelated subtrees. A broad extra root
+        # that names the runtime still uses the runtime path registry.
+        request["config"]["backup"]["extra_roots"] = [str(runtime), str(runtime / "extensions/cache")]
+        list_children = Path.iterdir
+
+        def checked_children(path):
+            self.assertNotIn(path.name, {"task-workspaces", "future-feature", "repos", "runtime-packages"})
+            return list_children(path)
+
+        with patch.object(Path, "iterdir", checked_children):
+            receipt = webdev.snapshot(request)
+        snapshot = store / receipt["id"]
+        manifest = webdev.verify(snapshot)
+        self.assertEqual(manifest["backup_policy_version"], webdev.BACKUP_POLICY_VERSION)
+        self.assertIn("web/", manifest["backup_scope"]["runtime_paths"])
+        self.assertIn("task-workspaces/", manifest["backup_scope"]["runtime_exclusions"])
+        self.assertIn(".search/", manifest["backup_scope"]["knowledge_exclusions"])
+        with tarfile.open(snapshot / "files.tar.gz") as archive:
+            names = set(archive.getnames())
+            self.assertEqual(archive.extractfile("root-0/uploads/image").read(), b"stored upload")
+        for name in excluded:
+            self.assertNotIn("root-0/" + name, names)
+        self.assertNotIn("root-0/uploads/snapshots", names)
+
+    def test_explicit_roots_keep_only_requested_runtime_subtree(self):
+        request = self.history_fixture()
+        runtime = Path(request["runtime"])
+        local_extra = runtime / "operator-data/selected"
+        external = self.root / "extra"
+        for root in (local_extra, external):
+            root.mkdir(parents=True)
+            (root / "state").write_text(root.name)
+        (local_extra.parent / "unrelated").touch()
+        request["config"]["backup"]["extra_roots"] = [str(local_extra), str(external)]
+        receipt = webdev.snapshot(request)
+        snapshot = runtime / "update/development-backups" / receipt["id"]
+        manifest = webdev.verify(snapshot)
+        runtime_prefix = f"root-{manifest['roots'].index(str(runtime.resolve()))}"
+        external_prefix = f"root-{manifest['roots'].index(str(external.resolve()))}"
+        with tarfile.open(snapshot / "files.tar.gz") as archive:
+            self.assertEqual(archive.extractfile(f"{runtime_prefix}/operator-data/selected/state").read(), b"selected")
+            self.assertNotIn(f"{runtime_prefix}/operator-data/unrelated", archive.getnames())
+            self.assertEqual(archive.extractfile(f"{external_prefix}/state").read(), b"extra")
+
+    def test_runtime_path_registry_has_complete_metadata(self):
+        specs = webdev.RUNTIME_PATH_SPECS
+        self.assertTrue(specs)
+        keys = set()
+        paths = set()
+        for entry in specs:
+            with self.subTest(path=entry.path):
+                self.assertEqual(Path(entry.path).as_posix(), entry.path.rstrip("/"))
+                self.assertFalse(Path(entry.path).is_absolute())
+                self.assertNotIn("..", Path(entry.path).parts)
+                self.assertIn(entry.category, {"programs", "databases", "config", "state", "excluded"})
+                self.assertIn(entry.scope, {"runtime", "knowledge"})
+                self.assertIs(type(entry.backup), bool)
+                self.assertIs(type(entry.hub_version_coupled), bool)
+                if entry.backup:
+                    self.assertTrue(entry.hub_version_coupled)
+                    self.assertEqual(entry.scope, "runtime")
+                self.assertRegex(entry.purpose_key, r"^[a-z][a-z0-9_]+$")
+                self.assertTrue(entry.purpose.strip())
+                self.assertNotIn(entry.purpose_key, keys)
+                self.assertNotIn(entry.path, paths)
+                keys.add(entry.purpose_key)
+                paths.add(entry.path)
+
+    def test_runtime_layout_covers_registry_paths_and_choices(self):
+        layout = (ROOT / "docs/operations/runtime-layout.md").read_text()
+        rows = [line.split(" | ") for line in layout.splitlines() if line.startswith("| `")]
+        documented = {row[0].removeprefix("| "): (row[2], row[3]) for row in rows}
+        for entry in webdev.RUNTIME_PATH_SPECS:
+            with self.subTest(path=entry.path):
+                self.assertEqual(documented.get(f"`{entry.path}`"), (
+                    "Yes" if entry.hub_version_coupled else "No", "Yes" if entry.backup else "No",
+                ))
 
     def test_archive_programs_after_external_resume(self):
         request = self.history_fixture()
@@ -528,6 +644,7 @@ pathlib.Path({str(resumed)!r}).touch()
         other = runtime / "managers" / "m-other"
         other.mkdir(parents=True)
         (other / "manager.json").write_text(json.dumps({"database_url": "other-manager-db"}))
+        (other / "secret.key").write_text("independent Manager key")
         request["config"]["backup"] = {"builtin": True}
         with self.assertRaisesRegex(ValueError, "other local managers"):
             webdev.snapshot(request)
@@ -538,6 +655,9 @@ pathlib.Path({str(resumed)!r}).touch()
         manifest = webdev.verify(runtime / "update/development-backups" / receipt["id"])
         self.assertEqual(manifest["databases"], 3)
         self.assertIn(str(extra_root.resolve()), manifest["roots"])
+        prefix = f"root-{manifest['roots'].index(str(runtime.resolve()))}/managers/m-other"
+        with tarfile.open(runtime / "update/development-backups" / receipt["id"] / "files.tar.gz") as archive:
+            self.assertEqual(archive.extractfile(prefix + "/secret.key").read(), b"independent Manager key")
 
     def test_store_may_not_be_or_contain_a_collected_root(self):
         request = self.history_fixture()
@@ -549,6 +669,13 @@ pathlib.Path({str(resumed)!r}).touch()
             with self.assertRaisesRegex(ValueError, "may not be the runtime or contain"):
                 webdev.snapshot(request)
         self.assertFalse((runtime / "update" / "development-backups").exists())
+
+        extra = runtime / "operator-data/extra"
+        extra.mkdir(parents=True)
+        request["config"]["backup"] = {"quiesce": ["unused"], "resume": ["unused"],
+                            "directory": str(extra.parent), "extra_roots": [str(extra)]}
+        with self.assertRaisesRegex(ValueError, "contain a collected root"):
+            webdev.preflight(request)
 
     def test_apply_backup_stages_only_saved_programs_and_preserves_live_data(self):
         request = self.history_fixture()
@@ -779,6 +906,8 @@ else: raise SystemExit(3)
                     for path in audio_files:
                         path.parent.mkdir(parents=True, exist_ok=True)
                         path.write_bytes(b"ephemeral-audio-" + path.name.encode())
+                    (kb / ".search").mkdir()
+                    (kb / ".search/index").write_text("derived index")
 
                     kept_files = {
                         f"recordings/{rec_id}/meta.json": b'{"id":"' + rec_id.encode() + b'"}',
@@ -804,6 +933,7 @@ else: raise SystemExit(3)
                             self.fail(f"development snapshot contains hub meeting audio member {name}")
                     for rel in kept_files:
                         self.assertIn(f"{root_prefix}/{rel}", names)
+                    self.assertFalse(any(name.startswith(f"{root_prefix}/.search") for name in names))
 
                     destination = self.root / "extracted"
                     webdev.extract_history(snapshot, destination)

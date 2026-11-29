@@ -176,6 +176,7 @@ func (n *Node) meta(path string, st os.FileInfo) quickMeta {
 	if ok && (m.size == st.Size() && m.mtime.Equal(st.ModTime()) || time.Since(m.readAt) < metaMinInterval) {
 		// Retention advances even when the transcript does not. The scan itself stays cached.
 		m.bgEnded = recentBackgroundEnded(m.bgEnded)
+		m.loop = activeLoop(m.loop, time.Now())
 		if m.bgWait { // the background read may be done now
 			m.bg, m.loop, m.goal, m.bgWait = n.backgroundTasks(path)
 			m.wf, m.wfScript = n.bgWorkflows(path)
