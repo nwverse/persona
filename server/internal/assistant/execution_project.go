@@ -158,8 +158,15 @@ func (d execDecl) execTurnOf(spec proto.ExecutionSpec) (execOut, bool) {
 // and the alias as the launcher with the upstream's model and effort beside it, for a computer that reads only those.
 // It is pick as it goes out: its launcher the alias, its model the upstream's id. Any other pick is returned unchanged.
 func (s *Service) withExecTurn(ctx context.Context, p map[string]any, pick modelPick) modelPick {
+	if pick.Runtime == "" && pick.Channel == "" {
+		return pick // not a spec: nothing to project, and no declarations to read
+	}
 	effort, _ := p["effort"].(string)
-	out, ok := s.execDecl(ctx).execTurnOf(proto.ExecutionSpec{Runtime: pick.Runtime, Channel: pick.Channel, Model: pick.Model, Effort: effort})
+	spec := proto.ExecutionSpec{Runtime: pick.Runtime, Channel: pick.Channel, Model: pick.Model, Effort: effort}
+	out, ok := s.execDeclStored(ctx).execTurnOf(spec)
+	if !ok {
+		out, ok = s.execDecl(ctx).execTurnOf(spec) // a computer's own channel: its reported launchers
+	}
 	if !ok {
 		return pick
 	}
@@ -184,8 +191,12 @@ func (s *Service) withExecTurn(ctx context.Context, p map[string]any, pick model
 // launcher, model and effort beside it are otherwise left as they are. A launcher no declaration stands for, or a
 // combination that no longer runs, is left alone.
 func (s *Service) withBindingTurn(ctx context.Context, p map[string]any, launcher, model, effort string) {
-	d := s.execDecl(ctx)
+	d := s.execDeclStored(ctx)
 	spec, ok := d.specOfLauncher(launcher, model, effort)
+	if !ok && s.reportedLauncher(ctx, launcher) {
+		d = s.execDecl(ctx)
+		spec, ok = d.specOfLauncher(launcher, model, effort)
+	}
 	if !ok {
 		return
 	}
@@ -268,4 +279,25 @@ func (d execDecl) verdicts(machine string, lang i18n.Lang) []proto.CombinationVe
 		}
 	}
 	return out
+}
+
+// reportedLauncher says whether a computer's last reported launchers (the hub's copy, launchersZshrcKey) name one
+// called name. It lists no devices: a start or message on a launcher no computer reported and the hub does not
+// keep reads only the hub's own declarations (withBindingTurn), so the node calls a start makes stay as they were.
+func (s *Service) reportedLauncher(ctx context.Context, name string) bool {
+	st := &s.models
+	st.zshrcMu.Lock()
+	seen := st.zshrc
+	st.zshrcMu.Unlock()
+	if seen == nil {
+		if store := s.store(); store != nil {
+			_, _ = memoSetting(ctx, store, launchersZshrcKey, &seen)
+		}
+	}
+	for _, list := range seen {
+		if slices.ContainsFunc(list, func(l proto.Launcher) bool { return l.Name == name }) {
+			return true
+		}
+	}
+	return false
 }
