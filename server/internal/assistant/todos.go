@@ -2411,7 +2411,12 @@ func (s *Service) reopenTodo(ctx context.Context, id string) error {
 		return nil
 	}
 	open := false
-	_, err := s.editTodo(ctx, id, db.TodoEdit{Done: &open, RestartWork: userCheck})
+	edit := db.TodoEdit{Done: &open}
+	if userCheck {
+		now := time.Now().UTC()
+		edit.RestartWorkAt = &now
+	}
+	_, err := s.editTodo(ctx, id, edit)
 	return err
 }
 

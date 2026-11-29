@@ -596,7 +596,8 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	}
 	if restartUserCheck {
 		open := false
-		if _, err := s.editTodo(ctx, t.ID, db.TodoEdit{Done: &open, RestartWork: true}); err != nil {
+		// The review also identifies the new decision ask. Reopen at that instant so the ask belongs to this round.
+		if _, err := s.editTodo(ctx, t.ID, db.TodoEdit{Done: &open, RestartWorkAt: &reviewedAt}); err != nil {
 			return "", err
 		}
 		t, _ = s.todoNow(t.ID)

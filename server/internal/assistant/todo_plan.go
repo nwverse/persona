@@ -435,7 +435,7 @@ func (s *Service) editTodoWithBlockers(ctx context.Context, id string, e db.Todo
 			s.evaluateParentCloseoutForChild(ctx, id)
 		}
 	}
-	if reopening && row.DoneAt == nil && (cur.DoneAt != nil || e.RestartWork ||
+	if reopening && row.DoneAt == nil && (cur.DoneAt != nil || e.RestartWorkAt != nil ||
 		row.ReopenedAt != nil && (cur.ReopenedAt == nil || !row.ReopenedAt.Equal(*cur.ReopenedAt))) {
 		s.resetTodoReadyWake(ctx, id)
 		s.resetParentCloseoutWake(ctx, id)

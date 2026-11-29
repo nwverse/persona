@@ -21,7 +21,7 @@ func TestTodoEditRestartsAnOpenWorkRoundOnlyWhenRequested(t *testing.T) {
 		t.Fatalf("ordinary open edit started a new work round: %+v, %v", rowAgain, err)
 	}
 	restartedAt := at.Add(2 * time.Second)
-	rowAgain, err = d.EditTodo(ctx, row.ID, TodoEdit{Done: &notDone, RestartWork: true}, restartedAt)
+	rowAgain, err = d.EditTodo(ctx, row.ID, TodoEdit{Done: &notDone, RestartWorkAt: &restartedAt}, restartedAt)
 	if err != nil || rowAgain.DoneAt != nil || rowAgain.ReopenedAt == nil || !rowAgain.ReopenedAt.Equal(restartedAt) {
 		t.Fatalf("explicit work restart was not persisted: %+v, %v", rowAgain, err)
 	}

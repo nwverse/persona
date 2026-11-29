@@ -1,6 +1,7 @@
 package db
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -424,15 +425,15 @@ type TodoEdit struct {
 	// CloseGuard reads the caller's current in-memory close protections while the edit can still be rolled back.
 	// It must not access the database.
 	CloseGuard func() error
-	// RestartWork starts a new work round when Done is false even if the task was already open.
-	RestartWork bool
-	SetDue      bool
-	DueAt       *time.Time
-	DueDate     *time.Time
-	SetRemind   bool
-	RemindAt    *time.Time
-	Priority    *string
-	Project     *string
+	// RestartWorkAt starts a new work round at this time when Done is false, even if the task was already open.
+	RestartWorkAt *time.Time
+	SetDue        bool
+	DueAt         *time.Time
+	DueDate       *time.Time
+	SetRemind     bool
+	RemindAt      *time.Time
+	Priority      *string
+	Project       *string
 	// Origin: the conversation (or agent) the task belongs to now; a task whose supervisor was handed to another
 	// conversation moves with it (assistant/task_leader.go rehome).
 	Origin *string
@@ -472,8 +473,8 @@ func (e TodoEdit) Apply(cur *TodoRow, at time.Time) {
 				cur.projectCompletion(&at, "", "", "")
 			}
 		} else {
-			if cur.DoneAt != nil || e.RestartWork {
-				cur.ReopenedAt = &at // the same stretch of work must not close it again
+			if cur.DoneAt != nil || e.RestartWorkAt != nil {
+				cur.ReopenedAt = cmp.Or(e.RestartWorkAt, &at) // the same stretch of work must not close it again
 				cur.SeenAt, cur.AutoSeenUndone = nil, false
 			}
 			cur.projectCompletion(nil, "", "", "")
@@ -570,7 +571,7 @@ func EditTodoTx(ctx context.Context, tx pgx.Tx, id string, e TodoEdit, updatedAt
 	if cur.Kind == KindConcern && cur.DoneAt == nil && e.Done != nil && *e.Done {
 		return nil, ErrConcernUnreported // only ReportConcern closes it
 	}
-	reopening := e.Done != nil && !*e.Done && (cur.DoneAt != nil || e.RestartWork)
+	reopening := e.Done != nil && !*e.Done && (cur.DoneAt != nil || e.RestartWorkAt != nil)
 	e.Apply(cur, updatedAt)
 	resp, err := responsibleParam(cur.Responsible)
 	if err != nil {

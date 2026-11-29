@@ -214,7 +214,12 @@ func TestTerminalResumeDeadlineRechecksTaskBeforeReminder(t *testing.T) {
 				switch state {
 				case "closed", "reopened":
 					done := state == "closed"
-					if _, err := e.s.editTodo(t.Context(), id, db.TodoEdit{Done: &done, RestartWork: !done}); err != nil {
+					edit := db.TodoEdit{Done: &done}
+					if !done {
+						at := time.Now().UTC()
+						edit.RestartWorkAt = &at
+					}
+					if _, err := e.s.editTodo(t.Context(), id, edit); err != nil {
 						t.Fatal(err)
 					}
 				case "deleted":
