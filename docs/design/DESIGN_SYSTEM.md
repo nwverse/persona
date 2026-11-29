@@ -93,7 +93,7 @@ Scope: tokens, components, interaction patterns, content, dark mode, Dynamic Typ
 
 Relationship to other docs:
 
-- `CLAUDE.md` ("Design system (iOS)") is the short rule list that agents follow. This document is the longer reference behind it.
+- `docs/design/AGENT_CHECKLIST.md` ("Design system (iOS)") is the short rule list that agents follow. This document is the longer reference behind it.
 - `docs/apple/ios.md` ("Design language") holds the Apple values. Where it differs from this document, this document reflects the code (see DS-01, DS-02, DS-03).
 - `docs/apple/icons.md` covers the icon vocabulary and sizing.
 - `docs/android/android-design.md` covers Android styles, glass levels and page-writing rules.
