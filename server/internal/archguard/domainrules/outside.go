@@ -900,9 +900,9 @@ func (c *outsideChecks) calls(t typeIn, seen map[string]bool) []typeIn {
 	return c.callsOf(t, seen, false)
 }
 
-// callsOf is calls on a named type: its declaration's when the rules read the package it is in and it is a
-// contract's, db's or prompts' type; itself when it is an interface the rule cannot read (embedded in an interface,
-// or one of knownInterfaces); nothing otherwise.
+// callsOf is calls on a named type: its declaration's when the rules read the package it is in (a contract, db,
+// prompts, or any other in-tree or locally replaced package); itself when it is an interface the rule cannot read
+// (embedded in an interface, or one of knownInterfaces); nothing otherwise.
 func (c *outsideChecks) callsOf(t typeIn, seen map[string]bool, embedded bool) []typeIn {
 	td, path, name, read := c.declared(t)
 	if name == "" || basic[name] {
@@ -913,7 +913,7 @@ func (c *outsideChecks) callsOf(t typeIn, seen map[string]bool, embedded bool) [
 		return nil // another module's contract without a local go.mod replace: not read
 	case td == nil && c.dataPkg(path):
 		return []typeIn{t} // a type the tree does not declare: itself, which handsOutOnly refuses
-	case td != nil && c.dataPkg(path):
+	case td != nil:
 		if seen[path+"."+name] {
 			return nil
 		}
@@ -925,10 +925,10 @@ func (c *outsideChecks) callsOf(t typeIn, seen map[string]bool, embedded bool) [
 	return nil
 }
 
-// knownInterface says whether a type expression names one of knownInterfaces, the standard library's interfaces.
+// knownInterface says whether a type expression names one of knownInterfaces, resolved by full import path.
 func (c *outsideChecks) knownInterface(t typeIn) bool {
 	pkg, name := baseType(t.e)
-	return pkg != "" && knownInterfaces[pkg+"."+name]
+	return isKnownInterface(c.idx.imports(t.f), pkg, name)
 }
 
 // fieldNames is a struct field's names, an embedded field's being its type's.
@@ -1109,9 +1109,9 @@ func (c *outsideChecks) callsSafe(t typeIn, label string, seen map[string]bool) 
 	return c.namedSafe(t, seen, false)
 }
 
-// namedSafe is callsSafe on a named type: dataSafe for a contract's, db's or prompts' type, refused for an interface
-// the rule cannot read (embedded in an interface, or one of knownInterfaces), and passed for other types, which are
-// data.
+// namedSafe is callsSafe on a named type: dataSafe for a contract's, db's or prompts' type or any other readable
+// in-tree or locally replaced package's type, refused for an interface the rule cannot read (embedded in an interface,
+// or one of knownInterfaces), and passed for other external types, which are data.
 func (c *outsideChecks) namedSafe(t typeIn, seen map[string]bool, embedded bool) (bool, string) {
 	pkg, name := baseType(t.e)
 	switch {
@@ -1120,8 +1120,13 @@ func (c *outsideChecks) namedSafe(t typeIn, seen map[string]bool, embedded bool)
 	case pkg == "":
 		return c.dataSafe(t, seen)
 	}
-	if imp, ok := c.idx.imports(t.f)[pkg]; ok && c.dataPkg(imp.Path) {
-		return c.dataSafe(t, seen)
+	if imp, ok := c.idx.imports(t.f)[pkg]; ok {
+		if c.dataPkg(imp.Path) {
+			return c.dataSafe(t, seen)
+		}
+		if td, _, _, read := c.declared(t); read && td != nil {
+			return c.dataSafe(t, seen)
+		}
 	}
 	if embedded || c.knownInterface(t) {
 		return false, ", which holds " + exprString(t.e) + ", an interface the rule does not read"

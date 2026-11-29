@@ -444,11 +444,96 @@ func unwrapParam(e ast.Expr) ast.Expr {
 	}
 }
 
-// knownInterfaces are interfaces of the standard library a parameter may name, which no core declares.
+// knownInterfaces are standard-library interfaces and callback func types (by full import path and name) that no core
+// declares and an adapter may not hand out or take inside a contract's type; TestContractExternalInterfacesListed pins
+// that every external interface or named func type referenced by a real contract, db or prompts type is listed here.
 var knownInterfaces = map[string]bool{
-	"context.Context": true, "fmt.Stringer": true, "fmt.State": true, "io.Reader": true, "io.Writer": true,
-	"io.ReadCloser": true, "io.WriteCloser": true, "io.ReadWriter": true, "io.Closer": true, "sort.Interface": true,
-	"iter.Seq": true, "iter.Seq2": true, "http.Handler": true, "json.Marshaler": true, "json.Unmarshaler": true,
+	"container/heap.Interface":   true,
+	"context.Context":            true,
+	"crypto.Decrypter":           true,
+	"crypto.Signer":              true,
+	"database/sql.Scanner":       true,
+	"database/sql/driver.Valuer": true,
+	"encoding.BinaryMarshaler":   true,
+	"encoding.BinaryUnmarshaler": true,
+	"encoding.TextMarshaler":     true,
+	"encoding.TextUnmarshaler":   true,
+	"encoding/json.Marshaler":    true,
+	"encoding/json.Unmarshaler":  true,
+	"expvar.Var":                 true,
+	"flag.Getter":                true,
+	"flag.Value":                 true,
+	"fmt.Formatter":              true,
+	"fmt.GoStringer":             true,
+	"fmt.ScanState":              true,
+	"fmt.Scanner":                true,
+	"fmt.State":                  true,
+	"fmt.Stringer":               true,
+	"hash.Hash":                  true,
+	"hash.Hash32":                true,
+	"hash.Hash64":                true,
+	"io.ByteReader":              true,
+	"io.ByteScanner":             true,
+	"io.ByteWriter":              true,
+	"io.Closer":                  true,
+	"io.ReadCloser":              true,
+	"io.ReadSeeker":              true,
+	"io.ReadWriteCloser":         true,
+	"io.ReadWriteSeeker":         true,
+	"io.ReadWriter":              true,
+	"io.Reader":                  true,
+	"io.ReaderAt":                true,
+	"io.ReaderFrom":              true,
+	"io.RuneReader":              true,
+	"io.RuneScanner":             true,
+	"io.Seeker":                  true,
+	"io.StringWriter":            true,
+	"io.WriteCloser":             true,
+	"io.WriteSeeker":             true,
+	"io.Writer":                  true,
+	"io.WriterAt":                true,
+	"io.WriterTo":                true,
+	"io/fs.DirEntry":             true,
+	"io/fs.FS":                   true,
+	"io/fs.File":                 true,
+	"io/fs.FileInfo":             true,
+	"io/fs.GlobFS":               true,
+	"io/fs.ReadDirFS":            true,
+	"io/fs.ReadDirFile":          true,
+	"io/fs.ReadFileFS":           true,
+	"io/fs.StatFS":               true,
+	"io/fs.SubFS":                true,
+	"iter.Seq":                   true,
+	"iter.Seq2":                  true,
+	"log/slog.Handler":           true,
+	"log/slog.LogValuer":         true,
+	"net.Addr":                   true,
+	"net.Conn":                   true,
+	"net.Listener":               true,
+	"net.PacketConn":             true,
+	"net/http.Flusher":           true,
+	"net/http.Handler":           true,
+	"net/http.HandlerFunc":       true,
+	"net/http.Hijacker":          true,
+	"net/http.ResponseWriter":    true,
+	"net/http.RoundTripper":      true,
+	"reflect.Type":               true,
+	"sort.Interface":             true,
+	"sync.Locker":                true,
+}
+
+// KnownInterface reports whether importPath.name is listed as a known standard-library or external interface.
+func KnownInterface(importPath, name string) bool {
+	return knownInterfaces[importPath+"."+name]
+}
+
+// isKnownInterface resolves pkg against a file's imports and checks knownInterfaces by full import path.
+func isKnownInterface(imports map[string]Import, pkg, name string) bool {
+	if pkg == "" || name == "" {
+		return false
+	}
+	imp, ok := imports[pkg]
+	return ok && KnownInterface(imp.Path, name)
 }
 
 // interfaceParams is core-interface-param: no func-typed or interface-typed parameter but the package's own visitors
@@ -474,7 +559,7 @@ func (c *coreChecks) interfaceParams(fd *funcDecl) {
 			}
 		case *ast.SelectorExpr, *ast.IndexExpr, *ast.IndexListExpr:
 			pkg, tn := baseType(t)
-			if knownInterfaces[pkg+"."+tn] {
+			if isKnownInterface(imports, pkg, tn) {
 				bad = true
 				break
 			}

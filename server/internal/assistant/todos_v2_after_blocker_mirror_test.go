@@ -416,7 +416,8 @@ func TestTodosV2AfterBlockerMirrorSigTodoReadyIncludesUpstreamPRLinks(t *testing
 	if !ok {
 		t.Fatalf("expected sigTodoReady pending for %s", child.ID)
 	}
-	if !strings.Contains(sig.Detail, prURL) {
-		t.Fatalf("expected sigTodoReady Detail to contain upstream PR URL %q, got %q", prURL, sig.Detail)
+	entry, valid, retry := s.digestEntryChecked(ctx, sig, "")
+	if !valid || retry || !strings.Contains(entry.Detail, prURL) {
+		t.Fatalf("expected the readiness digest to contain upstream PR URL %q, got %q", prURL, entry.Detail)
 	}
 }
