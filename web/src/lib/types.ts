@@ -1,4 +1,5 @@
 import type { AgentPhase, AgentView } from "./agent-view-wire";
+import type { PromptCache } from "./prompt-cache-wire";
 import type { UsageCard } from "./tokens";
 import type { RuleSuggestion } from "./rule-suggestion";
 // The hub's wire types (docs/protocol/protocol.md). Only the fields the web client reads.
@@ -354,6 +355,9 @@ export interface Session {
   context_window?: number;
   /** Structured context window occupancy split with exact/estimated honesty marker (proto.ContextBreakdown, #12542). */
   context_breakdown?: ContextBreakdown;
+  /** When a Claude Code Agent's prompt cache most likely expires and how many tokens the next message then writes to it
+   *  again; sent only for a large context (#18249, lib/prompt-cache.ts). */
+  prompt_cache?: PromptCache;
   /** The levels `effort` may be set to when they are not Claude Code's: a Codex thread driven through its app-server (only its effort changes; docs/protocol/protocol.md). */
   efforts?: string[];
   /** Native Codex speed. Absent while the current setting is unknown. */
