@@ -332,6 +332,11 @@ func (s *Service) ackTodoLeaderDelivery(ctx context.Context, reply todoNodeRecei
 	if len(attempts) == 0 || reply.queued() || !reply.OK {
 		return nil
 	}
+	if slices.ContainsFunc(attempts, func(e todoruntime.Envelope) bool { return e.Attempt() > 1 }) {
+		if landed, err := s.todoSessionReceipt(ctx, attempts[0].Transport()); !landed {
+			return err
+		}
+	}
 	box, _ := s.todoOutbox()
 	for _, e := range attempts {
 		if err := box.Ack(context.WithoutCancel(ctx), e); err != nil {

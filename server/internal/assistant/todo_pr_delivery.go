@@ -102,7 +102,7 @@ func (s *Service) dispatchPREvent(ctx context.Context, box todoruntime.Outbox, e
 		if landed {
 			return prRouteAnswer{}, box.Ack(ctx, e)
 		}
-		if err != nil && valid {
+		if err != nil && valid && s.todoHasDeliveryAgent(t, e.Transport().Machine(), e.Transport().Session()) {
 			return prRouteAnswer{}, err
 		}
 		if valid && d.NodeQueue {
@@ -125,9 +125,7 @@ func (s *Service) dispatchPREvent(ctx context.Context, box todoruntime.Outbox, e
 			dispatchErr = errors.Join(err, errors.New("PR event changed before dispatch"))
 			return dispatchErr
 		}
-		if !slices.ContainsFunc(latest.Agents, func(a TodoAgent) bool {
-			return a.SessionID == session && s.canonical(a.MachineID) == s.canonical(machine) && a.ReleasedAt == nil && a.DismissedAt == nil
-		}) {
+		if !s.todoHasDeliveryAgent(latest, machine, session) {
 			return errors.New("the Agent is no longer bound to the task")
 		}
 		var won bool
@@ -171,6 +169,12 @@ func (s *Service) dispatchPREvent(ctx context.Context, box todoruntime.Outbox, e
 		return prRouteAnswer{}, err
 	}
 	return prRouteAnswer{fallback: e.Key(), cause: errors.New(d.Failure)}, nil
+}
+
+func (s *Service) todoHasDeliveryAgent(t Todo, machine, session string) bool {
+	return slices.ContainsFunc(t.Agents, func(a TodoAgent) bool {
+		return a.SessionID == session && a.ReleasedAt == nil && a.DismissedAt == nil && s.canonical(a.MachineID) == s.canonical(machine)
+	})
 }
 
 func (s *Service) prEventTarget(ctx context.Context, d prEventDelivery) (Todo, bool, error) {
