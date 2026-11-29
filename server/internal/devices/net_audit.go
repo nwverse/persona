@@ -53,8 +53,6 @@ func (d *Devices) closeOpenNetTunnels(ctx context.Context) {
 // netCutMessage returns a concise English sentence describing why the manager cut a tunnel.
 func netCutMessage(code nodeproto.NetCode) string {
 	switch code {
-	case nodeproto.NetCodeWork:
-		return "Tunnel cut because a computer is now marked as a work computer."
 	case nodeproto.NetCodePending:
 		return "Tunnel cut because a computer is waiting to be confirmed."
 	case nodeproto.NetCutRemoved:

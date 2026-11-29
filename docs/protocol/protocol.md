@@ -2505,7 +2505,8 @@ clients' fallbacks are in [counts.md](counts.md); the hub's part is its "The hub
 | POST | `/api/v1/agents/sessions/{id}/read` | Mark this session as read → `{"ok":true}` |
 | GET | `/api/v1/agents/sessions/{id}/avatar` | The session's avatar image as is, with `ETag`; a matching `If-None-Match` returns 304; cached for a day |
 | GET | `/api/v1/agents/outbox?session_id=&limit=` | The personal Agents' outbox `{"outbox":[{clientId, sessionId, preview, length, origin?, status, error?, attempts, createdAt, updatedAt}]}`; `status` is `sending` / `sent` / `failed` / `deleted` (resending a `failed` one with the same `clientId` is safe) |
-| GET / PUT | `/api/v1/channels/{id}` | Installed IM and mention extension channels expose `thread_mode` (`channel_default`, `per_group_and_topic`, `per_topic`). With no saved choice, Settings suggests `per_topic` for a thread-capable extension while the trial is enabled and `channel_default` otherwise. A thread-capable channel with no saved mode keeps its opaque thread routes. Optional integer `thread_idle_hours` accepts 0–87600 hours inclusive. Zero or absent means 30 days. PUT edits only supplied fields. The built-in Feishu bot rejects these two fields. Turning off the trial restores legacy `thread` routing and the 30-day timeout. The optional read-only detail field `target_override.mode` is `topics`, `groups_and_topics`, or `threads` when that routing overrides the default destination. See [channel API](../extensions/channels.md#6-api). |
+| GET | `/api/v1/channels` | Returns `{"channels":[…]}` with a read-only `revision` on each channel. See [channel settings revisions](#channel-settings-revisions). |
+| GET / PUT | `/api/v1/channels/{id}` | Returns the channel detail with its `revision`. PUT edits only supplied settings and accepts optional `expected_revision`. An expired or empty revision, including explicit `null`, returns 409 `settings_moved`. See [channel settings revisions](#channel-settings-revisions) and the [channel API](../extensions/channels.md#6-api). |
 | POST | `/api/v1/channels/{id}/test` | Send a test message to the owner bound to the channel → `{"ok":true}`, or for a `reply_only` channel check connectivity without calling `channel.send` → `{"ok":true,"reply_only":true,"note":"…"}`; not connected 409 `not_connected`, channel refused proactive send 409 `cannot_send`, couldn't send 502; no such channel 404 `not_found`, read-only ones or ones from a market not installed yet 409 `read_only`, read-only device 403 ([channels.md](../extensions/channels.md) "6. API") |
 | DELETE | `/api/v1/channels/{id}/binding` | Unbind: for a plugin channel the connector signs out, for the Lark bot it unpairs; returns the channel details after unbinding; unbind failed 502, other errors as in the row above |
 | POST | `/api/v1/phone/runtime-cli` | `{cmd, args, timeout}`: have the DEBUG build on the phone run one Runtime CLI command (`docs/operations/runtime-cli.md` ("Connecting to a real device via the hub")), returns the App's response as is `{"ok": …}`. Full device credentials only (read-only device 403); no App online that registered `phone_runtime_cli` 503 `phone_offline` (doesn't wake it); no answer within `timeout` seconds (at most 120) 504; the App says the call failed 502. The hub logs one line per call (command, caller device id, status, duration), without arguments or responses |
@@ -2527,6 +2528,32 @@ event carries `answer_delivery: "codex_answer_gone"`.
 - Links are followed at most 40 levels deep (a loop stops it). This is basic protection, not a sandbox: a device token can already have an Agent read these files.
 
 For mail, see "Mail API" below. For the HTTP error format and optional fields, see "Error body" above.
+
+### Channel settings revisions
+
+Each entry in `GET /api/v1/channels` and each detail returned by `GET` or `PUT /api/v1/channels/{id}` carries an opaque,
+read-only `revision`. The revision covers the channel's saved routing choices and switches, including `enabled`,
+`target`, `thread_mode`, `thread_idle_hours`, and feature values. Changes to display text, recent conversations,
+or effective override hints are independent of the revision. Use the revision for the same channel and assistant.
+
+Send the revision read by the editor as `expected_revision` on a partial PUT. The assistant compares it with the
+current revision under the channel settings commit lock. If the field is omitted, the assistant uses the snapshot
+it read for that request and performs the same comparison. Explicit `null`, an empty string, and any other mismatch
+return HTTP 409 with `{"code":"settings_moved","error":"…"}` before any settings are written. Fetch the detail again
+before retrying. A number, boolean, array, or object returns HTTP 400 `bad_request`. Every accepted PUT advances
+the revision, including a save with the same values.
+
+`target` is the default destination for messages outside an effective override. Installed IM and mention extensions
+support `thread_mode` values `channel_default`, `per_group_and_topic`, and `per_topic`. With no saved mode, the
+response suggests `per_topic` for a thread-capable extension while the trial is enabled and `channel_default`
+otherwise. An unset mode keeps the extension's existing thread routes. `thread_idle_hours` accepts 0–87600 hours
+inclusive. Zero or absent uses 30 days. The built-in Feishu bot rejects both thread fields on PUT.
+
+The optional detail field `target_override.mode` describes current routing precedence for matching messages. With
+the trial on, an explicit split mode reports `groups_and_topics` or `topics`, and an explicit `channel_default`
+clears the override. With the trial off, the saved settings stay visible and the channel uses legacy thread routing
+and the 30-day timeout. Legacy routing reports the transport's current hint, such as `threads` or `topics`, when
+active. The Feishu bot's topic override follows its configured topic chats independently of the trial.
 
 ### Computer trust (feature `machine_trust`, #3347)
 
@@ -5349,14 +5376,17 @@ message to a peer that did not (`net_outdated`). The names, messages and limits 
 | node → manager | event `net.exposed` | `{ports}`: the list changed. |
 
 Rules, all decided by the manager from the hub's configuration (never from `node.info`), in this order: both computers
-announce `net_tunnel_v1`; neither is a work computer (trust `work` on any of its paths); neither waits to be confirmed
-(and the hub has said which do); the target is another computer of this manager and is connected; the port is in the
+announce `net_tunnel_v1`; neither waits to be confirmed (and the hub has said which do); the target is another computer of this manager and is connected; the port is in the
 target's last `net.exposed`; neither computer has 16 tunnels and the manager has fewer than 64 (`nodeproto.NetMax*`,
-counted apart from the hub's forwarded-port streams). Refusals are `rpc.Error` codes: `net_work`, `net_pending`,
-`net_offline`, `net_unknown_machine`, `net_same_computer`, `net_not_exposed`, `net_port_closed`, `net_limit`,
-`net_outdated`, `net_bad_request`, `net_failed`. A live tunnel is cut (both streams get `stream.close {abort: true}`)
-when either computer becomes work or pending, is removed (`net_removed`), goes offline, or has the credential of its live
-link revoked (`credential.revoked`, `net_credential_revoked`); a node ends its own tunnels to a port it no longer lists.
+counted apart from the hub's forwarded-port streams). A computer's trust label (personal or work) is not a tunnel gate
+(#18462): tunnels only reach ports the target explicitly exposes on loopback. Refusals are `rpc.Error` codes:
+`net_pending`, `net_offline`, `net_unknown_machine`, `net_same_computer`, `net_not_exposed`, `net_port_closed`,
+`net_limit`, `net_outdated`, `net_bad_request`, `net_failed`; `net_work` is no longer produced (an older manager may
+still send it, and clients keep reading it). A live tunnel is cut (both streams get `stream.close {abort: true}`) when
+either computer becomes pending, is removed (`net_removed`), goes offline, or has the credential of its live link
+revoked (`credential.revoked`, `net_credential_revoked`); a node ends its own tunnels to a port it no longer lists.
+When a computer's configuration entry changes, the manager may connect to it again; a live tunnel then ends with that
+connection (`net_offline`) and can be opened again at once.
 
 Tunnel stream ids start with `net-`: the asking node names its stream `net-n<token>-<seq>`, the manager the target's
 `net-m<token>-<seq>`. The manager never forwards such a stream's events to the hub. It relays `stream.data`,

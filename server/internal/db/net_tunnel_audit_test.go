@@ -22,8 +22,8 @@ func TestNetTunnelAudit(t *testing.T) {
 	refusedAt := at.Add(time.Second)
 	rows := []NetTunnelAudit{
 		{ID: "n1", StartedAt: at, EndedAt: &refusedAt, FromMachine: "lab", ToMachine: "office", Port: 22,
-			Via: string(nodeproto.NetViaSSHProxy), State: string(nodeproto.NetStateRefused), Code: string(nodeproto.NetCodeWork),
-			Error: "office is a work computer"},
+			Via: string(nodeproto.NetViaSSHProxy), State: string(nodeproto.NetStateRefused), Code: string(nodeproto.NetCodeNotExposed),
+			Error: "Port 22 is not exposed on office."},
 		{ID: "n2", StartedAt: at.Add(time.Minute), FromMachine: "lab", ToMachine: "box", Port: 8080,
 			Via: string(nodeproto.NetViaForward), State: string(nodeproto.NetStateOpen)},
 		{ID: "n3", StartedAt: at.Add(2 * time.Minute), FromMachine: "box", ToMachine: "mini", Port: 5432,
@@ -77,7 +77,7 @@ func TestNetTunnelAudit(t *testing.T) {
 	if r := all[0]; r.State != string(nodeproto.NetStateCut) || r.Code != string(nodeproto.NetCutManagerRestart) || r.EndedAt == nil {
 		t.Fatalf("n3 %+v", r)
 	}
-	if r := all[2]; r.State != string(nodeproto.NetStateRefused) || r.Code != string(nodeproto.NetCodeWork) || r.EndedAt == nil ||
+	if r := all[2]; r.State != string(nodeproto.NetStateRefused) || r.Code != string(nodeproto.NetCodeNotExposed) || r.EndedAt == nil ||
 		!r.EndedAt.Equal(refusedAt) {
 		t.Fatalf("n1 %+v", r)
 	}

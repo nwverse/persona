@@ -434,21 +434,17 @@ func (m *Machine) netOnDetach() {
 	switch {
 	case m.d.stopping.Load():
 		code = nodeproto.NetCutManagerRestart
-	case m.stopped():
-		switch {
-		case m.d.IsWork(m.cfg.ID):
-			code = nodeproto.NetCodeWork
-		case m.d.machineByID(m.cfg.ID) == nil:
-			code = nodeproto.NetCutRemoved
-		}
+	case m.stopped() && m.d.machineByID(m.cfg.ID) == nil:
+		code = nodeproto.NetCutRemoved
 	}
 	m.d.netCutMachine(m, code)
 }
 
 // netCutBeforeStop runs in startMachines and fleetRegroup right before gone/replaced machines have their connections
-// stopped. It determines the policy reason against the already-installed new configuration, sends abort stream.close to
-// both ends, and waits briefly for the dying machines' bulk note queues to flush so both ends receive the abort frame
-// before their transport closes.
+// stopped. It determines the reason against the already-installed new configuration (pending, removed, or else the
+// connection simply going: offline; a computer's trust label is no reason, #18462), sends abort stream.close to both
+// ends, and waits briefly for the dying machines' bulk note queues to flush so both ends receive the abort frame before
+// their transport closes.
 func (d *Devices) netCutBeforeStop(gone, replaced []*Machine) {
 	if len(gone) == 0 && len(replaced) == 0 {
 		return
@@ -466,12 +462,6 @@ func (d *Devices) netCutBeforeStop(gone, replaced []*Machine) {
 		replacedSet[m] = true
 	}
 	pending, pendingErr := d.PendingMachineIDs(context.Background())
-	isWorkAfter := func(end *Machine) bool {
-		if cur := d.cfgMachine(end.cfg.ID); cur != nil {
-			return cur.cfg.Trust == "work" || d.machineTrust(cur) == "work"
-		}
-		return d.IsWork(end.cfg.ID)
-	}
 	flush := map[*Machine]bool{}
 	for _, tun := range tunnels {
 		fromDying := goneSet[tun.from] || replacedSet[tun.from]
@@ -481,8 +471,6 @@ func (d *Devices) netCutBeforeStop(gone, replaced []*Machine) {
 		}
 		var code nodeproto.NetCode
 		switch {
-		case isWorkAfter(tun.from) || isWorkAfter(tun.to):
-			code = nodeproto.NetCodeWork
 		case pendingErr != nil || d.netIsPending(tun.from, pending) || d.netIsPending(tun.to, pending):
 			code = nodeproto.NetCodePending
 		case goneSet[tun.from] || goneSet[tun.to]:
@@ -504,8 +492,8 @@ func (d *Devices) netCutBeforeStop(gone, replaced []*Machine) {
 	}
 }
 
-// netRecheckConfig re-evaluates every live tunnel against the current hub configuration (trust=work, pending /
-// pending_unknown, or removed) and cuts any tunnel that is no longer allowed.
+// netRecheckConfig re-evaluates every live tunnel against the current hub configuration (pending / pending unknown, or
+// removed) and cuts any tunnel that is no longer allowed. A computer's trust label is not looked at (#18462).
 func (d *Devices) netRecheckConfig() {
 	tunnels := d.net.snapshot()
 	if len(tunnels) == 0 {
@@ -514,8 +502,6 @@ func (d *Devices) netRecheckConfig() {
 	pending, pendingErr := d.PendingMachineIDs(context.Background())
 	for _, tun := range tunnels {
 		switch {
-		case d.netIsWork(tun.from) || d.netIsWork(tun.to):
-			d.netCutTunnel(tun, nodeproto.NetCodeWork)
 		case pendingErr != nil || d.netIsPending(tun.from, pending) || d.netIsPending(tun.to, pending):
 			d.netCutTunnel(tun, nodeproto.NetCodePending)
 		case d.machineByID(tun.from.cfg.ID) == nil || d.machineByID(tun.to.cfg.ID) == nil:
