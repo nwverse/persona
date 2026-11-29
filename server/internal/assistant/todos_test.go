@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -33,6 +34,7 @@ func todoTestDB(t testing.TB) *db.DB {
 		t.Fatal(err)
 	}
 	t.Cleanup(database.Close)
+	database.UseTodoState(statestore.Machine{})
 	if err := database.TruncateForTest(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -839,7 +841,7 @@ type pausingAutoDoneStore struct {
 	stored, release chan struct{}
 }
 
-func (p *pausingAutoDoneStore) AutoDoneTodo(ctx context.Context, id, reason string, at, workSince time.Time, guard func() error) (*db.TodoRow, bool, error) {
+func (p *pausingAutoDoneStore) AutoDoneTodo(ctx context.Context, id, reason string, at, workSince time.Time, guard func() error, runs ...*db.TodoRun) (*db.TodoRow, bool, error) {
 	r, ok, err := p.DB.AutoDoneTodo(ctx, id, reason, at, workSince, guard)
 	p.stored <- struct{}{}
 	<-p.release

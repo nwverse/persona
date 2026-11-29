@@ -693,9 +693,9 @@ func (c *outsideChecks) exportedType(t *typeDecl) {
 }
 
 // sinks are the interfaces an adapter writes an answer to, by import path and name: what goes into one is not read by
-// the rule and is a review's to check. They and another module's contracts are the only types of another package an
-// adapter takes that the rule does not read as a way back to its caller (docs/server/architecture.md "Data objects and
-// adapters" lists what it does not read).
+// the rule and is a review's to check. They and contracts in another module that go.mod does not replace locally are
+// the only types of another package an adapter takes that the rule does not read as a way back to its caller
+// (docs/server/architecture.md "Data objects and adapters" lists what it does not read).
 var sinks = map[string]bool{"io.Writer": true, "net/http.ResponseWriter": true}
 
 // A typeIn is a type expression and the file it is written in, whose imports and own package name what it names. via
@@ -838,8 +838,8 @@ func (c *outsideChecks) handedBack(f *File, p ast.Expr, tps map[string]bool) []t
 // interface's included) and of a func type, and what can be called on what they return, through the type's exported
 // and embedded fields, the elements of its pointers, slices, maps and channels, and the types of the same packages it
 // holds. Its data, written into, is plain data like any the adapter returns. An interface the rule cannot read,
-// embedded or one of knownInterfaces, is itself what goes back. Another module's contract, which the rule does not
-// read, gives nothing.
+// embedded or one of knownInterfaces, is itself what goes back. A contract in another module that go.mod does not
+// replace locally, which the rule does not read, gives nothing.
 func (c *outsideChecks) calls(t typeIn, seen map[string]bool) []typeIn {
 	in := func(e ast.Expr) typeIn { return typeIn{e: e, f: t.f, via: t.via} }
 	// called is what a method or func of the type takes, and what the adapter can call on what it returns: the
@@ -900,9 +900,9 @@ func (c *outsideChecks) calls(t typeIn, seen map[string]bool) []typeIn {
 	return c.callsOf(t, seen, false)
 }
 
-// callsOf is calls on a named type: its declaration's when the rules read the package it is in and it is a
-// contract's, db's or prompts' type; itself when it is an interface the rule cannot read (embedded in an interface,
-// or one of knownInterfaces); nothing otherwise.
+// callsOf is calls on a named type: its declaration's when the rules read the package it is in (a contract, db,
+// prompts, or any other in-tree or locally replaced package); itself when it is an interface the rule cannot read
+// (embedded in an interface, or one of knownInterfaces); nothing otherwise.
 func (c *outsideChecks) callsOf(t typeIn, seen map[string]bool, embedded bool) []typeIn {
 	td, path, name, read := c.declared(t)
 	if name == "" || basic[name] {
@@ -910,10 +910,10 @@ func (c *outsideChecks) callsOf(t typeIn, seen map[string]bool, embedded bool) [
 	}
 	switch {
 	case !read && c.dataPkg(path):
-		return nil // another module's contract: not read
+		return nil // another module's contract without a local go.mod replace: not read
 	case td == nil && c.dataPkg(path):
 		return []typeIn{t} // a type the tree does not declare: itself, which handsOutOnly refuses
-	case td != nil && c.dataPkg(path):
+	case td != nil:
 		if seen[path+"."+name] {
 			return nil
 		}
@@ -925,10 +925,10 @@ func (c *outsideChecks) callsOf(t typeIn, seen map[string]bool, embedded bool) [
 	return nil
 }
 
-// knownInterface says whether a type expression names one of knownInterfaces, the standard library's interfaces.
+// knownInterface says whether a type expression names one of knownInterfaces, resolved by full import path.
 func (c *outsideChecks) knownInterface(t typeIn) bool {
 	pkg, name := baseType(t.e)
-	return pkg != "" && knownInterfaces[pkg+"."+name]
+	return isKnownInterface(c.idx.imports(t.f), pkg, name)
 }
 
 // fieldNames is a struct field's names, an embedded field's being its type's.
@@ -1041,16 +1041,16 @@ func (c *outsideChecks) handedOutType(t typeIn, seen map[string]bool) (bool, str
 // dataSafe says whether an adapter may hand out a contract's, db's or prompts' type, read from its declaration: what
 // a value of it can be called with, an interface's methods and a func type, through its exported and embedded fields
 // and the types of the same packages it holds (callsSafe), takes and returns only what an adapter may hand out. Its
-// data is plain data; its methods, a type's own code, are not the adapter's. Another module's contract, which the
-// rule does not read, passes; a type the tree does not declare does not. why names the method or func that refuses
-// it.
+// data is plain data; its methods, a type's own code, are not the adapter's. A contract in another module that go.mod
+// does not replace locally passes; a type a readable package does not declare does not. why names the method or func
+// that refuses it.
 func (c *outsideChecks) dataSafe(t typeIn, seen map[string]bool) (bool, string) {
 	td, path, name, read := c.declared(t)
 	switch {
 	case !read:
 		return true, ""
 	case td == nil:
-		return false, ", which the server's tree does not declare"
+		return false, ", which " + c.idx.rel(path) + " does not declare"
 	case seen[path+"."+name]:
 		return true, ""
 	}
@@ -1109,9 +1109,9 @@ func (c *outsideChecks) callsSafe(t typeIn, label string, seen map[string]bool) 
 	return c.namedSafe(t, seen, false)
 }
 
-// namedSafe is callsSafe on a named type: dataSafe for a contract's, db's or prompts' type, refused for an interface
-// the rule cannot read (embedded in an interface, or one of knownInterfaces), and passed for other types, which are
-// data.
+// namedSafe is callsSafe on a named type: dataSafe for a contract's, db's or prompts' type or any other readable
+// in-tree or locally replaced package's type, refused for an interface the rule cannot read (embedded in an interface,
+// or one of knownInterfaces), and passed for other external types, which are data.
 func (c *outsideChecks) namedSafe(t typeIn, seen map[string]bool, embedded bool) (bool, string) {
 	pkg, name := baseType(t.e)
 	switch {
@@ -1120,8 +1120,13 @@ func (c *outsideChecks) namedSafe(t typeIn, seen map[string]bool, embedded bool)
 	case pkg == "":
 		return c.dataSafe(t, seen)
 	}
-	if imp, ok := c.idx.imports(t.f)[pkg]; ok && c.dataPkg(imp.Path) {
-		return c.dataSafe(t, seen)
+	if imp, ok := c.idx.imports(t.f)[pkg]; ok {
+		if c.dataPkg(imp.Path) {
+			return c.dataSafe(t, seen)
+		}
+		if td, _, _, read := c.declared(t); read && td != nil {
+			return c.dataSafe(t, seen)
+		}
 	}
 	if embedded || c.knownInterface(t) {
 		return false, ", which holds " + exprString(t.e) + ", an interface the rule does not read"

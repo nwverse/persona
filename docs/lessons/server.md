@@ -3349,3 +3349,12 @@ host's registry (`node/runtimehost.go`).
 A legacy manager can still change a to-do after a canonical state is written. Keep the source facts for each state
 axis with the new value and compare them on read. Use the same to-do-first row lock order as repository binding writes
 before checking the repository revision, and lock the supervision row before writing its new round.
+
+Verification outside the transaction must carry the revision it checked into the final write. A fresh read of the
+revision at commit time alone can accept an earlier set of links. The regression edits a link during a forge lookup
+and checks that the original acceptance leaves the to-do open. On writes returning completion timestamps directly,
+round them to database precision so a reload still recognizes the same receipt or failure round.
+
+Persist an execution guard with work that can be applied after a restart, including saved judgments and a direct
+launch's creation receipt. A task may enter another run under the same ID. Reading its current epoch at replay
+time gives the old result the new run's identity.

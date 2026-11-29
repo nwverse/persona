@@ -431,7 +431,13 @@ type Node struct {
 	larkCfg      proto.AssistantLark
 	larkCfgAt    time.Time
 	larkCfgTryAt time.Time // the last attempt to refresh it, kept even when that failed
-	larkAllowed  map[string]bool
+	// Explicit invalidation and transport replacement discard old allow rules. A pull commits only at the generation it started at.
+	larkCfgGen           uint64
+	larkCfgInvalid       bool
+	larkCfgTransport     uint64
+	larkCfgTransportLive bool
+	larkCfgTransportSeen bool
+	larkAllowed          map[string]bool
 	// secrets is a test's own hand-offs; nil: the process's, shared by every connection (secretenv.go handoffs).
 	secrets *secretStage
 	// gp is the proxy that adds the gates' credentials, made at its first use (gateproxy.go, #1317).

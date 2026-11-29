@@ -20,7 +20,9 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/kernel/seam"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/saved"
+	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/healthhost"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -365,7 +367,8 @@ type Service struct {
 	pushQuiet      quietSwitch            // push_quiet.go: the hub's low-distraction switch as last read
 	attention      attentionClock         // attention.go: the attention mode as last read, and its end
 	deploy         deployProbe            // deploy_check.go: is the work in the running hub
-	prEventRoute   prEventRouteBook       // pr_status_route.go: opt-in direct PR-event routing dedupe
+	prEventLocks   cardLocks              // serializes a PR envelope's node send and receipt reconciliation
+	prStatusClaims cardLocks              // serializes the application of a to-do's committed PR observations
 	prFeedback     prFeedbackBook         // pr_feedback.go: per-PR feedback cursors and routing serialization
 	parkReplies    parkReplyBook          // park_reply.go: bounded source reads for explicitly bound person replies
 
@@ -697,6 +700,9 @@ func (s *Service) storeAccessor() func() Store {
 func (s *Service) setStore(fn func() Store) {
 	if fn == nil {
 		fn = func() Store { return nil }
+	}
+	if database, ok := fn().(interface{ UseTodoState(db.TodoStateMachine) }); ok {
+		database.UseTodoState(statestore.Machine{})
 	}
 	s.storeFn.Store(&fn)
 }

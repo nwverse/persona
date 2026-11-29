@@ -26,7 +26,7 @@ func TestOutboundPromiseAutomaticBotNoteDoesNotCreatePromise(t *testing.T) {
 		notes++
 		return map[string]any{"message_id": "om_note"}, nil
 	})
-	s.botNoteTo(context.Background(), testFeishuRunTarget(r.Ext), r.ReplyTo, "I'll share the results later.")
+	s.botNoteTo(context.Background(), feishuTarget{ChatID: r.Ext["chat"], InThread: true}, r.ReplyTo, "I'll share the results later.")
 	if notes != 1 {
 		t.Fatalf("automatic note was not delivered: %d", notes)
 	}
@@ -50,7 +50,7 @@ func TestOutboundPromiseAutomaticBotNoteDoesNotFulfill(t *testing.T) {
 			promise := outwardReceipts(t, h.store())[0]
 			expired := promise.DueAt.Add(24 * time.Hour)
 			h.superviseWatch(ctx, expired)
-			h.botNoteTo(ctx, testFeishuRunTarget(r.Ext), r.ReplyTo, "The answer could not be sent. Open the app.")
+			h.botNoteTo(ctx, feishuTarget{ChatID: r.Ext["chat"], InThread: true}, r.ReplyTo, "The answer could not be sent. Open the app.")
 			h.superviseWatch(ctx, expired.Add(time.Second))
 			got := outwardReceipts(t, h.store())
 			if len(got) != 1 || !got[0].FulfilledAt.IsZero() {
@@ -127,5 +127,38 @@ func TestOutboundPromiseMissingAnswerPiecesDoNotFulfill(t *testing.T) {
 				t.Fatalf("missing-pieces warning cleared Needs you: %+v", task.Supervision)
 			}
 		})
+	}
+}
+
+func TestOutboundPromiseFromNativeFeishuTopicAnswer(t *testing.T) {
+	needsLarkLayer(t)
+	s, posts, calls := cotHub(t, false)
+	holdDigest(s)
+	s.hub.(*fakeHub).answerApp(AppFeishu, FeishuStatusGet, func(json.RawMessage) (any, error) {
+		return FeishuStatus{Ready: true, Enabled: true, Owner: "ou_a",
+			Features: FeishuFeatures{Main: true, Cards: true, TopicCot: true, CotAnswer: true}}, nil
+	})
+	r, _ := cotRun(s)
+	s.setRunExt(r, "chat", "oc_example")
+	s.setRunExt(r, "thread", "omt_example")
+
+	const answer = "I'll share the results later."
+	s.finishChannelRun(r, &channel.Result{Answer: answer, End: channel.EndDone})
+
+	if len(*posts) != 0 || !strings.Contains(strings.Join(*calls, " "), "TEXT_MESSAGE_CONTENT") {
+		t.Fatalf("answer did not go through the native agent message: calls=%v posts=%v", *calls, *posts)
+	}
+	receipts := outwardReceipts(t, s.store())
+	if len(receipts) != 1 {
+		t.Fatalf("native answer recorded %d receipts, want 1", len(receipts))
+	}
+	receipt := receipts[0]
+	if !receipt.Promise || receipt.SentAt.IsZero() || !receipt.DueAt.Equal(receipt.SentAt.Add(24*time.Hour)) {
+		t.Fatalf("native answer has no confirmed promise with its deadline: %+v", receipt)
+	}
+	todo, ok := s.todoNow(receipt.Reply.TodoID)
+	topicURL := outboundTopicURL("oc_example", "omt_example", r.ReplyTo)
+	if !ok || !strings.Contains(todo.Notes, answer) || !strings.Contains(todo.Notes, topicURL) {
+		t.Fatalf("native answer did not put its wording and original topic on the to-do: %+v", todo)
 	}
 }

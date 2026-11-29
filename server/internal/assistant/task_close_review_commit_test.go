@@ -205,20 +205,20 @@ func (st *reviewActivityStore) PutSetting(ctx context.Context, key string, value
 	return st.DB.PutSetting(ctx, key, value)
 }
 
-func (st *reviewActivityStore) ReviewTodo(ctx context.Context, id, reason string, accepted bool, at time.Time, ledger *db.TodoSupervisionRow, notice *db.FeedRow, guard func() error) (*db.TodoRow, bool, error) {
-	return st.DB.ReviewTodo(ctx, id, reason, accepted, at, ledger, notice, func() error {
+func (st *reviewActivityStore) ReviewTodo(ctx context.Context, id, reason string, accepted bool, at time.Time, ledger *db.TodoSupervisionRow, notice *db.FeedRow, expected db.TodoReviewGuard, guard func() error) (*db.TodoRow, bool, error) {
+	return st.DB.ReviewTodo(ctx, id, reason, accepted, at, ledger, notice, expected, func() error {
 		st.beforeCommit()
 		return guard()
 	})
 }
 
-func (st *reviewActivityStore) AutoDoneTodo(ctx context.Context, id, reason string, at, work time.Time, guard func() error) (*db.TodoRow, bool, error) {
+func (st *reviewActivityStore) AutoDoneTodo(ctx context.Context, id, reason string, at, work time.Time, guard func() error, runs ...*db.TodoRun) (*db.TodoRow, bool, error) {
 	return st.DB.AutoDoneTodo(ctx, id, reason, at, work, func() error {
 		if st.beforeCommit != nil {
 			st.beforeCommit()
 		}
 		return guard()
-	})
+	}, runs...)
 }
 
 func TestTaskReviewActivityDuringDatabaseWriteRollsBack(t *testing.T) {

@@ -189,7 +189,7 @@ func (s *Service) answerBatchDecision(ctx context.Context, item batchDecisionIte
 	if t.DoneAt != nil {
 		return db.ErrTodoCompleted
 	}
-	round, err := s.expectedDecisionRound(id, item.ExpectedAskID, item.ExpectedAskedAt)
+	round, err := s.expectedDecisionRound(ctx, id, item.ExpectedAskID, item.ExpectedAskedAt)
 	if err != nil {
 		return err
 	}
@@ -292,7 +292,7 @@ func (s *Service) pendingDecisionGroups(ctx context.Context, isExtension bool) d
 	if bst := s.todoBlockerDB(); bst != nil {
 		if rows, err := bst.ListActiveTodoBlockers(ctx); err == nil {
 			for _, row := range rows {
-				if strings.TrimSpace(row.TargetRef) == "" {
+				if row.Kind == todoBlockerKindMergeTrain || strings.TrimSpace(row.TargetRef) == "" {
 					continue
 				}
 				blockersByTodo[row.TodoID] = append(blockersByTodo[row.TodoID], row)

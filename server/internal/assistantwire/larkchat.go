@@ -152,13 +152,11 @@ type ChatTodo struct {
 // ChatTodoSource is where a to-do the chat opened came from: the request's channel, chat and message, the bot's first
 // message for a to-do bound to no topic (Anchor), and the bot's message that started its run (Handoff). It is the
 // core's TodoSource as the chat fills it in.
-type ChatSourceThreadID string
-
 type ChatTodoSource struct {
 	Channel   string
 	ChatID    string
 	MessageID string
-	ThreadID  ChatSourceThreadID
+	ThreadID  FeishuThreadID
 	Anchor    string
 	Handoff   string
 }
