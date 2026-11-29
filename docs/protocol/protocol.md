@@ -2808,6 +2808,7 @@ exist on the selected manager. Use the IDs from its direction and to-do APIs.
 | GET | `/api/v1/assistant/external-source-bindings/lookup` | Takes `external_ref` and returns `{path,matches}`. Matches include all ancestors in most-specific-first order. |
 | GET | `/api/v1/assistant/external-source-bindings/summary` | Returns the read-only `{"bindings":[…]}` data-flow list with explicit connections and repository projections. Filter by `provider` and optionally by its `channel`. An empty `channel` selects that provider's default channel. Set `include_done=true` or `1` to include completed and cancelled to-dos. |
 | GET | `/api/v1/assistant/external-source-policies` | Takes `external_ref` and returns `{external_ref,policy}` with saved overrides for that exact node. An unset node returns an empty policy. |
+| POST | `/api/v1/assistant/external-source-policies/batch` | Read-only request with `{external_refs:[…]}`. Accepts 1–100 references before deduplication and a JSON body up to 64 KiB. Returns `{policies:[{external_ref,policy},…]}` in first-requested order after normalization and deduplication. Each policy contains the sparse overrides saved for that exact node. An unset node has an empty policy. Full access on the selected manager is required. |
 | PUT | `/api/v1/assistant/external-source-policies` | Takes `external_ref` and replaces that node's policy with the JSON body. Send `{}` to restore inheritance. Returns the saved scope and policy. |
 | GET | `/api/v1/assistant/external-source-policies/effective` | Takes `external_ref` and optional `binding_id` and returns `{external_ref,policy,provenance}`. The binding must be on that reference path. |
 
@@ -2846,9 +2847,19 @@ over `reference`. Explicit rows and distinct to-dos on the same reference are se
 
 An omitted `include_done`, `include_done=false`, or `include_done=0` hides closed to-do rows. Supply the parameter
 at most once. An invalid value returns 400 `invalid_include_done`. A malformed query string returns 400
-`invalid_external_query`. After provider and channel filtering and repository role deduplication, `total_count`
-is the number of rows in `bindings` and `omitted_done_count` is the number of rows hidden because the to-do is
-closed. Zero counts are omitted. The summary returns an empty `bindings` array when no rows are visible.
+`invalid_external_query`. Set `done_only=true` or `1` to return only closed to-dos. It takes precedence over
+`include_done`. The response advertises this filter with `done_only_supported: true`.
+
+Supply `limit` (1–100) or `offset` (0–1,000,000) to request a page of the filtered, ordered summary. The defaults
+for a page are `limit=50` and `offset=0`. Supply each parameter at most once as an unsigned decimal integer.
+Invalid pagination returns 400 `invalid_summary_pagination`. When both parameters are omitted, the response
+contains the full list and omits `page`.
+
+After provider and channel filtering and repository role deduplication, `total_count` is the number of rows in
+`bindings` for this response. `omitted_done_count` counts all rows hidden by the default open filter. Zero counts
+are omitted. A paged response also includes `page: {limit, offset, total, has_more}`. `total` counts all matches
+after filtering and before pagination, including zero. `has_more` reports whether another matching row follows
+this page. The summary returns an empty `bindings` array when the page has no rows.
 
 A duplicate explicit reference and target pair returns 409 `external_binding_exists`. Missing or unrelated
 bindings and missing targets return 404 with `external_binding_not_found` or `external_target_not_found`.
