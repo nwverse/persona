@@ -567,9 +567,11 @@ from: `io.Writer` and `http.ResponseWriter`, which an answer is written to (`sin
 `server/internal/archguard/domainrules/outside.go`); a contract of another module that `server/go.mod` does not replace
 locally (contracts in locally replaced modules such as `sdk/go/wire` are resolved through `server/go.mod`'s `replace`
 directives and read like in-tree contracts); and, inside a contract's, `db`'s or `prompts`' type, a field or element of
-type `any` or `interface{}`, or of a type from a package that is none of these, read as data (`time.Time`) unless
-`knownInterfaces` in `server/internal/archguard/domainrules/core.go` lists it (`io.Reader`), in which case it is
-refused. #15088 tracks reading the remaining ones.
+type `any` or `interface{}`, or of a type from an external package outside the tree and local `replace` directives, read
+as data (`time.Time`) unless `knownInterfaces` in `server/internal/archguard/domainrules/core.go` lists it by full
+import path (`io.Reader`, `io/fs.FS`, `net/http.RoundTripper`, …; `TestContractExternalInterfacesListed` pins that every
+external interface named by a real contract, `db` or `prompts` type is listed there), in which case it is refused (types
+from other in-tree or locally replaced packages are read like contracts). #15088 tracks reading the remaining ones.
 
 ```go
 // FromWire is the session a wire reference names.
