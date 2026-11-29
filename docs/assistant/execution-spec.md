@@ -199,6 +199,30 @@ The spec is what a record runs: a conversation's pick, a model profile's tier an
 - Clients never fall back to the launcher a chat ran before: the Web sends the spec with the catalog's alias for it,
   or none (`pickOfSpec`); a form that starts by launcher takes no spec without an alias.
 
+## Switch levels
+
+Changing what a conversation runs on is classified once, on the hub, by `classifySwitch` (`assistant/switch_level.go`)
+from the dimensions that change; clients only show the result (`switch_level` on `POST /api/v1/execution/validate`
+given `from`):
+
+| Level | When | What happens |
+|---|---|---|
+| `live` (L0) | same computer, runtime and channel, and every dimension that changes is in the runtime's `live_switch` (an effort carried as a model id suffix counts as the model) | the running process takes it for the next turn: no restart, no compaction, no summary, no new segment. Claude Code gets `set_model` (a refused probe falls back to a restart) and `apply_flag_settings {effortLevel}`; Codex takes both with each `turn/start` (`node/assistant_live_switch.go`) |
+| `resume` (L1) | same computer and runtime, and another channel of a protocol it speaks with `resume_across_channel`, or a change it does not switch live | the process restarts with `--resume` on the **same** session id: no `ConversationSwitch` segment, no `preparing` stage, no summary, the epoch kept |
+| `handoff` (L2) | another computer or runtime, a runtime that can't resume on the new channel, an external adapter, another permission mode, or an execution the declarations can't say | the only path that makes a summary and a new segment (`beginLogicalSwitch`) |
+
+`conversations_switch`, the usage-limit fallback and its return go through the classifier: a `live` or `resume` item
+is applied as the conversation's pick (`runConversationSwitchInPlace`) and records its `level`, so the epoch it
+leaves is the one it ran on (`epochAfter`); only a `handoff` begins the next epoch. The fences that guard a switch
+compare executions as the declarations read them (`sameExecutionNow`): a session row's wire model (`g-xhigh`) and a
+kept canonical target (`g` at `xhigh`) are the same execution.
+
+A computer keys its processes by what they were started with. The hub sends each managed launcher a `proc_rev`
+beside its `rev`: everything `rev` follows except the model list (`storedLauncher.procRev`), so editing a channel's
+models restarts nothing, while a rotated key or another address restarts only the processes on it. A node keeps a
+process's `ProcFingerprint` apart from the model fingerprint and restarts only when the former changes; an older hub
+without `proc_rev` keeps the whole-entry key, as before.
+
 ## Usage source
 
 A launcher's usage pool (`gatewayPool`) is its admission group's `quota_pool` when it has one (the highest-priority
