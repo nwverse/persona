@@ -310,7 +310,7 @@ type Service struct {
 	progress         progressBook           // supervise_progress.go
 	preempt          preemptBook            // owner_preempt.go
 	tbriefs          taskBriefBook          // task_brief.go
-	handoffs         todoContextHandoffBook // todo_context_handoff.go
+	handoffs         todoHandoffRecordStore // test store, used only when the manager has no database
 	search           searchIndex            // search_index.go
 
 	deletedConversations conversationDeleteBook // conversation_delete.go
