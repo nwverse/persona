@@ -755,13 +755,13 @@ describe("TodosView Sub-PR 3 scene-based detail workspace, sticky bar, subtasks/
 
   it("keeps the completed subtasks disclosure choice across Labs toggles", async () => {
     const goal: Todo = {
-      id: "goal", title: "Ship the update", item_type: "task", created_at: iso(4 * HOUR),
+      id: "goal", title: "Ship the update", item_type: "task", created_at: iso(4 * HOUR), updated_at: iso(4 * HOUR),
     };
     const pending: Todo = {
-      id: "pending", title: "Check the release notes", part_of: goal.id, created_at: iso(3 * HOUR),
+      id: "pending", title: "Check the release notes", part_of: goal.id, created_at: iso(3 * HOUR), updated_at: iso(3 * HOUR),
     };
     const completed: Todo = {
-      id: "completed", title: "Check the build", part_of: goal.id, created_at: iso(2 * HOUR), done_at: iso(HOUR),
+      id: "completed", title: "Check the build", part_of: goal.id, created_at: iso(2 * HOUR), updated_at: iso(HOUR), done_at: iso(HOUR),
     };
     const toggle = () => host.querySelector<HTMLButtonElement>("[data-testid=todo-detail-subtasks-done-toggle]");
 
