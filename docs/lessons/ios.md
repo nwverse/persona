@@ -1294,6 +1294,11 @@ Use an invalidation revision as the task key and handle the flag after completio
   `.contentShape(.rect)` on its square (`AttachPhotoCell`). Squares alone never show it: test with wide screenshots, panoramas and tall
   phone screenshots, all over each cell, not only its middle (`AttachGridTests`, `AttachGridTapTests`). The simulator has no camera, so
   its grid starts without the camera cell; on a phone the two-by-two beside it is built from the same stacks and overlaps the same way.
+- `.contentShape(.rect)` bounds the taps only: the button's accessibility frame (VoiceOver's cursor, an XCUITest element's `frame`)
+  stays the whole filled picture, 140 × 672 pt for a 1000 × 4800 photo in a 140 pt square. Write
+  `.contentShape([.interaction, .accessibility], .rect)` and both match the square. A chat thumbnail (`ChatThumbnail`) is laid out
+  the same way, and the photos you sent took taps over the messages next to them: the tall one's over the message under it, the
+  wide one's over the empty side of its row, and one sitting under another's reach opened nothing (#18234, `SentPhotoHitAreaTests`).
 - Under iPhone Duo's vertical bars the system draws the navigation bar's title as a row over the content, not in the side column with the buttons: a page that draws its own title shows the name twice. Remove the system's with `.toolbar(removing: .title)` while yours is on screen (`ChatView`, 2026-11-08).
 - A `GeometryReader` that ignores the safe area on an edge reports no inset of its own there (`safeAreaInsets.trailing` was 0 on iPhone Duo's outer display, where the system's bars take the right-hand column): a rail meant for that column came out 59 pt wide against the screen edge, half off it. Measure the column as a reader inside the safe area less one that ignores it (`ShellSideRail`, 2026-11-07).
 - Every page on the shell's strip draws its own bar, so each one has to switch to `ShellSideRail` on `\.shellRailEdge`; the moving bar only stands in while the strip slides. The optional Messages page was missed and put its bar back across the top whenever it was in front (#2318); `ShellSideRailTests` checks the pages' rails on an iPhone Duo.

@@ -139,4 +139,26 @@ struct CodingAgentAvatarTests {
         #expect(HostingEngine.t3code.displayName == "T3 Code")
         #expect(HostingEngine.paseo.displayName == "Paseo")
     }
+
+    @Test func agentIconPrefsExposeExpectedDefaultsAndCases() {
+        #expect(AgentIconPrefs.backdropKey == "persona.agentIconBackdrop")
+        #expect(AgentIconPrefs.showEngineBadgeKey == "persona.agentEngineBadge")
+        #expect(AgentIconPrefs.Backdrop.allCases == [.none, .circle])
+        #expect(AgentIconPrefs.Backdrop(rawValue: "circle") == .circle)
+        #expect(AgentIconPrefs.Backdrop(rawValue: "unknown") == nil)
+    }
+
+    @Test func scalesMarkBadgeAndCornerOffsetAcrossSizes() {
+        #expect(abs(CodingAgentAvatar.markSide(for: 16) - 16 * 0.92) < 0.01)
+        #expect(abs(CodingAgentAvatar.badgeSide(for: 16) - 8) < 0.01)
+        #expect(CodingAgentAvatar.badgeOffset(for: 16) == 1.5)
+
+        #expect(abs(CodingAgentAvatar.markSide(for: 28) - 28 * 0.92) < 0.01)
+        #expect(abs(CodingAgentAvatar.badgeSide(for: 28) - 28 * 0.48) < 0.01)
+        #expect(CodingAgentAvatar.badgeOffset(for: 28) == 2.5)
+
+        #expect(abs(CodingAgentAvatar.markSide(for: 48) - 48 * 0.84) < 0.01)
+        #expect(abs(CodingAgentAvatar.badgeSide(for: 48) - 16) < 0.01)
+        #expect(CodingAgentAvatar.badgeOffset(for: 48) == 2.5)
+    }
 }

@@ -357,7 +357,7 @@ extension APIClient {
         }
     }
 
-    func setMode(_ mode: FeishuGroupAccessMode) async { await save { $0.mode = mode } }
+    func setAccessMode(_ mode: FeishuGroupAccessMode) async { await save { $0.mode = mode } }
 
     func setPerChatHourly(_ n: Int) async { await save { $0.perChatHourly = n } }
 

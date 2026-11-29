@@ -2,8 +2,10 @@ package assistantwire
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 )
 
@@ -467,4 +469,23 @@ type HealthArchiveSampleQuery struct {
 	Cursor         string
 	Limit          int
 	IncludeDeleted bool
+}
+
+// HealthArchiveCursorAt is the samples cursor after the sample that starts at start with uuid id.
+func HealthArchiveCursorAt(start time.Time, id HealthArchiveSampleUUID) string {
+	return base64.RawURLEncoding.EncodeToString([]byte(start.UTC().Format(time.RFC3339Nano) + "|" + string(id)))
+}
+
+// ParseHealthArchiveCursor reads a cursor HealthArchiveCursorAt wrote; false for anything else.
+func ParseHealthArchiveCursor(c string) (time.Time, HealthArchiveSampleUUID, bool) {
+	b, err := base64.RawURLEncoding.DecodeString(c)
+	if err != nil {
+		return time.Time{}, "", false
+	}
+	at, id, ok := strings.Cut(string(b), "|")
+	t, err := time.Parse(time.RFC3339Nano, at)
+	if !ok || err != nil || id == "" {
+		return time.Time{}, "", false
+	}
+	return t.UTC(), HealthArchiveSampleUUID(id), true
 }

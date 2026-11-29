@@ -756,7 +756,7 @@ struct ShellCircleButton: View {
 /// The top bar's left button on both pages (2026-11-01 user request, in place of ☰): the persona's face in Persona's
 /// state, shared with the platform bar's centered `PersonaDot` (docs/apple/persona.md「States」), opening the drawer
 /// (Chat History, Inbox…). The state is that of Persona's conversation on Assistant (`assistantCurrent`), on Agents too, so the
-/// face stays the same while the strip slides. While the inbox has something for the user a small soft red dot sits
+/// face stays the same while the strip slides. While the Inbox has unread items that need the user a small red dot sits
 /// on the face's lower right (2026-11-04 user request, in place of a red tray beside it: smaller, paler, overlapping
 /// the face so it takes no room and does not draw the eye), inside the round face so nothing reaches past it (it once
 /// hung below the frame over Agents' search field), away from the corner the packages draw in (the thought bubble and
@@ -776,10 +776,14 @@ struct ShellPersonaButton: View {
         return along - (r - d) // from bottomTrailing, where the dot's center is r - d right of the face's; negative
     }
 
+    static func showsInboxDot(_ inbox: InboxStore) -> Bool {
+        inbox.unreadCount > 0
+    }
+
     var body: some View {
         let key = model.assistantCurrent
         let state = model.personaState(key, machineID: model.assistantMachineID(key))
-        let inbox = InboxStore.shared.actionCount > 0
+        let inbox = Self.showsInboxDot(InboxStore.shared)
         // As big as the bar's round buttons (ShellCircleButton's frame): the tap target, growing with the text size.
         let k = Theme.sizeScale(typeSize)
         let dot = Theme.Size.dotXL * k
