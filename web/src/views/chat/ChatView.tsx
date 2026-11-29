@@ -2809,7 +2809,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       )}
 
       <div className="session-workspace flex min-h-0 min-w-0 flex-1 flex-col">
-      <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+      <div data-chat-pane className="relative flex min-h-0 min-w-0 flex-1 flex-col">
       <ViewLayer bare={!switchable} on={view === "chat"} from="start">
       {/* what a stopped agent said of its own work, above the transcript and not part of it (#3612) */}
       {closeoutShown && session && (
