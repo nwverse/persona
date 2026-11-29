@@ -277,8 +277,8 @@ func (s *Service) sendDigestLocked(ctx context.Context) {
 				leaders[key] = append(leaders[key], g)
 				continue
 			}
-			if g.todoV2Wake() {
-				entry, valid, retry := s.todoV2WakeDigestEntry(ctx, g, web)
+			if g.todoV2Wake() || hasTodoDelivery(g) {
+				entry, valid, retry := s.digestEntryChecked(ctx, g, web)
 				if retry {
 					wait = append(wait, g)
 					continue
@@ -301,6 +301,7 @@ func (s *Service) sendDigestLocked(ctx context.Context) {
 				}
 				continue
 			}
+			g.Deliveries = worker.Deliveries
 			s.replaceSupervisePending(original, g)
 		}
 		to := s.routeTo(ctx, here, g, there)
