@@ -53,15 +53,20 @@ type NetMachineID string
 // streams.Mux.StartHalfClose; the target reports the finished stream with a full stream.close, which retires the tunnel.
 const NetStreamVersion = 1
 
-// What asked for a tunnel, for the audit: the three commands of `persona-node net`.
+// NetVia is what asked for a tunnel, for the audit: one of the three commands of `persona-node net`.
+type NetVia string
+
 const (
-	NetViaSSHProxy = "ssh-proxy"
-	NetViaForward  = "forward"
-	NetViaSOCKS    = "socks"
+	NetViaSSHProxy NetVia = "ssh-proxy"
+	NetViaForward  NetVia = "forward"
+	NetViaSOCKS    NetVia = "socks"
 )
 
 // NetVias are the values NetDial.Via may take.
-var NetVias = []string{NetViaSSHProxy, NetViaForward, NetViaSOCKS}
+var NetVias = []NetVia{NetViaSSHProxy, NetViaForward, NetViaSOCKS}
+
+// Valid: v is one of NetVias.
+func (v NetVia) Valid() bool { return oneOf(v, NetVias) }
 
 // Limits. A tunnel counts on both of its computers. These streams are not counted against the hub's forwarded-port
 // streams of a computer, so tunnels never take room from the apps' previews or the remote screen.
@@ -78,37 +83,52 @@ const (
 	NetAuditDefaultRows = 100
 )
 
-// Codes: an rpc.Error's Code when a net.* request is refused, and the audit row's code. A tunnel cut while it ran
-// takes the code of why: NetCodeWork, NetCodePending, NetCodeOffline, NetCodeNotExposed, or one of the NetCut* codes.
-const (
-	NetCodeWork           = "net_work"            // either computer is a work computer
-	NetCodePending        = "net_pending"         // either computer waits to be confirmed, or the hub has not said which do
-	NetCodeOffline        = "net_offline"         // the target is not connected now
-	NetCodeUnknownMachine = "net_unknown_machine" // this manager has no such computer
-	NetCodeSameComputer   = "net_same_computer"   // the target is the asking computer itself
-	NetCodeNotExposed     = "net_not_exposed"     // the target does not list the port in its net-expose.json
-	NetCodePortClosed     = "net_port_closed"     // nothing listens on the port on the target's loopback
-	NetCodeLimit          = "net_limit"           // NetMaxTunnelsPerComputer or NetMaxTunnels reached
-	NetCodeOutdated       = "net_outdated"        // a node or the manager does not announce NetTunnel
-	NetCodeBadRequest     = "net_bad_request"     // the request itself is malformed
-	NetCodeFailed         = "net_failed"          // anything else (the target's answer timed out, an error on the way)
+// NetCode says why a net.* request was refused or a tunnel ended: an rpc.Error's Code, and the audit row's code. A
+// tunnel cut while it ran takes the code of why: NetCodeWork, NetCodePending, NetCodeOffline, NetCodeNotExposed, or
+// one of the NetCut* codes.
+type NetCode string
 
-	NetCutRemoved           = "net_removed"            // a computer was removed from the hub's configuration
-	NetCutCredentialRevoked = "net_credential_revoked" // the credential of a computer's live link was revoked
-	NetCutManagerRestart    = "net_manager_restart"    // the manager stopped while the tunnel ran
+const (
+	NetCodeWork           NetCode = "net_work"            // either computer is a work computer
+	NetCodePending        NetCode = "net_pending"         // either computer waits to be confirmed, or the hub has not said which do
+	NetCodeOffline        NetCode = "net_offline"         // the target is not connected now
+	NetCodeUnknownMachine NetCode = "net_unknown_machine" // this manager has no such computer
+	NetCodeSameComputer   NetCode = "net_same_computer"   // the target is the asking computer itself
+	NetCodeNotExposed     NetCode = "net_not_exposed"     // the target does not list the port in its net-expose.json
+	NetCodePortClosed     NetCode = "net_port_closed"     // nothing listens on the port on the target's loopback
+	NetCodeLimit          NetCode = "net_limit"           // NetMaxTunnelsPerComputer or NetMaxTunnels reached
+	NetCodeOutdated       NetCode = "net_outdated"        // a node or the manager does not announce NetTunnel
+	NetCodeBadRequest     NetCode = "net_bad_request"     // the request itself is malformed
+	NetCodeFailed         NetCode = "net_failed"          // anything else (the target's answer timed out, an error on the way)
+
+	NetCutRemoved           NetCode = "net_removed"            // a computer was removed from the hub's configuration
+	NetCutCredentialRevoked NetCode = "net_credential_revoked" // the credential of a computer's live link was revoked
+	NetCutManagerRestart    NetCode = "net_manager_restart"    // the manager stopped while the tunnel ran
 )
 
-// Audit states (db.NetTunnelAudit.State, the net_tunnel_audit_state_check constraint).
+// NetState is an audit row's state (db.NetTunnelAudit.State, the net_tunnel_audit_state_check constraint).
+type NetState string
+
 const (
-	NetStateOpen    = "open"    // accepted and running
-	NetStateDone    = "done"    // ended by its two ends
-	NetStateRefused = "refused" // never opened
-	NetStateCut     = "cut"     // ended by the manager (policy, revocation, an end going offline, a restart)
-	NetStateFailed  = "failed"  // ended by an error or an abort from an end
+	NetStateOpen    NetState = "open"    // accepted and running
+	NetStateDone    NetState = "done"    // ended by its two ends
+	NetStateRefused NetState = "refused" // never opened
+	NetStateCut     NetState = "cut"     // ended by the manager (policy, revocation, an end going offline, a restart)
+	NetStateFailed  NetState = "failed"  // ended by an error or an abort from an end
 )
 
 // NetStates are the values the audit's state may take.
-var NetStates = []string{NetStateOpen, NetStateDone, NetStateRefused, NetStateCut, NetStateFailed}
+var NetStates = []NetState{NetStateOpen, NetStateDone, NetStateRefused, NetStateCut, NetStateFailed}
+
+// Valid: s is one of NetStates.
+func (s NetState) Valid() bool { return oneOf(s, NetStates) }
+
+// NetFailure is why a request was refused or a tunnel ended other than by its two ends: a NetCode and one sentence for
+// a person (in English, as the manager wrote it).
+type NetFailure struct {
+	Code    NetCode `json:"code"`
+	Message string  `json:"message"`
+}
 
 // NetDial asks the manager for a tunnel from the asking computer to Port on Machine's loopback. ID names the stream
 // the asking node opened on its Mux (streams.Mux.Open) before asking; it starts with NetInitiatorPrefix. Via is one of
@@ -117,7 +137,7 @@ type NetDial struct {
 	ID            NetStreamID  `json:"id"`
 	Machine       NetMachineID `json:"machine"`
 	Port          int          `json:"port"`
-	Via           string       `json:"via"`
+	Via           NetVia       `json:"via"`
 	StreamVersion int          `json:"stream_version"`
 }
 
@@ -181,7 +201,8 @@ type NetAudit struct {
 }
 
 // NetAuditRow is one tunnel or one refused request (the manager's net_tunnel_audit table). BytesOut went from
-// FromMachine to ToMachine, BytesIn back. EndedAt is absent while State is NetStateOpen.
+// FromMachine to ToMachine, BytesIn back. EndedAt is absent while State is NetStateOpen; Failure says why a refused,
+// cut or failed one ended (absent for open and done).
 type NetAuditRow struct {
 	ID          NetTunnelID  `json:"id"`
 	StartedAt   string       `json:"started_at"` // RFC 3339
@@ -189,12 +210,11 @@ type NetAuditRow struct {
 	FromMachine NetMachineID `json:"from_machine"`
 	ToMachine   NetMachineID `json:"to_machine"`
 	Port        int          `json:"port"`
-	Via         string       `json:"via,omitempty"`
+	Via         NetVia       `json:"via,omitempty"`
 	BytesOut    int64        `json:"bytes_out"`
 	BytesIn     int64        `json:"bytes_in"`
-	State       string       `json:"state"`
-	Code        string       `json:"code,omitempty"`
-	Error       string       `json:"error,omitempty"`
+	State       NetState     `json:"state"`
+	Failure     *NetFailure  `json:"failure,omitempty"`
 }
 
 // The `persona-node net` commands reach their resident node through its socket (node.sock, mode 0600) with one JSON
@@ -202,35 +222,48 @@ type NetAuditRow struct {
 // socket carries the tunnel's bytes both ways; the command ends its own direction with CloseWrite and the node does the
 // same with the target's. SockNetExpose tells the node its net-expose.json changed: it reads it again, reports it to
 // the manager (net.exposed) and ends its live tunnels to ports no longer listed.
+// NetSockKind is a net command's request kind on node.sock.
+type NetSockKind string
+
 const (
-	SockNetDial   = "net.dial"
-	SockNetList   = "net.list"
-	SockNetAudit  = "net.audit"
-	SockNetExpose = "net.expose"
+	SockNetDial   NetSockKind = "net.dial"
+	SockNetList   NetSockKind = "net.list"
+	SockNetAudit  NetSockKind = "net.audit"
+	SockNetExpose NetSockKind = "net.expose"
 )
+
+// NetSockKinds are the values NetSockRequest.Kind may take.
+var NetSockKinds = []NetSockKind{SockNetDial, SockNetList, SockNetAudit, SockNetExpose}
+
+// Valid: k is one of NetSockKinds.
+func (k NetSockKind) Valid() bool { return oneOf(k, NetSockKinds) }
 
 // NetSockRequest is a net command's request line. Machine, Port and Via are SockNetDial's; Limit is SockNetAudit's.
 type NetSockRequest struct {
-	Kind    string       `json:"kind"`
+	Kind    NetSockKind  `json:"kind"`
 	Machine NetMachineID `json:"machine,omitempty"`
 	Port    int          `json:"port,omitempty"`
-	Via     string       `json:"via,omitempty"`
+	Via     NetVia       `json:"via,omitempty"`
 	Limit   int          `json:"limit,omitempty"`
 }
 
-// NetSockReply is the node's answer line. OK false comes with Error. List answers SockNetList, Audit SockNetAudit,
+// NetSockReply is the node's answer line. OK false comes with Error (the manager's code and message unchanged, or
+// NetCodeOutdated when the node's manager does not announce NetTunnel). List answers SockNetList, Audit SockNetAudit,
 // Exposed SockNetExpose (the list as the node read it).
 type NetSockReply struct {
-	OK      bool          `json:"ok"`
-	Error   *NetSockError `json:"error,omitempty"`
-	List    *NetList      `json:"list,omitempty"`
-	Audit   *NetAudit     `json:"audit,omitempty"`
-	Exposed *NetExposed   `json:"exposed,omitempty"`
+	OK      bool        `json:"ok"`
+	Error   *NetFailure `json:"error,omitempty"`
+	List    *NetList    `json:"list,omitempty"`
+	Audit   *NetAudit   `json:"audit,omitempty"`
+	Exposed *NetExposed `json:"exposed,omitempty"`
 }
 
-// NetSockError is why: a Net* code (or NetCodeOutdated when the node's manager does not announce NetTunnel) and a
-// message for a person.
-type NetSockError struct {
-	Code    string `json:"code"`
-	Message string `json:"message"`
+// oneOf: v is in set (the contract imports nothing, not even slices).
+func oneOf[T comparable](v T, set []T) bool {
+	for _, x := range set {
+		if x == v {
+			return true
+		}
+	}
+	return false
 }

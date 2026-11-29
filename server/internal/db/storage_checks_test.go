@@ -68,8 +68,15 @@ func TestStorageChecksMatchTheCode(t *testing.T) {
 	assertCheck(t, "manager", "file_transfer_audit_caller_kind_check", "", "agent", "assistant")
 	assertCheck(t, "manager", "file_transfer_audit_kind_check", "", proto.FilePackFile, proto.FilePackDir)
 	assertCheck(t, "manager", "file_transfer_audit_state_check", proto.TransferDone, proto.TransferFailed)
-	assertCheck(t, "manager", "net_tunnel_audit_state_check", nodeproto.NetStates...)
-	assertCheck(t, "manager", "net_tunnel_audit_via_check", append([]string{""}, nodeproto.NetVias...)...)
+	var netStates, netVias []string
+	for _, s := range nodeproto.NetStates {
+		netStates = append(netStates, string(s))
+	}
+	for _, v := range nodeproto.NetVias {
+		netVias = append(netVias, string(v))
+	}
+	assertCheck(t, "manager", "net_tunnel_audit_state_check", netStates...)
+	assertCheck(t, "manager", "net_tunnel_audit_via_check", append([]string{""}, netVias...)...)
 	assertCheck(t, "manager", "held_operations_kind_check", HeldKindMessage, HeldKindStart)
 	assertCheck(t, "manager", "todos_kind_check", "", KindConcern)
 	assertCheck(t, "manager", "project_review_deliveries_outcome_check", "", "self_source",
