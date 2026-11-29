@@ -1642,7 +1642,10 @@ Where a message goes in Persona's conversations (iOS `RouteChip` and `TaskMentio
 `TaskRouteChip`; #4339 C15): while the next message goes straight to a task, one accent-tinted chip sits right above the
 composer, under the action or tray bar: the send mark, "Message “task”", and a × of its own read "Hand to Persona" that
 gives the message back to Persona. The route never shows only inside a tray. It is behaviour, so every style shows it,
-each with its own chip (Android `JChip(accent, onRemove)`). @ lists the conversation's open tasks (not done or failed,
+each with its own chip (Android `JChip(accent, onRemove)`). The × keeps a finger-sized target: 44 pt or more on iOS and
+48 dp on Android. An attachment while the chip is active never falls through to Persona (#18013): the route endpoint is
+text-only, so an in-app dialog offers **Send to Persona** or **Open task chat** and sends nothing until one is picked.
+@ lists the conversation's open tasks (not done or failed,
 newest first) with their state's dot and where they run, and a pick takes the @word out and sets the same route a task's
 Message sets. iOS draws them as a panel of their own above the action bar ("Message a Task", or "No tasks in this chat
 yet"); Android puts them first in the composer's one @ list under "Message a task", the files and sessions after them
@@ -2268,6 +2271,11 @@ the turn works shows its state and local photo previews in its queue row as soon
 update confirms that row in place. The full wire and reconnect rules
 are in `docs/protocol/protocol.md` ("Message feedback (#5258)"). Apply the same definition in Assistant and Agent chats.
 
+Web quietly checks uncertain sends after the connection recovers or the tab comes back into view (#18011).
+The existing message status stays visible while the browser reads the original receipt and refreshes the open
+transcript. A definite refusal restores Retry. An inconclusive read makes Check available for another lookup.
+Automatic reconciliation reads status only and never resends a message.
+
 | Message state | en | zh-Hans | ja |
 | --- | --- | --- | --- |
 | Local input pending | Sending | 发送中 | 送信中 |
@@ -2336,7 +2344,7 @@ The web Agent close action uses `capabilities.close`, with terminal-only closing
 
 An Agent has one close action in the web's menus, **Close…** (#7125), where **Close agent…** and **Archive and close…** used to sit side by side. It is rung 2: not busy, it archives and closes, the button says **Archive and close**, and the toast offers Undo. A busy Agent's Close… is not greyed out: the confirmation starts with one line in `--red` naming what closing interrupts (an answer it waits for, its work, a loop, a server), and the destructive button reads **Close anyway**. **Archive** stays separate and waits while the Agent is busy, saying why, because it only hides the Agent. A pane with an Agent closes through the same confirmation, so no second path closes a working Agent without the warning; Close pane sits with the pane's own actions (New pane, Git), not in a danger group of its own.
 
-Clearing the main chat's context (**Clear context** in its ⋯ menu and `/clear`, #5095; the web, Android, and iOS — on iOS the avatar menu, the sidebar main-chat long press, and `/clear`, #5100) is on the reversible rung without an Undo toast, a user-requested alignment with Cindy's `/clear`: it runs at once from the menu or the command, and its only feedback is the chat emptying in place (the same top bar, an empty middle, the composer still at the bottom; no jump to the centered new-chat page). Nothing is deleted: the old chat is archived as "Old main chat · until <date>" and comes back when it is sent to. Failure is a toast with the reason, and the `/clear` goes back into the box. **New main chat…** keeps its sheet, since it has a choice to make (carry a summary).
+Clearing the main chat's context (**Clear context** in its ⋯ menu and `/clear`, #5095; the web, Android, and iOS — on iOS the avatar menu, the sidebar main-chat long press, and `/clear`, #5100) keeps the archive-and-new behavior: the same top bar, an empty middle, and the composer at the bottom; nothing is deleted, and the old chat is archived as "Old main chat · until <date>". When a reply is running, cards are waiting, or attachments are staged, it first asks in the app's own dialog (#18013). The `+` menus do not offer it; the `/` list and top-bar menu do. Success shows an eight-second toast whose action opens the just-archived conversation. Failure is a toast with the reason, and the `/clear` goes back into the box. **New main chat…** keeps its sheet, since it has a choice to make (carry a summary).
 
 Deleting a Persona chat (#6172, web first) serves everyday people and reuses Menu, Dialog and Button without new tokens. **Delete…** appears in sidebar and History menus. The destructive one-object dialog has **Delete chat** and Cancel, with copy stating that Persona history is removed, task and Agent references and previously saved knowledge remain, and the computer transcript is retained. No physical-file checkbox is offered. It appears for ordinary and archived former main chats when the hub supports it. The main chat uses the existing Clear context action before its archived predecessor can be deleted. Cancel and repeat submission are disabled while the request is pending. Busy or waiting work is refused inline without removing the row; success removes it, while an already open reference shows **Conversation deleted** without a composer.
 
@@ -2575,6 +2583,11 @@ first. Selecting a question opens and highlights its context. Jump to bottom res
 implementation and checks are in [User-input rail](../web/web.md#user-input-rail-15813).
 
 ### 4.8 Pending requests
+
+Manager-created Agent question cards keep their identity and the current form when answer delivery fails. A
+selected or typed answer is resolved only after delivery and its outcome are confirmed; a held or uncertain send
+returns the existing delivery error and informs the supervising conversation. It must not silently replace the card
+or automatically resend an uncertain answer. This reuses the pending-card and send-error patterns (#18151).
 
 Task decisions on the web reuse the task-routing chip for **Answer in chat** (#5929). It identifies the task and
 states visibly that the next message is saved as the answer; its existing cancel action switches back to ordinary
@@ -3468,6 +3481,11 @@ Work uses settings groups for explicit connections and the existing repository g
 Disconnect asks for confirmation because the association and its overrides are removed together. Settings reuses
 the policy fields at channel scope and lists destinations as links. A rejected save leaves the draft in place.
 See [External sources in the web app](../web/web.md#external-sources-15518).
+
+Web Inbox shows a compact caution row at the top of its list when an active source needs attention (#18011).
+The row uses the caution fill, a status message and the shared Reconnect and close controls. Reconnect opens the
+source's owning settings in one step and lets the person choose the repair. Dismissal lasts for the current visit
+and for the current outages. A recovered source clears its warning, and a later outage can surface again.
 
 ## Extension entry lists
 

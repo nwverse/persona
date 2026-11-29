@@ -282,6 +282,7 @@ export interface SecretSpec {
  * A closed vocabulary: a permission the hub does not know fails the install.
  */
 export interface Permissions {
+  browser?: BrowserPermission;
   network?: string[];
   /** The old way: the hub's full token. With hub scopes, the scopes win. */
   hub_api?: boolean;
@@ -320,6 +321,15 @@ export interface Permissions {
    * contributes.auth_relay.
    */
   auth_relay?: boolean;
+}
+
+/**
+ * Sites the extension may open with browser.run. Exact HTTPS origins only: no user information, path, query, fragment
+ * or host wildcard. Hubs normalize the scheme and host to lowercase, drop a trailing slash and the default port 443.
+ * This does not grant network access to the extension's own program.
+ */
+export interface BrowserPermission {
+  sites: string[];
 }
 
 /**
@@ -1104,8 +1114,8 @@ export interface RPCError {
   data?: unknown;
 }
 
-export type ErrorCode = "not_initialized" | "unknown_method" | "wrong_protocol" | "no_capability" | "no_contribution" | "permission_denied" | "timeout" | "unsupported" | (string & {});
-export const ERROR_CODES = ["not_initialized", "unknown_method", "wrong_protocol", "no_capability", "no_contribution", "permission_denied", "timeout", "unsupported"] as const;
+export type ErrorCode = "not_initialized" | "unknown_method" | "wrong_protocol" | "no_capability" | "no_contribution" | "permission_denied" | "browser_site_denied" | "browser_site_guard_unavailable" | "timeout" | "unsupported" | (string & {});
+export const ERROR_CODES = ["not_initialized", "unknown_method", "wrong_protocol", "no_capability", "no_contribution", "permission_denied", "browser_site_denied", "browser_site_guard_unavailable", "timeout", "unsupported"] as const;
 
 /**
  * Methods of the base; every other method is <namespace>.<method>, the namespace an extension point's.

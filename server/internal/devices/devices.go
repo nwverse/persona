@@ -1103,7 +1103,7 @@ func (d *Devices) CallNode(ctx context.Context, id, method string, params json.R
 	}
 	if carriesOwnerInput(method) {
 		var err error
-		params, err = rewriteOwnerInput(params, false)
+		params, err = rewriteOwnerInput(params, method == "session.send" && devicewire.IsOwnerAnswer(ctx))
 		if err != nil {
 			return nil, err
 		}
