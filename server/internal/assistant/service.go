@@ -1115,6 +1115,15 @@ func (s *Service) event(ctx context.Context, ev map[string]any) {
 	s.broadcastEvent(ctx, ev)
 }
 
+// conversationEvent sends the apps ev, an event with conversation's content, unless that conversation was deleted
+// (the typed form of event's check, #15397 P7).
+func (s *Service) conversationEvent(ctx context.Context, conversation string, ev any) {
+	if s.conversationIDAvailable(ctx, conversation) != nil {
+		return // a deleted conversation's content goes to nobody
+	}
+	s.broadcastEvent(ctx, ev)
+}
+
 func (s *Service) broadcastEvent(ctx context.Context, ev any) {
 	raw, err := json.Marshal(ev)
 	if err != nil {

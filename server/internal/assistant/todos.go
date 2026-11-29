@@ -539,7 +539,7 @@ func (s *Service) todosPushSoon() {
 		s.todosCountSoon() // and the counts view's to-dos follow, read by the manager if no app does (counts_view.go)
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		s.event(ctx, map[string]any{"type": "todos"})
+		s.broadcastEvent(ctx, assistantwire.ChangedEvent{Type: assistantwire.TodosChanged})
 		p.mu.Lock()
 		p.sending--
 		p.mu.Unlock()
