@@ -143,7 +143,7 @@ func (s *Service) refreshTodoBlockers(ctx context.Context, now time.Time) error 
 		return errors.Join(reconcileErr, err)
 	}
 	if !s.settings(ctx).todosV2On() {
-		rows = s.approvedExternalPRWaits(ctx, rows)
+		rows = s.blockerRowsAfterLabsRollback(ctx, rows)
 	}
 	targets := make(map[string]string)
 	for _, row := range rows {
@@ -181,19 +181,25 @@ func (s *Service) refreshTodoBlockers(ctx context.Context, now time.Time) error 
 	return reconcileErr
 }
 
-// approvedExternalPRWaits keeps work already approved under Labs recoverable when Labs is disabled.
-func (s *Service) approvedExternalPRWaits(ctx context.Context, rows []db.TodoBlockerRow) []db.TodoBlockerRow {
-	if !slices.ContainsFunc(rows, func(row db.TodoBlockerRow) bool { return row.Kind == todoBlockerKindExternalPR }) {
-		return nil
-	}
-	approved, err := s.queuedTodoTasks(ctx)
-	if err != nil {
-		s.logf("todo blockers: read approved PR waits: %v", err)
-		return nil
+// blockerRowsAfterLabsRollback keeps persisted explicit waits live while the legacy UI is shown.
+func (s *Service) blockerRowsAfterLabsRollback(ctx context.Context, rows []db.TodoBlockerRow) []db.TodoBlockerRow {
+	var approved map[string]*PlanTask
+	if slices.ContainsFunc(rows, func(row db.TodoBlockerRow) bool {
+		return row.Kind == todoBlockerKindExternalPR && !explicitPRWait(row, PlanTask{})
+	}) {
+		var err error
+		approved, err = s.queuedTodoTasks(ctx)
+		if err != nil {
+			s.logf("todo blockers: read approved PR waits: %v", err)
+		}
 	}
 	var waiting []db.TodoBlockerRow
 	for _, row := range rows {
-		if row.Kind != todoBlockerKindExternalPR || approved[row.TodoID] == nil {
+		var task PlanTask
+		if saved := approved[row.TodoID]; saved != nil {
+			task = *saved
+		}
+		if !explicitPRWait(row, task) && !isTodoAfterMirror(row) {
 			continue
 		}
 		if todo, ok := s.todoNow(row.TodoID); ok && todo.DoneAt == nil && !todo.Cancelled() {

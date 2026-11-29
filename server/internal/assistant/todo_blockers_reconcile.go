@@ -524,8 +524,11 @@ func (s *Service) reconcileBlockerRows(ctx context.Context, st todoBlockerStore,
 		return todoBlockerReconcileSummary{}, nil, err
 	}
 	v2 := s.settings(ctx).todosV2On()
-	if !v2 {
-		rows = s.approvedExternalPRWaits(ctx, rows)
+	if !v2 && len(rows) > 0 {
+		if err := s.ensureTodosLoaded(ctx); err != nil {
+			return todoBlockerReconcileSummary{}, nil, err
+		}
+		rows = s.blockerRowsAfterLabsRollback(ctx, rows)
 	}
 	if len(rows) == 0 {
 		return todoBlockerReconcileSummary{}, nil, nil
