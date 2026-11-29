@@ -9,12 +9,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"os"
 	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
@@ -458,7 +460,7 @@ func (n *Node) agyConversation(id, pane string) string {
 		}
 		n.mu.Unlock()
 
-		dir := n.agyDataRoot()
+		dir := n.agyRootFor(raw)
 		var next agyPaneBinding
 		var result string
 		var keepBound bool
@@ -558,9 +560,18 @@ func agyStepsHistory(conversation string) agyHistory {
 	return agyHistory{token: "agy-pane:" + conversation + ":steps:context-resources-v2:lazy-media:checkpoints:wakes:file-links:full-text:tool-headers"}
 }
 
+func (n *Node) agyReadLock(conversation string) *sync.Mutex {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(conversation))
+	return &n.agyReadLocks[h.Sum32()%uint32(len(n.agyReadLocks))]
+}
+
 // agyRead projects the compact export when present, filling in verified text
 // from the full export. A full-only export has its own cursor and revision cache.
 func (n *Node) agyRead(root *os.Root, key, conversation string, previous *agyPaneFiles) (agyHistory, *agyPaneFiles, error) {
+	mu := n.agyReadLock(conversation)
+	mu.Lock()
+	defer mu.Unlock()
 	empty := agyStepsHistory(conversation)
 	source := agyTranscriptPath
 	info, err := root.Stat(source)
@@ -788,15 +799,26 @@ func (h agyHistory) pageWith(p agyPageParams, id string, tv *toolViewTracker) an
 	if p.ThroughSeq > 0 {
 		from, to := agyIndex(items, p.FromSeq), agyAfter(items, p.ThroughSeq)
 		items = items[min(from, to):to]
+		more := false
 		if len(items) > 1000 {
 			end := agyAfter(items, items[999].Seq)
-			light := agyLightItems(items[:end])
-			tv.attachWithUses(id, light, false, uses)
-			return map[string]any{"items": light, "more": end < len(items)}
+			more = end < len(items)
+			items = items[:end]
 		}
 		light := agyLightItems(items)
 		tv.attachWithUses(id, light, false, uses)
-		return map[string]any{"items": light, "more": false}
+		spanFrom := max(0, p.FromSeq-1)
+		spanTo := min(h.seq, p.ThroughSeq)
+		if more && len(items) > 0 {
+			spanTo = items[len(items)-1].Seq
+		} else if len(items) > 0 {
+			spanTo = max(spanTo, items[len(items)-1].Seq)
+		}
+		if spanTo < spanFrom {
+			spanFrom = spanTo
+		}
+		span := transcript.Span{History: h.token, From: spanFrom, To: spanTo}
+		return withSpan(map[string]any{"items": light, "more": more}, span, true)
 	}
 	if p.AfterSeq != nil {
 		page, span, more := h.after(*p.AfterSeq)
@@ -851,13 +873,10 @@ func (n *Node) agyEchoBase(id, pane string) echoAfter {
 	if conversation == "" {
 		return echoAfter{in: echoInTranscript}
 	}
-	mu := n.pushLock(id)
-	mu.Lock()
-	defer mu.Unlock()
 	if n.agyConversation(id, pane) != conversation {
 		return echoAfter{in: echoInTranscript}
 	}
-	dir := n.agyDataRoot()
+	dir := n.agyRootFor(conversation)
 	root, err := agyBrain(dir, conversation)
 	if err != nil {
 		return echoAfter{in: echoInTranscript}
@@ -907,14 +926,11 @@ func (n *Node) agyPaneCall(ctx context.Context, method, id, pane string, raw jso
 		return okResult(nil), nil, true
 	}
 
-	mu := n.pushLock(id)
-	mu.Lock()
-	defer mu.Unlock()
 	h := agyNotice(id)
 	conversation := n.agyConversation(id, pane)
 	if conversation != "" {
 		h = agyStepsHistory(conversation)
-		dir := n.agyDataRoot()
+		dir := n.agyRootFor(conversation)
 		root, err := agyBrain(dir, conversation)
 		if err == nil {
 			defer root.Close()
@@ -1006,9 +1022,9 @@ func (n *Node) agyPaneSessionInfo(id, pane string) map[string]any {
 			if runtimeRow.Effort != "" {
 				info["effort"] = runtimeRow.Effort
 			}
-			if runtimeRow.ContextTokens > 0 || runtimeRow.OutputTokens > 0 {
+			if runtimeRow.ContextTokens > 0 || runtimeRow.OutputTokensValue() > 0 {
 				info["context_tokens"] = int(runtimeRow.ContextTokens)
-				info["output_tokens"] = runtimeRow.OutputTokens
+				info["output_tokens"] = int(runtimeRow.OutputTokensValue())
 				delete(info, "usage_unknown")
 			}
 			n.resolveAgyContext(&runtimeRow, conversation)
@@ -1084,7 +1100,7 @@ func (n *Node) pollAgyPane(w *watch) {
 	var info *agyPaneFiles
 	if conversation != "" {
 		h = agyStepsHistory(conversation)
-		dir := n.agyDataRoot()
+		dir := n.agyRootFor(conversation)
 		root, err := agyBrain(dir, conversation)
 		if err == nil {
 			defer root.Close()
@@ -1110,8 +1126,34 @@ func (n *Node) pollAgyPane(w *watch) {
 		since = h.seq
 	}
 	if reset {
-		since = 0
 		a.stepHashes = nil
+		if n.agyConversation(w.id, a.pane) != conversation {
+			return
+		}
+		if a.conversation == "" && conversation != "" && agyCanInlineInitialBind(h.items) {
+			// First bind from the placeholder notice to a tiny brand-new conversation:
+			// push its initial items once so echo-tagged first prompts land immediately.
+			if n.peer != nil {
+				items := agyLightItems(h.items)
+				span := transcript.Span{History: h.token, From: 0, To: h.seq}
+				n.toolViews.attachWithUses(w.id, items, true, h.toolUses())
+				err := n.peer.NotifyContext(w.ctx, "session.items", withSpan(map[string]any{"session_id": w.id, "items": nonNil(items)}, span, true))
+				if err != nil {
+					return
+				}
+			}
+		} else if n.peer != nil {
+			// Never replay the entire unfolded history from seq 0 over the watch stream:
+			// emit a single lightweight history-reset span at the new tip so subscribed
+			// clients reload only the folded latest window on demand.
+			span := transcript.Span{History: h.token, From: h.seq, To: h.seq}
+			err := n.peer.NotifyContext(w.ctx, "session.items", withSpan(map[string]any{"session_id": w.id, "items": []proto.Item{}}, span, true))
+			if err != nil {
+				return
+			}
+		}
+		a.since, since = h.seq, h.seq
+		a.history = h.token
 	} else if !initial && len(a.stepHashes) > 0 && len(h.stepHashes) > 0 {
 		// Push in-place updates for steps at or before `since` (such as a RUNNING step
 		// finishing with new content) without bumping the history token or resetting the watcher.
@@ -1143,7 +1185,7 @@ func (n *Node) pollAgyPane(w *watch) {
 			}
 		}
 	}
-	for reset || since < h.seq {
+	for since < h.seq {
 		items, span, more := h.after(since)
 		if n.agyConversation(w.id, a.pane) != conversation {
 			return
@@ -1155,7 +1197,7 @@ func (n *Node) pollAgyPane(w *watch) {
 				return
 			}
 		}
-		a.since, since, reset = span.To, span.To, false
+		a.since, since = span.To, span.To
 		a.history = h.token
 		if !more {
 			break
@@ -1173,4 +1215,23 @@ func (n *Node) pollAgyPane(w *watch) {
 		a.stepHashes = nil
 	}
 	a.history, a.file, a.conversation = h.token, info, conversation
+}
+
+const (
+	agyInlineBindMaxItems = 8
+	agyInlineBindMaxBytes = 32 << 10
+)
+
+func agyCanInlineInitialBind(items []proto.Item) bool {
+	if len(items) == 0 || len(items) > agyInlineBindMaxItems {
+		return false
+	}
+	total := 0
+	for _, it := range items {
+		total += itemSize(transcript.LightItem(it))
+		if total > agyInlineBindMaxBytes {
+			return false
+		}
+	}
+	return true
 }

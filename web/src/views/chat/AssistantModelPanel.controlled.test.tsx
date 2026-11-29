@@ -478,7 +478,13 @@ describe("AssistantModelPanel with controlled props", () => {
     expect(onSubmitSwitch).toHaveBeenCalledTimes(1);
     expect(onSubmitSwitch).toHaveBeenLastCalledWith(session, request);
     expect(document.querySelector('[role="alert"]')?.textContent).toContain("network drop");
-    expect(dialogButton(t("common.close"))).toBeDefined();
+    // The footer's first button reads the translated Close, never the raw key a missing catalog entry falls back to.
+    const footerFirst = [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')]
+      .find((b) => b.textContent?.trim() !== t("chat-modelpanel.switch_confirm") && b.textContent?.trim())!;
+    expect(footerFirst.textContent?.trim()).not.toBe("common.close");
+    expect(t("common.close")).not.toBe("common.close");
+    expect(["Close", "关闭", "閉じる"]).toContain(footerFirst.textContent?.trim());
+    expect(dialogButton(t("common.close"))).toBe(footerFirst);
 
     // Second confirm reuses exact request without calling onPrepareSwitch again; delivered:"none" restores Cancel
     await act(async () => {
@@ -543,11 +549,20 @@ describe("AssistantModelPanel default fallback compatibility", () => {
     });
     mocks.getSession.mockReturnValue(session);
     mocks.assistantSetup.mockReturnValue({ provider: "relay", model: "sonnet", effort: "high", source: "pick" });
-    mocks.api.mockRejectedValueOnce(new Error("hub rejected"));
+    // the panel also reads the four dimensions' catalog (an older hub's answer: no catalog); only the pick is refused
+    let refused = false;
+    mocks.api.mockImplementation(async (path: string) => {
+      if (path === "/assistant/conversations/example-conv/model" && !refused) {
+        refused = true;
+        throw new Error("hub rejected");
+      }
+      return { ok: true };
+    });
     mocks.forgetModel.mockResolvedValueOnce("cannot forget");
 
     await mount({ chat: makeChat({ session }) });
     await flush();
+    expect(mocks.api).toHaveBeenCalledWith("/execution/catalog", { query: { machine: "example-machine" } });
 
     expect(mocks.useStore).toHaveBeenCalled();
     expect(mocks.useChosenManager).toHaveBeenCalled();

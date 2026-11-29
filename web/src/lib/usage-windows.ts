@@ -42,6 +42,8 @@ export interface UsageAccount {
   stale_at?: string;
   /** Where the numbers came from (#2595): an agent's files on one of the computers, and/or account-pool gateways by name. */
   local?: boolean;
+  /** Present only for values read from a saved Codex session. Older hubs omit the field. */
+  reading_source?: "rollout";
   sources?: string[];
   /** The computers (by name) that read it (#1907); an older hub only says `local`. */
   machines?: string[];
@@ -258,6 +260,15 @@ export function canonicalUsageProvider(provider: string): string {
   return id === "agy" ? "antigravity" : id;
 }
 
+export function isHistoricalCodexReading(a: UsageAccount): boolean {
+  return a.reading_source === "rollout" && a.stale === true && canonicalUsageProvider(a.provider) === "codex";
+}
+
+/** The hub's public Codex row ID survives quota resets. Saved session readings can describe an unidentified source. */
+export function canAliasUsageAccount(a: UsageAccount): boolean {
+  return Boolean(a.id) && canonicalUsageProvider(a.provider) === "codex" && a.reading_source !== "rollout";
+}
+
 /** The sidebar takes the two accounts with lowest headroom `h = r - R`, with stale accounts last. Rank whole
  *  percentages as displayed so sub-percent jitter keeps the same order. Balance accounts have their own rows. */
 export function topAccounts(accounts: UsageAccount[], n = 2): UsageAccount[] {
@@ -435,9 +446,11 @@ export type SidebarUsageItem =
  *  when pinned IDs match at least one live pinnable account or window, show those matched items in pinned order;
  *  otherwise fall back to the default automatic ranking (`topAccounts(live)` followed by live balance accounts). */
 export function selectSidebarUsageItems(
-  live: UsageAccount[],
+  readings: UsageAccount[],
   pinnedIds: readonly string[],
+  attentionOnly = false,
 ): { items: SidebarUsageItem[]; custom: boolean } {
+  const live = readings.filter((a) => !isHistoricalCodexReading(a));
   if (pinnedIds.length > 0) {
     const byId = new Map(live.map((a) => [a.id, a]));
     const items: SidebarUsageItem[] = [];
@@ -457,13 +470,57 @@ export function selectSidebarUsageItems(
     }
     if (items.length > 0) return { items, custom: true };
   }
+  const automatic = attentionOnly ? live.filter(sidebarUsageAccountNeedsAttention) : live;
   return {
     items: [
-      ...topAccounts(live).map((account): SidebarUsageItem => ({ kind: "account", key: account.id, account })),
-      ...live.filter(isBalanceAccount).map((account): SidebarUsageItem => ({ kind: "balance", key: account.id, account })),
+      ...topAccounts(automatic).map((account): SidebarUsageItem => ({ kind: "account", key: account.id, account })),
+      ...automatic.filter(isBalanceAccount).map((account): SidebarUsageItem => ({ kind: "balance", key: account.id, account })),
     ],
     custom: false,
   };
+}
+
+/** Whether this account's own row earns the sidebar: degraded source, text notice, a balance that needs attention, or
+ *  usage outside the calm headroom band. Historical-only readings are premises of the card, not rows. */
+export function sidebarUsageAccountNeedsAttention(a: UsageAccount): boolean {
+  if (a.notice?.trim() || a.headline?.trim() || a.problem) return true;
+  if (isBalanceAccount(a)) {
+    const amount = a.balance ? Number(a.balance.amount) : NaN;
+    return !Number.isFinite(amount) || amount <= 0;
+  }
+  if (!a.windows.length) return false;
+  const tightest = tightestRemaining(a);
+  return remainingTone(tightest.remaining, tightest.reserve) !== "green";
+}
+
+/** Whether the sidebar card earns its room: an account or pinned window has left the green headroom band, or a prepaid
+ *  balance is empty or unreadable. The bands are the existing remaining-quota semantics (`REMAINING_OK_HEADROOM`,
+ *  `REMAINING_WARN_HEADROOM`) relative to each window's protection reserve, not a second threshold. */
+export function sidebarUsageNeedsAttention(
+  accounts: UsageAccount[],
+  pinnedIds: readonly string[] = [],
+  now = Date.now(),
+): boolean {
+  const live = liveAccounts(accounts, now);
+  const { items, custom } = selectSidebarUsageItems(live, pinnedIds, true);
+  if (custom && items.length > 0) return true;
+  if (items.some((item) => {
+    const a = item.account;
+    if (item.kind === "balance") {
+      const amount = a.balance ? Number(a.balance.amount) : NaN;
+      return !Number.isFinite(amount) || amount <= 0;
+    }
+    if (a.notice?.trim() || a.headline?.trim() || a.problem) return true;
+    if (item.kind === "window") {
+      return remainingTone(remainingPercent(item.window.used_percent), protectReserve(item.window.protect_percent) ?? 0) !== "green";
+    }
+    const tightest = tightestRemaining(a);
+    return remainingTone(tightest.remaining, tightest.reserve) !== "green";
+  })) return true;
+  // Notice/headline extensions and a historical-only Codex reading have no ranked item, but UsageBars draws them directly.
+  return live.some((a) => Boolean(a.notice?.trim() || a.headline?.trim() || a.problem)) ||
+    (!live.some((a) => !isHistoricalCodexReading(a) && Boolean(a.windows.length || isBalanceAccount(a))) &&
+      live.some(isHistoricalCodexReading));
 }
 
 /** Choose which live accounts appear in the collapsed sidebar strip (account-level projection of `selectSidebarUsageItems`). */
@@ -487,6 +544,7 @@ export interface UnconnectedProvider {
   id: string;
   title: string;
   agent: string;
+  base_url?: string;
 }
 
 const emptyAccounts: UsageAccount[] = [];

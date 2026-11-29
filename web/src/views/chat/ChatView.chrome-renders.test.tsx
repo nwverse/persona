@@ -2,6 +2,7 @@
 // Each item pushed to the open conversation renders ChatView again (its transcript changed). The header and the composer
 // around it did not change, so they stay put: counted through a leaf each one draws (the header's "Session info" dialog,
 // the composer's context chips, the composer's permission picker).
+import { openAgentMore } from "../../test/agent-menu";
 import { act, type ComponentProps } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
@@ -56,7 +57,8 @@ vi.mock("./chat-actions", async (load) => {
 vi.mock("../../lib/panel", async (load) => ({ ...(await load<typeof import("../../lib/panel")>()), usePanel: () => null }));
 vi.mock("../assistant/Persona", () => ({ usePersona: () => ({ name: "Persona" }) }));
 
-import { applyCompleteSessions, applyMachine, getState, refreshTodos, reset, type ItemsEvent } from "../../lib/store";
+import { applyCompleteSessions, applyMachine, getSession, getState, refreshTodos, reset, type ItemsEvent } from "../../lib/store";
+import { runtimeAgents, SESSIONS_LOOKUP_FEATURE } from "../../lib/runtime-list";
 import { whenComposer } from "../../lib/links";
 import { closePanel, getPanel, openPanel } from "../../lib/panel";
 import { currentPlatform } from "../../lib/shortcuts";
@@ -92,7 +94,7 @@ const waitForUpdateNotice = (label: string) => vi.waitFor(async () => {
 let host: HTMLDivElement;
 let root: Root;
 let opened = "";
-let fetcher: ReturnType<typeof vi.fn>;
+let fetcher: ReturnType<typeof vi.fn<(url: string, init?: RequestInit) => Promise<Response>>>;
 // An agent's header loads its compare menu lazily (ChatView: import("../../lib/compare-runs")) and finished replies
 // load their bar lazily (MessageActions: import("./ReplyBar")), each drawing again when it arrives. Loaded here first,
 // neither arrives mid-test under a full parallel run and counts as a render caused by pushes or turn transitions.
@@ -156,7 +158,7 @@ it("shows and answers the linked task's current decision above the Agent compose
   let todos: Todo[] = [{ ...task, id: "task2", ask: { ...task.ask!, question: "A different task's decision" } }];
   const fallback = fetcher.getMockImplementation() as typeof fetch;
   fetcher.mockImplementation(async (url: string, init?: RequestInit) => {
-    const path = String(url);
+    const path = new URL(String(url), location.origin).pathname; // the list read carries closed_limit (#16680)
     if (path.endsWith("/todos/task1/accept") && init?.method === "POST") {
       todos = [{ ...task, ask: undefined }];
       return Response.json({});
@@ -197,7 +199,7 @@ it("a completed task remains a labelled, clickable owner, not a prompt to link i
     }));
     act(() => host.querySelector<HTMLButtonElement>(`button[aria-label="${t("chat-chatview.more_actions")}"]`)!.click());
     await settle();
-    const menu = document.querySelector('[role="menu"]')!;
+    const menu = openAgentMore();
     const label = t("chat-chatview.todo_completed_label", { title: "Completed example task" });
     expect(menu.textContent).toContain(label);
     expect(menu.textContent).not.toContain(t("chat-chatview.link_todo"));
@@ -570,6 +572,37 @@ it("/workflows opens the Background tasks panel at the latest run instead of goi
   act(() => openPanel(null));
 });
 
+it.each(["list", "lookup"])("does not interrupt from an open Agent header after the %s revokes permission", async (source) => {
+  const shown = row({ capabilities: { read: true, send: true, interrupt: true }, updated_at: "2026-01-01T00:00:00.123000000Z" });
+  const revoked = { ...shown, capabilities: { ...shown.capabilities, interrupt: false }, updated_at: "2026-01-01T00:00:00.123000001Z" };
+  let exact = shown;
+  const page = (session: Session) => Response.json({ sessions: [session], revision: "2", has_more: false, total: 1, remove: [] });
+  const fallback = fetcher.getMockImplementation()!;
+  fetcher.mockImplementation((url: string, init?: RequestInit) => {
+    if (url.includes("/sessions?") && url.includes("session_id=s1")) return Promise.resolve(page(exact));
+    if (url.includes("/sessions?agents_only=1")) return Promise.resolve(page({ ...revoked, waiting: false }));
+    return fallback(url, init);
+  });
+  if (source === "lookup") applyCompleteSessions([shown], [], { features: [SESSIONS_LOOKUP_FEATURE] });
+  await open(<ChatView mid="mac" sid="s1" inPage />, shown);
+  act(() => host.querySelector<HTMLButtonElement>(`button[aria-label="${t("chat-chatview.more_actions")}"]`)!.click());
+  const stop = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find((r) => r.textContent?.includes(t("chat-chatview.interrupt")))!;
+  expect(stop).toBeDefined();
+  if (source === "list") {
+    await act(async () => { await runtimeAgents.load(); });
+    expect(runtimeAgents.getSnapshot().rows[0].capabilities?.interrupt).toBe(false);
+  } else {
+    exact = revoked;
+  }
+  expect(getSession("mac", "s1")?.capabilities?.interrupt).toBe(true);
+  const reads = () => fetcher.mock.calls.filter(([url]) => String(url).includes("session_id=s1")).length;
+  const before = reads();
+  await act(async () => stop.click());
+  await settle();
+  expect(posted("/sessions/mac/s1/interrupt")).toHaveLength(0);
+  if (source === "lookup") expect(reads()).toBe(before + 1);
+});
+
 it("after the pushes, sending and stopping still go out", async () => {
   await open(<ChatView mid="mac" sid="s1" inPage />);
   for (let seq = 1; seq <= 3; seq++) await push(seq);
@@ -741,4 +774,57 @@ it("a stop the hub lost track of is not reported as done, and can be pressed aga
   });
   expect(posted("/sessions/mac/s1/interrupt")).toHaveLength(1);
   expect(host.querySelector(`button[aria-label="${t("chat-composer.interrupt")}"]`)).toBeTruthy();
+});
+
+it("does not interrupt a working turn or close TitleEditor when Escape cancels an IME composition", async () => {
+  await open(<ChatView mid="mac" sid="s1" inPage />);
+  // Open TitleEditor via double-click on the chat title.
+  act(() => {
+    host.querySelector<HTMLElement>("h1[data-chat-title]")!.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+  });
+  const titleInput = host.querySelector<HTMLInputElement>("input[data-chat-title-input]");
+  expect(titleInput).toBeTruthy();
+
+  // 1. IME Escape (isComposing: true) inside TitleEditor bubbles to window: must neither close TitleEditor nor interrupt.
+  await act(async () => {
+    titleInput!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", isComposing: true, bubbles: true, cancelable: true }));
+    await new Promise((r) => setTimeout(r, 0));
+  });
+  expect(host.querySelector("input[data-chat-title-input]")).toBeTruthy();
+  expect(posted("/sessions/mac/s1/interrupt")).toHaveLength(0);
+
+  // 2. Safari IME Escape (keyCode: 229) inside TitleEditor must neither close TitleEditor nor interrupt.
+  const safariTitle = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+  Object.defineProperty(safariTitle, "keyCode", { value: 229 });
+  await act(async () => {
+    titleInput!.dispatchEvent(safariTitle);
+    await new Promise((r) => setTimeout(r, 0));
+  });
+  expect(host.querySelector("input[data-chat-title-input]")).toBeTruthy();
+  expect(posted("/sessions/mac/s1/interrupt")).toHaveLength(0);
+
+  // 3. Normal Escape closes TitleEditor without interrupting.
+  await act(async () => {
+    titleInput!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    await new Promise((r) => setTimeout(r, 0));
+  });
+  expect(host.querySelector("input[data-chat-title-input]")).toBeNull();
+  expect(posted("/sessions/mac/s1/interrupt")).toHaveLength(0);
+
+  // 4. IME Escape (isComposing and Safari keyCode 229) on window while working must not interrupt.
+  const safariWindow = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+  Object.defineProperty(safariWindow, "keyCode", { value: 229 });
+  await act(async () => {
+    document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", isComposing: true, bubbles: true, cancelable: true }));
+    document.body.dispatchEvent(safariWindow);
+    await new Promise((r) => setTimeout(r, 0));
+  });
+  expect(posted("/sessions/mac/s1/interrupt")).toHaveLength(0);
+
+  // 5. Real Escape while working still interrupts.
+  await act(async () => {
+    document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    await new Promise((r) => setTimeout(r, 0));
+  });
+  expect(posted("/sessions/mac/s1/interrupt")).toHaveLength(1);
 });

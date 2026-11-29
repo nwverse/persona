@@ -20,7 +20,8 @@ import { applyFonts, fontPreference } from "../../ui/font-preference";
 import { BUILTIN_PERSONA, type PersonaInfo } from "../../lib/persona";
 import { applyLook, savedPersonaAccent, setAccentChoice, setGlassTranslucency, setPersonaAccent, setSurfaceStyle } from "../../ui/look";
 import { choosePersona, refreshPersonas } from "../assistant/Persona";
-import { FontRows, SurfaceStyleRow, ThemeColorPicker } from "./LookSettings";
+import { AgentIconStyleRows, FontRows, SurfaceStyleRow, ThemeColorPicker } from "./LookSettings";
+import { setAgentEngineBadgeShown, setAgentIconBackdrop } from "../../lib/agent-avatar-style";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 // preload() waits on <img> loads, which jsdom never fires
@@ -111,7 +112,7 @@ describe("主题色's options", () => {
     const radios = await draw();
     expect(radios).toHaveLength(7);
     expect(radios[1]!.getAttribute("aria-checked")).toBe("true");
-    expect(radios[1]!.getAttribute("aria-label")).toBe("跟随形象，这个形象没带");
+    expect(radios[1]!.getAttribute("aria-label")).toBe("跟随形象，该形象未设置");
   });
 
   it("offers and applies 跟随形象 for an uploaded avatar with colors", async () => {
@@ -216,7 +217,7 @@ describe("Window style & glass translucency controls", () => {
   beforeEach(async () => {
     localStorage.clear();
     setSurfaceStyle("default");
-    setGlassTranslucency(68);
+    setGlassTranslucency(75);
     applyLook();
     host = document.createElement("div");
     document.body.appendChild(host);
@@ -238,7 +239,8 @@ describe("Window style & glass translucency controls", () => {
 
     const slider = host.querySelector<HTMLInputElement>('input[type="range"]');
     expect(slider).not.toBeNull();
-    expect(slider!.value).toBe("68");
+    expect(slider!.value).toBe("75");
+    expect(slider!.step).toBe("5");
     await act(async () => {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(slider!, "90");
       slider!.dispatchEvent(new Event("change", { bubbles: true }));
@@ -249,5 +251,42 @@ describe("Window style & glass translucency controls", () => {
     const defaultBtn = [...host.querySelectorAll("button")].find((b) => b.textContent === t("ui-look.surface_default"))!;
     await act(async () => defaultBtn.click());
     expect(host.querySelector('input[type="range"]')).toBeNull();
+  });
+});
+
+describe("Agent icon presentation controls", () => {
+  let host: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(async () => {
+    localStorage.clear();
+    setAgentIconBackdrop("none");
+    setAgentEngineBadgeShown(true);
+    host = document.createElement("div");
+    document.body.appendChild(host);
+    root = createRoot(host);
+    await act(async () => root.render(<AgentIconStyleRows />));
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    host.remove();
+    localStorage.clear();
+  });
+
+  it("toggles circular backdrop and hosting engine badge preferences", async () => {
+    const circleBtn = [...host.querySelectorAll("button")].find((b) => b.textContent === t("ui-look.agent_icon_backdrop_circle"))!;
+    await act(async () => circleBtn.click());
+    expect(localStorage.getItem("persona.agent-icon-backdrop")).toBe("circle");
+
+    const badgeSwitch = host.querySelector<HTMLButtonElement>('[data-settings-row="agent-engine-badge"] [role="switch"]')!;
+    expect(badgeSwitch.getAttribute("aria-checked")).toBe("true");
+    await act(async () => badgeSwitch.click());
+    expect(badgeSwitch.getAttribute("aria-checked")).toBe("false");
+    expect(localStorage.getItem("persona.agent-engine-badge")).toBe("0");
+
+    const bareBtn = [...host.querySelectorAll("button")].find((b) => b.textContent === t("ui-look.agent_icon_backdrop_none"))!;
+    await act(async () => bareBtn.click());
+    expect(localStorage.getItem("persona.agent-icon-backdrop")).toBeNull();
   });
 });

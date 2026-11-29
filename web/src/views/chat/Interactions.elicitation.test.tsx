@@ -155,7 +155,7 @@ describe("MCP 表单卡片", () => {
     render(formIx(schema));
     expect(button("提交")!.disabled).toBe(true);
     expect([...host.querySelectorAll("[role=alert]")].map((e) => e.textContent)).toEqual(["请填写这一项", "请填写这一项"]);
-    expect(host.textContent).toContain("此项不会保存，离开后需重新填写");
+    expect(host.textContent).toContain("此项内容不会保存，离开页面后需重新填写。");
     expect(input("数量").inputMode).toBe("numeric");
     expect(input("偏移").inputMode).toBe(""); // may be negative: the phone keypad has no minus
     type(input("环境"), "prod");
@@ -177,11 +177,15 @@ describe("MCP 表单卡片", () => {
     expect(input("令牌").value).toBe("");
   });
 
-  it("子集之外的表单没有提交，叫你到终端处理", () => {
-    render(formIx({ type: "object", properties: { x: { type: "object" } } }));
+  it.each([true, false])("子集之外的表单没有提交，提示不假设交回按钮存在（no_hand_back=%s）", (noHandBack) => {
+    render({ ...formIx({ type: "object", properties: { x: { type: "object" } } }), no_hand_back: noHandBack });
     expect(button("提交")).toBeUndefined();
     expect(button("拒绝")).toBeTruthy();
-    expect(host.textContent).toContain("终端");
+    expect(host.textContent).toContain(t("chat-interactions.unsupported_form"));
+    expect(t("chat-interactions.unsupported_form")).not.toContain(t("chat-interactions.hand_back"));
+    expect(host.textContent).not.toMatch(/terminal|终端|ターミナル/i);
+    if (noHandBack) expect(button(t("chat-interactions.hand_back"))).toBeUndefined();
+    else expect(button(t("chat-interactions.hand_back"))).toBeTruthy();
   });
 });
 

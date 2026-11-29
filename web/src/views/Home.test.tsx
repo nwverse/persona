@@ -1,9 +1,10 @@
 // The overview ("Overview") rendered statically (#2320): a waiting card is something to do, and "Mark all as seen" is there whenever
 // an agent is unread, though its tab is filed under "Stuck, take a look" or "Working".
-import { describe, expect, it, vi } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { Interaction, Machine, Session } from "../lib/types";
 import type { Todo } from "../lib/todos";
+import { approvalRules } from "../lib/approval-impact-load";
 
 vi.hoisted(() => {
   const g = globalThis as Record<string, unknown>;
@@ -66,10 +67,14 @@ const render = (sessions: Session[], interactions: Interaction[] = [], { machine
   Object.assign(fake, { sessions, interactions, machines }, loaded === undefined ? {} : { loaded });
   return renderToStaticMarkup(<Home onNewAgent={() => {}} onToggleSidebar={() => {}} />);
 };
-const markAll = (html: string) => html.match(/<button [^>]*title="把 (\d+) 个完成未看的会话标为已看"[^>]*>/)?.[1];
+const markAll = (html: string) => html.match(/<button [^>]*title="将 (\d+) 个完成未看的会话标为已看"[^>]*>/)?.[1];
 // where a group's heading is in the page (-1: not there)
 const heading = (html: string, title: string) => html.indexOf(`>${title}</h2>`);
 const buttonLabels = (html: string) => (html.match(/<button\b[^>]*>[\s\S]*?<\/button>/g) ?? []).map((button) => button.replace(/<[^>]*>/g, ""));
+
+
+// the approval rules a permission row reads come in a chunk of their own (lib/approval-impact-load.ts, #18057)
+beforeAll(() => approvalRules.load());
 
 describe("the overview", () => {
   it("restores green unread success badges without tinting Needs you rows", () => {
@@ -84,38 +89,38 @@ describe("the overview", () => {
     const a = agent(1, 0, "needs_you");
     const html = render([a], [
       { id: "q", kind: "question", machine_id: "mac", session_id: a.session_id, summary: "先做 A 还是 B？" } as Interaction,
-      { id: "p", kind: "permission", machine_id: "mac", session_id: a.session_id, tool_name: "Bash", tool_input: { command: "swift test" } } as Interaction,
+      { id: "p", kind: "permission", machine_id: "mac", session_id: a.session_id, tool_name: "Bash", tool_input: { command: "git status" } } as Interaction,
       { id: "l", kind: "plan", machine_id: "mac", session_id: a.session_id, plan: "# 计划" } as Interaction,
     ]);
     expect(html).toContain("先做 A 还是 B？");
-    expect(html).toContain("swift test");
-    expect(html).toContain("计划写好了，等你批准");
+    expect(html).toContain("git status");
+    expect(html).toContain("计划已就绪，等待你的批准");
   });
 
   it("answers a permission or a one-choice question on its row, and sends a plan to its chat (#4090)", () => {
     const a = agent(1, 0, "needs_you");
     const buttons = (html: string) => [...html.matchAll(/<button [^>]*>(?:<[^>]+>)*([^<]+)/g)].map((m) => m[1]);
     const html = render([a], [
-      { id: "p", kind: "permission", machine_id: "mac", session_id: a.session_id, tool_name: "Bash", tool_input: { command: "swift test", description: "运行测试" } } as Interaction,
+      { id: "p", kind: "permission", machine_id: "mac", session_id: a.session_id, tool_name: "Bash", tool_input: { command: "git status", description: "运行测试" } } as Interaction,
       { id: "q", kind: "question", machine_id: "mac", session_id: a.session_id, questions: [{ question: "哪种格式？", options: [{ label: "JPEG" }, { label: "PNG" }] }] } as Interaction,
     ]);
     expect(buttons(html)).toEqual(expect.arrayContaining(["允许", "拒绝", "JPEG", "PNG"]));
     // what "Allow" allows, by tool and command, not the agent's description of it
-    expect(html).toContain("Bash：swift test");
+    expect(html).toContain("Bash：git status");
     const plan = render([a], [{ id: "l", kind: "plan", machine_id: "mac", session_id: a.session_id, plan: "# 计划" } as Interaction]);
     expect(buttons(plan)).not.toContain("允许");
-    expect(plan).toContain("计划写好了，等你批准");
+    expect(plan).toContain("计划已就绪，等待你的批准");
   });
 
   it("asks for a computer before offering to create an agent (#3729)", () => {
     const html = render([], [], { machines: [] });
-    expect(html).toContain("还没有电脑");
-    expect(html).toContain("先接入一台电脑，再开始使用 Agent。");
-    expect(html).toContain("把一台电脑接入 hub 后，就能在这里新建 Agent、查看进展。");
+    expect(html).toContain("暂无电脑");
+    expect(html).toContain("连接一台电脑即可开始使用 Agent。");
+    expect(html).toContain("将电脑连接到 hub 后，即可在这里新建 Agent 并随时跟进进展。");
     expect(buttonLabels(html)).toContain("打开机器页");
     expect(buttonLabels(html)).not.toContain("新建 Agent");
     expect(html).not.toContain("一切就绪");
-    expect(html).not.toContain("所有 Agent 都在等你");
+    expect(html).not.toContain("所有 Agent 都在等待你的指令");
   });
 
   it("waits for the initial load before showing the no-computers guidance", () => {
@@ -125,12 +130,12 @@ describe("the overview", () => {
     } finally {
       fake.loaded = true;
     }
-    expect(html).toContain("正在连上 hub");
-    expect(html).not.toContain("还没有电脑");
-    expect(html).not.toContain("先接入一台电脑");
+    expect(html).toContain("正在连接 hub");
+    expect(html).not.toContain("暂无电脑");
+    expect(html).not.toContain("连接一台电脑");
     expect(buttonLabels(html)).not.toContain("打开机器页");
     expect(html).not.toContain("一切就绪");
-    expect(html).not.toContain("所有 Agent 都在等你");
+    expect(html).not.toContain("所有 Agent 都在等待你的指令");
   });
 
   it("says it is loading, not connecting, once the hub is connected and its first answers are on their way (audit item 85)", () => {
@@ -143,10 +148,10 @@ describe("the overview", () => {
       }
     };
     const connected = at("online");
-    expect(connected).toContain("正在读取…");
-    expect(connected).not.toContain("正在连上 hub");
-    expect(at("connecting")).toContain("正在连上 hub…");
-    expect(at("offline")).toContain("正在连上 hub…");
+    expect(connected).toContain("正在加载…");
+    expect(connected).not.toContain("正在连接 hub");
+    expect(at("connecting")).toContain("正在连接 hub…");
+    expect(at("offline")).toContain("正在连接 hub…");
   });
 
   describe("when a paging hub's Agents list has not come back (audit item 30)", () => {
@@ -165,7 +170,7 @@ describe("the overview", () => {
     it("says it couldn't read them, with Retry, instead of a lone full stop", () => {
       const html = as("failed", () => render([], [ix], { machines: [studio] }));
       const line = summaryLine(html);
-      expect(line).toContain("没能读到 Agent 的状态。");
+      expect(line).toContain("无法加载 Agent 状态。");
       expect(buttonLabels(line)).toContain("重试");
       expect(line).not.toMatch(/>。<\/p>/);
       // the cards still wait below it
@@ -180,7 +185,7 @@ describe("the overview", () => {
         expect(html).not.toContain("0 个 Agent");
         // and does not say nothing needs you, or that all is set: nobody knows yet
         expect(html).not.toContain("一切就绪");
-        expect(html).not.toContain("所有 Agent 都在等你");
+        expect(html).not.toContain("所有 Agent 都在等待你的指令");
       }
       const plain = as("failed", () => render([], [], { machines: [mac] }));
       expect(plain.match(/data-machine-line="true">([^<]*)</)?.[1]).toBe("在线");
@@ -201,14 +206,14 @@ describe("the overview", () => {
 
     it("says it is loading while the list is read", () => {
       const line = summaryLine(as("loading", () => render([], [ix], { machines: [studio] })));
-      expect(line).toContain("正在读取…");
+      expect(line).toContain("正在加载…");
       expect(buttonLabels(line)).not.toContain("重试");
     });
 
     it("keeps asking for a computer first when there is none", () => {
       const html = as("failed", () => render([], [], { machines: [] }));
-      expect(html).toContain("先接入一台电脑，再开始使用 Agent。");
-      expect(html).not.toContain("没能读到 Agent 的状态");
+      expect(html).toContain("连接一台电脑即可开始使用 Agent。");
+      expect(html).not.toContain("无法加载 Agent 状态");
     });
   });
 
@@ -238,16 +243,16 @@ describe("the overview", () => {
   it("never builds an empty sentence: with only a card whose agent is not counted, it says how many requests wait (audit item 30)", () => {
     const other = { id: "q3", machine_id: "mac", session_id: "assistant-1", kind: "question" } as Interaction;
     const html = render([], [other]);
-    expect(html).toContain("有 1 件事等你处理。");
+    expect(html).toContain("有 1 项请求待你处理。");
     expect(html).not.toMatch(/>。<\/p>/);
   });
 
   it("keeps the ready state with an existing online computer and no agents", () => {
     const html = render([], [], { machines: [mac] });
     expect(html).toContain("一切就绪");
-    expect(html).toContain("所有 Agent 都在等你");
+    expect(html).toContain("所有 Agent 都在等待你的指令");
     expect(buttonLabels(html)).toContain("新建 Agent");
-    expect(html).not.toContain("还没有电脑");
+    expect(html).not.toContain("暂无电脑");
     expect(buttonLabels(html)).not.toContain("打开机器页");
   });
 
@@ -255,7 +260,7 @@ describe("the overview", () => {
     const html = render([], [], { machines: [{ ...mac, online: false }] });
     expect(html).not.toContain("一切就绪");
     expect(html).toContain('data-actionable-computer="mac"');
-    expect(html).toContain("有 1 件事等你处理");
+    expect(html).toContain("有 1 项请求待你处理");
     expect(buttonLabels(html)).toContain("新建 Agent");
   });
 
@@ -301,7 +306,7 @@ describe("the overview", () => {
     const asking = agent(1, 0, "needs_you");
     const bg = { background_working: true, background_waiting: true };
     const html = render([asking, agent(2, 0, "needs_you"), agent(3, 0, "working"), agent(5, 0, "working", bg), agent(4, 0, "unread")], [{ id: "i1", kind: "permission", machine_id: "mac", session_id: asking.session_id, tool_name: "Bash" } as Interaction]);
-    const at = [heading(html, "需要你"), heading(html, "卡住了，要你去看"), heading(html, "工作中"), heading(html, "后台等待中"), heading(html, "完成未看"), heading(html, "电脑"), cards(html)];
+    const at = [heading(html, "需要你"), heading(html, "遇到阻塞，请查看"), heading(html, "工作中"), heading(html, "后台等待中"), heading(html, "完成未看"), heading(html, "电脑"), cards(html)];
     expect(at.every((x) => x > -1)).toBe(true);
     expect(at).toEqual([...at].sort((a, b) => a - b));
     // nothing to do: the ready card and the computers still come first
@@ -321,16 +326,16 @@ describe("the overview", () => {
     const asking = agent(1, 0, "needs_you");
     const html = render([asking, agent(2, 0, "idle")], [{ id: "i1", kind: "permission", machine_id: "mac", session_id: asking.session_id, tool_name: "Bash" } as Interaction]);
     expect(heading(html, "需要你")).toBeGreaterThan(-1);
-    expect(html).not.toContain("没有需要你处理的");
+    expect(html).not.toContain("暂无需要你处理的事项");
     expect(html).not.toContain("一切就绪");
-    expect(render([agent(2, 0, "idle")])).toContain("没有需要你处理的");
+    expect(render([agent(2, 0, "idle")])).toContain("暂无需要你处理的事项");
   });
 
   it("offers 全部标为已看 beside the summary when the unread agents' tabs are working or need you", () => {
     const html = render([agent(1, 0, "working"), agent(1, 1, "unread"), agent(2, 0, "needs_you"), agent(2, 1, "unread")]);
     expect(heading(html, "完成未看")).toBe(-1);
     expect(heading(html, "工作中")).toBeGreaterThan(-1);
-    expect(html).toContain("卡住了，要你去看");
+    expect(html).toContain("遇到阻塞，请查看");
     expect(markAll(html)).toBe("2");
   });
 
@@ -348,21 +353,21 @@ describe("the overview", () => {
     const card = (id: string) => ({ id, machine_id: "mac", session_id: a.session_id, kind: "question" }) as Interaction;
     const two = render([a], [card("q1"), card("q2")]);
     expect(two).toContain("1 个 Agent 需要你");
-    expect(two).toContain("同一个 Agent 可能连着问你几件事");
+    expect(two).toContain("同一个 Agent 可能会连续向你发起多项请求");
     // one card per agent: the numbers agree, nothing to explain
-    expect(render([a], [card("q1")])).not.toContain("同一个 Agent 可能连着问你几件事");
+    expect(render([a], [card("q1")])).not.toContain("同一个 Agent 可能会连续向你发起多项请求");
     // two cards on one agent beside a stuck agent without a card: still one agent with several (#2956 review)
     const stuck = agent(3, 0, "needs_you");
-    expect(render([a, stuck], [card("q1"), card("q2")])).toContain("同一个 Agent 可能连着问你几件事");
+    expect(render([a, stuck], [card("q1"), card("q2")])).toContain("同一个 Agent 可能会连续向你发起多项请求");
     // a card per agent, its agent not counted (an assistant session): nothing to explain
     const other = { id: "q3", machine_id: "mac", session_id: "assistant-1", kind: "question" } as Interaction;
-    expect(render([a], [card("q1"), other])).not.toContain("同一个 Agent 可能连着问你几件事");
+    expect(render([a], [card("q1"), other])).not.toContain("同一个 Agent 可能会连续向你发起多项请求");
   });
 
   it("explains the agents that need you without a card (#2956)", () => {
     const html = render([agent(2, 0, "needs_you")]);
-    expect(html).toContain("卡住了，要你去看");
-    expect(html).toContain("这些 Agent 没发来要你处理的卡片，多半是出错或卡住了");
+    expect(html).toContain("遇到阻塞，请查看");
+    expect(html).toContain("这些 Agent 未发送待处理卡片，可能是遇到错误或已阻塞");
   });
 
   it("before the first snapshot shows only 加载中, not the agents and cards the socket has streamed in so far", () => {
@@ -372,7 +377,7 @@ describe("the overview", () => {
     try {
       const early = render([asking, agent(2, 0, "working"), agent(3, 0, "unread")], [ix]);
       expect(early).toContain("加载中");
-      for (const group of ["需要你", "卡住了，要你去看", "工作中", "完成未看", "电脑"]) expect(heading(early, group)).toBe(-1);
+      for (const group of ["需要你", "遇到阻塞，请查看", "工作中", "完成未看", "电脑"]) expect(heading(early, group)).toBe(-1);
       expect(early).not.toContain("全部标为已看");
     } finally {
       fake.loaded = true;
@@ -464,7 +469,7 @@ describe("an offline computer's line on the overview (#4038)", () => {
     expect(offlineLine({ id: "b", name: "b", online: false })).toBe("离线");
   });
   it("reads it in the machines page's order: waiting to be confirmed, then the hub's error_code", () => {
-    expect(offlineLine({ id: "b", name: "b", online: false, trust: "pending", error: "ssh: connect to host b port 22: Operation timed out" } as Machine)).toBe("还没连上来过");
+    expect(offlineLine({ id: "b", name: "b", online: false, trust: "pending", error: "ssh: connect to host b port 22: Operation timed out" } as Machine)).toBe("从未连接");
     expect(offlineLine({ id: "b", name: "b", online: false, error_code: "node_service_down", error: "dial tcp: i/o timeout" } as Machine)).not.toBe("连接超时");
   });
 });
@@ -472,6 +477,24 @@ describe("an offline computer's line on the overview (#4038)", () => {
 // Tasks in progress (#6450): every open task with its stage, PR and held delivery, above the working agents; none, no section.
 describe("tasks in progress", () => {
   const todo = (id: string, o: Partial<Todo> = {}): Todo => ({ id, title: `task ${id}`, created_at: "2026-11-01T00:00:00Z", updated_at: "2026-11-01T00:00:00Z", ...o });
+  const parentAgent = { machine_id: "mac", session_id: "parent-agent", linked_at: "x" };
+  const childAgent = { machine_id: "mac", session_id: "child-agent", linked_at: "x" };
+  const summary = { done: 0, total: 1, working: 1, open: 1, needs_you: 0 };
+  const workingView: Todo["view"] = { phase: "working", section: "working", reason: "agent_running", rank: 0, steps: { done: 0, total: 1 } };
+
+  function renderTask(tasks: Todo[], sessions: Session[]): string {
+    fake.todos = tasks;
+    try {
+      const html = render(sessions);
+      const start = html.indexOf(`data-task="${tasks[0]!.id}"`);
+      expect(start).toBeGreaterThan(-1);
+      const next = html.indexOf('data-task="', start + 1);
+      return html.slice(start, next < 0 ? undefined : next);
+    } finally {
+      fake.todos = [];
+    }
+  }
+
   it("lists open tasks with their stage, PR and delivery", () => {
     fake.todos = [
       todo("a", { stage: "review", pr_url: "https://example.com/o/r/pull/42", agents: [{ machine_id: "mac", session_id: "w", linked_at: "x" }] }),
@@ -490,8 +513,52 @@ describe("tasks in progress", () => {
     // the agent's computer (its row has no model or effort to name; Home.task-agents.test.tsx has the rest, #10904)
     expect(html.slice(html.indexOf('data-task="a"'), html.indexOf('data-task="b"'))).toContain('<span class="truncate">Mac</span>');
     expect(html).not.toContain("查看全部");
-    expect(html).toContain("已合未上线");
+    expect(html).toContain("已合入，未上线");
   });
+
+  it.each<[string, Partial<Todo>, Todo[]]>([
+    ["the v2 child summary", { child_summary: summary }, []],
+    ["the rolled-up view without v2", { view: workingView }, []],
+    ["linked children on an older hub", {}, [todo("child", { part_of: "parent", agents: [childAgent] })]],
+  ])("shows child work and its completion count from %s while the parent's Agent is idle", (_source, projection, children) => {
+    const parent = todo("parent", { ...projection, agents: [parentAgent] });
+    const html = renderTask([parent, ...children], [agent(1, 0, "idle", parentAgent), agent(2, 0, "working", childAgent)]);
+    expect(html).toMatch(/class="[^"]*text-orange" data-testid="task-status">子任务进行中</);
+    expect(html).toContain("子任务 · 0/1");
+    expect(html).not.toContain("待跟进");
+  });
+
+  it("shows partial completion without counting a working child as done", () => {
+    const parent = todo("parent", { child_summary: { ...summary, done: 1, total: 3, open: 2 } });
+    const html = renderTask([parent], []);
+    expect(html).toContain('data-testid="task-status">子任务进行中<');
+    expect(html).toContain("子任务 · 1/3");
+  });
+
+  it("returns a parent with a stopped Agent to follow-up when the last child completes", () => {
+    const parent = todo("parent", { child_summary: summary, agents: [parentAgent] });
+    const sessions = [agent(1, 0, "idle", parentAgent)];
+    expect(renderTask([parent], sessions)).toContain('data-testid="task-status">子任务进行中<');
+    const html = renderTask([{ ...parent, child_summary: { ...summary, done: 1, working: 0, open: 0 } }], sessions);
+    expect(html).toContain('data-testid="task-status">待跟进<');
+    expect(html).toContain("子任务 · 1/1");
+    expect(html).not.toContain("子任务进行中");
+  });
+
+  it.each<[string, Session["state"], Partial<Todo>, string]>([
+    ["an Agent that needs you", "needs_you", {}, "需要你"],
+    ["its own working Agent", "working", {}, "工作中"],
+    ["an owner decision", "idle", { ask: { verdict: "Choose an option", outcome: "decide", asked_at: "2026-11-02T00:00:00Z" } }, t("work-entry.pending")],
+    ["pending review", "idle", { supervision: { state: "pending_review", supervisor: "lead" } }, t("assistant-tasks.review_pending")],
+    ["owner verification", "idle", { supervision: { state: "user_check", supervisor: "lead" } }, "待你验收"],
+    ["a PR hold", "idle", { wait: { kind: "pr_merge" } }, t("todos.status_pr_waiting_merge")],
+  ])("keeps the parent's status for %s while its child works", (_reason, state, facts, label) => {
+    const parent = todo("parent", { ...facts, child_summary: summary, agents: [parentAgent] });
+    const html = renderTask([parent], [agent(1, 0, state, parentAgent)]);
+    expect(html).toContain(`data-testid="task-status">${label}<`);
+    expect(html).not.toContain("子任务进行中");
+  });
+
   it("labels a concern beside its existing status, without labelling an ordinary task", () => {
     fake.todos = [todo("concern", { kind: "concern" }), todo("ordinary")];
     const html = render([]);
@@ -572,16 +639,16 @@ describe("a card the task's supervisor holds (lib/supervisor-held.ts)", () => {
     expect(buttonLabels(html)).not.toContain("No");
     expect(html).not.toContain("1 个 Agent 需要你");
     // waiting on the supervisor, not stuck on the user
-    expect(heading(html, "卡住了，要你去看")).toBe(-1);
+    expect(heading(html, "遇到阻塞，请查看")).toBe(-1);
     expect(heading(html, "工作中")).toBeGreaterThan(-1);
     expect(html).toContain("清理构建目录");
   });
 
   it("leaves the agent's other card in Needs you, counted once", () => {
     const a = agent(1, 0, "needs_you");
-    const html = render([a], [screen(a.session_id, { delegating: true }), { id: "p", kind: "permission", machine_id: "mac", session_id: a.session_id, tool_name: "Bash", tool_input: { command: "swift test" } } as Interaction]);
+    const html = render([a], [screen(a.session_id, { delegating: true }), { id: "p", kind: "permission", machine_id: "mac", session_id: a.session_id, tool_name: "Bash", tool_input: { command: "git status" } } as Interaction]);
     expect(needsCount(html)).toBe("1");
-    expect(html).toContain("swift test");
+    expect(html).toContain("git status");
     expect(html).not.toContain("rmdir build");
   });
 
@@ -594,15 +661,16 @@ describe("a card the task's supervisor holds (lib/supervisor-held.ts)", () => {
   });
 });
 
-it("opens an explicitly sessionless request and offers its quick answers", () => {
+it("opens an explicitly sessionless request for review and offers a one-tap denial", () => {
   const html = render([], [{ id: "script-request", machine_id: "mac", session_id: "", kind: "permission", tool_name: "personad_ask", summary: "Publish the draft?" }]);
   expect(html).toContain('href="/requests/script-request"');
-  expect(buttonLabels(html)).toContain("允许");
+  expect(buttonLabels(html)).toEqual(expect.arrayContaining([t("approval-impact.review"), t("chat-interactions.deny")]));
+  expect(buttonLabels(html)).not.toContain(t("chat-interactions.allow"));
   expect(html).not.toContain('href="/s/mac/"');
 });
 
 it("holds a row's answers while an answer to its card is on its way, given here or in its chat, and says which (#2793)", async () => {
-  const card: Interaction = { id: "held-request", machine_id: "mac", session_id: "", kind: "permission", tool_name: "Bash", tool_input: { command: "swift test" } };
+  const card: Interaction = { id: "held-request", machine_id: "mac", session_id: "", kind: "permission", tool_name: "Bash", tool_input: { command: "git status" } };
   // Allow and Deny, each as disabled or not
   const held = (html: string) => (html.match(/<button\b[^>]*>[\s\S]*?<\/button>/g) ?? []).filter((b) => ["允许", "拒绝"].includes(b.replace(/<[^>]*>/g, ""))).map((b) => /\sdisabled=""/.test(b));
   // Allow given in the chat (or on this row before Overview was left) while the hub is away: this row is drawn afresh
@@ -617,7 +685,7 @@ it("holds a row's answers while an answer to its card is on its way, given here 
 
 it("lets a card's kicker yield to its title on a phone, its words whole in its tooltip (#11442)", () => {
   const a = agent(1, 0, "needs_you");
-  const html = render([a], [{ id: "p", kind: "permission", machine_id: "mac", session_id: a.session_id, tool_name: "Bash", tool_input: { command: "swift test" } } as Interaction]);
+  const html = render([a], [{ id: "p", kind: "permission", machine_id: "mac", session_id: a.session_id, tool_name: "Bash", tool_input: { command: "git status" } } as Interaction]);
   const words = t("todos.kicker_permission");
   const m = new RegExp(`<span title="${words}" class="([^"]*)"><span class="truncate">${words}</span></span>`).exec(html);
   expect(m, "the kicker pill").toBeTruthy();

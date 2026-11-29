@@ -2,7 +2,7 @@
 // rendered (or its source), code with line numbers and a little coloring, JSON indented, images, PDFs, folders.
 // Text files come a page (2 MB) at a time; only the lines on screen are rendered, so big files stay smooth.
 import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from "react";
-import { api, enc, errorText, fileDownloadURL, fileThumbURL, isAbort } from "../../../lib/api";
+import { api, ApiError, enc, errorText, fileDownloadURL, fileThumbURL, isAbort } from "../../../lib/api";
 import { ModuleFilePreview } from "../../../core/ModuleFilePreview";
 import {
   base64Bytes,
@@ -24,10 +24,11 @@ import { extendStates, languageOf, lexLine, type Lang, type LexState, type Token
 import { addCodeComment, commentKey, markedLines } from "../../../lib/comment-target";
 import { codeQuote, rangeLabel, relativeTo } from "../../../lib/comments";
 import { useQuotes } from "../../../lib/drafts";
-import { bytes, shortPath } from "../../../lib/format";
+import { bytes, shortPath, WINDOWS_PATH } from "../../../lib/format";
 import { Button, copyText, cx, IconButton, Loading, toast } from "../../../ui/atoms";
 import { Icon } from "../../../ui/icons";
-import { Markdown } from "../../../ui/Markdown";
+import { Markdown, MarkdownFileLinks } from "../../../ui/Markdown";
+import { scrollBehavior } from "../../../ui/stream/motion";
 import { ImageViewer, type ViewerImage } from "../../chat/ImageViewer";
 import { PanelHeader } from "../../../ui/PanelHeader";
 import { TOKEN_CLASS } from "./file-data";
@@ -35,6 +36,7 @@ import { GutterNumber, LineBox, useLinePick, type LinePick } from "./LineComment
 import { BackHeader, Empty, FileGlyph, Segmented, useWindow } from "./parts";
 import { parseNotebook } from "../../../lib/notebook";
 import { HtmlPreview } from "./HtmlPreview";
+import { FileSelection, type FileCommentTarget } from "./FileSelection";
 import { MediaPlayer } from "../../../ui/Media";
 import { NotebookView } from "./NotebookView";
 import { SheetLoader } from "./SheetLoader";
@@ -70,6 +72,8 @@ function inlineSrc(mid: string, f: FileContent, cwd?: string): string {
 export interface FileDoc {
   file: FileContent | null;
   error: string;
+  /** The hub said the file, or a folder above it, is not on the computer (404 not_found, #18227). */
+  missing: boolean;
   /** A later page proved that the file changed. Only reload can resume this read. */
   changed: boolean;
   /** A retryable continuation failure; already accepted pages remain available. */
@@ -93,7 +97,7 @@ export function useFileDoc(mid: string, path: string, cwd?: string): FileDoc {
   const s = useMemo(() => ({
     mid, path, cwd, reloads,
     gen: 0, active: true, file: null as FileContent | null, pages: [] as string[], next: 0,
-    pending: null as Promise<boolean> | null, complete: false, revision: "", changed: false, error: "", pageError: "",
+    pending: null as Promise<boolean> | null, complete: false, revision: "", changed: false, error: "", missing: false, pageError: "",
   }), [mid, path, cwd, reloads]);
 
   useEffect(() => {
@@ -116,6 +120,7 @@ export function useFileDoc(mid: string, path: string, cwd?: string): FileDoc {
       .catch((e) => {
         if (!isAbort(e) && s.active && gen === s.gen) {
           s.error = errorText(e);
+          s.missing = e instanceof ApiError && e.status === 404 && e.code === "not_found";
           bump();
         }
       });
@@ -193,7 +198,7 @@ export function useFileDoc(mid: string, path: string, cwd?: string): FileDoc {
     setReloads((n) => n + 1);
   }, [s]);
   const text = useMemo(() => s.pages.join(""), [s.pages]);
-  return { file: s.file, error: s.error, changed: s.changed, pageError: s.pageError, text, next: s.next, loadingMore: !!s.pending, more, read, all, reload };
+  return { file: s.file, error: s.error, missing: s.missing, changed: s.changed, pageError: s.pageError, text, next: s.next, loadingMore: !!s.pending, more, read, all, reload };
 }
 
 // ── the viewer ────────────────────────────────────────────
@@ -211,6 +216,7 @@ export function FileView({
   cwd,
   line,
   lineTo,
+  leading,
   readOnly,
   onBack,
   onClose,
@@ -225,6 +231,8 @@ export function FileView({
   line?: number;
   /** The last line of the range marked, when it is one. */
   lineTo?: number;
+  /** Optional leading control in the header (e.g. directory tree toggle in the File Workbench). */
+  leading?: React.ReactNode;
   /** Suppresses edit, Show in Files, and line comments while keeping reads and downloads available. */
   readOnly?: boolean;
   onBack?: () => void;
@@ -241,6 +249,7 @@ export function FileView({
   // Edit (#5829): text files up to 1 MB read whole, where the hub writes files
   const canWrite = !readOnly && hubHas(useStore((s) => s.features), FILE_WRITE_FEATURE);
   const [editing, setEditing] = useState(false);
+  const machineName = useStore((s) => s.machines.find((m) => m.id === mid)?.name);
 
   // JSON is indented from the whole text: read the rest first (as the app does), up to a cap.
   const cap = kind === "notebook" ? MAX_NOTEBOOK : kind === "html" ? MAX_HTML : MAX_JSON;
@@ -309,6 +318,9 @@ export function FileView({
 
   const name = f?.name || fileName(path);
   const full = f?.path || path;
+  // Where the file was asked for: a path the conversation gave relative is in its folder.
+  const askedAt = !cwd || /^[/~]/.test(path) || WINDOWS_PATH.test(path) ? path : joinPath(cwd, path);
+  const comment = !readOnly && f && commentKey(mid, sid) ? { path: full, mid, sid, cwd } : undefined;
   const where = kind === "directory" ? shortPath(full) : shortPath(dirName(full)) || full; // the name is the title
   const actions = (
     <>
@@ -336,6 +348,10 @@ export function FileView({
   if (doc.changed) {
     body = <Empty icon="info" title={t("session-files-fileview.file_changed")} detail={t("session-files-fileview.file_changed_detail")}
       action={<Button icon="retry" onClick={doc.reload}>{t("session-files-fileview.reload")}</Button>} />;
+  } else if (doc.missing) {
+    // A file that is gone (#18227): say so and where it was, with no Retry; trying again would not bring it back.
+    body = <Empty icon="file" title={t("session-files-fileview.open_failed")}
+      detail={<>{t("lib-file-ops.not_found")}<br />{machineName ?? mid} · {shortPath(askedAt)}</>} />;
   } else if (doc.error) {
     body = (
       <Empty
@@ -397,7 +413,7 @@ export function FileView({
     );
     if (kind !== "binary") body = <ModuleFilePreview key={f.path} kind={kind} mid={mid} cwd={cwd} file={f} onDownload={download}>{body}</ModuleFilePreview>;
   } else if (kind === "markdown" && mode === "rendered") {
-    body = <MarkdownView doc={doc} file={f} mid={mid} onOpenPath={onOpenPath} />;
+    body = <MarkdownView doc={doc} file={f} mid={mid} onOpenPath={onOpenPath} comment={comment} />;
   } else {
     const shown = kind === "json" && mode === "rendered" && json?.pretty != null ? json.pretty : doc.text;
     const note =
@@ -416,7 +432,7 @@ export function FileView({
             : json?.error
               ? t("session-files-fileview.invalid_json", { error: json.error })
               : "";
-    body = <CodeView doc={doc} file={f} text={shown} line={line} lineTo={lineTo} note={note} where={{ mid, sid, cwd, readOnly }} />;
+    body = <CodeView doc={doc} file={f} text={shown} line={line} lineTo={lineTo} note={note} where={{ mid, sid, cwd, readOnly }} source={shown === doc.text} />;
   }
 
   if (editing && canWrite && f) {
@@ -437,9 +453,9 @@ export function FileView({
   return (
     <>
       {onBack ? (
-        <BackHeader title={name} subtitle={where} actions={actions} onBack={onBack} onClose={onClose} />
+        <BackHeader title={name} subtitle={where} leading={leading} actions={actions} onBack={onBack} onClose={onClose} />
       ) : (
-        <PanelHeader icon={kind === "directory" ? "folder" : kind === "image" ? "image" : "read"} title={name} subtitle={where} actions={actions} onClose={onClose} />
+        <PanelHeader icon={kind === "directory" ? "folder" : kind === "image" ? "image" : "read"} title={name} subtitle={where} leading={leading} actions={actions} onClose={onClose} />
       )}
       <div className="flex min-h-0 flex-1 flex-col" key={path}>
         {doc.pageError && !doc.changed && (kind !== "sheet" || mode === "source") && <div role="alert" className="flex shrink-0 flex-wrap items-center gap-2 border-b border-line px-3 py-2 text-xs text-ink-2">
@@ -454,7 +470,7 @@ export function FileView({
 
 // ── code ──────────────────────────────────────────────────
 
-function CodeView({ doc, file, text, line, lineTo, note, where }: { doc: FileDoc; file: FileContent; text: string; line?: number; lineTo?: number; note: string; where: { mid: string; sid?: string; cwd?: string; readOnly?: boolean } }) {
+function CodeView({ doc, file, text, line, lineTo, note, where, source }: { doc: FileDoc; file: FileContent; text: string; line?: number; lineTo?: number; note: string; where: { mid: string; sid?: string; cwd?: string; readOnly?: boolean }; source: boolean }) {
   const name = file.name;
   const lines = useMemo(() => splitLines(text), [text]);
   const lang = useMemo<Lang | null>(() => (text.length <= COLOR_BYTES && lines.length <= COLOR_LINES ? languageOf(name, lines[0]) : null), [name, text.length, lines]);
@@ -541,10 +557,20 @@ function CodeView({ doc, file, text, line, lineTo, note, where }: { doc: FileDoc
           </div>
         </div>
       )}
+      {key && lines.length > 0 && <FileSelection view={scroller} file={{ path: file.path, ...where }} lines={lines} source={source} maxWidth={MAX_LINE} />}
       {key && pick.range && (
         <LineBox
           where={`${relativeTo(where.cwd, file.path)}:${rangeLabel(pick.range.from, pick.range.to)}`}
           anchor={pick.anchor}
+          bounds={pick.bounds}
+          onJumpToSource={
+            pick.anchor
+              ? undefined
+              : () => {
+                  const el = scroller.current;
+                  if (el && pick.range) el.scrollTo({ top: Math.max(0, PAD + (pick.range.from - 1) * LH - el.clientHeight / 3), behavior: scrollBehavior() });
+                }
+          }
           onCancel={pick.clear}
           onAdd={(body) => {
             const r = pick.range!;
@@ -558,7 +584,7 @@ function CodeView({ doc, file, text, line, lineTo, note, where }: { doc: FileDoc
   );
 }
 
-const NO_PICK: LinePick = { range: null, anchor: null, sweeping: null, down: () => {}, enter: () => {}, clear: () => {} };
+const NO_PICK: LinePick = { range: null, anchor: null, bounds: null, sweeping: null, down: () => {}, enter: () => {}, clear: () => {} };
 
 function CodeRow({ n, digits, text, tokens, cut, mark, picked, gutter }: { n: number; digits: number; text: string; tokens: Token[]; cut: boolean; mark: boolean; picked: boolean; gutter?: { pick: LinePick; marked?: number } }) {
   const parts: React.ReactNode[] = [];
@@ -583,9 +609,9 @@ function CodeRow({ n, digits, text, tokens, cut, mark, picked, gutter }: { n: nu
         className={cx("sticky left-0 shrink-0 border-r border-line pr-3 pl-3 text-right tabular-nums select-none", mark || picked ? "font-semibold text-accent-ink" : "bg-inset text-ink-3")}
         style={{ width: `calc(${digits}ch + 25px)`, ...(mark || picked ? { background: "linear-gradient(var(--accent-tint), var(--accent-tint)), var(--inset)" } : {}) }}
       />
-      <span className="pr-6 pl-3 whitespace-pre text-ink">
+      <span data-file-code-text className="pr-6 pl-3 whitespace-pre text-ink">
         {parts}
-        {cut && <span className="text-ink-3 select-none">{t("session-files-fileview.line_cut", { max: MAX_LINE })}</span>}
+        {cut && <span data-file-truncation-marker className="text-ink-3 select-none">{t("session-files-fileview.line_cut", { max: MAX_LINE })}</span>}
       </span>
     </div>
   );
@@ -622,10 +648,15 @@ function machineImage(mid: string, path: string): Promise<string | null> {
   return p;
 }
 
-function MarkdownView({ doc, file, mid, onOpenPath }: { doc: FileDoc; file: FileContent; mid: string; onOpenPath: (p: string) => void }) {
+function MarkdownView({ doc, file, mid, onOpenPath, comment }: { doc: FileDoc; file: FileContent; mid: string; onOpenPath: (p: string) => void; comment?: FileCommentTarget }) {
   const chunks = useMemo(() => markdownChunks(simplifyHTML(doc.text)), [doc.text]);
   const box = useRef<HTMLDivElement>(null);
+  const scroller = useRef<HTMLDivElement>(null);
   const base = dirName(file.path);
+  const openFile = useCallback((ref: string) => {
+    const path = resolveRef(base, ref);
+    if (path) onOpenPath(path);
+  }, [base, onOpenPath]);
 
   // Relative images point at the machine, not at this page: swap them for the bytes read from there before paint.
   useLayoutEffect(() => {
@@ -642,27 +673,22 @@ function MarkdownView({ doc, file, mid, onOpenPath }: { doc: FileDoc; file: File
     }
   }, [chunks, mid, base]);
 
-  // Links to files next to it open in the viewer; in-page anchors stay put.
+  // Keep fragment links in the viewer.
   const click = (e: React.MouseEvent) => {
-    if (e.defaultPrevented) return; // the link already went where it belongs (lib/links.ts: a document, a conversation)
-    const a = (e.target as HTMLElement).closest("a");
-    const href = a?.getAttribute("href");
-    if (!href) return;
-    if (href.startsWith("#")) e.preventDefault();
-    else if (isMachineRef(href)) {
-      e.preventDefault();
-      onOpenPath(resolveRef(base, href));
-    }
+    const a = e.target instanceof Element ? e.target.closest("a") : null;
+    if (a?.getAttribute("href")?.startsWith("#")) e.preventDefault();
   };
 
   return (
-    <div className="min-h-0 flex-1 overflow-y-auto" onClick={click} data-testid="file-markdown">
+    <div ref={scroller} className="min-h-0 flex-1 overflow-y-auto" onClick={click} data-testid="file-markdown">
       <div ref={box} className="mx-auto flex max-w-[760px] flex-col gap-4 px-5 py-5 sm:px-7">
-        {chunks.map((c, i) => (
-          <div key={i} style={{ contentVisibility: "auto", containIntrinsicSize: "auto 480px" }}>
-            <Markdown text={c} />
-          </div>
-        ))}
+        <MarkdownFileLinks.Provider value={openFile}>
+          {chunks.map((c, i) => (
+            <div key={i} style={{ contentVisibility: "auto", containIntrinsicSize: "auto 480px" }}>
+              <Markdown text={c} />
+            </div>
+          ))}
+        </MarkdownFileLinks.Provider>
         {doc.next > 0 && (
           <div className="flex items-center gap-3 pt-2">
             <Button icon="arrowDown" onClick={() => void doc.more()} busy={doc.loadingMore}>
@@ -674,6 +700,7 @@ function MarkdownView({ doc, file, mid, onOpenPath }: { doc: FileDoc; file: File
           </div>
         )}
       </div>
+      {comment && <FileSelection view={scroller} file={comment} />}
     </div>
   );
 }

@@ -25,9 +25,10 @@ import type { Interaction, Session } from "./types";
 
 /** #8578: a directory-hidden session's pending cards leave the card lists and counts (Needs you, the sidebar, the Inbox,
  *  the assistants' badges) as its row leaves the lists; they stay answerable on that session's own page. The row comes
- *  from the lists or from the card's exact lookup (store.ts cardSessionRow), which returns hidden rows too. */
+ *  from the lists or from the card's exact lookup (store.ts cardSessionRow), which returns hidden rows too. Display copies
+ *  also stay out of these aggregate lists and counts; conversation pages read the store directly and retain both cards. */
 export function directoryVisibleCards(cards: Interaction[]): Interaction[] {
-  const visible = cards.filter((ix) => !cardSessionRow(ix.machine_id, ix.session_id)?.hidden_by_directory);
+  const visible = cards.filter((ix) => !ix.mirror_of && !cardSessionRow(ix.machine_id, ix.session_id)?.hidden_by_directory);
   return visible.length === cards.length ? cards : visible;
 }
 
@@ -110,14 +111,19 @@ function createFullCache(owner: string) {
   let retry: ReturnType<typeof setTimeout> | undefined;
   let trailing: ReturnType<typeof setTimeout> | undefined;
   let expiry: ReturnType<typeof setTimeout> | undefined;
+  const hidden = () => document.visibilityState === "hidden";
   const valid = () => !stopped && credentialOwner() === owner && getState().features.includes(SESSIONS_LIST_FEATURE);
   const read = async (immediate = false) => {
     if (!valid()) return;
-    if (!consumers || pending) { dirty = true; urgent ||= immediate; return; }
+    if (!consumers || pending || (!immediate && hidden())) { dirty = true; urgent ||= immediate; return; }
     const delay = nextReadAt - Date.now();
     if (!immediate && delay > 0) {
       // Hints share one fixed trailing deadline, even across consumer handoffs.
-      trailing ??= setTimeout(() => { trailing = undefined; void read(); }, delay);
+      trailing ??= setTimeout(() => {
+        trailing = undefined;
+        if (hidden()) { dirty = true; return; }
+        void read();
+      }, delay);
       return;
     }
     clearTimeout(trailing);
@@ -162,6 +168,10 @@ function createFullCache(owner: string) {
     if (event === "sessions_list" && complete.holds(msg?.revision)) return;
     void read(event === "hello");
   }));
+  const onVis = () => {
+    if (!hidden() && valid() && consumers && dirty && !pending && retry === undefined) void read(urgent);
+  };
+  document.addEventListener("visibilitychange", onVis);
   const dispose = () => {
     if (stopped) return;
     stopped = true;
@@ -169,6 +179,7 @@ function createFullCache(owner: string) {
     clearTimeout(retry);
     clearTimeout(trailing);
     clearTimeout(expiry);
+    document.removeEventListener("visibilitychange", onVis);
     off.forEach((unsubscribe) => unsubscribe());
     fullCache = undefined;
     fullSnapshot = { ...EMPTY_FULL_LIST, epoch: fullSnapshot.epoch + 1 };
@@ -227,7 +238,8 @@ export function useFullAgentSessions(on = true): FullAgentSessions {
   }, [full, cards, mutes]);
 }
 
-function useCompleteAgentSessions(on: boolean): FullAgentSessions {
+/** The complete roster before folding or hiding rows, for pickers that apply their own eligibility rules. */
+export function useCompleteAgentSessions(on: boolean): FullAgentSessions {
   const full = useHubCompleteAgentSessions(on);
   // the agents seen on this page that the complete list's last read still has Unread: seen in every reader of it (the
   // row, the quick filters' counts, the groups' unread counts) at once, not when it is read again (lib/seen-outbox.ts)

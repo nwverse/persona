@@ -107,6 +107,9 @@ type SessionHierarchy struct {
 	// "context_breakdown" wire key.
 	ContextBreakdown *ContextBreakdown `json:"context_breakdown,omitempty"`
 	Deleted          bool              `json:"deleted,omitempty"` // Permanent manager tombstone; use Session.IsDeleted/SetDeleted.
+	// OutputTokens is cumulative generated output, not the latest context size or transcript revision.
+	// Stored here so ordinary Session rows stay inside their 1,536-byte allocation size class.
+	OutputTokens int32 `json:"output_tokens,omitempty"`
 	// View is the session as every client draws it: one of five phases, why, whether its row counts in the Agents
 	// list's Needs you, and its rank (docs/protocol/agent-states.md "Five phases", #15397), encoded as the top-level
 	// "view" key. The manager computes it on the lists it publishes (assistant/agentview); state and status stay as
@@ -118,6 +121,15 @@ type SessionHierarchy struct {
 	// external-event trigger; clients show a one-line notice in the composer. Stored here so ordinary Session rows
 	// stay inside their 1,536-byte allocation size class; encoded as top-level "botmux_external_trigger".
 	BotmuxExternalTrigger bool `json:"botmux_external_trigger,omitempty"`
+	// BotmuxExternalTriggerReason says why, when BotmuxExternalTrigger is set: botmux needs an upgrade, or no BotMux
+	// Owner Union ID is set (proto.BotmuxTriggerOwnerUnset). Empty from an older node; encoded as top-level
+	// "botmux_external_trigger_reason".
+	BotmuxExternalTriggerReason BotmuxExternalTriggerReason `json:"botmux_external_trigger_reason,omitempty"`
+	// PromptCache is when the agent's prompt cache most likely expires and how much the next message writes to it
+	// again (#18249, NewPromptCache): set by the node on a Claude Code session whose context is at least
+	// PromptCacheMinTokens. Here so ordinary Session rows stay inside their 1,536-byte allocation size class; encoded as
+	// top-level "prompt_cache". Use Session.PromptCache / SetPromptCache.
+	PromptCache *PromptCache `json:"prompt_cache,omitempty"`
 }
 
 // View is the session's five-phase view, nil from a hub that does not send one (FeatureAgentView) and on a row the
@@ -232,7 +244,26 @@ func (h *SessionHierarchy) empty() bool {
 		h.FoldedUnder == "" && h.FoldedUnderMachineID == "" && h.FoldedAs == "" && h.FoldedSide == "" &&
 		h.ParentMachineID == "" && h.A2ATaskID == "" && h.SubagentOrigin == "" &&
 		h.Children == nil && len(h.EngineHistory) == 0 && h.CompletedTodo == nil && len(h.Aliases) == 0 &&
-		len(h.BackgroundEnded) == 0 && h.ContextBreakdown == nil && !h.Deleted && h.View == nil && !h.BotmuxExternalTrigger
+		len(h.BackgroundEnded) == 0 && h.ContextBreakdown == nil && h.OutputTokens == 0 && !h.Deleted && h.View == nil && !h.BotmuxExternalTrigger &&
+		h.BotmuxExternalTriggerReason == "" && h.PromptCache == nil
+}
+
+// OutputTokensValue is the cumulative generated output recorded for the row.
+func (s Session) OutputTokensValue() int32 {
+	if s.Hierarchy == nil {
+		return 0
+	}
+	return s.Hierarchy.OutputTokens
+}
+
+// SetOutputTokens records cumulative generated output without growing the ordinary Session row.
+func (s *Session) SetOutputTokens(n int) {
+	if s.OutputTokensValue() == Tokens32(n) {
+		return
+	}
+	h := s.hierarchy()
+	h.OutputTokens = Tokens32(n)
+	s.setHierarchy(h)
 }
 
 // BotmuxExternalTrigger reports whether this botmux session's sends fall back to the untrusted external-event trigger.
@@ -240,13 +271,23 @@ func (s *Session) BotmuxExternalTrigger() bool {
 	return s.Hierarchy != nil && s.Hierarchy.BotmuxExternalTrigger
 }
 
-// SetBotmuxExternalTrigger updates the sparse external-trigger flag without mutating shared copies of the row.
-func (s *Session) SetBotmuxExternalTrigger(v bool) {
-	if s.BotmuxExternalTrigger() == v {
+// BotmuxExternalTriggerReason says why this botmux session's sends fall back to the external-event trigger, "" when
+// they do not or the node did not say.
+func (s *Session) BotmuxExternalTriggerReason() BotmuxExternalTriggerReason {
+	if s.Hierarchy == nil {
+		return ""
+	}
+	return s.Hierarchy.BotmuxExternalTriggerReason
+}
+
+// SetBotmuxExternalTrigger updates the sparse external-trigger flag without mutating shared copies of the row. A
+// reason other than "" sets the flag and says why; "" clears both.
+func (s *Session) SetBotmuxExternalTrigger(reason BotmuxExternalTriggerReason) {
+	if s.BotmuxExternalTrigger() == (reason != "") && s.BotmuxExternalTriggerReason() == reason {
 		return
 	}
 	h := s.hierarchy()
-	h.BotmuxExternalTrigger = v
+	h.BotmuxExternalTrigger, h.BotmuxExternalTriggerReason = reason != "", reason
 	s.setHierarchy(h)
 }
 

@@ -51,6 +51,23 @@ func TestGoldenParentCloseoutWakeLanguages(t *testing.T) {
 			t.Fatalf("%s personal wake missing child details:\n%s", locale, personal)
 		}
 		golden(t, "parent_closeout_wake.personal."+locale, personal)
+
+		concern := prompts.RenderParentCloseoutWake(prompts.ParentCloseoutWake{
+			Language:  answerLanguage(locale),
+			Concern:   true,
+			Children:  children,
+			MergedPRs: []string{"https://github.com/example/app/pull/103"},
+			Notes:     "Owner asked whether API + UI rollout is live",
+		})
+		for _, want := range []string{"todo_child_1", "todo_child_2", "pull/101", "pull/102", "pull/103", "concern_report"} {
+			if !strings.Contains(concern, want) {
+				t.Fatalf("%s concern wake missing %q:\n%s", locale, want, concern)
+			}
+		}
+		if strings.Contains(concern, "todo_complete") {
+			t.Fatalf("%s concern wake must not mention todo_complete:\n%s", locale, concern)
+		}
+		golden(t, "parent_closeout_wake.concern."+locale, concern)
 	}
 }
 

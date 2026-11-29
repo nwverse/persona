@@ -55,10 +55,28 @@
 
 | Field | Mixed-version behavior |
 | --- | --- |
-| `integrations_v2`, `expected_integrations_v2` | A missing boolean in the selected assistant’s profile keeps legacy Settings and a read-only Labs row. Older clients omit both fields on sparse updates. A supporting manager defaults the flag off and rejects a stale expected value with 409. |
-| `thread_mode`, `thread_idle_hours` | The web offers editing on installed extension channels reporting a supported mode. Older clients preserve both values on partial writes. Switching off uses legacy message threads and 30 days of inactivity. Switching back on reuses saved preferences. In split modes older plugins can still supply the opaque `thread` key. |
+| `integrations_v2`, `expected_integrations_v2` | A missing boolean in the selected assistant’s profile keeps legacy Settings and a read-only Labs row. A supporting manager returns `true` after reading an unset preference and preserves an explicit `false` across sparse updates. It rejects a different expectation with 409. An unreadable cold profile returns 503, and channel receipts are retried by the hub. |
+| `thread_mode`, `thread_idle_hours` | The web offers editing on installed extension channels reporting a supported mode. Older clients preserve both values on partial writes. With a mode unset, thread-capable channels keep their opaque group and thread routes. Complete topic coordinates can identify a topic while the feature is enabled. Switching off uses legacy message threads and 30 days of inactivity. Switching back on reuses saved preferences. In split modes older plugins can still supply the opaque `thread` key. |
+| Topic bindings in `channels` | The new manager stores one topic identity, alias index and generation in `thread_topics` and writes the legacy `threads` projection for an older manager. With legacy-only storage it imports live bindings. An older manager can read and update the projection. On roll-forward, a legacy write can omit the new identity, generation and unbound aliases. Newer-only writes preserve them across restart and across Labs changes. |
 | `target_override` | Optional detail metadata. Clients can display the reported `topics`, `groups_and_topics`, or `threads` precedence hint. An absent hint needs no placeholder. Older clients ignore it and can still edit the default target. |
 | `configuration.*.section` | A manifest property can group a field under `connection`, `channel`, `inbox`, or `advanced`. Omitted or empty keeps the existing form valid. Older clients ignore the returned form hint. Extensions declaring the hint need a matching minimum hub version in `engines.persona` for install-time validation. |
+| `integrations_projection_v1` | A connected assistant names it in `manager.hello`. A hub that serves the projection publishes `integrations_projection_v1: true` on that assistant's entry in `GET /api/v1/managers`. With the field absent, use the existing settings reads for the same assistant. Older clients keep their existing read and write routes. |
+| Projection `credentials_read_only` and `subscription_alert` | Older clients can ignore both optional fields. The existing `edit: settings` value keeps bot controls available for file-managed credentials. With an older assistant, use its reported `edit` and use the returned availability for the catalog status. |
+| Admin extension assistant selector | An absent `X-Persona-Manager` header and `manager` query parameter keep the existing default-assistant behavior. Valid selectors use the existing manager roster and header precedence. The hub rejects an invalid or unknown selected assistant before forwarding. |
+
+### Sessions started by Persona
+
+A manager sends the boolean `persona_started_sessions_only` in `node.configure` only to nodes that announce the
+capability of the same name. When true, the node filters `sessions.list`, `sessions.changed`, and `sessions.history`
+to sessions started by Persona. The full configuration resets an omitted value to false. Partial updates retain
+the current value. An older node continues to list all discovered sessions until upgraded.
+Session state carries optional `external_resume` and `launch_transcript` provenance. When the filter is enabled,
+`state.load` also returns `older_persona_starts`, a list of session and transcript IDs outside the full session-state
+window. Enabling the option on a connected node includes that list in the partial `node.configure` update.
+`GET` and `PUT /api/v1/machines/persona-session-filter` return `{on, configured}`. `PUT` accepts `{on}` from a
+full-credential device and saves one override for all of the hub's computers. The hub sends the optional
+`persona_session_filter_mode` value (`on` or `off`) to each manager in the hello and `devices.config`. Omission
+and unknown modes keep the machines' file defaults. A client hides the control when the route is absent.
 
 ### Agent tab naming (#15387)
 
@@ -336,12 +354,35 @@ shell helpers could send the Chinese placeholder `默认` instead. Every client 
 empty model: the launcher's own default applies, its existing localized Default presentation is used, and no placeholder
 is sent as a model pick. Explicit model IDs are unchanged in both directions.
 
+### Managed channel bindings (#18185)
+
+A managed channel no longer binds runtimes: it declares `endpoints` (`{protocol, base_url?, api?}`) and a
+`model_policy`, and every managed runtime that speaks one of its protocols runs on it. Older clients and channels
+stored before may still carry `bindings` (`proto.LegacyChannelBinding`) and bare protocol names in `endpoints`: the hub
+reads each binding's alias as the name of its runtime or direct API, its Base URL as its protocol's endpoint address,
+and a bare name as `{protocol}`, and never writes `bindings` again. Older computers and `personad launch <alias>` keep
+seeing one managed launcher per runtime and direct API (the channel's `aliases`, read-only), named as before.
+
 ### New omp sessions in herdr and Orca (#11964)
 
 Both old and new nodes can return an empty model list for `omp`. New clients request the launcher models for the
 selected host. They offer typed model IDs for native `omp` only when that response includes
 `"supports_start_model": true`. An older node can start `omp` with its own default. Older clients ignore the
 optional field. A registered runtime called `omp` still supplies its own list of supported models.
+
+### Orca refusals in the reader's language (#17057)
+
+A node since #17057 adds a code and data to the refusals and errors on its Orca paths (the codes and reasons are in
+`docs/integrations/engines.md`, "Refusals in the reader's language"), and a hub since then words them in each request's
+language. The node's own words are unchanged: what was Chinese is the catalog's zh-Hans text, what was English
+(`unsupported: <engine> cannot do this`, `tab <id> is not running`, Orca's Codex launch settings) stays English.
+
+| Pair | What happens |
+| --- | --- |
+| New hub, new node | The summary is in the request's language; the engine's or Orca's own words are the detail. |
+| New hub, older node | Codes the older node already sent (`orca_not_registered`, `runtime_session`, `codex_launch_preferences` without a reason…) are worded by their code; a refusal without the new data reason keeps its words. |
+| Older hub, new node | The node's words reach the client as before. Errors that had no code (a tab, pane or terminal the engine would not open, close or split; a tab name; Run Agent Here's checks; `unsupported`) now carry one, so an older hub answers them 409 with the node's words instead of 502 with its generic summary. |
+| Older clients | Fields are additive. iOS's rename alert, which looks for an English `unsupported` or `is not running` in the message, shows the hub's sentence after "Couldn't rename:" instead; the web's worktree dialog also reads the code (`unsupported`, reason `engine_unsupported`). |
 
 ## Start-defaults field convergence (#11719)
 

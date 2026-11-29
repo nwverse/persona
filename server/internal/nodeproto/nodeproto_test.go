@@ -4,6 +4,7 @@ import (
 	"go/parser"
 	"go/token"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -57,5 +58,73 @@ func TestLaneTable(t *testing.T) {
 	}
 	if !slices.Contains(Announced, NodeLanes) {
 		t.Fatalf("%s is not announced", NodeLanes)
+	}
+}
+
+func TestValidScratchID(t *testing.T) {
+	valid := []string{
+		"todo_1234567890abcdef",
+		"t1",
+		"Task-Alpha_01",
+		"0",
+		strings.Repeat("a", 96),
+	}
+	for _, id := range valid {
+		if !ValidScratchID(id) {
+			t.Errorf("ValidScratchID(%q) = false, want true", id)
+		}
+	}
+	invalid := []string{
+		"",
+		".",
+		"..",
+		"../assistant",
+		"..\\assistant",
+		"todo/sub",
+		"todo\\sub",
+		".persona-managed",
+		"-leading-dash",
+		"_leading_underscore",
+		"todo.with.dot",
+		"todo with space",
+		"todo\x00null",
+		"todo:colon",
+		strings.Repeat("a", 97),
+	}
+	for _, id := range invalid {
+		if ValidScratchID(id) {
+			t.Errorf("ValidScratchID(%q) = true, want false", id)
+		}
+	}
+}
+
+func TestScratchWorkspaceCapabilityAnnounced(t *testing.T) {
+	if !slices.Contains(Announced, ScratchWorkspace) {
+		t.Fatalf("Announced lacks %q", ScratchWorkspace)
+	}
+}
+
+// node_instance_v1 is announced: every node built from this code reports its instance in node.info.
+func TestNodeInstanceIsAnnounced(t *testing.T) {
+	if !slices.Contains(Announced, NodeInstance) {
+		t.Fatalf("Announced lacks %q", NodeInstance)
+	}
+	if slices.Contains(Required, NodeInstance) {
+		t.Fatalf("%q is required: managers must keep driving nodes from before it", NodeInstance)
+	}
+}
+
+// The hot-update names are a skeleton: reserved, stable, and never announced or required until the work lands.
+func TestReservedHotUpdateCapabilitiesAreNotAnnounced(t *testing.T) {
+	if !slices.Equal(Reserved, []string{"node_runner_v1", "node_hot_update_v1"}) {
+		t.Fatalf("reserved names changed: %v (names are never renamed or reused)", Reserved)
+	}
+	for _, c := range Reserved {
+		if slices.Contains(Announced, c) {
+			t.Errorf("reserved capability %q is announced before the feature exists", c)
+		}
+		if slices.Contains(Required, c) {
+			t.Errorf("reserved capability %q is required", c)
+		}
 	}
 }

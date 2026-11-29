@@ -355,10 +355,12 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 				s.Capabilities = caps
 			}
 			hasRuntimeRow := false
+			var companionPreview agyPreview
 			if runtimeID := agyRuntimeIDs[id]; runtimeID != "" {
 				seen[runtimeID] = true
-				if runtimeRow, ok := n.runtimes.agyPaneRuntimeRow(runtimeID); ok {
+				if runtimeRow, preview, ok := n.runtimes.agyPaneRuntimeRow(runtimeID); ok {
 					hasRuntimeRow = true
+					companionPreview = preview
 					if s.Model == "" {
 						s.Model = runtimeRow.Model
 					}
@@ -368,14 +370,11 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 					if s.ContextWindow == 0 && runtimeRow.ContextWindow > 0 {
 						s.ContextWindow = runtimeRow.ContextWindow
 					}
-					if s.OutputTokens == 0 && runtimeRow.OutputTokens > 0 {
-						s.OutputTokens = runtimeRow.OutputTokens
+					if s.OutputTokensValue() == 0 && runtimeRow.OutputTokensValue() > 0 {
+						s.SetOutputTokens(int(runtimeRow.OutputTokensValue()))
 					}
 					if s.UpdatedAt.IsZero() && !runtimeRow.UpdatedAt.IsZero() {
 						s.UpdatedAt = runtimeRow.UpdatedAt
-					}
-					if s.LastText == "" && runtimeRow.LastText != "" {
-						s.LastText = runtimeRow.LastText
 					}
 					// The companion has already applied the native rewind cut.
 					agyBackgroundTasks{running: runtimeRow.Background, ended: runtimeRow.BackgroundEnded()}.apply(&s)
@@ -391,12 +390,28 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 				conversation := agyConversations[id]
 				u, readable := n.agyTranscriptMeta(conversation)
 				if readable {
+					// Rev changes whenever the transcript does (its size), as on every transcript-backed row: the apps
+					// pull a session's new items from the light revs event, which carries only rows whose Rev changed
+					// (proto.Session.Rev, revsChanged). A pane the companion lists before its transcript is on this
+					// computer keeps Rev 0 until the file appears, so the pane's Rev only ever moves up from there.
+					if s.Rev == 0 && u.size > 0 {
+						s.Rev = u.size
+					}
+					transcriptAt := u.turn.lastTextAt
+					if transcriptAt.IsZero() {
+						transcriptAt = u.modTime
+					}
+					if u.turn.lastText != "" && companionPreview.text != "" && companionPreview.at.After(transcriptAt) {
+						u.turn.lastText = companionPreview.text
+					}
 					n.applyAgyTurnEvidence(&s, conversation, u.turn)
+				} else if s.LastText == "" && companionPreview.text != "" && n.agyConversation(id, a.PaneID) == conversation {
+					s.LastText = companionPreview.text
 				}
 				if hasRuntimeRow {
 					n.resolveAgyContext(&s, agyConversations[id])
 				} else {
-					n.mergeAgyTranscript(&s, u)
+					n.mergeAgyTranscript(&s, conversation)
 				}
 				n.agyPaneControls(&s, id)
 				n.agyPaneTitle(&s, agyConversations[id]) // its conversation's title, not the terminal's (agytitle.go)
@@ -593,7 +608,9 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 	parents, origins := n.offlineDesktop()
 	linkSideSessions(out, parents)           // the desktop app's side sessions under the sessions that started them (#5935)
 	linkHerdrChildren(out, agents)           // herdr's sub-agent terminals under the session of the terminal that started them
+	linkOrcaBotRuns(out, n.orcaBotHomes())   // an Orca bot's own runs under its Home Chat (orcabots.go, #16891)
 	placeClaudeDesktop(out, origins, n.home) // and in their projects (#8521)
+	n.joinFolderSpaces(out)                  // one folder, one space, whichever app placed a session there (folderspace.go)
 	if n.peer != nil {
 		n.noteCheckpointEnds(out)
 	}
@@ -666,10 +683,7 @@ func (n *Node) decorateIn(s *proto.Session, pass *codexListPass) {
 
 // decorateState restores metadata recorded when Persona started the session.
 func (n *Node) decorateState(s *proto.Session, managesModel bool) (sessionState, bool) {
-	st, ok := n.state.get(s.SessionID)
-	if ok && isCodexWaitID(s.SessionID) && st.Launcher == "" {
-		return sessionState{}, false // a manually discovered waiting row's pane binding is not an app start
-	}
+	st, ok := n.state.personaStart(s.SessionID)
 	if ok {
 		s.StartedByPersona = true
 		s.Launcher = st.Launcher
@@ -839,12 +853,13 @@ func (n *Node) publishGen(list []proto.Session, gen uint64) map[string]int64 {
 }
 
 func (n *Node) publishChecked(list []proto.Session, checkGen bool, gen uint64) map[string]int64 {
-	if n.botmuxPending() {
+	if n.botmuxPending() || !n.canPublishSessionList() {
 		return nil
 	}
 	if checkGen && n.outsideListGen.Load() != gen {
 		return nil
 	}
+	list = n.visibleSessions(list)
 	n.mu.Lock()
 	size := len(n.lastList)
 	n.mu.Unlock()
@@ -867,6 +882,42 @@ func (n *Node) publishChecked(list []proto.Session, checkGen bool, gen uint64) m
 		n.sendRevs(revs)
 	}
 	return revs
+}
+
+func (n *Node) canPublishSessionList() bool {
+	return !n.sessionListingPending.Load() && (!n.personaStartedSessionsOnly.Load() || !n.state.isLoading())
+}
+
+func (n *Node) sessionConfigReceived() {
+	if n.sessionListingPending.Swap(false) && n.sessionConfigReady != nil {
+		close(n.sessionConfigReady)
+	}
+}
+
+// visibleSessions is the list sent to the manager. Keep the full inventory for node operations such as update safety.
+func (n *Node) visibleSessions(list []proto.Session) []proto.Session {
+	if !n.personaStartedSessionsOnly.Load() {
+		return list
+	}
+	visible := []proto.Session{}
+	for i := range list {
+		if row := &list[i]; n.startedByPersona(row) {
+			visible = append(visible, *row)
+			visible[len(visible)-1].StartedByPersona = true
+		}
+	}
+	return visible
+}
+
+func (n *Node) startedByPersona(row *proto.Session) bool {
+	if owned, known := n.state.launchOrigin(row.SessionID); known {
+		return owned
+	}
+	if row.StartedByPersona {
+		return true
+	}
+	transcript := n.runtimes.transcriptOf(row.SessionID)
+	return transcript != "" && n.state.ownsLaunch(transcript)
 }
 
 // revsChanged records the list's revs and returns those that differ from the last pushed. Callers hold n.mu.
@@ -909,9 +960,6 @@ func (n *Node) codexPaneControls(s *proto.Session, rollout quickMeta) {
 	n.codexEffortRow(id, &s.Efforts, &s.Effort, rollout) // joined on its app-server: its effort (codex_effort.go)
 	n.codexTerminalRow(id, s, rollout)                   // on the terminal route: typed /model (codex_terminal_modes.go)
 	n.codexSpeedRow(s)
-	if len(s.ServiceTiers) == 0 {
-		n.terminalSpeedRow(s, rollout)
-	}
 	if s.ServiceTier == "" {
 		s.ServiceTier = rollout.speed.Tier
 	}

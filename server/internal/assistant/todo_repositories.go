@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/apierr"
@@ -24,13 +25,6 @@ type todoRepositoryStore interface {
 }
 
 var _ todoRepositoryStore = (*repositorystore.Store)(nil)
-
-// todoRepositoryRoleStore persists a single link role rewrite the manager classified, bumping the revision.
-type todoRepositoryRoleStore interface {
-	SetTodoRepositoryLinkRole(ctx context.Context, id, canonicalURL, role string) (repository.TaskSet, error)
-}
-
-var _ todoRepositoryRoleStore = (*repositorystore.Store)(nil)
 
 type todoPRLinkTitleStore interface {
 	SetTodoPRLinkTitle(ctx context.Context, id, canonicalURL, title string) error
@@ -167,9 +161,17 @@ func (s *Service) describeTodoRepositories(ctx context.Context, set repository.T
 		return set, err
 	}
 	catalog := doc.taskCatalog()
+	set.Repositories = slices.Clone(set.Repositories)
 	for i, row := range set.Repositories {
-		set.Repositories[i].CatalogState = repository.CatalogState(row, catalog)
-		s.describeProviderRow(&set.Repositories[i])
+		row.CatalogState = repository.CatalogState(row, catalog)
+		row.Links = slices.Clone(row.Links)
+		for j := range row.Links {
+			if row.Links[j].Role == "" {
+				row.Links[j].Role = repository.LinkRoleDelivery
+			}
+		}
+		s.describeProviderRow(&row)
+		set.Repositories[i] = row
 	}
 	return set, nil
 }

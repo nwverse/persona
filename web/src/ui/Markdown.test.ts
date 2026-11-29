@@ -214,8 +214,8 @@ describe("Mermaid blocks", () => {
   it("errors read in Chinese with the line, Mermaid's text kept", async () => {
     const { mermaidProblem } = await import("../lib/mermaid");
     const raw = "Parse error on line 3:\nflowchart TD A -->\n--------------^\nExpecting 'NODE', got 'EOF'";
-    expect(mermaidProblem(new Error(raw))).toEqual({ summary: "这张图有语法错误（第 3 行）", detail: raw });
-    expect(mermaidProblem(new Error("No diagram type detected")).summary).toBe("这张图画不出来");
+    expect(mermaidProblem(new Error(raw))).toEqual({ summary: "图表存在语法错误（第 3 行）", detail: raw });
+    expect(mermaidProblem(new Error("No diagram type detected")).summary).toBe("无法渲染此图表");
   });
 });
 
@@ -243,6 +243,15 @@ describe("conversation links", () => {
     expect(html).toContain('href="https://example.com/report.md"');
     expect(html).toContain('href="#heading"');
     expect(renderToStaticMarkup(createElement(Markdown, { text: "[另一个文件](./other.md)" }))).toContain('href="./other.md"');
+  });
+
+  it("keeps a parent-relative link without an href in ordinary Markdown", async () => {
+    const { renderToStaticMarkup } = await import("react-dom/server");
+    const { createElement } = await import("react");
+    const { Markdown } = await import("./Markdown");
+    const html = renderToStaticMarkup(createElement(Markdown, { text: "[Open](../x.md)" }));
+    expect(html).toMatch(/<a\b[^>]*>Open<\/a>/);
+    expect(html).not.toContain("href=");
   });
 
   it("passes machine context through both finished and streaming answers", async () => {

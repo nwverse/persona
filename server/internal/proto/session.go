@@ -5,6 +5,8 @@ import (
 	"math"
 	"slices"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // Claude Code's effort levels and permission modes (node/modes.go sets them; the hub checks a scheduled task's).
@@ -119,6 +121,16 @@ const (
 	// (#1917, interrupted.go in the node).
 	StatusInterrupted = "interrupted"
 )
+
+// LauncherRefreshSendWait leaves time for a terminal Claude send to check the provider, quit and resume the
+// conversation in place before typing. The node bounds preparation and the restart separately.
+const LauncherRefreshSendWait = 4 * time.Minute
+
+// CanRefreshTerminalLauncher identifies sends that may need the longer wait. Only the node knows which process
+// and launcher configuration are actually in the pane.
+func (s *Session) CanRefreshTerminalLauncher() bool {
+	return s.PaneID != "" && !s.Assistant && s.SourceKind == "" && (s.Agent == "claude" || s.Agent == "")
+}
 
 // Unified agent states (docs/protocol/agent-states.md).
 const (
@@ -286,8 +298,7 @@ type Session struct {
 	// largest windows are a few million tokens (Tokens32 saturates anything bigger).
 	ContextTokens int32 `json:"context_tokens,omitempty"`
 	ContextWindow int32 `json:"context_window,omitempty"`
-	// OutputTokens is cumulative generated output, not the latest context size or transcript revision.
-	OutputTokens int `json:"output_tokens,omitempty"`
+	// Cumulative generated output lives in SessionHierarchy; see OutputTokensValue / SetOutputTokens.
 	// Efforts are the levels session.modes takes for Effort when they are not Claude Code's (which the apps know): a
 	// Codex thread the phone drives through its app-server (node/codex_effort.go), its model's levels weakest first; a
 	// runtime's row of an agent that is not Claude Code's, as the runtime lists them (Paseo's, #8133; the node drops
@@ -561,6 +572,12 @@ const (
 	// TurnErrorImagesTooLarge: accumulated pictures in the conversation exceed the model API's size, count or dimension
 	// limit (#13045). Compacting the conversation clears older pictures so the failed turn can be sent again.
 	TurnErrorImagesTooLarge = "images_too_large"
+	// TurnErrorRuntimeStepDesync: the agent runtime itself cancelled the turn's queued tool steps and then failed on them
+	// (agy 1.5.19's "expected pending tool step at index N, got status CORTEX_STEP_STATUS_CANCELED" when another agy
+	// process revived the running conversation, #18239). The runtime sets it only when it did not cancel the turn itself
+	// and the error follows the turn's last input, with TurnErrorKind transient: the cancelled steps never ran, so the
+	// manager continues the conversation once per input (docs/assistant/agent-work.md "Runtime step desync").
+	TurnErrorRuntimeStepDesync = "runtime_step_desync"
 )
 
 // Codes a call refuses with when the assistant's conversation cannot start on a machine (docs/assistant/onboarding.md 4.6, 5.2):
@@ -635,6 +652,12 @@ const (
 	NotFoundNoTranscript   = "no_transcript"
 	NotFoundUnknownSession = "unknown_session"
 )
+
+// NotRunningEngine is the data.reason of a node's not_running refusal of a message to a session that is not live in an
+// engine that cannot bring it back from the phone (node/sendsafe.go notRunningRefusal), with data.engine the engine's
+// name. The hub words it in the request's language (apierr.Call, rpc-errors.not_running_engine); a not_running without
+// it (an older node, a runtime's own answer, a resume that never came up) keeps the node's words (#17044).
+const NotRunningEngine = "engine_cannot_reopen"
 
 // CodeTurnOverBackground is session.interrupt's answer when the Escape went to a session whose turn was already over
 // and only its background work (a background command, a subagent, a workflow) keeps it Working: nothing was
@@ -737,9 +760,9 @@ type NativeArchive struct {
 	// Archived is what the tool was asked for: archived (true) or restored.
 	Archived bool `json:"archived"`
 	// State: done (the tool has it so), pending (not yet: the machine offline, the agent working, an error; tried
-	// again), unsupported (the tool has no archive Persona can drive: the archive is Persona's alone).
+	// again), unsupported (the archive is Persona's alone because of a missing capability or a permanent refusal).
 	State string `json:"state"`
-	// Error is why the last try did not finish, while pending.
+	// Error is the reason for a failed attempt or an unavailable native archive.
 	Error string `json:"error,omitempty"`
 }
 
@@ -759,6 +782,11 @@ type ModelPick struct {
 	Launcher string `json:"launcher"`
 	Model    string `json:"model,omitempty"`
 	Effort   string `json:"effort,omitempty"`
+	// Runtime and Channel are the pick's two other dimensions (docs/assistant/execution-spec.md): the engine and the
+	// connection the launcher alias stands for. A newer client may send them without a launcher; the hub then finds
+	// the alias, and an older client keeps reading the launcher.
+	Runtime string `json:"runtime,omitempty"`
+	Channel string `json:"channel,omitempty"`
 }
 
 // UndeliveredMessage is one of Session.Undelivered: an owner's message its manager keeps after it could not go in.
@@ -778,6 +806,20 @@ type UndeliveredMessage struct {
 	// that computer's name. Error is then the whole line to show under the bubble ("Will send when … is back"), and
 	// Retry / Delete go to the session's held routes (POST /api/v1/sessions/{mid}/{sid}/held/{msg}/retry, DELETE …).
 	Computer string `json:"computer,omitempty"`
+	// Reason is set on an input of a logical conversation's delivery queue (assistant/logical_undelivered.go,
+	// docs/operations/logical-input-reconciliation.md "Delivery deadline"): why it has not gone in yet. Empty on the
+	// kept and held messages above, which say it in Error alone. Error is still the line in the owner's language.
+	Reason UndeliveredReason `json:"reason,omitempty"`
+	// Since is when the current wait began: the attempt's dispatch for awaiting_receipt, the queueing otherwise, the
+	// expiry for receipt_expired.
+	Since time.Time `json:"since,omitzero"`
+	// Deadline is when an awaiting_receipt attempt stops waiting for its receipt and expires (nothing is sent twice).
+	Deadline time.Time `json:"deadline,omitzero"`
+	// Ahead is how many inputs wait before this one; Behind how many wait after the one awaiting its receipt.
+	Ahead  int `json:"ahead,omitempty"`
+	Behind int `json:"behind,omitempty"`
+	// BlockedBy is the client_msg_id of the input a queued one waits behind (the one awaiting its receipt).
+	BlockedBy wireids.ClientMsgID `json:"blocked_by,omitempty"`
 }
 
 // UndeliveredMessage states.
@@ -785,6 +827,31 @@ const (
 	UndeliveredWaiting = "waiting"
 	UndeliveredFailed  = "failed"
 )
+
+// UndeliveredReason is UndeliveredMessage.Reason: a closed set.
+type UndeliveredReason string
+
+const (
+	// UndeliveredAwaitingReceipt: it was dispatched and its receipt is not in yet. Waiting, until Deadline.
+	UndeliveredAwaitingReceipt UndeliveredReason = "awaiting_receipt"
+	// UndeliveredBehindUnconfirmed: queued behind an input awaiting its receipt (BlockedBy). Waiting.
+	UndeliveredBehindUnconfirmed UndeliveredReason = "behind_unconfirmed"
+	// UndeliveredSwitchPending: queued while the conversation moves to another engine. Waiting.
+	UndeliveredSwitchPending UndeliveredReason = "switch_pending"
+	// UndeliveredQueued: queued and about to go in. Waiting.
+	UndeliveredQueued UndeliveredReason = "queued"
+	// UndeliveredReceiptExpired: no receipt came by its deadline; it left the queue and later input went on. Failed:
+	// it may have gone in, so the owner looks and picks Retry (sent once more, last in the queue) or Delete.
+	UndeliveredReceiptExpired UndeliveredReason = "receipt_expired"
+)
+
+func (r UndeliveredReason) Valid() bool {
+	switch r {
+	case UndeliveredAwaitingReceipt, UndeliveredBehindUnconfirmed, UndeliveredSwitchPending, UndeliveredQueued, UndeliveredReceiptExpired:
+		return true
+	}
+	return false
+}
 
 // QueueEdit is the answer to POST /api/v1/sessions/{mid}/{sid}/queue in a Persona conversation (node session.queue.edit,
 // docs/protocol/protocol.md): the messages that were queued before the edit, in order, and their photos for the composer

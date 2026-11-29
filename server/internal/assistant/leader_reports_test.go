@@ -46,7 +46,7 @@ func (e *todoEventEnv) worked(id string) {
 	gone := time.Now().UTC().Add(-time.Hour)
 	e.s.todos.mu.Lock()
 	t := e.s.todos.todos[id]
-	t.Agents = append(t.Agents, TodoAgent{MachineID: "mac", SessionID: "s-worked", LinkedAt: gone.Add(-time.Hour), ReleasedAt: &gone})
+	t.Agents = append(t.Agents, TodoAgent{MachineID: "mac", SessionID: "s-worked", Cwd: "/home/owner/work", LinkedAt: gone.Add(-time.Hour), ReleasedAt: &gone})
 	e.s.todos.mu.Unlock()
 }
 

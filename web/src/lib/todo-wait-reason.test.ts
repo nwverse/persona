@@ -135,7 +135,7 @@ describe("its words and color", () => {
   it("only Waiting changes: other statuses keep their words and tones", () => {
     const td = todo("run", "run");
     expect(todoLook(td, "working")).toEqual({ label: stateName("working"), tone: "amber" });
-    expect(todoLook(td, "needs_you")).toEqual({ label: stateName("needs_you"), tone: "amber" });
+    expect(todoLook(td, "needs_you")).toEqual({ label: stateName("needs_you"), tone: "attention" });
     expect(todoLook(td, "follow_up")).toEqual({ label: stateName("follow_up"), tone: "idle" });
     expect(waitOf(td, "working", lookup)).toBeUndefined();
     expect(statusWord("working")).toBe(stateName("working"));
@@ -194,7 +194,7 @@ describe("todoLook for open PRs and concerns without active agents", () => {
     expect(todoLook({ ...prWait, wait: { kind: "pr_merge", waiting_on: "PR #55", pr_blockers: ["changes_requested"] } }, "not_started", undefined, undefined, NOW))
       .toEqual({ label: "需要修改", tone: "amber" });
     expect(todoLook({ ...prWait, wait: { kind: "pr_merge", waiting_on: "PR #55" } }, "not_started", undefined, undefined, NOW))
-      .toEqual({ label: "等合入", tone: "idle" });
+      .toEqual({ label: "待合入", tone: "idle" });
     const concern: Todo = { id: "c1", title: "Concern", kind: "concern", created_at: fresh, updated_at: fresh };
     expect(todoLook(concern, "not_started", undefined, undefined, NOW)).toEqual({ label: "跟进中", tone: "idle" });
   });

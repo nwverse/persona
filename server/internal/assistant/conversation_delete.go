@@ -318,12 +318,12 @@ func (s *Service) deleteConversation(ctx context.Context, machine, id string) er
 			c = row
 		}
 	}
-	queued, readable := s.queuedRelays()
+	waiting, readable := s.relayWaitingFor(id)
 	if !readable {
 		return i18n.Err("assistant-conversation_delete.queue_unavailable")
 	}
 	if c.Starting || c.Status == proto.StatusWorking || c.Status == proto.StatusBlocked || c.PendingInteractions > 0 || backgroundRunning(c) ||
-		(c.Compaction != nil && c.Compaction.State == proto.CompactionRunning) || len(c.Queued) > 0 || len(queued[id]) > 0 {
+		(c.Compaction != nil && c.Compaction.State == proto.CompactionRunning) || len(c.Queued) > 0 || waiting {
 		return &rpc.Error{Code: "conversation_busy", Message: i18n.T(s.lang(ctx), "assistant-conversation_delete.busy")}
 	}
 	if err := s.ensureTodosLoaded(ctx); err != nil {
@@ -386,6 +386,30 @@ func (s *Service) deleteConversation(ctx context.Context, machine, id string) er
 }
 
 func (s *Service) conversationDeleteRoutes() {
+	s.handle(assistantwire.ConversationDeletePreviewRoute, func(w http.ResponseWriter, r *http.Request) {
+		if !fullRole(r) {
+			apierr.Write(w, http.StatusForbidden, i18n.Err("http-status.forbidden"))
+			return
+		}
+		id, machine := r.PathValue("id"), r.URL.Query().Get("machine_id")
+		if !validSessionID(id) || machine == "" {
+			apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-conversation_delete.invalid"))
+			return
+		}
+		st, ok := s.store().(interface {
+			CountConversationAssistantPages(context.Context, string, string) (int, error)
+		})
+		if !ok {
+			apierr.Write(w, http.StatusServiceUnavailable, i18n.Err("http-status.unavailable"))
+			return
+		}
+		count, err := st.CountConversationAssistantPages(r.Context(), s.canonicalMachine(machine), id)
+		if err != nil {
+			apierr.Call(w, err)
+			return
+		}
+		apierr.WriteJSON(w, map[string]int{"dashboard_count": count})
+	})
 	s.handle("DELETE /api/v1/assistant/conversations/{id}", func(w http.ResponseWriter, r *http.Request) {
 		if !fullRole(r) {
 			apierr.Write(w, http.StatusForbidden, i18n.Err("assistant-model_pick.err_role"))
@@ -424,6 +448,9 @@ func (s *Service) deletedConversationRequest(r *http.Request) error {
 		return nil
 	}
 	id, rest, _ := strings.Cut(path, "/")
+	if r.Method == "GET" && rest == "delete-preview" {
+		return s.conversationAvailable(r.Context(), r.URL.Query().Get("machine_id"), id)
+	}
 	if r.Method == "DELETE" && rest == "" {
 		return nil
 	}
@@ -432,7 +459,7 @@ func (s *Service) deletedConversationRequest(r *http.Request) error {
 
 func conversationContentEvent(kind string) bool {
 	switch kind {
-	case "assistant_feed", "assistant_view", "assistant_view_action", "assistant_view_block":
+	case string(assistantwire.FeedItemChanged), "assistant_view", "assistant_view_action", "assistant_view_block":
 		return true
 	}
 	return false

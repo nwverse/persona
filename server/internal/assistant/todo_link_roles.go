@@ -2,28 +2,29 @@ package assistant
 
 import (
 	"strings"
+	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/lazyre"
 )
 
-// Link roles are decided twice, without any network call on the report path: prose that explicitly frames a PR as
-// related work or background marks it reference at import; the acceptance gate additionally uses forge ownership
-// evidence (supervise_review_delivery.go). Anything not provably a reference stays delivery, preserving the old gate.
-
 var (
-	// referenceLineRe matches a line opened by a related-work marker or an explicit "background:" marker; every link
-	// on such a line is a reference. The (?m) flags anchor ^/$ to line boundaries rather than the whole report.
-	referenceLineRe = lazyre.New(`(?im)^\s*(?:[-*]\s*)?(?:(?:related\s+(?:work|prs?|pull\s+requests?)|see\s+also|references?)\b|background\s*:)`) // i18n-ignore: matches Agent report prose
+	// Each link on a line opened by a related-work or background marker is a reference.
+	referenceLineRe = lazyre.New(`(?i)^\s*(?:[-*]\s*)?(?:\*\*)?(?:(?:related\s+(?:work|prs?|pull\s+requests?)|upstream\s+(?:prs?|pull\s+requests?)|see\s+also|references?)\b|background\s*:` +
+		`|参考|上游(?:依赖|编译修复|补丁|修复)?\s*(?:PR|MR|[：:])|相关(?:工作|链接|\s*(?:PR|MR|[：:]))|非本任务` + // i18n-ignore: matches Agent report prose
+		`|関連(?:作業|資料|\s*(?:PR|MR|プルリク|[：:]))|上流(?:側)?の?\s*(?:PR|MR|プルリク|[：:]))`) // i18n-ignore: matches Agent report prose
 	// referenceClauseRe matches an in-sentence disclaimer that a named PR is related work, explicitly framed as
 	// background or not this task's delivery. A bare "background" is deliberately not enough: ordinary delivery
 	// prose ("fixed the background sync worker in <PR>") must keep the delivery role. Only links inside the same
 	// sentence carry the marker, so a delivery PR in the next sentence keeps its role.
-	referenceClauseRe = lazyre.New(`(?i)(?:related\s+work|background(?:\s+work)?\s*:|(?:as|for|is)\s+background(?:\s+work)?\b|not\s+this\s+(?:task|research|work)'?s?\s+delivery|not\s+(?:our|my)\s+delivery|rather\s+than\s+(?:this|our|my)\s+delivery)`) // i18n-ignore: matches Agent report prose
-	citationBlockRe   = lazyre.New(`(?s)<oai-mem-citation>.*?</oai-mem-citation>`)
+	referenceClauseRe = lazyre.New(`(?i)(?:related\s+work|background(?:\s+work)?\s*:|(?:as|for|is)\s+background(?:\s+work)?\b|not\s+this\s+(?:task|research|work)'?s?\s+delivery|not\s+(?:our|my)\s+delivery|rather\s+than\s+(?:this|our|my)\s+delivery` +
+		`|(?:仅|供|作为)参考|参考(?:历史|资料|情報|まで|として)|上游(?:的)?(?:依赖|编译修复|补丁|修复)?\s*(?:PR|MR)|非本任务|不是本任务的?(?:交付|产出)|已由他人` + // i18n-ignore: matches Agent report prose
+		`|上流(?:の|側の)\s*(?:PR|MR|プルリク)|本(?:件|タスク)の(?:成果|納品物)ではない|(?:他(?:の担当者|人)|別の担当者)(?:が(?:対応|実装|作成|修正)(?:済み|した)|による\s*(?:PR|MR|プルリク)))`) // i18n-ignore: matches Agent report prose
+	citationBlockRe = lazyre.New(`(?s)<oai-mem-citation>.*?</oai-mem-citation>`)
 )
 
-// referenceReportLinks returns the raw URLs in an Agent report that prose or citation metadata frames as references
-// rather than delivery artifacts. It only reads the report text; callers still run the forge-ownership check.
+// referenceReportLinks recognizes historical reference wording for unbound tasks using legacy single-PR extraction.
+// Links outside that fallback get their roles from stored bindings and structured closeout artifacts.
 func referenceReportLinks(text string, raws []string) map[string]bool {
 	out := map[string]bool{}
 	if strings.TrimSpace(text) == "" || len(raws) == 0 {
@@ -57,6 +58,93 @@ func referenceReportLinks(text string, raws []string) map[string]bool {
 		}
 	}
 	return out
+}
+
+// legacyReportPR accepts one distinct candidate. A lone prose reference counts as a mention and is never eligible
+// for delivery. Runtime citations cannot select a PR.
+func legacyReportPR(text string) (pr string, seen, reference bool) {
+	text = citationBlockRe.ReplaceAllString(text, "")
+	raws := prLink.FindAllString(text, -1)
+	references := referenceReportLinks(text, raws)
+	first, firstKey, prKey := "", "", ""
+	multiple := false
+	for _, raw := range raws {
+		key := reportLinkKey(raw)
+		if first == "" {
+			first, firstKey = raw, key
+		}
+		multiple = multiple || key != firstKey
+		if references[raw] {
+			continue
+		}
+		if pr == "" {
+			pr, prKey = raw, key
+		} else if key != prKey {
+			return "", true, false
+		}
+	}
+	if pr == "" && first != "" && !multiple {
+		return first, true, true
+	}
+	return pr, first != "", false
+}
+
+// reportBindingsBlockLegacy allows the legacy fallback with reference-only repositories. A target repository
+// awaiting its first delivery or an existing reference to the candidate requires an explicit report.
+func reportBindingsBlockLegacy(rows []repository.TaskRepository, pr string) bool {
+	key := reportLinkKey(pr)
+	for _, row := range rows {
+		if len(row.Links) == 0 {
+			return true // a repository with no links is a delivery target
+		}
+		for _, link := range row.Links {
+			if link.Role != repository.LinkRoleReference || key != "" && reportLinkKey(link.CanonicalURL) == key {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// reportBindingsBlockAcceptedLegacy checks bindings at stage write time, after ownership verification has saved
+// pr itself as a delivery link: another delivery link, an unlinked target repository, or a reference for pr still blocks.
+func reportBindingsBlockAcceptedLegacy(rows []repository.TaskRepository, pr string) bool {
+	key := reportLinkKey(pr)
+	if key == "" {
+		return reportBindingsBlockLegacy(rows, pr)
+	}
+	for _, row := range rows {
+		if len(row.Links) == 0 {
+			return true
+		}
+		for _, link := range row.Links {
+			linkKey := reportLinkKey(link.CanonicalURL)
+			if link.Role == repository.LinkRoleReference {
+				if linkKey == key {
+					return true
+				}
+				continue
+			}
+			if linkKey != key {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func reportLinkKey(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	if i := strings.IndexAny(raw, "?#"); i >= 0 {
+		raw = raw[:i]
+	}
+	raw = strings.TrimRight(raw, "/")
+	if _, link, err := repository.ParseTaskLink(raw); err == nil {
+		return link.CanonicalURL
+	}
+	return raw
 }
 
 // containsURL reports whether text contains raw as a complete URL, not as a prefix of a longer address. A match whose
@@ -104,7 +192,7 @@ func splitSentencesKeepingURLs(line string, raws []string) []string {
 	for i, r := range line {
 		if (r == '.' || r == ';' || r == '。' || r == '；') && !protected[i] {
 			out = append(out, line[start:i])
-			start = i + 1
+			start = i + utf8.RuneLen(r)
 		}
 	}
 	out = append(out, line[start:])

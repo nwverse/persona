@@ -71,6 +71,11 @@ const RepositoryNamespace = "repo"
 // contribution. A provider answers them with ext.Methods under this namespace.
 const OffloadNamespace = "offload"
 
+// CloudNamespace is the cloud_hosts extension point's: the manager asks cloud.instances, cloud.instance, cloud.action
+// and the optional cloud.snapshots (schema/extension/cloud.schema.json), with the cloud_hosts item's id as the
+// contribution. A provider answers them with ext.Methods under this namespace.
+const CloudNamespace = "cloud"
+
 // SentNamespace is the hub's own namespace for the sent-as-user ledger: RecordSent is sent.record.
 const SentNamespace = "sent"
 
@@ -164,6 +169,16 @@ func CannotSend(why string) error { return &Error{Code: wire.ChannelErrorCodeCan
 // KBList is one kind's entities, a page at a time (next_offset).
 func (h *Hub) KBList(ctx context.Context, p wire.KBListParams) (wire.KBListResult, error) {
 	return callHub[wire.KBListResult](ctx, h, "kb.list", p)
+}
+
+// KBImportCheckpoint reads the selected import's current progress.
+func (h *Hub) KBImportCheckpoint(ctx context.Context) (wire.KBImportCheckpointResult, error) {
+	return callHub[wire.KBImportCheckpointResult](ctx, h, "kb.import_checkpoint", wire.KBImportCheckpointParams{})
+}
+
+// KBSentMarkers reads sent-as-user annotations for the approved import and day.
+func (h *Hub) KBSentMarkers(ctx context.Context, p wire.KBSentMarkersParams) (wire.KBSentMarkersResult, error) {
+	return callHub[wire.KBSentMarkersResult](ctx, h, "kb.sent_markers", p)
 }
 
 // KBRecent is what came in from every source since a time, newest first, a page at a time (next_offset).

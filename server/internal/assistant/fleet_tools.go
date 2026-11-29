@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -124,8 +125,17 @@ func (s *Service) sessionMCPTools(ctx context.Context, machine, session string, 
 
 // Discovery with a cursor must distinguish a denied/empty list from a failed
 // state read. Otherwise the failed list is cached until an unrelated link changes.
-func (s *Service) sessionMCPToolsChecked(ctx context.Context, machine, session string, assistant, guestHint bool) (result []proto.Tool, resultErr error) {
-	defer func() { result = localizedMCPTools(result, s.toolLanguage(ctx)) }()
+func (s *Service) sessionMCPToolsChecked(ctx context.Context, machine, session string, assistant, guestHint bool) ([]proto.Tool, error) {
+	return s.sessionMCPToolsVisible(ctx, machine, session, assistant, guestHint, s.toolVisibilityDecision(ctx, machine, session, true))
+}
+
+func (s *Service) sessionMCPToolsVisible(ctx context.Context, machine, session string, assistant, guestHint bool, visibility assistantwire.ToolVisibilityDecision) (result []proto.Tool, resultErr error) {
+	if visibility.Mode == assistantwire.ToolVisibilityFailClosed {
+		return []proto.Tool{}, nil
+	}
+	defer func() {
+		result = localizedMCPTools(visibility.Filter(result, compat.MCPToolIdentity), s.toolLanguage(ctx))
+	}()
 	if assistant && !s.assistantDiscovery(ctx, machine, session) {
 		s.logf("mcp tools: assistant discovery denied for machine %s session %s (tool_set=%q); falling back to agent tools", machine, short(session), toolSetOf(ctx))
 		s.noteAssistantDenied(ctx, machine, session, "mcp.tools")
@@ -142,6 +152,26 @@ func (s *Service) sessionMCPToolsChecked(ctx context.Context, machine, session s
 			return []proto.Tool{}, nil
 		}
 		return guestTools(s.larkModule().HandoffTools(), allowed), nil
+	}
+	// A group guest lists the reply tool and the owner-listed connector tools (bot_guest.go).
+	if key, group, err := s.groupGuestOf(ctx, machine, session); guest && err == nil && group {
+		_ = key
+		if s.isWorkMachine(machine) {
+			return []proto.Tool{}, nil
+		}
+		// The connector tools come from the extensions' own list, agent-facing and assistant-only. mcpTools builds its
+		// list from the built-in catalog and panics on a connector's name.
+		var connectorTools []proto.Tool
+		if s.ext != nil {
+			agents, assistantOnly := s.ext.AgentTools(ctx, true)
+			for _, t := range append(agents, assistantOnly...) {
+				if s.ext.ConnectorTool(t.Name) {
+					connectorTools = append(connectorTools, t)
+				}
+			}
+		}
+		tools := guestTools(append(s.larkModule().HandoffTools(), connectorTools...), allowed)
+		return slices.DeleteFunc(tools, func(t proto.Tool) bool { return isPrivateKnowledgeTool(t.Name) }), nil
 	}
 	if _, room, err := s.roomOf(ctx, machine, session); guest && err == nil && room {
 		if s.isWorkMachine(machine) {
@@ -169,6 +199,9 @@ func (s *Service) sessionMCPToolsChecked(ctx context.Context, machine, session s
 			tools = append(tools, s.spaceTools(ctx, machine, session)...) // space_state_update (track_space_md.go)
 		}
 		if !assistant {
+			if s.agentKnowledgeAllowed(ctx, machine, session) {
+				tools = append(tools, toolsNamed(agentKnowledgeToolNames)...)
+			}
 			tools = append(tools, s.leaderTools(ctx, machine, session)...)
 			tools = append(tools, s.spawnTools(ctx, machine, session)...)
 		}
@@ -187,7 +220,7 @@ func (s *Service) sessionMCPToolsChecked(ctx context.Context, machine, session s
 		return []proto.Tool{}, nil
 	}
 	tools := guestTools(s.mcpTools(ctx, assistant), allowed)
-	return slices.DeleteFunc(tools, func(t proto.Tool) bool { return isKnowledgeFolderTool(t.Name) }), nil
+	return slices.DeleteFunc(tools, func(t proto.Tool) bool { return isPrivateKnowledgeTool(t.Name) }), nil
 }
 
 // guestRefuses refuses a guest conversation's call of a tool it was not given (and any call of one the hub cannot
@@ -200,7 +233,7 @@ func (s *Service) guestRefuses(ctx context.Context, machine, session, name strin
 		return proto.TextResult("tool unavailable for the moment: "+name, true), true
 	case !guest && guestHint:
 		return proto.TextResult("unknown tool "+name, true), true
-	case guest && (isKnowledgeFolderTool(name) || !slices.Contains(allowed, name)):
+	case guest && (isPrivateKnowledgeTool(name) || !slices.Contains(allowed, name)):
 		return proto.TextResult("unknown tool "+name, true), true
 	}
 	return proto.ToolResult{}, false
@@ -209,6 +242,10 @@ func (s *Service) guestRefuses(ctx context.Context, machine, session, name strin
 // mcpCall runs one: a connector's, Cua's or ego's at the hub (it says whether it is one of them), else the
 // assistant's own (for its conversations), else the phone's.
 func (s *Service) mcpCall(ctx context.Context, machine, session, name string, args json.RawMessage, assistant bool) proto.ToolResult {
+	name = compat.MCPToolIdentity(name)
+	if err := s.toolVisibilityRefusal(ctx, machine, session, name); err != nil {
+		return proto.TextResult(i18n.Localize(err, s.lang(ctx)), true)
+	}
 	return s.mcpCallWithOrigin(ctx, machine, session, name, args, assistant, "")
 }
 
@@ -254,6 +291,12 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 	}
 	if isKnowledgeFolderTool(name) && !assistant {
 		return s.Tool(ctx, ToolCall{Name: name, Arguments: args, MachineID: machine, SessionID: session})
+	}
+	if slices.Contains(agentKnowledgeToolNames, name) {
+		if assistant || !s.agentKnowledgeAllowed(ctx, machine, session) {
+			return proto.TextResult("unknown tool "+name, true)
+		}
+		return s.agentKnowledgeCall(ctx, name, args)
 	}
 	if s.ext != nil { // the connectors', Cua's, ego's: ctx is the node's call (its caller going away withdraws a card)
 		if s.ext.ConnectorTool(name) { // a connector is told where the call comes from (connector_context.go)
@@ -393,6 +436,9 @@ func (s *Service) mailAttachment(ctx context.Context, machine string, req proto.
 	// Not named "name": the i18n key check resolves constants by name across the package, and a constant called
 	// name would turn every "prefix."+name text wrapper into one whole key.
 	const saveAttachmentTool = "mail_save_attachment"
+	if err := s.toolVisibilityRefusal(ctx, machine, req.SessionID, saveAttachmentTool); err != nil {
+		return proto.MailAttachment{}, err
+	}
 	if s.isWorkMachine(machine) {
 		return proto.MailAttachment{}, errors.New(i18n.T(s.lang(ctx), "assistant-privacy.tool_denied"))
 	}

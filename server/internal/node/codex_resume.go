@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -20,7 +21,8 @@ import (
 // is left out of the words, as at the start); one started elsewhere (`codex` in a terminal, since closed) lists as a
 // Codex history row and comes back in the directory its rollout names, through the launcher the caller picked when
 // that one runs Codex, else plain codex. Afterwards it is Persona's like any other: retired and resumed again the same
-// way.
+// way. Orca resumes it as herdr does (#17044): a new terminal in the Orca worktree holding its directory, `cd` there,
+// then codex-start; the stock launcher with Orca's own Codex arguments, as a new start of it there.
 //
 // Only a thread nothing has open: no app-server owns it (codex_remote.go: sends go there), no process holds its
 // rollout (a Codex CLI still running it, the Codex App's own app-server: a second writer would fork it), no Codex App
@@ -51,7 +53,7 @@ func (n *Node) codexResumableIn(ctx context.Context, id string, pass *codexListP
 		return false
 	}
 	kind := n.startKind(n.withResumeHost(ctx, id))
-	if _, runtime := engineRuntimes[kind]; runtime || kind == proto.EngineOrca {
+	if _, runtime := engineRuntimes[kind]; runtime { // herdr, Herdr App, Orca (#17044), Tern open the terminal; a runtime does not
 		return false
 	}
 	if _, err := hostCapFor[host.Launcher](n, kind); err != nil {
@@ -94,10 +96,18 @@ func (n *Node) codexResumableIn(ctx context.Context, id string, pass *codexListP
 		}
 	}
 	m, ok := metaOfIn(src.home, src.path, pass)
-	if !ok || n.codexEncryptedFailed(id, m) || desktop && n.codexTurnRunning(src, m) {
+	if !ok {
 		return false
 	}
-	return !m.sub && m.cwd != ""
+	// The turn state is the session scan's (quickMeta), not the rollout header's.
+	var turn quickMeta
+	if st, err := os.Stat(src.path); err == nil {
+		turn = n.meta(src.path, st)
+	}
+	if n.codexEncryptedFailed(id, turn) || desktop && n.codexTurnRunning(src, turn) {
+		return false
+	}
+	return !m.sub && m.cwd != "" && !n.codexWriterLockHeld(src)
 }
 
 // codexRemoteConnecting: an app-server of home is configured but not connected yet.
@@ -243,6 +253,7 @@ func (n *Node) resumeCodexThread(ctx context.Context, id, launcher, text string,
 		codexResumes.Delete(id)
 	}
 	if (!complete || st.AppMode != previousMode) && (err == nil || maybeDelivered(err)) {
+		st.ExternalResume = !n.state.ownsLaunch(id)
 		// Kept even when the start was not confirmed: the Codex may be up in its tab by now, and it is Persona's.
 		if a, ok := n.agent(id); ok {
 			st.Pane = a.PaneID

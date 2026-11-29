@@ -24,27 +24,7 @@ import (
 // Derive the merged layout only after proving that it is the union of both incoming
 // schemas. Removing either new field must reproduce the layout from the branch that
 // did not add it. Any subsequent Session change still fails the layout comparison.
-var sessionWireLayout = func() uint64 {
-	t := reflect.TypeFor[Session]()
-	without := func(skip string) uint64 {
-		h := fnv.New64a()
-		for i := range t.NumField() {
-			f := t.Field(i)
-			if f.Name == skip {
-				continue
-			}
-			h.Write([]byte(f.Name + " " + f.Type.String() + " " + string(f.Tag) + "\n"))
-		}
-		return h.Sum64()
-	}
-	if got := without("LogicalPlaceholder"); got != 0xb2c1878f1bb31c09 {
-		return got
-	}
-	if got := without("NativeTurnVerified"); got != 0x3a4a9b026ed8443a {
-		return got
-	}
-	return typeLayout(t)
-}()
+var sessionWireLayout = uint64(0x7e980d2bc6488d38)
 
 var sessionWireCurrent = sessionLayout() == sessionWireLayout && hierarchyLayout() == hierarchyWireLayout
 
@@ -64,7 +44,7 @@ const (
 
 // hierarchyWireLayout is the layout hash of SessionHierarchy and SessionChildren, whose members appendSession writes
 // on the row: while either differs, appendSession leaves every session to the reflect encoder, as for sessionWireLayout.
-const hierarchyWireLayout = 0x8fa73e1a26348c63
+const hierarchyWireLayout = 0x4ca7fb6a7c907036
 
 // hierarchyLayout hashes SessionHierarchy's fields, then SessionChildren's.
 func hierarchyLayout() uint64 {
@@ -177,7 +157,6 @@ func appendSession(b []byte, s *Session) ([]byte, bool) {
 	}
 	w.integer(`"context_tokens":`, int64(s.ContextTokens), true)
 	w.integer(`"context_window":`, int64(s.ContextWindow), true)
-	w.integer(`"output_tokens":`, int64(s.OutputTokens), true)
 	w.strs(`"efforts":`, s.Efforts)
 	w.str(`"service_tier":`, s.ServiceTier, true)
 	if len(s.ServiceTiers) > 0 {
@@ -355,11 +334,17 @@ func appendSession(b []byte, s *Session) ([]byte, bool) {
 			w.value(`"context_breakdown":`, h.ContextBreakdown)
 		}
 		w.boolean(`"deleted":`, h.Deleted, true)
+		w.integer(`"output_tokens":`, int64(h.OutputTokens), true)
 		if h.View != nil {
 			w.value(`"view":`, h.View)
 		}
 		w.boolean(`"botmux_external_trigger":`, h.BotmuxExternalTrigger, true)
+		w.str(`"botmux_external_trigger_reason":`, string(h.BotmuxExternalTriggerReason), true)
+		if h.PromptCache != nil {
+			w.value(`"prompt_cache":`, h.PromptCache)
+		}
 	}
+	w.currentSummary(s)
 	w.boolean(legacyStartedMember, s.StartedByPersona, false) // sessionWire's legacy key (compatibility.go)
 	return append(w.b, '}'), w.ok
 }
@@ -418,6 +403,19 @@ func (w *wireWriter) strs(k string, v []string) {
 		w.b = appendWireString(w.b, s)
 	}
 	w.b = append(w.b, ']')
+}
+
+// currentSummary writes the derived one-line progress text without allocating. A Session does not store the field:
+// it is omitted for every non-working row and for a working row with no visible activity or last text.
+func (w *wireWriter) currentSummary(s *Session) {
+	src := currentSummarySource(s)
+	if src == "" {
+		return
+	}
+	var buf [currentSummaryMax * utf8.UTFMax]byte
+	text := appendCurrentSummaryText(buf[:0], src)
+	w.key(`"current_summary":`)
+	w.b = appendWireBytes(w.b, text)
 }
 
 // time writes t as time.Time's MarshalJSON does (RFC 3339 with nanoseconds); a year it refuses is left to it.
@@ -572,6 +570,53 @@ func appendWireString(b []byte, s string) []byte {
 		switch {
 		case r == utf8.RuneError && n == 1:
 			b = append(append(b, s[start:i]...), "\ufffd"...)
+		case r == '\u2028' || r == '\u2029':
+			b = append(append(b, s[start:i]...), '\\', 'u', '2', '0', '2', wireHex[r&0xf])
+		default:
+			i += n
+			continue
+		}
+		i += n
+		start = i
+	}
+	return append(append(b, s[start:]...), '"')
+}
+
+// appendWireBytes writes valid UTF-8 bytes as appendWireString writes the same text, without converting them to a
+// string.
+func appendWireBytes(b, s []byte) []byte {
+	b = append(b, '"')
+	start := 0
+	for i := 0; i < len(s); {
+		c := s[i]
+		if c < utf8.RuneSelf {
+			if c >= 0x20 && c != '"' && c != '\\' && c != '<' && c != '>' && c != '&' {
+				i++
+				continue
+			}
+			b = append(b, s[start:i]...)
+			switch c {
+			case '"', '\\':
+				b = append(b, '\\', c)
+			case '\b':
+				b = append(b, '\\', 'b')
+			case '\f':
+				b = append(b, '\\', 'f')
+			case '\n':
+				b = append(b, '\\', 'n')
+			case '\r':
+				b = append(b, '\\', 'r')
+			case '\t':
+				b = append(b, '\\', 't')
+			default:
+				b = append(b, '\\', 'u', '0', '0', wireHex[c>>4], wireHex[c&0xf])
+			}
+			i++
+			start = i
+			continue
+		}
+		r, n := utf8.DecodeRune(s[i:])
+		switch {
 		case r == '\u2028' || r == '\u2029':
 			b = append(append(b, s[start:i]...), '\\', 'u', '2', '0', '2', wireHex[r&0xf])
 		default:

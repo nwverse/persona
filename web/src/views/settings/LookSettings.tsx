@@ -15,6 +15,15 @@ import {
 import { RECENT_COUNTS, setRecentCount, useRecentCount } from "../../lib/sidebar-recent";
 import { setSidebarUsageShown, useSidebarUsageShown } from "../../lib/sidebar-usage";
 import { setSidebarIconMode, SIDEBAR_ICON_MODES, useSidebarIconMode, type SidebarIconMode } from "../../lib/sidebar-icons";
+import {
+  AGENT_ICON_BACKDROPS,
+  setAgentEngineBadgeShown,
+  setAgentIconBackdrop,
+  useAgentEngineBadgeShown,
+  useAgentIconBackdrop,
+  type AgentIconBackdrop,
+} from "../../lib/agent-avatar-style";
+import { PHONE_NAV_MODES, setPhoneNavMode, usePhoneNavMode, type PhoneNavMode } from "../../lib/phone-nav";
 import { usePersona } from "../assistant/Persona";
 import { Segmented } from "../assistant/parts";
 import { Slider } from "../../ui/Slider";
@@ -253,6 +262,16 @@ export function SidebarIconsRow() {
   );
 }
 
+/** "Phone navigation" (lib/phone-nav.ts): the top bar's switch, the default, or a tab bar along the bottom. */
+export function PhoneNavRow() {
+  const mode = usePhoneNavMode();
+  return (
+    <Row label={t("ui-look.phone_nav")} hint={t("ui-look.phone_nav_hint")} wrapHint stackOnNarrow anchor="phone-nav">
+      <Segmented<PhoneNavMode> label={t("ui-look.phone_nav")} value={mode} options={PHONE_NAV_MODES.map((v) => ({ v, label: t(`ui-look.phone_nav_${v}`) }))} onChange={setPhoneNavMode} />
+    </Row>
+  );
+}
+
 /** "Window style" (#16607): Default (opaque surfaces) or Liquid Glass (translucent frosted material + macOS vibrancy). */
 export function SurfaceStyleRow() {
   const style = useSurfaceStyle();
@@ -270,7 +289,7 @@ export function SurfaceStyleRow() {
               value={translucency}
               min={0}
               max={100}
-              step={2}
+              step={5}
               label={t("ui-look.glass_translucency")}
               valueText={`${translucency}%`}
               onInput={setGlassTranslucency}
@@ -292,5 +311,26 @@ export function SidebarUsageRow() {
     <Row label={t("ui-look.sidebar_usage")} hint={t("ui-look.sidebar_usage_hint")} wrapHint anchor="sidebar-usage">
       <Switch on={on} onChange={setSidebarUsageShown} label={t("ui-look.sidebar_usage")} />
     </Row>
+  );
+}
+
+/** Agent icon presentation options: optional circular disc backdrop (default bare) and hosting-engine corner badge (default shown). */
+export function AgentIconStyleRows() {
+  const backdrop = useAgentIconBackdrop();
+  const badgeShown = useAgentEngineBadgeShown();
+  return (
+    <>
+      <Row label={t("ui-look.agent_icon_backdrop")} hint={t("ui-look.agent_icon_backdrop_hint")} wrapHint stackOnNarrow anchor="agent-icon-backdrop">
+        <Segmented<AgentIconBackdrop>
+          label={t("ui-look.agent_icon_backdrop")}
+          value={backdrop}
+          options={AGENT_ICON_BACKDROPS.map((v) => ({ v, label: t(`ui-look.agent_icon_backdrop_${v}`) }))}
+          onChange={setAgentIconBackdrop}
+        />
+      </Row>
+      <Row label={t("ui-look.agent_engine_badge")} hint={t("ui-look.agent_engine_badge_hint")} wrapHint anchor="agent-engine-badge">
+        <Switch on={badgeShown} onChange={setAgentEngineBadgeShown} label={t("ui-look.agent_engine_badge")} />
+      </Row>
+    </>
   );
 }

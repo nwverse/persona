@@ -3,9 +3,9 @@
 // decision table of docs/design/proposals/todos-redesign.md 6.3. The rules are pinned by the shared cases in
 // spec/fixtures/todo-view and spec/fixtures/todo-counts, whose READMEs list every rule, line key and judgement call.
 //
-// It is pure: no IO and no clock (the caller passes now), and it imports only the standard library, proto (the
-// sessions as the apps get them) and assistantwire (the wire types). Its input, Facts, is the to-do as GET
-// /api/v1/todos lists it, decoded from the same JSON, plus what the row does not carry: the linked sessions, the steps
+// It is pure: no IO and no clock (the caller passes now), and it imports only the standard library and wire
+// packages. Its input, Facts, is the to-do as GET /api/v1/todos lists it, decoded from the same JSON, plus what
+// the row does not carry: the linked sessions, the steps
 // and the owner's zone. The manager's adapter (internal/assistant/todo_projection.go) builds it; the legacy triage
 // (internal/assistant/todo_triage.go) keeps serving the direction tree and leader reports until they read the view.
 package projection
@@ -21,6 +21,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // Facts is one to-do as the projection reads it. The JSON fields are the ones of a row of GET /api/v1/todos (the
@@ -65,6 +66,19 @@ type Facts struct {
 	RestoredAt   *time.Time `json:"restored_at,omitempty"`
 	SomedayUntil *time.Time `json:"someday_until,omitempty"`
 
+	Phase     assistantwire.TaskPhase      `json:"phase,omitempty"`
+	WaitState *assistantwire.TaskWaitState `json:"wait_state,omitempty"`
+	// The current task contract and the provenance of the runtime wait come from the brief and stage ledgers.
+	WorkModeNow       assistantwire.WorkMode       `json:"-"`
+	CompletionModeNow assistantwire.CompletionMode `json:"-"`
+	RuntimeAt         time.Time                    `json:"-"`
+	ObservedWait      bool                         `json:"-"`
+	// RepoGate is the wait on a v2 delivery PR. BlockerWaits also includes live prerequisites without a stored edge.
+	// ActiveBlockers keeps the individual persisted edges for v2 shared-blocker grouping.
+	RepoGate       *assistantwire.TodoWait           `json:"-"`
+	BlockerWaits   []assistantwire.TodoWait          `json:"-"`
+	ActiveBlockers []assistantwire.TodoActiveBlocker `json:"-"`
+
 	// Sessions are the to-do's linked runs' sessions as the hub sends them to the apps (state worked out); a linked
 	// run whose session is not among them is offline.
 	Sessions []proto.Session `json:"-"`
@@ -98,6 +112,7 @@ type Facts struct {
 type Agent struct {
 	MachineID   string     `json:"machine_id"`
 	SessionID   string     `json:"session_id"`
+	LinkedAt    *time.Time `json:"linked_at,omitempty"`
 	ReleasedAt  *time.Time `json:"released_at,omitempty"`
 	Title       string     `json:"title"`
 	StartError  string     `json:"start_error,omitempty"`
@@ -137,17 +152,26 @@ type Supervision struct {
 	Parked       *Parked    `json:"parked,omitempty"`
 	Reviews      []Review   `json:"reviews"`
 	PendingSince *time.Time `json:"pending_since,omitempty"`
+	FollowedUpAt *time.Time `json:"followed_up_at,omitempty"`
 	UpdatedAt    time.Time  `json:"updated_at"`
 	Progress     *Progress  `json:"progress,omitempty"`
 }
 
 // Parked is what a parked task waits for: why, until when, on what kind of thing.
 type Parked struct {
-	Reason    string                        `json:"reason"`
-	Until     time.Time                     `json:"until"`
-	WaitingOn string                        `json:"waiting_on"`
-	Evidence  *ParkEvidence                 `json:"evidence,omitempty"`
-	Handoff   *assistantwire.TodoHandoffRef `json:"handoff,omitempty"`
+	Reason     string                        `json:"reason"`
+	Until      time.Time                     `json:"until"`
+	WaitingOn  string                        `json:"waiting_on"`
+	Evidence   *ParkEvidence                 `json:"evidence,omitempty"`
+	Handoff    *assistantwire.TodoHandoffRef `json:"handoff,omitempty"`
+	TargetTodo *BlockerTodo                  `json:"-"`
+}
+
+// BlockerTodo is the manager's display snapshot of a prerequisite. Status is absent when the target is unavailable.
+type BlockerTodo struct {
+	ID     wireids.TodoID
+	Title  string
+	Status assistantwire.TodoBlockerTargetStatus
 }
 
 // ParkEvidence carries the fields of parked evidence the projection reads (owner-request link, shared-blocker root cause, and waiting details).
@@ -165,6 +189,7 @@ type ParkEvidence struct {
 type Review struct {
 	At        time.Time `json:"at"`
 	Verdict   string    `json:"verdict"`
+	By        string    `json:"by,omitempty"`
 	Note      string    `json:"note,omitempty"`
 	Reason    string    `json:"reason,omitempty"`
 	Recommend string    `json:"recommend,omitempty"`
@@ -225,8 +250,9 @@ const (
 	outcomeDecide = "decide"
 	defaultTaken  = "taken"
 
-	deliveryLive = "live"
-	prOpen       = "open"
+	deliveryLive   = "live"
+	deliveryMerged = "merged"
+	prOpen         = "open"
 
 	priorityHigh = "high"
 	priorityLow  = "low"

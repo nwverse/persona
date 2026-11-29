@@ -80,7 +80,7 @@ describe("ExtensionRunning", () => {
     await render("ext.a");
     expect(text()).toContain("4,321");
     await pick("7 天");
-    expect(api.metrics).toHaveBeenLastCalledWith("ext.a", "7d");
+    expect(api.metrics).toHaveBeenLastCalledWith("ext.a", "7d", undefined);
     expect(text()).not.toContain("4,321");
     expect(text()).toContain("加载中");
     await act(async () => week.resolve(metrics(98765)));
@@ -157,7 +157,7 @@ describe("ExtensionLogs", () => {
     await start();
     expect(logs()).toContain("alpha old");
     await search("beta");
-    expect(api.logs).toHaveBeenLastCalledWith("ext.a", "beta");
+    expect(api.logs).toHaveBeenLastCalledWith("ext.a", "beta", undefined, undefined);
     expect(logs()).not.toContain("alpha old");
     expect(logs()).toContain("加载中");
   });
@@ -192,7 +192,7 @@ describe("ExtensionLogs", () => {
     await start();
     const follow = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes("实时跟随"))!;
     await act(async () => follow.click());
-    expect(api.follow).toHaveBeenLastCalledWith("ext.a", 9, expect.any(Function), expect.any(Function));
+    expect(api.follow).toHaveBeenLastCalledWith("ext.a", 9, expect.any(Function), expect.any(Function), undefined);
     api.follow.mockClear();
     await search("beta");
     // nothing follows the new search before its answer says where its lines end
@@ -200,6 +200,6 @@ describe("ExtensionLogs", () => {
     await act(async () => newer.resolve(page(20, "beta new")));
     await flush();
     expect(api.follow).toHaveBeenCalledTimes(1);
-    expect(api.follow).toHaveBeenLastCalledWith("ext.a", 19, expect.any(Function), expect.any(Function));
+    expect(api.follow).toHaveBeenLastCalledWith("ext.a", 19, expect.any(Function), expect.any(Function), undefined);
   });
 });

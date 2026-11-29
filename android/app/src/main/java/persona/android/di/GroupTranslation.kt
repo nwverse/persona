@@ -292,8 +292,11 @@ internal fun MachineManagement.inGroup(names: GroupNames): MachineManagement {
         override suspend fun herdr(machineId: String) = source.herdr(names.rawMachine(machineId))
         override suspend fun startHerdr(machineId: String) = source.startHerdr(names.rawMachine(machineId))
         override suspend fun setEngine(machineId: String, engine: String) = names.machine(source.setEngine(names.rawMachine(machineId), engine))
+        override suspend fun setEngineHosts(machineId: String, hosts: List<String>, default: String) =
+            names.machine(source.setEngineHosts(names.rawMachine(machineId), hosts, default))
         override suspend fun botmux(machineId: String) = source.botmux(names.rawMachine(machineId))
         override suspend fun setBotmux(machineId: String, on: Boolean) = source.setBotmux(names.rawMachine(machineId), on)
+        override suspend fun setOrcaChatStarts(machineId: String, on: Boolean) = source.setOrcaChatStarts(names.rawMachine(machineId), on)
         override suspend fun claudeSettings(machineId: String) = source.claudeSettings(names.rawMachine(machineId))
         override suspend fun setClaudeSetting(machineId: String, key: String, value: JsonElement) =
             source.setClaudeSetting(names.rawMachine(machineId), key, value)
@@ -346,6 +349,14 @@ internal fun AssistantManagement.inGroup(names: GroupNames): AssistantManagement
         override suspend fun launcherModels(machineId: String, launcher: String) = source.launcherModels(names.rawMachine(machineId), launcher)
         override suspend fun setModelPick(session: SessionKey, pick: persona.core.contracts.ModelPick) = source.setModelPick(names.raw(session), pick)
         override suspend fun clearModelPick(session: SessionKey) = source.clearModelPick(names.raw(session))
+        override suspend fun lastGoodModel(session: SessionKey) = source.lastGoodModel(names.raw(session))?.let { g ->
+            g.copy(machine = g.machine.takeIf(String::isNotBlank)?.let(names::machineId).orEmpty())
+        }
+        override suspend fun restoreLastGoodModel(session: SessionKey) = source.restoreLastGoodModel(names.raw(session))?.let { r ->
+            r.copy(lastGood = r.lastGood?.let { g ->
+                g.copy(machine = g.machine.takeIf(String::isNotBlank)?.let(names::machineId).orEmpty())
+            })
+        }
         override suspend fun conversationSwitchState(session: SessionKey) = source.conversationSwitchState(names.raw(session))
         override suspend fun submitConversationSwitch(session: SessionKey, request: ConversationSwitchRequest) =
             source.submitConversationSwitch(
@@ -517,6 +528,8 @@ internal fun AgentCreationService.inGroup(names: GroupNames): AgentCreationServi
             source.workspaceCatalog(names.rawMachine(machineId)).let { catalog ->
                 catalog.copy(workspaces = catalog.workspaces.map { it.copy(machineId = names.machineId(it.machineId)) })
             }
+        // Worktree actions name the hub's own machine id; their answers carry none.
+        override val worktrees = source.worktrees?.let { actions -> routedWorktreeManagement { machine -> actions to names.rawMachine(machine) } }
     }
 }
 

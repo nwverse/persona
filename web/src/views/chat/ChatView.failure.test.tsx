@@ -2,6 +2,7 @@
 // A message that did not go stays in the chat as a failed bubble with why, Retry and Delete, the box empty (#1122). A
 // refused send in a Persona conversation also gets a card above the composer (docs/assistant/onboarding.md 4.6); the next
 // send that goes through takes it away, so it does not linger over a later setup step.
+import { openAgentMore } from "../../test/agent-menu";
 import { act, useEffect, useReducer } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -119,7 +120,7 @@ const { toast } = await import("../../ui/atoms");
 const { t } = await import("../../i18n");
 const { applyCompleteSessions, getSession, getState, onHubEvent, send, setOutbox, subscribe } = await import("../../lib/store");
 const { setRoute } = await import("../../lib/feed");
-const { keepOutgoing, outboxKey, resetOutboxClaimsForTests, resetRestoredForTests, SENT_GRACE_MS } = await import("../../lib/outbox");
+const { keepOutgoing, outboxKey, resetOutboxClaimsForTests, resetRestoredForTests, SENT_GRACE_MS, startOutboxRechecks } = await import("../../lib/outbox");
 const { configureMessageFeedback, receiveMessageSend, resetMessageFeedback } = await import("../../lib/message-send");
 configureMessageFeedback({ getSession, send, onHubEvent, subscribe, receiptsAllowed: () => true }); // injected trusted transport
 const { SESSIONS_LOOKUP_FEATURE } = await import("../../lib/runtime-list");
@@ -163,6 +164,7 @@ describe("the deferred search dialog", () => {
     expect(document.querySelector("[data-chat-search]")).toBeNull();
     const more = host.querySelector<HTMLButtonElement>(`button[aria-label="${t("chat-chatview.more_actions")}"]`)!;
     expect(more).toBeTruthy(); act(() => more.click()); await flush();
+    if (!assistant) openAgentMore();
     const search = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(item => item.textContent === t("chat-chatview.search_menu"))!;
     expect(search).toBeTruthy();
     await act(async () => { search.click(); await import("./ChatSearch"); }); await flush();
@@ -179,6 +181,7 @@ describe("the deferred search dialog", () => {
       await act(async () => root.render(<ChatView mid="hub" sid="c1" />)); await flush();
       const more = host.querySelector<HTMLButtonElement>(`button[aria-label="${t("chat-chatview.more_actions")}"]`)!;
       await act(async () => more.click()); await flush();
+      openAgentMore();
       const search = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(item => item.textContent === t("chat-chatview.search_menu"))!;
       await act(async () => { search.click(); await import("./ChatSearch"); }); await flush();
       const input = document.querySelector<HTMLInputElement>("[data-chat-search] input")!;
@@ -600,7 +603,7 @@ describe("a message that did not go, in an agent's chat (#1122)", () => {
     await flush();
     expect(kept).toBe(true); // the composer does not put the words back
     expect(failed()?.textContent).toContain("你好");
-    expect(host.querySelector("[data-outbox] [role=alert]")?.textContent).toContain("没发出去：会话已结束");
+    expect(host.querySelector("[data-outbox] [role=alert]")?.textContent).toContain("发送失败：会话已结束");
     expect(button("重试")).toBeDefined();
     expect(button("删除")).toBeDefined();
     expect(localStorage.getItem("draft:hub/c1")).toBeNull();
@@ -707,8 +710,22 @@ describe("a send whose answer came back in doubt (the hub stopped waiting, the m
     transcript.items = [];
   });
   const inDoubt = () => json({ error: "The message may have been sent: the computer did not answer in time.", delivered: "unknown" }, 502);
+  const returnToTab = async () => {
+    localStorage.setItem("persona.token", "fixture-token");
+    vi.useFakeTimers();
+    const stop = startOutboxRechecks();
+    try {
+      await act(async () => {
+        window.dispatchEvent(new Event("focus"));
+        await vi.advanceTimersByTimeAsync(250);
+      });
+    } finally {
+      stop();
+      vi.useRealTimers();
+    }
+  };
 
-  it("offers read-only Check instead of Retry; an inconclusive answer sends nothing", async () => {
+  it("quietly checks on return to the tab and offers a manual Check only after an inconclusive answer", async () => {
     act(() => root.render(<ChatView mid="hub" sid="c1" />));
     await flush();
     let sending!: Promise<boolean>;
@@ -717,16 +734,22 @@ describe("a send whose answer came back in doubt (the hub stopped waiting, the m
     answer(inDoubt());
     await act(async () => void (await sending));
     await flush();
-    const check = action(t("chat-outboxbubbles.check"));
-    expect(check).toBeDefined();
+    expect(action(t("chat-outboxbubbles.check"))).toBeUndefined();
     expect(action(t("chat-outboxbubbles.retry"))).toBeUndefined();
     expect(action(t("chat-outboxbubbles.delete"))).toBeDefined();
 
+    vi.mocked(toast).mockClear();
+    await returnToTab();
+    const id = bodies[0].client_msg_id;
+    expect(transcript.reload).toHaveBeenCalledOnce();
+    expect(toast).not.toHaveBeenCalled();
+
+    const check = action(t("chat-outboxbubbles.check"));
+    expect(check).toBeDefined();
     await act(async () => check!.click());
     await flush();
-    const id = bodies[0].client_msg_id;
-    expect(vi.mocked(fetch).mock.calls.some(([input]) => String(input).endsWith(`/ops/${id}`))).toBe(true);
-    expect(transcript.reload).toHaveBeenCalledOnce();
+    const checks = vi.mocked(fetch).mock.calls.filter(([input]) => String(input).endsWith(`/ops/${id}`));
+    expect(checks.map(([, init]) => init?.method ?? "GET")).toEqual(["GET", "GET"]);
     expect(bodies).toHaveLength(1);
     expect(action(t("chat-outboxbubbles.check"))).toBeDefined();
     expect(action(t("chat-outboxbubbles.retry"))).toBeUndefined();
@@ -741,6 +764,8 @@ describe("a send whose answer came back in doubt (the hub stopped waiting, the m
     answer(inDoubt());
     await act(async () => void (await sending));
     await flush();
+    await returnToTab();
+    transcript.reload.mockClear();
     const id = bodies[0].client_msg_id;
     let finish!: (r: Response) => void;
     vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => String(input).endsWith(`/ops/${id}`)
@@ -824,6 +849,7 @@ describe("a send whose answer came back in doubt (the hub stopped waiting, the m
     vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => String(input).includes("/ops/")
       ? Promise.resolve(json({ id: bodies[0].client_msg_id, kind: "message", target: { path: "/api/v1/sessions/hub/c1/messages" }, state: "unknown" }))
       : Promise.resolve(json({}))));
+    await returnToTab();
     await act(async () => action(t("chat-outboxbubbles.check"))!.click());
     await flush();
     expect(toast).toHaveBeenCalledWith(t("lib-outbox.still_held"), "info");
@@ -910,7 +936,7 @@ describe("a message the node held back for an ultracode change (#3428)", () => {
     await act(async () => void (went = await captured.onSend!({ text: "再看看测试", images: [] })));
     await flush();
     expect(went).toBe(true); // the box is free: its stop button too, while the turn runs
-    expect(host.textContent).toContain("等 ultracode 的切换在这一轮结束后生效，再发这条");
+    expect(host.textContent).toContain("此消息将在本轮结束、ultracode 切换生效后自动发送");
     expect(host.textContent).toContain("再看看测试");
     expect(host.querySelector('[data-testid="readiness-failure"]')).toBeNull();
     reply = () => json({});
@@ -918,7 +944,7 @@ describe("a message the node held back for an ultracode change (#3428)", () => {
     await flush();
     expect(bodies.map((b) => b.text)).toEqual(["再看看测试", "再看看测试"]);
     expect(bodies[1].client_msg_id).not.toBe(bodies[0].client_msg_id);
-    expect(host.textContent).not.toContain("等 ultracode 的切换");
+    expect(host.textContent).not.toContain("ultracode 切换生效后自动发送");
   });
 
   it("not through in time: it stays as a failed bubble that says why, the box empty", async () => {

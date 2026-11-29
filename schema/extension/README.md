@@ -25,7 +25,9 @@ from them instead of being written once per platform:
 | `leaders.schema.json` | **Plugin-side.** The leader events an extension subscribed to and was granted `leaders.read` is told of (`docs/extensions/extensions.md` "Leader events"): `event.leader.changed`, `event.leader.report` |
 | `repository.schema.json` | **Plugin-side.** The `repository_providers` extension point's calls (#10330): the manager asks a code-hosting source's program `repo.parse` (what repository an address on its hosts names), `repo.check` (it exists and is visible), `repo.link` (an issue or pull request of a repository, by address or by kind and number) the optional `repo.describe` (a stored link's title and state) and `repo.pr_status` (a stored pull request's state, for a contribution declaring the `pr_status` capability, #11584), and re-checks every answer; `RepoErrorCode`. The manifest's item (`RepositoryProviderItem`, `RepositoryLinkLabel`, `RepositoryLinkKind`, `RepositoryCapability`) is in `manifest.schema.json` |
 | `memory.schema.json` | **Plugin-side.** The `memory_sources` extension point's call (#13532, registered in #13586; the item is `MemorySourceItem` in `manifest.schema.json`): the manager reads a memory extension's entries one by one with `memory.entries` (`MemoryEntriesParams`, `MemoryEntriesResult`, `MemoryEntry`, `MemoryErrorCode`) and grades them by scene itself; see `docs/extensions/extensions.md` ("Memory sources") |
+| `routine.schema.json` | **Plugin-side.** The `routine_facts.collect` request and its bounded plain-text facts and report sections. |
 | `offload.schema.json` | The `disk_offload` extension point's calls (#14576; the item is `DiskOffloadItem` in `manifest.schema.json`): the manager asks a provider's program `offload.inventory` (what it holds of a computer, drawn beside the disk usage map), `offload.run` (offload paths or restore items, after the user confirmed; `needs_install` names the tool to install), `offload.job` and the optional `offload.cancel`; and the manager routes' answers the apps read (`OffloadProviders`, `OffloadRunRequest`, `OffloadStarted`, `OffloadError`); see `docs/server/machine-usage-map.md` |
+| `cloud.schema.json` | The `cloud_hosts` extension point's calls (the item is `CloudHostItem`, with `CloudCustomAction` and `CloudSafety`, in `manifest.schema.json`): the manager asks a provider's program `cloud.instances` (every instance of its accounts), `cloud.instance` (one instance now), `cloud.action` (a standard or declared custom action, after the hub's safety gate passed; `request_id` makes a retry idempotent) and the optional `cloud.snapshots`, and re-checks every answer (`CloudInstance`, `CloudActionResult`, `CloudErrorCode`); and the manager routes' answers the apps read (`CloudProviders`, `CloudHosts`, `CloudBindings`, `CloudMachine`, `CloudBindRequest`, `CloudActionRequest`, `CloudActionOutcome`, `CloudRecovery`, `CloudSnapshots`, `CloudAudit`, `CloudError`); see `docs/design/machine-cloud-ops.md` |
 | `examples/` | Examples: `<definition>.<name>.json` must hold to the schema; those under `examples/invalid/` must not. The plugin-side schemas' are in `examples/plugin/` (and `examples/plugin/invalid/`) |
 
 ## Generating
@@ -310,7 +312,10 @@ The generator understands only what is below; anything else stops it with an err
   unique, `state` at most 16 KB) stay the hub's hand-written checks.
 - The opt-in typed keywords (`x-enum: closed`, `x-unknown: count`, `x-id`, enum-keyed maps made structs,
   `x-decode: strict`, `x-opaque`) and the Rust output are described in `schema/wire/README.md` ("Typed keywords
-  (opt-in)"); no extension schema uses them yet.
+  (opt-in)"). Extension schemas use them where a new type would otherwise be a bare string: `cloud.schema.json` (its
+  closed enums, its ids and `CloudMessage`), the three Cloud definitions of `manifest.schema.json` (`CloudSafety`
+  closed, the ids of `CloudHostItem` and `CloudCustomAction`) and its contribution ids, `kb.schema.json` and
+  `assistant.schema.json`.
 - A manifest example also has to pass the hub's `extension.Parse` (semantic checks beyond the schema, such as
   `contributes.events` needing `on_startup`): `server/internal/extension/manifest_examples_test.go` requires
   `examples/Manifest.*.json` and `sdk/templates/{go,ts}/persona-extension.json` (placeholders filled in) to install
@@ -417,6 +422,9 @@ is meaningful use `x-go-pointer`. A client on UI version 12 that omits another c
 `UIContext.unsupported` so older renderers keep selective downgrades without losing `map`. The hub's `downgrade12`
 (`server/internal/extension/ui_v12.go`) draws an older app or unsupported client summary text plus route, marker and
 link rows. Its example is `examples/View.v12-map-route.json`.
+UI version 13 adds one field, a `code`'s `navigate` (an `Action`): go to definition, find usages and back, called with
+`{path, line, column, word, intent}`. The hub's `downgrade13` (`server/internal/extension/ui_v13.go`) leaves it out for an
+older app and a native stream, whose `UIStreamItem` does not list it. Its example is `examples/View.v13-code-navigate.json`.
 
 ## Adding a call
 

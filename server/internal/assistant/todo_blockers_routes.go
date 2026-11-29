@@ -1,7 +1,6 @@
 package assistant
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -136,23 +135,21 @@ func (s *Service) todoBlockersRoutes() {
 			apierr.Write(w, http.StatusNotFound, errors.New("blocker not found"))
 			return
 		}
-		wasActive := matched.State == db.TodoBlockerStateActive
-		if _, err := s.cancelTodoBlocker(ctx, blockerID); err != nil {
+		cancelled, err := s.cancelTodoBlocker(ctx, blockerID)
+		if err != nil {
 			apierr.Write(w, http.StatusInternalServerError, err)
 			return
 		}
-		if matched.Kind == todoBlockerKindMergeTrain {
-			s.clearMergeTrainBlocker(todoID, matched.TargetRef, matched.ConditionJSON)
-		}
-		s.todosChanged(ctx)
-		if wasActive && !s.hasActiveTodoBlockers(ctx, todoID) {
-			var onUnblocked func(ctx context.Context, todoID string)
-			if h := s.todoBlockerHooks(false); h != nil {
-				h.mu.RLock()
-				onUnblocked = h.onUnblocked
-				h.mu.RUnlock()
+		if cancelled != nil {
+			s.todosChanged(ctx)
+			if receipts, ok := st.(todoBlockerReceiptStore); ok {
+				if err := s.replayTodoBlockerWakes(ctx, receipts); err != nil {
+					s.logf("todo %s: queue dismissed blocker wake: %v", todoID, err)
+				}
+			} else {
+				s.emitTodoBlockerWake(ctx, todoBlockerWake{last: *cancelled})
 			}
-			s.notifyTodoBlockerUnblocked(ctx, todoID, onUnblocked)
+			s.sweepAdmissionQueue(ctx)
 		}
 		apierr.WriteJSON(w, map[string]any{"ok": true})
 	})

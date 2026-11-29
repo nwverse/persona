@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 func logicalRefusal(ctx context.Context, code string) error {
@@ -23,6 +24,29 @@ func logicalRefusal(ctx context.Context, code string) error {
 		wire = assistantwire.CodeConversationBusy
 	}
 	return &rpc.Error{Code: wire, Message: i18n.T(i18n.From(ctx), "assistant-conversation_segments."+code), Data: json.RawMessage(`{"delivered":"none"}`)}
+}
+
+// logicalSwitchingReason is the reason a send refused while its conversation moves to another launcher carries
+// (logicalSwitchingRefusal), so a client can say so instead of a generic "busy".
+const logicalSwitchingReason = "switching"
+
+// logicalSwitchUnderWay: machine's conversation id is a logical conversation whose switch has not activated yet.
+func (s *Service) logicalSwitchUnderWay(ctx context.Context, machine, id string) bool {
+	st, ok := s.store().(logicalConversationStore)
+	if !ok {
+		return false
+	}
+	c, err := st.LogicalConversation(ctx, machine, id)
+	return err == nil && c != nil && !c.Deleted && c.Switch != nil && c.Switch.Phase != "active"
+}
+
+// logicalSwitchingRefusal refuses a send that could not even be queued because its conversation's switch held it at
+// that moment. It stays a busy refusal (409, code busy: the hub keeps the owner's message and sends it once the
+// conversation takes messages again), says plainly why, and marks itself retryable: nothing went in, and the same
+// message can go again. A switch that never finishes is rolled back within logicalSwitchPrepareLimit.
+func logicalSwitchingRefusal(ctx context.Context) error {
+	return &rpc.Error{Code: assistantwire.CodeConversationBusy, Message: i18n.T(i18n.From(ctx), "assistant-conversation_segments.switching"),
+		Data: json.RawMessage(`{"delivered":"none","reason":"` + logicalSwitchingReason + `","retryable":true}`)}
 }
 
 type logicalTransportKey struct{}
@@ -186,8 +210,15 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 		}
 		withEpoch = st.WithDrainedConversationEpoch
 	}
+	// The queue may outlive these permissions and dispatch to another physical segment. Its
+	// durable payload and receipt always use the ordinary text prepared by the manager.
+	diagnostic, _ := ctx.Value(agyRelayContextKey{}).(agyRelayContext)
+	withDiagnostic := diagnostic.matches(machine, method, p)
+	if withDiagnostic {
+		p["text"] = diagnostic.plain
+	}
 	dispatched := false
-	err = withEpoch(ctx, machine, id, c.Epoch, func(current *db.LogicalConversation) error {
+	deliver := func(current *db.LogicalConversation) error {
 		active, ok = current.Active()
 		if !ok {
 			return logicalRefusal(ctx, "unavailable")
@@ -260,7 +291,15 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 							return e
 						}
 					}
-					out, e = json.Marshal(map[string]any{"ok": true, "queued": seen != "accepted" && seen != "rejected", "duplicate": seen != "", "session_id": id, "client_msg_id": client})
+					reply := logicalQueuedReply{OK: true, Queued: seen != "accepted" && seen != "rejected" && seen != db.ConversationInputDismissed, Duplicate: seen != "", SessionID: wireids.SessionID(id), ClientMsgID: wireids.ClientMsgID(client)}
+					if reply.Queued {
+						// Not gone in yet: the sender sees its bubble with why at once (logical_undelivered.go), and so does
+						// every other device from the next snapshot. Never a bare success that then vanishes.
+						kept := s.logicalQueuedMessage(ctx, machine, id, client)
+						reply.Delivered, reply.Undelivered = logicalDeliveredLater, &kept
+						s.publishSoon()
+					}
+					out, e = json.Marshal(reply)
 					s.historyWake()
 					return e
 				}
@@ -281,6 +320,10 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 			}
 		}
 		physical := cloneLogicalParams(p, active)
+		if withDiagnostic && active.MachineID == machine && active.SessionID == id {
+			// This delivery neither queues nor changes the verified recipient, under the same epoch lock.
+			physical["text"] = diagnostic.block + diagnostic.plain
+		}
 		for _, key := range []string{"at_item_id", "answer_again_after"} {
 			if ref, _ := physical[key].(string); ref != "" {
 				source, err := activeLogicalItemID(active, ref)
@@ -324,8 +367,23 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 			}
 		}
 		return e
-	})
+	}
+	epoch := c.Epoch
+	err = withEpoch(ctx, machine, id, epoch, deliver)
+	if logicalSendMethod(method) && !dispatched && errors.Is(err, db.ErrConversationEpoch) {
+		// A switch activated between the read above and the lock: the message is not refused for that. It goes once more
+		// at the conversation's new epoch, where the queue or the new segment takes it (the 409s a switch used to cause).
+		if next, rerr := st.LogicalConversation(ctx, machine, id); rerr == nil && next != nil && !next.Deleted && next.Epoch != epoch {
+			c, epoch = next, next.Epoch
+			err = withEpoch(ctx, machine, id, epoch, deliver)
+		}
+	}
 	if errors.Is(err, db.ErrConversationEpoch) || errors.Is(err, db.ErrConversationSwitchBusy) {
+		if logicalSendMethod(method) || a2aDeliveryMethod(method) {
+			if s.logicalSwitchUnderWay(ctx, machine, id) {
+				return nil, true, logicalSwitchingRefusal(ctx)
+			}
+		}
 		return nil, true, logicalRefusal(ctx, "busy")
 	}
 	if err != nil {
@@ -461,8 +519,25 @@ func (s *Service) logicalSendModel(ctx context.Context, machine, session string,
 	if launcher == "" {
 		return true, logicalRefusal(ctx, "unknown_engine")
 	}
-	if model, _ := p["model"].(string); model == "" {
-		p["model"] = a.Model
+	if model, _ := p["model"].(string); strings.TrimSpace(model) == "" {
+		if a.Model != "" {
+			p["model"] = a.Model
+		} else if inherited, _ := p[larkAgentInheritedModelKey].(bool); !inherited && !proto.IsExternalLauncher(launcher) {
+			if effort, _ := p["effort"].(string); effort == "" && a.Effort != "" {
+				p["effort"] = a.Effort
+			}
+			if mode, _ := p["permission_mode"].(string); mode == "" && a.PermissionMode != "" {
+				p["permission_mode"] = a.PermissionMode
+			}
+			delete(p, "model")
+			purpose := s.conversationModelPurpose(ctx, machine, session)
+			if err := preservePermissionMode(p, func() error { return s.applyModel(ctx, purpose, p) }); err != nil {
+				return true, err
+			}
+			return true, nil
+		} else {
+			p["model"] = a.Model
+		}
 	} else if err := checkModelID(model); err != nil {
 		return true, err
 	}

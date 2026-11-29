@@ -1,12 +1,15 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
@@ -71,7 +74,7 @@ func (n *Node) runtimeFor(ctx context.Context, method, id string) (*runtimeConn,
 	if len(conns) == 0 {
 		// Asked lately: what the runtime whose id it is said then, unless this machine has the session by now.
 		if gone := n.runtimes.goneOf(id); gone != nil && !n.hasOwnSession(id) {
-			return nil, gone
+			return nil, n.runtimeGoneErr(id, gone)
 		}
 		return nil, nil
 	}
@@ -95,7 +98,92 @@ func (n *Node) runtimeFor(ctx context.Context, method, id string) (*runtimeConn,
 		}
 	}
 	n.runtimes.unclaim(id, gone)
-	return nil, gone
+	return nil, n.runtimeGoneErr(id, gone)
+}
+
+// runtimeGoneErr marks an owning-prefix runtime's not_found error with confirmed_missing=true when this node also sees
+// no local terminal pane, presence lock, or active start holding the session. Existing message and data fields are kept
+// untouched; any live or uncertain local ownership leaves the plain not_found error so callers stay fail-closed.
+func (n *Node) runtimeGoneErr(id string, err error) error {
+	if err == nil {
+		return nil
+	}
+	var re *rpc.Error
+	if !errors.As(err, &re) || re.Code != codeNotFound {
+		return err
+	}
+	if n.runtimeSessionLocallyHeld(id) {
+		return err
+	}
+	out := *re
+	fields := map[string]any{}
+	if len(re.Data) > 0 && json.Unmarshal(re.Data, &fields) != nil {
+		return err
+	}
+	fields["confirmed_missing"] = true
+	if raw, merr := json.Marshal(fields); merr == nil {
+		out.Data = raw
+	}
+	return &out
+}
+
+// runtimeSessionLocallyHeld reports whether this node still sees local live/starting ownership or an Antigravity
+// terminal pane or presence lock for id, vetoing confirmed_missing even when a runtime answered not_found.
+func (n *Node) runtimeSessionLocallyHeld(id string) bool {
+	if n.hasOwnSession(id) || n.isAssistantSession(id) || n.runtimeAssistant(id) || n.restarting(id) {
+		return true
+	}
+	if r := n.starts.get(id); r != nil && r.ended.IsZero() {
+		return true
+	}
+	if n.externalStarts.has(id) || n.startsBegun.within(id, n.startWait()) {
+		return true
+	}
+	if st, ok := n.state.get(id); ok && (st.AwaitingFirstMessage || !st.StartedAt.IsZero() && time.Since(st.StartedAt) < n.startWait()) {
+		return true
+	}
+	if conversation, ok := agyConversationID(id); ok {
+		if _, _, held := n.agyOpenIn(id); held || n.agyHasRawPaneAttribution(conversation) {
+			return true
+		}
+		switch agyPresenceLockProbe(filepath.Join(n.agyDataRoot(), "presence", conversation+".lock")) {
+		case agyLockHeld, agyLockUnknown:
+			return true
+		}
+	}
+	return false
+}
+
+// agyHasRawPaneAttribution checks local panes, raw host snapshots, verified pane bindings, and fresh hook reports for
+// conversation without cross-pane alias suppression, so twin terminal panes running one conversation still veto
+// confirmed_missing.
+func (n *Node) agyHasRawPaneAttribution(conversation string) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	for _, a := range n.agents {
+		if a.PaneID == "" {
+			continue
+		}
+		if reportedAgyConversation(a) == conversation || n.agyReports[a.PaneID].conversation == conversation {
+			return true
+		}
+		if b := n.agyBound[a.PaneID]; b.verified && b.conversation == conversation {
+			return true
+		}
+	}
+	for _, agents := range n.hostAgents {
+		for _, a := range agents {
+			if a.PaneID != "" && reportedAgyConversation(a) == conversation {
+				return true
+			}
+		}
+	}
+	for _, rep := range n.agyReports {
+		if rep.conversation == conversation && time.Since(rep.at) <= agyReportGrace {
+			return true
+		}
+	}
+	return false
 }
 
 // hasSession: a runtime's answer to session.items {limit: 1} says the session is its own. A page does, and so does a
@@ -213,33 +301,11 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 			index, err := n.runtimeUserInputs(ctx, p.SessionID, p.BeforeSeq, p.MetaOnly, readItems)
 			return index, err, true
 		}
-		out, err := call("session.items", params)
+		out, err := n.callRuntimeSessionItems(ctx, h, label, p, params)
 		if err != nil {
 			return nil, err, true
 		}
-		out = n.echoedRaw(p.SessionID, out, "items") // echo.go
-		out = n.toolViews.attachRaw(p.SessionID, out, "items", p.BeforeSeq == 0 && p.ThroughSeq == 0)
-		out = n.ttft.annotateRaw(p.SessionID, out, "items", p.BeforeSeq == 0 && p.ThroughSeq == 0)
-		if !p.FoldWork || p.AfterSeq != nil || p.ThroughSeq > 0 {
-			return out, nil, true
-		}
-		// Pages counted back from the end fold the agent's work, as for transcripts (transcript.FoldWork).
-		var page map[string]json.RawMessage
-		if json.Unmarshal(out, &page) != nil {
-			return out, nil, true
-		}
-		var items []proto.Item
-		if json.Unmarshal(page["items"], &items) != nil {
-			return out, nil, true
-		}
-		if p.BeforeSeq == 0 {
-			items = transcript.FoldWorkLatest(items)
-		} else {
-			items = transcript.FoldWork(items)
-		}
-		folded, _ := json.Marshal(nonNil(items))
-		page["items"] = folded
-		return page, nil, true
+		return out, nil, true
 	case "session.image", "session.item", "session.visualization":
 		out, err := call(method, params)
 		if method == "session.item" && err == nil {
@@ -262,6 +328,7 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 		_, err := call("session.unwatch", map[string]any{"session_id": p.SessionID})
 		return okResult(err), err, true
 	case "session.send", proto.MethodSessionSendUnseen:
+		n.runtimeItemsFlights.invalidate(p.SessionID)
 		if !caps.Send {
 			return nil, errRuntimeUnsupported(label, "从手机发消息"), true
 		}
@@ -292,15 +359,34 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 				if err := n.a2aSendReady(ctx, p.SessionID); err != nil {
 					return err
 				}
+				if h.agent() == agyAgent {
+					if err := n.agyIdleCompactBeforeInput(ctx, h, p.SessionID, p.Text, p.Images, false, false); err != nil {
+						return err
+					}
+				}
 				input := map[string]any{"session_id": p.SessionID, "text": p.Text, "images": p.Images}
 				if !syntheticSegment {
 					input["client_msg_id"] = opts.ClientMsgID
+				}
+				if h.agent() == agyAgent && caps.Model && p.Model != "" {
+					input["model"] = p.Model
 				}
 				if p.PermissionMode != "" {
 					input["mode"] = p.PermissionMode
 				} else if h.agent() == agyAgent && !n.runtimeAssistant(p.SessionID) {
 					if mode := agySendMode(n.runtimePermissionMode(h, p.SessionID), n.agyRuntimeMode(p.SessionID)); mode != "" {
 						input["mode"] = mode
+					}
+				}
+				if h.agent() == agyAgent && !n.runtimeAssistant(p.SessionID) && n.state != nil {
+					if st, ok := n.state.get(p.SessionID); ok && st.Launcher != "" {
+						ch, err := n.agyChannelFor(ctx, st.Launcher)
+						if err != nil {
+							return err
+						}
+						if ch != nil {
+							input["channel"] = ch
+						}
 					}
 				}
 				if p.A2AWakeOnSend {
@@ -417,8 +503,12 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 		// The counts a transcript gives are unknown here, and usage_unknown says so: the apps leave them out rather than
 		// show "0 tokens, 0 turns" (#8261). They stay zero for the apps older than that, which decode them as required
 		// numbers and read them as "none yet".
+		stopCause := n.effectiveStopCause(p.SessionID)
+		if cause, ok := h.stopCause(p.SessionID); ok {
+			stopCause = cause
+		}
 		info := map[string]any{"session_id": p.SessionID, "agent": h.agent(), "context_tokens": 0, "output_tokens": 0,
-			"compactions": 0, "turns": 0, "usage_unknown": true}
+			"compactions": 0, "turns": 0, "usage_unknown": true, "stop_cause": stopCause}
 		for _, s := range h.sessionsCopy() {
 			if s.SessionID == p.SessionID {
 				info["cwd"], info["model"], info["agent"], info["last_activity"] = s.Cwd, s.Model, s.Agent, s.UpdatedAt
@@ -433,9 +523,9 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 							info["swarm_workers"] = workers
 						}
 					}
-					if s.ContextTokens > 0 || s.OutputTokens > 0 {
+					if s.ContextTokens > 0 || s.OutputTokensValue() > 0 {
 						info["context_tokens"] = int(s.ContextTokens)
-						info["output_tokens"] = s.OutputTokens
+						info["output_tokens"] = int(s.OutputTokensValue())
 						delete(info, "usage_unknown")
 					}
 					n.resolveAgyContextWindow(&s)
@@ -648,4 +738,210 @@ func runtimeAnswerFlag(answer json.RawMessage, flag string) bool {
 func isRPCError(err error) bool {
 	var e *rpc.Error
 	return errors.As(err, &e)
+}
+
+type runtimeItemsFlightKey struct {
+	conn       *runtimeConn
+	sessionID  string
+	normParams string
+}
+
+type runtimeItemsFlight struct {
+	done     chan struct{}
+	cancel   context.CancelFunc
+	waiters  int
+	finished bool
+	res      json.RawMessage
+	err      error
+}
+
+// runtimeItemsFlightGroup coalesces concurrent identical runtime session.items reads without caching completed
+// responses. Each caller waits with its own context; the underlying RPC is cancelled only when every waiter cancels.
+type runtimeItemsFlightGroup struct {
+	mu      sync.Mutex
+	flights map[runtimeItemsFlightKey]*runtimeItemsFlight
+}
+
+func normalizeSessionItemsKey(conn *runtimeConn, sessionID string, params json.RawMessage) (runtimeItemsFlightKey, bool) {
+	if conn == nil || sessionID == "" || len(params) == 0 || !json.Valid(params) {
+		return runtimeItemsFlightKey{}, false
+	}
+	dec := json.NewDecoder(bytes.NewReader(params))
+	dec.UseNumber()
+	var parsed any
+	if err := dec.Decode(&parsed); err != nil {
+		return runtimeItemsFlightKey{}, false
+	}
+	canonical, err := json.Marshal(parsed)
+	if err != nil {
+		return runtimeItemsFlightKey{}, false
+	}
+	return runtimeItemsFlightKey{
+		conn:       conn,
+		sessionID:  sessionID,
+		normParams: string(canonical),
+	}, true
+}
+
+func (g *runtimeItemsFlightGroup) invalidate(sessionID string) {
+	if g == nil || sessionID == "" {
+		return
+	}
+	g.mu.Lock()
+	for k := range g.flights {
+		if k.sessionID == sessionID {
+			delete(g.flights, k)
+		}
+	}
+	g.mu.Unlock()
+}
+
+func (g *runtimeItemsFlightGroup) do(ctx context.Context, key runtimeItemsFlightKey, fn func(context.Context) (json.RawMessage, error)) (json.RawMessage, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	g.mu.Lock()
+	if g.flights == nil {
+		g.flights = make(map[runtimeItemsFlightKey]*runtimeItemsFlight)
+	}
+	f, joined := g.flights[key]
+	if joined {
+		f.waiters++
+		g.mu.Unlock()
+	} else {
+		flightCtx, flightCancel := context.WithTimeout(context.Background(), runtimeCallTimeout)
+		f = &runtimeItemsFlight{
+			done:    make(chan struct{}),
+			cancel:  flightCancel,
+			waiters: 1,
+		}
+		g.flights[key] = f
+		g.mu.Unlock()
+
+		go func() {
+			defer flightCancel()
+			res, err := fn(flightCtx)
+			g.mu.Lock()
+			f.finished = true
+			if g.flights[key] == f {
+				delete(g.flights, key)
+			}
+			f.res = res
+			f.err = err
+			close(f.done)
+			g.mu.Unlock()
+		}()
+	}
+
+	select {
+	case <-f.done:
+		if f.err != nil {
+			return nil, f.err
+		}
+		return bytes.Clone(f.res), nil
+	case <-ctx.Done():
+		var cancelFlight context.CancelFunc
+		g.mu.Lock()
+		f.waiters--
+		if f.waiters == 0 && !f.finished {
+			if g.flights[key] == f {
+				delete(g.flights, key)
+			}
+			cancelFlight = f.cancel
+		}
+		g.mu.Unlock()
+		if cancelFlight != nil {
+			cancelFlight()
+		}
+		return nil, ctx.Err()
+	}
+}
+
+func (n *Node) callRuntimeSessionItems(ctx context.Context, h *runtimeConn, label string, p runtimeCallParams, params json.RawMessage) (json.RawMessage, error) {
+	run := func(callCtx context.Context) (json.RawMessage, error) {
+		var out json.RawMessage
+		err := h.peer.Call(callCtx, "session.items", params, &out)
+		if err != nil {
+			if !isRPCError(err) {
+				err = fmt.Errorf("%s: %w", label, err)
+			}
+			return nil, err
+		}
+		return n.processRuntimeItemsPayload(p.SessionID, out, p), nil
+	}
+	key, ok := normalizeSessionItemsKey(h, p.SessionID, params)
+	if !ok {
+		callCtx, cancel := context.WithTimeout(ctx, runtimeCallTimeout)
+		defer cancel()
+		return run(callCtx)
+	}
+	return n.runtimeItemsFlights.do(ctx, key, run)
+}
+
+// processRuntimeItemsPayload runs echoed tagging, tool view attachment, TTFT annotation, and optional FoldWork
+// in a single JSON decode/mutate/encode pass while preserving all unknown top-level fields and invalid-JSON fallback.
+func (n *Node) processRuntimeItemsPayload(sessionID string, raw json.RawMessage, p runtimeCallParams) json.RawMessage {
+	if len(raw) == 0 {
+		return raw
+	}
+	allowBind := p.BeforeSeq == 0 && p.ThroughSeq == 0
+	needEcho := n.echoes.known(sessionID)
+	needToolViews := n.toolViews.mayAttachRaw(sessionID, raw, allowBind)
+	needTTFT := n.ttft.mayAnnotateRaw(sessionID, raw)
+	foldWork := p.FoldWork && p.AfterSeq == nil && p.ThroughSeq <= 0
+	if !needEcho && !needToolViews && !needTTFT && !foldWork {
+		return raw
+	}
+
+	var page map[string]json.RawMessage
+	if json.Unmarshal(raw, &page) != nil {
+		return raw
+	}
+	var items []proto.Item
+	if json.Unmarshal(page["items"], &items) != nil {
+		return raw
+	}
+
+	changed := false
+	if len(items) > 0 {
+		if needEcho {
+			var echoChanged bool
+			items, echoChanged = n.echoedRuntimeItems(sessionID, items)
+			if echoChanged {
+				changed = true
+			}
+		}
+		if needToolViews {
+			if n.toolViews.attachWithUses(sessionID, items, allowBind, nil) {
+				changed = true
+			}
+		}
+		if needTTFT {
+			if n.ttft.annotate(sessionID, items, allowBind) {
+				changed = true
+			}
+		}
+	}
+	if foldWork {
+		if p.BeforeSeq == 0 {
+			items = transcript.FoldWorkLatest(items)
+		} else {
+			items = transcript.FoldWork(items)
+		}
+		changed = true
+	}
+	if !changed {
+		return raw
+	}
+
+	encodedItems, err := json.Marshal(nonNil(items))
+	if err != nil {
+		return raw
+	}
+	page["items"] = encodedItems
+	out, err := json.Marshal(page)
+	if err != nil {
+		return raw
+	}
+	return out
 }

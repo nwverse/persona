@@ -239,7 +239,7 @@ The nodes sample on the same wall-clock tick, so one writer stores a tick's samp
 It writes once every machine that sent in the last 30 seconds has sent this tick's, at most 2 seconds after the first (a single machine's sample is written at once); one machine's bad sample does not cost the others theirs.
 Samples wait in a queue of 1024; when Postgres is that far behind, a sample is dropped with a log line. A stopping manager still writes what it has, for at most 2 seconds.
 
-The main assistant's read-only `machines_list` tool combines the trusted machine list with the manager's last system information and sample, working agent count, recent failing launchers and node version status. It reports the list's completeness and excluded count; machines that belong to another manager or are not trusted are not exposed. Connection, session and launcher records have separate availability: an empty failure list means no recent failure is recorded, not that every launcher was checked. Values whose source is missing, ambiguous, offline, stale or has a future timestamp are null with a reason. Samples over 30 seconds old retain their age but are not current; a sample from before the current connection is not current either. System information is the last reported information and may persist while offline; memory and disk availability follow the collection definitions above, and disk is an aggregate rather than necessarily the work directory's filesystem. Node builds that differ cannot be ordered by their identifiers, so a different build alone is not called outdated. A machine whose link is up but whose node has sent no sample for 3 minutes (counted from the later of the last sample and the current connection) is `unresponsive`, not `online`, with a `state_reason` giving `no_recent_report` and the age of the last report; `agents_list` names such machines in an "unresponsive machines" line. The tool returns facts without ranking machines.
+The main assistant's read-only `machines_list` tool combines the trusted machine list with the manager's last system information and sample, working agent count, recent failing launchers and node version status. It reports the list's completeness and excluded count; machines that belong to another manager or are not trusted are not exposed. Connection, session and launcher records have separate availability: an empty failure list means no recent failure is recorded, not that every launcher was checked. Values whose source is missing, ambiguous, offline, stale or has a future timestamp are null with a reason. Samples over 30 seconds old retain their age but are not current; a sample from before the current connection is not current either. System information is the last reported information and may persist while offline; memory and disk availability follow the collection definitions above, and disk is an aggregate rather than necessarily the work directory's filesystem. Node builds that differ cannot be ordered by their identifiers, so a different build alone is not called outdated. The machine-resources API exposes the same current receive and transmit rates as nullable `rx_bytes_per_sec` / `tx_bytes_per_sec`; `machines_list` returns each as a structured fact. A measured zero stays zero, while a missing first/old-node/read-failed rate is null with `network_rate_not_reported` and a negative or non-finite value is null with `network_rate_missing_or_ambiguous`. Stale, future, offline and pre-reconnection samples keep their existing reasons. A machine whose link is up but whose node has sent no sample for 3 minutes (counted from the later of the last sample and the current connection) is `unresponsive`, not `online`, with a `state_reason` giving `no_recent_report` and the age of the last report; `agents_list` names such machines in an "unresponsive machines" line. The tool returns facts without ranking machines.
 
 The assistant-only `machine_redeploy` tool accepts a machine ID or an exact, unambiguous display name. Name selection requires a complete machine inventory; an ID remains valid when the list is incomplete. It invokes the same explicit `Machine.startDeploy` operation as `POST /api/v1/machines/{mid}/deploy`, waits for that job's outcome and returns success or the failure reason. The app's route remains asynchronous. Canceling the tool's wait does not cancel the deployment or change its card phases, persisted outcome or notifications; an unconfirmed wait is not reported as a failed deployment. A call cannot target the machine running its own conversation, because the update waits for that conversation to become idle; use a conversation on another machine instead.
 Every minute `metricsLoop`:
@@ -268,7 +268,7 @@ How many tokens each machine runs, for the Machines page's cards and charts (the
   (`$PI_CODING_AGENT_DIR`, else `~/.pi/agent` and `~/.omp/agent`: `sessions/<cwd>/<time>_<id>.jsonl`, #9992). opencode keeps its steps in a SQLite database (`$PERSONA_OPENCODE_DB`,
   else `$XDG_DATA_HOME/opencode/opencode.db`, default `~/.local/share/opencode/opencode.db`): its adapter queries it with the system `sqlite3` (`node/usage_opencode.go`), the rows added
   since the last read and the unfinished ones again, nothing while the database has not changed; without `sqlite3` (a Linux machine often has none) opencode is not metered.
-  Cursor's CLI and Antigravity keep no token counts the node can read and check: they are not metered. A runtime with no record of its own can report per-request deltas through the runtime SDK (`docs/integrations/runtimes.md`, "Runtime token usage"). The parsers (`server/internal/tokenuse`)
+  Antigravity (`agy`) keeps step-level token counts in `$ANTIGRAVITY_CLI_CONFIG_DIR` (else `~/.gemini/antigravity-cli`, plus discovered multi-account roots): `brain/<id>/.system_generated/logs/transcript.jsonl` (falling back to `transcript_full.jsonl`). Cursor's CLI keeps no token counts the node can read and check: it is not metered. A runtime with no record of its own can report per-request deltas through the runtime SDK (`docs/integrations/runtimes.md`, "Runtime token usage"). The parsers (`server/internal/tokenuse`)
   are the same ones the usage on a chat's replies and the subagent summaries read (`docs/protocol/protocol.md`, "Token usage on items"), so a request counts the same everywhere
   and sums the replies per minute, model, **agent** (its adapter's, `proto.Session.Agent`'s names, #9984) and **launcher**: the launcher Persona started the session with (`sessionState.Launcher`, looked up by the transcript's session or thread id;
   a subagent's or workflow agent's transcript is its session's). A session typed in a terminal has no launcher (`""`, shown as "Other"). The node keeps 26 hours and reports changed minutes as `usage`
@@ -283,7 +283,8 @@ How many tokens each machine runs, for the Machines page's cards and charts (the
   as Codex itself does for its fresh input (OpenAI's models write none: 0); reasoning tokens are in its output. pi's and omp's usage is already in the four kinds (an assistant
   message's `usage` with its `model`; pi's `usage` entries, omp's `model_usage` entries and pi's compaction and branch summaries count too, a summary under the session's latest model;
   omp's `orchestration` tokens are added to their kinds); a fork copies their entries as they are, so the entry's id and time name a request. An opencode step counts once it finished
-  (`data.time.completed`; a compaction once completed or failed), its `reasoning` added to its output, which leaves it out. Reasoning is output for every agent.
+  (`data.time.completed`; a compaction once completed or failed), its `reasoning` added to its output, which leaves it out. Antigravity's terminal `PLANNER_RESPONSE` and `CHECKPOINT` steps
+  count with `input_tokens` exclusive of `cache_read_tokens` (`CHECKPOINT` inherits the session's latest model when omitted). Reasoning is output for every agent.
   Cache hit rate = cache read / (input + cache write + cache read).
 - **Storage** (`devices/usage.go`, `db/usage.go`): the manager keeps the last 26 hours in memory (the island, the cards) and writes every notification to `machine_usage` in order, from one goroutine.
   Each node reports on a 10-second tick of its own, so while another machine has written in the last 25 seconds, the notifications that come within 5 seconds of one go in one transaction with it (`db.PutUsages`, in order; if Postgres rejects one, each goes under a savepoint of its own); a single busy machine's are written at once.
@@ -318,16 +319,17 @@ machines, and one project's breakdown (`devices/usage_projects.go`, `devicewire/
 
 - **What a row says**: each bucket also names where its session started (`proto.UsageBucket.Dir`, `machine_usage.dir`,
   migration `manager/20261126153844_usage_by_dir.sql`): the start directory written from the home folder (`~/code/app`, `~`;
-  outside home as it is), or a token, `:assistant` (a Persona assistant conversation), `:temp` (a temporary folder),
-  `:unknown` (a record that names no directory). The directory is part of the row's key through the minute, ten-minute
-  and hour rows, the backfill and a runtime's deltas. `''` is "not split": usage stored before, or from an older node.
+  outside home as it is), or a token, `:assistant` (a Persona assistant conversation), `:temp` (a temporary folder, from
+  a node or manager before #16827), `:unknown` (a record that names no directory). The directory is part of the row's
+  key through the minute, ten-minute and hour rows, the backfill and a runtime's deltas. `''` is "not split": usage stored before, or from an older node.
 - **Where a session started** (`node/usage_dirs.go`): the directory Persona started it in (its state), else the first
   directory its records name: a Claude Code transcript's head (a subagent's or workflow agent's file takes its session's
   own transcript), a Codex or TRAE CLI rollout's `session_meta`, a pi or omp session's header, opencode's
   `session.directory` (read apart from the usage query, so a database without it is still metered), a runtime's row.
   Never the latest one: Claude Code's `cwd` follows the model's `cd` (`docs/lessons/transcript.md`). Read once per file
-  (the head, at most 256 KB). The assistant's own directories are `:assistant`; the system's temp directory, `/tmp`,
-  `/var/tmp` and macOS's `/var/folders` are `:temp`.
+  (the head, at most 256 KB). The assistant's own directories are `:assistant`. A temporary folder (the system's temp
+  directory, `/tmp`, `/var/tmp`, macOS's `/var/folders`) is named by its path like any directory to a manager that
+  answers `usage.features` with `temp_dirs: true` (#16827), and is `:temp` to an older one.
 - **Resolving it** (`resolveUsageDir`, in the background, once per directory and connection; the meter never waits for
   it): the nearest `.git` above it, read as git does without running git (`node/gitplace.go`: a linked worktree's
   shared git dir, a submodule's own). Its remote is `origin`, else `upstream`, else the first one in the repository's
@@ -343,16 +345,24 @@ machines, and one project's breakdown (`devices/usage_projects.go`, `devicewire/
   (`local:dir:`). Forks and mirrors with another owner stay apart. A repository at home or above it (dotfiles in git)
   is the home folder's only, a folder in it its own; a repository whose config cannot be read, and a broken `.git`,
   are folders; a directory that cannot be read is not looked into (a folder); one that is gone is not resolved, and the
-  manager keeps its last resolution.
+  manager keeps its last resolution. **A temporary folder** (#16827) is the project of a repository made inside it (a
+  worktree added in `/tmp`, a clone there: Agents that work in worktrees under `/tmp` count for their repository), and
+  otherwise `temp`: in no repository, in one at the temporary folder's top or above it (which would make every
+  temporary folder one project), in one with no commit or a `.git` that cannot be read (only the folder's name, random
+  in such folders, to know it by), and gone, so a temporary folder is never split by its name.
 - **What a directory is**: the node sends, with the report that first names a directory on a connection, what it resolved
   it to (`dirs`, `proto.UsageDir`): the project key the manager sums by across machines, its name, the remote's host,
   the place (the working tree's top, or the folder) and whether that is a linked worktree. Keys: `git:<host>/<path>`,
   `local:<root commit>`, `local:dir:<folder>`, `folder:<folder name>`, `home`. The manager keeps the latest resolution of
   each machine's directory in `usage_dirs` (and in memory), so the usage of a directory removed since (a finished task's
-  worktree) keeps its project, and a folder that later gets a remote moves its history to the repository.
+  worktree) keeps its project, and a folder that later gets a remote moves its history to the repository. `temp` never
+  replaces another resolution (`replacesResolution`, `putUsageDirSQL`): a node says it for a temporary folder that is
+  gone too, and a worktree removed from `/tmp` keeps its repository.
   It keeps only the shapes a node makes (`usableDirs`): a `git:` key has a lower-case host with no user or port and
   path segments of a forge's characters, its name is the key's path and its host the key's, so no remote's
-  credentials, URL or query can be stored even from a broken node. A refused resolution is logged by count only.
+  credentials, URL or query can be stored even from a broken node; `temp` carries no name, host or place, so the apps
+  never show a temporary folder's (random) name. A refused resolution is logged by count only. A directory resolved
+  to `temp` is summed with `:temp` into the one `temp` project and shows no place.
 - **Sums** (`db.UsageDirSpans`): every machine's rows summed into the calendar's day bounds (and today's hours for a
   breakdown) by machine and directory, and for a breakdown by agent, model and launcher too; Go maps each machine's
   directory to its project. A directory no node resolved is `unknown`. So a range's projects and its not-split part add
@@ -373,10 +383,20 @@ machines, and one project's breakdown (`devices/usage_projects.go`, `devicewire/
   Usage the transcripts no longer hold, a runtime's and an older node's stays not split; re-read usage with nothing
   stored is left out. The manager records the last ten minutes sent and when it finished, so a cut re-split goes on
   and one sent again changes nothing; a machine with nothing to split is done at once.
+  **The temporary folders' pass** (#16827, migration `manager/20261127045749_usage_resplit_temp.sql`, the `temp_`
+  columns of `usage_resplit`): a node that names temporary folders by their paths says `temp_dirs: true` in
+  `usage.resplit.status`; once the first pass is done the manager answers `pass: "temp"` while the week has rows under
+  `:temp`, and the node re-reads the week again and sends only the sessions that started in a temporary folder, with
+  what their folders resolve to. The manager splits each ten minutes' `:temp` rows, together with the rows already
+  stored for those folders in the same ten minutes (a node that named them by path for part of it), in the re-read
+  shares, sums unchanged; usage the transcripts no longer hold stays `:temp`. An older node is never asked (its re-read
+  still says `:temp`).
 - **Rolling upgrades**: the node splits by directory only after the manager answers `usage.features` with `dirs: true`;
   an older manager answers `unknown method`, and the node sends its buckets summed as before (there, several buckets of
   one minute, model, launcher and agent would replace each other). An older node sends no directories: its usage is
-  not split. The routes are not open to extension tokens or read-only sessions: project names and places are more than
+  not split. A node names temporary folders by their paths only when the manager also answers `temp_dirs: true`; to a
+  manager before it, and from a node before it, they are `:temp`, which the manager still takes as the `temp` project.
+  The routes are not open to extension tokens or read-only sessions: project names and places are more than
   counts.
 
 ### Backfill
@@ -488,9 +508,9 @@ The retired native Mac app showed this section through the shared iOS view and r
 
 - **Fetch**: hub routes `GET /api/v1/machines/{mid}/doctor` (read-only) and `POST …/doctor/fix` (rewrite Persona-generated files, recheck and return a new report) are **`full` devices only** (reports contain paths and user hook commands; fix writes files). Node RPC: `node.doctor` (read-only unless `{"fix":true}`), `node.doctor.fix` (`node/doctor_rpc.go`); checks run in node with CLI `RunDoctor`, same `DoctorReport` JSON. Hub GET never passes `fix` to node.
 - **Report language**: current clients send `Accept-Language`, which the hub forwards as the RPC's optional `locale`; a new node then words `detail`, `hint` and human `items` in the page's language without changing the report shape or grouping fields. A header-less request and the assistant's direct readiness call keep canonical zh-Hans. A new node with an old hub therefore keeps today's report, and an old node with a new hub ignores `locale` and has its Chinese report relayed unchanged. The command's human text instead uses `i18n.Terminal`; its `--json` always retains canonical zh-Hans bytes.
-- **Group by feature** (`FEATURES` in `web/src/lib/node-health.ts`): phone approval cards (`node.sock`, claude / assistant settings and hooks, `command-paths`), state and notifications (`node.sock`, `command-paths`), terminal and engine (`herdr`), MCP tools (`node.sock`, `mcp.json`, `command-paths`), skills (`agent-plugin`, `claude-version`), runtime integrations (`runtime.sock`).
+- **Group by feature** (`FEATURES` in `web/src/lib/node-health.ts`): phone approval cards (`node.sock`, claude / assistant settings and hooks, `command-paths`), state and notifications (`node.sock`, `command-paths`), terminal and engine (`herdr` where herdr is in the computer's engine set, `orca` where Orca is, #17037; `herdr` for any other set), MCP tools (`node.sock`, `mcp.json`, `command-paths`), skills (`agent-plugin`, `claude-version`), runtime integrations (`runtime.sock`).
   Each feature takes its worst check: any `fail` → **Has issues**, any `warn` → **Partly available**, all normal → **Ready**. Terminal/engine and runtime integration are optional: warn-only means **Not enabled** (in **Not set up: …**, not counted as needing attention),
-  except when this computer uses herdr (including herdr + Herdr App, and no selection defaults to herdr), unreachable herdr means **Has issues**. Unmapped extra checks reported by node go to **Other checks** if abnormal, never hidden.
+  except when this computer uses herdr (including herdr + Herdr App, and no selection defaults to herdr) or Orca, where an unreachable herdr or a stopped or incompatible Orca means **Has issues**. The node reports the `orca` check only where Orca is installed, so an Orca computer whose node does not report it (an older node) has no terminal feature rather than one that is off. Unmapped extra checks reported by node go to **Other checks** if abnormal, never hidden.
   `global-permission-hooks` (user's synchronous PermissionRequest hooks) is not a feature; displayed as an informational line below features, read-only, when not ok. Hooks of extensions installed on that computer alone are ok, so they show no line (#11973).
   `launchd-process-type` (Mac) and `path-access` (#5944) are in no feature either: when not fine they show under **Other checks** with the node's hint. Their state is empty, so **Fix** doesn't offer them: reloading the LaunchAgent from inside the node would stop it, and only `personad node doctor --fix` on that Mac does it.
 - **UI**: **Everything works** or **N feature(s) need attention** at top (Moshi wording), then **Not set up: …**; **View all checks (N)** expands individual state, name, finding, remedy and differing files; **Check again**;
@@ -574,6 +594,19 @@ Agents' and Persona's data, app-managed folders and the like are never trashed);
 rules alone, for the extension manager to ask before an offload. An extension can offer to move items elsewhere through
 the generic `disk_offload` extension point. The whole contract (the tree, the rules, the routes, the extension point
 and what the apps draw) is [machine-usage-map.md](machine-usage-map.md).
+
+## Cloud host operations
+
+Many computers are rented instances at a cloud vendor or a hosting panel. An extension that speaks for such a vendor
+contributes the generic `cloud_hosts` extension point (namespace `cloud.`); core never names a vendor. The user binds a
+computer to the instance it runs on (at most one per computer, never guessed), and the computer's page, the offline
+sheet's **Start and reconnect** and the assistant's `cloud_hosts` / `cloud_host_action` tools then read the instance's
+state and offer its actions (start, shut down, restart, force restart, power off, read the addresses back, snapshots,
+console, declared custom actions). The extension manager holds the gate: each standard action's safety level is the
+hub's table, `confirm` and `destructive` actions need the user's confirmation before the program hears of them, and
+every write that passed the gate is audited; credentials stay in the extension. The whole contract (instances, actions and safety,
+bindings, start and reconnect, routes, audit, tools and what the web draws) is
+[machine-cloud-ops.md](../design/machine-cloud-ops.md).
 
 ## Renaming a computer
 

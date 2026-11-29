@@ -165,6 +165,43 @@ test('a reused lower step index keeps earlier steps when the export goes on past
   assert.deepEqual(contents(readTranscript(parallelWhole.brain, true).steps), rewoundOrder)
 })
 
+test('a background RUNNING step completing in place keeps later completed replies intact', (t) => {
+  const { brain, directory } = logs(t)
+  const file = join(directory, 'transcript_full.jsonl')
+  const rows = [
+    { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: '2026-01-01T00:00:00Z', content: 'Run check.' },
+    { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-01-01T00:00:01Z', tool_calls: [{ name: 'run_command', args: { CommandLine: 'npm test' } }] },
+    { step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', created_at: '2026-01-01T00:00:02Z', content: 'running' },
+    { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-01-01T00:00:03Z', content: 'Complete first reply.' },
+  ]
+  writeFileSync(file, rows.map((r) => JSON.stringify(r)).join('\n') + '\n')
+  const before = readTranscript(brain, true)
+  assert.equal(before.steps.length, 4)
+
+  // Background command finishes and updates step 2 from RUNNING -> DONE after step 3 was already logged.
+  appendFileSync(file, JSON.stringify({ step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'DONE', created_at: '2026-01-01T00:00:02Z', content: 'exit 0' }) + '\n')
+  const updated = readTranscript(brain, true)
+  assert.equal(updated.branch, before.branch, 'in-place RUNNING -> DONE update must not start a rewind branch')
+  assert.deepEqual(updated.steps.map((s) => [s.step_index, s.type, s.status, s.content ?? '']), [
+    [0, 'USER_INPUT', 'DONE', 'Run check.'],
+    [1, 'PLANNER_RESPONSE', 'DONE', ''],
+    [2, 'GENERIC', 'DONE', 'exit 0'],
+    [3, 'PLANNER_RESPONSE', 'DONE', 'Complete first reply.'],
+  ])
+
+  // Subsequent SYSTEM_MESSAGE + resumed reply keeps step 2 once and emits a wake notice after step 3.
+  appendFileSync(file, [
+    { step_index: 4, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: '2026-01-01T00:00:10Z', content: 'task done' },
+    { step_index: 5, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-01-01T00:00:11Z', content: 'Follow-up update.' },
+  ].map((r) => JSON.stringify(r)).join('\n') + '\n')
+  const after = readTranscript(brain, true)
+  assert.equal(after.steps.filter((s) => s.step_index === 2).length, 1, 'step 2 must not be duplicated')
+  assert.deepEqual(
+    stepsToItems(after.steps).items.filter((it) => it.wake || it.kind === 'text').map((it) => it.wake ? 'wake' : it.text),
+    ['Run check.', 'Complete first reply.', 'wake', 'Follow-up update.'],
+  )
+})
+
 test('a background result updates a restored step until a rewind replaces it', (t) => {
   const { brain, directory } = logs(t)
   const file = join(directory, 'transcript_full.jsonl')
@@ -584,7 +621,7 @@ test('itemsCache replaces older history keys in the same session slot and enforc
   const r1Reload = stepsToItems(s1, { full: false, includeMedia: true, cacheSlot: slot, cacheKey: `${slot}|h1` })
   assert.notEqual(r1Reload, r1, 'old history key in the same slot must be evicted immediately')
 
-  // 2. Byte-budget eviction (each entry ~36MB via step thinking UTF-16 weight; two exceed 64MB budget)
+  // 2. Byte-budget eviction (each full entry ~36MB via item thinking UTF-16 weight; two exceed 64MB budget)
   const bigStep = (ch, len) => ({
     step_index: 0,
     source: 'MODEL',
@@ -595,18 +632,18 @@ test('itemsCache replaces older history keys in the same session slot and enforc
   })
   const bigA = [bigStep('a', 18 * 1024 * 1024)]
   const bigB = [bigStep('b', 18 * 1024 * 1024)]
-  const resA = stepsToItems(bigA, { full: false, cacheSlot: 'big-slot-a|0|0', cacheKey: 'big-slot-a|0|0|h1' })
-  assert.equal(stepsToItems(bigA, { full: false, cacheSlot: 'big-slot-a|0|0', cacheKey: 'big-slot-a|0|0|h1' }), resA, '36MB entry fits under 64MB budget')
+  const resA = stepsToItems(bigA, { full: true, cacheSlot: 'big-slot-a|1|0', cacheKey: 'big-slot-a|1|0|h1' })
+  assert.equal(stepsToItems(bigA, { full: true, cacheSlot: 'big-slot-a|1|0', cacheKey: 'big-slot-a|1|0|h1' }), resA, '36MB entry fits under 64MB budget')
 
-  const resB = stepsToItems(bigB, { full: false, cacheSlot: 'big-slot-b|0|0', cacheKey: 'big-slot-b|0|0|h1' })
-  assert.equal(stepsToItems(bigB, { full: false, cacheSlot: 'big-slot-b|0|0', cacheKey: 'big-slot-b|0|0|h1' }), resB, 'newer 36MB entry is retained')
-  const resAReload = stepsToItems(bigA, { full: false, cacheSlot: 'big-slot-a|0|0', cacheKey: 'big-slot-a|0|0|h1' })
+  const resB = stepsToItems(bigB, { full: true, cacheSlot: 'big-slot-b|1|0', cacheKey: 'big-slot-b|1|0|h1' })
+  assert.equal(stepsToItems(bigB, { full: true, cacheSlot: 'big-slot-b|1|0', cacheKey: 'big-slot-b|1|0|h1' }), resB, 'newer 36MB entry is retained')
+  const resAReload = stepsToItems(bigA, { full: true, cacheSlot: 'big-slot-a|1|0', cacheKey: 'big-slot-a|1|0|h1' })
   assert.notEqual(resAReload, resA, 'older 36MB entry must be evicted when total exceeds 64MB budget')
 
   // 3. Single entry exceeding 64MB budget (~66MB) is never retained in itemsCache
   const oversize = [bigStep('c', 33 * 1024 * 1024)]
-  const resOver1 = stepsToItems(oversize, { full: false, cacheSlot: 'big-slot-c|0|0', cacheKey: 'big-slot-c|0|0|h1' })
-  const resOver2 = stepsToItems(oversize, { full: false, cacheSlot: 'big-slot-c|0|0', cacheKey: 'big-slot-c|0|0|h1' })
+  const resOver1 = stepsToItems(oversize, { full: true, cacheSlot: 'big-slot-c|1|0', cacheKey: 'big-slot-c|1|0|h1' })
+  const resOver2 = stepsToItems(oversize, { full: true, cacheSlot: 'big-slot-c|1|0', cacheKey: 'big-slot-c|1|0|h1' })
   assert.notEqual(resOver2, resOver1, 'oversize entry above 64MB budget must not be cached')
 })
 

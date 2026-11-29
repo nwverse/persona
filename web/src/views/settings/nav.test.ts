@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { t } from "../../i18n";
 import { registerTestMailbox } from "../../test/mailbox-fixture";
 import { searchSettings } from "./search";
-import { ASSISTANT_TABS, categoryState, FROM_LIST, itemState, NAV_GROUPS, navGroups, openedFromList, redirectLegacySettings, resolveSettingsTarget, settingsAt, settingsHref, stepsToList, TAB_INFO, TABS } from "./nav";
+import { ADVANCED_HUB_TABS, ASSISTANT_TABS, categoryState, FROM_LIST, itemState, NAV_GROUPS, navGroups, openedFromList, redirectLegacySettings, settingsAt, settingsHref, stepsToList, TAB_INFO, TABS } from "./nav";
 
 describe("settings location", () => {
   it("names no category on plain /settings: the phone's list (通用 on a wide screen)", () => {
@@ -27,9 +27,9 @@ describe("settings location", () => {
   it("round-trips every category through its URL", () => {
     for (const t of TABS) expect(settingsAt(settingsHref(t, null, true).split("?")[1] ?? "").tab).toBe(t);
   });
-  it("lists each category once on the phone's first page", () => {
+  it("lists each category once across Settings home and Advanced", () => {
     const listed = NAV_GROUPS.flatMap((g) => g.tabs);
-    expect([...listed].sort()).toEqual([...TABS].sort());
+    expect([...listed, ...ADVANCED_HUB_TABS].sort()).toEqual([...TABS].sort());
   });
   it("knows a category was opened from the list (Back goes to it)", () => {
     expect(openedFromList({ [FROM_LIST]: true, personaOverlay: "o1" })).toBe(true);
@@ -85,17 +85,17 @@ describe("settings location", () => {
 });
 
 describe("settings sidebar groups", () => {
-  it("has the current assistant's, this device's, the hub's and Labs on its own, in that order, every category in one of them", () => {
+  it("has the current assistant's, this device's, the hub's and Labs on its own, in that order", () => {
     expect(NAV_GROUPS.map((g) => g.key)).toEqual(["assistant", "device", "hub", "labs"]);
     expect(NAV_GROUPS.map((g) => g.tabs)).toEqual([
       ["models", "persona", "prompts", "integrations", "channels", "connectors", "sources", "extensions", "knowledge", "agents"],
-      ["general", "notifications", "shortcuts", "advanced"],
-      ["hub", "managers", "avatar", "devices"],
+      ["general", "appearance", "messaging", "notifications", "shortcuts", "advanced"],
+      ["hub", "avatar"],
       ["labs"],
     ]);
-    expect(NAV_GROUPS.flatMap((g) => g.tabs).sort()).toEqual([...TABS].sort());
+    expect(ADVANCED_HUB_TABS).toEqual(["managers", "devices"]);
     expect([...ASSISTANT_TABS]).toEqual(NAV_GROUPS[0].tabs);
-    // When integrations_v2 is off (default), legacy tabs stay 100% identical and integrations is hidden.
+    // An explicit opt-out restores the legacy tabs and hides Integrations.
     expect(navGroups(false)[0]!.tabs).toEqual([
       "models", "persona", "prompts", "channels", "connectors", "sources", "extensions", "knowledge", "agents",
     ]);
@@ -105,22 +105,27 @@ describe("settings sidebar groups", () => {
     ]);
   });
 
-  it("keeps the default appearance in General and the non-default looks under Advanced (#13398)", () => {
-    expect(NAV_GROUPS.find((g) => g.key === "device")!.tabs).toEqual(["general", "notifications", "shortcuts", "advanced"]);
-    expect(settingsHref("advanced", null, false)).toBe("/settings?tab=advanced");
-    // the default look (Match system / Light / Dark) and text size stay in General
-    expect(searchSettings(t("settings.theme_dark")).groups).toContainEqual(expect.objectContaining({ tab: "general", anchor: "theme" }));
-    expect(searchSettings(t("ui-look.text_size")).groups).toContainEqual(expect.objectContaining({ tab: "general", anchor: "text-size" }));
-    // every opt-in look is reachable only from Advanced › Appearance
+  it("consolidates appearance controls under the dedicated Appearance tab and redirects legacy links (#18226)", () => {
+    expect(NAV_GROUPS.find((g) => g.key === "device")!.tabs).toEqual(["general", "appearance", "messaging", "notifications", "shortcuts", "advanced"]);
+    expect(navGroups(true).find((g) => g.key === "device")!.tabs).toContain("appearance");
+    expect(navGroups(false).find((g) => g.key === "device")!.tabs).toContain("appearance");
+    expect(settingsHref("appearance", null, false)).toBe("/settings?tab=appearance");
+    expect(redirectLegacySettings("?tab=advanced", "#theme-color")).toBe("/settings?tab=appearance#theme-color");
+    expect(redirectLegacySettings("?tab=general", "#text-size")).toBe("/settings?tab=appearance#text-size");
+
     for (const [query, anchor] of [
+      [t("settings.theme_dark"), "theme"],
+      [t("ui-look.text_size"), "text-size"],
       [t("ui-look.accent"), "theme-color"],
       [t("ui-extensionthemepicker.label"), "extension-theme"],
       [t("ui-look.font"), "font"],
+      [t("ui-look.agent_icon_backdrop"), "agent-icon-backdrop"],
+      [t("ui-look.agent_engine_badge"), "agent-engine-badge"],
       [t("ui-look.sidebar_icons"), "sidebar-icons"],
     ]) {
       const groups = searchSettings(query).groups;
-      expect(groups).toContainEqual(expect.objectContaining({ tab: "advanced", group: query, anchor }));
-      expect(groups.some((g) => g.tab === "general" && g.anchor === anchor)).toBe(false);
+      expect(groups).toContainEqual(expect.objectContaining({ tab: "appearance", anchor }));
+      expect(groups.some((g) => (g.tab === "general" || g.tab === "advanced") && g.anchor === anchor)).toBe(false);
     }
   });
 
@@ -150,19 +155,19 @@ describe("settings sidebar groups", () => {
     expect(redirectLegacySettings("?tab=channels&channel=feishu", "", "/settings", true))
       .toBe("/settings?tab=integrations&integration=builtin%3Afeishu-bot");
     expect(redirectLegacySettings("?tab=channels&channel=wechat%40work", "", "/settings", true))
-      .toBe("/settings?tab=integrations&integration=channel%3Awechat%40work");
+      .toBe("/settings?tab=integrations&manager=work&integration=channel%3Awechat%40work");
     expect(redirectLegacySettings("?tab=extensions&extension=larkx%40work", "", "/settings", true))
-      .toBe("/settings?tab=integrations&integration=ext%3Alarkx%40work");
+      .toBe("/settings?tab=integrations&manager=work&integration=ext%3Alarkx%40work");
     expect(redirectLegacySettings("?tab=extensions&extension=larkx%40work%2Fui%2Fboard", "", "/settings", true))
-      .toBe("/settings?tab=integrations&integration=ext%3Alarkx%40work%2Fui%2Fboard");
+      .toBe("/settings?tab=integrations&manager=work&integration=ext%3Alarkx%40work%2Fui%2Fboard");
     expect(redirectLegacySettings("?tab=extensions&extension=-market%2Fofficial%2Flarkx", "", "/settings", true))
       .toBe("/settings?tab=integrations&integration=-market%2Fofficial%2Flarkx");
     expect(redirectLegacySettings("", "", "/settings/connectors/github@work", true))
-      .toBe("/settings?tab=integrations&integration=connector%3Agithub%40work");
+      .toBe("/settings?tab=integrations&manager=work&integration=connector%3Agithub%40work");
     expect(redirectLegacySettings("", "", "/settings/channels/wechat@work", true))
-      .toBe("/settings?tab=integrations&integration=channel%3Awechat%40work");
+      .toBe("/settings?tab=integrations&manager=work&integration=channel%3Awechat%40work");
     expect(redirectLegacySettings("", "", "/settings/extensions/larkx@work", true))
-      .toBe("/settings?tab=integrations&integration=ext%3Alarkx%40work");
+      .toBe("/settings?tab=integrations&manager=work&integration=ext%3Alarkx%40work");
     expect(redirectLegacySettings("", "", "/settings/sent", true))
       .toBe("/settings?tab=integrations&integration=-sent");
     expect(redirectLegacySettings("?tab=integrations&integration=ext%3Alarkx", "", "/settings", true)).toBeNull();
@@ -181,29 +186,29 @@ describe("settings sidebar groups", () => {
     expect(redirectLegacySettings(`?tab=integrations&integration=${encodeURIComponent(`-sources/${encodedState}`)}`, "", "/settings", false))
       .toBe(`/settings?tab=sources&state=${encodedState}`);
     expect(redirectLegacySettings(`?tab=integrations&integration=${encodeURIComponent(`-sources@work/${encodedState}`)}`, "", "/settings", false))
-      .toBe(`/settings?tab=sources&state=${encodedState}&manager=work`);
+      .toBe(`/settings?tab=sources&manager=work&state=${encodedState}`);
     expect(redirectLegacySettings("", "", "/settings/integrations/-sources", false)).toBe("/settings?tab=sources");
     expect(redirectLegacySettings("", "", "/settings/integrations/-sources@work", false)).toBe("/settings?tab=sources&manager=work");
     expect(redirectLegacySettings("", "", `/settings/integrations/-sources/${encodedState}`, false))
       .toBe(`/settings?tab=sources&state=${encodedState}`);
     expect(redirectLegacySettings("", "", `/settings/integrations/-sources@work/${encodedState}`, false))
-      .toBe(`/settings?tab=sources&state=${encodedState}&manager=work`);
+      .toBe(`/settings?tab=sources&manager=work&state=${encodedState}`);
     expect(redirectLegacySettings("", "", "/settings/sources", false)).toBe("/settings?tab=sources");
     expect(redirectLegacySettings("", "", `/settings/sources/${encodedState}`, false))
       .toBe(`/settings?tab=sources&state=${encodedState}`);
     expect(redirectLegacySettings("?tab=sources", "", "/settings", false)).toBeNull();
     expect(redirectLegacySettings("", "", "/settings/integrations", false)).toBe("/settings?tab=extensions");
-    expect(redirectLegacySettings("", "", "/settings/integrations/builtin:mail", false)).toBe("/settings?tab=connectors");
+    expect(redirectLegacySettings("", "", "/settings/integrations/builtin:mail", false)).toBe("/settings?tab=connectors&connector=mail");
     expect(redirectLegacySettings("", "", "/settings/integrations/builtin:feishu-bot@work", false))
-      .toBe("/settings?tab=connectors&connector=feishu-bot%40work");
+      .toBe("/settings?tab=connectors&manager=work&connector=feishu-bot%40work");
     expect(redirectLegacySettings("", "", "/settings/integrations/connector:github@work", false))
-      .toBe("/settings?tab=connectors&connector=github%40work");
+      .toBe("/settings?tab=connectors&manager=work&connector=github%40work");
     expect(redirectLegacySettings("", "", "/settings/integrations/channel:wechat@work", false))
-      .toBe("/settings?tab=channels&channel=wechat%40work");
+      .toBe("/settings?tab=channels&manager=work&channel=wechat%40work");
     expect(redirectLegacySettings("", "", "/settings/integrations/ext:larkx@work", false))
-      .toBe("/settings?tab=extensions&extension=larkx%40work");
+      .toBe("/settings?tab=extensions&manager=work&extension=larkx%40work");
     expect(redirectLegacySettings("", "", "/settings/integrations/ext:larkx@work/ui/board", false))
-      .toBe("/settings?tab=extensions&extension=larkx%40work%2Fui%2Fboard");
+      .toBe("/settings?tab=extensions&manager=work&extension=larkx%40work%2Fui%2Fboard");
     expect(redirectLegacySettings("", "", "/settings/integrations/-market", false))
       .toBe("/settings?tab=extensions&extension=-market");
     expect(redirectLegacySettings("", "", "/settings/integrations/-sent", false))
@@ -211,19 +216,7 @@ describe("settings sidebar groups", () => {
     // While assistant state is still loading ("loading"), do not redirect away from integrations or sources yet.
     expect(redirectLegacySettings("?tab=integrations&integration=builtin%3Amail", "", "/settings", "loading")).toBeNull();
     expect(redirectLegacySettings("?tab=sources", "", "/settings", "loading")).toBeNull();
-    // Target helper matches bidirectional rules.
-    expect(resolveSettingsTarget("extensions", "larkx@work", true)).toEqual({ tab: "integrations", sub: "ext:larkx@work" });
-    expect(resolveSettingsTarget("sources", null, true)).toEqual({ tab: "integrations", sub: "-sources" });
-    expect(resolveSettingsTarget("sources", sampleState, true, null, "work")).toEqual({
-      tab: "integrations",
-      sub: `-sources@work/${encodedState}`,
-    });
-    expect(resolveSettingsTarget("integrations", "channel:wechat@work", false)).toEqual({ tab: "channels", sub: "wechat@work" });
-    expect(resolveSettingsTarget("integrations", `-sources@work/${encodedState}`, false)).toEqual({
-      tab: "sources",
-      sub: sampleState,
-      manager: "work",
-    });
+
   });
 
   it("remaps Settings search to integrations when integrations_v2 is on and hides integrations when off", () => {
@@ -281,13 +274,13 @@ describe("settings search", () => {
   });
   it("matches a page group by its heading", () => {
     const r = searchSettings("外观");
-    expect(r.groups.some((g) => g.tab === "general" && g.anchor === "appearance")).toBe(true);
+    expect(r.groups.some((g) => g.tab === "appearance" && g.anchor === "appearance")).toBe(true);
   });
   it("matches a models/agents section", () => {
     expect(searchSettings("Codex").groups.some((g) => g.tab === "agents" && g.anchor === "settings-codex")).toBe(true);
   });
   it("finds the Sent entry under Connectors by its label and existing hint", () => {
-    for (const q of ["以你的名义发出", "为什么放行"]) {
+    for (const q of ["以你的名义发出", "放行原因"]) {
       const result = searchSettings(q);
       expect(result.tabs).not.toContain("sent");
       expect(result.groups).toContainEqual(expect.objectContaining({ tab: "connectors", anchor: "sent" }));
@@ -301,11 +294,13 @@ describe("settings search", () => {
     const { searchSettings } = await import("./search");
     const finds = (q: string, tab: string, anchor: string) => expect(searchSettings(q).groups).toContainEqual(expect.objectContaining({ tab, anchor }));
     finds(t("language.label"), "general", "language");
-    finds(t("ui-look.text_size"), "general", "text-size");
-    finds(t("ui-look.accent"), "advanced", "theme-color");
-    finds(t("ui-look.font"), "advanced", "font");
-    finds(t("ui-look.sidebar_icons"), "advanced", "sidebar-icons");
-    finds(t("settings.theme_dark"), "general", "theme");
+    finds(t("ui-look.text_size"), "appearance", "text-size");
+    finds(t("ui-look.accent"), "appearance", "theme-color");
+    finds(t("ui-look.font"), "appearance", "font");
+    finds(t("ui-look.agent_icon_backdrop"), "appearance", "agent-icon-backdrop");
+    finds(t("ui-look.agent_engine_badge"), "appearance", "agent-engine-badge");
+    finds(t("ui-look.sidebar_icons"), "appearance", "sidebar-icons");
+    finds(t("settings.theme_dark"), "appearance", "theme");
     finds(t("settings.reply_motion"), "general", "reply-motion");
     finds(t("settings.disconnect_browser"), "general", "disconnect");
     finds(t("disconnect.sign_out"), "general", "disconnect");

@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
-	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -26,12 +25,12 @@ import (
 // CapabilityTodoPlaces in its hello; the hub adds the counts and places of several managers up.
 
 // todosList is GET /api/v1/todos's answer: the rows, each with its view, the list's counts, optional todos_v2 shared
-// external blockers and board projection, and the cursor for closed rows beyond the bounded default window.
+// blockers and board projection, and the cursor for closed rows beyond the bounded default window.
 type todosList struct {
-	Todos          []listedTodo               `json:"todos"`
-	Counts         assistantwire.TodoCounts   `json:"counts"`
-	SharedBlockers []projection.SharedBlocker `json:"shared_blockers,omitempty"`
-	Board          *todoBoardProjection       `json:"board,omitempty"`
+	Todos          []listedTodo                      `json:"todos"`
+	Counts         assistantwire.TodoCounts          `json:"counts"`
+	SharedBlockers []assistantwire.TodoSharedBlocker `json:"shared_blockers,omitempty"`
+	Board          *todoBoardProjection              `json:"board,omitempty"`
 	// ClosedNextCursor and ClosedHasMore let a client ask the existing paginated read for closed rows older than the
 	// default window. They are absent when the whole closed list is already in Todos.
 	ClosedNextCursor string `json:"closed_next_cursor,omitempty"`
@@ -51,6 +50,10 @@ func (s *Service) listedTodos(ctx context.Context, briefs bool) ([]listedTodo, e
 
 // listedTodosOf is listedTodos of the to-dos whose ids are in ids alone; nil is every to-do.
 func (s *Service) listedTodosOf(ctx context.Context, briefs bool, ids map[string]bool) ([]listedTodo, error) {
+	return s.collectTodoRows(ctx, briefs, ids, s.location(ctx))
+}
+
+func (s *Service) collectTodoRows(ctx context.Context, briefs bool, ids map[string]bool, loc *time.Location) ([]listedTodo, error) {
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return nil, err
 	}
@@ -69,7 +72,7 @@ func (s *Service) listedTodosOf(ctx context.Context, briefs bool, ids map[string
 	if err := s.listDecisionReviews(ctx, list); err != nil {
 		return nil, err
 	}
-	asks := s.todoAsks(ctx) // once the todos are let go: it reads them itself
+	asks := s.todoAsksInZone(ctx, loc) // once the todos are let go: it reads them itself
 	var links briefLinks
 	if briefs {
 		links = s.briefLinksNow() // every lineage below is read from these, not from all the links each time
@@ -123,7 +126,12 @@ func (s *Service) listedTodosOf(ctx context.Context, briefs bool, ids map[string
 
 // viewed gives every row of list its view at now and answers the list's projection.
 func (s *Service) viewed(ctx context.Context, list []listedTodo, now time.Time) todoProjection {
-	p := s.todoProjectionOf(ctx, list, now)
+	cfg, _ := s.settingsLastGood(ctx)
+	return s.viewedWithSettings(ctx, list, now, cfg)
+}
+
+func (s *Service) viewedWithSettings(ctx context.Context, list []listedTodo, now time.Time, cfg Settings) todoProjection {
+	p := s.projectTodoRows(ctx, list, now, nil, cfg)
 	for i := range list {
 		list[i].View = &p.views[i]
 		list[i].Wait = p.waits[i]
@@ -131,21 +139,32 @@ func (s *Service) viewed(ctx context.Context, list []listedTodo, now time.Time) 
 	return p
 }
 
-// todosViewed is every to-do as GET /api/v1/todos lists it, each with its view now (the views' clock,
-// todo_view_push.go), and the list's projection. What each row is filed under is held against what the apps were
-// told, and any that reads differently tells them again (todoViewsSeen, todoViewDiffers).
 func (s *Service) todosViewed(ctx context.Context, briefs bool) ([]listedTodo, todoProjection, error) {
+	snapshot, err := s.readTodoList(ctx, briefs)
+	return snapshot.rows, snapshot.projection, err
+}
+
+type todoListSnapshot struct {
+	rows       []listedTodo
+	projection todoProjection
+	settings   Settings
+}
+
+// readTodoList collects and projects every to-do with one settings snapshot. Keep those settings with the rows for
+// the board and revision. What each row is filed under is held against what the apps were told (todoViewsSeen).
+func (s *Service) readTodoList(ctx context.Context, briefs bool) (todoListSnapshot, error) {
 	gen := s.todoViewGen() // before the to-dos are read: a push from then on makes these views old
-	list, err := s.listedTodos(ctx, briefs)
+	cfg, _ := s.settingsLastGood(ctx)
+	list, err := s.collectTodoRows(ctx, briefs, nil, zoneOf(cfg.Timezone))
 	if err != nil {
-		return nil, todoProjection{}, err
+		return todoListSnapshot{}, err
 	}
-	p := s.viewed(ctx, list, s.todoViewNow())
+	p := s.viewedWithSettings(ctx, list, s.todoViewNow(), cfg)
 	if s.todoViewsSeen(gen, p, nil) {
 		s.todoViewDiffers()
 	}
 	s.todosCounted(gen, p) // the counts view's to-dos (counts_view.go)
-	return list, p, nil
+	return todoListSnapshot{rows: list, projection: p, settings: cfg}, nil
 }
 
 // todoItem is GET /api/v1/todos/{id}'s answer: the to-do's row, and beside it the paper's rounds, results and recap
@@ -159,24 +178,43 @@ type todoItem struct {
 // viewedTodo is to-do id as GET /api/v1/todos/{id} answers it: its row as the list has it, with its view and its
 // brief; false when there is none.
 func (s *Service) viewedTodo(ctx context.Context, id string) (listedTodo, bool, error) {
-	t, _, found, err := s.viewedTodoRuns(ctx, id)
+	t, _, found, err := s.viewedTodoRuns(ctx, id, false)
 	return t, found, err
 }
 
 // viewedTodoRuns is viewedTodo with the sessions of the to-do's active runs as its view read them (todoFactsOf),
 // which its timeline reads rather than ask the computers again (todo_timeline.go).
-func (s *Service) viewedTodoRuns(ctx context.Context, id string) (listedTodo, []proto.Session, bool, error) {
-	list, p, err := s.todosViewed(ctx, false)
+func (s *Service) viewedTodoRuns(ctx context.Context, id string, extension bool) (listedTodo, []proto.Session, bool, error) {
+	snapshot, err := s.readTodoList(ctx, false)
 	if err != nil {
 		return listedTodo{}, nil, false, err
 	}
-	for i, t := range list {
-		if t.ID == id {
-			t.Todo = s.withBrief(t.Todo) // as withBriefFrom gives it in the list
-			return t, p.facts[i].Sessions, true, nil
+	list, p, cfg := snapshot.rows, snapshot.projection, snapshot.settings
+	i := slices.IndexFunc(list, func(t listedTodo) bool { return t.ID == id })
+	if i == -1 {
+		return listedTodo{}, nil, false, nil
+	}
+	sessions := p.facts[i].Sessions
+	if cfg.todosV2On() {
+		if extension {
+			// The requested row passed todoScoped. Its direction can also come from another row, so
+			// apply the extension's list visibility rules to the graph before resolving that field.
+			visible, _, err := s.extensionRows(ctx, list, p)
+			if err != nil {
+				return listedTodo{}, nil, false, err
+			}
+			if vi := slices.IndexFunc(visible, func(t listedTodo) bool { return t.ID == id }); vi != -1 {
+				s.populateTodoEffectiveDirections(visible, s.todoDirectionLabels(ctx, cfg))
+				list, i = visible, vi
+			}
+		} else {
+			populateTodoParentTitles(list)
+			s.populateTodoEffectiveDirections(list, s.todoDirectionLabels(ctx, cfg))
 		}
 	}
-	return listedTodo{}, nil, false, nil
+	t := list[i]
+	t.Todo = s.withBrief(t.Todo)
+	return t, sessions, true, nil
 }
 
 func (s *Service) todoViewRoutes() {
@@ -197,7 +235,11 @@ func (s *Service) todoViewRoutes() {
 			apierr.WriteCode(w, http.StatusNotFound, "todo_not_found", i18n.Err("assistant-todos.not_found"))
 			return
 		}
-		t, sessions, found, err := s.viewedTodoRuns(r.Context(), id)
+		if f := s.todoItemCopyHook; f != nil {
+			f(id)
+		}
+		ext := r.Header.Get(RoleHeader) == roleExtension
+		t, sessions, found, err := s.viewedTodoRuns(r.Context(), id, ext)
 		switch {
 		case err != nil:
 			apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)
@@ -210,8 +252,10 @@ func (s *Service) todoViewRoutes() {
 				return
 			}
 			// Its runs' sessions as its view read them: the timeline asks no computer again.
-			ext := r.Header.Get(RoleHeader) == roleExtension
 			item := todoItem{Todo: raw, TodoItemDetail: s.todoItemDetail(r.Context(), t.Todo, raw, sessions, ext)}
+			if ext && !s.extensionTodoAllowed(r.Context(), w, id, &t.Todo, sessionsReadMap(sessions)) {
+				return
+			}
 			if !ext {
 				item.Handoff = s.latestTodoContextHandoff(r.Context(), t.ID)
 			}

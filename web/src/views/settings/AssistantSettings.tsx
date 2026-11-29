@@ -1,15 +1,15 @@
 // Settings › Assistant (docs/assistant/assistant.md "Profile and avatar", the iOS app's AssistantProfileView / AssistantNotesView /
 // AssistantMemoryView, Android's assistant settings): what Persona does on its own (a line into "Scheduled tasks"), what it knows about you
-// ("About me" = `notes`, saved on "Save" or when leaving; "Memory" = its memory files: read, edit the whole file, delete), and where
+// ("About me" = `notes`, saved on "Save" or when leaving; "Memory" = the memories you can read, edit or delete), and where
 // it runs (read-only here). Its model is Settings › Models › Main chat, not here (#1291).
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { t } from "../../i18n";
 import { BASE } from "../../lib/base";
 import { settingsHref } from "./nav";
-import { formatIntegrationsSub } from "./integrations-route";
+import { integrationHref, integrationScope } from "./integrations-route";
 import { SUPERVISE_PURPOSE } from "../../lib/background-supervisor";
-import { api, credentialOwner, enc, errorText, subscribeCredentialOwner } from "../../lib/api";
-import { defaultManager, MANAGER_HEADER, useKnownDefault } from "../../lib/manager-choice";
+import { api, credentialOwner, errorText, subscribeCredentialOwner } from "../../lib/api";
+import { MANAGER_HEADER, useKnownDefault } from "../../lib/manager-choice";
 import { useInboxSourcesShown } from "../../lib/subscriptions";
 import { mainRuntimeDetails, type MainExecution } from "../../lib/main-runtime";
 import { PERMISSION_MODES } from "../../lib/session-actions";
@@ -17,18 +17,18 @@ import { ASSISTANT_PAGES_FEATURE } from "../../lib/extension-ui";
 import { ConfigurationManager } from "./ConfigurationManager";
 import { AgentAutoNaming, supportsAgentAutoNaming, type AgentAutoNamingState } from "./AgentAutoNaming";
 import { aboutMeSaves } from "./about-me-saves";
-import { ago } from "../../lib/format";
-import { MEMORY_INDEX, memoryEntries, memoryTypeLabel, memoryTypeTone, parseMemory, type MemoryEntry, type MemoryFile } from "../../lib/memory";
+import { memoryEntries, type MemoryEntry, type MemoryFile } from "../../lib/memory";
 import { navigate } from "../../lib/router";
 import { momentLabel, upcoming, type Task } from "../../lib/routines";
 import { refreshAssistant, useStore } from "../../lib/store";
-import { Button, cx, Dialog, Loading, toast } from "../../ui/atoms";
+import { Button, cx, Loading, toast } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
-import { Markdown } from "../../ui/Markdown";
 import { Group, Pill, Row, settingsInputClass, Switch } from "../settings/SettingsParts";
+import { SettingsChapter } from "./SettingsToc";
 import { SkillsGroup } from "./Skills";
 import { lazyPage } from "../../lib/lazy-page";
-import { Tag, textareaClass } from "../assistant/parts";
+import { textareaClass } from "../assistant/parts";
+import { MemoryDialog, MemoryRow } from "./AssistantMemory";
 import { PersonaAvatar, usePersona } from "../assistant/Persona";
 import { TaskTrust } from "./TaskTrust";
 import { DirectionNotes, directionNotesDeps } from "./DirectionNotes";
@@ -56,6 +56,8 @@ interface AssistantState extends AgentAutoNamingState, CacheKeepaliveState {
   notes_effective?: string;
   /** "Notify main chat tasks in the main chat only" (#1731): on by default; tasks opened from now on follow it. */
   main_tasks_quiet?: boolean;
+  /** Show non-private approvals from other Assistant chats in the main chat too; on by default for new cards. */
+  approval_mirror_main?: boolean;
   /** "Start what I asked for in the chat right away" (#2559): on by default; tasks the user asked for start without the plan card's "Start". */
   start_requested_tasks?: boolean;
   workspace_naming_version?: string;
@@ -105,6 +107,7 @@ interface AssistantState extends AgentAutoNamingState, CacheKeepaliveState {
   /** Which automatic supervision messages are sent (#16417, docs/assistant/unified-entry.md): "all" (default),
    *  "outcomes" (results and decisions, no routine check-ins) or "off"; unset from a hub before it. */
   auto_supervision_mode?: string;
+  supervision_triage?: boolean;
   /** Three-tier PR/Issue delivery closeout gate (#12034): "off", "merged" (default), or "live"; unset from a hub before it. */
   delivery_gate?: string;
   /** Days a closed session stays listed before it archives itself (#3618, docs/assistant/todos.md "Closed sessions
@@ -126,12 +129,18 @@ interface AssistantState extends AgentAutoNamingState, CacheKeepaliveState {
   /** Hours an idle Agent Persona started runs before Persona stops it (#4754, docs/integrations/engines.md "Agents run
    *  in a terminal"); its terminal stays. 0 is never, at most 8760; unset from a hub before it. */
   idle_close_hours?: number;
+  /** How many bytes of a memory extension's always-in-context entries every chat carries (docs/assistant/health.md
+   *  "Budgets"): 4096 (4 KB, the default), 8192 (8 KB) or 16384 (16 KB); unset from a hub before it. */
+  memory_extension_standing_bytes?: number;
 }
 
 /** `archive_closed_days`' upper bound, the hub's (assistant/profile_write.go). */
 const MAX_ARCHIVE_DAYS = 3650;
 /** `idle_close_hours`' upper bound, the hub's (assistant/tasks_idle.go). */
 const MAX_IDLE_HOURS = 8760;
+
+/** `memory_extension_standing_bytes`' values (bytes), in the picker's order; the hub refuses any other. */
+const STANDING_MEMORY_BYTES = [4096, 8192, 16384] as const;
 
 /** `meeting_attendance_default`'s values, in the picker's order. */
 const MEETING_ROLES = ["off", "listener", "participant"] as const;
@@ -158,9 +167,9 @@ const RETENTION = {
 } as const;
 type Retention = keyof typeof RETENTION;
 
-export function AssistantSettings({ bare }: { /** Without its header (the profile page has its own). */ bare?: boolean } = {}) {
+export function AssistantSettings({ bare, manager }: { /** Without its header (the profile page has its own). */ bare?: boolean; manager?: string } = {}) {
   const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner);
-  return <ConfigurationManager>{(manager) => <AssistantSettingsForManager key={JSON.stringify([manager, owner])} manager={manager} owner={owner} bare={bare} />}</ConfigurationManager>;
+  return <ConfigurationManager manager={manager}>{(target) => <AssistantSettingsForManager key={JSON.stringify([target, owner])} manager={target} owner={owner} bare={bare} />}</ConfigurationManager>;
 }
 
 function AssistantSettingsForManager({ manager, owner, bare }: { manager: string; owner: string; bare?: boolean }) {
@@ -181,7 +190,7 @@ function AssistantSettingsForManager({ manager, owner, bare }: { manager: string
   const [tasks, setTasks] = useState<Task[] | null>(null);
   const [files, setFiles] = useState<MemoryFile[] | null>(null);
   const [memoryError, setMemoryError] = useState("");
-  const [open, setOpen] = useState<{ file: MemoryFile; index?: boolean } | null>(null);
+  const [open, setOpen] = useState<MemoryEntry | null>(null);
   const [quietBusy, setQuietBusy] = useState(false);
   const [foldBusy, setFoldBusy] = useState(false);
   const [relayBusy, setRelayBusy] = useState(false);
@@ -248,6 +257,18 @@ function AssistantSettingsForManager({ manager, owner, bare }: { manager: string
     } finally { setSupervisionBusy(false); }
   };
 
+  const [supervisionTriageBusy, setSupervisionTriageBusy] = useState(false);
+  const setSupervisionTriage = async (on: boolean) => {
+    setSupervisionTriageBusy(true);
+    try {
+      const r = await scopedApi<AssistantState>("/assistant", { method: "PUT", json: { supervision_triage: on } });
+      if (r.manager !== manager || r.supervision_triage !== on) throw new Error(t("settings-assistantsettings.supervision_triage_unconfirmed"));
+      setInfo((i) => i ? { ...i, supervision_triage: r.supervision_triage } : i);
+    } catch (e) {
+      toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
+    } finally { setSupervisionTriageBusy(false); }
+  };
+
   const [meetingBusy, setMeetingBusy] = useState(false);
   const setMeetingRole = async (role: string) => {
     setMeetingBusy(true);
@@ -258,6 +279,19 @@ function AssistantSettingsForManager({ manager, owner, bare }: { manager: string
     } catch (e) {
       toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
     } finally { setMeetingBusy(false); }
+  };
+
+  const [standingBusy, setStandingBusy] = useState(false);
+  // Confirmed by the echo, like the meeting role: the picker shows the hub's value until it answers.
+  const setStandingBytes = async (bytes: number) => {
+    setStandingBusy(true);
+    try {
+      const r = await scopedApi<AssistantState>("/assistant", { method: "PUT", json: { memory_extension_standing_bytes: bytes } });
+      if (r.manager !== manager || r.memory_extension_standing_bytes !== bytes) throw new Error(t("settings-assistantsettings.standing_memory_unconfirmed"));
+      setInfo((i) => i ? { ...i, memory_extension_standing_bytes: r.memory_extension_standing_bytes } : i);
+    } catch (e) {
+      toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
+    } finally { setStandingBusy(false); }
   };
 
   const [retentionBusy, setRetentionBusy] = useState(false);
@@ -411,6 +445,21 @@ function AssistantSettingsForManager({ manager, owner, bare }: { manager: string
     }
   };
 
+  const [mirrorBusy, setMirrorBusy] = useState(false);
+  const setApprovalMirror = async (on: boolean) => {
+    setMirrorBusy(true);
+    setInfo((i) => (i ? { ...i, approval_mirror_main: on } : i));
+    try {
+      const r = await scopedApi<AssistantState>("/assistant", { method: "PUT", json: { approval_mirror_main: on } });
+      setInfo((i) => (i ? { ...i, approval_mirror_main: r.approval_mirror_main ?? on } : i));
+    } catch (e) {
+      setInfo((i) => (i ? { ...i, approval_mirror_main: !on } : i));
+      toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
+    } finally {
+      setMirrorBusy(false);
+    }
+  };
+
   const [lessonsBusy, setLessonsBusy] = useState(false);
   // "Learn from finished tasks" (#12295): shown as chosen at once, taken back with the reason when the hub refuses.
   const setTaskLessons = async (on: boolean) => {
@@ -461,7 +510,7 @@ function AssistantSettingsForManager({ manager, owner, bare }: { manager: string
 
   const loadMemory = async () => {
     try {
-      const r = await scopedApi<{ files: MemoryFile[]; dir?: string }>("/assistant/memory");
+      const r = await scopedApi<{ files: MemoryFile[] }>("/assistant/memory?view=cards");
       setFiles(r.files ?? []);
       setMemoryError("");
     } catch (e) {
@@ -485,16 +534,15 @@ function AssistantSettingsForManager({ manager, owner, bare }: { manager: string
   const routed = info?.main_machine_id && execution?.machine_id && execution.machine_id !== info.main_machine_id;
   const runtime = routed ? {} : mainRuntimeDetails(info?.main, execution ?? undefined);
   const entries = useMemo(() => memoryEntries(files ?? []), [files]);
-  const index = files?.find((f) => f.name === MEMORY_INDEX);
   const on = tasks?.filter((task) => task.enabled).length ?? 0;
   const next = tasks ? upcoming(tasks, 1)[0] : undefined;
   const deduplicateInboxForward = info?.integrations_v2 === true && hasInboxSources;
-  const nonDefaultManager = manager && manager !== (defaultId || defaultManager()) ? manager : undefined;
-  const inboxForwardSourcesHref = settingsHref(
-    "integrations",
-    formatIntegrationsSub({ kind: "sources", ...(nonDefaultManager ? { manager: nonDefaultManager } : {}) }),
-    false,
-  );
+  const inboxForwardSourcesHref = integrationHref({ scope: integrationScope(manager), view: { kind: "data-flow" }, filter: "all" });
+
+  const hasMeetingsOrRecordings =
+    typeof info?.meeting_attendance_default === "string" ||
+    (typeof info?.recording_text_days === "number" && typeof info.recording_audio_days === "number") ||
+    typeof info?.recording_days === "number";
 
   if (!info && !error) return <Loading />;
 
@@ -520,6 +568,7 @@ function AssistantSettingsForManager({ manager, owner, bare }: { manager: string
         <Button icon="retry" onClick={load}>{t("settings-assistantsettings.retry")}</Button>
       </div>}
 
+      <SettingsChapter id="proactive" title={t("settings-toc.assistant_proactive")}>
       <Group title={t("settings-assistantsettings.proactive_title")} footer={t("settings-assistantsettings.proactive_footer")}>
         <Row
           anchor="routines"
@@ -577,7 +626,9 @@ function AssistantSettingsForManager({ manager, owner, bare }: { manager: string
           </Row>
         </Group>
       )}
+      </SettingsChapter>
 
+      <SettingsChapter id="tasks-agents" title={t("settings-toc.assistant_tasks_agents")}>
       <Group anchor="dispatch-tasks" title={t("settings-assistantsettings.start_title")} footer={t("settings-assistantsettings.start_footer")}>
         <Row label={t("settings-assistantsettings.start_requested")} anchor="start-requested">
           <Switch on={info?.start_requested_tasks ?? true} onChange={(on) => void setStartRequested(on)} disabled={!info || startBusy} label={t("settings-assistantsettings.start_requested")} />
@@ -605,7 +656,7 @@ function AssistantSettingsForManager({ manager, owner, bare }: { manager: string
       )}
 
       {/* Who follows up the main chat's tasks (#5082), delivery closeout gate (#12034), following up agents, their tasks' new messages, stopping idle ones and tidying closed ones (#3617, #4293, #4754, #3618): each row only from a hub that has its setting */}
-      {(supportsAgentAutoNaming(info) || typeof info?.main_supervises_own_tasks === "boolean" || typeof info?.delivery_gate === "string" || typeof info?.agent_tasks === "boolean" || typeof info?.close_ended_terminals === "boolean" || typeof info?.inbox_signals === "boolean" || supervisionMode !== undefined || typeof info?.inbox_todo_forward === "boolean" || typeof info?.idle_close_hours === "number" || typeof info?.archive_closed_days === "number") && info && (
+      {(supportsAgentAutoNaming(info) || typeof info?.main_supervises_own_tasks === "boolean" || typeof info?.delivery_gate === "string" || typeof info?.agent_tasks === "boolean" || typeof info?.close_ended_terminals === "boolean" || typeof info?.inbox_signals === "boolean" || supervisionMode !== undefined || typeof info?.supervision_triage === "boolean" || typeof info?.inbox_todo_forward === "boolean" || typeof info?.idle_close_hours === "number" || typeof info?.archive_closed_days === "number") && info && (
         <Group anchor="agents" title={t("settings-assistantsettings.agents_title")}>
           {supportsAgentAutoNaming(info) && <AgentAutoNaming info={info} manager={manager} owner={owner}
             onSaved={(patch) => setInfo((current) => current ? { ...current, ...patch } : current)} />}
@@ -623,6 +674,11 @@ function AssistantSettingsForManager({ manager, owner, bare }: { manager: string
                 {!supervisionChoices.includes(supervisionMode) && <option value={supervisionMode} disabled>{supervisionMode}</option>}
                 {supervisionChoices.map((m) => <option key={m} value={m}>{t(`settings-assistantsettings.auto_supervision_mode_${m}`)}</option>)}
               </select>
+            </Row>
+          )}
+          {typeof info.supervision_triage === "boolean" && (
+            <Row label={t("settings-assistantsettings.supervision_triage")} hint={t("settings-assistantsettings.supervision_triage_hint")} wrapHint anchor="supervision-triage">
+              <Switch on={info.supervision_triage} onChange={(on) => void setSupervisionTriage(on)} disabled={info.manager !== manager || supervisionTriageBusy} label={t("settings-assistantsettings.supervision_triage")} />
             </Row>
           )}
           {typeof info.delivery_gate === "string" && (
@@ -693,7 +749,9 @@ function AssistantSettingsForManager({ manager, owner, bare }: { manager: string
           )}
         </Group>
       )}
+      </SettingsChapter>
 
+      <SettingsChapter id="models-permissions" title={t("settings-toc.assistant_models_permissions")}>
       <Group title={t("settings-nav.tab_model_config")}>
         <a href={BASE + settingsHref("models", "agent.new", false, null, "model-config")} className="flex items-center justify-between px-4 py-3 text-[13px] text-ink hover:bg-hover">
           <span>{t("settings-assistantsettings.task_models")}</span><Icon name="chevronRight" size={12} className="text-ink-3" />
@@ -729,6 +787,16 @@ function AssistantSettingsForManager({ manager, owner, bare }: { manager: string
         </Row>
       </Group>
 
+      {typeof info?.approval_mirror_main === "boolean" && (
+        <Group anchor="approval-routing">
+          <Row label={t("settings-assistantsettings.approval_mirror_main")} hint={t("settings-assistantsettings.approval_mirror_main_hint")} wrapHint stackOnNarrow anchor="approval-mirror-main">
+            <Switch on={info.approval_mirror_main} onChange={(on) => void setApprovalMirror(on)} disabled={mirrorBusy || info.manager !== manager} label={t("settings-assistantsettings.approval_mirror_main")} />
+          </Row>
+        </Group>
+      )}
+      </SettingsChapter>
+
+      <SettingsChapter id="outbound-auth" title={t("settings-toc.assistant_outbound_auth")}>
       <PageBoundary page="outbound-messages">
         <Suspense fallback={<Loading />}>
           <OutboundMessages manager={manager} changed={outboundChanged} />
@@ -751,43 +819,49 @@ function AssistantSettingsForManager({ manager, owner, bare }: { manager: string
           <StandingAuthorizations key={outboundRevision} manager={manager} />
         </Suspense>
       </PageBoundary>
+      </SettingsChapter>
 
-      {typeof info?.meeting_attendance_default === "string" && (
-        <Group anchor="meetings" title={t("settings-assistantsettings.meetings_title")} footer={t("settings-assistantsettings.meeting_attendance_footer")}>
-          <Row label={t("settings-assistantsettings.meeting_attendance")}>
-            <select aria-label={t("settings-assistantsettings.meeting_attendance")} value={info.meeting_attendance_default} disabled={info.manager !== manager || meetingBusy}
-              className="min-w-0 max-w-full rounded-control bg-field px-3 py-2 text-[13px] text-ink shadow-inset-field"
-              onChange={(e) => void setMeetingRole(e.target.value)}>
-              {/* A role this page does not know yet stays shown as it is, not as the first option. */}
-              {!(MEETING_ROLES as readonly string[]).includes(info.meeting_attendance_default) && <option value={info.meeting_attendance_default} disabled>{info.meeting_attendance_default}</option>}
-              {MEETING_ROLES.map((role) => <option key={role} value={role}>{t(`settings-assistantsettings.meeting_attendance_${role}`)}</option>)}
-            </select>
-          </Row>
-        </Group>
+      {hasMeetingsOrRecordings && (
+        <SettingsChapter id="meetings-recordings" title={t("settings-toc.assistant_meetings_recordings")}>
+          {typeof info?.meeting_attendance_default === "string" && (
+            <Group anchor="meetings" title={t("settings-assistantsettings.meetings_title")} footer={t("settings-assistantsettings.meeting_attendance_footer")}>
+              <Row label={t("settings-assistantsettings.meeting_attendance")}>
+                <select aria-label={t("settings-assistantsettings.meeting_attendance")} value={info.meeting_attendance_default} disabled={info.manager !== manager || meetingBusy}
+                  className="min-w-0 max-w-full rounded-control bg-field px-3 py-2 text-[13px] text-ink shadow-inset-field"
+                  onChange={(e) => void setMeetingRole(e.target.value)}>
+                  {/* A role this page does not know yet stays shown as it is, not as the first option. */}
+                  {!(MEETING_ROLES as readonly string[]).includes(info.meeting_attendance_default) && <option value={info.meeting_attendance_default} disabled>{info.meeting_attendance_default}</option>}
+                  {MEETING_ROLES.map((role) => <option key={role} value={role}>{t(`settings-assistantsettings.meeting_attendance_${role}`)}</option>)}
+                </select>
+              </Row>
+            </Group>
+          )}
+
+          {typeof info?.recording_text_days === "number" && typeof info.recording_audio_days === "number" ? (
+            // A hub with separate audio and text retentions (#16412).
+            <Group anchor="recordings" title={t("settings-assistantsettings.recordings_title")} footer={t("settings-assistantsettings.recordings_footer_split")}>
+              <DaysRow field="recording_audio_days" label={t("settings-assistantsettings.recording_audio_days")} value={info.recording_audio_days} tries={retentionTries}
+                disabled={info.manager !== manager || retentionBusy} onSave={(days) => void setRetention("recording_audio_days", days)} />
+              <DaysRow field="recording_text_days" label={t("settings-assistantsettings.recording_text_days")} value={info.recording_text_days} tries={retentionTries}
+                disabled={info.manager !== manager || retentionBusy} onSave={(days) => void setRetention("recording_text_days", days)} />
+              {typeof info.minutes_days === "number" && <DaysRow field="minutes_days" label={t("settings-assistantsettings.minutes_days")} value={info.minutes_days} tries={retentionTries}
+                disabled={info.manager !== manager || retentionBusy} onSave={(days) => void setRetention("minutes_days", days)} />}
+            </Group>
+          ) : typeof info?.recording_days === "number" && (
+            // A manager from before minutes_days (#3780) deletes a recording's minutes with it: only one that says the minutes'
+            // days promises they stay longer.
+            <Group anchor="recordings" title={t("settings-assistantsettings.recordings_title")}
+              footer={t(typeof info.minutes_days === "number" ? "settings-assistantsettings.recordings_footer" : "settings-assistantsettings.recordings_footer_with_minutes")}>
+              <DaysRow field="recording_days" label={t("settings-assistantsettings.recording_days")} value={info.recording_days} tries={retentionTries}
+                disabled={info.manager !== manager || retentionBusy} onSave={(days) => void setRetention("recording_days", days)} />
+              {typeof info.minutes_days === "number" && <DaysRow field="minutes_days" label={t("settings-assistantsettings.minutes_days")} value={info.minutes_days} tries={retentionTries}
+                disabled={info.manager !== manager || retentionBusy} onSave={(days) => void setRetention("minutes_days", days)} />}
+            </Group>
+          )}
+        </SettingsChapter>
       )}
 
-      {typeof info?.recording_text_days === "number" && typeof info.recording_audio_days === "number" ? (
-        // A hub with separate audio and text retentions (#16412).
-        <Group anchor="recordings" title={t("settings-assistantsettings.recordings_title")} footer={t("settings-assistantsettings.recordings_footer_split")}>
-          <DaysRow field="recording_audio_days" label={t("settings-assistantsettings.recording_audio_days")} value={info.recording_audio_days} tries={retentionTries}
-            disabled={info.manager !== manager || retentionBusy} onSave={(days) => void setRetention("recording_audio_days", days)} />
-          <DaysRow field="recording_text_days" label={t("settings-assistantsettings.recording_text_days")} value={info.recording_text_days} tries={retentionTries}
-            disabled={info.manager !== manager || retentionBusy} onSave={(days) => void setRetention("recording_text_days", days)} />
-          {typeof info.minutes_days === "number" && <DaysRow field="minutes_days" label={t("settings-assistantsettings.minutes_days")} value={info.minutes_days} tries={retentionTries}
-            disabled={info.manager !== manager || retentionBusy} onSave={(days) => void setRetention("minutes_days", days)} />}
-        </Group>
-      ) : typeof info?.recording_days === "number" && (
-        // A manager from before minutes_days (#3780) deletes a recording's minutes with it: only one that says the minutes'
-        // days promises they stay longer.
-        <Group anchor="recordings" title={t("settings-assistantsettings.recordings_title")}
-          footer={t(typeof info.minutes_days === "number" ? "settings-assistantsettings.recordings_footer" : "settings-assistantsettings.recordings_footer_with_minutes")}>
-          <DaysRow field="recording_days" label={t("settings-assistantsettings.recording_days")} value={info.recording_days} tries={retentionTries}
-            disabled={info.manager !== manager || retentionBusy} onSave={(days) => void setRetention("recording_days", days)} />
-          {typeof info.minutes_days === "number" && <DaysRow field="minutes_days" label={t("settings-assistantsettings.minutes_days")} value={info.minutes_days} tries={retentionTries}
-            disabled={info.manager !== manager || retentionBusy} onSave={(days) => void setRetention("minutes_days", days)} />}
-        </Group>
-      )}
-
+      <SettingsChapter id="memory-repos" title={t("settings-toc.assistant_memory_repos")}>
       <Group anchor="knows" title={t("settings-assistantsettings.knows_title")} footer={t("settings-assistantsettings.knows_footer")}>
         {info && <AboutMe notesSaves={notesSaves} info={info} onSaved={(notes) => setInfo((i) => (i ? { ...i, notes, notes_effective: notes.trim() } : i))} />}
         <div className="flex items-center gap-2 px-4 pt-3 pb-1.5">
@@ -801,19 +875,24 @@ function AssistantSettingsForManager({ manager, owner, bare }: { manager: string
         ) : entries.length === 0 ? (
           <p className="px-4 py-4 text-[12.5px] leading-relaxed text-ink-3">{memoryError ? t("settings-assistantsettings.memory_load_failed", { error: memoryError }) : t("settings-assistantsettings.memory_empty")}</p>
         ) : (
-          entries.map((e) => <MemoryRow key={e.file.name} e={e} onOpen={() => setOpen({ file: e.file })} />)
-        )}
-        {index && entries.length > 0 && (
-          <button type="button" onClick={() => setOpen({ file: index, index: true })} className="flex w-full items-center gap-3 whitespace-nowrap px-4 py-2.5 text-left transition-colors hover:bg-hover">
-            <Icon name="list" size={14} className="shrink-0 text-ink-3" />
-            <span className="min-w-0 flex-1">
-              <span className="block truncate text-[13px] text-ink">{t("settings-assistantsettings.index")}</span>
-              <span className="block truncate text-[11.5px] text-ink-3">{t("settings-assistantsettings.index_hint")}</span>
-            </span>
-            <Icon name="chevronRight" size={12} stroke={2} className="shrink-0 text-ink-3" />
-          </button>
+          entries.map((e) => <MemoryRow key={e.file.name} e={e} onOpen={() => setOpen(e)} />)
         )}
       </Group>
+
+      {/* The memory extension's always-included memory (docs/assistant/health.md "Budgets"): only from a hub that has the choice. */}
+      {typeof info?.memory_extension_standing_bytes === "number" && (
+        <Group anchor="standing-memory" footer={t("settings-assistantsettings.standing_memory_footer")}>
+          <Row label={t("settings-assistantsettings.standing_memory")} hint={t("settings-assistantsettings.standing_memory_hint")} wrapHint>
+            <select aria-label={t("settings-assistantsettings.standing_memory")} value={String(info.memory_extension_standing_bytes)} disabled={info.manager !== manager || standingBusy}
+              className="min-w-0 max-w-full rounded-control bg-field px-3 py-2 text-meta text-ink shadow-inset-field"
+              onChange={(e) => void setStandingBytes(Number(e.target.value))}>
+              {/* A value this page does not know stays shown as it is, not as the first option. */}
+              {!(STANDING_MEMORY_BYTES as readonly number[]).includes(info.memory_extension_standing_bytes) && <option value={String(info.memory_extension_standing_bytes)} disabled>{info.memory_extension_standing_bytes}</option>}
+              {STANDING_MEMORY_BYTES.map((bytes) => <option key={bytes} value={String(bytes)}>{t(`settings-assistantsettings.standing_memory_${bytes / 1024}kb`)}</option>)}
+            </select>
+          </Row>
+        </Group>
+      )}
 
       <DirectionNotes deps={directionNotes} onOpenPermissions={() => {
         const select = document.querySelector<HTMLSelectElement>('[data-settings-row="default-permissions"] select');
@@ -878,14 +957,13 @@ function AssistantSettingsForManager({ manager, owner, bare }: { manager: string
           </Row>
         </Group>
       )}
+      </SettingsChapter>
 
       {open && (
         <MemoryDialog
           scopedApi={scopedApi}
           key={open.file.name}
-          file={open.file}
-          title={open.index ? t("settings-assistantsettings.index") : entries.find((e) => e.file.name === open.file.name)?.title ?? open.file.name}
-          readOnly={open.index}
+          entry={open}
           onClose={() => setOpen(null)}
           onChanged={() => void loadMemory()}
         />
@@ -1063,114 +1141,5 @@ function DaysRow({ field, label, value, tries, disabled, onSave }: { field: Rete
         className={`${settingsInputClass} max-w-20 text-right tabular-nums`} />}
       {field === "recording_days" && <span>{t("settings-assistantsettings.days_unit")}</span>}
     </Row>
-  );
-}
-
-function MemoryRow({ e, onOpen }: { e: MemoryEntry; onOpen: () => void }) {
-  const type = memoryTypeLabel(e.type);
-  return (
-    <button type="button" onClick={onOpen} className="flex w-full items-center gap-3 px-4 py-2.5 text-left transition-colors hover:bg-hover">
-      <span className="min-w-0 flex-1">
-        <span className="flex min-w-0 items-center gap-2">
-          <span className="truncate text-[13px] text-ink">{e.title}</span>
-          {type && <Tag tone={memoryTypeTone(e.type)}>{type}</Tag>}
-        </span>
-        {e.detail && <span className="mt-0.5 block truncate text-[11.5px] text-ink-3">{e.detail}</span>}
-      </span>
-      <span className="shrink-0 text-[11px] text-ink-3">{ago(e.file.updated_at)}</span>
-      <Icon name="chevronRight" size={12} stroke={2} className="shrink-0 text-ink-3" />
-    </button>
-  );
-}
-
-/** One memory rendered; "Edit" opens the whole file (frontmatter included) as text, "Delete" asks first. The index is read-only. */
-function MemoryDialog({ scopedApi, file, title, readOnly, onClose, onChanged }: { scopedApi: typeof api; file: MemoryFile; title: string; readOnly?: boolean; onClose: () => void; onChanged: () => void }) {
-  const [content, setContent] = useState(file.content);
-  const [updated, setUpdated] = useState(file.updated_at);
-  const [editing, setEditing] = useState<string | null>(null);
-  const [confirm, setConfirm] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const parsed = parseMemory(content);
-  const type = memoryTypeLabel(parsed.type);
-
-  const save = async () => {
-    if (editing === null) return;
-    setBusy(true);
-    try {
-      await scopedApi(`/assistant/memory/${enc(file.name)}`, { method: "PUT", json: { content: editing } });
-      setContent(editing);
-      setUpdated(new Date().toISOString());
-      setEditing(null);
-      toast(t("settings-assistantsettings.memory_saved"), "ok");
-      onChanged();
-    } catch (e) {
-      toast(errorText(e), "error");
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const remove = async () => {
-    setBusy(true);
-    try {
-      await scopedApi(`/assistant/memory/${enc(file.name)}`, { method: "DELETE" });
-      toast(t("settings-assistantsettings.deleted", { title }), "ok");
-      onChanged();
-      onClose();
-    } catch (e) {
-      toast(errorText(e), "error");
-      setBusy(false);
-    }
-  };
-
-  const footer = readOnly ? (
-    <Button tone="quiet" onClick={onClose}>{t("settings-assistantsettings.close")}</Button>
-  ) : editing !== null ? (
-    <>
-      <span className="mr-auto min-w-0 truncate font-mono text-[11px] text-ink-3">{file.name}</span>
-      <Button tone="quiet" disabled={busy} onClick={() => setEditing(null)}>{t("common.cancel")}</Button>
-      <Button tone="primary" busy={busy} disabled={editing === content} onClick={() => void save()}>{t("common.save")}</Button>
-    </>
-  ) : confirm ? (
-    <>
-      <span className="mr-auto min-w-0 text-[12px] text-ink-2">{t("settings-assistantsettings.delete_confirm", { title })}</span>
-      <Button tone="quiet" disabled={busy} onClick={() => setConfirm(false)}>{t("common.cancel")}</Button>
-      <Button tone="danger" busy={busy} onClick={() => void remove()}>{t("settings-assistantsettings.delete")}</Button>
-    </>
-  ) : (
-    <>
-      <Button tone="quiet" icon="trash" className="text-red enabled:hover:text-red" onClick={() => setConfirm(true)}>{t("settings-assistantsettings.delete")}</Button>
-      <span className="flex-1" />
-      <Button tone="secondary" icon="pencil" onClick={() => setEditing(content)}>{t("settings-assistantsettings.edit")}</Button>
-    </>
-  );
-
-  return (
-    <Dialog open onClose={() => !busy && onClose()} title={title} width={600} footer={footer}>
-      {editing !== null ? (
-        <textarea
-          className={cx(textareaClass, "min-h-[320px] font-mono text-[12.5px]")}
-          value={editing}
-          autoFocus
-          spellCheck={false}
-          aria-label={t("settings-assistantsettings.edit_label", { name: file.name })}
-          onChange={(e) => setEditing(e.target.value)}
-        />
-      ) : (
-        <div className="-mx-4 max-h-[min(60vh,560px)] overflow-y-auto px-4">
-          {!readOnly && (type || parsed.description || updated) && (
-            <div className="mb-3 border-b border-line pb-3">
-              <div className="flex flex-wrap items-center gap-2">
-                {type && <Tag tone={memoryTypeTone(parsed.type)}>{type}</Tag>}
-                {updated && <span className="text-[11.5px] text-ink-3">{t("settings-assistantsettings.updated", { when: ago(updated) })}</span>}
-              </div>
-              {parsed.description && <p className="mt-1.5 text-[12.5px] text-ink-2">{parsed.description}</p>}
-            </div>
-          )}
-          <Markdown text={(readOnly ? content : parsed.body) || t("settings-assistantsettings.empty_body")} />
-          {!readOnly && <p className="mt-3 font-mono text-[11px] text-ink-3">{file.name}</p>}
-        </div>
-      )}
-    </Dialog>
   );
 }

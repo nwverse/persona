@@ -19,6 +19,7 @@ const (
 	ScopeCallPrefix              = extwire.ScopeCallPrefix
 	ScopeInboxRead               = extwire.ScopeInboxRead
 	ScopeInboxWrite              = extwire.ScopeInboxWrite
+	ScopeKBImportStatus          = extwire.ScopeKBImportStatus
 	ScopeKBRead                  = extwire.ScopeKBRead
 	ScopeKBWrite                 = extwire.ScopeKBWrite
 	ScopeSentRead                = extwire.ScopeSentRead
@@ -46,13 +47,14 @@ const (
 	ScopeMarketRefreshOwn        = extwire.ScopeMarketRefreshOwn
 	ScopeAssistantEvents         = extwire.ScopeAssistantEvents
 	ScopeLarkMessagesRead        = extwire.ScopeLarkMessagesRead
+	ScopeHealthArchiveRead       = extwire.ScopeHealthArchiveRead
 )
 
 // HubScopes are the scopes, in the order the install screen lists them.
-var HubScopes = []string{ScopeKBRead, ScopeKBWrite, ScopeSentRead, ScopeInboxRead, ScopeInboxWrite, ScopeAgentsRead, ScopeAgentsControl,
+var HubScopes = []string{ScopeKBRead, ScopeKBWrite, ScopeKBImportStatus, ScopeSentRead, ScopeInboxRead, ScopeInboxWrite, ScopeAgentsRead, ScopeAgentsControl,
 	ScopeAgentsArchiveIdle, ScopeAgentsPermissionMode, ScopeMachinesRead, ScopeMachinesPair, ScopeBrowserRun, ScopeNotify, ScopePushGrading, ScopeAssistantAsk, ScopeSpaces, ScopeAssistantRead, ScopeAssistantMemoryRead, ScopeAssistantEntriesRead,
 	ScopeTodosRead, ScopeTodosWrite, ScopeTasksSchedule, ScopeDecisionsRaise, ScopeBotsFeishuIdentity, ScopeBotsFeishuHandoff, ScopeLeadersRead, ScopeLeadersWrite, ScopeAssistantDispatchPolicy, ScopeAssistantStartDefaults, ScopeDispatchGuard, ScopeModels,
-	ScopeTranscription, ScopeMarketRefreshOwn, ScopeAssistantEvents, ScopeLarkMessagesRead}
+	ScopeTranscription, ScopeMarketRefreshOwn, ScopeAssistantEvents, ScopeLarkMessagesRead, ScopeHealthArchiveRead}
 
 // InEveryScope says whether a token of every scope (an extension granted the hub's full token the old way, hub_api,
 // that gets one of every scope instead) has scope s. Scopes whose authority must be agreed to by name are left out:
@@ -65,10 +67,11 @@ var HubScopes = []string{ScopeKBRead, ScopeKBWrite, ScopeSentRead, ScopeInboxRea
 // tasks.schedule (which assigns target computers for pending tasks),
 // market.refresh_own (which spends the source marketplace's API quota),
 // lark.messages.read (which receives newly synced Lark message metadata events), and
-// bots.feishu.handoff (which makes the bot write in a group and can interrupt the owner).
+// bots.feishu.handoff (which makes the bot write in a group and can interrupt the owner), and
+// health.archive.read (which reads the owner's Apple Health records).
 // bots.feishu.identity stays in every scope: it names the bot and holds no secret.
 func InEveryScope(s string) bool {
-	return s != ScopeAgentsArchiveIdle && s != ScopeAgentsPermissionMode && s != ScopePushGrading && s != ScopeAssistantStartDefaults && s != ScopeDecisionsRaise && s != ScopeDispatchGuard && s != ScopeMachinesPair && s != ScopeBrowserRun && s != ScopeMarketRefreshOwn && s != ScopeSpaces && s != ScopeTasksSchedule && s != ScopeLarkMessagesRead && s != ScopeBotsFeishuHandoff
+	return s != ScopeKBImportStatus && s != ScopeAgentsArchiveIdle && s != ScopeAgentsPermissionMode && s != ScopePushGrading && s != ScopeAssistantStartDefaults && s != ScopeDecisionsRaise && s != ScopeDispatchGuard && s != ScopeMachinesPair && s != ScopeBrowserRun && s != ScopeMarketRefreshOwn && s != ScopeSpaces && s != ScopeTasksSchedule && s != ScopeLarkMessagesRead && s != ScopeBotsFeishuHandoff && s != ScopeHealthArchiveRead
 }
 
 // EveryScope is the scopes of a token of every scope (InEveryScope), in HubScopes' order.
@@ -78,6 +81,7 @@ func EveryScope() []string {
 
 var scopeTitles = map[string]string{
 	ScopeKBRead:                  "scope_kb_read",
+	ScopeKBImportStatus:          "scope_kb_import_status",
 	ScopeKBWrite:                 "scope_kb_write",
 	ScopeSentRead:                "scope_sent_read",
 	ScopeInboxRead:               "scope_inbox_read",
@@ -112,6 +116,7 @@ var scopeTitles = map[string]string{
 	ScopeMarketRefreshOwn:        "scope_market_refresh_own",
 	ScopeAssistantEvents:         "scope_assistant_events",
 	ScopeLarkMessagesRead:        "scope_lark_messages_read",
+	ScopeHealthArchiveRead:       "scope_health_archive_read",
 }
 
 // ScopeTitle is how the install screen says scope s; ok false for what is not a scope.

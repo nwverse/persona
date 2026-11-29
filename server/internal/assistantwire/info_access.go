@@ -1,6 +1,10 @@
 package assistantwire
 
-import "encoding/json"
+import (
+	"encoding/json"
+
+	"github.com/nwverse/persona/server/internal/buswire"
+)
 
 // infoAccessRoutes are who may read the assistant's sensitive information and which categories a conversation
 // carries (#13246, docs/assistant/health.md "Using information by scene"). Only a full-access client (the user in the
@@ -19,6 +23,8 @@ func init() { Routes = append(Routes, infoAccessRoutes...) }
 // extension's trust and grants. The plain methods are read as a third party's with no grant.
 const MethodAssistantExtensionRead = "assistant.extension_read"
 
+var AssistantExtensionReadMethod = buswire.Method[AssistantExtensionRead, json.RawMessage]{Name: MethodAssistantExtensionRead}
+
 // AssistantExtensionRead is assistant.extension_read's params. Extension is the extension manager's word, never the
 // extension's own.
 type AssistantExtensionRead struct {
@@ -31,6 +37,8 @@ type AssistantExtensionRead struct {
 // goes with it (installed again, under the same id or not, it starts as a third party's with no grant). An older
 // assistant answers "unknown method".
 const MethodExtensionTrustForget = "assistant.extension_trust_forget"
+
+var ExtensionTrustForgetMethod = buswire.Method[ExtensionTrustForget, buswire.None]{Name: MethodExtensionTrustForget}
 
 // ExtensionTrustForget is assistant.extension_trust_forget's params.
 type ExtensionTrustForget struct {
@@ -45,12 +53,19 @@ const (
 	ExtensionTrustThirdParty = "third_party"
 )
 
-// ExtensionTrust is GET /api/v1/assistant/extension-trust's item and PUT …/extension-trust/{id}'s body: whether an
-// extension is the user's own, and the sensitive categories a third-party one may read (replaced as a whole).
+// ExtensionTrust is one extension's saved trust, grants and opaque revision.
 type ExtensionTrust struct {
 	Extension  string   `json:"extension,omitempty"`
 	Trust      string   `json:"trust"`
 	Categories []string `json:"categories"`
+	Revision   string   `json:"revision,omitempty"`
+}
+
+// ExtensionTrustChange replaces the saved trust and grants, optionally conditioned on the client's revision.
+type ExtensionTrustChange struct {
+	Trust            string   `json:"trust"`
+	Categories       []string `json:"categories"`
+	ExpectedRevision *string  `json:"expected_revision,omitempty"`
 }
 
 // ConversationCategories is GET …/conversations/{id}/categories' answer: the categories the conversation carries,

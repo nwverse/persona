@@ -116,6 +116,28 @@ type ToolNPM struct {
 	Bin string `json:"bin,omitempty"`
 }
 
+// AuthMode: A sign-in flow the extension supports: steps (fields, device_code, qr) or loopback_oauth (client-owned
+// localhost HTTP callback).
+// A value this side does not know keeps its raw string and is not Valid.
+type AuthMode string
+
+const (
+	AuthModeSteps         AuthMode = "steps"
+	AuthModeLoopbackOauth AuthMode = "loopback_oauth"
+)
+
+// AuthModes are the values of AuthMode, in order.
+var AuthModes = []AuthMode{AuthModeSteps, AuthModeLoopbackOauth}
+
+// Valid reports whether v is one of AuthModes.
+func (v AuthMode) Valid() bool {
+	switch v {
+	case AuthModeSteps, AuthModeLoopbackOauth:
+		return true
+	}
+	return false
+}
+
 // AuthSpec: the extension signs in: its program answers auth.status, auth.step and auth.logout (docs "Sign-in
 // (auth)").
 type AuthSpec struct {
@@ -124,6 +146,8 @@ type AuthSpec struct {
 	// An extension_page (plugin_page) ui contribution: its own sign-in page for apps that do not know auth; apps that do
 	// leave it out of its pages.
 	Page string `json:"page,omitempty"`
+	// Sign-in flows the extension supports; absent means ["steps"].
+	Flows []AuthMode `json:"flows,omitempty"`
 }
 
 // UpgradeSpec: what the extension asks of the hub around an automatic upgrade (docs "Backup before an upgrade"). The
@@ -242,7 +266,8 @@ type SecretSpec struct {
 
 // Permissions: A closed vocabulary: a permission the hub does not know fails the install.
 type Permissions struct {
-	Network []string `json:"network,omitempty"`
+	Browser *BrowserPermission `json:"browser,omitempty"`
+	Network []string           `json:"network,omitempty"`
 	// The old way: the hub's full token. With hub scopes, the scopes win.
 	HubAPI bool `json:"hub_api,omitempty"`
 	// The scopes of the hub's API it calls: its token opens their routes only.
@@ -257,6 +282,9 @@ type Permissions struct {
 	// Its program is an agent runtime that connects to this machine's node; in a sandbox it gets a socket in its run
 	// directory (PERSONA_RUNTIME_SOCKET) that leads to the node's runtime.sock only. Needs runtime.
 	AgentRuntimes bool `json:"agent_runtimes,omitempty"`
+	// The routine sends its local date and language to this extension and may include its facts and report sections in
+	// the briefing.
+	RoutineFacts bool `json:"routine_facts,omitempty"`
 	// It receives the error and crash reports of the hub and the user's devices, scrubbed (no message text, tokens, user
 	// names, machine names or IP addresses). Needed by contributes.error_reports.
 	ErrorReports bool               `json:"error_reports,omitempty"`
@@ -265,6 +293,13 @@ type Permissions struct {
 	// printed by the Agent's own command) to complete them with the account it is signed in with. Needed by
 	// contributes.auth_relay.
 	AuthRelay bool `json:"auth_relay,omitempty"`
+}
+
+// BrowserPermission: sites the extension may open with browser.run. Exact HTTPS origins only: no user information,
+// path, query, fragment or host wildcard. Hubs normalize the scheme and host to lowercase, drop a trailing slash and
+// the default port 443. This does not grant network access to the extension's own program.
+type BrowserPermission struct {
+	Sites []string `json:"sites"`
 }
 
 // StoragePermission: default-deny installation-scoped business data, separate from credentials. Only declared logical
@@ -306,12 +341,15 @@ type Contributes struct {
 	TriageTemplates     []TriageTemplateItem     `json:"triage_templates,omitempty"`
 	AgentFilters        []AgentFilterItem        `json:"agent_filters,omitempty"`
 	Tunnels             []TunnelItem             `json:"tunnels,omitempty"`
+	RoutineFacts        []RoutineFactsItem       `json:"routine_facts,omitempty"`
 	ErrorReports        []ErrorReportsItem       `json:"error_reports,omitempty"`
 	AuthRelay           []AuthRelayItem          `json:"auth_relay,omitempty"`
 	SecretProviders     []SecretProviderItem     `json:"secret_providers,omitempty"`
 	RepositoryProviders []RepositoryProviderItem `json:"repository_providers,omitempty"`
+	TextLookup          []TextLookupItem         `json:"text_lookup,omitempty"`
 	MemorySources       []MemorySourceItem       `json:"memory_sources,omitempty"`
 	DiskOffload         []DiskOffloadItem        `json:"disk_offload,omitempty"`
+	CloudHosts          []CloudHostItem          `json:"cloud_hosts,omitempty"`
 	Messaging           []MessagingItem          `json:"messaging,omitempty"`
 	// Extra keys stay at this object's level on the wire; they cannot replace declared fields.
 	AdditionalProperties map[string]json.RawMessage `json:"-"`
@@ -323,7 +361,7 @@ func (v *Contributes) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	declared := map[string]json.RawMessage{}
-	for _, key := range []string{"connectors", "voice", "transcription", "speech", "computer", "browser", "iphone", "quota", "usage", "providers", "api", "assistant", "mcp_servers", "ui", "track_kinds", "agent_sources", "channel", "events", "shortcuts", "skills", "prompts", "themes", "looks", "triage_templates", "agent_filters", "tunnels", "error_reports", "auth_relay", "secret_providers", "repository_providers", "memory_sources", "disk_offload", "messaging"} {
+	for _, key := range []string{"connectors", "voice", "transcription", "speech", "computer", "browser", "iphone", "quota", "usage", "providers", "api", "assistant", "mcp_servers", "ui", "track_kinds", "agent_sources", "channel", "events", "shortcuts", "skills", "prompts", "themes", "looks", "triage_templates", "agent_filters", "tunnels", "routine_facts", "error_reports", "auth_relay", "secret_providers", "repository_providers", "text_lookup", "memory_sources", "disk_offload", "cloud_hosts", "messaging"} {
 		if value, ok := extra[key]; ok {
 			declared[key] = value
 			delete(extra, key)
@@ -355,7 +393,7 @@ func (v Contributes) MarshalJSON() ([]byte, error) {
 	}
 	for key, value := range v.AdditionalProperties {
 		switch key {
-		case "connectors", "voice", "transcription", "speech", "computer", "browser", "iphone", "quota", "usage", "providers", "api", "assistant", "mcp_servers", "ui", "track_kinds", "agent_sources", "channel", "events", "shortcuts", "skills", "prompts", "themes", "looks", "triage_templates", "agent_filters", "tunnels", "error_reports", "auth_relay", "secret_providers", "repository_providers", "memory_sources", "disk_offload", "messaging":
+		case "connectors", "voice", "transcription", "speech", "computer", "browser", "iphone", "quota", "usage", "providers", "api", "assistant", "mcp_servers", "ui", "track_kinds", "agent_sources", "channel", "events", "shortcuts", "skills", "prompts", "themes", "looks", "triage_templates", "agent_filters", "tunnels", "routine_facts", "error_reports", "auth_relay", "secret_providers", "repository_providers", "text_lookup", "memory_sources", "disk_offload", "cloud_hosts", "messaging":
 			continue
 		}
 		fields[key] = value
@@ -615,6 +653,23 @@ type RepositoryProviderItem struct {
 	Capabilities []string `json:"capabilities,omitempty"`
 }
 
+// TextLookupContributionID: identifies one text_lookup dictionary within its extension.
+type TextLookupContributionID string
+
+// String returns the ID as it is on the wire.
+func (v TextLookupContributionID) String() string { return string(v) }
+
+// TextLookupItem: A dictionary the apps ask for the meaning of a word the user taps (text_lookup.state,
+// text_lookup.lookup, text_lookup.save, text_lookup.remove). Needs the program to speak the protocol. Only English
+// (languages ["en"]) for now.
+type TextLookupItem struct {
+	ID TextLookupContributionID `json:"id"`
+	// What the dictionary is called, in a few words.
+	Name string `json:"name,omitempty"`
+	// The languages it looks up. Only "en" is accepted for now; omitted means ["en"].
+	Languages []string `json:"languages,omitempty"`
+}
+
 // DiskOffloadItem: A provider that moves items from a computer to storage elsewhere, lists what it already holds and
 // brings items back (docs/server/machine-usage-map.md "Extension point disk_offload"): the disk usage map draws its
 // inventory beside the computer's disk and offers Offload; the manager asks the program (offload.inventory,
@@ -628,6 +683,59 @@ type DiskOffloadItem struct {
 	Kinds []string `json:"kinds,omitempty"`
 	// Items it holds can be brought back (Restore on the map's cloud side).
 	Restore bool `json:"restore,omitempty"`
+}
+
+// CloudHostItem: A provider of cloud instances and hosted servers (docs/design/machine-cloud-ops.md): it lists the
+// instances of the accounts the user set it up with, says how each is, and starts, stops and restarts them, reads
+// their addresses back, snapshots them and opens their console, for the computers' page and the assistant. The
+// manager asks the program (cloud.instances, cloud.instance, cloud.action, cloud.snapshots; cloud.schema.json), a
+// write only after its safety gate passed. The vendor's credentials are the extension's own secrets. Needs the
+// program to speak the protocol.
+type CloudHostItem struct {
+	ID CloudProviderID `json:"id"`
+	// What the computers' page calls the provider (Example Cloud). Not only spaces, no control characters.
+	Name string `json:"name"`
+	// A short lowercase id of whose machines these are (aws, gcp, oci, a panel's own name): the badge beside a bound
+	// computer. Several contributions may share one.
+	Vendor string `json:"vendor"`
+	// Actions of its own beside the standard ones (renew, a keep-alive probe), each id once. An instance offers one by
+	// naming its id in custom_actions.
+	CustomActions []CloudCustomAction `json:"custom_actions,omitempty"`
+}
+
+// CloudCustomAction: A provider's own action on an instance. safety is the gate the hub holds it to; confirm is what
+// the confirmation asks, in a sentence (needed unless safety is read).
+type CloudCustomAction struct {
+	ID CloudCustomActionID `json:"id"`
+	// The button's words (Renew). Not only spaces, no control characters.
+	Title  string      `json:"title"`
+	Safety CloudSafety `json:"safety"`
+	// The confirmation's sentence. Not only spaces, no control characters.
+	Confirm string `json:"confirm,omitempty"`
+}
+
+// CloudSafety: the gate an action on a cloud instance passes before a program hears of it: read (none: it changes
+// nothing), confirm (a person agreed to exactly this action), destructive (a person agreed and acknowledged the
+// instance by its id: it may lose what is unsaved).
+// A value this side does not know keeps its raw string and is not Valid.
+type CloudSafety string
+
+const (
+	CloudSafetyRead        CloudSafety = "read"
+	CloudSafetyConfirm     CloudSafety = "confirm"
+	CloudSafetyDestructive CloudSafety = "destructive"
+)
+
+// CloudSafeties are the values of CloudSafety, in order.
+var CloudSafeties = []CloudSafety{CloudSafetyRead, CloudSafetyConfirm, CloudSafetyDestructive}
+
+// Valid reports whether v is one of CloudSafeties.
+func (v CloudSafety) Valid() bool {
+	switch v {
+	case CloudSafetyRead, CloudSafetyConfirm, CloudSafetyDestructive:
+		return true
+	}
+	return false
 }
 
 // DiskOffloadKind: what a disk_offload provider takes: file, dir (a folder) or app (a macOS app bundle).
@@ -674,6 +782,19 @@ const (
 
 // RepositoryLinkKinds are the values of RepositoryLinkKind, in order.
 var RepositoryLinkKinds = []string{"issue", "pull_request"}
+
+// RoutineContributionID: identifies one routine facts source within its extension.
+type RoutineContributionID string
+
+// String returns the ID as it is on the wire.
+func (v RoutineContributionID) String() string { return string(v) }
+
+// RoutineFactsItem: A source of facts and report sections for a scheduled briefing. Requires an RPC runtime and
+// permissions.routine_facts.
+type RoutineFactsItem struct {
+	ID    RoutineContributionID `json:"id"`
+	Title string                `json:"title"`
+}
 
 // ErrorReportsItem: it is given the error and crash reports of the hub and the user's devices
 // (error_reports.deliver): needs the program to speak the protocol, on_startup and permissions.error_reports.
@@ -781,9 +902,12 @@ type QuotaItem struct {
 }
 
 type UsageItem struct {
-	ID    string   `json:"id"`
-	Name  string   `json:"name"`
-	Hosts []string `json:"hosts,omitempty"`
+	ID            string   `json:"id"`
+	Name          string   `json:"name"`
+	Hosts         []string `json:"hosts,omitempty"`
+	Direct        bool     `json:"direct,omitempty"`
+	RemoteAddress string   `json:"remote_address,omitempty"`
+	RemoteKey     string   `json:"remote_key,omitempty"`
 }
 
 type ProviderItem struct {
@@ -974,18 +1098,20 @@ type RPCError struct {
 
 // Values of ErrorCode.
 const (
-	ErrorCodeNotInitialized   = "not_initialized"
-	ErrorCodeUnknownMethod    = "unknown_method"
-	ErrorCodeWrongProtocol    = "wrong_protocol"
-	ErrorCodeNoCapability     = "no_capability"
-	ErrorCodeNoContribution   = "no_contribution"
-	ErrorCodePermissionDenied = "permission_denied"
-	ErrorCodeTimeout          = "timeout"
-	ErrorCodeUnsupported      = "unsupported"
+	ErrorCodeNotInitialized              = "not_initialized"
+	ErrorCodeUnknownMethod               = "unknown_method"
+	ErrorCodeWrongProtocol               = "wrong_protocol"
+	ErrorCodeNoCapability                = "no_capability"
+	ErrorCodeNoContribution              = "no_contribution"
+	ErrorCodePermissionDenied            = "permission_denied"
+	ErrorCodeBrowserSiteDenied           = "browser_site_denied"
+	ErrorCodeBrowserSiteGuardUnavailable = "browser_site_guard_unavailable"
+	ErrorCodeTimeout                     = "timeout"
+	ErrorCodeUnsupported                 = "unsupported"
 )
 
 // ErrorCodes are the values of ErrorCode, in order.
-var ErrorCodes = []string{"not_initialized", "unknown_method", "wrong_protocol", "no_capability", "no_contribution", "permission_denied", "timeout", "unsupported"}
+var ErrorCodes = []string{"not_initialized", "unknown_method", "wrong_protocol", "no_capability", "no_contribution", "permission_denied", "browser_site_denied", "browser_site_guard_unavailable", "timeout", "unsupported"}
 
 // Method: methods of the base; every other method is <namespace>.<method>, the namespace an extension point's.
 const (
@@ -1018,10 +1144,41 @@ type AuthStatus struct {
 	ExpiresAt time.Time `json:"expires_at,omitzero"`
 }
 
-// AuthStepParams: auth.step: step "" starts over; values are the fields of the step before.
+// AuthPromptKind: what an auth.step prompt shows: device_code, qr, or loopback_oauth. Absent (or empty in Go) means
+// fields to fill.
+// A value this side does not know keeps its raw string and is not Valid.
+type AuthPromptKind string
+
+const (
+	AuthPromptKindDeviceCode    AuthPromptKind = "device_code"
+	AuthPromptKindQr            AuthPromptKind = "qr"
+	AuthPromptKindLoopbackOauth AuthPromptKind = "loopback_oauth"
+)
+
+// AuthPromptKinds are the values of AuthPromptKind, in order.
+var AuthPromptKinds = []AuthPromptKind{AuthPromptKindDeviceCode, AuthPromptKindQr, AuthPromptKindLoopbackOauth}
+
+// Valid reports whether v is one of AuthPromptKinds.
+func (v AuthPromptKind) Valid() bool {
+	switch v {
+	case AuthPromptKindDeviceCode, AuthPromptKindQr, AuthPromptKindLoopbackOauth:
+		return true
+	}
+	return false
+}
+
+// AuthPromptState: opaque CSRF state returned on a loopback_oauth prompt and echoed back on the loopback callback.
+// It is free text, not a closed set of values.
+type AuthPromptState string
+
+// AuthStepParams: auth.step: step "" starts over; values are the fields of the step before; callback_url is an
+// optional loopback HTTP callback URL offered by a client that supports loopback_oauth.
 type AuthStepParams struct {
 	Step   string            `json:"step"`
 	Values map[string]string `json:"values,omitempty"`
+	// Optional loopback HTTP callback URL (http://127.0.0.1:<port>/..., http://localhost:<port>/..., or
+	// http://[::1]:<port>/...) for loopback_oauth.
+	CallbackURL string `json:"callback_url,omitempty"`
 }
 
 type AuthField struct {
@@ -1032,21 +1189,25 @@ type AuthField struct {
 }
 
 // AuthPrompt: auth.step's answer, the connectors' Prompt: fields to fill, a device code (url to open, user_code to
-// enter) or a QR code (url, scanned with another app), or done. For device_code and qr the app asks the same step
-// again (no values) every interval seconds.
+// enter), a QR code (url, scanned with another app), loopback_oauth (url to open in the browser and opaque state
+// checked on callback), or done. For device_code and qr the app asks the same step again (no values) every interval
+// seconds.
 type AuthPrompt struct {
 	Step   string      `json:"step,omitempty"`
 	Fields []AuthField `json:"fields,omitempty"`
-	// Empty: fields to fill; device_code; qr.
-	Kind      string    `json:"kind,omitempty"`
-	URL       string    `json:"url,omitempty"`
-	UserCode  string    `json:"user_code,omitempty"`
-	Interval  int       `json:"interval,omitempty"`
-	Hint      string    `json:"hint,omitempty"`
-	Error     string    `json:"error,omitempty"`
-	Done      bool      `json:"done,omitempty"`
-	Account   string    `json:"account,omitempty"`
-	ExpiresAt time.Time `json:"expires_at,omitzero"`
+	// Absent or empty: fields to fill; device_code; qr; loopback_oauth.
+	Kind AuthPromptKind `json:"kind,omitempty"`
+	URL  string         `json:"url,omitempty"`
+	// Opaque state for loopback_oauth, echoed on the loopback callback and verified before submitting the authorization
+	// code.
+	State     AuthPromptState `json:"state,omitempty"`
+	UserCode  string          `json:"user_code,omitempty"`
+	Interval  int             `json:"interval,omitempty"`
+	Hint      string          `json:"hint,omitempty"`
+	Error     string          `json:"error,omitempty"`
+	Done      bool            `json:"done,omitempty"`
+	Account   string          `json:"account,omitempty"`
+	ExpiresAt time.Time       `json:"expires_at,omitzero"`
 }
 
 // SettingsCheckParams: settings.check (manifest settings_check): the configuration and secrets as a change would
@@ -1527,6 +1688,64 @@ type AuthRelayResult struct {
 	Reason string `json:"reason,omitempty"`
 }
 
+// TextLookupStateParams: text_lookup.state's parameters: which contribution to ask for the words the user saved and
+// whether saved words are underlined.
+type TextLookupStateParams struct {
+	Contribution string `json:"contribution"`
+}
+
+// TextLookupStateResult: what text_lookup.state answers. words is capped by the manager at 5000.
+type TextLookupStateResult struct {
+	UnderlineSaved bool     `json:"underline_saved"`
+	Words          []string `json:"words,omitempty"`
+}
+
+// TextLookupLookupParams: text_lookup.lookup's parameters: the word the user tapped, an optional sentence around it,
+// the word's language and the language of the app.
+type TextLookupLookupParams struct {
+	Contribution string `json:"contribution"`
+	Word         string `json:"word"`
+	Context      string `json:"context,omitempty"`
+	Lang         string `json:"lang"`
+	UILang       string `json:"ui_lang"`
+}
+
+// TextLookupSense: one meaning of a looked-up word.
+type TextLookupSense struct {
+	Pos  string `json:"pos,omitempty"`
+	Text string `json:"text"`
+}
+
+// TextLookupLookupResult: what text_lookup.lookup answers: found is false when the dictionary has no entry.
+type TextLookupLookupResult struct {
+	Found    bool              `json:"found"`
+	Word     string            `json:"word"`
+	Lemma    string            `json:"lemma,omitempty"`
+	Phonetic string            `json:"phonetic,omitempty"`
+	Senses   []TextLookupSense `json:"senses,omitempty"`
+	Saved    bool              `json:"saved"`
+}
+
+// TextLookupSaveParams: text_lookup.save's parameters: the word to remember, an optional sentence around it and where
+// the user saved it from.
+type TextLookupSaveParams struct {
+	Contribution string `json:"contribution"`
+	Word         string `json:"word"`
+	Context      string `json:"context,omitempty"`
+	Source       string `json:"source,omitempty"`
+}
+
+// TextLookupRemoveParams: text_lookup.remove's parameters: the saved word to forget.
+type TextLookupRemoveParams struct {
+	Contribution string `json:"contribution"`
+	Word         string `json:"word"`
+}
+
+// TextLookupSavedResult: what text_lookup.save and text_lookup.remove answer: whether the word is saved afterwards.
+type TextLookupSavedResult struct {
+	Saved bool `json:"saved"`
+}
+
 // SecretPurpose: what a secret value is resolved for: kind extension (an extension's secret, id its id), launcher (a
 // launcher's or model provider's key, id its name, machine the computer it goes to) or agent_run (handed to one Agent
 // run after the user approved it on the phone, id the variable's name, machine and session the Agent's).
@@ -1555,6 +1774,9 @@ type SecretsResolveParams struct {
 	Contribution string        `json:"contribution"`
 	Reference    string        `json:"reference"`
 	Purpose      SecretPurpose `json:"purpose"`
+	// The manager still holds an earlier value of the reference and uses it if this fails: the provider must not ask the
+	// user (no authorization prompt), and answers not_signed_in at once when it cannot answer without them.
+	Quiet bool `json:"quiet,omitempty"`
 }
 
 // SecretsResolveResult: what secrets.resolve answers: the value, at most 16 KB. Errors: not_found, not_signed_in,
@@ -1563,10 +1785,12 @@ type SecretsResolveResult struct {
 	Value string `json:"value"`
 }
 
-// SecretStoreField: A public field name/type; never a value or source path.
+// SecretStoreField: A public field name/type or edit action (delete, keep_value); never a value or source path.
 type SecretStoreField struct {
-	Name string `json:"name"`
-	Type string `json:"type"`
+	Name      string `json:"name"`
+	Type      string `json:"type,omitempty"`
+	Delete    bool   `json:"delete,omitempty"`
+	KeepValue bool   `json:"keep_value,omitempty"`
 }
 
 // SecretStoreTarget: the canonical public target approved on the secret storage card.
@@ -1969,7 +2193,12 @@ type Component struct {
 	Load      *Action       `json:"load,omitempty"`
 	// An https link to lines of this file on its site, {start} and {end} standing for the lines
 	// (…/blob/<sha>/a.go#L{start}-L{end}).
-	LineURL   string   `json:"line_url,omitempty"`
+	LineURL string `json:"line_url,omitempty"`
+	// Go to definition (UI version 13): a name in the code chosen to follow it (⌘/Ctrl-click or ⌘/Ctrl+B on it; Alt+F7
+	// for its usages) calls ui.action with action and values {path, line, column (1-based, in characters), word, intent:
+	// definition or references}; ⌘[ (Ctrl+Alt+← elsewhere) calls it with {path, intent: back}. An older app leaves it
+	// out.
+	Navigate  *Action  `json:"navigate,omitempty"`
 	OldPath   string   `json:"old_path,omitempty"`
 	Status    string   `json:"status,omitempty"`
 	Additions int      `json:"additions,omitempty"`
@@ -2933,6 +3162,9 @@ type CardPart struct {
 // MessagingCapability: what a source supports (docs "3. Capabilities"). The apps show only what is supported; an
 // unknown one is ignored.
 const (
+	MessagingCapabilitySend              = "send"
+	MessagingCapabilityRead              = "read"
+	MessagingCapabilityReadOnly          = "read_only"
 	MessagingCapabilityAccounts          = "accounts"
 	MessagingCapabilityPinned            = "pinned"
 	MessagingCapabilityMentions          = "mentions"
@@ -2953,7 +3185,7 @@ const (
 )
 
 // MessagingCapabilities are the values of MessagingCapability, in order.
-var MessagingCapabilities = []string{"accounts", "pinned", "mentions", "attachments", "attachment_replies", "threads", "topics", "reactions", "read_receipts", "chat_pins", "profiles", "url_previews", "documents", "doc_comments", "posts", "edit_history", "translation"}
+var MessagingCapabilities = []string{"send", "read", "read_only", "accounts", "pinned", "mentions", "attachments", "attachment_replies", "threads", "topics", "reactions", "read_receipts", "chat_pins", "profiles", "url_previews", "documents", "doc_comments", "posts", "edit_history", "translation"}
 
 // MessagingComposerMode: A message box mode besides plain (docs "7. Composer modes"): what is sent is handled by the
 // extension (encoded, sealed).
@@ -3951,6 +4183,10 @@ type ConnectorCallParams struct {
 	// general. Absent means not known (an older hub, a turn not tagged yet): take it for sensitive. Whether the phone
 	// confirms a write stays the hub's decision.
 	Categories []string `json:"categories,omitempty"`
+	// The hub-authenticated paired device ID (for example dev_...) that originated the current user turn; absent when
+	// the turn did not come from a paired user device (scheduled task, channel, extension, or older hub). Set
+	// exclusively by the hub from verified credentials.
+	OriginDeviceID ConnectorOriginDeviceID `json:"origin_device_id,omitempty"`
 }
 
 // ConnectorCallResult: tools.call and actions.do.
@@ -4020,6 +4256,10 @@ type ConnectorDoParams struct {
 	// general. Absent means not known (an older hub, a turn not tagged yet): take it for sensitive. Whether the phone
 	// confirms a write stays the hub's decision.
 	Categories []string `json:"categories,omitempty"`
+	// The hub-authenticated paired device ID (for example dev_...) that originated the current user turn; absent when
+	// the turn did not come from a paired user device (scheduled task, channel, extension, or older hub). Set
+	// exclusively by the hub from verified credentials.
+	OriginDeviceID ConnectorOriginDeviceID `json:"origin_device_id,omitempty"`
 }
 
 // ConnectorRecallParams: recall: take back a message the connector's program sent in the user's name, which the
@@ -4280,9 +4520,45 @@ type ConnectorInboxThing struct {
 	Group *ConnectorThingGroup `json:"group,omitempty"`
 	ID    string               `json:"id,omitempty"`
 	// An event's own state, kept and handed back by the hub as it is.
-	Meta   json.RawMessage       `json:"meta,omitempty"`
-	Parent *ConnectorThingParent `json:"parent,omitempty"`
+	Meta         json.RawMessage        `json:"meta,omitempty"`
+	Parent       *ConnectorThingParent  `json:"parent,omitempty"`
+	OwnerPromise *ConnectorOwnerPromise `json:"owner_promise,omitempty"`
 }
+
+// ConnectorOwnerPromise: A follow-up the owner promised in a reply in a selected Lark group's topic, on a thing of
+// kind owner_promise (docs/assistant/inbox.md "Owner promise reminders in selected Lark groups"). Only the built-in
+// lark-cli source sends it: the hub ignores it from an extension, and reminds the owner privately when no to-do
+// covers the promise.
+type ConnectorOwnerPromise struct {
+	// The group chat the reply is in.
+	ChatID ConnectorLarkChatID `json:"chat_id"`
+	// The topic the reply is in.
+	TopicID ConnectorLarkTopicID `json:"topic_id"`
+	// The request the reply answers, when the connector could verify it: a to-do made from that request covers the
+	// promise.
+	RequestID ConnectorLarkMessageID `json:"request_id,omitempty"`
+	// The reply is not an explicit promise: the Inbox triage model decides, from the request (needs request_id and the
+	// thing's context), whether it is one.
+	Model bool `json:"model,omitempty"`
+}
+
+// ConnectorLarkChatID: A Lark group chat's ID.
+type ConnectorLarkChatID string
+
+// String returns the ID as it is on the wire.
+func (v ConnectorLarkChatID) String() string { return string(v) }
+
+// ConnectorLarkTopicID: A topic's ID within a Lark group chat.
+type ConnectorLarkTopicID string
+
+// String returns the ID as it is on the wire.
+func (v ConnectorLarkTopicID) String() string { return string(v) }
+
+// ConnectorLarkMessageID: A Lark message's ID.
+type ConnectorLarkMessageID string
+
+// String returns the ID as it is on the wire.
+func (v ConnectorLarkMessageID) String() string { return string(v) }
 
 type ConnectorTag struct {
 	// ConnectorTagKey, or the connector's own.
@@ -4314,8 +4590,8 @@ type ConnectorThingGroup struct {
 	New   []string `json:"new"`
 }
 
-// ConnectorThingParent: what the thing grew out of: kind inbox (an item's id), todo (a todo's id) or session
-// (<machine>/<session>).
+// ConnectorThingParent: what the thing grew out of: kind inbox (an item's id), todo (a todo's id), session (a coding
+// Agent's <machine>/<session>) or agent (a personal Agent's <source>:<sessionKey>).
 type ConnectorThingParent struct {
 	Kind string `json:"kind"`
 	ID   string `json:"id"`
@@ -4329,9 +4605,30 @@ type ConnectorInboxReply struct {
 	ItemID       string                  `json:"item_id,omitempty"`
 	Last         string                  `json:"last,omitempty"`
 	Text         string                  `json:"text,omitempty"`
+	Mentions     []ConnectorInboxMention `json:"mentions,omitempty"`
 	ClientID     string                  `json:"client_id,omitempty"`
 	Changes      []ConnectorStatusChange `json:"changes,omitempty"`
 }
+
+// ConnectorInboxMention: binds an exact @name in the reply's text to a verified external user id, for connectors that
+// support real @ mentions.
+type ConnectorInboxMention struct {
+	ID   ConnectorMentionUserID `json:"id"`
+	Name string                 `json:"name"`
+}
+
+// ConnectorMentionUserID: A person's user ID on the connector's own service, as verified for a real @ mention.
+type ConnectorMentionUserID string
+
+// String returns the ID as it is on the wire.
+func (v ConnectorMentionUserID) String() string { return string(v) }
+
+// ConnectorOriginDeviceID: hub-authenticated paired device ID (for example dev_...) that originated the current user
+// turn.
+type ConnectorOriginDeviceID string
+
+// String returns the ID as it is on the wire.
+func (v ConnectorOriginDeviceID) String() string { return string(v) }
 
 type ConnectorStatusChange struct {
 	Ref   string `json:"ref"`
@@ -5069,6 +5366,59 @@ type ChannelEditParams struct {
 	Text         string `json:"text"`
 }
 
+// KBImportCheckpointParams: the host selects the provider, source, account and chat for this import.
+type KBImportCheckpointParams struct {
+}
+
+// KBImportState: the host importer’s committed state for the selected chat.
+// A value this side does not know keeps its raw string and is not Valid.
+type KBImportState string
+
+const (
+	KBImportStatePending    KBImportState = "pending"
+	KBImportStateRunning    KBImportState = "running"
+	KBImportStateDone       KBImportState = "done"
+	KBImportStatePaused     KBImportState = "paused"
+	KBImportStateError      KBImportState = "error"
+	KBImportStateUnreadable KBImportState = "unreadable"
+)
+
+// KBImportStates are the values of KBImportState, in order.
+var KBImportStates = []KBImportState{KBImportStatePending, KBImportStateRunning, KBImportStateDone, KBImportStatePaused, KBImportStateError, KBImportStateUnreadable}
+
+// Valid reports whether v is one of KBImportStates.
+func (v KBImportState) Valid() bool {
+	switch v {
+	case KBImportStatePending, KBImportStateRunning, KBImportStateDone, KBImportStatePaused, KBImportStateError, KBImportStateUnreadable:
+		return true
+	}
+	return false
+}
+
+type KBImportCheckpointResult struct {
+	State    KBImportState `json:"state"`
+	Approval string        `json:"approval"`
+	Read     int           `json:"read"`
+	Written  int           `json:"written"`
+}
+
+type KBSentMarkersParams struct {
+	Day      string `json:"day"`
+	Approval string `json:"approval"`
+	After    int    `json:"after,omitempty"`
+}
+
+type KBSentMarker struct {
+	N          int       `json:"n"`
+	SentBy     string    `json:"sent_by"`
+	RecalledAt time.Time `json:"recalled_at,omitzero"`
+}
+
+type KBSentMarkersResult struct {
+	Markers   []KBSentMarker `json:"markers"`
+	NextAfter int            `json:"next_after,omitempty"`
+}
+
 // Values of KBKind.
 const (
 	KBKindProjects   = "projects"
@@ -5235,6 +5585,9 @@ type KBDetail struct {
 	Minutes json.RawMessage `json:"minutes,omitempty"`
 	// An all-day recording's day recap, once written (docs/assistant/day-recap.md); kept as the hub sends them.
 	Recap json.RawMessage `json:"recap,omitempty"`
+	// A hub-transcribed meeting's speaker list and timeline (docs/assistant/meeting-minutes.md "Speakers (#17674)");
+	// absent when the meeting has no speaker timeline.
+	Speakers *KBDetailSpeakers `json:"speakers,omitempty"`
 	// A topic's knowledge points (docs/assistant/knowledge.md "Topics").
 	Points []KBTopicPoint `json:"points,omitempty"`
 	// A person's profiles by writer ("user", "ext:<id>"), as written; summary shows them too
@@ -5247,6 +5600,76 @@ type KBDetail struct {
 	ProjectMode string              `json:"project_mode,omitempty"`
 	Freshness   *KBProjectFreshness `json:"freshness,omitempty"`
 	Sources     []KBProjectSource   `json:"sources,omitempty"`
+}
+
+// KBSpeakerState: speaker separation state of a hub-transcribed meeting.
+// A value this side does not know keeps its raw string and is not Valid.
+type KBSpeakerState string
+
+const (
+	KBSpeakerStateWaiting KBSpeakerState = "waiting"
+	KBSpeakerStateReady   KBSpeakerState = "ready"
+	KBSpeakerStateFailed  KBSpeakerState = "failed"
+	KBSpeakerStateCleared KBSpeakerState = "cleared"
+)
+
+// KBSpeakerStates are the values of KBSpeakerState, in order.
+var KBSpeakerStates = []KBSpeakerState{KBSpeakerStateWaiting, KBSpeakerStateReady, KBSpeakerStateFailed, KBSpeakerStateCleared}
+
+// Valid reports whether v is one of KBSpeakerStates.
+func (v KBSpeakerState) Valid() bool {
+	switch v {
+	case KBSpeakerStateWaiting, KBSpeakerStateReady, KBSpeakerStateFailed, KBSpeakerStateCleared:
+		return true
+	}
+	return false
+}
+
+// KBSpeakerID: hub-assigned speaker identifier within a meeting (s1, s2, ...).
+type KBSpeakerID string
+
+// String returns the ID as it is on the wire.
+func (v KBSpeakerID) String() string { return string(v) }
+
+// KBSpeakerTurn: one speaking interval encoded as a 3-element JSON tuple [start, end, speaker_id].
+// It stays opaque: Heterogeneous JSON tuple [start, end, speaker_id].
+type KBSpeakerTurn json.RawMessage
+
+// MarshalJSON writes the JSON as it is (null when empty).
+func (v KBSpeakerTurn) MarshalJSON() ([]byte, error) { return json.RawMessage(v).MarshalJSON() }
+
+// UnmarshalJSON keeps a copy of the JSON as it is.
+func (v *KBSpeakerTurn) UnmarshalJSON(data []byte) error {
+	return (*json.RawMessage)(v).UnmarshalJSON(data)
+}
+
+// KBDetailSpeakers: A hub-transcribed meeting's speaker list and timeline on detail.speakers
+// (docs/assistant/meeting-minutes.md "Speakers (#17674)").
+type KBDetailSpeakers struct {
+	Rev        int64                   `json:"rev"`
+	State      KBSpeakerState          `json:"state"`
+	Reason     string                  `json:"reason"`
+	Quality    string                  `json:"quality"`
+	Source     string                  `json:"source"`
+	Done       *float64                `json:"done,omitempty"`
+	End        *float64                `json:"end,omitempty"`
+	People     []KBDetailSpeakerPerson `json:"people"`
+	Candidates []string                `json:"candidates"`
+	Spans      []KBSpeakerTurn         `json:"spans"`
+	Covered    [][]float64             `json:"covered"`
+	Trimmed    bool                    `json:"trimmed"`
+}
+
+// KBDetailSpeakerPerson: one speaker entry in detail.speakers.people.
+type KBDetailSpeakerPerson struct {
+	ID         KBSpeakerID `json:"id"`
+	Name       string      `json:"name,omitempty"`
+	Me         bool        `json:"me,omitempty"`
+	MergedInto KBSpeakerID `json:"merged_into,omitempty"`
+	Minor      bool        `json:"minor,omitempty"`
+	Seconds    float64     `json:"seconds,omitempty"`
+	Lines      int         `json:"lines,omitempty"`
+	Samples    []float64   `json:"samples,omitempty"`
 }
 
 type KBProjectSource struct {
@@ -5387,6 +5810,12 @@ type KBRecordingSegment struct {
 	// "Persona's echo"): kept in the transcript but not what the meeting said, so leave it out of anything read as the
 	// meeting's words; absent (false) on every other line.
 	Echo bool `json:"echo,omitempty"`
+	// Canonical speaker id ("s1", "s2", ...) assigned by the hub on read when a speaker timeline exists
+	// (docs/assistant/meeting-minutes.md "Speakers (#17674)"); absent otherwise.
+	Speaker string `json:"speaker,omitempty"`
+	// True when the speaker label is uncertain or the meeting's separation quality is low
+	// (docs/assistant/meeting-minutes.md "Speakers (#17674)"); absent (false) otherwise.
+	SpeakerUnsure bool `json:"speaker_unsure,omitempty"`
 }
 
 // KBDayParams: kb.day: a chat's messages of one day in the knowledge base's time zone.
@@ -5561,8 +5990,8 @@ type KBPutRecordingParams struct {
 	// An i18n code (zh-Hans, en, ja).
 	Language string              `json:"language,omitempty"`
 	Minutes  *KBRecordingMinutes `json:"minutes,omitempty"`
-	// Optional; n, source and echo are the hub's and are dropped. Without minutes, the hub makes minutes of it when the
-	// recording module is on.
+	// Optional; n, source, echo, speaker and speaker_unsure are the hub's and are dropped. Without minutes, the hub
+	// makes minutes of it when the recording module is on.
 	Transcript []KBRecordingSegment `json:"transcript,omitempty"`
 	// Slugs of existing projects to link it to; a later write never removes a link.
 	Projects []string            `json:"projects,omitempty"`
@@ -7223,8 +7652,10 @@ type MemoryEntriesResult struct {
 	// Opaque: what to send as after for the next page; required in practice whenever has_more is true.
 	After string `json:"after,omitempty"`
 	// The bytes of standing entries' text the program wants a standing channel to carry (its own setting, say). The hub
-	// keeps this budget apart from its own memory ledger's, caps it at 8192 and takes the largest any page states; left
-	// out or 0: 4096. Entries past it are left out, the most important kept.
+	// keeps this budget apart from its own memory ledger's and takes the largest any page states; it caps it at 8192, or
+	// at the owner's choice of 8192 or 16384 bytes when larger (assistant.memory_extension_standing_bytes: 4096 by
+	// default, 8192 or 16384); left out or 0: that choice, 4096 by default. Entries past it are left out, the most
+	// important kept.
 	StandingBytes int `json:"standing_bytes,omitempty"`
 }
 
@@ -7512,6 +7943,544 @@ type OffloadError struct {
 	Tool   *OffloadTool     `json:"tool,omitempty"`
 	Detail string           `json:"detail,omitempty"`
 	Items  []OffloadRunItem `json:"items,omitempty"`
+}
+
+// CloudAccountID: A provider's own name for a set of credentials, a project or a panel login: opaque to the hub,
+// never a secret.
+type CloudAccountID string
+
+// String returns the ID as it is on the wire.
+func (v CloudAccountID) String() string { return string(v) }
+
+// CloudInstanceID: an instance's id at its vendor: opaque to the hub, kept as given.
+type CloudInstanceID string
+
+// String returns the ID as it is on the wire.
+func (v CloudInstanceID) String() string { return string(v) }
+
+// CloudSnapshotID: A snapshot's id at its vendor.
+type CloudSnapshotID string
+
+// String returns the ID as it is on the wire.
+func (v CloudSnapshotID) String() string { return string(v) }
+
+// CloudRequestID: one request to act, the same for its retries.
+type CloudRequestID string
+
+// String returns the ID as it is on the wire.
+func (v CloudRequestID) String() string { return string(v) }
+
+// CloudMachineID: A computer's id at the hub.
+type CloudMachineID string
+
+// String returns the ID as it is on the wire.
+func (v CloudMachineID) String() string { return string(v) }
+
+// CloudProviderID: A cloud_hosts contribution's id (manifest.schema.json ID).
+type CloudProviderID string
+
+// String returns the ID as it is on the wire.
+func (v CloudProviderID) String() string { return string(v) }
+
+// CloudCustomActionID: A custom action's id, as the manifest declares it (manifest.schema.json ID).
+type CloudCustomActionID string
+
+// String returns the ID as it is on the wire.
+func (v CloudCustomActionID) String() string { return string(v) }
+
+// CloudMessage: one line for people, in the reader's language: why something failed or was refused.
+// It is free text, not a closed set of values.
+type CloudMessage string
+
+// CloudErrorCode: error.code a provider answers besides the base ErrorCode: not_found (no such instance or account,
+// or the credentials cannot see it), not_signed_in (credentials are missing, expired or refused: the user sets them
+// in the extension's settings), unsupported (this instance has no such action), invalid_state (the action does not
+// apply to the state the instance is in, such as start on a running one), rate_limited (the vendor's API asks to slow
+// down), capacity (the vendor has no capacity or quota for it now, such as a spot instance that cannot be placed),
+// refused (the vendor said no: say why in message), failed (anything else, say why in message). The manager shows the
+// message on one line, clipped.
+// A value this side does not know keeps its raw string and is not Valid.
+type CloudErrorCode string
+
+const (
+	CloudErrorCodeNotFound     CloudErrorCode = "not_found"
+	CloudErrorCodeNotSignedIn  CloudErrorCode = "not_signed_in"
+	CloudErrorCodeUnsupported  CloudErrorCode = "unsupported"
+	CloudErrorCodeInvalidState CloudErrorCode = "invalid_state"
+	CloudErrorCodeRateLimited  CloudErrorCode = "rate_limited"
+	CloudErrorCodeCapacity     CloudErrorCode = "capacity"
+	CloudErrorCodeRefused      CloudErrorCode = "refused"
+	CloudErrorCodeFailed       CloudErrorCode = "failed"
+)
+
+// CloudErrorCodes are the values of CloudErrorCode, in order.
+var CloudErrorCodes = []CloudErrorCode{CloudErrorCodeNotFound, CloudErrorCodeNotSignedIn, CloudErrorCodeUnsupported, CloudErrorCodeInvalidState, CloudErrorCodeRateLimited, CloudErrorCodeCapacity, CloudErrorCodeRefused, CloudErrorCodeFailed}
+
+// Valid reports whether v is one of CloudErrorCodes.
+func (v CloudErrorCode) Valid() bool {
+	switch v {
+	case CloudErrorCodeNotFound, CloudErrorCodeNotSignedIn, CloudErrorCodeUnsupported, CloudErrorCodeInvalidState, CloudErrorCodeRateLimited, CloudErrorCodeCapacity, CloudErrorCodeRefused, CloudErrorCodeFailed:
+		return true
+	}
+	return false
+}
+
+// CloudInstanceState: an instance's state in the words every vendor's are mapped to: running; stopped (off, and can
+// be started); starting; stopping; rebooting; preempted (a spot instance the vendor took back: off, and start may
+// bring it back); terminated (gone or being deleted: nothing acts on it); unknown (the provider cannot say).
+// A value this side does not know keeps its raw string and is not Valid.
+type CloudInstanceState string
+
+const (
+	CloudInstanceStateRunning    CloudInstanceState = "running"
+	CloudInstanceStateStopped    CloudInstanceState = "stopped"
+	CloudInstanceStateStarting   CloudInstanceState = "starting"
+	CloudInstanceStateStopping   CloudInstanceState = "stopping"
+	CloudInstanceStateRebooting  CloudInstanceState = "rebooting"
+	CloudInstanceStatePreempted  CloudInstanceState = "preempted"
+	CloudInstanceStateTerminated CloudInstanceState = "terminated"
+	CloudInstanceStateUnknown    CloudInstanceState = "unknown"
+)
+
+// CloudInstanceStates are the values of CloudInstanceState, in order.
+var CloudInstanceStates = []CloudInstanceState{CloudInstanceStateRunning, CloudInstanceStateStopped, CloudInstanceStateStarting, CloudInstanceStateStopping, CloudInstanceStateRebooting, CloudInstanceStatePreempted, CloudInstanceStateTerminated, CloudInstanceStateUnknown}
+
+// Valid reports whether v is one of CloudInstanceStates.
+func (v CloudInstanceState) Valid() bool {
+	switch v {
+	case CloudInstanceStateRunning, CloudInstanceStateStopped, CloudInstanceStateStarting, CloudInstanceStateStopping, CloudInstanceStateRebooting, CloudInstanceStatePreempted, CloudInstanceStateTerminated, CloudInstanceStateUnknown:
+		return true
+	}
+	return false
+}
+
+// CloudActionKind: what can be asked of an instance. Power: start, stop (a graceful shutdown), reboot (a graceful
+// restart), hard_reset (reset without shutting the system down), force_stop (power off without shutting it down).
+// Operations: sync_ip (read its addresses back from the vendor now), snapshot_list (its snapshots, asked with
+// cloud.snapshots, never cloud.action), snapshot_create, console (a link to its page or console at the vendor),
+// custom (one of the manifest's custom_actions, named by its id). The safety level of each is the hub's
+// (manifest.schema.json CloudSafety): sync_ip, snapshot_list and console read; start, stop, reboot and
+// snapshot_create confirm; hard_reset and force_stop destructive; a custom action's is the manifest's.
+// A value this side does not know keeps its raw string and is not Valid.
+type CloudActionKind string
+
+const (
+	CloudActionKindStart          CloudActionKind = "start"
+	CloudActionKindStop           CloudActionKind = "stop"
+	CloudActionKindReboot         CloudActionKind = "reboot"
+	CloudActionKindHardReset      CloudActionKind = "hard_reset"
+	CloudActionKindForceStop      CloudActionKind = "force_stop"
+	CloudActionKindSyncIp         CloudActionKind = "sync_ip"
+	CloudActionKindSnapshotList   CloudActionKind = "snapshot_list"
+	CloudActionKindSnapshotCreate CloudActionKind = "snapshot_create"
+	CloudActionKindConsole        CloudActionKind = "console"
+	CloudActionKindCustom         CloudActionKind = "custom"
+)
+
+// CloudActionKinds are the values of CloudActionKind, in order.
+var CloudActionKinds = []CloudActionKind{CloudActionKindStart, CloudActionKindStop, CloudActionKindReboot, CloudActionKindHardReset, CloudActionKindForceStop, CloudActionKindSyncIp, CloudActionKindSnapshotList, CloudActionKindSnapshotCreate, CloudActionKindConsole, CloudActionKindCustom}
+
+// Valid reports whether v is one of CloudActionKinds.
+func (v CloudActionKind) Valid() bool {
+	switch v {
+	case CloudActionKindStart, CloudActionKindStop, CloudActionKindReboot, CloudActionKindHardReset, CloudActionKindForceStop, CloudActionKindSyncIp, CloudActionKindSnapshotList, CloudActionKindSnapshotCreate, CloudActionKindConsole, CloudActionKindCustom:
+		return true
+	}
+	return false
+}
+
+// CloudActionStatus: cloud.action's answer: done (it has taken effect: instance, snapshot or url say what is there
+// now), accepted (the vendor took the request and the instance is on its way: read its state to follow), refused
+// (nothing happened; message says why).
+// A value this side does not know keeps its raw string and is not Valid.
+type CloudActionStatus string
+
+const (
+	CloudActionStatusDone     CloudActionStatus = "done"
+	CloudActionStatusAccepted CloudActionStatus = "accepted"
+	CloudActionStatusRefused  CloudActionStatus = "refused"
+)
+
+// CloudActionStatuses are the values of CloudActionStatus, in order.
+var CloudActionStatuses = []CloudActionStatus{CloudActionStatusDone, CloudActionStatusAccepted, CloudActionStatusRefused}
+
+// Valid reports whether v is one of CloudActionStatuses.
+func (v CloudActionStatus) Valid() bool {
+	switch v {
+	case CloudActionStatusDone, CloudActionStatusAccepted, CloudActionStatusRefused:
+		return true
+	}
+	return false
+}
+
+// CloudSnapshotState: A snapshot: creating, ready, failed or deleting.
+// A value this side does not know keeps its raw string and is not Valid.
+type CloudSnapshotState string
+
+const (
+	CloudSnapshotStateCreating CloudSnapshotState = "creating"
+	CloudSnapshotStateReady    CloudSnapshotState = "ready"
+	CloudSnapshotStateFailed   CloudSnapshotState = "failed"
+	CloudSnapshotStateDeleting CloudSnapshotState = "deleting"
+)
+
+// CloudSnapshotStates are the values of CloudSnapshotState, in order.
+var CloudSnapshotStates = []CloudSnapshotState{CloudSnapshotStateCreating, CloudSnapshotStateReady, CloudSnapshotStateFailed, CloudSnapshotStateDeleting}
+
+// Valid reports whether v is one of CloudSnapshotStates.
+func (v CloudSnapshotState) Valid() bool {
+	switch v {
+	case CloudSnapshotStateCreating, CloudSnapshotStateReady, CloudSnapshotStateFailed, CloudSnapshotStateDeleting:
+		return true
+	}
+	return false
+}
+
+// CloudInstanceRef: one instance of a provider: the account that holds it (the provider's own name for a set of
+// credentials, a project or a panel login, never a secret) and its id at the vendor. Both are opaque to the hub and
+// kept as given.
+type CloudInstanceRef struct {
+	Account CloudAccountID  `json:"account"`
+	ID      CloudInstanceID `json:"id"`
+}
+
+// CloudSpec: an instance's size. size is the vendor's name for it (its instance type, machine type or shape); cpu its
+// virtual CPUs (a burstable share may be a fraction); memory_mb and disk_gb what it has.
+type CloudSpec struct {
+	Size     string  `json:"size,omitempty"`
+	Cpu      float64 `json:"cpu,omitempty"`
+	MemoryMb int64   `json:"memory_mb,omitempty"`
+	DiskGb   int64   `json:"disk_gb,omitempty"`
+	Arch     string  `json:"arch,omitempty"`
+	OS       string  `json:"os,omitempty"`
+}
+
+// CloudLifecycle: what ends or interrupts an instance. spot: the vendor may take it back at any time (spot,
+// preemptible). expires_at: when what was paid for ends. renews_at: when it is charged or renewed next. keepalive_at:
+// by when the account has to show activity to keep it (a free tier's idle rule). auto_renew: it renews by itself.
+type CloudLifecycle struct {
+	Spot        bool      `json:"spot,omitempty"`
+	ExpiresAt   time.Time `json:"expires_at,omitzero"`
+	RenewsAt    time.Time `json:"renews_at,omitzero"`
+	KeepaliveAt time.Time `json:"keepalive_at,omitzero"`
+	AutoRenew   bool      `json:"auto_renew,omitempty"`
+}
+
+// CloudInstance: one instance as its provider reads it. account and id name it (CloudInstanceRef); display_name is
+// what people call it. public_ips and private_ips are plain IPv4 or IPv6 addresses, the one to reach it by first.
+// console_url is an https address of its page at the vendor, without credentials. actions are what can be asked of
+// this instance now (never custom; snapshot_list means cloud.snapshots answers), custom_actions the manifest's custom
+// actions that apply to it. observed_at is when the provider read it from the vendor. state_detail says more about
+// the state in the caller's language, one line.
+type CloudInstance struct {
+	Account       CloudAccountID        `json:"account"`
+	ID            CloudInstanceID       `json:"id"`
+	DisplayName   string                `json:"display_name,omitempty"`
+	State         CloudInstanceState    `json:"state"`
+	StateDetail   string                `json:"state_detail,omitempty"`
+	Region        string                `json:"region,omitempty"`
+	Zone          string                `json:"zone,omitempty"`
+	PublicIps     []string              `json:"public_ips,omitempty"`
+	PrivateIps    []string              `json:"private_ips,omitempty"`
+	Spec          *CloudSpec            `json:"spec,omitempty"`
+	Lifecycle     *CloudLifecycle       `json:"lifecycle,omitempty"`
+	ConsoleURL    string                `json:"console_url,omitempty"`
+	Actions       []CloudActionKind     `json:"actions,omitempty"`
+	CustomActions []CloudCustomActionID `json:"custom_actions,omitempty"`
+	ObservedAt    time.Time             `json:"observed_at,omitzero"`
+}
+
+// CloudInstancesParams: cloud.instances: every instance of every account the provider is set up with. refresh asks it
+// not to answer from its own cache.
+type CloudInstancesParams struct {
+	Contribution string `json:"contribution"`
+	Locale       string `json:"locale"`
+	Refresh      bool   `json:"refresh,omitempty"`
+}
+
+// CloudInstanceList: the provider's instances, at most 500. partial when the list may be incomplete (an account could
+// not be read: detail says which, in the caller's language). instances may be left out when there are none.
+type CloudInstanceList struct {
+	Instances []CloudInstance `json:"instances,omitempty"`
+	Partial   bool            `json:"partial,omitempty"`
+	Detail    string          `json:"detail,omitempty"`
+}
+
+// CloudInstanceParams: cloud.instance: how one instance is now. refresh asks the vendor rather than the provider's
+// cache. Answered with the CloudInstance of that account and id, or not_found.
+type CloudInstanceParams struct {
+	Contribution string           `json:"contribution"`
+	Locale       string           `json:"locale"`
+	Instance     CloudInstanceRef `json:"instance"`
+	Refresh      bool             `json:"refresh,omitempty"`
+}
+
+// CloudActionParams: cloud.action: act on one instance. action is never snapshot_list; custom carries the manifest's
+// custom action id in custom. name is a new snapshot's name (snapshot_create). The gate of the action's safety level
+// has passed before the program hears of it. request_id is the same for a retry of the same request: a program that
+// already did it answers what it answered.
+type CloudActionParams struct {
+	Contribution string              `json:"contribution"`
+	Locale       string              `json:"locale"`
+	Instance     CloudInstanceRef    `json:"instance"`
+	Action       CloudActionKind     `json:"action"`
+	Custom       CloudCustomActionID `json:"custom,omitempty"`
+	Name         string              `json:"name,omitempty"`
+	RequestID    CloudRequestID      `json:"request_id"`
+}
+
+// CloudSnapshot: one snapshot of an instance.
+type CloudSnapshot struct {
+	ID        CloudSnapshotID    `json:"id"`
+	Name      string             `json:"name,omitempty"`
+	State     CloudSnapshotState `json:"state"`
+	CreatedAt time.Time          `json:"created_at,omitzero"`
+	SizeGb    float64            `json:"size_gb,omitempty"`
+}
+
+// CloudActionResult: cloud.action's answer (CloudActionStatus). instance is the instance after the request when the
+// program knows it (sync_ip always answers it); snapshot the one snapshot_create made; url what console opens: an
+// https address, which may be signed and short-lived (expires_at). message is one line for people in the caller's
+// language: why it was refused, or what a custom action found.
+type CloudActionResult struct {
+	Status    CloudActionStatus `json:"status"`
+	Instance  *CloudInstance    `json:"instance,omitempty"`
+	Snapshot  *CloudSnapshot    `json:"snapshot,omitempty"`
+	URL       string            `json:"url,omitempty"`
+	ExpiresAt time.Time         `json:"expires_at,omitzero"`
+	Message   string            `json:"message,omitempty"`
+}
+
+// CloudSnapshotsParams: cloud.snapshots: one instance's snapshots, newest first. Asked only of an instance whose
+// actions name snapshot_list.
+type CloudSnapshotsParams struct {
+	Contribution string           `json:"contribution"`
+	Locale       string           `json:"locale"`
+	Instance     CloudInstanceRef `json:"instance"`
+}
+
+// CloudSnapshotList: an instance's snapshots, at most 200. snapshots may be left out when there are none; the
+// manager's answer to the apps always has it.
+type CloudSnapshotList struct {
+	Snapshots []CloudSnapshot `json:"snapshots,omitempty"`
+}
+
+// CloudProvider: one enabled cloud_hosts contribution, as the manager lists it for the apps.
+type CloudProvider struct {
+	Extension string          `json:"extension"`
+	ID        CloudProviderID `json:"id"`
+	Name      string          `json:"name"`
+	Vendor    string          `json:"vendor"`
+}
+
+// CloudProviders: GET /api/v1/extensions/-/cloud: the enabled providers. No program is asked.
+type CloudProviders struct {
+	Providers []CloudProvider `json:"providers"`
+}
+
+// CloudHostAction: one thing the apps can ask of a host, with the gate the hub holds it to (safety). id, title and
+// confirm_text are a custom action's, from the manifest.
+type CloudHostAction struct {
+	Action      CloudActionKind     `json:"action"`
+	ID          CloudCustomActionID `json:"id,omitempty"`
+	Title       string              `json:"title,omitempty"`
+	Safety      CloudSafety         `json:"safety"`
+	ConfirmText string              `json:"confirm_text,omitempty"`
+}
+
+// CloudHost: one instance as the manager gives it to the apps: its provider (extension, provider, provider_name,
+// vendor), the instance as the program answered it and the hub re-checked it, the actions it takes with their safety
+// levels, and machine_id when a computer is bound to it.
+type CloudHost struct {
+	Extension    string            `json:"extension"`
+	Provider     CloudProviderID   `json:"provider"`
+	ProviderName string            `json:"provider_name"`
+	Vendor       string            `json:"vendor"`
+	Instance     CloudInstance     `json:"instance"`
+	Actions      []CloudHostAction `json:"actions"`
+	MachineID    CloudMachineID    `json:"machine_id,omitempty"`
+}
+
+// CloudProviderProblem: A provider whose instances could not be listed: code is a CloudError code, error says why in
+// the reader's language.
+type CloudProviderProblem struct {
+	Extension    string          `json:"extension"`
+	Provider     CloudProviderID `json:"provider"`
+	ProviderName string          `json:"provider_name"`
+	Code         string          `json:"code"`
+	Error        CloudMessage    `json:"error"`
+}
+
+// CloudHosts: GET /api/v1/extensions/-/cloud/instances: every enabled provider's instances together, the bound ones
+// naming their computer. A provider that failed is in problems and the others' instances are still listed; partial
+// when a provider said its own list may be incomplete.
+type CloudHosts struct {
+	Hosts    []CloudHost            `json:"hosts"`
+	Problems []CloudProviderProblem `json:"problems"`
+	Partial  bool                   `json:"partial,omitempty"`
+}
+
+// CloudBinding: A computer bound to an instance: machine_id ↔ (extension, provider, account, instance). The rest is
+// what the hub last read of it, kept so the computers' list draws a badge without asking a program: provider_name,
+// vendor, display_name, state and public_ip as of seen_at.
+type CloudBinding struct {
+	MachineID    CloudMachineID     `json:"machine_id"`
+	Extension    string             `json:"extension"`
+	Provider     CloudProviderID    `json:"provider"`
+	Account      CloudAccountID     `json:"account"`
+	Instance     CloudInstanceID    `json:"instance"`
+	BoundAt      time.Time          `json:"bound_at"`
+	ProviderName string             `json:"provider_name,omitempty"`
+	Vendor       string             `json:"vendor,omitempty"`
+	DisplayName  string             `json:"display_name,omitempty"`
+	State        CloudInstanceState `json:"state,omitempty"`
+	PublicIp     string             `json:"public_ip,omitempty"`
+	SeenAt       time.Time          `json:"seen_at,omitzero"`
+}
+
+// CloudBindings: GET /api/v1/extensions/-/cloud/bindings: every binding, by machine id. No program is asked.
+type CloudBindings struct {
+	Bindings []CloudBinding `json:"bindings"`
+}
+
+// CloudBindRequest: PUT /api/v1/machines/{mid}/cloud: bind the computer to this instance (replacing its binding). The
+// instance must be one the provider answers now, and bound to no other computer.
+type CloudBindRequest struct {
+	Extension string          `json:"extension"`
+	Provider  CloudProviderID `json:"provider"`
+	Account   CloudAccountID  `json:"account"`
+	Instance  CloudInstanceID `json:"instance"`
+}
+
+// CloudRecoveryPhase: where a start-and-reconnect is: starting (waiting for the instance to run), reconnecting (it
+// runs: the computer's node is being connected again), done (the computer is connected), failed (error says why; the
+// instance may still be running).
+// A value this side does not know keeps its raw string and is not Valid.
+type CloudRecoveryPhase string
+
+const (
+	CloudRecoveryPhaseStarting     CloudRecoveryPhase = "starting"
+	CloudRecoveryPhaseReconnecting CloudRecoveryPhase = "reconnecting"
+	CloudRecoveryPhaseDone         CloudRecoveryPhase = "done"
+	CloudRecoveryPhaseFailed       CloudRecoveryPhase = "failed"
+)
+
+// CloudRecoveryPhases are the values of CloudRecoveryPhase, in order.
+var CloudRecoveryPhases = []CloudRecoveryPhase{CloudRecoveryPhaseStarting, CloudRecoveryPhaseReconnecting, CloudRecoveryPhaseDone, CloudRecoveryPhaseFailed}
+
+// Valid reports whether v is one of CloudRecoveryPhases.
+func (v CloudRecoveryPhase) Valid() bool {
+	switch v {
+	case CloudRecoveryPhaseStarting, CloudRecoveryPhaseReconnecting, CloudRecoveryPhaseDone, CloudRecoveryPhaseFailed:
+		return true
+	}
+	return false
+}
+
+// CloudRecovery: A start-and-reconnect the manager is running or last ran for a computer. It lives in the manager's
+// memory: after its restart there is none, and the instance's state and the computer's own Reconnect say the rest.
+// ip_changed: the instance came back with another public address than the binding last had.
+type CloudRecovery struct {
+	Phase     CloudRecoveryPhase `json:"phase"`
+	StartedAt time.Time          `json:"started_at"`
+	Error     CloudMessage       `json:"error,omitempty"`
+	IpChanged bool               `json:"ip_changed,omitempty"`
+}
+
+// CloudMachine: GET /api/v1/machines/{mid}/cloud: the computer's binding and, when the provider answered, its host
+// now. bound false: no binding, nothing else. problem: the provider could not be asked or failed (the binding still
+// stands), with a CloudError code. recovery: a start-and-reconnect in progress or just ended.
+type CloudMachine struct {
+	Bound    bool                  `json:"bound"`
+	Binding  *CloudBinding         `json:"binding,omitempty"`
+	Host     *CloudHost            `json:"host,omitempty"`
+	Problem  *CloudProviderProblem `json:"problem,omitempty"`
+	Recovery *CloudRecovery        `json:"recovery,omitempty"`
+}
+
+// CloudActionRequest: POST /api/v1/machines/{mid}/cloud/actions, an app's request on the instance the computer is
+// bound to. id names a custom action. confirm: a person agreed to exactly this action (needed for safety confirm and
+// destructive, else confirmation_required). acknowledge: the instance's id typed or shown back (needed for
+// destructive, else acknowledgement_required). name: a new snapshot's name. reconnect (start only): once the instance
+// runs, connect the computer's node again (CloudRecovery).
+type CloudActionRequest struct {
+	Action      CloudActionKind     `json:"action"`
+	ID          CloudCustomActionID `json:"id,omitempty"`
+	Confirm     bool                `json:"confirm,omitempty"`
+	Acknowledge string              `json:"acknowledge,omitempty"`
+	Name        string              `json:"name,omitempty"`
+	Reconnect   bool                `json:"reconnect,omitempty"`
+}
+
+// CloudActionOutcome: the actions route's answer: status done or accepted (a refusal is a CloudError), the host after
+// it when the program said, the snapshot it made, the url to open (console), the provider's one line (message) and
+// the start-and-reconnect it began (recovery).
+type CloudActionOutcome struct {
+	Status    CloudActionStatus `json:"status"`
+	Host      *CloudHost        `json:"host,omitempty"`
+	Snapshot  *CloudSnapshot    `json:"snapshot,omitempty"`
+	URL       string            `json:"url,omitempty"`
+	ExpiresAt time.Time         `json:"expires_at,omitzero"`
+	Message   string            `json:"message,omitempty"`
+	Recovery  *CloudRecovery    `json:"recovery,omitempty"`
+}
+
+// CloudSnapshots: GET /api/v1/machines/{mid}/cloud/snapshots: the bound instance's snapshots, newest first.
+type CloudSnapshots struct {
+	Snapshots []CloudSnapshot `json:"snapshots"`
+}
+
+// CloudAuditEntry: one audited change: a bind, an unbind or an action asked of an instance, with who asked (actor: a
+// device, or the assistant for a tool call a person approved) and how it ended (outcome: done, accepted, refused,
+// failed). Never a credential, an address or a provider's words.
+type CloudAuditEntry struct {
+	At        time.Time       `json:"at"`
+	Extension string          `json:"extension"`
+	Event     string          `json:"event"`
+	Actor     string          `json:"actor"`
+	MachineID CloudMachineID  `json:"machine_id,omitempty"`
+	Provider  CloudProviderID `json:"provider,omitempty"`
+	Instance  CloudInstanceID `json:"instance,omitempty"`
+	Action    string          `json:"action,omitempty"`
+	Safety    string          `json:"safety,omitempty"`
+	Outcome   string          `json:"outcome,omitempty"`
+}
+
+// CloudAudit: GET /api/v1/machines/{mid}/cloud/audit: what was asked of the computer's instances, newest first.
+type CloudAudit struct {
+	Audit []CloudAuditEntry `json:"audit"`
+}
+
+// CloudError: A cloud route's error: error in the reader's language and a code: bad_request, read_only, not_found (no
+// such computer, provider or instance), not_bound, already_bound (machine_id: the computer that holds the instance),
+// confirmation_required and acknowledgement_required (safety says which gate), unsupported, invalid_state,
+// not_signed_in, rate_limited, capacity, refused, plugin_failed (detail: the provider's own words, one line),
+// provider_off, deadline, no_database.
+type CloudError struct {
+	Error     CloudMessage   `json:"error"`
+	Code      string         `json:"code"`
+	Safety    CloudSafety    `json:"safety,omitempty"`
+	Detail    string         `json:"detail,omitempty"`
+	MachineID CloudMachineID `json:"machine_id,omitempty"`
+}
+
+type RoutineFactsParams struct {
+	Contribution RoutineContributionID `json:"contribution"`
+	// Calendar date in the routine's time zone.
+	Date     string `json:"date"`
+	Language string `json:"language"`
+}
+
+type RoutineReportSection struct {
+	Title string `json:"title"`
+	// Plain text. The host owns report layout.
+	Body string `json:"body"`
+}
+
+// RoutineFactsResult: A read-only snapshot. Return an empty object when the contribution has nothing for this date.
+type RoutineFactsResult struct {
+	Facts    []string               `json:"facts,omitempty"`
+	Sections []RoutineReportSection `json:"sections,omitempty"`
 }
 
 // requiredJSONComponent preserves required fields only inside stream payloads.
@@ -8116,6 +9085,7 @@ var newDef = map[string]func() any{
 	"NodePermissions":               func() any { return new(NodePermissions) },
 	"SecretSpec":                    func() any { return new(SecretSpec) },
 	"Permissions":                   func() any { return new(Permissions) },
+	"BrowserPermission":             func() any { return new(BrowserPermission) },
 	"StoragePermission":             func() any { return new(StoragePermission) },
 	"Contributes":                   func() any { return new(Contributes) },
 	"SkillItem":                     func() any { return new(SkillItem) },
@@ -8135,9 +9105,13 @@ var newDef = map[string]func() any{
 	"AuthRelayItem":                 func() any { return new(AuthRelayItem) },
 	"SecretProviderItem":            func() any { return new(SecretProviderItem) },
 	"RepositoryProviderItem":        func() any { return new(RepositoryProviderItem) },
+	"TextLookupItem":                func() any { return new(TextLookupItem) },
 	"DiskOffloadItem":               func() any { return new(DiskOffloadItem) },
+	"CloudHostItem":                 func() any { return new(CloudHostItem) },
+	"CloudCustomAction":             func() any { return new(CloudCustomAction) },
 	"MemorySourceItem":              func() any { return new(MemorySourceItem) },
 	"RepositoryLinkLabel":           func() any { return new(RepositoryLinkLabel) },
+	"RoutineFactsItem":              func() any { return new(RoutineFactsItem) },
 	"ErrorReportsItem":              func() any { return new(ErrorReportsItem) },
 	"TunnelItem":                    func() any { return new(TunnelItem) },
 	"AgentFilterItem":               func() any { return new(AgentFilterItem) },
@@ -8209,6 +9183,14 @@ var newDef = map[string]func() any{
 	"ErrorReportsDeliver":           func() any { return new(ErrorReportsDeliver) },
 	"AuthRelayCompleteParams":       func() any { return new(AuthRelayCompleteParams) },
 	"AuthRelayResult":               func() any { return new(AuthRelayResult) },
+	"TextLookupStateParams":         func() any { return new(TextLookupStateParams) },
+	"TextLookupStateResult":         func() any { return new(TextLookupStateResult) },
+	"TextLookupLookupParams":        func() any { return new(TextLookupLookupParams) },
+	"TextLookupSense":               func() any { return new(TextLookupSense) },
+	"TextLookupLookupResult":        func() any { return new(TextLookupLookupResult) },
+	"TextLookupSaveParams":          func() any { return new(TextLookupSaveParams) },
+	"TextLookupRemoveParams":        func() any { return new(TextLookupRemoveParams) },
+	"TextLookupSavedResult":         func() any { return new(TextLookupSavedResult) },
 	"SecretPurpose":                 func() any { return new(SecretPurpose) },
 	"SecretsDescribeParams":         func() any { return new(SecretsDescribeParams) },
 	"SecretsDescribeResult":         func() any { return new(SecretsDescribeResult) },
@@ -8384,11 +9366,13 @@ var newDef = map[string]func() any{
 	"ConnectorMedia":                func() any { return new(ConnectorMedia) },
 	"ConnectorCollectResult":        func() any { return new(ConnectorCollectResult) },
 	"ConnectorInboxThing":           func() any { return new(ConnectorInboxThing) },
+	"ConnectorOwnerPromise":         func() any { return new(ConnectorOwnerPromise) },
 	"ConnectorTag":                  func() any { return new(ConnectorTag) },
 	"ConnectorThingExtra":           func() any { return new(ConnectorThingExtra) },
 	"ConnectorThingGroup":           func() any { return new(ConnectorThingGroup) },
 	"ConnectorThingParent":          func() any { return new(ConnectorThingParent) },
 	"ConnectorInboxReply":           func() any { return new(ConnectorInboxReply) },
+	"ConnectorInboxMention":         func() any { return new(ConnectorInboxMention) },
 	"ConnectorStatusChange":         func() any { return new(ConnectorStatusChange) },
 	"ConnectorSettleParams":         func() any { return new(ConnectorSettleParams) },
 	"ConnectorSettled":              func() any { return new(ConnectorSettled) },
@@ -8460,6 +9444,11 @@ var newDef = map[string]func() any{
 	"ChannelSendResult":             func() any { return new(ChannelSendResult) },
 	"ChannelTypingParams":           func() any { return new(ChannelTypingParams) },
 	"ChannelEditParams":             func() any { return new(ChannelEditParams) },
+	"KBImportCheckpointParams":      func() any { return new(KBImportCheckpointParams) },
+	"KBImportCheckpointResult":      func() any { return new(KBImportCheckpointResult) },
+	"KBSentMarkersParams":           func() any { return new(KBSentMarkersParams) },
+	"KBSentMarker":                  func() any { return new(KBSentMarker) },
+	"KBSentMarkersResult":           func() any { return new(KBSentMarkersResult) },
 	"KBConflict":                    func() any { return new(KBConflict) },
 	"KBEvidence":                    func() any { return new(KBEvidence) },
 	"KBProvenance":                  func() any { return new(KBProvenance) },
@@ -8472,6 +9461,8 @@ var newDef = map[string]func() any{
 	"KBGetParams":                   func() any { return new(KBGetParams) },
 	"KBGetResult":                   func() any { return new(KBGetResult) },
 	"KBDetail":                      func() any { return new(KBDetail) },
+	"KBDetailSpeakers":              func() any { return new(KBDetailSpeakers) },
+	"KBDetailSpeakerPerson":         func() any { return new(KBDetailSpeakerPerson) },
 	"KBProjectSource":               func() any { return new(KBProjectSource) },
 	"KBProjectFreshness":            func() any { return new(KBProjectFreshness) },
 	"KBProjectFieldFreshness":       func() any { return new(KBProjectFieldFreshness) },
@@ -8632,6 +9623,38 @@ var newDef = map[string]func() any{
 	"OffloadRunRequest":             func() any { return new(OffloadRunRequest) },
 	"OffloadStarted":                func() any { return new(OffloadStarted) },
 	"OffloadError":                  func() any { return new(OffloadError) },
+	"CloudInstanceRef":              func() any { return new(CloudInstanceRef) },
+	"CloudSpec":                     func() any { return new(CloudSpec) },
+	"CloudLifecycle":                func() any { return new(CloudLifecycle) },
+	"CloudInstance":                 func() any { return new(CloudInstance) },
+	"CloudInstancesParams":          func() any { return new(CloudInstancesParams) },
+	"CloudInstanceList":             func() any { return new(CloudInstanceList) },
+	"CloudInstanceParams":           func() any { return new(CloudInstanceParams) },
+	"CloudActionParams":             func() any { return new(CloudActionParams) },
+	"CloudSnapshot":                 func() any { return new(CloudSnapshot) },
+	"CloudActionResult":             func() any { return new(CloudActionResult) },
+	"CloudSnapshotsParams":          func() any { return new(CloudSnapshotsParams) },
+	"CloudSnapshotList":             func() any { return new(CloudSnapshotList) },
+	"CloudProvider":                 func() any { return new(CloudProvider) },
+	"CloudProviders":                func() any { return new(CloudProviders) },
+	"CloudHostAction":               func() any { return new(CloudHostAction) },
+	"CloudHost":                     func() any { return new(CloudHost) },
+	"CloudProviderProblem":          func() any { return new(CloudProviderProblem) },
+	"CloudHosts":                    func() any { return new(CloudHosts) },
+	"CloudBinding":                  func() any { return new(CloudBinding) },
+	"CloudBindings":                 func() any { return new(CloudBindings) },
+	"CloudBindRequest":              func() any { return new(CloudBindRequest) },
+	"CloudRecovery":                 func() any { return new(CloudRecovery) },
+	"CloudMachine":                  func() any { return new(CloudMachine) },
+	"CloudActionRequest":            func() any { return new(CloudActionRequest) },
+	"CloudActionOutcome":            func() any { return new(CloudActionOutcome) },
+	"CloudSnapshots":                func() any { return new(CloudSnapshots) },
+	"CloudAuditEntry":               func() any { return new(CloudAuditEntry) },
+	"CloudAudit":                    func() any { return new(CloudAudit) },
+	"CloudError":                    func() any { return new(CloudError) },
+	"RoutineFactsParams":            func() any { return new(RoutineFactsParams) },
+	"RoutineReportSection":          func() any { return new(RoutineReportSection) },
+	"RoutineFactsResult":            func() any { return new(RoutineFactsResult) },
 }
 
 // Call is one call or event of an extension point's protocol (the schemas' x-methods and x-events): who
@@ -8701,6 +9724,8 @@ var Calls = map[string]Call{
 	"kb.update":                       {Name: "kb.update", From: "program", Params: "KBUpdateParams", Result: "KBUpdateResult"},
 	"kb.owner":                        {Name: "kb.owner", From: "program", Params: "KBOwnerParams", Result: "KBOwner"},
 	"kb.recent":                       {Name: "kb.recent", From: "program", Params: "KBRecentParams", Result: "KBRecentResult"},
+	"kb.import_checkpoint":            {Name: "kb.import_checkpoint", From: "program", Params: "KBImportCheckpointParams", Result: "KBImportCheckpointResult"},
+	"kb.sent_markers":                 {Name: "kb.sent_markers", From: "program", Params: "KBSentMarkersParams", Result: "KBSentMarkersResult"},
 	"kb.put_recording":                {Name: "kb.put_recording", From: "program", Params: "KBPutRecordingParams", Result: "KBPutRecordingResult"},
 	"event.kb.changed":                {Name: "event.kb.changed", From: "hub", Params: "KBChangedEvent", Result: "", Event: true},
 	"event.kb.forgotten":              {Name: "event.kb.forgotten", From: "hub", Params: "KBForgottenEvent", Result: "", Event: true},
@@ -8750,4 +9775,9 @@ var Calls = map[string]Call{
 	"offload.run":                     {Name: "offload.run", From: "hub", Params: "OffloadRunParams", Result: "OffloadRunResult"},
 	"offload.job":                     {Name: "offload.job", From: "hub", Params: "OffloadJobParams", Result: "OffloadJob"},
 	"offload.cancel":                  {Name: "offload.cancel", From: "hub", Params: "OffloadJobParams", Result: "Empty"},
+	"cloud.instances":                 {Name: "cloud.instances", From: "hub", Params: "CloudInstancesParams", Result: "CloudInstanceList"},
+	"cloud.instance":                  {Name: "cloud.instance", From: "hub", Params: "CloudInstanceParams", Result: "CloudInstance"},
+	"cloud.action":                    {Name: "cloud.action", From: "hub", Params: "CloudActionParams", Result: "CloudActionResult"},
+	"cloud.snapshots":                 {Name: "cloud.snapshots", From: "hub", Params: "CloudSnapshotsParams", Result: "CloudSnapshotList"},
+	"routine_facts.collect":           {Name: "routine_facts.collect", From: "hub", Params: "RoutineFactsParams", Result: "RoutineFactsResult"},
 }

@@ -34,6 +34,8 @@ final class InboxStore {
     /// How triage stands on the hub (new items held back until the model sorts them), with every list; nil from an
     /// older hub, and until the first list of this run (it is not kept on disk: an old count must not show offline).
     private(set) var triage: InboxTriageStatus?
+    /// Core's retained Lark/mail facts for this hub, kept only in memory; nil means unknown, not an empty archive.
+    private(set) var storedSources: InboxStoredSources?
     private(set) var loading = false
     /// A listing came from the hub since launch: what is cached on disk may be from before a source was added.
     private(set) var listed = false
@@ -311,17 +313,16 @@ final class InboxStore {
         items = []
         scopeChanged()
         triage = nil
+        storedSources = nil
         error = nil
         save()
     }
 
-    /// The current assistant's open items that still need the user, including ones already read: the Inbox widget's
-    /// Need You and the dot on the persona's face. The tab's badge and the sidebar's Inbox row count only the unread ones
-    /// (`unreadCount`).
+    /// The Inbox widget's Needs You count includes the current assistant's read and unread open action items.
     var actionCount: Int { scopedItems.filter { !$0.isDone && $0.triage == .action }.count }
 
     /// Unread open items in Needs you. Counted once per change of the items or of the current assistant and kept: the
-    /// sidebar's Inbox row reads it in its body, and a turn of an iPhone Duo in the background drew that body many times
+    /// avatar dot and the sidebar's Inbox row both read it. A turn of an iPhone Duo in the background drew that row many times
     /// over; a Debug build filtering (and copying) every item each time ran out of the scene's 10 seconds (0x8BADF00D,
     /// #4206). Reading `items` and the scope here keeps the readers redrawn when either changes.
     var unreadCount: Int {
@@ -375,6 +376,7 @@ final class InboxStore {
                 if let listing = answer.listing {
                     apply(marks.lay(listing.items, seq: seq))
                     if listing.triage != triage { triage = listing.triage }
+                    if storedSources != listing.storedSources { storedSources = listing.storedSources }
                 }
                 listTag = answer.etag.map { (etag: $0, hub: hub, revision: itemsRevision) }
             } else {
@@ -390,6 +392,7 @@ final class InboxStore {
                 } else {
                     apply(marks.lay(listing.items, seq: seq))
                 }
+                if storedSources != listing.storedSources { storedSources = listing.storedSources }
                 if listing.triage != triage { triage = listing.triage }
                 let oldCursor = cursor
                 let oldRevision = cursorRevision
@@ -456,6 +459,7 @@ final class InboxStore {
             let listing = try await api.refreshInbox(connectors: Self.drawsConnectors)
             guard visit == hubVisit else { return }
             apply(marks.lay(listing.items, seq: seq))
+            if storedSources != listing.storedSources { storedSources = listing.storedSources }
             listed = true
             if listing.triage != triage { triage = listing.triage }
             error = nil

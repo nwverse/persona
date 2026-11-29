@@ -1,10 +1,12 @@
-import type { ModuleMailboxInboxSwitchProps, ModuleMailboxSettingsProps } from "../../core/module-host";
-import { useMailbox, useMailboxEnabled } from "../../lib/mail";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { otherManager, ownedSub, parseOwnedSub, pinManagerAt, useChosenManager } from "../../lib/manager-choice";
+import type { ModuleMailboxInboxSwitchProps } from "../../core/module-host";
+import { useMailbox, useMailboxEnabled, type MailSettingsProps } from "../../lib/mail";
+import { currentAssistant, ownedAssistant, type ScopedAssistantClient } from "../../lib/scoped-assistant-api";
+import { useScopedAssistant } from "./integrations/useScopedAssistant";
+import { useEffect, useRef, useState, type ComponentType } from "react";
+import { otherManager, ownedSub, parseOwnedSub, useChosenManager } from "../../lib/manager-choice";
 import { t } from "../../i18n";
 import { ExternalSourceSettingsEntry } from "../../features/external-sources/ExternalSourceSettingsEntry";
-import { api, ApiError, errorText } from "../../lib/api";
+import { ApiError, errorText } from "../../lib/api";
 import type { HubConnector } from "../../lib/connectors";
 import { ago } from "../../lib/format";
 import { accountTitle, type LarkAccount, type LarkAccountList } from "../../lib/lark-accounts";
@@ -30,7 +32,7 @@ interface LarkStatus {
 
 /** `headerBack`: the page's top bar has the way back (a phone), so an item's page draws no Back of its own. `openBeside`:
  *  the item open beside this list (Settings' two columns), whose row the list marks. */
-export function Connectors({ open, onOpen, onChannel, headerBack, openBeside }: { open: string | null; onOpen: (id: string | null) => void; onChannel?: (id: string, manager?: string) => void; headerBack?: boolean; openBeside?: string | null }) {
+export function Connectors({ open, onOpen, onChannel, headerBack, openBeside, manager: scope }: { open: string | null; onOpen: (id: string | null) => void; onChannel?: (id: string, manager?: string) => void; headerBack?: boolean; openBeside?: string | null; manager?: string }) {
   // An older hub has no connectors API (feature "connectors"): only mail and Feishu, as before.
   const hasConnectors = useStore((s) => s.features.includes("connectors"));
   // Mail only on a hub that has the mail module (its flag module.mail; an older hub without module flags has it).
@@ -40,13 +42,7 @@ export function Connectors({ open, onOpen, onChannel, headerBack, openBeside }: 
   const picked = useChosenManager();
   const [larkcli, setLarkcli] = useState<HubConnector | null | undefined>();
   const { id, manager } = parseOwnedSub(open ?? "");
-  const owner = manager ?? otherManager(picked ?? undefined);
-  useLayoutEffect(() => {
-    if (!manager) return;
-    if (id === "feishu-bot") return pinManagerAt(["/bots/feishu", "/channels/feishu", "/connectors/larkcli"], manager);
-    if (id === "mail") return pinManagerAt(["/mail", "/connectors/mail"], manager);
-    if (id === "lark") return pinManagerAt(["/lark"], manager);
-  }, [id, manager]);
+  const owner = manager ?? scope ?? otherManager(picked ?? undefined);
   if (open === SENT_SUB || id === "mail" || id === "lark") return (
     <>
       {!headerBack && <Button tone="quiet" icon="chevronLeft" onClick={() => onOpen(null)} className="-ml-2 mb-3">{t("settings-hubconnector.back")}</Button>}
@@ -71,10 +67,10 @@ export function Connectors({ open, onOpen, onChannel, headerBack, openBeside }: 
       <p className="mb-5 px-1 text-[12.5px] leading-relaxed text-ink-3">
         {t("settings-connectors.intro")}
       </p>
-      {mail && beside !== "mail" && <Mail />}
-      {lark && beside !== "lark" && <Feishu />}
+      {mail && beside !== "mail" && <Mail manager={scope} />}
+      {lark && beside !== "lark" && <Feishu manager={scope} />}
       {beside !== "feishu-bot" && bot}
-      {hasConnectors && <ConnectorList onOpen={onOpen} onLarkCli={setLarkcli} openBeside={openBeside} />}
+      {hasConnectors && <ConnectorList manager={scope} onOpen={onOpen} onLarkCli={setLarkcli} openBeside={openBeside} />}
       <Group anchor="sent">
         <Row icon="send" label={t("settings-sent.entry_label")} hint={t("settings-sent.hint")} onClick={() => onOpen(SENT_SUB)} />
       </Group>
@@ -82,9 +78,11 @@ export function Connectors({ open, onOpen, onChannel, headerBack, openBeside }: 
   );
 }
 
-export function Mail(props: ModuleMailboxSettingsProps) {
+export function Mail(props: MailSettingsProps) {
   const { mailbox } = useMailbox();
-  return mailbox ? <mailbox.Settings {...props} /> : null;
+  if (!mailbox) return null;
+  const Settings = mailbox.Settings as ComponentType<MailSettingsProps>;
+  return <Settings {...props} />;
 }
 
 export function MailInboxSwitch(props: ModuleMailboxInboxSwitchProps) {
@@ -94,12 +92,40 @@ export function MailInboxSwitch(props: ModuleMailboxInboxSwitchProps) {
 
 // ── Lark ────────────────────────────────────────────────
 
-const USES: { icon: IconName; title: string; detail: string }[] = [
-  { icon: "inbox", title: t("settings-connectors.use_inbox"), detail: t("settings-connectors.use_inbox_detail") },
-  { icon: "book", title: t("settings-connectors.use_knowledge"), detail: t("settings-connectors.use_knowledge_detail") },
-  { icon: "spark", title: t("settings-connectors.use_assistant"), detail: t("settings-connectors.use_assistant_detail") },
-  { icon: "agent", title: "/agent", detail: t("settings-connectors.use_agent_detail") },
-];
+export interface LarkGatewaySnapshot {
+  status: LarkStatus | null;
+  accounts: LarkAccountList | null;
+  error: string;
+  absent: boolean;
+  loading: boolean;
+}
+
+function larkUses(): { icon: IconName; title: string; detail: string }[] {
+  return [
+    { icon: "inbox", title: t("settings-connectors.use_inbox"), detail: t("settings-connectors.use_inbox_detail") },
+    { icon: "book", title: t("settings-connectors.use_knowledge"), detail: t("settings-connectors.use_knowledge_detail") },
+    { icon: "spark", title: t("settings-connectors.use_assistant"), detail: t("settings-connectors.use_assistant_detail") },
+    { icon: "agent", title: "/agent", detail: t("settings-connectors.use_agent_detail") },
+  ];
+}
+
+export const LARK_USES_COUNT = 4;
+
+export function LarkUsesRows() {
+  return (
+    <div className="divide-y divide-line">
+      {larkUses().map((u) => (
+        <div key={u.title} className="flex items-start gap-3 px-4 py-2.5">
+          <Icon name={u.icon} size={15} className="mt-0.5 shrink-0 text-accent" />
+          <div className="min-w-0">
+            <div className="text-meta text-ink">{u.title}</div>
+            <div className="mt-0.5 text-submeta leading-snug text-ink-3">{u.detail}</div>
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
 
 function LarkAccountRow({ a, isDefault }: { a: LarkAccount; isDefault: boolean }) {
   const detail = a.quarantined ? t("settings-connectors.account_quarantined") : !a.signed_in ? t("settings-connectors.signed_out") : a.tenant || t("settings-connectors.signed_in");
@@ -116,7 +142,31 @@ function LarkAccountRow({ a, isDefault }: { a: LarkAccount; isDefault: boolean }
   );
 }
 
-export function Feishu({ manager, reloadKey }: { manager?: string; reloadKey?: number } = {}) {
+export interface FeishuProps {
+  manager?: string;
+  reloadKey?: number;
+  /** Suppress inline ExternalSourceSettingsEntry when the v2 shell renders PolicySummaryRow & ConnectedWorkGroup in its own slots. */
+  hideExternalSources?: boolean;
+  /** Render the v2 L2 cards (Connected accounts + Message display & home) without the duplicate status header, local refresh button, or inline static USES block. */
+  embeddedInV2?: boolean;
+  /** Reports loaded gateway status and accounts to the v2 host so L1 Hero & L2/L3 policy slots stay in sync without a second request. */
+  onSnapshot?: (snapshot: LarkGatewaySnapshot) => void;
+}
+
+export function Feishu(props: FeishuProps = {}) {
+  const { manager } = props;
+  const { client } = useScopedAssistant(manager ? ownedAssistant(manager) : currentAssistant, "service", "lark");
+  return <LarkGateway key={client.key} {...props} client={client} />;
+}
+
+function LarkGateway({
+  manager,
+  reloadKey,
+  hideExternalSources = false,
+  embeddedInV2 = false,
+  onSnapshot,
+  client,
+}: FeishuProps & { client: ScopedAssistantClient }) {
   const [st, setSt] = useState<LarkStatus | null>(null);
   const [accounts, setAccounts] = useState<LarkAccountList | null>(null);
   const [error, setError] = useState("");
@@ -127,18 +177,93 @@ export function Feishu({ manager, reloadKey }: { manager?: string; reloadKey?: n
     const n = ++read.current;
     setLoading(true);
     // the Feishu accounts on the hub's Lark gateway (docs/extensions/feishu.md "Multiple accounts"); a hub from before them has none to list
-    api<LarkAccountList>("/lark/accounts").then((r) => n === read.current && setAccounts(r)).catch(() => n === read.current && setAccounts(null));
-    api<LarkStatus>("/lark/status")
+    client.request<LarkAccountList>("/lark/accounts").then((r) => n === read.current && setAccounts(r)).catch(() => n === read.current && setAccounts(null));
+    client.request<LarkStatus>("/lark/status")
       .then((r) => n === read.current && (setSt(r), setAbsent(false), setError("")))
       // the current assistant has no such connector (its manager has no route for it): the group shows "not set up"
       .catch((e) => n === read.current && (e instanceof ApiError && e.status === 404 ? (setSt({ configured: false, connected: false }), setAbsent(true), setError("")) : (setAbsent(false), setError(errorText(e)))))
       .finally(() => n === read.current && setLoading(false));
   };
-  useEffect(load, [reloadKey]);
+  useEffect(() => {
+    load();
+    return () => { read.current++; };
+  }, [client, reloadKey]);
+
+  useEffect(() => {
+    onSnapshot?.({ status: st, accounts, error, absent, loading });
+  }, [st, accounts, error, absent, loading, onSnapshot]);
 
   const state = !st ? (loading ? t("settings-connectors.checking") : t("settings-connectors.status_unknown")) : !st.configured ? t("settings-connectors.not_configured") : st.connected ? t("settings-connectors.connected") : t("settings-connectors.unreachable");
   const dot = !st ? "bg-line-strong" : st.connected ? "bg-green" : st.configured ? "bg-red" : "bg-line-strong";
   const last = st?.last_event_at ? ago(new Date(st.last_event_at * 1000).toISOString()) : "";
+
+  if (embeddedInV2) {
+    const accountList = accounts?.accounts ?? [];
+    const hasAccountRows = accountList.length > 0;
+    const isMultiAccount = accountList.length > 1;
+    const hasSignedOut = accountList.some((a) => !a.signed_in || a.quarantined);
+    const showAccountsCard = hasAccountRows || !st || !st.configured || Boolean(st.name);
+
+    return (
+      <>
+        {showAccountsCard && (
+          <Group
+            anchor="lark"
+            title={t("settings-integrations.lark_accounts_card_title")}
+            footer={
+              isMultiAccount
+                ? t("settings-connectors.accounts_note")
+                : st?.configured === false
+                  ? t("settings-connectors.lark_footer_unconfigured")
+                  : undefined
+            }
+          >
+            {hasAccountRows ? (
+              <>
+                {accountList.map((a) => (
+                  <LarkAccountRow key={a.id} a={a} isDefault={a.id === accounts?.default} />
+                ))}
+                {!isMultiAccount && !hasSignedOut && st?.name && accountTitle(accountList[0]!) !== st.name && (
+                  <div className="px-4 py-2 text-submeta text-ink-3">{st.name}</div>
+                )}
+              </>
+            ) : !st && loading ? (
+              <div className="px-4 py-3 text-meta text-ink-3">{t("settings-connectors.checking")}</div>
+            ) : st?.configured === false ? (
+              <div className="px-4 py-3 text-meta text-ink-2">{t("settings-connectors.not_configured")}</div>
+            ) : (
+              <div className="flex items-center gap-3 px-4 py-2.5">
+                <span className="flex size-8 shrink-0 items-center justify-center rounded-control bg-accent-tint text-accent-ink">
+                  <Icon name="chat" size={15} />
+                </span>
+                <div className="min-w-0 flex-1">
+                  <div className="truncate text-meta text-ink">{st?.name || t("settings-connectors.lark")}</div>
+                  <div className="mt-0.5 truncate text-submeta text-ink-3">{state}</div>
+                </div>
+              </div>
+            )}
+          </Group>
+        )}
+
+        <Group
+          anchor="lark-display"
+          title={t("settings-integrations.lark_display_card_title")}
+          footer={st?.configured === false ? undefined : t("settings-connectors.lark_footer")}
+        >
+          <SettingsRows place="connectors.lark" />
+          {!absent && <LarkDisplaySettings hideTitle />}
+        </Group>
+
+        {!hideExternalSources && st?.configured && (
+          <ExternalSourceSettingsEntry
+            provider="lark"
+            manager={manager}
+            accounts={accounts?.accounts.map((account) => ({ channel: account.id > 1 ? String(account.id) : "", name: accountTitle(account) }))}
+          />
+        )}
+      </>
+    );
+  }
 
   return (
     <>
@@ -178,7 +303,7 @@ export function Feishu({ manager, reloadKey }: { manager?: string; reloadKey?: n
       <SettingsRows place="connectors.lark" />
       {!absent && <LarkDisplaySettings />}
       <div className="px-4 pt-2.5 pb-1 text-[11.5px] font-medium text-ink-3">{t("settings-connectors.lark_uses")}</div>
-      {USES.map((u) => (
+      {larkUses().map((u) => (
         <div key={u.title} className="flex items-start gap-3 px-4 py-2.5">
           <Icon name={u.icon} size={15} className="mt-0.5 shrink-0 text-accent" />
           <div className="min-w-0">
@@ -188,7 +313,7 @@ export function Feishu({ manager, reloadKey }: { manager?: string; reloadKey?: n
         </div>
       ))}
     </Group>
-    {st?.configured && <ExternalSourceSettingsEntry provider="lark" manager={manager}
+    {!hideExternalSources && st?.configured && <ExternalSourceSettingsEntry provider="lark" manager={manager}
       accounts={accounts?.accounts.map((account) => ({ channel: account.id > 1 ? String(account.id) : "", name: accountTitle(account) }))} />}
     </>
   );

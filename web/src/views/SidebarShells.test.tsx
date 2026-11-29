@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../i18n";
 import { seedAgentsDisplay } from "../lib/agents-display";
 import { resetAgentListFilters } from "../lib/agent-list-filters";
@@ -142,6 +142,11 @@ async function mountSidebar(route: Parameters<typeof Sidebar>[0]["route"] = { na
   await flush();
 }
 
+// an Agent row's avatar draws its letter until its tables are in (ui/CodingAgentAvatar.tsx, #18057): in before the rows
+beforeAll(async () => {
+  await (await import("../ui/CodingAgentAvatar")).avatarParts.load();
+});
+
 describe("Sidebar unified active shell tabs", () => {
   it("surfaces active shell tabs inside their owning workspace group and aligns leading columns with Agent rows", async () => {
     await mountSidebar({ name: "terminal", mid: "mac", id: "pane:w1:p2" });
@@ -162,18 +167,20 @@ describe("Sidebar unified active shell tabs", () => {
     const workspaceList = agentLink.closest(".sidebar-indent");
     expect(workspaceList?.contains(shellLink)).toBe(true);
 
-    // Leading icon-column alignment: ShellRow reserves the exact same 14px mark slot + 14px status-dot slot + gap-2 as SessionRow.
+    // Leading icon-column alignment: ShellRow reserves the exact same 16px mark slot + 14px status-dot slot + gap-2 as SessionRow.
     expect(agentLink.className).toContain("gap-2");
     expect(shellLink.className).toContain("gap-2");
     expect(agentLink.className).toContain("px-2");
     expect(shellLink.className).toContain("px-2");
 
+    const agentAvatar = agentLink.querySelector<HTMLElement>("[data-coding-agent-avatar]")!;
     const agentMark = agentLink.querySelector<HTMLElement>("[data-agent-mark]")!;
     const shellMark = shellLink.querySelector<HTMLElement>("[data-shell-mark]")!;
     const shellStatus = shellLink.querySelector<HTMLElement>("[data-shell-status]")!;
 
-    expect(agentMark.style.width).toBe("14px");
-    expect(shellMark.className).toContain("size-3.5");
+    expect(agentAvatar.style.width).toBe("16px");
+    expect(agentMark.style.width).toBe("15px");
+    expect(shellMark.className).toContain("size-4");
     expect(shellStatus.className).toContain("size-3.5");
     expect(agentLink.children[1]?.className).toContain("size-3.5");
   });

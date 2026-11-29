@@ -31,6 +31,7 @@ data class AgentHandoff(
     val failureBelow: Boolean = false,
     /** The task has no Agent and never will: closed before one started, or removed since. */
     val ended: Boolean = false,
+    val placementWait: String? = null,
 )
 
 /** A plan task, for its title and error before the to-do arrives (or after it was removed). */
@@ -39,6 +40,7 @@ data class PlannedHandoff(
     val title: String,
     val error: String? = null,
     val todoId: String? = null,
+    val placementWait: String? = null,
 )
 
 /** How long after a task's first Agent another counts as handed off with it. */
@@ -101,6 +103,7 @@ fun taskHandoffs(
             todoId = todo?.id,
             failure = failure,
             ended = ended,
+            placementWait = planned?.placementWait?.takeIf { !ended && failure == null },
         ),
     )
 }

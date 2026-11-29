@@ -354,9 +354,20 @@ func (n *Node) codexHeldThreads() codexHeld {
 	held.ok = listed && read
 	for _, p := range tuis {
 		home := canonicalCodexHome(firstNonEmpty(p.home, n.codexHome()), n.home)
-		pane := ""
-		if p.pane != "" {
-			pane = n.herdrPaneIn(p.pane, p.herdrSession)
+		var pane string
+		switch {
+		case p.pane != "":
+			if n.hosts != nil {
+				pane = n.herdrPaneIn(p.pane, p.herdrSession)
+			} else {
+				pane = p.pane
+			}
+		case p.herdrCore != "":
+			pane = host.PaneRef{Kind: host.HerdrCore, ID: p.herdrCore}.String()
+		case p.ternPane != "":
+			pane = host.PaneRef{Kind: host.Tern, ID: p.ternPane}.String()
+		case p.orcaPane != "":
+			pane = host.PaneRef{Kind: host.Orca, ID: p.orcaPane}.String()
 		}
 		for _, path := range open[p.pid] {
 			if !pathWithin(path, home) {
@@ -865,10 +876,14 @@ func (n *Node) codexBoxFor(ctx context.Context, pane string) error {
 
 // codexWaitCalls answers what a waiting row has no thread for: an empty conversation, nothing to watch, no modes.
 // Its terminal calls are the pane's as usual (handled false).
-func (n *Node) codexWaitCalls(method, id string) (any, error, bool) {
+func (n *Node) codexWaitCalls(method, id string, userInputs bool) (any, error, bool) {
 	switch method {
 	case "session.items":
-		return map[string]any{"items": []proto.Item{}, "has_more": false, "history": "codex-wait:" + id, "to_seq": 0}, nil, true
+		history := "codex-wait:" + id
+		if userInputs {
+			return proto.UserInputIndex{Inputs: []proto.UserInputPosition{}, History: history}, nil, true
+		}
+		return map[string]any{"items": []proto.Item{}, "has_more": false, "history": history, "to_seq": 0}, nil, true
 	case "session.item", "session.image", "session.visualization":
 		return nil, fmt.Errorf("no item"), true
 	case "session.watch", "session.unwatch":

@@ -2,6 +2,8 @@ package assistant
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
@@ -9,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modelretry"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -63,6 +66,12 @@ func (s *Service) actOn(ctx context.Context, v *workView, machine string, c prot
 				cfg.AccountExhaustionMaxRetries, e.Retries)
 			return
 		}
+		if !desyncRetryAllowed(c, e.Retries) {
+			e.WakeAt, w.WakeAt, e.Retries = nil, nil, 0
+			w.Line = desyncStoppedLine(l, w.Wait)
+			s.logf("work %s/%s: not continued: the runtime cancelled its own tool steps again", machine, short(c.SessionID))
+			return
+		}
 		after := modelretry.Delay(time.Duration(min(cmp0(cfg.RetryBaseSeconds, 15), 1800))*time.Second, e.Retries, rateLimitError(c.TurnError))
 		at := now.Add(after).UTC()
 		e.WakeAt, w.WakeAt, w.Attempts, w.Max = &at, &at, e.Retries, 0
@@ -82,6 +91,9 @@ func (s *Service) actOn(ctx context.Context, v *workView, machine string, c prot
 				return
 			}
 			break
+		}
+		if w.Closeout != nil {
+			return // A closeout records the dependency without assigning an automatic next step.
 		}
 		if w.Wait == "" && w.Agent == nil {
 			return // a background task or a /loop: it wakes itself
@@ -222,6 +234,141 @@ func markWorkCardDefers(ix proto.Interaction) proto.Interaction {
 	return ix
 }
 
+var errModelRouteUnavailable = &rpc.Error{
+	Code:    "model_route_unavailable",
+	Message: "this session's model is unavailable and cannot process a reply; dismiss this card and switch the model or start a new session",
+}
+
+// parseWorkResolution collects non-empty answers paired with ix's questions and their canonical keys.
+func parseWorkResolution(ix proto.Interaction, r proto.Resolution) ([]agentAnswerItem, map[string]bool) {
+	var items []agentAnswerItem
+	only := map[string]bool{}
+	for _, q := range ix.Questions {
+		a := strings.TrimSpace(r.Answers[q.Question])
+		if a == "" {
+			continue
+		}
+		items = append(items, agentAnswerItem{q.Question, a})
+		if deferredWorkOption(q, a) {
+			only[answerSkip] = true
+		} else {
+			only[canonicalAnswer(a)] = true
+		}
+	}
+	return items, only
+}
+
+// isWorkContinueOnly reports whether only resolves strictly to one of the explicit retry/handled actions.
+func isWorkContinueOnly(items []agentAnswerItem, only map[string]bool) bool {
+	return len(items) > 0 && len(only) == 1 && (only[answerRetry] || only[answerHandled] || only[answerAuthed])
+}
+
+// workResolutionIsContinue reports whether r picks an offered retry/handled option rather than free-text input.
+func workResolutionIsContinue(ix proto.Interaction, r proto.Resolution) bool {
+	if r.Cancel || r.Dismiss {
+		return false
+	}
+	items, only := parseWorkResolution(ix, r)
+	if !isWorkContinueOnly(items, only) {
+		return false
+	}
+	for _, q := range ix.Questions {
+		a := strings.TrimSpace(r.Answers[q.Question])
+		if a == "" {
+			continue
+		}
+		offered := false
+		for _, opt := range q.Options {
+			if opt.Label == a || canonicalAnswer(opt.Label) == canonicalAnswer(a) {
+				offered = true
+				break
+			}
+		}
+		if !offered {
+			return false
+		}
+	}
+	return true
+}
+
+// brokenModelSession reads the raw node session first so a pending NeedsYou card
+// does not mask TurnError, and reports whether the session failed on an unavailable
+// model route or refusal fallback.
+func (s *Service) brokenModelSession(machine, sid string) (proto.Session, string, bool) {
+	sess, ok := s.nodeSession(machine, sid)
+	if !ok {
+		sess, ok = s.decoratedSession(machine, sid)
+	}
+	if !ok {
+		return proto.Session{}, "", false
+	}
+	errText, _ := latestTurnError(sess)
+	if errText == "" {
+		return sess, "", false
+	}
+	sess.TurnError = errText
+	code := sessionTurnErrorCode(sess)
+	return sess, code, code == proto.TurnErrorModelRoute || code == proto.TurnErrorModelFallbackUnavailable
+}
+
+// canHandoffBrokenModel reports whether ix's session has a broken model route whose
+// open Todo has active supervision able to accept a handoff signal.
+func (s *Service) canHandoffBrokenModel(ctx context.Context, ix proto.Interaction) (Todo, proto.Session, bool, bool) {
+	sess, _, broken := s.brokenModelSession(ix.MachineID, ix.SessionID)
+	if !broken {
+		return Todo{}, proto.Session{}, false, false
+	}
+	t, open := s.openTodoOfAgent(ix.MachineID, ix.SessionID)
+	if !open || t.Supervision == nil {
+		return Todo{}, sess, false, true
+	}
+	probe := superviseSignal{Todo: t.ID, Kind: sigIdle, Handoff: true}
+	if !s.supervisionAllowed(ctx, probe) || s.reporterStopped(ctx, t.Origin) {
+		return Todo{}, sess, false, true
+	}
+	return t, sess, true, true
+}
+
+// handoffBrokenModelAnswer intercepts custom replies aimed at a session whose model route failed:
+// supervised Todo workers hand the user's replacement instruction off to the Todo's supervisor so it
+// can launch a working replacement model/session instead of feeding an infinite 404 popup loop.
+func (s *Service) handoffBrokenModelAnswer(ctx context.Context, ix proto.Interaction, summary string) (handedOff bool, broken bool) {
+	t, sess, canHandoff, isBroken := s.canHandoffBrokenModel(ctx, ix)
+	if !isBroken {
+		return false, false
+	}
+	if !canHandoff {
+		return false, true
+	}
+	sum := sha256.Sum256([]byte(summary))
+	key := "model_route_answer|" + ix.ID + "|" + hex.EncodeToString(sum[:6])
+	detail := fmt.Sprintf("用户在模型不可用卡片回复了替换指示（未发给失效会话 %s/%s，原错误：%s）：%s。请由你切换可用模型或新建替换会话继续处理。", ix.MachineID, short(ix.SessionID), clip(oneLine(sess.TurnError), 160), clip(oneLine(summary), 300)) // i18n-ignore: supervisor prompt
+	sig := superviseSignal{
+		Todo:    t.ID,
+		Kind:    sigIdle,
+		Key:     key,
+		Handoff: true,
+		Machine: ix.MachineID,
+		Session: ix.SessionID,
+		Detail:  detail,
+		At:      time.Now(),
+	}
+	if !s.signalReplacing(nil, sig) {
+		return false, true
+	}
+	return true, true
+}
+
+func joinWorkAnswerSummary(items []agentAnswerItem) string {
+	parts := make([]string, 0, len(items))
+	for _, it := range items {
+		if a := strings.TrimSpace(it.answer); a != "" {
+			parts = append(parts, a)
+		}
+	}
+	return strings.Join(parts, "; ")
+}
+
 // workResolutionSends reports whether this answer reaches sendToSession. Dismiss, defer and an external wait finish
 // in the manager; continue, retry and custom answers need a running agent. resolveAnswer uses this before claiming a
 // card, so a stopped agent refuses only the answers that would send it a message.
@@ -229,21 +376,8 @@ func workResolutionSends(ix proto.Interaction, r proto.Resolution) bool {
 	if r.Cancel || r.Dismiss {
 		return false
 	}
-	items := 0
-	only := map[string]bool{}
-	for _, q := range ix.Questions {
-		a := strings.TrimSpace(r.Answers[q.Question])
-		if a == "" {
-			continue
-		}
-		items++
-		if deferredWorkOption(q, a) {
-			only[answerSkip] = true
-		} else {
-			only[canonicalAnswer(a)] = true
-		}
-	}
-	if items == 0 {
+	items, only := parseWorkResolution(ix, r)
+	if len(items) == 0 {
 		return false
 	}
 	if len(only) == 1 {
@@ -279,10 +413,16 @@ func errGone(id string) error {
 // workAnswer is manager.action for one of the cards (false: id is none of them). What the agent is to hear goes to it;
 // the answers the manager acts on itself ("Not now", "Wait a bit"…) do not. The work is read back first: an answer the hub kept
 // while the manager was away comes right after it is back. When the agent cannot be sent the answer (its machine just
-// went away) the card goes up again, under a new id; when its computer no longer has the session, the card goes
+// went away) the original card stays available; when its computer no longer has the session, the work card goes
 // (sessionNotFound). A repeated callback while an answer is being sent is answered OK
 // and delivered once: the send can take until its timeout, and the entry still names the card until it comes back.
 func (s *Service) workAnswer(ctx context.Context, id string, r proto.Resolution) (bool, error) {
+	return s.workAnswerCommit(ctx, id, r, nil)
+}
+
+// workAnswerCommit keeps an app answer in its authenticated request until delivery
+// and its durable outcome are confirmed. Legacy Action callers carry no owner proof.
+func (s *Service) workAnswerCommit(ctx context.Context, id string, r proto.Resolution, commit func() error) (bool, error) {
 	if !strings.HasPrefix(id, workCardPrefix) {
 		return false, nil
 	}
@@ -299,7 +439,8 @@ func (s *Service) workAnswer(ctx context.Context, id string, r proto.Resolution)
 		return true, nil
 	}
 	ix, ok := s.work.cards[id]
-	delete(s.work.cards, id)
+	// Keep the card in snapshots while delivery is in flight. With synchronous
+	// owner delivery, withdrawing it would cancel its still-pending answer waiter.
 	if !ok { // read back but not up again yet (its machine was away): its turn's work still has it
 		for _, e := range s.work.entries {
 			if e.InteractionID == id {
@@ -346,31 +487,13 @@ func (s *Service) workAnswer(ctx context.Context, id string, r proto.Resolution)
 		s.workEvent(ix.MachineID, ix.SessionID, "answered", map[string]any{"after": after, "dismissed": true})
 		return true, nil
 	}
-	type item struct{ question, answer string }
-	var items []item
-	only := map[string]bool{}
-	for _, q := range ix.Questions {
-		a := strings.TrimSpace(r.Answers[q.Question])
-		if a == "" {
-			continue
-		}
-		items = append(items, item{q.Question, a})
-		if deferredWorkOption(q, a) {
-			only[answerSkip] = true
-		} else {
-			only[canonicalAnswer(a)] = true
-		}
-	}
+	items, only := parseWorkResolution(ix, r)
 	s.workEvent(ix.MachineID, ix.SessionID, "answered", map[string]any{"after": after, "answers": len(items)})
 	render := func() string {
-		var out []agentAnswerItem
-		for _, it := range items {
-			out = append(out, agentAnswerItem{it.question, it.answer})
-		}
 		if r.AnsweredBy == proto.AnsweredByAssistant {
-			return renderDelegatedAnswer(out, r.Reason, answerLanguage(s.hello(ctx).Locale))
+			return renderDelegatedAnswer(items, r.Reason, answerLanguage(s.hello(ctx).Locale))
 		}
-		return renderAnswer(out, answerLanguage(s.hello(ctx).Locale))
+		return renderAnswer(items, answerLanguage(s.hello(ctx).Locale))
 	}
 	if !only[answerGo] {
 		s.work.mu.Lock()
@@ -379,6 +502,8 @@ func (s *Service) workAnswer(ctx context.Context, id string, r proto.Resolution)
 	}
 	var text string
 	var sent func(e *db.SessionWork)
+	_, modelCode, modelBroken := s.brokenModelSession(ix.MachineID, ix.SessionID)
+	allowBrokenContinue := modelCode == proto.TurnErrorModelRoute && workResolutionIsContinue(ix, r)
 	switch {
 	case len(items) == 0:
 		done(nil)
@@ -398,19 +523,36 @@ func (s *Service) workAnswer(ctx context.Context, id string, r proto.Resolution)
 			e.Work.Line = clip(oneLine(workT(l, "waiting_on", i18n.Args{"wait": e.Work.Wait})), 60)
 		})
 		return true, nil
-	case len(only) == 1 && (only[answerRetry] || only[answerHandled] || only[answerAuthed]):
+	case isWorkContinueOnly(items, only) && (!modelBroken || allowBrokenContinue):
 		text, sent = continueText, func(e *db.SessionWork) { e.Retries = 0 }
-	case only[answerGo]:
-		if e, ok := s.workEntry(key); ok {
-			s.work.mu.Lock()
-			s.work.approved[key] = approval{wait: e.Work.Wait, then: e.Work.Then}
-			s.work.mu.Unlock()
+	default:
+		if modelBroken {
+			if handedOff, _ := s.handoffBrokenModelAnswer(ctx, ix, joinWorkAnswerSummary(items)); !handedOff {
+				s.work.mu.Lock()
+				if e := s.work.entries[key]; e != nil && e.InteractionID == id {
+					s.work.cards[id] = ix
+				}
+				s.work.mu.Unlock()
+				return true, errModelRouteUnavailable
+			}
+			line := workT(s.lang(ctx), "you_skipped")
+			if err := s.deferWorkCard(ctx, ix, line); err != nil {
+				return true, err
+			}
+			s.logf("work %s/%s: routed custom answer on broken-model session to supervisor", ix.MachineID, short(ix.SessionID))
+			return true, nil
+		}
+		if only[answerGo] {
+			if e, ok := s.workEntry(key); ok {
+				s.work.mu.Lock()
+				s.work.approved[key] = approval{wait: e.Work.Wait, then: e.Work.Then}
+				s.work.mu.Unlock()
+			}
 		}
 		text = render()
-	default:
-		text = render()
 	}
-	if err := s.sendToSession(ctx, ix.MachineID, ix.SessionID, text); err != nil {
+	if err := s.sendWorkAnswer(ctx, ix, r, text); err != nil {
+		s.workAnswerFailed(ix, err)
 		if sessionNotFound(err) {
 			// Its computer has no such session any more (deleted there, or listed under another id since): put up again,
 			// the card could never be answered. It goes, and the answer with it (#6709).
@@ -420,7 +562,7 @@ func (s *Service) workAnswer(ctx context.Context, id string, r proto.Resolution)
 			delete(s.work.approved, key)
 			s.work.mu.Unlock()
 			done(nil)
-			return true, nil
+			return true, err
 		}
 		s.logf("work %s/%s: the answer did not go, the card is up again: %v", ix.MachineID, short(ix.SessionID), err)
 		s.workEvent(ix.MachineID, ix.SessionID, "answer_failed", map[string]any{"error": clip(err.Error(), 200)})
@@ -428,20 +570,47 @@ func (s *Service) workAnswer(ctx context.Context, id string, r proto.Resolution)
 		delete(s.work.approved, key) // the card is asked again: the yes goes with the answer that did not
 		s.work.mu.Unlock()
 		if e, ok := s.workEntry(key); ok && e.InteractionID == id {
-			ix.ID, ix.CreatedAt = workCardPrefix+randomHex(6), time.Now().UTC()
 			s.work.mu.Lock()
-			delete(s.work.cards, id) // a tick may have put the old card back while the send was failing
 			s.work.cards[ix.ID] = ix
 			s.work.mu.Unlock()
-			e.InteractionID, e.Work.InteractionID = ix.ID, ix.ID
-			s.putWork(ctx, e)
-		} else {
-			s.publishSoon()
 		}
-		return true, nil
+		s.publishSoon()
+		return true, err
+	}
+	if commit != nil {
+		if err := commit(); err != nil {
+			s.work.mu.Lock()
+			if e := s.work.entries[key]; e != nil && e.InteractionID == id {
+				s.work.cards[id] = ix
+			}
+			s.work.mu.Unlock()
+			return true, err
+		}
 	}
 	done(sent)
 	return true, nil
+}
+
+// sendWorkAnswer gives every attempt of this answer the same message identity.
+// Only the authenticated owner's card input can enter the owner's delivery path;
+// delegated answers retain the ordinary manager provenance.
+func (s *Service) sendWorkAnswer(ctx context.Context, ix proto.Interaction, r proto.Resolution, text string) error {
+	s.work.mu.Lock()
+	s.work.init()
+	s.work.sent[[2]string{ix.MachineID, ix.SessionID}] = time.Now()
+	s.work.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.workSendWait(ix.MachineID, ix.SessionID))
+	defer cancel()
+	params := map[string]any{"session_id": ix.SessionID, "text": text, "client_msg_id": fmt.Sprintf("work-answer:%s:%x", ix.ID, sha256.Sum256([]byte(text)))}
+	if r.AnsweredBy == proto.AnsweredByAssistant {
+		ctx = devicewire.WithoutOwnerAnswer(ctx)
+	}
+	if devicewire.IsOwnerAnswer(ctx) {
+		// Go directly to Devices: manager-generated context must not be promoted
+		// into the owner's own input alongside the answer they actually gave.
+		return s.nodeCall(ctx, ix.MachineID, DeviceSessionSend, params, nil)
+	}
+	return s.call(ctx, ix.MachineID, DeviceSessionSend, params, nil)
 }
 
 type agentAnswerItem struct{ question, answer string }
@@ -466,13 +635,20 @@ func autoContinueSource() *proto.MessageSource {
 	return &proto.MessageSource{Kind: proto.SourceAutoContinue}
 }
 
+func (s *Service) workSendWait(machine, sid string) time.Duration {
+	if row, ok := s.nodeSession(machine, sid); ok && row.CanRefreshTerminalLauncher() {
+		return proto.LauncherRefreshSendWait
+	}
+	return 30 * time.Second
+}
+
 // sendWorkText resolves a model only for a quota continuation; ordinary manager messages retain their send path.
 func (s *Service) sendWorkText(ctx context.Context, machine, sid, text string, quotaContinuation bool) error {
 	s.work.mu.Lock()
 	s.work.init()
 	s.work.sent[[2]string{machine, sid}] = time.Now()
 	s.work.mu.Unlock()
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, s.workSendWait(machine, sid))
 	defer cancel()
 	params := map[string]any{"session_id": sid, "text": text}
 	if quotaContinuation {
@@ -491,7 +667,7 @@ func (s *Service) sendModelRetry(ctx context.Context, e db.SessionWork, text str
 	s.work.init()
 	s.work.sent[[2]string{e.MachineID, e.SessionID}] = time.Now()
 	s.work.mu.Unlock()
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, s.workSendWait(e.MachineID, e.SessionID))
 	defer cancel()
 	// PostgreSQL timestamps retain microseconds. Use that same precision before
 	// and after loading a due row so a crash cannot change its once-only send ID.

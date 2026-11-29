@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -276,7 +277,7 @@ func (m *containerWorkspaceMemStore) TaskWorkspace(_ context.Context, todo, op s
 	return cloneWorkspaceRecord(r), nil
 }
 
-func (m *containerWorkspaceMemStore) BeginTaskWorkspace(ctx context.Context, todo, op, manager string) (*taskworkspace.Record, error) {
+func (m *containerWorkspaceMemStore) BeginTaskWorkspace(ctx context.Context, todo, op, manager string, replacing ...*taskworkspace.Record) (*taskworkspace.Record, error) {
 	if !workspacenaming.ValidOperationID(op) {
 		return nil, taskworkspace.Failure("invalid_input", "manager", op, "", "")
 	}
@@ -312,10 +313,15 @@ func (m *containerWorkspaceMemStore) BeginTaskWorkspace(ctx context.Context, tod
 	}
 	if head := m.heads[todo]; head != "" {
 		if cur := m.workspaces[head]; cur != nil && cur.State != "cancelled" && cur.State != "removed" {
-			if cur.InputDigest == taskworkspace.InputKey(plan) {
+			switch {
+			case len(replacing) > 0 && replacing[0].OperationID == head && replacing[0].Revision == cur.Revision &&
+				len(cur.Uses) == 0 && cur.Plan.RootPath != plan.RootPath:
+				cur.State, cur.Revision = "cancelled", cur.Revision+1
+			case cur.InputDigest == taskworkspace.InputKey(plan):
 				return cloneWorkspaceRecord(cur), nil
+			default:
+				return nil, taskworkspace.Failure("operation_conflict", "manager", op, "", "")
 			}
-			return nil, taskworkspace.Failure("operation_conflict", "manager", op, "", "")
 		}
 	}
 	r := &taskworkspace.Record{
@@ -328,6 +334,17 @@ func (m *containerWorkspaceMemStore) BeginTaskWorkspace(ctx context.Context, tod
 		Repositories:  []taskworkspace.Instance{},
 		Revision:      1,
 		Uses:          []string{},
+	}
+	// As repositorystore: a cancelled head hands its Node receipt to the new operation.
+	if cur := m.workspaces[m.heads[todo]]; cur != nil && cur.State == "cancelled" && len(replacing) == 0 {
+		if cur.Plan.Source.MachineID != plan.Source.MachineID || cur.Cleanup != nil {
+			return nil, taskworkspace.Failure("resource_conflict", "manager", op, "", "")
+		}
+		if len(cur.Uses) > 0 {
+			return nil, taskworkspace.Failure("worktree_in_use", "manager", op, "", "")
+		}
+		r.WorkspaceID = cur.WorkspaceID
+		r.PreviousOperationID = cmp.Or(cur.NodeOperationID, cur.OperationID)
 	}
 	m.workspaces[op] = r
 	m.heads[todo] = op

@@ -6,9 +6,11 @@ import (
 	"errors"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/streams"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // What the hub opens on a node through the manager — a stream (a forwarded port's: port.dial, a plugin program's:
@@ -22,6 +24,12 @@ import (
 type hubOpened struct {
 	streams map[string]bool // stream id -> offered directional EOF
 	terms   map[string]bool // watched terminals by session id
+}
+
+type portDialRelay func(context.Context, string, any) error
+
+func (relay portDialRelay) Call(ctx context.Context, method string, params, _ any) error {
+	return relay(ctx, method, params)
 }
 
 // callPortDial records the stream before the request goes out. The node can send a close before its reply, and a
@@ -43,7 +51,12 @@ func (m *Machine) callPortDial(ctx context.Context, peer *rpc.Peer, dial devicew
 	m.opened.streams[dial.ID] = halfClose
 	m.mu.Unlock()
 
-	err := peer.Call(ctx, devicewire.MethodPortDial, dial, out)
+	// The manager relays the node's result to the original caller, including
+	// fields only newer peers know about.
+	relay := portDialRelay(func(ctx context.Context, method string, params any) error {
+		return peer.Call(ctx, method, params, out)
+	})
+	_, err := buswire.Call(ctx, relay, devicewire.PortDialMethod, dial)
 	if err == nil {
 		return nil
 	}
@@ -65,7 +78,7 @@ func (m *Machine) noteOpened(method string, params json.RawMessage, err error) {
 		SessionID string `json:"session_id"`
 	}
 	switch method {
-	case "plugin.node.dial", "preview.open", "terminal.watch", "terminal.unwatch":
+	case "plugin.node.dial", "preview.open", "terminal.watch", devicewire.MethodTerminalUnwatch:
 	default:
 		return
 	}
@@ -86,7 +99,7 @@ func (m *Machine) noteOpened(method string, params json.RawMessage, err error) {
 			o.terms = map[string]bool{}
 		}
 		o.terms[p.SessionID] = true
-	case method == "terminal.unwatch":
+	case method == devicewire.MethodTerminalUnwatch:
 		delete(o.terms, p.SessionID)
 	}
 }
@@ -137,7 +150,7 @@ func (d *Devices) endHubOpened() {
 			go func() {
 				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer cancel()
-				_ = p.Call(ctx, "terminal.unwatch", map[string]any{"session_id": id}, nil)
+				_, _ = buswire.Call(ctx, p, devicewire.TerminalUnwatchMethod, devicewire.TerminalUnwatchParams{SessionID: wireids.SessionID(id)})
 			}()
 		}
 	}

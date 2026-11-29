@@ -92,6 +92,7 @@ const (
 	cardScheduleFailed     = "schedule_failed"      // schedule.go: a scheduled run failed
 	cardScheduleSkipped    = "schedule_skipped"     // schedule.go tellWaitingSkip
 	cardScheduleStreak     = "schedule_streak"      // schedule_streak.go
+	cardScheduleRecovered  = "schedule_recovered"   // schedule_failure_notices.go
 	cardScheduleLimitRetry = "schedule_limit_retry" // schedule_limit_retry.go
 	cardMemoryMerge        = "memory_merge"         // memory_merge.go
 	cardCaptureSorted      = "capture_sorted"       // capture_sort.go
@@ -172,6 +173,7 @@ var cardCategories = map[string]int{
 	cardScheduleFailed:     cardCatNone, // a scheduled run failed: the main conversation's to fix
 	cardScheduleSkipped:    cardCatNone, // a scheduled run skipped: the main conversation's
 	cardScheduleStreak:     cardCatNone, // scheduled runs failing in a row: the main conversation's
+	cardScheduleRecovered:  cardCatNone, // a scheduled task completed after an alerted failure sequence
 	cardScheduleLimitRetry: cardCatNone, // a run waiting out a usage limit: the main conversation's
 	cardMemoryMerge:        cardCatNone, // the memory merged: housekeeping
 	cardCaptureSorted:      cardCatNone, // a capture filed: housekeeping, the briefing says it
@@ -235,7 +237,12 @@ func ownCardSource(ix proto.Interaction) string {
 	case secretOrForm(ix):
 		return cardSecretForm
 	case ix.ToolName == "ask_user":
+		if src := questionOwnerSource(ix); src != "" {
+			return src
+		}
 		return cardAskUser
+	case hubCardSource(ix) != "":
+		return hubCardSource(ix)
 	case ix.Kind == proto.IxPermission:
 		return cardToolPermission
 	}
@@ -288,6 +295,9 @@ func (s *Service) inputCardSourceWithWhy(ix proto.Interaction, escalated bool, w
 		return v.(string)
 	}
 	if ix.ToolName == "ask_user" { // ask_user with wait false (ask_later.go) does not go through ask
+		if src := questionOwnerSource(ix); src != "" {
+			return src
+		}
 		return cardAskUser
 	}
 	if src := hubCardSource(ix); src != "" { // before the form check: persona_settings may carry fields
@@ -669,7 +679,7 @@ func (s *Service) reportCardLedger(ctx context.Context, now time.Time) {
 		if main == "" {
 			return // nobody to tell yet: tried again on the next tick
 		}
-		if _, ok := s.keepRelayLater(main, relayMsg{From: cardLedgerFrom, FromTitle: cardLedgerTitle, Tool: cardLedgerFrom, Text: text, At: now.UTC()}); !ok {
+		if _, ok := s.keepRelayLater(main, relayMsg{From: cardLedgerFrom, FromTitle: cardLedgerTitle, Tool: cardLedgerFrom, Text: text, At: now.UTC(), Internal: true}); !ok {
 			return // the relay state could not be saved: tried again on the next tick
 		}
 		s.publish(ctx) // shown waiting above the main conversation's composer

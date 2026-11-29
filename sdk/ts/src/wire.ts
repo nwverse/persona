@@ -127,6 +127,28 @@ export interface ToolNPM {
 }
 
 /**
+ * A sign-in flow the extension supports: steps (fields, device_code, qr) or loopback_oauth (client-owned localhost
+ * HTTP callback).
+ */
+export type AuthMode = "steps" | "loopback_oauth";
+export const AUTH_MODES: readonly AuthMode[] = ["steps", "loopback_oauth"];
+
+/** A AuthMode this app does not know, kept as it came. */
+export interface UnknownAuthMode {
+  unknown: string;
+}
+
+/** A raw AuthMode: one this app knows, or UnknownAuthMode with the raw value. */
+export function parseAuthMode(raw: string): AuthMode | UnknownAuthMode {
+  const known = AUTH_MODES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownAuthMode = { unknown: raw };
+  return unknown;
+}
+
+/**
  * The extension signs in: its program answers auth.status, auth.step and auth.logout (docs "Sign-in (auth)").
  */
 export interface AuthSpec {
@@ -137,6 +159,8 @@ export interface AuthSpec {
    * do leave it out of its pages.
    */
   page?: string;
+  /** Sign-in flows the extension supports; absent means ["steps"]. */
+  flows?: AuthMode[];
 }
 
 /**
@@ -282,6 +306,7 @@ export interface SecretSpec {
  * A closed vocabulary: a permission the hub does not know fails the install.
  */
 export interface Permissions {
+  browser?: BrowserPermission;
   network?: string[];
   /** The old way: the hub's full token. With hub scopes, the scopes win. */
   hub_api?: boolean;
@@ -304,6 +329,11 @@ export interface Permissions {
    */
   agent_runtimes?: boolean;
   /**
+   * The routine sends its local date and language to this extension and may include its facts and report sections in
+   * the briefing.
+   */
+  routine_facts?: boolean;
+  /**
    * It receives the error and crash reports of the hub and the user's devices, scrubbed (no message text, tokens,
    * user names, machine names or IP addresses). Needed by contributes.error_reports.
    */
@@ -315,6 +345,15 @@ export interface Permissions {
    * contributes.auth_relay.
    */
   auth_relay?: boolean;
+}
+
+/**
+ * Sites the extension may open with browser.run. Exact HTTPS origins only: no user information, path, query, fragment
+ * or host wildcard. Hubs normalize the scheme and host to lowercase, drop a trailing slash and the default port 443.
+ * This does not grant network access to the extension's own program.
+ */
+export interface BrowserPermission {
+  sites: string[];
 }
 
 /**
@@ -359,12 +398,15 @@ export interface Contributes {
   triage_templates?: TriageTemplateItem[];
   agent_filters?: AgentFilterItem[];
   tunnels?: TunnelItem[];
+  routine_facts?: RoutineFactsItem[];
   error_reports?: ErrorReportsItem[];
   auth_relay?: AuthRelayItem[];
   secret_providers?: SecretProviderItem[];
   repository_providers?: RepositoryProviderItem[];
+  text_lookup?: TextLookupItem[];
   memory_sources?: MemorySourceItem[];
   disk_offload?: DiskOffloadItem[];
+  cloud_hosts?: CloudHostItem[];
   messaging?: MessagingItem[];
   /** Extra keys are opaque JSON; declared properties keep their own types. */
   [key: string]: unknown;
@@ -608,6 +650,28 @@ export interface RepositoryProviderItem {
 }
 
 /**
+ * Identifies one text_lookup dictionary within its extension.
+ */
+export type TextLookupContributionID = string & { readonly __brand: "TextLookupContributionID" };
+/** A TextLookupContributionID from its raw string. */
+export function textLookupContributionID(raw: string): TextLookupContributionID {
+  return raw as TextLookupContributionID;
+}
+
+/**
+ * A dictionary the apps ask for the meaning of a word the user taps (text_lookup.state, text_lookup.lookup,
+ * text_lookup.save, text_lookup.remove). Needs the program to speak the protocol. Only English (languages ["en"]) for
+ * now.
+ */
+export interface TextLookupItem {
+  id: TextLookupContributionID;
+  /** What the dictionary is called, in a few words. */
+  name?: string;
+  /** The languages it looks up. Only "en" is accepted for now; omitted means ["en"]. */
+  languages?: string[];
+}
+
+/**
  * A provider that moves items from a computer to storage elsewhere, lists what it already holds and brings items back
  * (docs/server/machine-usage-map.md "Extension point disk_offload"): the disk usage map draws its inventory beside
  * the computer's disk and offers Offload; the manager asks the program (offload.inventory, offload.run, offload.job,
@@ -623,6 +687,66 @@ export interface DiskOffloadItem {
   kinds?: DiskOffloadKind[];
   /** Items it holds can be brought back (Restore on the map's cloud side). */
   restore?: boolean;
+}
+
+/**
+ * A provider of cloud instances and hosted servers (docs/design/machine-cloud-ops.md): it lists the instances of the
+ * accounts the user set it up with, says how each is, and starts, stops and restarts them, reads their addresses
+ * back, snapshots them and opens their console, for the computers' page and the assistant. The manager asks the
+ * program (cloud.instances, cloud.instance, cloud.action, cloud.snapshots; cloud.schema.json), a write only after its
+ * safety gate passed. The vendor's credentials are the extension's own secrets. Needs the program to speak the
+ * protocol.
+ */
+export interface CloudHostItem {
+  id: CloudProviderID;
+  /** What the computers' page calls the provider (Example Cloud). Not only spaces, no control characters. */
+  name: string;
+  /**
+   * A short lowercase id of whose machines these are (aws, gcp, oci, a panel's own name): the badge beside a bound
+   * computer. Several contributions may share one.
+   */
+  vendor: string;
+  /**
+   * Actions of its own beside the standard ones (renew, a keep-alive probe), each id once. An instance offers one by
+   * naming its id in custom_actions.
+   */
+  custom_actions?: CloudCustomAction[];
+}
+
+/**
+ * A provider's own action on an instance. safety is the gate the hub holds it to; confirm is what the confirmation
+ * asks, in a sentence (needed unless safety is read).
+ */
+export interface CloudCustomAction {
+  id: CloudCustomActionID;
+  /** The button's words (Renew). Not only spaces, no control characters. */
+  title: string;
+  safety: CloudSafety;
+  /** The confirmation's sentence. Not only spaces, no control characters. */
+  confirm?: string;
+}
+
+/**
+ * The gate an action on a cloud instance passes before a program hears of it: read (none: it changes nothing),
+ * confirm (a person agreed to exactly this action), destructive (a person agreed and acknowledged the instance by its
+ * id: it may lose what is unsaved).
+ */
+export type CloudSafety = "read" | "confirm" | "destructive";
+export const CLOUD_SAFETIES: readonly CloudSafety[] = ["read", "confirm", "destructive"];
+
+/** A CloudSafety this app does not know, kept as it came. */
+export interface UnknownCloudSafety {
+  unknown: string;
+}
+
+/** A raw CloudSafety: one this app knows, or UnknownCloudSafety with the raw value. */
+export function parseCloudSafety(raw: string): CloudSafety | UnknownCloudSafety {
+  const known = CLOUD_SAFETIES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownCloudSafety = { unknown: raw };
+  return unknown;
 }
 
 /**
@@ -664,6 +788,24 @@ export interface RepositoryLinkLabel {
  */
 export type RepositoryLinkKind = "issue" | "pull_request" | (string & {});
 export const REPOSITORY_LINK_KINDS = ["issue", "pull_request"] as const;
+
+/**
+ * Identifies one routine facts source within its extension.
+ */
+export type RoutineContributionID = string & { readonly __brand: "RoutineContributionID" };
+/** A RoutineContributionID from its raw string. */
+export function routineContributionID(raw: string): RoutineContributionID {
+  return raw as RoutineContributionID;
+}
+
+/**
+ * A source of facts and report sections for a scheduled briefing. Requires an RPC runtime and
+ * permissions.routine_facts.
+ */
+export interface RoutineFactsItem {
+  id: RoutineContributionID;
+  title: string;
+}
 
 /**
  * It is given the error and crash reports of the hub and the user's devices (error_reports.deliver): needs the
@@ -792,6 +934,9 @@ export interface UsageItem {
   id: string;
   name: string;
   hosts?: string[];
+  direct?: boolean;
+  remote_address?: string;
+  remote_key?: string;
 }
 
 export interface ProviderItem {
@@ -993,8 +1138,8 @@ export interface RPCError {
   data?: unknown;
 }
 
-export type ErrorCode = "not_initialized" | "unknown_method" | "wrong_protocol" | "no_capability" | "no_contribution" | "permission_denied" | "timeout" | "unsupported" | (string & {});
-export const ERROR_CODES = ["not_initialized", "unknown_method", "wrong_protocol", "no_capability", "no_contribution", "permission_denied", "timeout", "unsupported"] as const;
+export type ErrorCode = "not_initialized" | "unknown_method" | "wrong_protocol" | "no_capability" | "no_contribution" | "permission_denied" | "browser_site_denied" | "browser_site_guard_unavailable" | "timeout" | "unsupported" | (string & {});
+export const ERROR_CODES = ["not_initialized", "unknown_method", "wrong_protocol", "no_capability", "no_contribution", "permission_denied", "browser_site_denied", "browser_site_guard_unavailable", "timeout", "unsupported"] as const;
 
 /**
  * Methods of the base; every other method is <namespace>.<method>, the namespace an extension point's.
@@ -1017,11 +1162,44 @@ export interface AuthStatus {
 }
 
 /**
- * auth.step: step "" starts over; values are the fields of the step before.
+ * What an auth.step prompt shows: device_code, qr, or loopback_oauth. Absent (or empty in Go) means fields to fill.
+ */
+export type AuthPromptKind = "device_code" | "qr" | "loopback_oauth";
+export const AUTH_PROMPT_KINDS: readonly AuthPromptKind[] = ["device_code", "qr", "loopback_oauth"];
+
+/** A AuthPromptKind this app does not know, kept as it came. */
+export interface UnknownAuthPromptKind {
+  unknown: string;
+}
+
+/** A raw AuthPromptKind: one this app knows, or UnknownAuthPromptKind with the raw value. */
+export function parseAuthPromptKind(raw: string): AuthPromptKind | UnknownAuthPromptKind {
+  const known = AUTH_PROMPT_KINDS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownAuthPromptKind = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * Opaque CSRF state returned on a loopback_oauth prompt and echoed back on the loopback callback. Free text, not a
+ * closed set.
+ */
+export type AuthPromptState = string;
+
+/**
+ * auth.step: step "" starts over; values are the fields of the step before; callback_url is an optional loopback HTTP
+ * callback URL offered by a client that supports loopback_oauth.
  */
 export interface AuthStepParams {
   step: string;
   values?: Record<string, string>;
+  /**
+   * Optional loopback HTTP callback URL (http://127.0.0.1:<port>/..., http://localhost:<port>/..., or
+   * http://[::1]:<port>/...) for loopback_oauth.
+   */
+  callback_url?: string;
 }
 
 export interface AuthField {
@@ -1032,16 +1210,21 @@ export interface AuthField {
 }
 
 /**
- * auth.step's answer, the connectors' Prompt: fields to fill, a device code (url to open, user_code to enter) or a QR
- * code (url, scanned with another app), or done. For device_code and qr the app asks the same step again (no values)
- * every interval seconds.
+ * auth.step's answer, the connectors' Prompt: fields to fill, a device code (url to open, user_code to enter), a QR
+ * code (url, scanned with another app), loopback_oauth (url to open in the browser and opaque state checked on
+ * callback), or done. For device_code and qr the app asks the same step again (no values) every interval seconds.
  */
 export interface AuthPrompt {
   step?: string;
   fields?: AuthField[];
-  /** Empty: fields to fill; device_code; qr. */
-  kind?: string;
+  /** Absent or empty: fields to fill; device_code; qr; loopback_oauth. */
+  kind?: AuthPromptKind;
   url?: string;
+  /**
+   * Opaque state for loopback_oauth, echoed on the loopback callback and verified before submitting the authorization
+   * code.
+   */
+  state?: AuthPromptState;
   user_code?: string;
   interval?: number;
   hint?: string;
@@ -1544,6 +1727,80 @@ export interface AuthRelayResult {
 }
 
 /**
+ * text_lookup.state's parameters: which contribution to ask for the words the user saved and whether saved words are
+ * underlined.
+ */
+export interface TextLookupStateParams {
+  contribution: string;
+}
+
+/**
+ * What text_lookup.state answers. words is capped by the manager at 5000.
+ */
+export interface TextLookupStateResult {
+  underline_saved: boolean;
+  words?: string[];
+}
+
+/**
+ * text_lookup.lookup's parameters: the word the user tapped, an optional sentence around it, the word's language and
+ * the language of the app.
+ */
+export interface TextLookupLookupParams {
+  contribution: string;
+  word: string;
+  context?: string;
+  lang: string;
+  ui_lang: string;
+}
+
+/**
+ * One meaning of a looked-up word.
+ */
+export interface TextLookupSense {
+  pos?: string;
+  text: string;
+}
+
+/**
+ * What text_lookup.lookup answers: found is false when the dictionary has no entry.
+ */
+export interface TextLookupLookupResult {
+  found: boolean;
+  word: string;
+  lemma?: string;
+  phonetic?: string;
+  senses?: TextLookupSense[];
+  saved: boolean;
+}
+
+/**
+ * text_lookup.save's parameters: the word to remember, an optional sentence around it and where the user saved it
+ * from.
+ */
+export interface TextLookupSaveParams {
+  contribution: string;
+  word: string;
+  context?: string;
+  source?: string;
+}
+
+/**
+ * text_lookup.remove's parameters: the saved word to forget.
+ */
+export interface TextLookupRemoveParams {
+  contribution: string;
+  word: string;
+}
+
+/**
+ * What text_lookup.save and text_lookup.remove answer: whether the word is saved afterwards.
+ */
+export interface TextLookupSavedResult {
+  saved: boolean;
+}
+
+/**
  * What a secret value is resolved for: kind extension (an extension's secret, id its id), launcher (a launcher's or
  * model provider's key, id its name, machine the computer it goes to) or agent_run (handed to one Agent run after the
  * user approved it on the phone, id the variable's name, machine and session the Agent's).
@@ -1578,6 +1835,11 @@ export interface SecretsResolveParams {
   contribution: string;
   reference: string;
   purpose: SecretPurpose;
+  /**
+   * The manager still holds an earlier value of the reference and uses it if this fails: the provider must not ask
+   * the user (no authorization prompt), and answers not_signed_in at once when it cannot answer without them.
+   */
+  quiet?: boolean;
 }
 
 /**
@@ -1589,11 +1851,13 @@ export interface SecretsResolveResult {
 }
 
 /**
- * A public field name/type; never a value or source path.
+ * A public field name/type or edit action (delete, keep_value); never a value or source path.
  */
 export interface SecretStoreField {
   name: string;
-  type: string;
+  type?: string;
+  delete?: boolean;
+  keep_value?: boolean;
 }
 
 /**
@@ -2090,6 +2354,13 @@ export interface CodeComponent {
    * (…/blob/<sha>/a.go#L{start}-L{end}).
    */
   line_url?: string;
+  /**
+   * Go to definition (UI version 13): a name in the code chosen to follow it (⌘/Ctrl-click or ⌘/Ctrl+B on it; Alt+F7
+   * for its usages) calls ui.action with action and values {path, line, column (1-based, in characters), word,
+   * intent: definition or references}; ⌘[ (Ctrl+Alt+← elsewhere) calls it with {path, intent: back}. An older app
+   * leaves it out.
+   */
+  navigate?: Action;
 }
 
 /**
@@ -3162,8 +3433,8 @@ export interface CardPart {
 /**
  * What a source supports (docs "3. Capabilities"). The apps show only what is supported; an unknown one is ignored.
  */
-export type MessagingCapability = "accounts" | "pinned" | "mentions" | "attachments" | "attachment_replies" | "threads" | "topics" | "reactions" | "read_receipts" | "chat_pins" | "profiles" | "url_previews" | "documents" | "doc_comments" | "posts" | "edit_history" | "translation" | (string & {});
-export const MESSAGING_CAPABILITIES = ["accounts", "pinned", "mentions", "attachments", "attachment_replies", "threads", "topics", "reactions", "read_receipts", "chat_pins", "profiles", "url_previews", "documents", "doc_comments", "posts", "edit_history", "translation"] as const;
+export type MessagingCapability = "send" | "read" | "read_only" | "accounts" | "pinned" | "mentions" | "attachments" | "attachment_replies" | "threads" | "topics" | "reactions" | "read_receipts" | "chat_pins" | "profiles" | "url_previews" | "documents" | "doc_comments" | "posts" | "edit_history" | "translation" | (string & {});
+export const MESSAGING_CAPABILITIES = ["send", "read", "read_only", "accounts", "pinned", "mentions", "attachments", "attachment_replies", "threads", "topics", "reactions", "read_receipts", "chat_pins", "profiles", "url_previews", "documents", "doc_comments", "posts", "edit_history", "translation"] as const;
 
 /**
  * A message box mode besides plain (docs "7. Composer modes"): what is sent is handled by the extension (encoded,
@@ -4200,6 +4471,12 @@ export interface ConnectorCallParams {
    * confirms a write stays the hub's decision.
    */
   categories?: string[];
+  /**
+   * The hub-authenticated paired device ID (for example dev_...) that originated the current user turn; absent when
+   * the turn did not come from a paired user device (scheduled task, channel, extension, or older hub). Set
+   * exclusively by the hub from verified credentials.
+   */
+  origin_device_id?: ConnectorOriginDeviceID;
 }
 
 /**
@@ -4297,6 +4574,12 @@ export interface ConnectorDoParams {
    * confirms a write stays the hub's decision.
    */
   categories?: string[];
+  /**
+   * The hub-authenticated paired device ID (for example dev_...) that originated the current user turn; absent when
+   * the turn did not come from a paired user device (scheduled task, channel, extension, or older hub). Set
+   * exclusively by the hub from verified credentials.
+   */
+  origin_device_id?: ConnectorOriginDeviceID;
 }
 
 /**
@@ -4590,6 +4873,56 @@ export interface ConnectorInboxThing {
   /** An event's own state, kept and handed back by the hub as it is. */
   meta?: unknown;
   parent?: ConnectorThingParent;
+  owner_promise?: ConnectorOwnerPromise;
+}
+
+/**
+ * A follow-up the owner promised in a reply in a selected Lark group's topic, on a thing of kind owner_promise
+ * (docs/assistant/inbox.md "Owner promise reminders in selected Lark groups"). Only the built-in lark-cli source
+ * sends it: the hub ignores it from an extension, and reminds the owner privately when no to-do covers the promise.
+ */
+export interface ConnectorOwnerPromise {
+  /** The group chat the reply is in. */
+  chat_id: ConnectorLarkChatID;
+  /** The topic the reply is in. */
+  topic_id: ConnectorLarkTopicID;
+  /**
+   * The request the reply answers, when the connector could verify it: a to-do made from that request covers the
+   * promise.
+   */
+  request_id?: ConnectorLarkMessageID;
+  /**
+   * The reply is not an explicit promise: the Inbox triage model decides, from the request (needs request_id and the
+   * thing's context), whether it is one.
+   */
+  model?: boolean;
+}
+
+/**
+ * A Lark group chat's ID.
+ */
+export type ConnectorLarkChatID = string & { readonly __brand: "ConnectorLarkChatID" };
+/** A ConnectorLarkChatID from its raw string. */
+export function connectorLarkChatID(raw: string): ConnectorLarkChatID {
+  return raw as ConnectorLarkChatID;
+}
+
+/**
+ * A topic's ID within a Lark group chat.
+ */
+export type ConnectorLarkTopicID = string & { readonly __brand: "ConnectorLarkTopicID" };
+/** A ConnectorLarkTopicID from its raw string. */
+export function connectorLarkTopicID(raw: string): ConnectorLarkTopicID {
+  return raw as ConnectorLarkTopicID;
+}
+
+/**
+ * A Lark message's ID.
+ */
+export type ConnectorLarkMessageID = string & { readonly __brand: "ConnectorLarkMessageID" };
+/** A ConnectorLarkMessageID from its raw string. */
+export function connectorLarkMessageID(raw: string): ConnectorLarkMessageID {
+  return raw as ConnectorLarkMessageID;
 }
 
 export interface ConnectorTag {
@@ -4626,7 +4959,8 @@ export interface ConnectorThingGroup {
 }
 
 /**
- * What the thing grew out of: kind inbox (an item's id), todo (a todo's id) or session (<machine>/<session>).
+ * What the thing grew out of: kind inbox (an item's id), todo (a todo's id), session (a coding Agent's
+ * <machine>/<session>) or agent (a personal Agent's <source>:<sessionKey>).
  */
 export interface ConnectorThingParent {
   kind: string;
@@ -4643,8 +4977,36 @@ export interface ConnectorInboxReply {
   item_id?: string;
   last?: string;
   text?: string;
+  mentions?: ConnectorInboxMention[];
   client_id?: string;
   changes?: ConnectorStatusChange[];
+}
+
+/**
+ * Binds an exact @name in the reply's text to a verified external user id, for connectors that support real @
+ * mentions.
+ */
+export interface ConnectorInboxMention {
+  id: ConnectorMentionUserID;
+  name: string;
+}
+
+/**
+ * A person's user ID on the connector's own service, as verified for a real @ mention.
+ */
+export type ConnectorMentionUserID = string & { readonly __brand: "ConnectorMentionUserID" };
+/** A ConnectorMentionUserID from its raw string. */
+export function connectorMentionUserID(raw: string): ConnectorMentionUserID {
+  return raw as ConnectorMentionUserID;
+}
+
+/**
+ * Hub-authenticated paired device ID (for example dev_...) that originated the current user turn.
+ */
+export type ConnectorOriginDeviceID = string & { readonly __brand: "ConnectorOriginDeviceID" };
+/** A ConnectorOriginDeviceID from its raw string. */
+export function connectorOriginDeviceID(raw: string): ConnectorOriginDeviceID {
+  return raw as ConnectorOriginDeviceID;
 }
 
 export interface ConnectorStatusChange {
@@ -5504,6 +5866,57 @@ export interface ChannelEditParams {
   text: string;
 }
 
+/**
+ * The host selects the provider, source, account and chat for this import.
+ */
+export interface KBImportCheckpointParams {
+}
+
+/**
+ * The host importer’s committed state for the selected chat.
+ */
+export type KBImportState = "pending" | "running" | "done" | "paused" | "error" | "unreadable";
+export const KBIMPORT_STATES: readonly KBImportState[] = ["pending", "running", "done", "paused", "error", "unreadable"];
+
+/** A KBImportState this app does not know, kept as it came. */
+export interface UnknownKBImportState {
+  unknown: string;
+}
+
+/** A raw KBImportState: one this app knows, or UnknownKBImportState with the raw value. */
+export function parseKBImportState(raw: string): KBImportState | UnknownKBImportState {
+  const known = KBIMPORT_STATES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownKBImportState = { unknown: raw };
+  return unknown;
+}
+
+export interface KBImportCheckpointResult {
+  state: KBImportState;
+  approval: string;
+  read: number;
+  written: number;
+}
+
+export interface KBSentMarkersParams {
+  day: string;
+  approval: string;
+  after?: number;
+}
+
+export interface KBSentMarker {
+  n: number;
+  sent_by: string;
+  recalled_at?: string;
+}
+
+export interface KBSentMarkersResult {
+  markers: KBSentMarker[];
+  next_after?: number;
+}
+
 export type KBKind = "projects" | "chats" | "people" | "docs" | "meetings" | "events" | "recordings" | "topics" | (string & {});
 export const KBKINDS = ["projects", "chats", "people", "docs", "meetings", "events", "recordings", "topics"] as const;
 
@@ -5673,6 +6086,11 @@ export interface KBDetail {
   minutes?: unknown;
   /** An all-day recording's day recap, once written (docs/assistant/day-recap.md); kept as the hub sends them. */
   recap?: unknown;
+  /**
+   * A hub-transcribed meeting's speaker list and timeline (docs/assistant/meeting-minutes.md "Speakers (#17674)");
+   * absent when the meeting has no speaker timeline.
+   */
+  speakers?: KBDetailSpeakers;
   /** A topic's knowledge points (docs/assistant/knowledge.md "Topics"). */
   points?: KBTopicPoint[];
   /**
@@ -5689,6 +6107,75 @@ export interface KBDetail {
   project_mode?: string;
   freshness?: KBProjectFreshness;
   sources?: KBProjectSource[];
+}
+
+/**
+ * Speaker separation state of a hub-transcribed meeting.
+ */
+export type KBSpeakerState = "waiting" | "ready" | "failed" | "cleared";
+export const KBSPEAKER_STATES: readonly KBSpeakerState[] = ["waiting", "ready", "failed", "cleared"];
+
+/** A KBSpeakerState this app does not know, kept as it came. */
+export interface UnknownKBSpeakerState {
+  unknown: string;
+}
+
+/** A raw KBSpeakerState: one this app knows, or UnknownKBSpeakerState with the raw value. */
+export function parseKBSpeakerState(raw: string): KBSpeakerState | UnknownKBSpeakerState {
+  const known = KBSPEAKER_STATES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownKBSpeakerState = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * Hub-assigned speaker identifier within a meeting (s1, s2, ...).
+ */
+export type KBSpeakerID = string & { readonly __brand: "KBSpeakerID" };
+/** A KBSpeakerID from its raw string. */
+export function kBSpeakerID(raw: string): KBSpeakerID {
+  return raw as KBSpeakerID;
+}
+
+/**
+ * One speaking interval encoded as a 3-element JSON tuple [start, end, speaker_id]. Opaque JSON: Heterogeneous JSON
+ * tuple [start, end, speaker_id].
+ */
+export type KBSpeakerTurn = unknown;
+
+/**
+ * A hub-transcribed meeting's speaker list and timeline on detail.speakers (docs/assistant/meeting-minutes.md
+ * "Speakers (#17674)").
+ */
+export interface KBDetailSpeakers {
+  rev: number;
+  state: KBSpeakerState;
+  reason: string;
+  quality: string;
+  source: string;
+  done?: number;
+  end?: number;
+  people: KBDetailSpeakerPerson[];
+  candidates: string[];
+  spans: KBSpeakerTurn[];
+  covered: (number[])[];
+  trimmed: boolean;
+}
+
+/**
+ * One speaker entry in detail.speakers.people.
+ */
+export interface KBDetailSpeakerPerson {
+  id: KBSpeakerID;
+  name?: string;
+  me?: boolean;
+  merged_into?: KBSpeakerID;
+  minor?: boolean;
+  seconds?: number;
+  lines?: number;
+  samples?: number[];
 }
 
 export interface KBProjectSource {
@@ -5849,6 +6336,16 @@ export interface KBRecordingSegment {
    * meeting's words; absent (false) on every other line.
    */
   echo?: boolean;
+  /**
+   * Canonical speaker id ("s1", "s2", ...) assigned by the hub on read when a speaker timeline exists
+   * (docs/assistant/meeting-minutes.md "Speakers (#17674)"); absent otherwise.
+   */
+  speaker?: string;
+  /**
+   * True when the speaker label is uncertain or the meeting's separation quality is low
+   * (docs/assistant/meeting-minutes.md "Speakers (#17674)"); absent (false) otherwise.
+   */
+  speaker_unsure?: boolean;
 }
 
 /**
@@ -6055,8 +6552,8 @@ export interface KBPutRecordingParams {
   language?: string;
   minutes?: KBRecordingMinutes;
   /**
-   * Optional; n, source and echo are the hub's and are dropped. Without minutes, the hub makes minutes of it when the
-   * recording module is on.
+   * Optional; n, source, echo, speaker and speaker_unsure are the hub's and are dropped. Without minutes, the hub
+   * makes minutes of it when the recording module is on.
    */
   transcript?: KBRecordingSegment[];
   /** Slugs of existing projects to link it to; a later write never removes a link. */
@@ -7656,8 +8153,10 @@ export interface MemoryEntriesResult {
   after?: string;
   /**
    * The bytes of standing entries' text the program wants a standing channel to carry (its own setting, say). The hub
-   * keeps this budget apart from its own memory ledger's, caps it at 8192 and takes the largest any page states; left
-   * out or 0: 4096. Entries past it are left out, the most important kept.
+   * keeps this budget apart from its own memory ledger's and takes the largest any page states; it caps it at 8192,
+   * or at the owner's choice of 8192 or 16384 bytes when larger (assistant.memory_extension_standing_bytes: 4096 by
+   * default, 8192 or 16384); left out or 0: that choice, 4096 by default. Entries past it are left out, the most
+   * important kept.
    */
   standing_bytes?: number;
 }
@@ -7953,6 +8452,598 @@ export interface OffloadError {
   items?: OffloadRunItem[];
 }
 
+/**
+ * A provider's own name for a set of credentials, a project or a panel login: opaque to the hub, never a secret.
+ */
+export type CloudAccountID = string & { readonly __brand: "CloudAccountID" };
+/** A CloudAccountID from its raw string. */
+export function cloudAccountID(raw: string): CloudAccountID {
+  return raw as CloudAccountID;
+}
+
+/**
+ * An instance's id at its vendor: opaque to the hub, kept as given.
+ */
+export type CloudInstanceID = string & { readonly __brand: "CloudInstanceID" };
+/** A CloudInstanceID from its raw string. */
+export function cloudInstanceID(raw: string): CloudInstanceID {
+  return raw as CloudInstanceID;
+}
+
+/**
+ * A snapshot's id at its vendor.
+ */
+export type CloudSnapshotID = string & { readonly __brand: "CloudSnapshotID" };
+/** A CloudSnapshotID from its raw string. */
+export function cloudSnapshotID(raw: string): CloudSnapshotID {
+  return raw as CloudSnapshotID;
+}
+
+/**
+ * One request to act, the same for its retries.
+ */
+export type CloudRequestID = string & { readonly __brand: "CloudRequestID" };
+/** A CloudRequestID from its raw string. */
+export function cloudRequestID(raw: string): CloudRequestID {
+  return raw as CloudRequestID;
+}
+
+/**
+ * A computer's id at the hub.
+ */
+export type CloudMachineID = string & { readonly __brand: "CloudMachineID" };
+/** A CloudMachineID from its raw string. */
+export function cloudMachineID(raw: string): CloudMachineID {
+  return raw as CloudMachineID;
+}
+
+/**
+ * A cloud_hosts contribution's id (manifest.schema.json ID).
+ */
+export type CloudProviderID = string & { readonly __brand: "CloudProviderID" };
+/** A CloudProviderID from its raw string. */
+export function cloudProviderID(raw: string): CloudProviderID {
+  return raw as CloudProviderID;
+}
+
+/**
+ * A custom action's id, as the manifest declares it (manifest.schema.json ID).
+ */
+export type CloudCustomActionID = string & { readonly __brand: "CloudCustomActionID" };
+/** A CloudCustomActionID from its raw string. */
+export function cloudCustomActionID(raw: string): CloudCustomActionID {
+  return raw as CloudCustomActionID;
+}
+
+/**
+ * One line for people, in the reader's language: why something failed or was refused. Free text, not a closed set.
+ */
+export type CloudMessage = string;
+
+/**
+ * error.code a provider answers besides the base ErrorCode: not_found (no such instance or account, or the
+ * credentials cannot see it), not_signed_in (credentials are missing, expired or refused: the user sets them in the
+ * extension's settings), unsupported (this instance has no such action), invalid_state (the action does not apply to
+ * the state the instance is in, such as start on a running one), rate_limited (the vendor's API asks to slow down),
+ * capacity (the vendor has no capacity or quota for it now, such as a spot instance that cannot be placed), refused
+ * (the vendor said no: say why in message), failed (anything else, say why in message). The manager shows the message
+ * on one line, clipped.
+ */
+export type CloudErrorCode = "not_found" | "not_signed_in" | "unsupported" | "invalid_state" | "rate_limited" | "capacity" | "refused" | "failed";
+export const CLOUD_ERROR_CODES: readonly CloudErrorCode[] = ["not_found", "not_signed_in", "unsupported", "invalid_state", "rate_limited", "capacity", "refused", "failed"];
+
+/** A CloudErrorCode this app does not know, kept as it came. */
+export interface UnknownCloudErrorCode {
+  unknown: string;
+}
+
+/** A raw CloudErrorCode: one this app knows, or UnknownCloudErrorCode with the raw value. */
+export function parseCloudErrorCode(raw: string): CloudErrorCode | UnknownCloudErrorCode {
+  const known = CLOUD_ERROR_CODES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownCloudErrorCode = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * An instance's state in the words every vendor's are mapped to: running; stopped (off, and can be started);
+ * starting; stopping; rebooting; preempted (a spot instance the vendor took back: off, and start may bring it back);
+ * terminated (gone or being deleted: nothing acts on it); unknown (the provider cannot say).
+ */
+export type CloudInstanceState = "running" | "stopped" | "starting" | "stopping" | "rebooting" | "preempted" | "terminated" | "unknown";
+export const CLOUD_INSTANCE_STATES: readonly CloudInstanceState[] = ["running", "stopped", "starting", "stopping", "rebooting", "preempted", "terminated", "unknown"];
+
+/** A CloudInstanceState this app does not know, kept as it came. */
+export interface UnknownCloudInstanceState {
+  unknown: string;
+}
+
+/** A raw CloudInstanceState: one this app knows, or UnknownCloudInstanceState with the raw value. */
+export function parseCloudInstanceState(raw: string): CloudInstanceState | UnknownCloudInstanceState {
+  const known = CLOUD_INSTANCE_STATES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownCloudInstanceState = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * What can be asked of an instance. Power: start, stop (a graceful shutdown), reboot (a graceful restart), hard_reset
+ * (reset without shutting the system down), force_stop (power off without shutting it down). Operations: sync_ip
+ * (read its addresses back from the vendor now), snapshot_list (its snapshots, asked with cloud.snapshots, never
+ * cloud.action), snapshot_create, console (a link to its page or console at the vendor), custom (one of the
+ * manifest's custom_actions, named by its id). The safety level of each is the hub's (manifest.schema.json
+ * CloudSafety): sync_ip, snapshot_list and console read; start, stop, reboot and snapshot_create confirm; hard_reset
+ * and force_stop destructive; a custom action's is the manifest's.
+ */
+export type CloudActionKind = "start" | "stop" | "reboot" | "hard_reset" | "force_stop" | "sync_ip" | "snapshot_list" | "snapshot_create" | "console" | "custom";
+export const CLOUD_ACTION_KINDS: readonly CloudActionKind[] = ["start", "stop", "reboot", "hard_reset", "force_stop", "sync_ip", "snapshot_list", "snapshot_create", "console", "custom"];
+
+/** A CloudActionKind this app does not know, kept as it came. */
+export interface UnknownCloudActionKind {
+  unknown: string;
+}
+
+/** A raw CloudActionKind: one this app knows, or UnknownCloudActionKind with the raw value. */
+export function parseCloudActionKind(raw: string): CloudActionKind | UnknownCloudActionKind {
+  const known = CLOUD_ACTION_KINDS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownCloudActionKind = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * cloud.action's answer: done (it has taken effect: instance, snapshot or url say what is there now), accepted (the
+ * vendor took the request and the instance is on its way: read its state to follow), refused (nothing happened;
+ * message says why).
+ */
+export type CloudActionStatus = "done" | "accepted" | "refused";
+export const CLOUD_ACTION_STATUSES: readonly CloudActionStatus[] = ["done", "accepted", "refused"];
+
+/** A CloudActionStatus this app does not know, kept as it came. */
+export interface UnknownCloudActionStatus {
+  unknown: string;
+}
+
+/** A raw CloudActionStatus: one this app knows, or UnknownCloudActionStatus with the raw value. */
+export function parseCloudActionStatus(raw: string): CloudActionStatus | UnknownCloudActionStatus {
+  const known = CLOUD_ACTION_STATUSES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownCloudActionStatus = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * A snapshot: creating, ready, failed or deleting.
+ */
+export type CloudSnapshotState = "creating" | "ready" | "failed" | "deleting";
+export const CLOUD_SNAPSHOT_STATES: readonly CloudSnapshotState[] = ["creating", "ready", "failed", "deleting"];
+
+/** A CloudSnapshotState this app does not know, kept as it came. */
+export interface UnknownCloudSnapshotState {
+  unknown: string;
+}
+
+/** A raw CloudSnapshotState: one this app knows, or UnknownCloudSnapshotState with the raw value. */
+export function parseCloudSnapshotState(raw: string): CloudSnapshotState | UnknownCloudSnapshotState {
+  const known = CLOUD_SNAPSHOT_STATES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownCloudSnapshotState = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * One instance of a provider: the account that holds it (the provider's own name for a set of credentials, a project
+ * or a panel login, never a secret) and its id at the vendor. Both are opaque to the hub and kept as given.
+ */
+export interface CloudInstanceRef {
+  account: CloudAccountID;
+  id: CloudInstanceID;
+}
+
+/**
+ * An instance's size. size is the vendor's name for it (its instance type, machine type or shape); cpu its virtual
+ * CPUs (a burstable share may be a fraction); memory_mb and disk_gb what it has.
+ */
+export interface CloudSpec {
+  size?: string;
+  cpu?: number;
+  memory_mb?: number;
+  disk_gb?: number;
+  arch?: string;
+  os?: string;
+}
+
+/**
+ * What ends or interrupts an instance. spot: the vendor may take it back at any time (spot, preemptible). expires_at:
+ * when what was paid for ends. renews_at: when it is charged or renewed next. keepalive_at: by when the account has
+ * to show activity to keep it (a free tier's idle rule). auto_renew: it renews by itself.
+ */
+export interface CloudLifecycle {
+  spot?: boolean;
+  expires_at?: string;
+  renews_at?: string;
+  keepalive_at?: string;
+  auto_renew?: boolean;
+}
+
+/**
+ * One instance as its provider reads it. account and id name it (CloudInstanceRef); display_name is what people call
+ * it. public_ips and private_ips are plain IPv4 or IPv6 addresses, the one to reach it by first. console_url is an
+ * https address of its page at the vendor, without credentials. actions are what can be asked of this instance now
+ * (never custom; snapshot_list means cloud.snapshots answers), custom_actions the manifest's custom actions that
+ * apply to it. observed_at is when the provider read it from the vendor. state_detail says more about the state in
+ * the caller's language, one line.
+ */
+export interface CloudInstance {
+  account: CloudAccountID;
+  id: CloudInstanceID;
+  display_name?: string;
+  state: CloudInstanceState;
+  state_detail?: string;
+  region?: string;
+  zone?: string;
+  public_ips?: string[];
+  private_ips?: string[];
+  spec?: CloudSpec;
+  lifecycle?: CloudLifecycle;
+  console_url?: string;
+  actions?: CloudActionKind[];
+  custom_actions?: CloudCustomActionID[];
+  observed_at?: string;
+}
+
+/**
+ * cloud.instances: every instance of every account the provider is set up with. refresh asks it not to answer from
+ * its own cache.
+ */
+export interface CloudInstancesParams {
+  contribution: string;
+  locale: string;
+  refresh?: boolean;
+}
+
+/**
+ * The provider's instances, at most 500. partial when the list may be incomplete (an account could not be read:
+ * detail says which, in the caller's language). instances may be left out when there are none.
+ */
+export interface CloudInstanceList {
+  instances?: CloudInstance[];
+  partial?: boolean;
+  detail?: string;
+}
+
+/**
+ * cloud.instance: how one instance is now. refresh asks the vendor rather than the provider's cache. Answered with
+ * the CloudInstance of that account and id, or not_found.
+ */
+export interface CloudInstanceParams {
+  contribution: string;
+  locale: string;
+  instance: CloudInstanceRef;
+  refresh?: boolean;
+}
+
+/**
+ * cloud.action: act on one instance. action is never snapshot_list; custom carries the manifest's custom action id in
+ * custom. name is a new snapshot's name (snapshot_create). The gate of the action's safety level has passed before
+ * the program hears of it. request_id is the same for a retry of the same request: a program that already did it
+ * answers what it answered.
+ */
+export interface CloudActionParams {
+  contribution: string;
+  locale: string;
+  instance: CloudInstanceRef;
+  action: CloudActionKind;
+  custom?: CloudCustomActionID;
+  name?: string;
+  request_id: CloudRequestID;
+}
+
+/**
+ * One snapshot of an instance.
+ */
+export interface CloudSnapshot {
+  id: CloudSnapshotID;
+  name?: string;
+  state: CloudSnapshotState;
+  created_at?: string;
+  size_gb?: number;
+}
+
+/**
+ * cloud.action's answer (CloudActionStatus). instance is the instance after the request when the program knows it
+ * (sync_ip always answers it); snapshot the one snapshot_create made; url what console opens: an https address, which
+ * may be signed and short-lived (expires_at). message is one line for people in the caller's language: why it was
+ * refused, or what a custom action found.
+ */
+export interface CloudActionResult {
+  status: CloudActionStatus;
+  instance?: CloudInstance;
+  snapshot?: CloudSnapshot;
+  url?: string;
+  expires_at?: string;
+  message?: string;
+}
+
+/**
+ * cloud.snapshots: one instance's snapshots, newest first. Asked only of an instance whose actions name
+ * snapshot_list.
+ */
+export interface CloudSnapshotsParams {
+  contribution: string;
+  locale: string;
+  instance: CloudInstanceRef;
+}
+
+/**
+ * An instance's snapshots, at most 200. snapshots may be left out when there are none; the manager's answer to the
+ * apps always has it.
+ */
+export interface CloudSnapshotList {
+  snapshots?: CloudSnapshot[];
+}
+
+/**
+ * One enabled cloud_hosts contribution, as the manager lists it for the apps.
+ */
+export interface CloudProvider {
+  extension: string;
+  id: CloudProviderID;
+  name: string;
+  vendor: string;
+}
+
+/**
+ * GET /api/v1/extensions/-/cloud: the enabled providers. No program is asked.
+ */
+export interface CloudProviders {
+  providers: CloudProvider[];
+}
+
+/**
+ * One thing the apps can ask of a host, with the gate the hub holds it to (safety). id, title and confirm_text are a
+ * custom action's, from the manifest.
+ */
+export interface CloudHostAction {
+  action: CloudActionKind;
+  id?: CloudCustomActionID;
+  title?: string;
+  safety: CloudSafety;
+  confirm_text?: string;
+}
+
+/**
+ * One instance as the manager gives it to the apps: its provider (extension, provider, provider_name, vendor), the
+ * instance as the program answered it and the hub re-checked it, the actions it takes with their safety levels, and
+ * machine_id when a computer is bound to it.
+ */
+export interface CloudHost {
+  extension: string;
+  provider: CloudProviderID;
+  provider_name: string;
+  vendor: string;
+  instance: CloudInstance;
+  actions: CloudHostAction[];
+  machine_id?: CloudMachineID;
+}
+
+/**
+ * A provider whose instances could not be listed: code is a CloudError code, error says why in the reader's language.
+ */
+export interface CloudProviderProblem {
+  extension: string;
+  provider: CloudProviderID;
+  provider_name: string;
+  code: string;
+  error: CloudMessage;
+}
+
+/**
+ * GET /api/v1/extensions/-/cloud/instances: every enabled provider's instances together, the bound ones naming their
+ * computer. A provider that failed is in problems and the others' instances are still listed; partial when a provider
+ * said its own list may be incomplete.
+ */
+export interface CloudHosts {
+  hosts: CloudHost[];
+  problems: CloudProviderProblem[];
+  partial?: boolean;
+}
+
+/**
+ * A computer bound to an instance: machine_id ↔ (extension, provider, account, instance). The rest is what the hub
+ * last read of it, kept so the computers' list draws a badge without asking a program: provider_name, vendor,
+ * display_name, state and public_ip as of seen_at.
+ */
+export interface CloudBinding {
+  machine_id: CloudMachineID;
+  extension: string;
+  provider: CloudProviderID;
+  account: CloudAccountID;
+  instance: CloudInstanceID;
+  bound_at: string;
+  provider_name?: string;
+  vendor?: string;
+  display_name?: string;
+  state?: CloudInstanceState;
+  public_ip?: string;
+  seen_at?: string;
+}
+
+/**
+ * GET /api/v1/extensions/-/cloud/bindings: every binding, by machine id. No program is asked.
+ */
+export interface CloudBindings {
+  bindings: CloudBinding[];
+}
+
+/**
+ * PUT /api/v1/machines/{mid}/cloud: bind the computer to this instance (replacing its binding). The instance must be
+ * one the provider answers now, and bound to no other computer.
+ */
+export interface CloudBindRequest {
+  extension: string;
+  provider: CloudProviderID;
+  account: CloudAccountID;
+  instance: CloudInstanceID;
+}
+
+/**
+ * Where a start-and-reconnect is: starting (waiting for the instance to run), reconnecting (it runs: the computer's
+ * node is being connected again), done (the computer is connected), failed (error says why; the instance may still be
+ * running).
+ */
+export type CloudRecoveryPhase = "starting" | "reconnecting" | "done" | "failed";
+export const CLOUD_RECOVERY_PHASES: readonly CloudRecoveryPhase[] = ["starting", "reconnecting", "done", "failed"];
+
+/** A CloudRecoveryPhase this app does not know, kept as it came. */
+export interface UnknownCloudRecoveryPhase {
+  unknown: string;
+}
+
+/** A raw CloudRecoveryPhase: one this app knows, or UnknownCloudRecoveryPhase with the raw value. */
+export function parseCloudRecoveryPhase(raw: string): CloudRecoveryPhase | UnknownCloudRecoveryPhase {
+  const known = CLOUD_RECOVERY_PHASES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownCloudRecoveryPhase = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * A start-and-reconnect the manager is running or last ran for a computer. It lives in the manager's memory: after
+ * its restart there is none, and the instance's state and the computer's own Reconnect say the rest. ip_changed: the
+ * instance came back with another public address than the binding last had.
+ */
+export interface CloudRecovery {
+  phase: CloudRecoveryPhase;
+  started_at: string;
+  error?: CloudMessage;
+  ip_changed?: boolean;
+}
+
+/**
+ * GET /api/v1/machines/{mid}/cloud: the computer's binding and, when the provider answered, its host now. bound
+ * false: no binding, nothing else. problem: the provider could not be asked or failed (the binding still stands),
+ * with a CloudError code. recovery: a start-and-reconnect in progress or just ended.
+ */
+export interface CloudMachine {
+  bound: boolean;
+  binding?: CloudBinding;
+  host?: CloudHost;
+  problem?: CloudProviderProblem;
+  recovery?: CloudRecovery;
+}
+
+/**
+ * POST /api/v1/machines/{mid}/cloud/actions, an app's request on the instance the computer is bound to. id names a
+ * custom action. confirm: a person agreed to exactly this action (needed for safety confirm and destructive, else
+ * confirmation_required). acknowledge: the instance's id typed or shown back (needed for destructive, else
+ * acknowledgement_required). name: a new snapshot's name. reconnect (start only): once the instance runs, connect the
+ * computer's node again (CloudRecovery).
+ */
+export interface CloudActionRequest {
+  action: CloudActionKind;
+  id?: CloudCustomActionID;
+  confirm?: boolean;
+  acknowledge?: string;
+  name?: string;
+  reconnect?: boolean;
+}
+
+/**
+ * The actions route's answer: status done or accepted (a refusal is a CloudError), the host after it when the program
+ * said, the snapshot it made, the url to open (console), the provider's one line (message) and the
+ * start-and-reconnect it began (recovery).
+ */
+export interface CloudActionOutcome {
+  status: CloudActionStatus;
+  host?: CloudHost;
+  snapshot?: CloudSnapshot;
+  url?: string;
+  expires_at?: string;
+  message?: string;
+  recovery?: CloudRecovery;
+}
+
+/**
+ * GET /api/v1/machines/{mid}/cloud/snapshots: the bound instance's snapshots, newest first.
+ */
+export interface CloudSnapshots {
+  snapshots: CloudSnapshot[];
+}
+
+/**
+ * One audited change: a bind, an unbind or an action asked of an instance, with who asked (actor: a device, or the
+ * assistant for a tool call a person approved) and how it ended (outcome: done, accepted, refused, failed). Never a
+ * credential, an address or a provider's words.
+ */
+export interface CloudAuditEntry {
+  at: string;
+  extension: string;
+  event: string;
+  actor: string;
+  machine_id?: CloudMachineID;
+  provider?: CloudProviderID;
+  instance?: CloudInstanceID;
+  action?: string;
+  safety?: string;
+  outcome?: string;
+}
+
+/**
+ * GET /api/v1/machines/{mid}/cloud/audit: what was asked of the computer's instances, newest first.
+ */
+export interface CloudAudit {
+  audit: CloudAuditEntry[];
+}
+
+/**
+ * A cloud route's error: error in the reader's language and a code: bad_request, read_only, not_found (no such
+ * computer, provider or instance), not_bound, already_bound (machine_id: the computer that holds the instance),
+ * confirmation_required and acknowledgement_required (safety says which gate), unsupported, invalid_state,
+ * not_signed_in, rate_limited, capacity, refused, plugin_failed (detail: the provider's own words, one line),
+ * provider_off, deadline, no_database.
+ */
+export interface CloudError {
+  error: CloudMessage;
+  code: string;
+  safety?: CloudSafety;
+  detail?: string;
+  machine_id?: CloudMachineID;
+}
+
+export interface RoutineFactsParams {
+  contribution: RoutineContributionID;
+  /** Calendar date in the routine's time zone. */
+  date: string;
+  language: string;
+}
+
+export interface RoutineReportSection {
+  title: string;
+  /** Plain text. The host owns report layout. */
+  body: string;
+}
+
+/**
+ * A read-only snapshot. Return an empty object when the contribution has nothing for this date.
+ */
+export interface RoutineFactsResult {
+  facts?: string[];
+  sections?: RoutineReportSection[];
+}
+
 /** One call or event of an extension point's protocol: who sends it, and the definitions its params and
  * its answer hold to (no result: any JSON; an event has no answer). */
 export interface Call {
@@ -8021,6 +9112,8 @@ export const CALLS: Record<string, Call> = {
   "kb.update": { from: "program", params: "KBUpdateParams", result: "KBUpdateResult" },
   "kb.owner": { from: "program", params: "KBOwnerParams", result: "KBOwner" },
   "kb.recent": { from: "program", params: "KBRecentParams", result: "KBRecentResult" },
+  "kb.import_checkpoint": { from: "program", params: "KBImportCheckpointParams", result: "KBImportCheckpointResult" },
+  "kb.sent_markers": { from: "program", params: "KBSentMarkersParams", result: "KBSentMarkersResult" },
   "kb.put_recording": { from: "program", params: "KBPutRecordingParams", result: "KBPutRecordingResult" },
   "event.kb.changed": { from: "hub", params: "KBChangedEvent", event: true },
   "event.kb.forgotten": { from: "hub", params: "KBForgottenEvent", event: true },
@@ -8070,4 +9163,9 @@ export const CALLS: Record<string, Call> = {
   "offload.run": { from: "hub", params: "OffloadRunParams", result: "OffloadRunResult" },
   "offload.job": { from: "hub", params: "OffloadJobParams", result: "OffloadJob" },
   "offload.cancel": { from: "hub", params: "OffloadJobParams", result: "Empty" },
+  "cloud.instances": { from: "hub", params: "CloudInstancesParams", result: "CloudInstanceList" },
+  "cloud.instance": { from: "hub", params: "CloudInstanceParams", result: "CloudInstance" },
+  "cloud.action": { from: "hub", params: "CloudActionParams", result: "CloudActionResult" },
+  "cloud.snapshots": { from: "hub", params: "CloudSnapshotsParams", result: "CloudSnapshotList" },
+  "routine_facts.collect": { from: "hub", params: "RoutineFactsParams", result: "RoutineFactsResult" },
 };

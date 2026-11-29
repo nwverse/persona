@@ -1,7 +1,6 @@
 // The knowledge map's "Project tree" view (#12927; lib/kb-tree.ts): the data, the moves (drag, Move to…) with their
 // Undo, the node menu (Move to…, Rename, Milestone) and the side panel, which is the project's home: where it sits, the
-// projects under it, its milestones and its own yesterday's notes (a parent's are not inherited), with a Report tab
-// that a later version fills in.
+// projects under it, its milestones and its own yesterday's notes (a parent's are not inherited).
 import { useCallback, useEffect, useRef, useState } from "react";
 import { formatDate, t } from "../../i18n";
 import { api, enc, errorText, isAbort } from "../../lib/api";
@@ -167,12 +166,10 @@ export function ProjectHome({ node, data, onOpen, onMenu, milestoneAsk }: {
   milestoneAsk: number;
 }) {
   const e = node.project!;
-  const [tab, setTab] = useState<"home" | "report">("home");
   const [detail, setDetail] = useState<{ tree?: ProjectTree; log: string[] } | null>(null);
   const [failed, setFailed] = useState("");
   const [n, setN] = useState(0);
   const change = useRef<HTMLButtonElement>(null);
-  useEffect(() => setTab("home"), [e.id]);
   useEffect(() => {
     const ac = new AbortController();
     setFailed("");
@@ -210,56 +207,39 @@ export function ProjectHome({ node, data, onOpen, onMenu, milestoneAsk }: {
         {e.importance && <TonePill>{e.importance}</TonePill>}
         {tree?.parent_locked && <TonePill title={t("knowledge-projecttree.locked_detail")}>{t("knowledge-projecttree.locked")}</TonePill>}
       </div>
-      <div role="tablist" aria-label={t("knowledge-projecttree.tabs")} className="mb-4 inline-flex rounded-control bg-inset p-0.5 shadow-[inset_0_0_0_1px_var(--line)]">
-        {(["home", "report"] as const).map((x) => (
-          <button key={x} type="button" role="tab" aria-selected={tab === x} onClick={() => setTab(x)}
-            className={cx("h-7 whitespace-nowrap rounded-[7px] px-3 text-meta", tab === x ? "bg-surface font-semibold text-ink shadow-btn" : "text-ink-2 hover:text-ink")}>
-            {t(x === "home" ? "knowledge-projecttree.tab_home" : "knowledge-projecttree.tab_report")}
-          </button>
-        ))}
-      </div>
-      {tab === "report" ? (
-        <div className="rounded-[12px] bg-inset px-3.5 py-3 text-meta leading-relaxed text-ink-2" data-report-placeholder="">
-          <div className="mb-0.5 flex items-center gap-1.5 text-label font-semibold text-ink"><Icon name="chart" size={13} />{t("knowledge-projecttree.report_title")}</div>
-          {t("knowledge-projecttree.report_later")}
+      {e.one_line && <p className="mb-4 text-meta leading-relaxed text-ink">{e.one_line}</p>}
+      <section className="mb-4">
+        <SectionTitle title={t("knowledge-projecttree.parent")} />
+        <div className="flex items-center gap-2 px-1 text-meta">
+          {parent ? (
+            <button type="button" onClick={() => onOpen(parent)} className="min-w-0 truncate text-ink hover:text-accent-ink">{nameOf(list, parent)}</button>
+          ) : <span className="text-ink-3">{t("knowledge-projecttree.top_level")}</span>}
+          <span className="flex-1" />
+          <Button tone="secondary" size="sm" ref={change} onClick={() => change.current && onMenu(change.current)}>{t("knowledge-projecttree.change")}</Button>
         </div>
-      ) : (
-        <>
-          {e.one_line && <p className="mb-4 text-meta leading-relaxed text-ink">{e.one_line}</p>}
-          <section className="mb-4">
-            <SectionTitle title={t("knowledge-projecttree.parent")} />
-            <div className="flex items-center gap-2 px-1 text-meta">
-              {parent ? (
-                <button type="button" onClick={() => onOpen(parent)} className="min-w-0 truncate text-ink hover:text-accent-ink">{nameOf(list, parent)}</button>
-              ) : <span className="text-ink-3">{t("knowledge-projecttree.top_level")}</span>}
-              <span className="flex-1" />
-              <Button tone="secondary" size="sm" ref={change} onClick={() => change.current && onMenu(change.current)}>{t("knowledge-projecttree.change")}</Button>
-            </div>
-            {depth > SUGGESTED_DEPTH && <p className="mt-1.5 px-1 text-label text-attention">{t("knowledge-projecttree.deep_hint", { levels: depth, suggested: SUGGESTED_DEPTH })}</p>}
-          </section>
-          <section className="mb-4">
-            <SectionTitle title={t("knowledge-projecttree.children")} count={children.length} />
-            {children.length ? children.map((c) => (
-              <div key={c.id} className="flex items-center gap-2 border-t border-line py-1.5 pl-1 text-meta">
-                <button type="button" onClick={() => onOpen(c.id)} className="flex min-w-0 flex-1 items-center gap-2 text-left text-ink hover:text-accent-ink">
-                  <Icon name="folder" size={13} className="shrink-0 text-ink-3" /><span className="truncate">{c.name}</span>
-                </button>
-                <span className="shrink-0 text-submeta text-ink-3">{t(`knowledge-projecttree.status_${["done", "paused"].includes(treeStatus(c)) ? treeStatus(c) : "active"}`)}</span>
-                <Button tone="quiet" size="sm" onClick={() => void moveProject(data, c.id, parent)}>{t("knowledge-projecttree.move_out")}</Button>
-              </div>
-            )) : <p className="px-1 text-label text-ink-3">{t("knowledge-projecttree.no_children")}</p>}
-          </section>
-          <Milestones id={e.id} list={milestones} data={data} ask={milestoneAsk} onSaved={again} />
-          <section className="mb-4">
-            <SectionTitle title={t("knowledge-projecttree.yesterday")} />
-            {!detail && !failed ? <Loading /> : failed ? <p className="px-1 text-label text-orange">{failed}</p>
-              : notes.length ? (
-                <ul className="ml-5 list-disc space-y-1 text-meta leading-relaxed text-ink marker:text-ink-3">{notes.map((x, i) => <li key={i}>{x}</li>)}</ul>
-              ) : <p className="px-1 text-label text-ink-3">{t("knowledge-projecttree.no_yesterday")}</p>}
-          </section>
-          <Button tone="secondary" icon="external" onClick={() => navigate({ name: "kb", kind: "projects", id: e.id })}>{t("knowledge-projecttree.open_page")}</Button>
-        </>
-      )}
+        {depth > SUGGESTED_DEPTH && <p className="mt-1.5 px-1 text-label text-attention">{t("knowledge-projecttree.deep_hint", { levels: depth, suggested: SUGGESTED_DEPTH })}</p>}
+      </section>
+      <section className="mb-4">
+        <SectionTitle title={t("knowledge-projecttree.children")} count={children.length} />
+        {children.length ? children.map((c) => (
+          <div key={c.id} className="flex items-center gap-2 border-t border-line py-1.5 pl-1 text-meta">
+            <button type="button" onClick={() => onOpen(c.id)} className="flex min-w-0 flex-1 items-center gap-2 text-left text-ink hover:text-accent-ink">
+              <Icon name="folder" size={13} className="shrink-0 text-ink-3" /><span className="truncate">{c.name}</span>
+            </button>
+            <span className="shrink-0 text-submeta text-ink-3">{t(`knowledge-projecttree.status_${["done", "paused"].includes(treeStatus(c)) ? treeStatus(c) : "active"}`)}</span>
+            <Button tone="quiet" size="sm" onClick={() => void moveProject(data, c.id, parent)}>{t("knowledge-projecttree.move_out")}</Button>
+          </div>
+        )) : <p className="px-1 text-label text-ink-3">{t("knowledge-projecttree.no_children")}</p>}
+      </section>
+      <Milestones id={e.id} list={milestones} data={data} ask={milestoneAsk} onSaved={again} />
+      <section className="mb-4">
+        <SectionTitle title={t("knowledge-projecttree.yesterday")} />
+        {!detail && !failed ? <Loading /> : failed ? <p className="px-1 text-label text-orange">{failed}</p>
+          : notes.length ? (
+            <ul className="ml-5 list-disc space-y-1 text-meta leading-relaxed text-ink marker:text-ink-3">{notes.map((x, i) => <li key={i}>{x}</li>)}</ul>
+          ) : <p className="px-1 text-label text-ink-3">{t("knowledge-projecttree.no_yesterday")}</p>}
+      </section>
+      <Button tone="secondary" icon="external" onClick={() => navigate({ name: "kb", kind: "projects", id: e.id })}>{t("knowledge-projecttree.open_page")}</Button>
     </div>
   );
 }

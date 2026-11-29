@@ -356,6 +356,62 @@ class ChatComposerServiceTest {
         } finally { file.delete() }
     }
 
+    @Test fun assistantOfflineDoesNotRecordStaleUnknownOverlay() = runBlocking {
+        val scope = HubScope("test-hub", "generation")
+        val session = SessionKey("machine", "session")
+        val transport = object : MessageTransport {
+            override val readyToSend = MutableStateFlow(true)
+            override val supportsClientOps = true
+            override suspend fun send(request: MessageRequest): MessageTransportResult = error("Unexpected delegate send")
+        }
+        val answers = ArrayDeque(listOf(
+            """{"code":"assistant_offline","error":"assistant offline"}""",
+            """{"code":"assistant_offline","delivered":"none","retryable":true,"error":"assistant offline"}""",
+        ))
+        val service = HttpChatComposerService(scope, transport, request = { _, _, _ ->
+            uploadResponse(503, answers.removeFirst())
+        })
+        service.send(MessageRequest(scope, session, "legacy", "legacy-id"))
+        assertEquals(DeliveryState.WaitingForNetwork, service.deliveries.value["legacy-id"]?.state)
+        service.send(MessageRequest(scope, session, "current", "current-id"))
+        assertEquals(DeliveryState.WaitingForNetwork, service.deliveries.value["current-id"]?.state)
+    }
+
+    @Test fun dialogOpenRefusalCarriesDialogTitleAndUpdatesOnRetry() = runBlocking {
+        val scope = HubScope("test-hub", "generation")
+        val session = SessionKey("machine", "session")
+        val transport = object : MessageTransport {
+            override val readyToSend = MutableStateFlow(true)
+            override val supportsClientOps = true
+            override suspend fun send(request: MessageRequest): MessageTransportResult = error("Unexpected delegate send")
+        }
+        val answers = ArrayDeque(listOf(
+            409 to """{"error":"dialog","code":"dialog_open","delivered":"none","dialog":"Choose a workspace"}""",
+            409 to """{"error":"dialog","code":"dialog_open","delivered":"none","dialog":"Approve command?"}""",
+            409 to """{"error":"dialog","code":"dialog_open","delivered":"none"}""",
+        ))
+        val service = HttpChatComposerService(scope, transport, request = { _, _, _ ->
+            val (code, body) = answers.removeFirst()
+            uploadResponse(code, body)
+        })
+        service.send(MessageRequest(scope, session, "go on", "op-named"))
+        val first = service.deliveries.value["op-named"]
+        assertEquals(DeliveryState.Refused, first?.state)
+        assertEquals("dialog_open", first?.refusal?.code)
+        assertEquals("Choose a workspace", first?.refusal?.dialog)
+
+        val retried = service.retryRefused("op-named", clearDraft = false)
+        assertEquals(DeliveryState.Refused, retried.state)
+        assertEquals("Approve command?", retried.refusal?.dialog)
+        assertEquals("Approve command?", service.deliveries.value["op-named"]?.refusal?.dialog)
+
+        service.send(MessageRequest(scope, session, "fallback", "op-unnamed"))
+        val unnamed = service.deliveries.value["op-unnamed"]
+        assertEquals(DeliveryState.Refused, unnamed?.state)
+        assertEquals("dialog_open", unnamed?.refusal?.code)
+        assertNull(unnamed?.refusal?.dialog)
+    }
+
     private fun uploadResponse(code: Int, body: String): Response = Response.Builder()
         .request(Request.Builder().url("https://example.com/").build())
         .protocol(Protocol.HTTP_1_1).code(code).message("test").body(body.toResponseBody()).build()

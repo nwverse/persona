@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/workspacenaming"
@@ -70,11 +71,11 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-schedule.bad_permission_mode", i18n.Args{"mode": strconv.Quote(in.DefaultPermissionMode)}))
 		return
 	}
-	if (in.Permission != nil || in.WorkGuide != nil || in.TodosV2 != nil ||
+	if (in.Permission != nil || in.WorkGuide != nil || in.TodosV2 != nil || in.RestartAutoResume != nil ||
 		in.TodosV2AutoSeen != "" || in.TodosV2PendingReviewSLAHours != nil ||
 		in.TodosV2CanWaitSLAHours != nil || in.TodosV2FoldChildren != nil ||
 		in.TodosV2QuietHoursPatch != nil || in.TodosV2DigestWindowMinutes != nil ||
-		in.IntegrationsV2 != nil) && !s.explicitSettingsTarget(w, r) {
+		in.IntegrationsV2 != nil || in.MemoryExtensionStandingBytes != nil) && !s.explicitSettingsTarget(w, r) {
 		return
 	}
 	if in.Readonly != nil {
@@ -180,6 +181,14 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-profile.bad_idle_auto_compact_tokens"))
 		return
 	}
+	if m := in.AgyIdleAutoCompactMinutes; m != nil && !assistantwire.AgyIdleMinutesValid(*m) {
+		apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-profile.bad_agy_idle_auto_compact_minutes"))
+		return
+	}
+	if n := in.AgyIdleAutoCompactTokens; n != nil && !assistantwire.AgyIdleTokensValid(*n) {
+		apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-profile.bad_agy_idle_auto_compact_tokens"))
+		return
+	}
 	if m := in.IdleReleaseMinutes; m != nil && (*m < minIdleReleaseMinutes || *m > maxIdleReleaseMinutes) {
 		apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-profile.bad_idle_release_minutes"))
 		return
@@ -213,6 +222,10 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if h := in.TodosV2CanWaitSLAHours; h != nil && !slices.Contains(todosV2CanWaitSLAOptions, *h) {
 		apierr.Write(w, http.StatusBadRequest, errors.New("todos_v2_can_wait_sla_hours must be 0, 24, 48 or 72"))
+		return
+	}
+	if b := in.MemoryExtensionStandingBytes; b != nil && !slices.Contains(memoryExtensionStandingOptions, *b) {
+		apierr.Write(w, http.StatusBadRequest, errors.New(memoryExtensionStandingBytesInvalid))
 		return
 	}
 	var todosV2QuietHours string
@@ -308,7 +321,9 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	errTodosV2Changed := errors.New("todos_v2 setting changed")
 	errIntegrationsV2Changed := errors.New("integrations_v2 setting changed")
 	var labsSeenChanged bool
+	var beforeTodoSettings Settings
 	saved, err := s.updateSettings(ctx, func(v *Settings) error {
+		beforeTodoSettings = *v
 		var err error
 		if labsSeenChanged, err = applyLabsSeen(v, labsSeen); err != nil {
 			return err
@@ -354,6 +369,13 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		if in.MainTasksQuiet != nil {
 			v.MainTasksQuiet = in.MainTasksQuiet
 		}
+		if in.ApprovalMirrorMain != nil {
+			v.ApprovalMirrorMain = in.ApprovalMirrorMain
+		}
+		if in.ApprovalMirrorTools != nil {
+			tools := cleanApprovalMirrorTools(*in.ApprovalMirrorTools)
+			v.ApprovalMirrorTools = &tools
+		}
 		if in.CacheKeepalive != nil {
 			v.CacheKeepalive = in.CacheKeepalive
 		}
@@ -371,6 +393,15 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		if in.IdleAutoCompactTokens != nil {
 			v.IdleAutoCompactTokens = in.IdleAutoCompactTokens
+		}
+		if in.AgyIdleAutoCompact != nil {
+			v.AgyIdleAutoCompact = in.AgyIdleAutoCompact
+		}
+		if in.AgyIdleAutoCompactMinutes != nil {
+			v.AgyIdleAutoCompactMinutes = in.AgyIdleAutoCompactMinutes
+		}
+		if in.AgyIdleAutoCompactTokens != nil {
+			v.AgyIdleAutoCompactTokens = in.AgyIdleAutoCompactTokens
 		}
 		if in.IdleReleaseMinutes != nil {
 			v.IdleReleaseMinutes = in.IdleReleaseMinutes
@@ -418,6 +449,9 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		if in.TodosV2 != nil {
 			v.TodosV2 = in.TodosV2
 		}
+		if in.RestartAutoResume != nil {
+			v.RestartAutoResume = in.RestartAutoResume
+		}
 		if in.TodosV2AutoSeen != "" {
 			v.TodosV2AutoSeen = in.TodosV2AutoSeen
 		}
@@ -438,6 +472,9 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		if in.IntegrationsV2 != nil {
 			v.IntegrationsV2 = in.IntegrationsV2
+		}
+		if in.MemoryExtensionStandingBytes != nil {
+			v.MemoryExtensionStandingBytes = in.MemoryExtensionStandingBytes
 		}
 		if in.RecentTaskChats != nil {
 			v.RecentTaskChats = in.RecentTaskChats
@@ -531,6 +568,9 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		if in.SupervisionBatchMinutes != nil {
 			v.SupervisionBatchMinutes = in.SupervisionBatchMinutes
 		}
+		if in.SupervisionTriage != nil {
+			v.SupervisionTriage = in.SupervisionTriage
+		}
 		if in.AutoSupervisionMode != "" {
 			// The mode wins over the older switch in the same body, and keeps it in step for older readers.
 			on := in.AutoSupervisionMode != supervisionModeOff
@@ -580,6 +620,17 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	if guideChanged {
 		s.mcpChanges.notify()
 	}
+	todoProjectionChanged := todoRevisionPrefsOf(saved) != todoRevisionPrefsOf(beforeTodoSettings)
+	if todoProjectionChanged {
+		s.todoRevisionChanged()
+	}
+	if todoProjectionChanged || saved.todosV2AutoSeenMode() != beforeTodoSettings.todosV2AutoSeenMode() ||
+		saved.todosV2QuietHours() != beforeTodoSettings.todosV2QuietHours() ||
+		saved.todosV2DigestWindowMinutes() != beforeTodoSettings.todosV2DigestWindowMinutes() {
+		s.broadcastEvent(context.WithoutCancel(ctx), assistantwire.SettingsChangedEvent{
+			Type: assistantwire.SettingsChangedEventType, Manager: assistantwire.ManagerID(s.managerIdentity()),
+		})
+	}
 	s.settingsChanged(ctx)
 	// Revoke already captured requests as part of a policy edit. Forwarding stays
 	// available; only a subsequent genuine request can rearm the snapshot.
@@ -592,13 +643,6 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if in.SupervisionBatchMinutes != nil && supervisionBatchMinutesOf(s.settings(ctx)) != supervisionBatchMinutesOf(before) {
 		s.rescheduleSupervision()
-	}
-	afterTodosV2 := s.settings(ctx)
-	if (in.TodosV2 != nil && afterTodosV2.todosV2On() != before.todosV2On()) ||
-		(afterTodosV2.todosV2On() && (afterTodosV2.todosV2PendingReviewSLAHours() != before.todosV2PendingReviewSLAHours() ||
-			afterTodosV2.todosV2CanWaitSLAHours() != before.todosV2CanWaitSLAHours() ||
-			afterTodosV2.todosV2FoldChildrenOn() != before.todosV2FoldChildrenOn())) {
-		s.todosPushSoon()
 	}
 	if in.MeetingTranscriptionExtension != nil {
 		s.transcriptionReadinessChanged() // named again: probed again (the answer stands meanwhile)

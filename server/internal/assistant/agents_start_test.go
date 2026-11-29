@@ -148,6 +148,36 @@ func TestAgentStartParamsExplicitLauncherDefaultEffort(t *testing.T) {
 	}
 }
 
+func TestAgentStartParamsKeepsExplicitPresetModelAndEffort(t *testing.T) {
+	for _, tc := range []struct {
+		name, launcher, agent, preset, canonical, model, effort string
+	}{
+		{name: "codex official", launcher: "codex", agent: "codex", preset: "codex-official", canonical: "codex-official", model: "gpt-6.2-sol", effort: "medium"},
+		{name: "deepseek standard", launcher: "deepseek", agent: "claude", preset: "standard", canonical: "dev", model: "deepseek-flash", effort: "max"},
+		{name: "deepseek strong", launcher: "deepseek", agent: "claude", preset: "strong", canonical: "core", model: "deepseek-flash", effort: "max"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeHub().withMachine()
+			f.launcherList = []proto.Launcher{{Name: tc.launcher, Agent: tc.agent, Source: "zshrc"}}
+			s := newTestService(t, f)
+			setModel(t, s, "agent.new", ModelBinding{Provider: launcherProvider(tc.launcher), Model: tc.model, Effort: "max"})
+			saveTier(t, s, tc.preset, ModelTier{Launcher: tc.launcher, Model: tc.model, Effort: tc.effort})
+
+			presets, err := s.machinePresets(t.Context(), "server", "")
+			if err != nil || len(presets) != 1 || presets[0].Name != tc.canonical || presets[0].Model != tc.model || presets[0].Effort != tc.effort {
+				t.Fatalf("launcher-list preset = %+v, %v", presets, err)
+			}
+			params, err := s.AgentStartParams(t.Context(), AgentStartParams{
+				MachineID: "server",
+				Params:    map[string]any{"tier": tc.preset, "cwd": "/code"},
+			})
+			if err != nil || params["launcher"] != tc.launcher || params["model"] != tc.model || params["effort"] != tc.effort {
+				t.Fatalf("session start = %+v, %v; want %s/%s/%s", params, err, tc.launcher, tc.model, tc.effort)
+			}
+		})
+	}
+}
+
 func TestAgentStartClaudeBypassesPermissions(t *testing.T) {
 	for _, tc := range []struct {
 		name, launcher, listed, agent, want string
@@ -197,6 +227,26 @@ func TestAutonameTabs(t *testing.T) {
 	}
 	if f.sent() != 0 {
 		t.Fatal("a dry run renamed")
+	}
+	if w := serve(s, "POST", "/api/v1/tabs/autoname", `{}`); w.Code != 200 || f.sent() != 2 {
+		t.Fatalf("renamed %d: %s", f.sent(), w.Body)
+	}
+}
+
+// Orca's tabs are renamed the same way (#17043): "Terminal", the name Orca gives a tab opened without one, is a name
+// nobody chose; a tab someone named is left as it is.
+func TestAutonameOrcaTabs(t *testing.T) {
+	f := newFakeHub()
+	f.tabReply = "fix-login"
+	f.setSessions("box",
+		proto.Session{SessionID: "a", Title: "Fix the login", SpaceKind: "orca", SpaceID: "repo::/work/app", TabID: "tab1", SlotName: "Terminal", Status: proto.StatusIdle},
+		proto.Session{SessionID: "b", Title: "Review", SpaceKind: "orca", SpaceID: "repo::/work/app", TabID: "tab2", SlotName: "persona", Status: proto.StatusDone},
+		proto.Session{SessionID: "c", Title: "named", SpaceKind: "orca", SpaceID: "repo::/work/app", TabID: "tab3", SlotName: "leader", Status: proto.StatusIdle})
+	s := newTestService(t, f)
+	w := serve(s, "POST", "/api/v1/tabs/autoname", `{"dry_run":true}`)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"from":"Terminal","to":"fix-login"`) ||
+		!strings.Contains(w.Body.String(), `"from":"persona","to":"fix-login-2"`) || strings.Contains(w.Body.String(), `"leader"`) {
+		t.Fatalf("dry run: %d %s", w.Code, w.Body)
 	}
 	if w := serve(s, "POST", "/api/v1/tabs/autoname", `{}`); w.Code != 200 || f.sent() != 2 {
 		t.Fatalf("renamed %d: %s", f.sent(), w.Body)

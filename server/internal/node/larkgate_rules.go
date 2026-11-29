@@ -224,13 +224,8 @@ func classifyGateAction(method, path string) (string, int) {
 }
 
 func larkDeletionCall(c larkCall) bool {
-	action := c.Method + " " + c.Path
-	for _, candidate := range larkActions {
-		if candidate.boundary == larkDeletion && candidate.re.MatchString(action) {
-			return true
-		}
-	}
-	return false
+	_, boundary := classifyGateAction(c.Method, c.Path) // the lark module's rules live in modules/lark/larkgate now
+	return boundary == larkgateport.BoundaryDeletion
 }
 
 // larkSummary is the phone card's text: what each write does, then its method, path and body.
@@ -315,6 +310,19 @@ func larkBypassSafe(c larkCall) bool {
 		return false
 	}
 	return httpMethod.MatchString(c.Method) && !strings.Contains(c.Path, "$")
+}
+
+// larkCallCanBypass honors specific extension write confirmation rules even in bypass mode.
+func larkCallCanBypass(gates []proto.CommandGate, c larkCall) bool {
+	if !larkBypassSafe(c) {
+		return false
+	}
+	if c.CLI || c.Gate < 0 || c.Gate >= len(gates) || larkCallRead(gates, c) {
+		return true
+	}
+	rule, ok := firstLark(gates[c.Gate].Rules, c)
+	return !ok || rule.Action != "confirm" ||
+		(rule.Method == "*" && strings.Trim(rule.Path, "/") == "**" && len(rule.Body) == 0)
 }
 
 // larkCallOutwardWrite reports whether c is a gated connector write acting as the owner

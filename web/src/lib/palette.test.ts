@@ -20,7 +20,8 @@ import {
   type MachinePanes,
   type PaletteCommand,
 } from "./palette";
-import { bindingsOf, SHORTCUTS } from "./shortcuts";
+import { bindingsOf } from "./shortcuts";
+import { SCOPE_LABEL, SHORTCUTS } from "./shortcut-catalog";
 import { buildTerminalTree, type PanesResponse } from "./terminals";
 import type { Session } from "./types";
 
@@ -113,7 +114,7 @@ describe("context commands (the hook other modules register into)", () => {
 
 describe("registered commands", () => {
   const all = new Set(SHORTCUTS.map((s) => s.id));
-  const base = { bindings: bindingsOf({}), available: (id: string) => all.has(id), run: () => {}, machines: [] as { id: string; name: string }[] };
+  const base = { bindings: bindingsOf({}), available: (id: string) => all.has(id), run: () => {}, machines: [] as { id: string; name: string }[], shortcuts: SHORTCUTS, scopeLabels: SCOPE_LABEL };
 
   it("lists every available command with its chord, grouped by where it works", () => {
     const list = appCommands(base);
@@ -141,7 +142,7 @@ describe("registered commands", () => {
     const ran: unknown[][] = [];
     const list = appCommands({ ...base, machines: [{ id: "a", name: "Alpha" }, { id: "b", name: "Beta" }], run: (...a) => void ran.push(a) });
     const machines = list.filter((c) => c.id.startsWith("app:machine:"));
-    expect(machines.map((c) => [c.title, c.chord])).toEqual([["切到电脑：Alpha", "Mod+1"], ["切到电脑：Beta", "Mod+2"]]);
+    expect(machines.map((c) => [c.title, c.chord])).toEqual([["切换到电脑：Alpha", "Mod+1"], ["切换到电脑：Beta", "Mod+2"]]);
     machines[1]!.run();
     expect(ran).toEqual([["machine", 2]]);
     expect(list.some((c) => c.id === "app:machine")).toBe(false);

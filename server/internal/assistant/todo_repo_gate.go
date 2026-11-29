@@ -1,10 +1,10 @@
 package assistant
 
 import (
-	"fmt"
-	"strconv"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -67,17 +67,64 @@ const (
 	gateSeverityBlockedCI       = 6
 )
 
+func projectRepoGate(t Todo, bound []repository.TaskRepository) *repoGate {
+	gate := aggregateRepoGate(buildRepoGateInputs(t, bound))
+	if gate != nil && gate.State == repoGateMissingPR {
+		// Keep the target count and missing_pr state. Without a delivery PR there is no blocker to name.
+		gate.BlockingRepo = ""
+	}
+	return gate
+}
+
+// snapshotRepoGate keeps same-repository observations in the legacy task snapshot when todos_v2 is off.
+func snapshotRepoGate(t Todo, bound []repository.TaskRepository, todosV2 bool) *repoGate {
+	if todosV2 {
+		return projectRepoGate(t, bound)
+	}
+
+	prByURL := repoGatePRObservations(t)
+	repos := linkedRepoGateInputs(bound, prByURL)
+	for i, binding := range bound {
+		repo := &repos[i]
+		repoURL := normalizeRepoGateURL(binding.SourceSnapshot.Identity.CanonicalURL)
+		if !repo.IsTarget || repoURL == "" {
+			continue
+		}
+		linked := make(map[string]bool, len(binding.Links))
+		for _, link := range binding.Links {
+			if link.Kind == "pull_request" || strings.TrimSpace(link.Role) == repository.LinkRoleReference {
+				linked[normalizeRepoGateURL(link.CanonicalURL)] = true
+			}
+		}
+		prefix := repoURL + "/"
+		for key, obs := range prByURL {
+			if !linked[key] && strings.HasPrefix(key, prefix) {
+				repo.PRs = append(repo.PRs, toRepoGatePR(obs.URL, obs))
+			}
+		}
+	}
+	return aggregateRepoGate(repos)
+}
+
 // aggregateRepoGate computes a deterministic weakest-link ("barrel rule") delivery gate summary
 // across a to-do's bound repositories. Reference-only repositories (IsTarget == false) are counted
 // in ReferenceCount and strictly ignored for blocking and readiness calculations.
 // Returns nil when repos is empty.
 func aggregateRepoGate(repos []repoGateRepo) *repoGate {
+	gate, _ := assessRepoDelivery(repos)
+	return gate
+}
+
+// assessRepoDelivery reports readiness for review or merge, and the PRs proving that every target has merged.
+func assessRepoDelivery(repos []repoGateRepo) (*repoGate, []string) {
 	if len(repos) == 0 {
-		return nil
+		return nil, nil
 	}
 
 	var targetCount, readyCount, refCount int
 	var worst *repoGateEval
+	var merged []string
+	var mergedTargets int
 
 	for _, repo := range repos {
 		if !repo.IsTarget {
@@ -85,7 +132,11 @@ func aggregateRepoGate(repos []repoGateRepo) *repoGate {
 			continue
 		}
 		targetCount++
-		ev := evaluateTargetRepo(repo)
+		ev, repoMerged := evaluateTargetRepo(repo)
+		if len(repoMerged) > 0 {
+			mergedTargets++
+			merged = append(merged, repoMerged...)
+		}
 		if ev.severity == gateSeverityReady {
 			readyCount++
 			continue
@@ -103,17 +154,20 @@ func aggregateRepoGate(repos []repoGateRepo) *repoGate {
 			ReadyCount:     0,
 			ReferenceCount: refCount,
 			Reason:         "reference_only",
-		}
+		}, nil
 	}
 
 	if worst == nil {
+		if mergedTargets != targetCount {
+			merged = nil
+		}
 		return &repoGate{
 			State:          repoGateReady,
 			TargetCount:    targetCount,
 			ReadyCount:     readyCount,
 			ReferenceCount: refCount,
 			Reason:         "all_targets_ready",
-		}
+		}, merged
 	}
 
 	return &repoGate{
@@ -124,10 +178,10 @@ func aggregateRepoGate(repos []repoGateRepo) *repoGate {
 		BlockingRepo:   worst.repo,
 		BlockingPR:     worst.pr,
 		Reason:         worst.reason,
-	}
+	}, nil
 }
 
-func evaluateTargetRepo(repo repoGateRepo) repoGateEval {
+func evaluateTargetRepo(repo repoGateRepo) (repoGateEval, []string) {
 	name := strings.TrimSpace(repo.RepoLabel)
 	if name == "" {
 		name = strings.TrimSpace(repo.RepoKey)
@@ -135,6 +189,7 @@ func evaluateTargetRepo(repo repoGateRepo) repoGateEval {
 
 	var worst *repoGateEval
 	activeOrMerged := 0
+	var merged []string
 
 	for _, pr := range repo.PRs {
 		state := strings.ToLower(strings.TrimSpace(pr.State))
@@ -142,6 +197,9 @@ func evaluateTargetRepo(repo repoGateRepo) repoGateEval {
 			continue
 		}
 		activeOrMerged++
+		if state == "merged" {
+			merged = append(merged, pr.URL)
+		}
 		ev := evaluateTargetPR(name, pr)
 		if worst == nil || isWeakerEval(ev, *worst) {
 			cp := ev
@@ -155,9 +213,12 @@ func evaluateTargetRepo(repo repoGateRepo) repoGateEval {
 			state:    repoGateMissingPR,
 			repo:     name,
 			reason:   "missing_pr",
-		}
+		}, nil
 	}
-	return *worst
+	if len(merged) != activeOrMerged {
+		merged = nil
+	}
+	return *worst, merged
 }
 
 func evaluateTargetPR(repoName string, pr repoGatePR) repoGateEval {
@@ -285,68 +346,24 @@ func repoGateOpenNonDraftPR(g *repoGate) bool {
 	}
 }
 
-func repoGatePRWait(g *repoGate) *assistantwire.TodoWait {
+func repoGateProjection(g *repoGate) *assistantwire.TodoWait {
 	if !repoGateOpenNonDraftPR(g) {
 		return nil
 	}
-	target := shortRepoGatePRLabel(g.BlockingPR)
-	if target == "" {
-		target = strings.TrimSpace(g.BlockingRepo)
-	}
-	var blockers []assistantwire.TodoWaitPRBlocker
+	var blocker assistantwire.TodoWaitPRBlocker
 	switch g.State {
 	case repoGateBlockedConflict:
-		blockers = append(blockers, assistantwire.TodoWaitPRBlockerConflicts)
+		blocker = assistantwire.TodoWaitPRBlockerConflicts
 	case repoGateBlockedChanges:
-		blockers = append(blockers, assistantwire.TodoWaitPRBlockerChangesRequested)
+		blocker = assistantwire.TodoWaitPRBlockerChangesRequested
 	case repoGateBlockedCI:
-		blockers = append(blockers, assistantwire.TodoWaitPRBlockerChecksFailing)
+		blocker = assistantwire.TodoWaitPRBlockerChecksFailing
 	case repoGateAwaitingReview:
-		blockers = append(blockers, assistantwire.TodoWaitPRBlockerReviewRequired)
+		blocker = assistantwire.TodoWaitPRBlockerReviewRequired
 	case repoGateChecksPending:
 		if strings.EqualFold(strings.TrimSpace(g.Reason), "checks_pending") {
-			blockers = append(blockers, assistantwire.TodoWaitPRBlockerChecksPending)
+			blocker = assistantwire.TodoWaitPRBlockerChecksPending
 		}
 	}
-	return &assistantwire.TodoWait{
-		Kind:       assistantwire.TodoWaitKindPrMerge,
-		WaitingOn:  target,
-		URL:        strings.TrimSpace(g.BlockingPR),
-		PrBlockers: blockers,
-	}
-}
-
-func shortRepoGatePRLabel(raw string) string {
-	clean := strings.TrimSpace(raw)
-	if idx := strings.IndexAny(clean, "#?"); idx >= 0 {
-		clean = clean[:idx]
-	}
-	sep := strings.Index(clean, "://")
-	if sep < 0 {
-		return ""
-	}
-	rest := clean[sep+3:]
-	slash := strings.IndexByte(rest, '/')
-	if slash < 0 {
-		return ""
-	}
-	path := strings.Trim(rest[slash:], "/")
-	if path == "" {
-		return ""
-	}
-	segs := strings.Split(path, "/")
-	if len(segs) < 4 {
-		return ""
-	}
-	n, err := strconv.Atoi(segs[len(segs)-1])
-	if err != nil || n <= 0 {
-		return ""
-	}
-	if segs[len(segs)-2] == "pull" {
-		return fmt.Sprintf("PR #%d", n)
-	}
-	if len(segs) >= 5 && segs[len(segs)-3] == "-" && segs[len(segs)-2] == "merge_requests" {
-		return fmt.Sprintf("MR !%d", n)
-	}
-	return ""
+	return projection.RepoGateWait(strings.TrimSpace(g.BlockingRepo), strings.TrimSpace(g.BlockingPR), blocker)
 }

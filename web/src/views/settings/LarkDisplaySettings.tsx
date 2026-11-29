@@ -6,7 +6,7 @@ import { t } from "../../i18n";
 import { Button, Spinner } from "../../ui/atoms";
 import { Switch } from "./SettingsParts";
 
-export function LarkDisplaySettings() {
+export function LarkDisplaySettings({ hideTitle = false }: { hideTitle?: boolean } = {}) {
   const s = useLarkDisplayState();
   const model = larkDisplayModel();
   const busy = s.loading || s.saving;
@@ -21,10 +21,12 @@ export function LarkDisplaySettings() {
   );
   return (
     <>
-      <div className="flex items-center gap-2 px-4 pt-2.5 pb-1 text-[11.5px] font-medium text-ink-3">
-        <span>{t("settings-larkdisplay.title")}</span>
-        {busy && <Spinner size={10} />}
-      </div>
+      {!hideTitle && (
+        <div className="flex items-center gap-2 px-4 pt-2.5 pb-1 text-[11.5px] font-medium text-ink-3">
+          <span>{t("settings-larkdisplay.title")}</span>
+          {busy && <Spinner size={10} />}
+        </div>
+      )}
       {row("anti_recall", s.snapshot?.anti_recall ?? false, t("settings-larkdisplay.anti_recall"), t("settings-larkdisplay.anti_recall_hint"))}
       {row("show_edit_history", s.snapshot?.show_edit_history ?? false, t("settings-larkdisplay.edit_history"), t("settings-larkdisplay.edit_history_hint"))}
       {s.problem && (

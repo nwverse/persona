@@ -69,84 +69,131 @@ func (s *Service) scheduleFailureTarget(ctx context.Context, t Task) (string, bo
 	return "", false
 }
 
-// handNonOwnerCard intercepts non-six-class interaction cards (agent_permission, agent_question,
-// extension_approval) that were not routed by ask_route or delegable, and hands them to the task's
-// supervisor or the main conversation instead of pushing them to the owner.
-//
-// Cards that genuinely belong to one of the owner's six classes — secrets/forms/elicitations,
-// outward writes (mail_send, comments, etc.), approvals matching userApproval, and unparsed or
-// user-only terminal dialogs (trust folder, delete risk, etc.) — return false so they still reach
-// the owner as before. So do the cards of the assistant's own supervising conversations (the main
-// conversation, the background supervisor, a leader), as askLadder leaves them (supervisorConversation):
-// handed on, such a card was parked where no conversation was woken for it or could hand it up (#15360).
+// handNonOwnerCard gives an internal decision an accountable reviewer and active,
+// durable delivery. The pending interaction owns its answer and expiry; stale
+// relays cannot authorize another occurrence. Owner-only cards stay out of it.
 func (s *Service) handNonOwnerCard(ix proto.Interaction) bool {
+	// Preserve the existing private standalone permission's App-only boundary:
+	// it is neither supervisor-readable nor an alert on another surface.
+	if ix.Private && !secretOrForm(ix) && ix.Kind == proto.IxPermission && s.inputCardSource(ix, false) == cardAgentPermission {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if _, standalone := s.nonOwnerCardTarget(ctx, ix.MachineID, ix.SessionID); standalone && !s.settings(ctx).supervisorConversation(ix.SessionID) {
+			s.fleet.mu.Lock()
+			p := s.fleet.interactions[ix.ID]
+			if p == nil || p.claimed || !p.ix.CreatedAt.Equal(ix.CreatedAt) {
+				s.fleet.mu.Unlock()
+				return true
+			}
+			p.route, p.ix.Delegating = nil, false
+			shown := p.ix
+			s.fleet.mu.Unlock()
+			s.show(shown)
+			return true
+		}
+	}
+	if !s.internalCard(ix) {
+		return false
+	}
 	src := s.inputCardSource(ix, false)
-	if src != cardAgentPermission && src != cardAgentQuestion && src != cardExtensionApproval {
-		return false
-	}
-	if secretOrForm(ix) {
-		return false
-	}
-	if ix.Kind == proto.IxPermission && userApproval(ix) != "" {
-		return false
-	}
-	if ix.Kind == proto.IxScreen && (!supervisedScreen(ix) || userScreen(ix) != "") {
-		return false
-	}
-
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	cfg := s.settings(ctx)
-	if cfg.supervisorConversation(ix.SessionID) {
+	// Keep the explicit bot write-approval route; supervising read-only approvals
+	// use the same accountable internal route as every other internal source.
+	if src == cardAgentPermission && !cfg.supervisorConversation(ix.SessionID) && ix.Kind == proto.IxPermission && s.nonMainAssistantPermission(ctx, ix) && s.larkModule().AskWanted(ctx, ix) {
 		return false
 	}
-	to, standalone := s.nonOwnerCardTarget(ctx, ix.MachineID, ix.SessionID)
-	if to == "" {
-		return false
+	// The owner's own side conversation is the owner talking to the Assistant: its ordinary permission is the
+	// owner's to answer. Routing it to a reviewer cannot work, because interaction_answer refuses any card of an
+	// assistant conversation that is not that conversation's designated supervisor, and it stays unanswerable
+	// until the standalone hold runs out (#17771).
+	if src == cardAgentPermission && ix.Kind == proto.IxPermission && !cfg.supervisorConversation(ix.SessionID) {
+		if c, err := s.assistantConversation(ctx, ix.SessionID); err == nil && c.Assistant {
+			return false
+		}
 	}
-	home := s.canonical(cfg.MachineID)
-	standalonePermission := standalone && src == cardAgentPermission && ix.Kind == proto.IxPermission
-
+	to, home := s.internalReviewer(ctx, ix)
+	if to == "" || home == "" {
+		// Legacy node questions outside the five manager-owned sources keep
+		// their manual-session fallback when Assistant has not been configured.
+		if src == cardAgentQuestion && ix.ToolName != "ask_user" {
+			return false
+		}
+		s.workEvent(ix.MachineID, ix.SessionID, "ask_internal_unavailable", map[string]any{"id": ix.ID, "source": src})
+		_ = s.resolveRemembered(ix.ID, proto.Resolution{Dismiss: true, Reason: "internal_reviewer_unavailable"}, false)
+		return true
+	}
+	_, standalone := s.nonOwnerCardTarget(ctx, ix.MachineID, ix.SessionID)
+	todo := ""
+	if !cfg.supervisorConversation(ix.SessionID) {
+		if t, found := s.taskOf(ctx, s.canonical(ix.MachineID), ix.SessionID); found && t.Supervision != nil {
+			if state := t.Supervision.state(t); state != reviewAccepted && state != reviewCancelled {
+				todo = t.ID
+			}
+		}
+	}
 	s.fleet.mu.Lock()
 	p := s.fleet.interactions[ix.ID]
 	if p == nil || p.claimed || p.told || !p.ix.CreatedAt.Equal(ix.CreatedAt) {
 		s.fleet.mu.Unlock()
-		return false
+		return true // a stale internal announcement must never fall through to an owner push
 	}
 	if p.route != nil {
 		s.fleet.mu.Unlock()
 		return true
 	}
 	now := time.Now()
-	var standaloneUntil time.Time
-	if standalonePermission {
-		remaining := p.ix.ExpiresAt.Sub(now)
-		if home == "" || p.ix.Private || remaining <= 2*superviseTick {
+	until := ix.ExpiresAt
+	if standalone && src == cardAgentPermission && !cfg.supervisorConversation(ix.SessionID) {
+		remaining := ix.ExpiresAt.Sub(now)
+		if remaining <= 2*superviseTick {
 			p.ix.Delegating = false
 			shown := p.ix
 			s.fleet.mu.Unlock()
 			s.show(shown)
 			return true
 		}
-		standaloneUntil = now.Add(min(askHoldFor, remaining/2))
+		until = now.Add(min(askHoldFor, remaining/2))
 	}
 	p.route = &askRoute{
+		todo:            todo,
 		machine:         home,
 		ladder:          []string{to},
 		routedAt:        now,
 		since:           now,
 		held:            now,
-		standaloneUntil: standaloneUntil,
-		parked:          !standalonePermission,
-		reminders:       askRemindMax,
+		standaloneUntil: until,
 	}
 	p.ix.Delegating = true
 	shown := p.ix
 	s.fleet.mu.Unlock()
 	s.show(shown)
 
+	msg := routedCardRelay(ix, src, now, false)
+	if _, err := s.queueRelayDurable(to, msg); err == nil {
+		s.drainAfter(home, to, 0)
+		s.publish(ctx)
+	} else {
+		s.workEvent(ix.MachineID, ix.SessionID, "ask_internal_delivery_failed", map[string]any{"id": ix.ID, "to": to, "reason": "queue_not_durable"})
+		_ = s.resolveRemembered(ix.ID, proto.Resolution{Dismiss: true, Reason: "internal_queue_unavailable"}, false)
+	}
+	s.workEvent(ix.MachineID, ix.SessionID, "ask_routed_nonowner", map[string]any{
+		"to":     to,
+		"source": src,
+		"kind":   ix.Kind,
+		"id":     ix.ID,
+	})
+	return true
+}
+
+func routedCardRelay(ix proto.Interaction, src string, now time.Time, supervisory bool) relayMsg {
 	var b strings.Builder
-	fmt.Fprintf(&b, "Non-owner card (%s) routed to you instead of pushing to the user.\n", src)
+	if supervisory {
+		fmt.Fprintf(&b, "Card (%s) routed to you for a decision.\n", src)
+	} else {
+		fmt.Fprintf(&b, "Non-owner card (%s) routed to you instead of pushing to the user.\n", src)
+	}
 	fmt.Fprintf(&b, "interaction_id=%s kind=%s", ix.ID, ix.Kind)
 	if ix.MachineID != "" {
 		fmt.Fprintf(&b, " machine=%s", ix.MachineID)
@@ -160,37 +207,22 @@ func (s *Service) handNonOwnerCard(ix proto.Interaction) bool {
 	if ask := clip(oneLine(noticeAsk(ix)), 300); ask != "" {
 		fmt.Fprintf(&b, "\n%s", ask)
 	}
-	msg := relayMsg{
-		From:      src,
-		FromTitle: cmp.Or(ix.SessionTitle, ix.ToolName, src),
-		Tool:      src,
-		Text:      b.String(),
-		At:        now.UTC(),
+	return relayMsg{
+		From:       src,
+		FromTitle:  cmp.Or(ix.SessionTitle, ix.ToolName, src),
+		Tool:       src,
+		Text:       b.String(),
+		At:         now.UTC(),
+		Internal:   true,
+		Card:       ix.ID,
+		CardRouted: supervisory,
 	}
-	if standalonePermission {
-		// The active queue waits for the main conversation to be free and retries under the same message ID.
-		// askTick makes the card answerable in the app if it is still waiting at the end of the hold.
-		msg.Card = ix.ID
-		if s.queueRelay(to, msg) > 0 {
-			s.drainAfter(home, to, 0)
-			s.publish(ctx)
-		}
-	} else if _, kept := s.keepRelayLater(to, msg); kept {
-		s.publish(ctx)
-	}
-	s.workEvent(ix.MachineID, ix.SessionID, "ask_routed_nonowner", map[string]any{
-		"to":     to,
-		"source": src,
-		"kind":   ix.Kind,
-		"id":     ix.ID,
-	})
-	return true
 }
 
 var errStandalonePermissionStale = errors.New("the main conversation no longer holds this permission")
 
 func (msg relayMsg) standalonePermission() bool {
-	return msg.Tool == cardAgentPermission && msg.Card != ""
+	return msg.Card != "" && (msg.Tool == cardAgentPermission || msg.Tool == cardAgentQuestion || msg.Tool == cardExtensionApproval || msg.Tool == cardToolPermission || msg.Tool == cardAskUser || msg.Tool == cardConfirmOutbound)
 }
 
 // pendingStandalonePermission binds a relay to the same card and route that queued it.
@@ -198,9 +230,20 @@ func (s *Service) pendingStandalonePermission(to string, msg relayMsg, now time.
 	s.fleet.mu.Lock()
 	defer s.fleet.mu.Unlock()
 	p := s.fleet.interactions[msg.Card]
-	if p == nil || p.claimed || p.route == nil || p.route.at() != to || !p.route.routedAt.Equal(msg.At) ||
-		!now.Before(p.route.standaloneUntil) || !now.Before(p.ix.ExpiresAt) {
+	if !msg.pendingCardWakeAt(p, to, now) {
 		return proto.Interaction{}, false
 	}
 	return p.ix, true
+}
+
+// pendingCardWakeAt checks the original occurrence and the current reviewer
+// while holding fleet.mu. Moving a card to another rung invalidates old wakes.
+func (msg relayMsg) pendingCardWakeAt(p *pending, to string, now time.Time) bool {
+	if p == nil || p.claimed || p.told || p.route == nil || p.route.at() != to || !now.Before(p.ix.ExpiresAt) {
+		return false
+	}
+	if msg.CardRouted {
+		return p.route.held.Equal(msg.At)
+	}
+	return p.route.routedAt.Equal(msg.At) && now.Before(p.route.standaloneUntil)
 }

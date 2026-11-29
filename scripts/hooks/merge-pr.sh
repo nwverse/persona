@@ -1,13 +1,13 @@
 #!/bin/bash
-# Merge a PR only after the privacy scan passes on what it changes (CLAUDE.md "Development workflow"):
+# Merge a PR only after the privacy scan passes on what it changes (docs/operations/development-workflow.md "Development workflow"):
 #   scripts/hooks/merge-pr.sh <PR number>
 # Reads the PR once, scans its commits on top of its base and the squash commit's message (`<title> (#N)` and the body)
 # with this machine's private values (docs/operations/testing.md "Privacy scan"), then squash-merges exactly the head
 # and the message it scanned and deletes the branch. CI cannot do this: it does not have the values.
 # It also refuses a merge that would leave the fixed-sleep or web font ratchet failing on main for a file the PR changes
-# (scripts/ci/changed_ratchets.py, #7977): CI runs those on main only on a schedule. And it refuses a PR that changes
-# Persona Core without the `core-change` label and a reason (scripts/hooks/core-change-check.py, #14916), and one that
-# adds a weak type to the contract packages or the hub's handlers, counted on the merge result
+# (scripts/ci/changed_ratchets.py, #7977): CI runs those on main only on a schedule. A PR that changes Persona Core gets
+# strict Core review instead of a required label (scripts/hooks/core-change-check.py, advisory since #17195), and one that
+# adds a weak type to the contract packages or the hub's handlers is refused, counted on the merge result
 # (scripts/ci/merge_wire_types.py).
 set -euo pipefail
 expect_head="${PR_WATCH_EXPECT_HEAD:-}"
@@ -91,25 +91,51 @@ PY
 { IFS= read -r head; IFS= read -r branch; IFS= read -r same_repo; IFS= read -r base; } < "$tmp/fields"
 subject="$(<"$tmp/subject")"
 [ -z "$expect_head" ] || [ "$head" = "$expect_head" ] || { echo "merge-pr: the PR head differs from the reviewed head" >&2; exit 1; }
-# The fetched sha, not origin/<base>: that ref only moves when the clone's fetch refspec maps it.
-git -C "$root" fetch -q origin "refs/heads/$base"
-base_sha="$(git -C "$root" rev-parse FETCH_HEAD)"
+# The fetched sha, not origin/<base>: that ref only moves when the clone's fetch refspec maps it. Each fetch lands in
+# its own per-PR ref, never FETCH_HEAD, which belongs to the whole checkout: another fetch in it (the watcher preparing
+# a worktree in the same clone, #16759) would replace the value between these two lines.
+base_ref="refs/merge-pr/$pr/base"
+head_ref="refs/merge-pr/$pr/head"
+git -C "$root" fetch -q origin "+refs/heads/$base:$base_ref"
+base_sha="$(git -C "$root" rev-parse "$base_ref")"
 [ -z "$expect_base" ] || [ "$base_sha" = "$expect_base" ] || { echo "merge-pr: the PR base differs from the reviewed base" >&2; exit 1; }
-git -C "$root" fetch -q origin "pull/$pr/head"
-[ "$(git -C "$root" rev-parse FETCH_HEAD)" = "$head" ] || { echo "merge-pr: the PR moved while fetching; run it again" >&2; exit 1; }
+git -C "$root" fetch -q origin "+pull/$pr/head:$head_ref"
+[ "$(git -C "$root" rev-parse "$head_ref")" = "$head" ] || { echo "merge-pr: the PR moved while fetching; run it again" >&2; exit 1; }
 python3 "$root/scripts/privacy_check.py" --range "$base_sha..$head" --message "$tmp/message" \
   || { echo "merge-pr: #$pr not merged: fix the hits above in the PR first" >&2; exit 1; }
 # Only the files the PR changes, as the merge leaves them: a file main already fails is left to its own fix.
 python3 "$root/scripts/ci/changed_ratchets.py" --root "$root" --base "$base_sha" --head "$head" \
   || { echo "merge-pr: #$pr not merged: fix the ratchet failures above in the PR first" >&2; exit 1; }
-# A PR that changes Persona Core carries the `core-change` label and says why (schema/core-paths.txt, #14916). The
-# label and description come from the snapshot above; the changed files from the diff of the verified head itself
-# (no renames: a moved file lists both names), never from the PR files API, which follows the PR if it moves after
-# the check. Module-only, docs-only and tests-only PRs pass untouched.
+# A PR that changes Persona Core gets strict Core review instead of a required label (#17195). The core-change check
+# is advisory: it reports which core files changed and whether a label / reason section is present, but does not block
+# the merge. The label and description come from the snapshot above; the changed files from the diff of the verified
+# head itself (no renames: a moved file lists both names), never from the PR files API, which follows the PR if it moves.
+# Module-only, docs-only and tests-only PRs pass untouched.
 git -C "$root" diff --no-renames --name-only -z "$base_sha...$head" > "$tmp/changed-files" \
   || { echo "merge-pr: could not list the files #$pr changes" >&2; exit 1; }
-python3 "$root/scripts/hooks/core-change-check.py" --snapshot "$tmp/pr.json" --files-from "$tmp/changed-files" "$pr" \
-  || { echo "merge-pr: #$pr not merged: it changes Persona Core; fix what the check above asks for first" >&2; exit 1; }
+# A web PR's final build line is part of its evidence (docs/web/web.md "Running it"). Re-surface it when the room it
+# reports is below FIRST_SCREEN_LOW_ROOM at this head. This is deliberately advisory: no second build, no new failure,
+# and non-web PRs return before reading either the source or the body. The last such line is the final build's.
+python3 - "$root" "$head" "$tmp/changed-files" "$tmp/body" <<'PY' || echo "merge-pr: first-screen advisory unavailable; merge continues" >&2
+import re, subprocess, sys
+root, head, files_path, body_path = sys.argv[1:]
+files = open(files_path, "rb").read().split(b"\0")
+if not any(path.startswith(b"web/") for path in files):
+    raise SystemExit(0)
+body = open(body_path, encoding="utf-8").read()
+lines = list(re.finditer(r"startup-preload: first screen[^\n]*?;\s*(-?[\d,]+) B left under FIRST_SCREEN_BUDGET \([A-Za-z0-9-]+\)[^\n]*", body))
+if not lines:
+    raise SystemExit(0)
+source = subprocess.run(["git", "-C", root, "show", f"{head}:web/src/startup-preload.ts"], capture_output=True, text=True).stdout
+threshold = re.search(r"export const FIRST_SCREEN_LOW_ROOM = ([\d_]+);", source)
+if not threshold:
+    raise SystemExit(0)
+reported = lines[-1]
+room = int(reported.group(1).replace(",", ""))
+if room < int(threshold.group(1).replace("_", "")):
+    print("merge-pr: web first-screen advisory: " + reported.group(0).strip().strip("`"))
+PY
+python3 "$root/scripts/hooks/core-change-check.py" --snapshot "$tmp/pr.json" --files-from "$tmp/changed-files" "$pr"
 # The merge as it will land, counted: a weak type the PR adds to the contract packages or the hub's handlers is refused
 # here, not found on main later (scripts/ci/merge_wire_types.py, #15397). Needs Go; without it nothing is merged.
 python3 "$root/scripts/ci/merge_wire_types.py" --root "$root" --base "$base_sha" --head "$head" \

@@ -811,15 +811,15 @@ export struct SessionTools {
       }
         .width(34 * Math.min(this.env.fontScale, Tokens.interfaceFontMaxScale))
         .height(34 * Math.min(this.env.fontScale, Tokens.interfaceFontMaxScale))
-        .borderRadius(10)
+        .borderRadius(Tokens.radiusControl)
         .backgroundColor(binding.value.ignored
           ? Colors.subtle
           : binding.value.directory
             ? Colors.accentWell
             : this.isCodeFileName(binding.value.name)
-              ? (this.env.dark ? '#24B0A8FF' : '#145B4FD6')
-              : (this.env.dark ? '#18FFFFFF' : '#0E000000'))
-        .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: 10 })
+              ? Colors.aiWash
+              : Colors.pressOverlay)
+        .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: Tokens.radiusControl })
         .flexShrink(0)
         .id('session.fileRow.icon.'+binding.value.path)
       Column({space:2}) {
@@ -839,9 +839,9 @@ export struct SessionTools {
           .textAlign(TextAlign.Center)
           .width(20)
           .height(20)
-          .borderRadius(6)
+          .borderRadius(Tokens.radiusBadge)
           .backgroundColor(this.gitMarkFill(this.workspace.fileGitMark(binding.value)))
-          .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: Colors.styleID === 'glass' ? Color.Transparent : this.gitMarkColor(this.workspace.fileGitMark(binding.value)), radius: 6 })
+          .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: Colors.styleID === 'glass' ? Color.Transparent : this.gitMarkColor(this.workspace.fileGitMark(binding.value)), radius: Tokens.radiusBadge })
           .id('session.files.git_mark.'+binding.value.path)
       }
       if (binding.value.directory) SymbolGlyph(Symbols.expand).fontSize('12vp').fontColor([Colors.tertiary])
@@ -913,26 +913,96 @@ export struct SessionTools {
         .bindContextMenu(this.pathMenu,ResponseType.LongPress).id('session.files.path')
     },(owner:string) => owner)
   }
+  @Builder compactFolderBreadcrumbBar() {
+    Button({ type: ButtonType.Normal }) {
+      Row({ space: 6 }) {
+        SymbolGlyph((this.pathCrumbs[this.pathCrumbs.length - 1]?.home) ? $r('sys.symbol.house') : Symbols.folder)
+          .fontSize(Tokens.interfaceFontVp(13, nativeEnvironment.fontScale))
+          .fontColor([Colors.link])
+          .flexShrink(0)
+        Text(
+          (this.pathCrumbs[this.pathCrumbs.length - 1]?.home)
+            ? tr('file_crumb_home')
+            : (this.pathCrumbs[this.pathCrumbs.length - 1]?.title || this.workspace.currentPath)
+        )
+          .fontSize(Tokens.interfaceFontVp(13, nativeEnvironment.fontScale))
+          .fontWeight(FontWeight.Bold)
+          .fontColor(Colors.ink)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .textAlign(TextAlign.Start)
+          .layoutWeight(1)
+        if (this.pathCrumbs[this.pathCrumbs.length - 1]?.session) {
+          Text(tr('file_crumb_session'))
+            .fontSize(Tokens.interfaceFontVp(11, nativeEnvironment.fontScale))
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Colors.link)
+            .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+            .backgroundColor(Colors.accentWell)
+            .borderRadius(Tokens.capsule)
+            .maxLines(1)
+            .flexShrink(0)
+        }
+        SymbolGlyph(Symbols.down)
+          .fontSize('10vp')
+          .fontColor([Colors.tertiary])
+          .flexShrink(0)
+      }
+      .width('100%')
+      .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+      .alignItems(VerticalAlign.Center)
+    }
+    .width('100%')
+    .constraintSize({ minHeight: 34 })
+    .padding(0)
+    .backgroundColor(Colors.control)
+    .borderRadius(Tokens.capsule)
+    .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: this.cardRim(), radius: Tokens.capsule })
+    .accessibilityText(
+      ((this.pathCrumbs[this.pathCrumbs.length - 1]?.home)
+        ? tr('file_crumb_home')
+        : (this.pathCrumbs[this.pathCrumbs.length - 1]?.title || this.workspace.currentPath)) +
+      (this.pathCrumbs[this.pathCrumbs.length - 1]?.session ? ', ' + tr('file_crumb_session') : '')
+    )
+    .bindMenu(this.pathMenu)
+    .id('session.files.path')
+  }
+  @Builder folderNavButtons(buttonWidth: number, buttonHeight: number, glyphSize: string) {
+    Button({ type: ButtonType.Circle }) { SymbolGlyph(Symbols.collapse).fontSize(glyphSize).fontColor([Colors.ink]) }
+      .width(buttonWidth).height(buttonHeight).padding(0).backgroundColor(Colors.control)
+      .border({ width: 0.5, color: this.cardRim(), radius: buttonHeight / 2 })
+      .enabled(this.workspace.folderBack.length > 0)
+      .accessibilityText(tr('session_folder_back')).onClick(() => { Haptics.tap(); this.folderHistory(false); }).id('session.files.back')
+    Button({ type: ButtonType.Circle }) { SymbolGlyph(Symbols.expand).fontSize(glyphSize).fontColor([Colors.ink]) }
+      .width(buttonWidth).height(buttonHeight).padding(0).backgroundColor(Colors.control)
+      .border({ width: 0.5, color: this.cardRim(), radius: buttonHeight / 2 })
+      .enabled(this.workspace.folderForward.length > 0)
+      .accessibilityText(tr('session_folder_forward')).onClick(() => { Haptics.tap(); this.folderHistory(true); }).id('session.files.forward')
+    Button({ type: ButtonType.Circle }) { SymbolGlyph($r('sys.symbol.arrow_up')).fontSize(glyphSize).fontColor([Colors.link]).id('session.files.parent') }
+      .width(buttonWidth).height(buttonHeight).padding(0).backgroundColor(Colors.control)
+      .border({ width: 0.5, color: this.cardRim(), radius: buttonHeight / 2 })
+      .enabled(parentFolder(this.workspace.currentPath) !== this.workspace.currentPath && !!parentFolder(this.workspace.currentPath))
+      .accessibilityText(parentFolder(this.workspace.currentPath)).onClick(() => { Haptics.tap(); this.goFolder(parentFolder(this.workspace.currentPath)); }).id('session.files.up')
+  }
   @Builder folderBar() {
     Column({space:5}) {
-      Row({space:Tokens.gap}) {
-        Button({type:ButtonType.Circle}) { SymbolGlyph(Symbols.collapse).fontSize('16vp').fontColor([Colors.ink]) }
-          .width(this.fileNavigationHeight+10).height(this.fileNavigationHeight).padding(0).backgroundColor(Colors.control)
-          .border({width:0.5,color:this.cardRim(),radius:this.fileNavigationHeight/2})
-          .enabled(this.workspace.folderBack.length>0)
-          .accessibilityText(tr('session_folder_back')).onClick(() => { Haptics.tap(); this.folderHistory(false); }).id('session.files.back')
-        Button({type:ButtonType.Circle}) { SymbolGlyph(Symbols.expand).fontSize('16vp').fontColor([Colors.ink]) }
-          .width(this.fileNavigationHeight+10).height(this.fileNavigationHeight).padding(0).backgroundColor(Colors.control)
-          .border({width:0.5,color:this.cardRim(),radius:this.fileNavigationHeight/2})
-          .enabled(this.workspace.folderForward.length>0)
-          .accessibilityText(tr('session_folder_forward')).onClick(() => { Haptics.tap(); this.folderHistory(true); }).id('session.files.forward')
-        Button({type:ButtonType.Circle}) { SymbolGlyph($r('sys.symbol.arrow_up')).fontSize('16vp').fontColor([Colors.link]).id('session.files.parent') }
-          .width(this.fileNavigationHeight+10).height(this.fileNavigationHeight).padding(0).backgroundColor(Colors.control)
-          .border({width:0.5,color:this.cardRim(),radius:this.fileNavigationHeight/2})
-          .enabled(parentFolder(this.workspace.currentPath) !== this.workspace.currentPath && !!parentFolder(this.workspace.currentPath))
-          .accessibilityText(parentFolder(this.workspace.currentPath)).onClick(() => { Haptics.tap(); this.goFolder(parentFolder(this.workspace.currentPath)); }).id('session.files.up')
-        this.folderBreadcrumbs()
-      }.width('100%')
+      if (this.isCompactPane) {
+        Row({space:6}) {
+          this.folderNavButtons(36, 36, '14vp')
+          Blank().layoutWeight(1)
+          Button({type:ButtonType.Circle}) { this.horizontalMenuGlyph() }
+            .width(36).height(36).padding(0).backgroundColor(Colors.control)
+            .border({width:0.5,color:this.cardRim(),radius:Tokens.radiusCapsule})
+            .bindMenu(this.fileMenu).accessibilityText(tr('more')).id('session.files.more')
+            .bindSheet($$this.transferOpen,this.fileTransferForm(),{title:{title:tr('file_transfer_title')},height:SheetSize.LARGE,showClose:true})
+        }.width('100%').alignItems(VerticalAlign.Center)
+        this.compactFolderBreadcrumbBar()
+      } else {
+        Row({space:Tokens.gap}) {
+          this.folderNavButtons(this.fileNavigationHeight + 10, this.fileNavigationHeight, '16vp')
+          this.folderBreadcrumbs()
+        }.width('100%')
+      }
       if (this.editingPath) Row({space:5}) {
         TextInput({text:this.pathDraft,placeholder:tr('path')}).layoutWeight(1).height(Math.max(44,20*nativeEnvironment.fontScale+12)).fontSize(15)
           .onChange((v:string) => this.pathDraft=v).onSubmit(() => this.openPath()).id('session.files.path_input')
@@ -954,11 +1024,13 @@ export struct SessionTools {
               .accessibilityText(tr('clear')).onClick(() => { this.fileQuery=''; this.fileSearchField.stopEditing(); }).id('session.files.query.clear')
           }
         }.height(Math.max(34,20*Math.min(nativeEnvironment.fontScale,Tokens.interfaceScaleFor(15))+9))
-          .layoutWeight(1).backgroundColor(Colors.tertiaryFill).borderRadius(22)
+          .layoutWeight(1).backgroundColor(Colors.tertiaryFill).borderRadius(Tokens.radiusPanel)
         else Blank().layoutWeight(1)
-        Button({type:ButtonType.Circle}) { this.horizontalMenuGlyph() }
-          .width(44).height(44).padding(0).backgroundColor(Colors.control).bindMenu(this.fileMenu).accessibilityText(tr('more')).id('session.files.more')
-          .bindSheet($$this.transferOpen,this.fileTransferForm(),{title:{title:tr('file_transfer_title')},height:SheetSize.LARGE,showClose:true})
+        if (!this.isCompactPane) {
+          Button({type:ButtonType.Circle}) { this.horizontalMenuGlyph() }
+            .width(44).height(44).padding(0).backgroundColor(Colors.control).bindMenu(this.fileMenu).accessibilityText(tr('more')).id('session.files.more')
+            .bindSheet($$this.transferOpen,this.fileTransferForm(),{title:{title:tr('file_transfer_title')},height:SheetSize.LARGE,showClose:true})
+        }
       }.width('100%').id('session.files.find')
     }.padding({left:this.paneHorizontalPadding(),right:this.paneHorizontalPadding(),top:this.paneTopPadding(5),bottom:this.isCompactPane ? 6 : 8}).width('100%')
   }
@@ -1152,8 +1224,8 @@ export struct SessionTools {
           Text(this.workspace.selectedFileText).fontFamily('monospace').fontSize(13).lineHeight('20fp').fontColor(Colors.ink).copyOption(CopyOptions.LocalDevice)
             .width('100%').textAlign(TextAlign.Start).padding(14)
         }.layoutWeight(1).width('100%').align(Alignment.TopStart)
-          .backgroundColor(Colors.codeCanvas).borderRadius(14).clip(true)
-          .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: this.cardRim(), radius: 14 })
+          .backgroundColor(Colors.codeCanvas).borderRadius(Tokens.radiusCard).clip(true)
+          .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: this.cardRim(), radius: Tokens.radiusCard })
           .shadow(PhoneStyle.cardElevation(this.env.dark))
         if (this.workspace.fileHasMore) Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('load_more')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('load_more', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('load_more')).bindTips(tr('load_more')).onClick(() => { Haptics.tap(); this.workspace.loadMoreText(); })
         if (this.workspace.fileTruncated && !this.workspace.fileHasMore) Text(tr('session_tools_truncated')).fontSize(Tokens.meta).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta))
@@ -1219,7 +1291,7 @@ export struct SessionTools {
   private gitMarkFill(mark:string):ResourceColor {
     if (mark==='A' || mark==='U' || mark==='?' || mark==='??') return Colors.codeAddedFill;
     if (mark==='D' || mark==='!') return Colors.codeRemovedFill;
-    if (mark==='M' || mark==='R') return this.env.dark ? '#28E3B341' : '#208A6A00';
+    if (mark==='M' || mark==='R') return Colors.workingWash;
     return Colors.subtle;
   }
   private gitDate(value:string):string {
@@ -1236,9 +1308,9 @@ export struct SessionTools {
     }
       .width(this.gitMetric(22,28,22))
       .aspectRatio(1)
-      .borderRadius(7)
+      .borderRadius(Tokens.radiusBadge)
       .backgroundColor(this.gitMarkFill(mark))
-      .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: Colors.styleID === 'glass' ? Color.Transparent : this.gitMarkColor(mark), radius: 7 })
+      .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: Colors.styleID === 'glass' ? Color.Transparent : this.gitMarkColor(mark), radius: Tokens.radiusBadge })
       .flexShrink(0)
       .id(identity)
   }
@@ -1286,7 +1358,7 @@ export struct SessionTools {
                 Text(this.workspace.gitPullState==='pulling' ? tr('session_git_pulling') : tr('pull')+
                   (Wire.number(this.workspace.gitStatus,'behind')>0 ? ' '+Wire.number(this.workspace.gitStatus,'behind') : ''))
                   .fontSize(12).maxFontScale(Tokens.navigationTextMaxScale).fontColor(Colors.link)
-              }.padding({left:8,right:8,top:3,bottom:3}).backgroundColor(Colors.selection).borderRadius(16)
+              }.padding({left:8,right:8,top:3,bottom:3}).backgroundColor(Colors.selection).borderRadius(Tokens.radiusCapsule)
             }.height(44).padding(0).backgroundColor(Color.Transparent).enabled(this.workspace.canPullGit())
               .accessibilityText(tr('session_git_pull_latest')).onClick(() => this.workspace.pullGit()).id('session.git.pull')
           }
@@ -1295,7 +1367,7 @@ export struct SessionTools {
               Row({space:3}) {
                 SymbolGlyph($r('sys.symbol.arrow_up')).fontSize('12vp').fontColor([Colors.link])
                 Text(tr('session_tools_push')).fontSize(12).maxFontScale(Tokens.navigationTextMaxScale).fontColor(Colors.link)
-              }.padding({left:8,right:8,top:3,bottom:3}).backgroundColor(Colors.selection).borderRadius(16)
+              }.padding({left:8,right:8,top:3,bottom:3}).backgroundColor(Colors.selection).borderRadius(Tokens.radiusCapsule)
             }.height(44).padding(0).backgroundColor(Color.Transparent).enabled(this.workspace.canWriteGit())
               .onClick(() => this.confirmGitWrite(Wire.text(this.workspace.gitStatus,'upstream') ? 'push' : 'publish')).id('session.git.push')
           }
@@ -1360,7 +1432,7 @@ export struct SessionTools {
             Text(tr('session_git_create_pr')).fontSize(15).maxFontScale(Tokens.navigationTextMaxScale).maxLines(1)
               .fontColor(this.workspace.branchPushedForPr() ? Colors.link : Colors.secondary).textAlign(TextAlign.Center)
               .constraintSize({minHeight:this.gitMetric(34.3,36.3,34)}).padding({left:12,right:12})
-              .border({width:Tokens.divider,color:Colors.divider,radius:24})
+              .border({width:Tokens.divider,color:Colors.divider,radius:Tokens.radiusCapsule})
           }.height(44).padding(0).constraintSize({maxWidth:'52%'}).backgroundColor(Color.Transparent)
             .enabled(this.workspace.canWriteGit() && this.workspace.branchPushedForPr())
             .onClick(() => this.openGitSheet('pr_create')).id('session.git.pr.create')
@@ -1394,7 +1466,7 @@ export struct SessionTools {
       if (this.workspace.canWriteGit()) Button({type:ButtonType.Normal}) {
         Stack() {
           if (binding.value.staged) Text(binding.value.unstaged ? '−' : '✓').fontWeight(FontWeight.Bold).fontSize('13vp').fontColor(Colors.onAction)
-        }.width(16).height(16).border({width:1.2,color:binding.value.staged ? Colors.positive : Colors.secondary,radius:3})
+        }.width(16).height(16).border({width:1.2,color:binding.value.staged ? Colors.positive : Colors.secondary,radius:Tokens.spaceXs})
           .backgroundColor(binding.value.staged ? Colors.positive : Color.Transparent)
       }.width(this.gitMetric(44,57.7,44)).height(this.gitMetric(44,57.7,44)).padding(0).backgroundColor(Color.Transparent)
         .accessibilityText(tr(binding.value.staged && !binding.value.unstaged ? 'session_tools_unstage' : 'session_tools_stage')+' '+binding.value.path)
@@ -1469,7 +1541,7 @@ export struct SessionTools {
       Button({type:ButtonType.Circle}) {
         SymbolGlyph(this.patchSubpage() ? Symbols.collapse : $r('sys.symbol.xmark')).fontSize('19vp').fontColor([Colors.ink])
           .width(this.phoneGitReader ? 36 : 44).height(this.phoneGitReader ? 36 : 44)
-          .backgroundColor(Colors.surface).border({width:Tokens.divider,color:Colors.divider,radius:22})
+          .backgroundColor(Colors.surface).border({width:Tokens.divider,color:Colors.divider,radius:Tokens.radiusCapsule})
       }.width(44).height(44).padding(0).backgroundColor(Color.Transparent)
         .accessibilityText(tr(this.patchSubpage() ? 'back' : 'close')).onClick(() => {
           if (this.patchSubpage()) { this.commitFilePath=''; this.showCommitPatch=false; } else this.gitSheetOpen=false;
@@ -1488,7 +1560,7 @@ export struct SessionTools {
       if (this.gitSheetMode==='diff' && this.workspace.gitDiff || this.gitSheetMode==='history' && Wire.text(this.workspace.gitShow,'diff') && (!this.phoneGitReader || this.patchSubpage())) {
         Button({type:ButtonType.Circle}) {
           Stack() { this.horizontalMenuGlyph() }.width(this.phoneGitReader ? 36 : 44).height(this.phoneGitReader ? 36 : 44)
-            .backgroundColor(Colors.surface).border({width:Tokens.divider,color:Colors.divider,radius:22})
+            .backgroundColor(Colors.surface).border({width:Tokens.divider,color:Colors.divider,radius:Tokens.radiusCapsule})
         }.width(44).height(44).padding(0).backgroundColor(Color.Transparent)
           .bindMenu(this.gitSheetMenu).accessibilityText(tr('more')).id('session.git.sheet.more')
       } else Blank().width(44)
@@ -1595,7 +1667,7 @@ export struct SessionTools {
       Button({type:ButtonType.Normal}) {
         Stack() {
           if (this.filterCount('staged')) Text(this.workspace.allFilesStaged() ? '✓' : '−').fontSize('12vp').fontWeight(FontWeight.Bold).fontColor(Colors.onAction)
-        }.width(16).height(16).border({width:1.2,color:this.filterCount('staged') ? Colors.positive : Colors.secondary,radius:3})
+        }.width(16).height(16).border({width:1.2,color:this.filterCount('staged') ? Colors.positive : Colors.secondary,radius:Tokens.spaceXs})
           .backgroundColor(this.filterCount('staged') ? Colors.positive : Color.Transparent)
       }.width(this.gitMetric(44,57.7,40)).height(this.gitMetric(44,57.7,44)).padding(0).backgroundColor(Color.Transparent).enabled(this.workspace.canWriteGit())
         .accessibilityText(tr(this.workspace.allFilesStaged() ? 'session_git_unstage_all' : 'session_git_stage_all'))
@@ -1607,13 +1679,13 @@ export struct SessionTools {
       }.layoutWeight(1).alignItems(HorizontalAlign.Start)
       Button({type:ButtonType.Capsule}) {
         Text(tr('session_git_commit_action')).fontSize(15).maxFontScale(Tokens.navigationTextMaxScale).fontColor(Colors.onAction)
-          .padding({left:12,right:12}).height(this.gitMetric(34.3,41.7,38)).backgroundColor(Colors.action).borderRadius(24)
+          .padding({left:12,right:12}).height(this.gitMetric(34.3,41.7,38)).backgroundColor(Colors.action).borderRadius(Tokens.radiusCapsule)
           .borderWidth(Colors.systemControls ? 0.67 : 0).borderColor(Colors.prominentRim)
       }.height(this.gitMetric(44,57.7,44)).padding(0)
         .enabled(this.workspace.canWriteGit() && !!Wire.text(this.workspace.gitStatus,'branch') && this.filterCount('staged') > 0)
         .backgroundColor(Color.Transparent).onClick(() => this.openGitSheet('commit')).id('session.git.commit.new')
     }.width('100%').padding({left:4,right:12,top:4,bottom:4}).backgroundColor(Colors.surface)
-      .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:this.cardRim(),radius:26}).borderRadius(26)
+      .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:this.cardRim(),radius:Tokens.radiusPanel}).borderRadius(Tokens.radiusPanel)
       .shadow(PhoneStyle.cardElevation(this.env.dark))
       .id('session.git.staged_summary')
   }
@@ -1646,8 +1718,8 @@ export struct SessionTools {
               Row({space:7}) {
                 SymbolGlyph(this.workspace.gitFiles.length ? Symbols.filter : Symbols.check).fontSize('16vp').fontColor([this.workspace.gitFiles.length ? Colors.secondary : Colors.positive])
                 Text(tr(!this.workspace.gitFiles.length ? 'session_tools_clean' : 'no_results')).fontSize(15).maxFontScale(Tokens.interfaceScaleFor(15)).fontColor(Colors.secondary)
-              }.width('100%').padding(14).borderRadius(14).backgroundColor(Colors.surface)
-                .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: this.cardRim(), radius: 14 })
+              }.width('100%').padding(14).borderRadius(Tokens.radiusCard).backgroundColor(Colors.surface)
+                .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: this.cardRim(), radius: Tokens.radiusCard })
             }
           }
           if (this.workspace.gitCommits.length) ListItem() {
@@ -1741,20 +1813,20 @@ export struct SessionTools {
           .fontColor(Colors.secondary)
           .padding({ left: 7, right: 7, top: 3, bottom: 3 })
           .backgroundColor(Colors.codeHunk)
-          .borderRadius(7)
+          .borderRadius(Tokens.radiusBadge)
       }
       Row({ space: 5 }) {
         if (summarizeUnifiedDiff(patch).additions > 0) {
           Text('+' + String(summarizeUnifiedDiff(patch).additions))
             .fontSize(12).maxFontScale(Tokens.interfaceScaleFor(12)).fontFamily('monospace').fontWeight(FontWeight.Bold)
             .fontColor(Colors.diffAdded).padding({ left: 6, right: 6, top: 3, bottom: 3 })
-            .backgroundColor(Colors.codeAddedFill).borderRadius(7)
+            .backgroundColor(Colors.codeAddedFill).borderRadius(Tokens.radiusBadge)
         }
         if (summarizeUnifiedDiff(patch).deletions > 0) {
           Text('−' + String(summarizeUnifiedDiff(patch).deletions))
             .fontSize(12).maxFontScale(Tokens.interfaceScaleFor(12)).fontFamily('monospace').fontWeight(FontWeight.Bold)
             .fontColor(Colors.diffRemoved).padding({ left: 6, right: 6, top: 3, bottom: 3 })
-            .backgroundColor(Colors.codeRemovedFill).borderRadius(7)
+            .backgroundColor(Colors.codeRemovedFill).borderRadius(Tokens.radiusBadge)
         }
       }
       Blank().layoutWeight(1)
@@ -1766,15 +1838,15 @@ export struct SessionTools {
       }
         .height(28).padding({ left: 10, right: 10 })
         .backgroundColor(Colors.control)
-        .border({ width: 0.5, color: this.cardRim(), radius: 14 })
+        .border({ width: 0.5, color: this.cardRim(), radius: Tokens.radiusCapsule })
         .onClick(() => this.copyText(patch))
         .id('session.git.diff.copy_pill')
     }
       .width('100%')
       .padding({ left: 12, right: 10, top: 8, bottom: 8 })
       .backgroundColor(Colors.surface)
-      .borderRadius(12)
-      .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: this.cardRim(), radius: 12 })
+      .borderRadius(Tokens.radiusCard)
+      .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: this.cardRim(), radius: Tokens.radiusCard })
       .alignItems(VerticalAlign.Center)
   }
   @Builder diffViewer() {
@@ -1783,13 +1855,13 @@ export struct SessionTools {
         ForEach(['session_tools_unstaged','session_tools_staged'],(key:string,i:number) => {
           Button(tr(key),{type:ButtonType.Normal}).layoutWeight(1).height(40).fontSize(14).maxFontScale(Tokens.navigationTextMaxScale).fontWeight(FontWeight.Medium).padding(0)
             .fontColor(this.workspace.gitDiffStaged===(i===1) ? Colors.ink : Colors.secondary)
-            .backgroundColor(this.workspace.gitDiffStaged===(i===1) ? Colors.surface : Color.Transparent).borderRadius(9)
-            .shadow(this.workspace.gitDiffStaged===(i===1) ? PhoneStyle.surfaceShadow({ radius: 4, color: this.env.dark ? '#28000000' : '#10000000', offsetY: 1 }) : { radius: 0, color: Color.Transparent })
+            .backgroundColor(this.workspace.gitDiffStaged===(i===1) ? Colors.surface : Color.Transparent).borderRadius(Tokens.radiusControl - 1)
+            .shadow(this.workspace.gitDiffStaged===(i===1) ? PhoneStyle.surfaceShadow({ radius: 4, color: Colors.hairlineGlass, offsetY: 1 }) : { radius: 0, color: Color.Transparent })
             .onClick(() => { if (this.workspace.gitDiffStaged!==(i===1)) { Haptics.selection(); this.workspace.gitDiffStaged=i===1; this.workspace.loadGitDiff(); } })
             .id(i ? 'session.git.diff.staged' : 'session.git.diff.unstaged')
         },(key:string) => key)
-      }.width('100%').padding(3).borderRadius(12).backgroundColor(Colors.control)
-        .border({ width: 0.5, color: this.cardRim(), radius: 12 })
+      }.width('100%').padding(3).borderRadius(Tokens.radiusControl).backgroundColor(Colors.control)
+        .border({ width: 0.5, color: this.cardRim(), radius: Tokens.radiusControl })
         .margin({ left: this.phoneGitReader ? 12 : 0, right: this.phoneGitReader ? 12 : 0 })
       if (this.workspace.gitDiffError) Row() {
         Text(trError(this.workspace.gitDiffError)).fontSize(14).maxFontScale(Tokens.interfaceScaleFor(14)).fontColor(Colors.danger).layoutWeight(1)
@@ -1805,9 +1877,9 @@ export struct SessionTools {
             .width('100%')
             .layoutWeight(1)
             .backgroundColor(Colors.codeCanvas)
-            .borderRadius(14)
+            .borderRadius(Tokens.radiusCard)
             .clip(true)
-            .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: this.cardRim(), radius: 14 })
+            .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: this.cardRim(), radius: Tokens.radiusCard })
             .shadow(PhoneStyle.cardElevation(this.env.dark))
         }
           .width('100%')
@@ -1869,11 +1941,11 @@ export struct SessionTools {
   @Builder lineCounts(added:number,deleted:number) {
     if (added > 0) {
       Text('+'+added).fontSize(11.5).maxFontScale(Tokens.interfaceScaleFor(11.5)).fontFamily('monospace').fontWeight(FontWeight.Medium)
-        .fontColor(Colors.diffAdded).padding({left:5,right:5,top:2,bottom:2}).backgroundColor(Colors.codeAddedFill).borderRadius(6)
+        .fontColor(Colors.diffAdded).padding({left:5,right:5,top:2,bottom:2}).backgroundColor(Colors.codeAddedFill).borderRadius(Tokens.radiusBadge)
     }
     if (deleted > 0) {
       Text('−'+deleted).fontSize(11.5).maxFontScale(Tokens.interfaceScaleFor(11.5)).fontFamily('monospace').fontWeight(FontWeight.Medium)
-        .fontColor(Colors.diffRemoved).padding({left:5,right:5,top:2,bottom:2}).backgroundColor(Colors.codeRemovedFill).borderRadius(6)
+        .fontColor(Colors.diffRemoved).padding({left:5,right:5,top:2,bottom:2}).backgroundColor(Colors.codeRemovedFill).borderRadius(Tokens.radiusBadge)
     }
   }
 
@@ -1917,9 +1989,9 @@ export struct SessionTools {
                 .width('100%')
                 .layoutWeight(1)
                 .backgroundColor(Colors.codeCanvas)
-                .borderRadius(14)
+                .borderRadius(Tokens.radiusCard)
                 .clip(true)
-                .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: this.cardRim(), radius: 14 })
+                .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: this.cardRim(), radius: Tokens.radiusCard })
                 .shadow(PhoneStyle.cardElevation(this.env.dark))
             }
               .width('100%')
@@ -1958,14 +2030,12 @@ export struct SessionTools {
       .fontFamily('monospace')
       .fontWeight(FontWeight.Medium)
       .fontColor(danger ? Colors.danger : Colors.ink)
-      .backgroundColor(danger
-        ? (this.env.dark ? '#28FF6369' : '#18C62B33')
-        : (this.env.dark ? '#2C2C2E' : '#FFFFFF'))
-      .borderRadius(10)
+      .backgroundColor(danger ? Colors.dangerWash : Colors.surface)
+      .borderRadius(Tokens.radiusControl)
       .border({
         width: PhoneStyle.surfaceEdgeWidth(0.5),
-        color: danger ? (this.env.dark ? '#44FF6369' : '#30C62B33') : PhoneStyle.cardBorder(this.env.dark),
-        radius: 10
+        color: danger ? Colors.danger : PhoneStyle.cardBorder(this.env.dark),
+        radius: Tokens.radiusControl
       })
       .shadow(PhoneStyle.cardElevation(this.env.dark))
       .scale({
@@ -2007,8 +2077,8 @@ export struct SessionTools {
         .width('100%')
         .padding({ left: 14, right: 10, top: 10, bottom: 10 })
         .backgroundColor(Colors.surface)
-        .borderRadius(16)
-        .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: this.cardRim(), radius: 16 })
+        .borderRadius(Tokens.radiusCard)
+        .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: this.cardRim(), radius: Tokens.radiusCard })
         .shadow(PhoneStyle.cardElevation(this.env.dark))
       if (this.workspace.terminalError) Text(trError(this.workspace.terminalError)).fontSize(Tokens.meta).fontColor($r('app.color.persona_danger')).padding({ left: 4, right: 4 })
       Scroll() {
@@ -2018,10 +2088,10 @@ export struct SessionTools {
         .layoutWeight(1)
         .width('100%')
         .align(Alignment.TopStart)
-        .backgroundColor(this.env.dark ? '#0E0F12' : Colors.codeCanvas)
-        .borderRadius(16)
+        .backgroundColor(Colors.codeCanvas)
+        .borderRadius(Tokens.radiusCard)
         .clip(true)
-        .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: this.cardRim(), radius: 16 })
+        .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: this.cardRim(), radius: Tokens.radiusCard })
         .shadow(PhoneStyle.cardElevation(this.env.dark))
         .onAreaChange((_oldArea: Area, newArea: Area) => this.measureTerminal(newArea))
       if (this.workspace.terminalControlState === 'active') {
@@ -2036,8 +2106,8 @@ export struct SessionTools {
             .width('100%')
             .padding({ left: 10, right: 6, top: 4, bottom: 4 })
             .backgroundColor(Colors.surface)
-            .borderRadius(20)
-            .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.floatingBorder(this.env.dark), radius: 20 })
+            .borderRadius(Tokens.radiusSheetCard)
+            .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.floatingBorder(this.env.dark), radius: Tokens.radiusSheetCard })
           Scroll() {
             Row({ space: 8 }) {
               this.terminalKeyButton('Esc', 'term.esc', false, () => this.workspace.sendTerminalKey('escape'))
@@ -2074,8 +2144,8 @@ export struct SessionTools {
         .width('100%')
         .padding({ left: 14, right: 10, top: 10, bottom: 10 })
         .backgroundColor(Colors.surface)
-        .borderRadius(16)
-        .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: this.cardRim(), radius: 16 })
+        .borderRadius(Tokens.radiusCard)
+        .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: this.cardRim(), radius: Tokens.radiusCard })
         .shadow(PhoneStyle.cardElevation(this.env.dark))
       if (this.workspace.screenError) Text(trError(this.workspace.screenError)).fontSize(Tokens.meta).fontColor($r('app.color.persona_danger')).padding({ left: 4, right: 4 })
       if (this.transferError) Text(this.transferError).fontSize(Tokens.meta).fontColor($r('app.color.persona_danger')).padding({ left: 4, right: 4 })
@@ -2086,10 +2156,10 @@ export struct SessionTools {
         .layoutWeight(1)
         .width('100%')
         .align(Alignment.TopStart)
-        .backgroundColor(this.env.dark ? '#0E0F12' : Colors.codeCanvas)
-        .borderRadius(16)
+        .backgroundColor(Colors.codeCanvas)
+        .borderRadius(Tokens.radiusCard)
         .clip(true)
-        .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: this.cardRim(), radius: 16 })
+        .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: this.cardRim(), radius: Tokens.radiusCard })
         .shadow(PhoneStyle.cardElevation(this.env.dark))
       if (this.workspace.screenControlRequested) {
         Column({ space: 8 }) {
@@ -2103,8 +2173,8 @@ export struct SessionTools {
             .width('100%')
             .padding({ left: 10, right: 6, top: 4, bottom: 4 })
             .backgroundColor(Colors.surface)
-            .borderRadius(20)
-            .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.floatingBorder(this.env.dark), radius: 20 })
+            .borderRadius(Tokens.radiusSheetCard)
+            .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.floatingBorder(this.env.dark), radius: Tokens.radiusSheetCard })
           Scroll() {
             Row({ space: 8 }) {
               this.terminalKeyButton('Esc', 'scr.esc', false, () => this.sendTerminalScreenKey('esc'))

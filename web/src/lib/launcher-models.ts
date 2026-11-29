@@ -85,6 +85,9 @@ export interface MachineLaunchers {
    *  why in the request's language (shown off, not hidden). For "New agent" (#8109): the Persona-managed providers its
    *  own-service rule leaves out on this computer, with why; absent when there are none, or from an older hub. */
   unavailable?: UnavailableLauncher[];
+  /** "New agent" only (#17650): the Orca chat a start that keeps the default opens as, while the computer's "Start new
+   *  Agents as Orca chats" is on and its Orca offers that chat; absent otherwise and from an older hub (lib/orca-chat.ts). */
+  default_opens?: import("./orca-chat").DefaultOpens;
 }
 
 /** One of MachineLaunchers.unavailable: a launcher of the computer or a Model provider that can't run assistant chats here
@@ -325,6 +328,8 @@ interface StartModelOptions {
   followed?: ModelBinding;
   launcher?: Pick<Launcher, "permission_modes" | "source">;
   nativeOmp?: boolean;
+  /** A preset named the model explicitly, even when the catalog marks that same model as its default. */
+  explicitModel?: boolean;
 }
 
 /** What a start sends: the model only when it is not the default and the launcher lets it through, the effort only where
@@ -338,8 +343,8 @@ export function startPicks(o: StartModelOptions & { model: string; effort: strin
   const m = o.list?.models.find((x) => x.id === o.model);
   if (m) {
     // the default entry goes too when the model settings' own model would run instead (a preset picked it, #2225; the
-    // picker's "Default" row picks "")
-    if ((!m.default || (o.followed?.model && o.followed.model !== m.id)) && !o.list?.locked) out.model = m.id;
+    // picker's "Default" row picks ""). A preset that names the default is explicit too: Model settings must not replace it.
+    if ((!m.default || o.explicitModel || (o.followed?.model && o.followed.model !== m.id)) && !o.list?.locked) out.model = m.id;
   } else if (o.model && o.list !== null && typedModelOffered(o.agent, o.list) && validModelId(o.model)) {
     out.model = o.model;
   }

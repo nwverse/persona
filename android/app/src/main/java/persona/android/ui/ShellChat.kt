@@ -79,6 +79,10 @@ internal fun ShellChat(route: ChatRoute, session: ShellSession, navigator: Navig
     val assistantManagement = remember(wiring?.assistantManagement, managerId) {
         wiring?.assistantManagement?.forManager(managerId)
     }
+    val executionConfig = remember(wiring?.execution, managerId) {
+        val id = managerId?.takeIf(String::isNotBlank)
+        if (id == null) wiring?.execution else wiring?.execution?.forManager(id)
+    }
     // The hub's leader conversations drive the chat's background-round fold (#6595), scoped to this manager.
     val assistantSnapshot by session.assistant.assistant.collectAsStateWithLifecycle()
     val agentPreferences by remember(session) { session.preferences.snapshots }
@@ -91,6 +95,16 @@ internal fun ShellChat(route: ChatRoute, session: ShellSession, navigator: Navig
     val draftError by (editor?.error ?: remember { MutableStateFlow<Int?>(null) }).collectAsStateWithLifecycle()
     val composer = storedComposer ?: rememberChatComposerState()
     val focus = androidx.compose.ui.platform.LocalFocusManager.current
+    val keyboard = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
+    val pendingChatFocus by persona.feature.chat.ChatComposerFocus.requests.collectAsStateWithLifecycle()
+    LaunchedEffect(key, pendingChatFocus, composer) {
+        val entry = pendingChatFocus ?: return@LaunchedEffect
+        if (!persona.feature.chat.ChatComposerFocus.take(key, entry)) return@LaunchedEffect
+        kotlinx.coroutines.delay(300)
+        composer.focusRequest++
+        kotlinx.coroutines.delay(100)
+        keyboard?.show()
+    }
     var pane by rememberSaveable { mutableStateOf<FilesPane?>(null) }
     // A path opened from a message or a tool card: the files pane opens straight on it.
     var openedPath by rememberSaveable { mutableStateOf<String?>(null) }
@@ -115,8 +129,12 @@ internal fun ShellChat(route: ChatRoute, session: ShellSession, navigator: Navig
         insertionFocused = composer.focused; focus.clearFocus(); openedPath = path; openedLine = line; pane = p
     }
     if (editor != null && storedComposer == null) return
+    val hostAbilities by session.hostAbilities.collectAsStateWithLifecycle()
     // ultracode's quota line (#582) reads this chat's hub
-    androidx.compose.runtime.CompositionLocalProvider(persona.feature.chat.LocalUsageRead provides wiring?.usage) {
+    androidx.compose.runtime.CompositionLocalProvider(
+        persona.feature.chat.LocalUsageRead provides wiring?.usage,
+        persona.feature.chat.LocalHostAbilities provides hostAbilities,
+    ) {
         Box(Modifier.fillMaxSize()) {
             // Keep the composer and conversation mounted while browsing the session directory.
             ChatScreen(key, session.chats, session.sender, session.interactions, session.sessions, { if (!closed) navigator.back() },
@@ -131,6 +149,7 @@ internal fun ShellChat(route: ChatRoute, session: ShellSession, navigator: Navig
                     lookupRows = home.rows,
                     worktrees = wiring?.worktrees,
                     assistantManagement = assistantManagement,
+                    execution = executionConfig,
                     mainConversation = assistantSnapshot.mainSession?.sessionId,
                     leaderConversations = assistantSnapshot.leaders.toSet(),
                     onOpenSession = { navigator.navigate(ChatRoute(it.machineId, it.sessionId)) },

@@ -3,6 +3,7 @@ package assistant
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"net/url"
 	"slices"
 	"strings"
@@ -61,7 +62,10 @@ func verifyReason(l i18n.Lang, delivery *TodoDelivery) string {
 	case deliveryMerged:
 		return i18n.T(l, "assistant-reports.verdict_verify_merged")
 	case deliveryOff:
-		return i18n.T(l, "assistant-reports.verdict_verify_off")
+		if hasDefaultOffGate(delivery.Gate) {
+			return i18n.T(l, "assistant-reports.verdict_verify_off")
+		}
+		return i18n.T(l, "assistant-reports.verdict_verify")
 	default:
 		return i18n.T(l, "assistant-reports.verdict_verify")
 	}
@@ -165,7 +169,7 @@ func (s *Service) conclusionCard(ctx context.Context, t Todo, a acceptAsk) *botc
 			c.Markdown(line)
 		}
 	}
-	if d := deadlineText(l, s.location(ctx), a.Deadline, a.Reversible, time.Now()); d != "" && decideAsk(&a) && a.AcceptedAt.IsZero() && a.AgentReply == nil {
+	if d := a.deadlineText(l, s.location(ctx), time.Now(), t.Agents); d != "" && decideAsk(&a) && a.AcceptedAt.IsZero() && a.AgentReply == nil {
 		c.Markdown(botcard.EscapeMarkdown(d))
 	}
 	// Self-contained (#3804): where it came from and stands, what each option leads to, what waiting costs.
@@ -256,6 +260,7 @@ type conclusionInput struct {
 	Reversible bool
 	// Decision: a decision's why_owner, options and cost of waiting (#3804, decision.go); the zero value for the rest.
 	Decision reviewDecision
+	Reviewer string // the supervisor raising this decision, for its pending manual-resume refusal
 	// ForBriefing: the decision can wait and is held for the next briefing: no card now (#4930, decision_wait.go).
 	ForBriefing bool
 	// RaisedBy: the leader conversation or background supervisor that raised it, kept while it is held (acceptAsk).
@@ -265,6 +270,13 @@ type conclusionInput struct {
 	// Verified: the supervisor checked the evidence (supervisorVerified): a done or cannot conclusion tells the owner and
 	// is not left for them to acknowledge (#3240).
 	Verified bool
+}
+
+// ownerResultNotice uses the ordinary conversation feed, which keeps notices outside supervision folds.
+func (s *Service) ownerResultNotice(ctx context.Context, t Todo, result string) *FeedItem {
+	title := i18n.T(s.lang(ctx), "assistant-reports.verdict_title", i18n.Args{"task": clip(oneLine(t.Title), 80)})
+	body, _ := json.Marshal(noticeBody{Text: title + "\n" + clip(result, 2000)})
+	return &FeedItem{ID: "feed_" + randomHex(8), Conversation: t.Origin, Kind: feedNotice, Ref: t.ID, Body: body}
 }
 
 // askConclusion keeps supervised task t's conclusion as its ask and posts its card when the bot can; true when the card
@@ -303,6 +315,9 @@ func (s *Service) askConclusion(ctx context.Context, t Todo, in conclusionInput)
 		a.Deadline, a.Reversible = in.Deadline, in.Reversible
 	}
 	if in.Outcome == outcomeDecide {
+		if in.Check == "" && in.Reviewer != "" {
+			a.ResumeTerminal = s.todos.takeResumeTerminal(t.ID, in.Reviewer, a.AskedAt)
+		}
 		a.WhyOwner, a.Options, a.CostOfWaiting = in.Decision.WhyOwner, in.Decision.Options, in.Decision.CostOfWaiting
 		a.From, a.Stands = s.decisionBackground(ctx, t) // the hub's, not the model's: where it came from, where it stands
 		a.ForBriefing, a.Check = in.ForBriefing, in.Check
@@ -496,7 +511,7 @@ func (s *Service) takeRecommendation(ctx context.Context, id string, a acceptAsk
 			return cur.DoneAt == nil && !acceptAskStale(&a, cur)
 		}); err != nil {
 			s.logf("task %s: conclusion to agent: %v", id, err)
-			if a.ByDefault || !noAgentCanTake(err) {
+			if a.ByDefault || !decisionWaitsForSupervisor(err) {
 				return acceptResult{}, err // a retryable failure or an automatic default takes nothing
 			}
 			sendErr = err

@@ -315,8 +315,10 @@ struct ChatsView: View {
     #if os(iOS)
     @State private var personalEntry = PersonalAgentEntryModel()
     private var showsPersonalEntry: Bool { personalEntry.isAvailable(for: model.api) }
+    private var personalCount: Int? { personalEntry.count(for: model.api) }
     #else
     private var showsPersonalEntry: Bool { true }
+    private var personalCount: Int? { nil }
     #endif
     /// The ⋯ menu's actions, kept current by the list (not observed: see `AgentsListMenu`).
     @State private var menuActions = AgentsListMenu.Actions()
@@ -752,7 +754,7 @@ struct ChatsView: View {
     private func agentsList(rows: AnyView?) -> AgentsList {
         AgentsList(path: listPushPath, spaceAt: $spaceAt, query: $query, searching: $searching,
                    searchedBeforePush: $searchedBeforePush, showNew: newSession, menuActions: menuActions, ownsTop: ownsTop,
-                   showsPersonalEntry: showsPersonalEntry, beginSearch: beginSearch, sidebarRows: rows)
+                   showsPersonalEntry: showsPersonalEntry, personalCount: personalCount, beginSearch: beginSearch, sidebarRows: rows)
     }
 
     /// The chat asked for from outside the list (a notification, a launch onto it): open, and the request taken.
@@ -922,6 +924,7 @@ private struct AgentsList: View {
     static let emptyNoComputerMessage = String(localized: "Add one and Persona can work on it for you.")
     @Environment(AppModel.self) private var model
     @Environment(\.shell) private var shell
+    @Environment(\.agentConsole) private var agentConsole
     /// The list's own column: regular beside the iPad's split; on a phone's split (iPhone Duo open) the sidebar column
     /// reads compact while the page is regular (#1971). `pushedOver` goes by `ownsTop` instead (#3680).
     @Environment(\.horizontalSizeClass) private var widthClass
@@ -935,6 +938,8 @@ private struct AgentsList: View {
     /// A phone: the page's own top (`AgentsHeader`), not the system's search.
     var ownsTop: Bool
     var showsPersonalEntry: Bool
+    /// How many personal agent conversations there are, for their group's heading (nil while unknown).
+    var personalCount: Int?
     var beginSearch: () -> Void
     /// The Sidebar layout (#6332): the Persona sidebar's rows (the pages, Persona's chats), held above the Agents, which
     /// get a heading of their own with the list's ⋯, Personal Agents and New Session (`UnifiedSidebarColumn`).
@@ -961,7 +966,7 @@ private struct AgentsList: View {
     private var hubFilter: String { HubFilter.shown(storedHubFilter, current: model.hub?.group) }
     @StoredValue("dev.grouping") private var storedGrouping: DevGrouping = .standard // by repository first (#2108)
     /// The grouping in use (`DevGrouping.resolved`).
-    private var grouping: DevGrouping { DevGrouping.resolvedNow(storedGrouping) }
+    private var grouping: DevGrouping { agentConsole ? .machine : DevGrouping.resolvedNow(storedGrouping) }
     @StoredValue("dev.sort") private var sort: AgentSort = .state
     /// Opt-in By Repository toggle (#14607): off by default, aligned with Android and Web.
     @StoredValue("dev.showEmptyWorkspaces") private var showEmptyWorkspaces = false
@@ -1060,7 +1065,7 @@ private struct AgentsList: View {
 
     private func machine(_ ref: MachineRef) -> Machine? { lookup.machines[ref] }
 
-    private var showsHerdrNotices: Bool { query.isEmpty && model.connection.shown == .online && !herdrStopped.isEmpty }
+    private var showsHerdrNotices: Bool { query.isEmpty && model.connection.shown == .online && (!herdrStopped.isEmpty || !orcaStopped.isEmpty) }
 
     /// Beside the split (the Mac): the 「herdr 没在运行」 rows under the filter bar, not as the list's first section, which
     /// a grouped list pads above for a header (an empty band between the bar and the row; `docs/lessons/macos.md`).
@@ -1072,6 +1077,19 @@ private struct AgentsList: View {
                     .padding(.vertical, Theme.Space.s)
                 Divider().padding(.leading, Theme.Space.page)
             }
+            ForEach(orcaStopped) { machine in
+                OrcaNoticeRow(machine: machine)
+                    .padding(.horizontal, Theme.Space.page)
+                    .padding(.vertical, Theme.Space.s)
+                Divider().padding(.leading, Theme.Space.page)
+            }
+        }
+    }
+
+    private var orcaStopped: [Machine] {
+        machines.filter { machine in
+            OrcaNoticeRow.stopped(machine) && (machineFilter.isEmpty || machine.ref.path == machineFilter) &&
+                (!model.isMultiHub || HubFilter.matches(hubFilter, machine.group))
         }
     }
 
@@ -1094,7 +1112,7 @@ private struct AgentsList: View {
     private func projectionSettings() -> AgentListProjection.Settings {
         var preferences: [String: AgentListProjection.Preferences] = [:]
         for link in model.links { preferences[link.group] = .init(pins: link.pins.pins, mutes: link.pins.mutes) }
-        return .init(grouping: grouping.rawValue, sort: sort.rawValue, filter: quick, query: query,
+        return .init(grouping: grouping.rawValue, sort: sort.rawValue, filter: quick, runningTerminalOnly: agentConsole, query: query,
                      searchScope: appliedScope,
                      searchAsCode: searchAsCode,
                      machine: machineFilter, harness: harnessFilter, project: projectFilter, model: modelFilter,
@@ -1108,7 +1126,7 @@ private struct AgentsList: View {
         let settings = projectionSettings()
         let partitions = AgentListProjectionCache.partitions(model)
         let follows = feed.following && feed.hasPartitions(partitions)
-        let asks = ChildSessions.asks(model.pendingInteractions)
+        let asks = ChildSessions.asks(model.aggregatePendingInteractions)
         let key = AgentListProjectionCache.Key(revision: feed.revision, partitions: partitions, settings: settings,
                                                workspaceRevision: workspaceCatalog.revision, asks: asks)
         return feed.projection.resolve(key, immediate: !follows || feed.immediateRevision == key.revision,
@@ -1351,14 +1369,6 @@ private struct AgentsList: View {
                             machineFilterChip
                         }
                     }
-                    #if os(iOS)
-                    if shell != nil, showsPersonalEntry {
-                        AgentsPersonalPill { openFromList(PersonalAgentsRoute()) }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, Theme.Space.page)
-                            .padding(.bottom, Theme.Space.sm)
-                    }
-                    #endif
                 }
                     .listRowBackground(Color.clear)
                     .listRowInsets(EdgeInsets())
@@ -1375,6 +1385,9 @@ private struct AgentsList: View {
                 // "MacBook's herdr is not running" with Start (#1916); beside the split they are under the filter bar (`herdrNoticesAbove`).
                 ForEach(herdrStopped) { m in
                     Section { HerdrNoticeRow(machine: m, watch: herdr) }
+                }
+                ForEach(orcaStopped) { m in
+                    Section { OrcaNoticeRow(machine: m) }
                 }
             }
             if !needsYou.isEmpty && query.isEmpty {
@@ -1430,6 +1443,20 @@ private struct AgentsList: View {
                     SectionHeader(title: String(localized: "section.pinned", defaultValue: "Pinned"), count: nil, tone: StatusPalette.idle)
                 }
             }
+
+            #if os(iOS)
+            // The shell's way to the personal agents (#140): a group of its own above the computers' (#16769), only
+            // over the whole list (not a quick filter's or a search's results, which it is not one of).
+            if shell != nil, showsPersonalEntry, quick == .all, query.isEmpty {
+                Section {
+                    AgentsPersonalHeading(count: personalCount) { openFromList(PersonalAgentsRoute()) }
+                        .modifier(ButtonRowInsets(edges: Self.hostHeadingInsets))
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                }
+                .listSectionSpacing(.custom(0))
+            }
+            #endif
 
             if grouping == .recent {
                 recentSection(unpinned)
@@ -2054,15 +2081,16 @@ private struct AgentsList: View {
         let host = showHost ? s.hostKind.flatMap { $0 == "herdr" ? nil : $0 } : nil
         let sideUnread = unreadSideSummary(for: s)
         let preferTab = model.prefersHerdrTabName(for: s)
+        let pendingTitle = model.pendingAgentTitle(s.key)
         if grouping == .repo && !repoTree {
             // The Mac's and Apple Vision Pro's repository cards keep their rows. On iOS By Repository draws the same
             // rows as every other grouping (#3753).
-            WorkspaceAgentRow(session: s, time: time, muted: model.isMuted(s), sideUnread: sideUnread, preferHerdrTabName: preferTab)
+            WorkspaceAgentRow(session: s, pendingTitle: pendingTitle, time: time, muted: model.isMuted(s), sideUnread: sideUnread, preferHerdrTabName: preferTab)
         } else if compact {
-            CompactSlotRow(session: s, muted: model.isMuted(s), hideState: inStateSection, space: context ? (s.spaceName ?? s.folderName) : nil, host: host, time: time, pane: pane, sideUnread: sideUnread, preferHerdrTabName: preferTab)
+            CompactSlotRow(session: s, pendingTitle: pendingTitle, muted: model.isMuted(s), hideState: inStateSection, space: context ? (s.spaceName ?? s.folderName) : nil, host: host, time: time, pane: pane, sideUnread: sideUnread, preferHerdrTabName: preferTab)
                 .equatable()
         } else {
-            SlotRow(session: s, muted: model.isMuted(s), space: context ? (s.spaceName ?? s.folderName) : nil,
+            SlotRow(session: s, pendingTitle: pendingTitle, muted: model.isMuted(s), space: context ? (s.spaceName ?? s.folderName) : nil,
                     machine: rowMachine(s, context: context), host: host,
                     hideState: inStateSection, surface: cardLast.map { .cardRow(last: $0) } ?? .capsule, time: time, pane: pane,
                     rowStyle: listRowStyle, dense: !ownsTop, sideUnread: sideUnread, preferHerdrTabName: preferTab)
@@ -2809,31 +2837,27 @@ private struct AgentsList: View {
     private func rank(_ s: Session) -> Int { order.rank(s) }
     private func ordered(_ list: [Session]) -> [Session] { order.ordered(list) }
 
-    private static let stateTitles: [(key: String, title: String, tint: StatusTone)] = [
-        ("needs", StateName.needsYou.text, StatusPalette.needsYou), ("unread", StateName.unread.text, StatusPalette.unread),
-        ("awaiting", StateName.awaitsReply.text, StatusPalette.awaitingReply),
-        ("working", StateName.working.text, StatusPalette.working),
-        ("background", String(localized: "Waiting in the background"), StatusPalette.backgroundWaiting),
-        ("just_finished", StateName.justFinished.text, StatusPalette.unread),
-        ("waiting", StateName.waiting.text, StatusTone(dot: Theme.loop, text: Theme.loop)),
-        ("muted", String(localized: "Muted [Chats View b66705]"), StatusPalette.idle), ("idle", StateName.seen.text, StatusPalette.idle),
-    ]
+    /// By Status's sections: the five phases (docs/protocol/agent-states.md "Five phases"), in rank order.
+    private static var stateTitles: [(key: String, title: String, tint: StatusTone)] {
+        AgentPhaseSection.allCases.map { (key: $0.key, title: $0.title, tint: $0.tone) }
+    }
 
     /// The fold ids of the sections By Status / By Machine shows now (Collapse All).
     private func sectionIDs(_ sessions: [Session]) -> [String] { order.sectionIDs(sessions, byMachine: grouping == .machine) }
 
     private func stateSectionCount(_ key: String, loaded: Int) -> Int {
-        let filters: [String: AgentFilter] = ["needs": .needsYou, "unread": .unread, "working": .working]
+        let filters: [String: AgentFilter] = ["needs": .needsYou, "working": .working]
         guard model.sessionLists.paged, let filter = filters[key] else { return loaded }
         return model.sessionLists.stateCounts?[filter] ?? 0
     }
 
-    /// A section per rank (`rank`); Seen starts folded, it is the long tail, and its header is its one fold: no
-    /// "N more idle" row inside it as well (2026-10-31: it took two taps where the other states take one). Waiting: nothing new
-    /// yet, but a /loop or background work will bring some.
+    /// A section per phase (`AgentListOrder.section`), its rows by the view's rank; Idle starts folded, it is the long
+    /// tail, and its header is its one fold: no "N more idle" row inside it as well (2026-10-31: it took two taps where
+    /// the other states take one). Error, Done and Idle rows say their reason under the phase; Needs You and Working
+    /// ones need no word, the section says it.
     @ViewBuilder private func stateSections(_ live: [Session]) -> some View {
         let order = self.order
-        let byRank = Dictionary(grouping: live, by: order.rank)
+        let byRank = Dictionary(grouping: live, by: order.section)
         let buckets = Self.stateTitles.enumerated().map { i, t in (key: t.key, title: t.title, rows: byRank[i] ?? [], tint: t.tint) }
         // Rows read during this visit and kept in place, drawn as Seen (#12514): not counted, a section counts what is still
         // in its state, and its Clear Seen lets them go, all but the one whose chat is open (it goes when it is left). With
@@ -2849,11 +2873,10 @@ private struct AgentsList: View {
             if !rows.isEmpty {
                 listSection(foldable: true) {
                     if isFolded(id) {
-                    } else if b.key == "idle" {
-                        cappedRows(rows, key: id) { s in slotRow(s, context: true, inStateSection: true) }
                     } else {
-                        // Muted mixes states: each row says its own. Loops and background work stay off the rows (the chat shows them).
-                        cappedRows(rows, key: id) { s in slotRow(s, context: true, inStateSection: b.key != "muted") }
+                        // A phase with several reasons says each row's; loops and background work stay off the rows (the chat shows them).
+                        let says = b.key == AgentPhaseSection.needsYou.key || b.key == AgentPhaseSection.working.key
+                        cappedRows(rows, key: id) { s in slotRow(s, context: true, inStateSection: says) }
                     }
                 } header: {
                     stateSectionHeader(key: b.key, id: id, title: b.title, count: stateSectionCount(b.key, loaded: counted),
@@ -2875,8 +2898,7 @@ private struct AgentsList: View {
                 FoldButton(title: title, folded: isFolded(id),
                            detail: String(localized: "\(count) [Chats View cb60bd]"),
                            topPadding: topPadding, bottomPadding: bottomPadding) { toggleFold(id) } label: {
-                    SectionHeader(title: title, count: count, tone: tint,
-                                  symbol: key == "background" ? Theme.Icon.backgroundWaiting : nil)
+                    SectionHeader(title: title, count: count, tone: tint, symbol: nil)
                 }
                 .accessibilityIdentifier("agents.section")
             } else {
@@ -2885,15 +2907,14 @@ private struct AgentsList: View {
                            identifier: "agents.section",
                            topPadding: topPadding, bottomPadding: bottomPadding,
                            action: { toggleFold(id) }) {
-                    SectionHeader(title: title, count: count, tone: tint,
-                                  symbol: key == "background" ? Theme.Icon.backgroundWaiting : nil)
+                    SectionHeader(title: title, count: count, tone: tint, symbol: nil)
                 } accessory: {
                     clearSeenButton(seen)
                 }
             }
         }
         .modifier(FoldAnchor(id: id, reader: feed.reader))
-        if key == "just_finished" {
+        if key == AgentPhaseSection.done.key {
             header.contextMenu {
                 if rows.contains(where: { $0.needsSeen() }) {
                     Button { model.markSeen(rows.map(\.key)) } label: {
@@ -4591,6 +4612,7 @@ struct SourceLabel: View {
 /// words there: a tinted tab chip, a colored state word and an outlined kind tag on one line said the state three times.
 nonisolated struct SlotRow: View, Equatable {
     var session: Session
+    var pendingTitle: String? = nil
     /// Muted (itself or its space): no state word, a bell-slash — it should not catch the eye.
     var muted = false
     /// Named when the list is grouped by state or machine (otherwise the section is the space).
@@ -4624,7 +4646,7 @@ nonisolated struct SlotRow: View, Equatable {
     var preferHerdrTabName = false
 
     var primaryTab: String? { session.displayTabName(preferTab: preferHerdrTabName) }
-    var rowTitle: String { session.displayTitle(preferTab: preferHerdrTabName) }
+    var rowTitle: String { pendingTitle ?? session.displayTitle(preferTab: preferHerdrTabName) }
     var titleDetail: String? { session.displayTitleDetail(preferTab: preferHerdrTabName) }
 
     enum Surface: Equatable {
@@ -4673,7 +4695,7 @@ nonisolated struct SlotRow: View, Equatable {
                         VStack(alignment: .trailing, spacing: Theme.Space.xs) {
                             AgentTimeText(time: time, fallback: session.updatedAt, font: Theme.Font.label)
                             sourceLabel
-                            if session.state == .needsYou && !muted && !hideState && !pendingCount { BUIPill(session.state.label, tone: .custom(ink: StatusPalette.needsYou.text, fill: StatusPalette.needsYou.tint)) }
+                            if session.agentView.phase == .needsYou && !muted && !hideState && !pendingCount { BUIPill(AgentViewWords.needsYou, tone: .custom(ink: StatusPalette.needsYou.text, fill: StatusPalette.needsYou.tint)) }
                             if showsReviewWord {
                                 let tone = session.stateTone(muted: muted)
                                 BUIPill(session.stateLabel(muted: muted), tone: .custom(ink: tone.text, fill: tone.tint))
@@ -4722,7 +4744,7 @@ nonisolated struct SlotRow: View, Equatable {
                         VStack(alignment: .leading, spacing: Theme.Space.xs) {
                             // Ultracode's mark right after the title's last word while it is on (#1307).
                             UltracodeMark.after(rowTitle, on: ultracodeMark)
-                                .font(session.state == .unread ? Theme.Font.bodyHeavy : Theme.Font.bodyStrong)
+                                .font(session.agentView.isUnseen ? Theme.Font.bodyHeavy : Theme.Font.bodyStrong)
                                 .lineLimit(2)
                                 .fixedSize(horizontal: false, vertical: true)
                                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -4783,7 +4805,8 @@ nonisolated struct SlotRow: View, Equatable {
     /// Awaiting Reply spelled out (#5096), as Needs You is: a seen agent's gray dot does not say it waits on the user.
     /// Not for a muted one (it folds with the idle ones), nor where the section already says it.
     var showsReviewWord: Bool {
-        !hideState && (session.awaitsYourReply(muted: muted) || session.showsJustFinished(muted: muted))
+        !hideState && (session.awaitsYourReply(muted: muted) || session.showsJustFinished(muted: muted)
+            || session.agentView.phase == .error) // an error says which: Model error, Interrupted, Usage limit…
     }
     /// Waiting in the Background spelled out (#6045): its clock alone is a small mark. Not where the section
     /// already says it waits.
@@ -4795,8 +4818,8 @@ nonisolated struct SlotRow: View, Equatable {
 
     @MainActor private var metaText: Text {
         var parts: [Text] = []
-        if session.state == .needsYou && !muted && !hideState && !pendingCount {
-            parts.append(Text(session.state.label).fontWeight(.semibold).foregroundStyle(session.state.tone.text))
+        if session.agentView.phase == .needsYou && !muted && !hideState && !pendingCount {
+            parts.append(Text(AgentViewWords.needsYou).fontWeight(.semibold).foregroundStyle(StatusPalette.needsYou.text))
         }
         if showsReviewWord {
             parts.append(Text(session.stateLabel(muted: muted)).fontWeight(.semibold).foregroundStyle(session.stateTone(muted: muted).text))
@@ -4953,6 +4976,7 @@ struct AgentTimeText: View {
 /// when on the right (alone there, so the times line up). `CompactList`'s scale.
 nonisolated struct CompactSlotRow: View, Equatable {
     var session: Session
+    var pendingTitle: String? = nil
     var muted = false
     /// As SlotRow's: the section already says the state (By Status).
     var hideState = false
@@ -4966,6 +4990,8 @@ nonisolated struct CompactSlotRow: View, Equatable {
     var sideUnread: SideFold.UnreadSummary? = nil
     /// Hub setting `use_herdr_tab_name`: promotes the herdr tab name to main title and moves the CLI title to detail (#13899).
     var preferHerdrTabName = false
+
+    var rowTitle: String { pendingTitle ?? session.displayTitle(preferTab: preferHerdrTabName) }
 
     @MainActor
     var body: some View {
@@ -4999,8 +5025,8 @@ nonisolated struct CompactSlotRow: View, Equatable {
             }
             .scaledFrame(width: CompactList.mark)
             HStack(alignment: .firstTextBaseline, spacing: CompactList.gap) {
-                Text(session.displayTitle(preferTab: preferHerdrTabName))
-                    .font(session.state == .unread ? CompactList.titleUnread : CompactList.title)
+                Text(rowTitle)
+                    .font(session.agentView.isUnseen ? CompactList.titleUnread : CompactList.title)
                     .lineLimit(1)
                     .layoutPriority(1)
                 // Claude Code's ultracode on (#1307): its mark right after the title, never cut.
@@ -5260,6 +5286,7 @@ struct QuietSpaceCardHead: View {
 /// A session that is no longer running (resumable by sending a message).
 /// Used by the machine detail page.
 struct SessionRow: View {
+    @Environment(AppModel.self) private var model
     var session: Session
     var machine: Machine?
     var showMachine = true
@@ -5269,7 +5296,7 @@ struct SessionRow: View {
         HStack(alignment: .top, spacing: Theme.Space.m) {
             // The avatar's color is the state: no dot on its corner nor beside the title (2026-10-31, three said it once).
             SessionAvatar(machine: machine, state: session.state, dot: false)
-            SlotRow(session: session, dot: false, preferHerdrTabName: preferHerdrTabName).equatable()
+            SlotRow(session: session, pendingTitle: model.pendingAgentTitle(session.key), dot: false, preferHerdrTabName: preferHerdrTabName).equatable()
         }
     }
 }

@@ -36,7 +36,13 @@ func (s *Service) conclusionQuestion(ctx context.Context, ev *botcard.MessageEve
 	if !ask.Conclusion || text == "" {
 		return false
 	}
-	if !strings.ContainsAny(text, "?？") { // i18n-ignore: question marks in the owner's reply, never shown
+	todo, ok := s.todoNow(id)
+	literal := unquoteOption(text)
+	question := strings.ContainsAny(text, "?？") // i18n-ignore: question marks in the owner's reply, never shown
+	if ask.manualTerminalAnswer(text, todo.Agents) && (!question || literal == ask.Recommend || slices.ContainsFunc(ask.Options, func(o DecisionOption) bool { return o.Label == literal })) {
+		return false // acceptReply refuses the option; a question must repeat the displayed label verbatim
+	}
+	if !question {
 		if passWords.MatchString(text) && (!decideAsk(&ask) || ask.Recommend != "") {
 			return false
 		}
@@ -47,7 +53,6 @@ func (s *Service) conclusionQuestion(ctx context.Context, ev *botcard.MessageEve
 			}
 		}
 	}
-	todo, ok := s.todoNow(id)
 	if !ok {
 		return false
 	}
@@ -127,7 +132,7 @@ func (s *Service) acceptReply(ctx context.Context, messageID, text string, media
 		} else if err != nil { // the recommendation did not reach the agent: nothing recorded, "OK" can be said again
 			s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.T(l, "assistant-reports.accept_not_taken", i18n.Args{"error": clip(oneLine(i18n.Localize(err, l)), 120)}))
 		} else if result.undelivered != nil {
-			why := clip(oneLine(i18n.Localize(result.undelivered, l)), 120)
+			why := decisionNotDeliveredReason(result.undelivered, l)
 			s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.T(l, "assistant-reports.accept_decided_not_sent", i18n.Args{"error": why}))
 		} else if result.taken {
 			s.chat().Note(ctx, larkhost.Target{}, messageID, acceptedNote(l, &ask))
@@ -135,6 +140,25 @@ func (s *Service) acceptReply(ctx context.Context, messageID, text string, media
 			s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.T(l, "assistant-feishu_cards.already_handled"))
 		}
 		return true
+	}
+	if decideAsk(&ask) && ask.Check != "" {
+		if option := exactDecisionOption(text, ask.Options); option != "" {
+			result, err := s.chooseOption(ctx, id, ask.AskedAt.UTC().Format(timeKeyLayout), option)
+			switch {
+			case errors.Is(err, errAcceptStore):
+				s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.T(l, "http-status.unavailable"))
+			case err != nil:
+				s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.T(l, "assistant-reports.accept_not_taken", i18n.Args{"error": clip(oneLine(i18n.Localize(err, l)), 120)}))
+			case !result.taken:
+				s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.T(l, "assistant-feishu_cards.already_handled"))
+			default:
+				if option != ask.Recommend {
+					ask.Chosen, ask.OptionTaken = option, true
+				}
+				s.chat().Note(ctx, larkhost.Target{}, messageID, withMediaDropped(l, acceptedNote(l, &ask), media))
+			}
+			return true
+		}
 	}
 	// Outside decision replies take the task's action lock in answerDecisionText.
 	if decideAsk(&ask) && ask.OutsideID != "" {
@@ -158,9 +182,16 @@ func (s *Service) acceptReply(ctx context.Context, messageID, text string, media
 		s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.T(l, "assistant-reports.accept_gone"))
 		return true
 	}
-	if a, _ := s.acceptAskLocked(id); a == nil || !a.AskedAt.Equal(ask.AskedAt) || acceptAskStale(a, t) {
+	current, present := s.askCopy(id)
+	if !present || !current.AskedAt.Equal(ask.AskedAt) || acceptAskStale(&current, t) ||
+		decideAsk(&current) && (!current.AcceptedAt.IsZero() || acceptAskEnded(&current, t) || !current.RecheckAt.IsZero() || ownerDecisionReturned(t.Supervision)) {
 		s.reviewDismissals.actions.release(id)
 		s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.T(l, "assistant-feishu_cards.already_handled"))
+		return true
+	}
+	if current.manualTerminalAnswer(text, t.Agents) {
+		s.reviewDismissals.actions.release(id)
+		s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.T(l, "assistant-reports.manual_terminal_resume"))
 		return true
 	}
 	// Feedback starts its work round before delivery, which may wait for an offline Agent to resume.
@@ -265,7 +296,7 @@ func (s *Service) decisionNotDelivered(ctx context.Context, id string, askedAt t
 	s.userDecided(ctx, id)
 	s.signal(superviseSignal{Todo: id, Kind: sigIdle, Key: "undelivered|" + askedAt.UTC().Format(time.RFC3339Nano), Handoff: true,
 		Detail: i18n.T(l, "assistant-reports.decision_not_delivered", i18n.Args{"decision": clip(oneLine(choice), 200),
-			"error": clip(oneLine(i18n.Localize(cause, l)), 120)})})
+			"error": decisionNotDeliveredReason(cause, l)})})
 	return acceptResult{taken: true, undelivered: cause}
 }
 
@@ -306,6 +337,12 @@ func (s *Service) acceptTryAsDismissalLocked(ctx context.Context, id, card strin
 			return acceptResult{}, err
 		}
 	}
+	// A finding can refer to another card from the same acceptance book.
+	var findingErr error
+	if todoOK && t.Supervision != nil && (t.Supervision.State == reviewUserCheck ||
+		t.Supervision.State == reviewAccepted && t.DoneAt != nil && !t.stageVerified) {
+		findingErr = s.investigationCloseError(ctx, t)
+	}
 	b := &s.accept
 	b.mu.Lock()
 	if !s.loadAcceptLocked(ctx) {
@@ -322,11 +359,9 @@ func (s *Service) acceptTryAsDismissalLocked(ctx context.Context, id, card strin
 		b.mu.Unlock()
 		return acceptResult{}, nil
 	}
-	if ownerCheck && !decideAsk(a) && !a.Conclusion && t.DoneAt == nil {
-		if err := s.investigationCloseError(ctx, t); err != nil {
-			b.mu.Unlock()
-			return acceptResult{}, err
-		}
+	if findingErr != nil && ownerCheck && !decideAsk(a) && !a.Conclusion {
+		b.mu.Unlock()
+		return acceptResult{}, findingErr
 	}
 	completeDismissal := func() {}
 	if a.OutsideID != "" {
@@ -334,6 +369,10 @@ func (s *Service) acceptTryAsDismissalLocked(ctx context.Context, id, card strin
 		recommend := a.Recommend
 		b.mu.Unlock()
 		return s.answerOutside(ctx, id, asked, outsideAnswer{Option: recommend}, byDefault)
+	}
+	if a.manualTerminalRecommendation(t.Agents) {
+		b.mu.Unlock()
+		return acceptResult{}, i18n.Err("assistant-reports.manual_terminal_resume")
 	}
 	if ownerCheck && !resumeOwnerPass {
 		if work := s.unconfirmedTaskClose(ctx, t); work != nil {
@@ -353,10 +392,6 @@ func (s *Service) acceptTryAsDismissalLocked(ctx context.Context, id, card strin
 			b.mu.Unlock()
 			return acceptResult{}, err
 		}
-	}
-	if decideAsk(a) && terminalResumeLabel(a.Recommend) {
-		b.mu.Unlock()
-		return acceptResult{}, i18n.Err("assistant-reports.manual_terminal_resume")
 	}
 	previousDueAt, previousAcceptedAt := a.DueAt, a.AcceptedAt
 	if a.AcceptedAt.IsZero() {
@@ -396,6 +431,19 @@ func (s *Service) acceptTryAsDismissalLocked(ctx context.Context, id, card strin
 					}
 					return acceptResult{}, fmt.Errorf("%w: %w", errAcceptStore, err)
 				}
+			} else if cur, ok := s.todoNow(id); ok {
+				if err := s.investigationCloseError(ctx, cur); err != nil {
+					if !resumeOwnerPass {
+						b.mu.Lock()
+						if a := b.asks[id]; a != nil && a.AskedAt.Equal(cp.AskedAt) {
+							a.AcceptedAt = previousAcceptedAt
+							s.saveAcceptLocked(ctx)
+						}
+						b.mu.Unlock()
+						s.askChanged(ctx)
+					}
+					return acceptResult{}, err
+				}
 			}
 			v, changed, err := s.updateSupervision(ctx, id, func(v *Supervision) bool {
 				if v.State != reviewUserCheck {
@@ -410,6 +458,9 @@ func (s *Service) acceptTryAsDismissalLocked(ctx context.Context, id, card strin
 			}
 			if closed || changed {
 				s.taskReviewed(ctx, v.Supervisor, id, reviewAccepted, v)
+				// The owner's Pass is the acceptance task_review(user_check) deferred: the terminal cleanup the owner
+				// opted into at Start follows it, under the same checks as a direct acceptance (#16948).
+				s.goFinishTaskTerminal(ctx, t)
 			}
 		}
 		completeDismissal()

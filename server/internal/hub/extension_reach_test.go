@@ -437,7 +437,8 @@ func TestEveryExtensionRouteIsBounded(t *testing.T) {
 		"GET /api/v1/interactions":                                   "own",
 		"GET /api/v1/interactions/history":                           "manager",
 		"GET /api/v1/agents":                                         "manager", "GET /api/v1/agents/sessions": "manager",
-		"GET /api/v1/agents/sessions/{id}": "manager", "GET /api/v1/agents/sessions/{id}/messages": "manager",
+		"GET /api/v1/agents/accounts/{source}/{accountId}/avatar": "manager",
+		"GET /api/v1/agents/sessions/{id}":                        "manager", "GET /api/v1/agents/sessions/{id}/messages": "manager",
 		"GET /api/v1/agents/sessions/{id}/avatar": "manager",
 		"GET /api/v1/saved-agent-searches":        "manager",
 		"GET /api/v1/workspaces":                  "manager", "GET /api/v1/workspace-board": "manager",
@@ -470,17 +471,26 @@ func TestEveryExtensionRouteIsBounded(t *testing.T) {
 		"DELETE /api/v1/push/grading/layer":                "manager", // deletes only the calling extension's own layer on its manager (pushGradingLayerRoutes)
 		"POST /api/v1/push/grading/preview":                "manager", // read-only preview bounded to the calling extension's manager (pushGradingLayerRoutes)
 		"GET /api/v1/push/stats/daily":                     "manager", // only its manager's counts (pushGradingRoutes, TestPushDailyStatsHeldToManager)
+		"GET /api/v1/agents/triage":                        "manager", // the token's manager's switches (byRequest; TestVoiceProgramOnAnExtensionsToken)
 		"GET /api/v1/assistant":                            "manager",
 		"GET /api/v1/assistant/capabilities":               "manager",
 		"GET /api/v1/assistant/entries":                    "manager", // TestAssistantEntriesStayOnTokenManager
-		"POST /api/v1/assistant/conversations":             "manager",
-		"GET /api/v1/assistant/conversations/{id}/feed":    "path",
-		"POST /api/v1/assistant/conversations/{id}/stop":   "path",
+		// The Health archive's reads (health.archive.read): the token manager's own archive, relayed like every
+		// assistant route; no selector reaches another manager's.
+		"GET /api/v1/assistant/health/archive/changes":      "manager",
+		"GET /api/v1/assistant/health/archive/samples":      "manager",
+		"GET /api/v1/assistant/health/archive/status":       "manager",
+		"GET /api/v1/assistant/health/archive/settings":     "manager",
+		"GET /api/v1/assistant/health/archive/batches/{id}": "manager",
+		"POST /api/v1/assistant/conversations":              "manager",
+		"GET /api/v1/assistant/conversations/{id}/feed":     "path",
+		"POST /api/v1/assistant/conversations/{id}/stop":    "path",
 		// The token manager owns the Spaces routes; category routes additionally follow the conversation in their path.
 		"GET /api/v1/assistant/tracks": "manager", "POST /api/v1/assistant/tracks": "manager",
 		"PUT /api/v1/assistant/tracks/{slug}": "manager", "GET /api/v1/assistant/track-kinds": "manager",
 		"GET /api/v1/assistant/tracks/{slug}/space-md": "manager", "PUT /api/v1/assistant/tracks/{slug}/space-md": "manager",
 		"GET /api/v1/assistant/tracks/{slug}/conversations":   "manager",
+		"GET /api/v1/assistant/tracks/launchers":              "manager",
 		"GET /api/v1/assistant/conversations/{id}/categories": "path",
 		"PUT /api/v1/assistant/conversations/{id}/categories": "path",
 		"GET /api/v1/assistant/reporters":                     "manager",

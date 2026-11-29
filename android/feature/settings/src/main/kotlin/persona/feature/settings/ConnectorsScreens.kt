@@ -637,7 +637,7 @@ internal fun FeishuConnectorPage(
 @Composable
 internal fun ConnectorSignInStep(
     name: String, prompt: BindPrompt, bind: BindState, model: ConnectorSignInModel, deviceLink: Boolean = false,
-    pageScope: CoroutineScope? = null,
+    pageScope: CoroutineScope? = null, onCancel: () -> Unit = model::cancel,
 ) {
     val localScope = rememberCoroutineScope()
     val scope = pageScope ?: localScope
@@ -710,11 +710,35 @@ internal fun ConnectorSignInStep(
             view == StepView.QrLink -> {
                 QrLinkStep(prompt.url.orEmpty(), name)
                 SignInWaiting(stringResource(R.string.settings_src_connector_waiting_confirm))
-                JButton(stringResource(R.string.settings_src_cancel), model::cancel, Modifier.fillMaxWidth(), kind = JButtonKind.Secondary)
+                JButton(stringResource(R.string.settings_src_cancel), onCancel, Modifier.fillMaxWidth(), kind = JButtonKind.Secondary)
+            }
+            view == StepView.LoopbackOAuth -> {
+                SignInWaiting(stringResource(R.string.settings_ext_auth_waiting_browser))
+                Row(horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
+                    prompt.url?.takeIf { StepView.isWebLink(it) }?.let { url ->
+                        JButton(stringResource(R.string.settings_ext_auth_open_link), { val _ = runCatching { uri.openUri(url) } }, Modifier.weight(1f),
+                            icon = PersonaIcons.openExternal)
+                    }
+                    JButton(stringResource(R.string.settings_src_cancel), onCancel, Modifier.weight(1f), kind = JButtonKind.Secondary)
+                }
             }
             view == StepView.Unknown || view == StepView.Incomplete ->
                 CannotDrawStep(prompt, bind.sending, { (pageScope ?: scope).launch { model.start() } }, model::cancel)
             else -> {
+                if (deviceLink) {
+                    prompt.url?.takeIf { StepView.isWebLink(it) }?.let { url ->
+                        JGroupItem(GroupPosition.Single) {
+                            JRow(stringResource(R.string.settings_ext_auth_link_label), subtitle = url, subtitleLines = 2, leadingIcon = PersonaIcons.link,
+                                trailing = { JIcon(PersonaIcons.openExternal, null, size = Tokens.Space.l, tint = PersonaTheme.palette.ink3) },
+                                onClick = { val _ = runCatching { uri.openUri(url) } })
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
+                            JButton(stringResource(R.string.settings_ext_auth_open_link), { val _ = runCatching { uri.openUri(url) } }, Modifier.weight(1f),
+                                icon = PersonaIcons.openExternal)
+                            JIconButton(PersonaIcons.copy, stringResource(R.string.settings_src_signin_copy_link), { copy(url, null) })
+                        }
+                    }
+                }
                 prompt.fields.forEach { field ->
                     JTextField(bind.values[field.name].orEmpty(), { model.setValue(field.name, it) }, Modifier.fillMaxWidth(),
                         label = field.label.ifBlank { field.name }, placeholder = field.placeholder?.takeIf { it.isNotBlank() } ?: field.label,

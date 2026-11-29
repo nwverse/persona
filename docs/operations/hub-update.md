@@ -56,15 +56,12 @@ kept these snapshots). It appears as a wrapping placeholder in the full-width fo
 **Use recommended** appears for a custom folder and clears the field. **Save** is enabled
 when the folder or retention changes. Saving a change to an empty folder explicitly chooses
 the recommendation over a `directory` in `hub.json`. Omitting the folder from a request
-keeps the saved folder. The Hub validates a custom folder with the backup command's rules
-(`internal/operations/backup`):
-it must be an absolute path (a leading `~` is expanded), may not be inside data a snapshot
-collects (the knowledge base, `managers/assistant`, extensions, skills or
-`hub.machines_kept`), may not be the runtime directory or contain it (or an external
-knowledge base) — a snapshot leaves its own store out of the archive, so such a store would
-drop what the snapshot is for — it may not be a symbolic link, and it must be private
-(`0700`; an existing folder readable by other users is refused with the `chmod` to run). A
-folder chosen inside the runtime is never archived into the snapshot. The folder cannot be
+keeps the saved folder. The Hub validates a custom folder with the whole-install backup command's shared
+path checks (`internal/operations/backup`). Use a private (`0700`) absolute directory (a leading `~` is expanded).
+The folder itself must be a real directory. Keep it outside the knowledge base, `managers/assistant`,
+`extensions/`, `skills/`, `hub.machines_kept/`, and `tls/`. It must not be or contain the runtime home
+or the knowledge base. The development helper also refuses a store that would cover a whole configured root
+and prunes the store from the file archive. The folder cannot be
 changed while the current one holds a `coordination-pending.json` marker or an
 `.incomplete-*` snapshot. Retry in the same folder to clean up stale staging directories. A coordination
 marker requires operator recovery before retrying or changing folders. The retention count
@@ -123,7 +120,9 @@ runs on every failure path, including cancellation; a Hub process that dies mid-
 may leave a staging directory. The next preflight removes it under the backup lock. Snapshot JSON, SQL dumps and file history keep their existing privacy rules.
 
 The host needs Git, Python 3.11+, Node matching `web/package.json`, Go matching `server/go.mod`,
-and compatible `pg_dump`/`pg_restore` tools with access to every included database. Their libpq
+and compatible `pg_dump`/`pg_restore` tools with access to every included database. The Hub runs the helper with `python3` when it is 3.11 or later, otherwise with the newest
+`python3.14` to `python3.11` on its `PATH`, and says so when there is none; a build tool that is
+not on the service's `PATH` is named in the failure. Their libpq
 shared library must be discoverable by Python. The helper parses URI and keyword connections
 with libpq, then passes their explicit fields through libpq environment variables. It does not
 put connection strings or passwords in process arguments or receipts. Invalid connections and
@@ -208,6 +207,16 @@ native-hash check after copying. Malformed metadata is rejected as `ValueError`;
 damaged snapshots stay on disk for manual inspection and are not pruned as verified material.
 Invalid schemas are omitted from listings; payload damage is checked before application.
 
+Two full-credential reads serve the backup browser in Hub settings.
+`GET /api/v1/hub/update/backup-scope?path=...` shows one level of the live runtime, with
+inclusion and purpose from the declared policy. Live folder sizes are omitted.
+`GET /api/v1/hub/update/backups/{id}/entries?path=...` shows the paths actually saved,
+including files retained by older policies. A saved folder's count and byte size describe
+the regular file payloads stored under it, excluding links. Program and database artifacts
+use their stored sizes. Both reads start at the root when the path is empty, and return
+logical paths and breadcrumbs for navigation. Configured and saved external roots use
+logical identifiers. Links are shown as leaves. The endpoints return metadata only.
+
 Source settings accept only the exact values `release`, `beta` and `web-dev`; invalid supplied values
 are rejected before changing any preference or selection. A manual request overtaken while
 probing services is rejected without transferring its interruption consent to the accepted
@@ -251,15 +260,15 @@ a recovery point in the configured backup folder (the recommended default is
 
 - Custom-format PostgreSQL dumps of the Hub database and every local manager database found
   in `managers/*/manager.json` (shared databases deduplicated), plus `extra_databases`.
-- The runtime tree's configuration, encryption keys, knowledge/history, attachments and other
-  ordinary data files, plus configured external knowledge directories and `extra_roots`.
-  The runtime's top-level `update`, `bin`, `cache` and `logs`, the snapshot store, sockets and
-  FIFOs are omitted. The top-level `web.prev/` directory is a previous standalone Web bundle.
-  Recovery uses the captured active `web/` override or the saved program's embedded Web.
-  The previous bundle is kept if the active override resolves into it or it contains an explicitly
-  inventoried knowledge directory or extra root. A nested directory named `web.prev` stays in
-  the archive. Unknown runtime directories are included. Links must satisfy the offline
-  extraction rules below.
+- Declared Hub and local Manager configuration, encryption keys, active Web files, extension state,
+  knowledge and attachments, plus configured knowledge directories and `extra_roots`. The
+  [runtime layout and upgrade-backup registry](runtime-layout.md) lists the owning component and
+  recovery policy for each path. Undeclared top-level paths, Node task workspaces, prior snapshots, and
+  rebuildable indexes and caches are excluded. Knowledge files such as recordings' metadata, transcripts,
+  minutes, and other attachments remain included when ephemeral meeting audio is pruned. Recovery uses the
+  captured active `web/` override or the saved program's embedded Web. If `web/` points into `web.prev/`,
+  only its active target is collected. An explicitly configured source there can also be collected.
+  Links must satisfy the offline extraction rules below.
 - Separate compressed copies of the current `personad` and existing Hub/Manager programs,
   with hashes, original paths, installed version/build/commit and installation/backup times.
   All matching locally available Node packages are saved, including platforms with no currently
@@ -267,7 +276,7 @@ a recovery point in the configured backup folder (the recommended default is
   retains its own matching programs. If the host Node and installed `personad` have identical
   native SHA-256 hashes, their original `node-<platform>.gz` and `program-personad.gz` names
   share one compressed file through a hard link. Stores without hard links receive a copy.
-  Both layouts use the original manifest and both names work independently after copying.
+  Both artifact names work independently after copying.
 
 Writers remain paused across **all** database dumps and the file archive. A dump must have its
 PostgreSQL header and pass `pg_restore --list`. Once the helper saves the effective database
@@ -285,7 +294,8 @@ The built-in manager's shared database remains included until its own-database m
 After that move, `database_name` selects a database on the effective Hub server before a
 saved `database_url`, matching the built-in manager's startup selection. Other managers use
 their own configured URLs. A stale URL cannot replace the named manager database in a snapshot.
-Protect these snapshots like the original data.
+Protect these snapshots like the original data. New snapshots record `backup_policy_version` and
+`backup_scope` in `manifest.json`. The current helper accepts earlier snapshots without those fields.
 
 Only verified directories with this helper's exact name and ownership manifest are rotated,
 oldest timestamp/name first, retaining the newest **three** by default (the **Snapshots to
@@ -601,8 +611,9 @@ it does not reconnect and replay the remote publication. Keepalives reduce idle
 connection loss but do not prove a broken route has recovered. Preserve the failed
 run and let its sole runtime owner decide a subsequent explicit retry.
 
-A Hub-only edge switch may proceed while sessions on proven resident nodes or remote herdr/herdr-core hosts run:
-their processes belong to the terminal host and survive the transport reconnect.
+A Hub-only edge switch may proceed while sessions on proven resident nodes or remote herdr, herdr-core or Orca hosts
+run: their processes belong to the terminal host (Orca's terminals to the Orca app) and survive the transport reconnect
+(`hub/selfupdate_install.go` `updateBusy`).
 Local and unknown/direct assistant sessions still wait for idle. Fleet upgrades
 retain the conservative wait for every working session.
 
@@ -825,7 +836,7 @@ The binary gets three more `-X` variables (`cmd/personad`):
 | --- | --- |
 | `main.channel` | `release` (published, updates automatically), `docker` (in the image, only suggests pulling a new image), `dev` (default when unset: local builds, tests) |
 | `main.build` | A monotonic build number, see "Version numbers" |
-| `main.updateURL` | Where the build looks for releases: a non-empty environment `PERSONA_UPDATE_URL`, then the config's `publish.update_url` (e.g. a GitHub repository's `releases/latest/download`), else `dl/` at the publish address (`publish.site_url`, already public). If unset, no checks. A hub's `hub.json` `update.url` replaces it at run time ("Update source") |
+| `main.updateURL` | The build takes its release URL from a non-empty `PERSONA_UPDATE_URL`, then the config's `publish.update_url`, then `dl/` at the publish address (`publish.site_url`). See "Update source" for runtime overrides and the Web development fallback. |
 
 - Only `release` swaps its own binary; `docker` tells the user to pull the image; `dev` only shows the version.
 - Direct deploys (`deploy.sh` and the main session's deploy script) also stamp `release` and use the build time as the build number: newer than the public release at the time, so they are not downgraded; once the publisher releases a newer version, the hub takes over on its own (section 6).
@@ -989,13 +1000,15 @@ Where a release hub reads `latest.json` and downloads from (#4522). v0.2.1's bin
 
 - **Which source**: `hub.json`'s `update.url` when set (`docs/operations/config.md`), else the URL the build was made with (`main.updateURL`). The value is the directory `latest.json` is in. A GitHub repository's release base works as it is:
   `https://github.com/<owner>/<repo>/releases/latest/download` redirects `latest.json` and `personad-<os>-<arch>.gz` to the newest release's assets, and the client follows the redirects. A release build made without an update URL updates itself once `update.url` gives one. The Release installer reads that moving feed's `latest.json` once, then downloads `SHA256SUMS` and every archive from the immutable `/releases/download/v<version>` tag, so a Latest promotion during installation cannot mix two Releases. Legacy manifests whose version is `vX.Y.Z-YYYYMMDDHHMM` pin the immutable `vX.Y.Z` tag in the same way.
+- **Web development fallback** (#17646). Outside private network mode, a `web-dev-*` release-channel build with no embedded or configured source uses `https://github.com/nwverse/persona/releases/latest/download`. Operators can switch to Release or Beta and check the chosen channel. New Web development builds embed the effective release URL in `main.updateURL`, using the same default when there is no configured or embedded URL to inherit.
+- **Private network mode.** With `security.private_network_only` enabled, release updates require an explicit, valid `update.url` in `hub.json`. Set it to an internal release URL and restart the hub.
 - **A release published between a check and the update** (#9263): the update installs the release it checked, and takes every file of it (the hub's binary, the programs beside it, the node builds) from where that release stays. From a GitHub repository's `releases/latest/download` that is the release's own tag, `releases/download/v<version>/` (the tags releases are published under, `docs/operations/release.md`); a repository whose tags are not `v<version>` has no such tag, and its files come from the base as before. Any other source (a publish site's `dl/`, a mirror, a `file://` copy) has the files only beside `latest.json`, where a newer release replaces them, so a download there that does not match its manifest is followed by one more read of `latest.json`. When that names another release, the update stops saying a newer release was published while the checked one was downloading, the hub offers the newer release from then on as a check would, and the next **Update** (or automatic update) installs it. When it names the same release the download is broken, and the update fails with the mismatch as before. Nothing is downloaded again either way. Before this, a hub on the GitHub source failed every **Update** with "the download does not match the release's manifest" from the moment a newer release was published until it checked again.
 - **What follows it**: everything the hub fetches as "the release": its checks, downloads and node binaries for every platform; the node builds the manager fetches when `node_packages.url` is empty; the manager install script's download address (its sha256s come from the same `latest.json`); and the `install.sh` line for a new computer (the source without its `/dl`).
   GitHub's base has no `<version>/manifest.json` or `<version>/` builds, so a manager there takes the node builds `latest.json` lists, from beside it: the hub's own version's when the newest release is the hub's, else the newest release's when it drives them (`docs/operations/node-update.md` ("Node packages")).
-- **What it may be**: `https://`, `http://` only to this machine (nothing is signed, "Security"), or `file:///<directory>` (a private publisher's copy), with no user, password, query or fragment, and not `latest.json` itself. One that does not read leaves the hub with no source rather than the build's: Settings › hub says why (`why_not`), and the log says so at the start. The error never shows the address.
+- **What it may be**: `https://`, `http://` only to this machine (nothing is signed, "Security"), or `file:///<directory>` (a private publisher's copy), with no user, password, query or fragment, and not `latest.json` itself. An invalid `update.url` blocks release checks. Settings › hub shows the reason (`why_not`), and the log records it at startup. Both omit the address.
 - **Proxy**: `update.proxy` (`http://[user:pass@]host:port`, `internal/netproxy`) carries these requests alone (manifest, downloads and a Docker hub's registry checks). It is also the node builds' proxy when they come from the update source and `node_packages.proxy` is empty. Everything else the hub talks to goes as before: a proxy in the service's environment (`HTTPS_PROXY`) would carry all of it.
   Without `update.proxy`, these requests use the environment's proxies, as before. One that does not read fails every check with the reason rather than going around it. The log, `GET /api/v1/hub/update` and the errors show the proxy as `http://host:port`, never its user and password.
-- **Seeing it**: `GET /api/v1/hub/update` carries `update_url` (the source in effect), `update_url_from` (`hub.json` or `build`) and `update_proxy`. hub.json is read at the hub's start: a change takes effect at the next start or update.
+- **Seeing it**: `GET /api/v1/hub/update` carries `update_url` (the source in effect), `update_url_from` (`hub.json` for a configured source or `build` for an embedded or built-in one) and `update_proxy`. Changes to `hub.json` take effect when the hub restarts.
 - **A source that stopped** (#8108): when the newest release a check reads is older than the hub's own build and older than the release its code contains (the `vX.Y.Z` its version starts with: `git describe` names a build after the newest tag in it), the source no longer takes releases, and the hub would otherwise find itself up to date at every check while its phones get no newer Android app. `GET /api/v1/hub/update` then carries `source_behind: true` (`latest` is the source's newest release), Settings › hub says so in place of "Up to date", naming the source and `update.url`, and the log says it once per source and release, not at every check. A source as new as the hub, newer, or holding the release the hub's code starts from (GitHub Releases for a hub deployed from `main` after that release) reports nothing. A version that names no release (`dev-…`, `master-<commit>-…`) cannot tell a stopped source from a quiet one, and reports nothing either.
 - **A hub deployed with `deploy.sh`** carries a non-empty environment `PERSONA_UPDATE_URL`, then the config's `publish.update_url`, else `<publish.site_url>/dl`: a config with only `site_url` pointing at the publish site gets the frozen `dl/` below, so the hub never sees a newer release or offers its phones the Android app. `deploy.sh` prints which source the hub will carry when `publish.update_url` is not set; set it (for example to the GitHub Releases base) before deploying, or `update.url` in the hub's `hub.json` afterwards.
 - **The default of official builds** is the GitHub Releases base (`https://github.com/nwverse/persona/releases/latest/download`, through `publish.update_url`), the same base the Release's `install.sh` downloads from; v0.5.2 and later carry it. Releases up to v0.4.0 were built with the publish site's `dl/`, which has stayed on the 2026-11-07 build since the repository history was rewritten (the rollback guard refuses to publish over it), so those hubs never see a newer release: set `update.url` to the GitHub base, or upgrade once by hand. The getting-started guide and the website's install command point new installs at the Release's `install.sh` for the same reason. `update.url` still lets a hub choose another source without a new build.

@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import persona.core.contracts.ModelPick
 import persona.core.contracts.ProtocolCompatibility
+import persona.core.domain.injectedOf
 import persona.core.contracts.SessionKey
 import persona.core.contracts.api.ChatSnapshot
 import persona.core.contracts.api.DeliveryState
@@ -69,7 +70,12 @@ internal data class AssistOverlayTurn(
     val streaming: Boolean = false,
     val hasScreenAttachment: Boolean = false,
     val delivery: AssistTurnDelivery = AssistTurnDelivery.Sent,
-)
+    val eventKind: String? = null,
+    val eventState: String? = null,
+    val eventDetail: String? = null,
+) {
+    val isEventStrip: Boolean get() = eventKind != null
+}
 
 /** Target conversation routed by the Digital Assistant floating overlay. */
 internal sealed interface AssistTargetConversation {
@@ -144,6 +150,7 @@ internal data class SentOverlayTurn(
     val clientMessageId: String,
     val displayText: String,
     val hasScreenAttachment: Boolean,
+    val ackedByServer: Boolean = false,
 )
 
 /**
@@ -212,6 +219,7 @@ internal class AssistOverlayController(
     private var baselineItemIds: Set<String> = emptySet()
     private var baselineCaptured = false
     private val sentTurns = mutableListOf<SentOverlayTurn>()
+    private val confirmedClientIds = mutableSetOf<String>()
     private var persistedModelChoice: DigitalAssistantModelChoice = initialModelChoice
     private var clearMainModelOnNextSend = false
     private var userModifiedTargetModel = false
@@ -262,6 +270,7 @@ internal class AssistOverlayController(
         baselineItemIds = emptySet()
         baselineCaptured = false
         sentTurns.clear()
+        confirmedClientIds.clear()
         userModifiedTargetModel = false
         clearTargetModelOnNextSend = false
         onSelectObservedSession(null)
@@ -797,6 +806,7 @@ internal class AssistOverlayController(
                         baselineItemIds = emptySet()
                         baselineCaptured = true
                         sentTurns.clear()
+                        confirmedClientIds.clear()
                         val boundTarget = AssistTargetConversation.Existing(
                             key = createdKey,
                             title = "",
@@ -890,6 +900,7 @@ internal class AssistOverlayController(
                     clientMessageId = clientId,
                     displayText = prompt.ifBlank { screenOnlyDisplayLabel() },
                     hasScreenAttachment = screenshot != null,
+                    ackedByServer = true,
                 )
                 if (screenshot != null) {
                     val _ = runCatching { deleteScreenshot(screenshot) }
@@ -975,6 +986,7 @@ internal class AssistOverlayController(
         baselineItemIds = emptySet()
         baselineCaptured = false
         sentTurns.clear()
+        confirmedClientIds.clear()
         userModifiedTargetModel = false
         clearTargetModelOnNextSend = false
         onSelectObservedSession(null)
@@ -1046,6 +1058,7 @@ internal class AssistOverlayController(
 
     private fun resetProjectionForConversationSwitch() {
         sentTurns.clear()
+        confirmedClientIds.clear()
         baselineItemIds = emptySet()
         baselineCaptured = false
         userModifiedTargetModel = false
@@ -1076,7 +1089,17 @@ internal class AssistOverlayController(
         } else {
             snapshot.copy(chatSnapshot = null, activeWorking = false, mainWorking = false)
         }
-        return projectOverlayTurns(safeSnapshot, sentTurns, baselineItemIds, baselineCaptured = baselineCaptured)
+        val projection = projectOverlayTurns(
+            hub = safeSnapshot,
+            sentTurns = sentTurns,
+            baselineItemIds = baselineItemIds,
+            baselineCaptured = baselineCaptured,
+            confirmedClientIds = confirmedClientIds,
+        )
+        if (projection.matchedClientIds.isNotEmpty()) {
+            confirmedClientIds += projection.matchedClientIds
+        }
+        return projection
     }
 
     private fun mergeAvailableConversations(
@@ -1156,6 +1179,7 @@ internal class AssistOverlayController(
 internal data class OverlayTurnsProjection(
     val turns: List<AssistOverlayTurn>,
     val awaitingReply: Boolean,
+    val matchedClientIds: Set<String> = emptySet(),
 )
 
 /**
@@ -1197,30 +1221,62 @@ internal fun projectOverlayTurns(
     sentTurns: List<SentOverlayTurn>,
     baselineItemIds: Set<String>,
     baselineCaptured: Boolean = true,
+    confirmedClientIds: Set<String> = emptySet(),
 ): OverlayTurnsProjection {
     if (sentTurns.isEmpty()) return OverlayTurnsProjection(emptyList(), awaitingReply = false)
     val items = hub.chatSnapshot?.items.orEmpty()
+    val hasOlder = hub.chatSnapshot?.hasOlder == true
     val streamingIds = hub.chatSnapshot?.streamingItemIds.orEmpty()
     val sentById = sentTurns.associateBy { it.clientMessageId }
     val matchedClientIds = mutableSetOf<String>()
 
-    val firstIndex = items.indexOfFirst { item ->
+    val conventionalFirstIndex = items.indexOfFirst { item ->
         item.clientMsgId != null && item.clientMsgId in sentById
     }.takeIf { it >= 0 } ?: if (baselineCaptured) {
         items.indexOfFirst { item ->
-            item.id !in baselineItemIds && item.role == "user" && item.kind == "text"
+            item.id !in baselineItemIds && item.role == "user" && item.kind == "text" && injectedOf(item) == null
+        }
+    } else {
+        -1
+    }
+
+    val firstIndex = conventionalFirstIndex.takeIf { it >= 0 } ?: if (
+        items.isNotEmpty() && (confirmedClientIds.isNotEmpty() || (baselineCaptured && hasOlder))
+    ) {
+        val nonBaselineIndex = items.indexOfFirst { it.id !in baselineItemIds }
+        when {
+            nonBaselineIndex >= 0 -> nonBaselineIndex
+            hasOlder && items.none { it.id in baselineItemIds } -> 0
+            else -> -1
         }
     } else {
         -1
     }
 
     val projected = mutableListOf<AssistOverlayTurn>()
+    var lastMatchedUserClientId: String? = null
     if (firstIndex >= 0) {
         for (i in firstIndex until items.size) {
             val item = items[i]
             if (item.kind != "text") continue
             when (item.role) {
                 "user" -> {
+                    val injected = injectedOf(item)
+                    if (injected != null) {
+                        val line = injected.line.trim()
+                        if (line.isNotEmpty()) {
+                            projected += AssistOverlayTurn(
+                                id = item.id,
+                                fromUser = false,
+                                text = line,
+                                eventKind = injected.kind,
+                                eventState = injected.state,
+                                eventDetail = injected.detail,
+                            )
+                            lastMatchedUserClientId = null
+                        }
+                        continue
+                    }
                     val raw = item.text.orEmpty()
                     val stripped = stripOverlayWireTags(raw)
                     val matched = item.clientMsgId?.let(sentById::get)
@@ -1239,6 +1295,7 @@ internal fun projectOverlayTurns(
                             hasScreenAttachment = stripped.hasAttachedImage || matched?.hasScreenAttachment == true,
                             delivery = AssistTurnDelivery.Sent,
                         )
+                        lastMatchedUserClientId = matched?.clientMessageId
                     }
                 }
 
@@ -1252,6 +1309,7 @@ internal fun projectOverlayTurns(
                             streaming = item.id in streamingIds,
                             delivery = AssistTurnDelivery.Sent,
                         )
+                        lastMatchedUserClientId = null
                     }
                 }
             }
@@ -1262,10 +1320,17 @@ internal fun projectOverlayTurns(
     for (sent in sentTurns) {
         if (sent.clientMessageId in matchedClientIds) continue
         val outbox = outboxById[sent.clientMessageId]
+        val isConfirmed = sent.clientMessageId in confirmedClientIds
+        if (isConfirmed && outbox == null) {
+            // Once confirmed in the transcript and cleared from outbox, never fabricate a
+            // trailing pending/Sending bubble when paged out (hasOlder) or on transient empties.
+            continue
+        }
         val delivery = when (outbox?.state) {
             DeliveryState.Refused, DeliveryState.Rejected -> AssistTurnDelivery.Failed
             DeliveryState.Queued, DeliveryState.WaitingForNetwork -> AssistTurnDelivery.Queued
             DeliveryState.Sent -> AssistTurnDelivery.Sent
+            null -> if (sent.ackedByServer) AssistTurnDelivery.Sent else AssistTurnDelivery.Sending
             else -> AssistTurnDelivery.Sending
         }
         projected += AssistOverlayTurn(
@@ -1278,12 +1343,23 @@ internal fun projectOverlayTurns(
     }
 
     val last = projected.lastOrNull()
-    val awaitingReply = last != null &&
+    val lastPendingUnconfirmed = last != null &&
         last.fromUser &&
-        last.delivery != AssistTurnDelivery.Failed &&
-        (hub.activeWorking || last.delivery == AssistTurnDelivery.Sending || last.delivery == AssistTurnDelivery.Sent)
+        last.id.startsWith("pending:") &&
+        (last.delivery == AssistTurnDelivery.Sending || last.delivery == AssistTurnDelivery.Sent)
+    val lastTranscriptUserFresh = last != null &&
+        last.fromUser &&
+        !last.id.startsWith("pending:") &&
+        lastMatchedUserClientId != null &&
+        lastMatchedUserClientId !in confirmedClientIds
+    val awaitingReply = last != null && (
+        (last.fromUser &&
+            last.delivery != AssistTurnDelivery.Failed &&
+            (hub.activeWorking || lastPendingUnconfirmed || lastTranscriptUserFresh)) ||
+            (last.isEventStrip && hub.activeWorking)
+        )
 
-    return OverlayTurnsProjection(projected, awaitingReply)
+    return OverlayTurnsProjection(projected, awaitingReply, matchedClientIds = matchedClientIds)
 }
 
 internal data class StrippedWireMessage(

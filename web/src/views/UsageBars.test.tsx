@@ -6,9 +6,10 @@ import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 import { initI18n } from "../i18n";
+import { chooseManager } from "../lib/manager-choice";
 import { onDraftEvent, type DraftEvent } from "../lib/drafts";
 import { timelinePosition } from "../lib/usage-popover";
-import { resetUsageTimelineOpen, resetUsageViewMode, USAGE_TIMELINE_OPEN_KEY, USAGE_VIEW_MODE_KEY } from "../lib/usage-popover-model";
+import { createUsageAliasStore, resetUsageTimelineOpen, resetUsageViewMode, USAGE_TIMELINE_OPEN_KEY, USAGE_VIEW_MODE_KEY } from "../lib/usage-popover-model";
 import { PINNED_USAGE_ACCOUNTS_KEY, remainingTone, resetPinnedUsageAccounts, usageWindowPinId, type UsageAccount } from "../lib/usage-windows";
 import { UsageBars } from "./UsageBars";
 import { compactResetText, computeUsagePopoverLayout, packedColumnHeight, POPOVER_HYSTERESIS_PX, providerHue, UsagePopover, visibleTimelineTickHours } from "./UsagePopover";
@@ -137,7 +138,7 @@ describe("the sidebar's usage strip", () => {
       const dialog = document.querySelector<HTMLElement>("[role=dialog]")!;
       expect(dialog.parentElement).toBe(document.body);
       expect(dialog.getAttribute("data-state")).toBe("open");
-      expect(dialog.textContent).toContain("网关暂时读不到，显示的是上次的数字");
+      expect(dialog.textContent).toContain("暂时无法连接网关，当前显示的是上次获取的数据。");
 
       // Clicking inside the portaled dialog must not dismiss it
       await act(async () => {
@@ -178,7 +179,7 @@ describe("a prepaid balance in the sidebar (#11825)", () => {
     const html = renderToStaticMarkup(<UsageBars accounts={[balanceAccount("ds", "0.00")]} now={NOW} />);
     expect(html).toContain("CNY 0.00");
     expect(html).toMatch(/text-orange[^>]*>CNY 0\.00/);
-    expect(html).not.toContain("余额无法读取");
+    expect(html).not.toContain("无法读取余额");
   });
   it("shows a failed read as no amount and keeps healthy window accounts", () => {
     const failed = balanceAccount("ds", "12.34", { balance: undefined, problem: "unreachable", stale: true });
@@ -187,7 +188,7 @@ describe("a prepaid balance in the sidebar (#11825)", () => {
     expect(html).toContain("账号 a");
     expect(html.match(/role="progressbar"/g)).toHaveLength(1);
     expect(html).toContain("opacity-60");
-    expect(renderToStaticMarkup(<UsagePopover accounts={[failed]} now={NOW} />)).toContain("余额无法读取");
+    expect(renderToStaticMarkup(<UsagePopover accounts={[failed]} now={NOW} />)).toContain("无法读取余额");
   });
   it("shows the amount, the sample age and both kinds of account in the popover (remaining percentages)", () => {
     const html = renderToStaticMarkup(<UsagePopover accounts={[balanceAccount("ds", "12.34"), account("a", 70, 10)]} now={NOW} />);
@@ -200,14 +201,14 @@ describe("a prepaid balance in the sidebar (#11825)", () => {
   });
   it("says in the popover why a balance is unavailable or is the last one", () => {
     const never = balanceAccount("ds", "12.34", { balance: undefined, problem: "unreachable" });
-    expect(renderToStaticMarkup(<UsagePopover accounts={[never]} now={NOW} />)).toContain("暂时连不上 DeepSeek");
+    expect(renderToStaticMarkup(<UsagePopover accounts={[never]} now={NOW} />)).toContain("暂时无法连接 DeepSeek");
     const kept = balanceAccount("ds", "12.34", { problem: "unreachable" });
-    expect(renderToStaticMarkup(<UsagePopover accounts={[kept]} now={NOW} />)).toContain("上次的余额");
+    expect(renderToStaticMarkup(<UsagePopover accounts={[kept]} now={NOW} />)).toContain("上次获取的余额");
     const refused = balanceAccount("ds", "12.34", { balance: undefined, problem: "rejected" });
     expect(renderToStaticMarkup(<UsagePopover accounts={[refused]} now={NOW} />)).toContain("Key");
-    expect(renderToStaticMarkup(<UsagePopover accounts={[refused]} now={NOW} />)).not.toContain("上次的余额");
+    expect(renderToStaticMarkup(<UsagePopover accounts={[refused]} now={NOW} />)).not.toContain("上次获取的余额");
     const refusedKept = balanceAccount("ds", "12.34", { problem: "rejected" });
-    expect(renderToStaticMarkup(<UsagePopover accounts={[refusedKept]} now={NOW} />)).toContain("上次的余额");
+    expect(renderToStaticMarkup(<UsagePopover accounts={[refusedKept]} now={NOW} />)).toContain("上次获取的余额");
   });
 });
 
@@ -262,9 +263,9 @@ describe("the popover", () => {
     expect(tick5.classList.contains("w-px")).toBe(true);
     expect(tick5.classList.contains("bg-ink-3")).toBe(true);
 
-    // Bar shorter than tick (5h: 15% < 60%) -> running fast ("用得偏快"); bar longer than tick (7d: 90% > ~29%) -> no prompt
-    expect(row5.getAttribute("aria-label")).toContain("用得偏快");
-    expect(row7.getAttribute("aria-label")).not.toContain("用得偏快");
+    // Bar shorter than tick (5h: 15% < 60%) -> running fast ("消耗偏快"); bar longer than tick (7d: 90% > ~29%) -> no prompt
+    expect(row5.getAttribute("aria-label")).toContain("消耗偏快");
+    expect(row7.getAttribute("aria-label")).not.toContain("消耗偏快");
     expect(row7.getAttribute("aria-label")).not.toContain("用得偏慢");
 
     // Shared remainingTone thresholds match 20 and 5
@@ -282,12 +283,12 @@ describe("the popover", () => {
       const row5 = host.querySelector<HTMLButtonElement>('[data-window-row="5h"]')!;
       const row7 = host.querySelector<HTMLButtonElement>('[data-window-row="7d"]')!;
       expect(row5.tagName).toBe("BUTTON");
-      expect(row5.getAttribute("title")).not.toContain("用得偏快");
+      expect(row5.getAttribute("title")).not.toContain("消耗偏快");
       expect(row7.tagName).toBe("BUTTON");
       expect(row7.className).toContain("[@media(pointer:coarse)]:min-h-11");
       expect(row7.querySelector("[data-window-chevron]")).not.toBeNull();
       expect(row7.getAttribute("aria-expanded")).toBe("false");
-      expect(row7.getAttribute("aria-label")).toContain("用得偏快");
+      expect(row7.getAttribute("aria-label")).toContain("消耗偏快");
       expect(host.querySelector("[data-usage-pace-detail]")).toBeNull();
 
       row7.focus();
@@ -302,7 +303,7 @@ describe("the popover", () => {
       expect(row7.getAttribute("aria-expanded")).toBe("true");
       const detail = host.querySelector("[data-usage-pace-detail]")!;
       expect(detail.classList.contains("flex-wrap")).toBe(true);
-      expect(detail.textContent).toContain("用得偏快");
+      expect(detail.textContent).toContain("消耗偏快");
       expect(detail.textContent).toContain("2 天 3 小时后重置");
 
       await act(async () => row7.click());
@@ -319,7 +320,7 @@ describe("the popover", () => {
     expect(html).toContain("已过期");
     expect(html).toContain("30%");
     expect(html).toContain("2 天 3 小时后重置");
-    expect(html).not.toContain("用得偏快");
+    expect(html).not.toContain("消耗偏快");
     expect(html).not.toContain("data-pace-tick");
     const staleSection = host.querySelector('[data-usage-stale="true"]')!;
     expect(staleSection.classList.contains("opacity-70")).toBe(false);
@@ -355,15 +356,15 @@ describe("where the numbers came from (#2595)", () => {
   });
   it("says when the gateway could not be read and these are its last numbers", () => {
     const html = renderToStaticMarkup(<UsagePopover accounts={mixed()} now={NOW} />);
-    expect(html).toContain("网关暂时读不到，显示的是上次的数字");
-    expect(html.match(/网关暂时读不到/g)).toHaveLength(1);
+    expect(html).toContain("暂时无法连接网关，当前显示的是上次获取的数据。");
+    expect(html.match(/暂时无法连接网关/g)).toHaveLength(1);
   });
   it("says why a gateway's numbers are old: a refused key is not a network problem (#1902)", () => {
     const one = (problem: string) => renderToStaticMarkup(<UsagePopover accounts={[account("r", 1, 2, { name: "seat", sources: ["Relay"], stale: true, problem })]} now={NOW} />);
-    expect(one("rejected")).toContain("网关不认这把 Key，请到管理界面 → 用量来源更新");
-    expect(one("rejected")).not.toContain("网关暂时读不到");
-    expect(one("failed")).toContain("读网关出错，显示的是上次的数字");
-    expect(one("error")).toContain("网关读这个账号失败");
+    expect(one("rejected")).toContain("网关拒绝了当前 Key，请前往「管理界面 → 用量来源」更新");
+    expect(one("rejected")).not.toContain("暂时无法连接网关");
+    expect(one("failed")).toContain("读取网关数据失败，当前显示的是上次获取的数据。");
+    expect(one("error")).toContain("网关刚才未能读取此账号的数据");
     expect(one("something-newer")).not.toContain("text-orange");
     expect(one("something-newer")).toContain("opacity-70");
   });
@@ -382,7 +383,7 @@ describe("where the numbers came from (#2595)", () => {
   });
   it.each([
     ["en", "No quota data connected"],
-    ["zh-Hans", "未接额度数据"],
+    ["zh-Hans", "未接入额度数据"],
     ["ja", "利用量データ未連携"],
   ])("keeps the launcher row and names its missing quota data in %s", async (lang, label) => {
     await initI18n(lang);
@@ -401,7 +402,7 @@ describe("where the numbers came from (#2595)", () => {
     const strip = renderToStaticMarkup(<UsageBars accounts={live} unconnected={unconnected} now={NOW} />);
     expect(strip).toContain("Antigravity");
     expect(strip).toContain("剩 25%");
-    expect(strip).not.toContain("未接额度数据");
+    expect(strip).not.toContain("未接入额度数据");
   });
   it.each(["agy", "antigravity"])("matches %s usage and visibility for either Antigravity launcher alias", (provider) => {
     const launchers = [
@@ -425,10 +426,10 @@ describe("where the numbers came from (#2595)", () => {
         now={NOW}
       />,
     );
-    expect(html).toContain("还没读到 Claude Code 的额度");
-    expect(html).toContain("还没读到 Antigravity 的额度");
-    expect(html.match(/还没读到 Claude Code/g)).toHaveLength(1);
-    expect(html).toContain("不能直接读这家服务商的额度");
+    expect(html).toContain("尚未读取到 Claude Code 的额度数据");
+    expect(html).toContain("尚未读取到 Antigravity 的额度数据");
+    expect(html.match(/尚未读取到 Claude Code/g)).toHaveLength(1);
+    expect(html).toContain("无法直接读取此服务商的额度");
     expect(html).not.toMatch(/statusLine|网关/);
   });
   it("leaves out a provider the owner hid from the bars, as a row too (#13179)", () => {
@@ -458,7 +459,7 @@ describe("where the numbers came from (#2595)", () => {
     expect(strip).toContain("Codex Pro");
     expect(strip).toContain("Claude Code");
     expect(strip).toContain("Antigravity");
-    expect(strip).toContain("未接额度数据");
+    expect(strip).toContain("未接入额度数据");
 
     const host = document.createElement("div");
     document.body.appendChild(host);
@@ -912,7 +913,7 @@ describe("provider cards and single unified reset timeline (V2)", () => {
   });
 
   it.each([
-    ["zh-Hans", "剩余额度（按 7d 重置时间，近的在前）", ["现在", "6h", "12h", "1d", "3d", "5d", "7d"], ["4.4 小时", "4 天 16 小时", "6 天 24 小时"], ["5h 窗口恢复", "7d 窗口恢复", "30d 窗口恢复", "现在", "保护线"], "到此自动暂停调度"],
+    ["zh-Hans", "剩余额度（按 7d 重置时间由近到远）", ["现在", "6h", "12h", "1d", "3d", "5d", "7d"], ["4.4 小时", "4 天 16 小时", "6 天 24 小时"], ["5h 窗口恢复", "7d 窗口恢复", "30d 窗口恢复", "现在", "保护线"], "达到此阈值时将自动暂停调度"],
     ["en", "Remaining (by 7d reset, soonest first)", ["Now", "6h", "12h", "1d", "3d", "5d", "7d"], ["4.4h", "4d 16h", "6d 24h"], ["5h window resets", "7d window resets", "30d window resets", "Now", "Protection line"], "Scheduling pauses automatically at this limit"],
     ["ja", "残り（7d リセットが早い順）", ["今", "6h", "12h", "1d", "3d", "5d", "7d"], ["4.4時間", "4日16時間", "6日24時間"], ["5h 枠リセット", "7d 枠リセット", "30d 枠リセット", "今", "保護ライン"], "この上限に達すると自動で一時停止します"],
   ])("renders card header dot, remaining sort subtitle, short-unit ticks and dynamic legend in %s", async (lang, subtitle, ticks, countdowns, legendLabels, protectTitle) => {
@@ -1153,6 +1154,12 @@ describe("provider cards and single unified reset timeline (V2)", () => {
     expect(stripHtml).toContain("Cooldown seat");
     expect(stripHtml).toContain("Cooldown · resumes in 30m");
     expect(stripHtml).not.toContain('role="progressbar"');
+
+    const healthy = account("healthy", 42, 42);
+    const mixedStrip = renderToStaticMarkup(<UsageBars accounts={[healthy, noticeOnly]} now={NOW} />);
+    expect(mixedStrip).toContain('role="progressbar"');
+    expect(mixedStrip).toContain('data-usage-notice-strip="cool-1"');
+    expect(mixedStrip).toContain("Cooldown · resumes in 30m");
 
     const popOnly = renderToStaticMarkup(<UsagePopover accounts={[noticeOnly]} now={NOW} />);
     expect(popOnly).toContain("data-usage-notice");
@@ -1986,6 +1993,160 @@ describe("grouped windows, extension metadata, compact views, and collapsible ti
     } finally {
       await act(async () => root.unmount());
       host.remove();
+    }
+  });
+});
+
+describe("Codex historical rollout readings", () => {
+  const live = account("verified", 20, 30, { local: true, machines: ["Machine A"] });
+  const old = { ...account("rollout", 68, 44, { local: true, machines: ["Machine B"], sampled_at: iso(-H), stale: true }), reading_source: "rollout" } as const;
+
+  function panel(accounts: UsageAccount[], mode: "cards" | "table" = "cards") {
+    const host = document.createElement("div");
+    host.innerHTML = renderToStaticMarkup(<UsagePopover accounts={accounts} defaultViewMode={mode} now={NOW} defaultTimelineOpen />);
+    return host;
+  }
+
+  it("counts one account and draws one reset row while retaining the old sample", () => {
+    const host = panel([live, old]);
+    expect({
+      count: host.querySelector('[data-usage-provider="codex"] > header')?.textContent?.match(/\d+ 个账号/)?.[0],
+      resets: [...host.querySelectorAll("[data-timeline-row]")].map(row => row.getAttribute("data-timeline-row")),
+    }).toEqual({ count: "1 个账号", resets: ["verified"] });
+    for (const mode of ["cards", "table"] as const) {
+      const view = panel([live, old], mode);
+      const source = view.querySelector("details")!;
+      expect(source.open).toBe(false);
+      source.querySelector("summary")!.click();
+      expect(source.open).toBe(true);
+      expect(source.textContent).toContain("Machine B");
+      expect(source.querySelector("time")?.dateTime).toBe(iso(-H));
+      expect(source.textContent).toContain("32%");
+      expect(source.querySelector("dd time")?.getAttribute("datetime")).toBe(old.windows[0].resets_at);
+      if (mode === "table") expect(view.querySelectorAll("[data-usage-table-row]")).toHaveLength(1);
+    }
+  });
+
+  it("keeps a source-only panel reachable without adding an account or a reset", () => {
+    const sidebar = document.createElement("div");
+    sidebar.innerHTML = renderToStaticMarkup(<UsageBars accounts={[old]} now={NOW} />);
+    expect(sidebar.querySelector('button[aria-haspopup="dialog"]')).not.toBeNull();
+    expect(sidebar.querySelector('[role="progressbar"]')).toBeNull();
+    for (const mode of ["cards", "table"] as const) {
+      const host = panel([old], mode);
+      expect(host.querySelector("details")?.textContent).toContain("Machine B");
+      expect(host.querySelector("[data-timeline-row], [data-usage-table-row]")).toBeNull();
+    }
+  });
+
+  it("keeps both accounts at a shared reset, including old-hub and keyless team readings", () => {
+    const team = account("team", 55, 11, { name: "Team", local: true, machines: ["Machine C"] });
+    for (const other of [team, { ...team, stale: true }, { ...team, reading_source: "rollout" as const }]) {
+      const host = panel([live, other]);
+      expect(host.querySelector('[data-usage-provider="codex"] > header')?.textContent).toContain("2 个账号");
+      expect(host.querySelectorAll("[data-timeline-row]")).toHaveLength(2);
+      expect(host.querySelector("details")).toBeNull();
+    }
+  });
+});
+
+describe("browser-local Codex account aliases", () => {
+  it("keeps the second same-plan seat distinct in cards, table and timeline after reload, reordering and reset", () => {
+    const plan = { name: "Codex Plus", plan: "plus" };
+    const first = account("seat-a", 14, 20, plan);
+    const second = account("seat-b", 50, 70, plan);
+    const historical = account("old", 65, 72, { ...plan, reading_source: "rollout", stale: true });
+    const host = document.createElement("div");
+    const root = createRoot(host);
+    const prompt = vi.spyOn(window, "prompt").mockReturnValue(" 工作 ");
+    const pin = () => host.querySelector<HTMLButtonElement>('[data-usage-pin="seat-b"]')!;
+    const edit = () => host.querySelector<HTMLButtonElement>('[data-usage-alias="seat-b"] button');
+    const headings = () => Array.from(host.querySelectorAll("section[aria-label] > header h3[title]"), (n) => n.textContent);
+    const view = (accounts: UsageAccount[], key: number, mode: "cards" | "table") =>
+      act(() => root.render(<UsagePopover key={key} accounts={accounts} now={NOW} defaultViewMode={mode} defaultTimelineOpen />));
+    try {
+      view([first, second, historical], 0, "cards");
+      expect(headings()).toEqual(["Codex Plus", "Codex Plus"]);
+      act(() => pin().click());
+      const pins = localStorage.getItem(PINNED_USAGE_ACCOUNTS_KEY);
+      expect(edit(), "the selected Codex account has a rename action").not.toBeNull();
+      const resetTimes = () => Array.from(host.querySelectorAll("[data-timeline-row]"), (row) => row.getAttribute("title"));
+      const beforeResetTimes = resetTimes();
+      act(() => edit()!.click());
+      expect(resetTimes()).toEqual(beforeResetTimes);
+      expect(headings()).toEqual(["Codex Plus", "工作"]);
+      expect(pin().getAttribute("aria-label")).toContain("工作");
+      expect(host.querySelector('[data-timeline-row="seat-b"]')?.getAttribute("aria-label")).toContain("工作");
+      expect(host.querySelector('[data-timeline-row="seat-a"] [data-timeline-account-name]')?.textContent).toBe("Plus");
+      expect(host.querySelector('[data-usage-alias="old"]')).toBeNull();
+      expect(host.querySelector('[data-timeline-row="old"]')).toBeNull();
+      expect(second.name).toBe("Codex Plus");
+      act(() => chooseManager("other-manager"));
+      expect(headings()).toEqual(["Codex Plus", "Codex Plus"]);
+      act(() => chooseManager(null));
+      expect(headings()).toEqual(["Codex Plus", "工作"]);
+      const refreshed = { ...second, windows: second.windows.map((w) => ({ ...w, resets_at: iso(5 * H), used_percent: 0 })) };
+      view([refreshed, historical, first], 1, "table");
+      expect(host.querySelectorAll("[data-usage-table-row]")).toHaveLength(2);
+      const row = host.querySelector('[data-usage-table-row="seat-b"]')!;
+      expect(row.querySelector('[title="工作"]')?.textContent).toBe("工作");
+      expect(row.querySelector("[data-usage-plan]")?.textContent).toBe("Plus");
+      expect(host.querySelector('[data-timeline-row="seat-b"] [data-timeline-account-name]')?.textContent).toBe("工作");
+      expect(localStorage.getItem(PINNED_USAGE_ACCOUNTS_KEY)).toBe(pins);
+      prompt.mockReturnValue("  ");
+      act(() => edit()!.click());
+      expect(row.querySelector('[title="Codex Plus"]')?.textContent).toBe("Codex Plus");
+      expect(host.querySelector('[data-timeline-row="seat-b"] [data-timeline-account-name]')?.textContent).toBe("Plus");
+    } finally {
+      prompt.mockRestore();
+      act(() => root.unmount());
+      chooseManager(null);
+      resetPinnedUsageAccounts();
+    }
+  });
+
+  it("partitions persisted aliases by hub and manager even when their public row IDs match", () => {
+    const id = "same-seat";
+    const read = (hub: string, manager: string) => {
+      const store = createUsageAliasStore(hub, manager);
+      function Label() { return store.useValue().get(id) ?? ""; }
+      return renderToStaticMarkup(<Label />);
+    };
+    const store = createUsageAliasStore("https://hub.example/a", "primary");
+    store.setAlias(id, "Work");
+    try {
+      expect(read("https://hub.example/a", "primary")).toBe("Work");
+      expect(read("https://hub.example/b", "primary")).toBe("");
+      expect(read("https://hub.example/a", "other")).toBe("");
+    } finally {
+      store.setAlias(id, "");
+    }
+  });
+
+  it("edits a single merged header, preserves a literal provider prefix, and rejects an overlong alias", () => {
+    const host = document.createElement("div");
+    const root = createRoot(host);
+    const a = account("single", 10, 20, { name: "Codex", plan: "plus" });
+    const prompt = vi.spyOn(window, "prompt");
+    const edit = (value: string | null) => {
+      prompt.mockReturnValue(value);
+      act(() => host.querySelector<HTMLButtonElement>('[data-usage-alias="single"] button')!.click());
+    };
+    try {
+      act(() => root.render(<UsagePopover accounts={[a]} now={NOW} defaultTimelineOpen />));
+      const label = () => host.querySelector("[data-timeline-account-name]")?.textContent;
+      expect(label()).toBe("Codex");
+      edit("Codex Studio");
+      expect(label()).toBe("Codex Studio");
+      expect(host.querySelector("[data-usage-plan]")?.textContent).toBe("Plus");
+      edit("a".repeat(33));
+      edit(null);
+      expect(label()).toBe("Codex Studio");
+      edit("");
+      expect(label()).toBe("Codex");
+    } finally {
+      prompt.mockRestore();
+      act(() => root.unmount());
     }
   });
 });

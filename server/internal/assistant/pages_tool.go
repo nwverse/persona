@@ -736,7 +736,7 @@ func readOnlySection(sec wire.Section) (wire.Section, bool) {
 			continue
 		}
 		e.Action, e.Button, e.Actions, e.Buttons = nil, nil, nil, nil
-		e.Expand, e.Load, e.Comment, e.Reply, e.Context, e.MarkViewed, e.Draft = nil, nil, nil, nil, nil, nil, nil
+		e.Expand, e.Load, e.Comment, e.Reply, e.Context, e.MarkViewed, e.Draft, e.Navigate = nil, nil, nil, nil, nil, nil, nil, nil
 		e.Crumbs, e.Threads = nil, nil
 		e.Tiles = slices.Clone(e.Tiles)
 		for i := range e.Tiles {
@@ -771,7 +771,7 @@ func (s *Service) showView(ctx context.Context, st viewStore, machine, conversat
 	if err := st.CreateAssistantView(ctx, row, feed); err != nil {
 		return wire.AssistantView{}, err
 	}
-	s.event(ctx, map[string]any{"type": "assistant_feed", "conversation": conversation, "item": FeedItem{ID: feed.ID, Conversation: conversation, At: at, Kind: feedView, Ref: row.ID, Body: body}})
+	s.broadcastFeedItem(ctx, conversation, FeedItem{ID: feed.ID, Conversation: conversation, At: at, Kind: feedView, Ref: row.ID, Body: body})
 	s.viewChanged(out)
 	return out, nil
 }

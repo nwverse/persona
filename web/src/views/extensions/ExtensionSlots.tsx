@@ -3,7 +3,8 @@
 // laid out among Overview's own sections by views/OverviewBody.tsx) and the sections on a machine's page (machine_section). Each draws the extension's declarative View with ExtensionUI;
 // the list comes from lib/extension-slots.ts.
 import { Suspense, useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { PAGES_INDEX, PAGES_UI, uiIcon, type UIIcon, type UIPlace, type UIPush, type UITone } from "../../lib/extension-ui";
+import { PAGES_INDEX, PAGES_UI, uiIcon, type UIIcon, type UIPlace, type UITone } from "../../lib/extension-ui-slots";
+import type { UIPush } from "../../lib/extension-ui";
 import { useExtensionPlace, useExtensionSlot } from "../../lib/extension-slots";
 import { halvesPaired, type ArrangedCard, type ArrangedItem, type CardSpan, type SectionId } from "../../lib/overview-cards";
 import { credentialOwner, subscribeCredentialOwner } from "../../lib/api";
@@ -15,7 +16,10 @@ import { cx, EASE, IconButton, Loading, Spinner } from "../../ui/atoms";
 import { Icon, type IconName } from "../../ui/icons";
 import { lazyPage } from "../../lib/lazy-page";
 import { ROW_ICON } from "./icon-map";
+import { NavPageIcon } from "./NavPageIcon";
 import { ExtensionOwnerScope } from "../../lib/extension-owner";
+
+export { NavPageIcon, type NavPageIconProps } from "./NavPageIcon";
 
 // The extension page is its own chunk (#1794): App.tsx reaches this file for the sidebar's and the nav page's icons and
 // titles, and the first screen draws no extension UI. A page, a card and a section each wait under their own Suspense
@@ -97,7 +101,12 @@ export function ExtensionNavPage({ extension, ui, onToggleSidebar }: { extension
       <header className="flex h-14 shrink-0 items-center gap-2 border-b border-line px-3 sm:px-4">
         <IconButton icon="sidebar" label={t("extensions-extensionslots.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />
         <span className="flex size-7 shrink-0 items-center justify-center rounded-[8px] bg-field text-ink-2">
-          <Icon name={navIcon(place?.icon ?? (pages ? "chart" : undefined))} size={14} />
+          <NavPageIcon
+            icon={navIcon(place?.icon ?? (pages ? "chart" : undefined))}
+            navIconUrl={place?.nav_icon_url}
+            size={14}
+            templateSize={15}
+          />
         </span>
         {owned ? (
           <div className="min-w-0">

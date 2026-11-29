@@ -203,7 +203,7 @@ describe("Feishu bot dialog", () => {
     const sw = document.querySelector<HTMLButtonElement>(`[role=dialog] [role="switch"][aria-label="${t("settings-feishubot.read_section")}"]`)!;
     expect(sw.getAttribute("aria-checked")).toBe("true");
     await act(async () => sw.click());
-    expect(setConnector).toHaveBeenCalledWith("larkcli", { enabled: false });
+    expect(setConnector).toHaveBeenCalledWith("larkcli", { enabled: false }, undefined, expect.objectContaining({ managerId: "assistant" }));
   });
 
   it("turns on every comment for documents I own from the Lark page, keeping the other options", async () => {
@@ -218,7 +218,7 @@ describe("Feishu bot dialog", () => {
     const sw = document.querySelector<HTMLButtonElement>(`[role=dialog] [role="switch"][aria-label="${t("settings-hubconnector.lark_docs_owned")}"]`)!;
     expect(sw.getAttribute("aria-checked")).toBe("false");
     await act(async () => sw.click());
-    expect(setConnector).toHaveBeenCalledWith("larkcli", { options: { ...options, owned_all_comments: true } });
+    expect(setConnector).toHaveBeenCalledWith("larkcli", { options: { ...options, owned_all_comments: true } }, undefined, expect.objectContaining({ managerId: "assistant" }));
   });
 
   it("starts lark-cli authorization inline and renders a device-code step", async () => {
@@ -230,7 +230,7 @@ describe("Feishu bot dialog", () => {
 
     const authorize = [...document.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent?.includes(t("settings-feishubot.read_authorize")))!;
     await act(async () => authorize.click());
-    expect(connectorLogin).toHaveBeenCalledWith("larkcli", "", {});
+    expect(connectorLogin).toHaveBeenCalledWith("larkcli", "", {}, expect.objectContaining({ managerId: "assistant" }));
     expect(document.body.textContent).toContain("ABC123");
   });
 
@@ -269,7 +269,7 @@ describe("Feishu bot dialog", () => {
     await act(async () => start.click());
     await act(async () => calls.status[1].resolve(saved({ owner: { name: "owner", paired_at: 1 }, larkcli: larkcliStatus({ mode: "bot", app_id: "cli_saved", same_app: true }) })));
     expect(dialog.textContent).not.toContain(t("settings-feishubot.read_needs_app"));
-    expect(connectorLogin).toHaveBeenCalledWith("larkcli", "", {});
+    expect(connectorLogin).toHaveBeenCalledWith("larkcli", "", {}, expect.objectContaining({ managerId: "assistant" }));
     expect(dialog.textContent).toContain("ABC123");
   });
 
@@ -495,6 +495,32 @@ describe("Feishu bot dialog", () => {
     await act(async () => permission.click());
     expect(open).toHaveBeenCalledWith("https://open.feishu.cn/permissions", "_blank", "noopener,noreferrer");
     open.mockRestore();
+  });
+
+  it("ignores unsafe guide_url and falls back to safe https permission_url, or hides button when both are unsafe", async () => {
+    const open = vi.spyOn(window, "open").mockImplementation(() => null);
+    try {
+      const larkcli: HubConnector = {
+        id: "larkcli",
+        name: "Lark via lark-cli",
+        status: "no_permission",
+        missing_scopes: ["im:chat:read"],
+        guide_url: "https:/admin",
+        permission_url: "https://open.feishu.cn/app/permissions",
+      };
+      act(() => root.render(<FeishuBot larkcli={larkcli} />));
+      await act(async () => calls.status[0].resolve(saved({ owner: { name: "owner", paired_at: 1 } })));
+      await act(async () => host.querySelector<HTMLButtonElement>("button")!.click());
+
+      const permission = [...document.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent?.includes(t("settings-feishubot.read_open_platform")))!;
+      await act(async () => permission.click());
+      expect(open).toHaveBeenCalledWith("https://open.feishu.cn/app/permissions", "_blank", "noopener,noreferrer");
+
+      act(() => root.render(<FeishuBot larkcli={{ ...larkcli, guide_url: "javascript:alert(1)", permission_url: "https://user:pw@evil.example/p" }} />));
+      expect([...document.querySelectorAll<HTMLButtonElement>("button")].some((button) => button.textContent?.includes(t("settings-feishubot.read_open_platform")))).toBe(false);
+    } finally {
+      open.mockRestore();
+    }
   });
 
   it("lists lark-cli profiles and saves the selected choice", async () => {
@@ -812,7 +838,7 @@ describe("Feishu bot dialog", () => {
     // The press is the channel's bind step: the hub begins the app registration and answers with a QR code.
     bindChannel.mockResolvedValueOnce({ step: "register", kind: "qr", url: "https://accounts.example.com/verify", interval: 5, qr: { size: 2, rows: ["10", "01"] } });
     await act(async () => start!.click());
-    expect(bindChannel).toHaveBeenCalledWith("feishu", "", {});
+    expect(bindChannel).toHaveBeenCalledWith("feishu", "", {}, expect.objectContaining({ managerId: "assistant" }));
     expect(dialog.querySelector(`svg[role=img][aria-label="${t("settings-channels.qr_label")}"]`)).not.toBeNull();
   });
 
@@ -846,6 +872,36 @@ describe("Feishu bot dialog", () => {
     expect(calls.update[1].body).toEqual({ features: { topic_cot: true } });
     await act(async () => calls.update[1].resolve(saved({ features })));
     expect(nativeProcess()!.getAttribute("aria-checked")).toBe("true");
+  });
+
+  // The private-chat native process and the unified answer switches show only when the hub sends their keys;
+  // "cot_answer" waits disabled while neither a DM nor a topic native agent message is on.
+  it("hides the DM native process and the unified answer switches when the hub leaves the keys out", async () => {
+    const dmCot = () => document.body.querySelector<HTMLButtonElement>(`[role="switch"][aria-label="${t("settings-feishubot.feature_dm_cot_title")}"]`);
+    const cotAnswer = () => document.body.querySelector<HTMLButtonElement>(`[role="switch"][aria-label="${t("settings-feishubot.feature_cot_answer_title")}"]`);
+    await open(saved());
+    expect(dmCot()).toBeNull();
+    expect(cotAnswer()).toBeNull();
+  });
+
+  it("toggles the DM native process and enables the unified answer switch once a DM or topic native process is on", async () => {
+    const dmCot = () => document.body.querySelector<HTMLButtonElement>(`[role="switch"][aria-label="${t("settings-feishubot.feature_dm_cot_title")}"]`);
+    const cotAnswer = () => document.body.querySelector<HTMLButtonElement>(`[role="switch"][aria-label="${t("settings-feishubot.feature_cot_answer_title")}"]`);
+    const features = { ...saved().features, topic_cot: true, dm_cot: false, cot_answer: false };
+    await open(saved({ features }));
+    expect(dmCot()!.getAttribute("aria-checked")).toBe("false");
+    expect(cotAnswer()!.disabled).toBe(false);
+
+    await act(async () => dmCot()!.click());
+    expect(calls.update[0].body).toEqual({ features: { dm_cot: true } });
+    await act(async () => calls.update[0].resolve(saved({ features: { ...features, dm_cot: true } })));
+    expect(dmCot()!.getAttribute("aria-checked")).toBe("true");
+  });
+
+  it("dims cot_answer while neither a DM nor a topic native agent message is on", async () => {
+    const cotAnswer = () => document.body.querySelector<HTMLButtonElement>(`[role="switch"][aria-label="${t("settings-feishubot.feature_cot_answer_title")}"]`);
+    await open(saved({ features: { ...saved().features, topic_cot: false, dm_cot: false, cot_answer: true } }));
+    expect(cotAnswer()!.disabled).toBe(true);
   });
 });
 

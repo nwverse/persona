@@ -94,6 +94,8 @@ type Supervision struct {
 	// its supervisor's to do, and an older one under Needs you (docs/assistant/unified-entry.md "Needs you and In
 	// progress"). nil in every other state, and for a task that waited for review before the hub kept the time.
 	PendingSince *time.Time `json:"pending_since,omitempty"`
+	// FollowedUpAt records a successful supervisor review or Agent send, not an automatic judgment or progress report.
+	FollowedUpAt *time.Time `json:"followed_up_at,omitempty"`
 	// CardlessToldAt: when the watch handed this pending_review round back to its supervisor because it waits on the
 	// owner with no card they can answer (supervise_cardless.go); one hand-back per review round, nil outside
 	// pending_review and on every new review round.
@@ -214,13 +216,15 @@ type TaskReview struct {
 // OwnerWait is a judgment that a supervised task's stretch of work (begun at Work) stopped on a decision its agent
 // says is the owner's: when it was judged and the judge's reason. It goes to the supervisor, never straight to the
 // owner (noteOwnerWait). PushPending and NotifiedAt are what earlier versions recorded of their own push to the owner;
-// they are read and kept, never set.
+// they are read and kept, never set. CardlessToldAt records this wait's own card-less hand-back independently of the
+// pending_review round marker on Supervision.
 type OwnerWait struct {
-	Work        time.Time  `json:"work"`
-	At          time.Time  `json:"at"`
-	Reason      string     `json:"reason,omitempty"`
-	PushPending bool       `json:"push_pending,omitempty"`
-	NotifiedAt  *time.Time `json:"notified_at,omitempty"`
+	Work           time.Time  `json:"work"`
+	At             time.Time  `json:"at"`
+	Reason         string     `json:"reason,omitempty"`
+	PushPending    bool       `json:"push_pending,omitempty"`
+	NotifiedAt     *time.Time `json:"notified_at,omitempty"`
+	CardlessToldAt *time.Time `json:"cardless_told_at,omitempty"`
 }
 
 type ReviewCheck struct {
@@ -282,11 +286,23 @@ func (v *Supervision) clone() *Supervision {
 	}
 	if v.Waits != nil {
 		w := *v.Waits
+		if v.Waits.NotifiedAt != nil {
+			at := *v.Waits.NotifiedAt
+			w.NotifiedAt = &at
+		}
+		if v.Waits.CardlessToldAt != nil {
+			at := *v.Waits.CardlessToldAt
+			w.CardlessToldAt = &at
+		}
 		out.Waits = &w
 	}
 	if v.PendingSince != nil {
 		at := *v.PendingSince
 		out.PendingSince = &at
+	}
+	if v.FollowedUpAt != nil {
+		at := *v.FollowedUpAt
+		out.FollowedUpAt = &at
 	}
 	if v.CardlessToldAt != nil {
 		at := *v.CardlessToldAt
@@ -338,7 +354,7 @@ func (t *Todo) resetReopenedUserCheck() {
 type supervisionStore interface {
 	ListTodoSupervision(ctx context.Context) ([]db.TodoSupervisionRow, error)
 	PutTodoSupervision(ctx context.Context, r db.TodoSupervisionRow) error
-	ReviewTodo(ctx context.Context, id, reason string, accepted bool, at time.Time, ledger *db.TodoSupervisionRow, guard func() error) (*db.TodoRow, bool, error)
+	ReviewTodo(ctx context.Context, id, reason string, accepted bool, at time.Time, ledger *db.TodoSupervisionRow, notice *db.FeedRow, guard func() error) (*db.TodoRow, bool, error)
 	LinkTodoReviewer(ctx context.Context, todoID, machineID, sessionID, title, cwd, agent, via string, at time.Time) error
 }
 
@@ -351,7 +367,7 @@ func (s *Service) supervisionDB() supervisionStore {
 
 func supervisionFromRow(r db.TodoSupervisionRow) *Supervision {
 	v := &Supervision{Supervisor: r.Supervisor, SupervisorSource: r.SupervisorSource, DoneWhen: r.DoneWhen, Criteria: r.Criteria, ExpectMinutes: r.ExpectMinutes, State: r.State, Round: r.Round,
-		PendingSince: r.PendingSince, CardlessToldAt: r.CardlessToldAt, UpdatedAt: r.UpdatedAt}
+		PendingSince: r.PendingSince, CardlessToldAt: r.CardlessToldAt, FollowedUpAt: r.FollowedUpAt, UpdatedAt: r.UpdatedAt}
 	_ = json.Unmarshal(r.Reviews, &v.Reviews)
 	if len(r.OwnerWork) > 0 {
 		_ = json.Unmarshal(r.OwnerWork, &v.OwnerWork)
@@ -457,7 +473,7 @@ func (v *Supervision) row(todoID string) db.TodoSupervisionRow {
 	}
 	return db.TodoSupervisionRow{TodoID: todoID, InvestigationFindings: investigation, Supervisor: v.Supervisor, SupervisorSource: v.SupervisorSource, DoneWhen: v.DoneWhen, Criteria: v.Criteria, ExpectMinutes: v.ExpectMinutes,
 		State: v.State, Round: v.Round, Reviews: raw, AutoReview: auto, Waits: waits, OwnerWork: ownerWork,
-		PendingSince: v.PendingSince, CardlessToldAt: v.CardlessToldAt, UpdatedAt: v.UpdatedAt}
+		PendingSince: v.PendingSince, CardlessToldAt: v.CardlessToldAt, FollowedUpAt: v.FollowedUpAt, UpdatedAt: v.UpdatedAt}
 }
 
 // cleanDoneWhen is a task's criteria as kept: trimmed, no empty or repeated ones, at most 6 of at most 200 characters.
@@ -550,10 +566,13 @@ func (s *Service) updateSupervision(ctx context.Context, id string, change func(
 }
 
 type taskReviewClose struct {
-	reason   string
-	accepted bool
-	closed   bool
-	after    func()
+	reason        string
+	accepted      bool
+	exempt        taskCloseExempt
+	ownerDelivery *ownerResultDelivery
+	closed        bool
+	row           *db.TodoRow
+	after         func()
 }
 
 // updateSupervisionWithClose validates on a private ledger, then commits it with a terminal review's closure before
@@ -655,7 +674,8 @@ func (s *Service) updateSupervisionGuardedLockedAt(ctx context.Context, id strin
 	}
 	if closing != nil && !t.isConcern() {
 		var err error
-		closing.closed, closing.after, err = s.reviewDoneTodoLocked(ctx, id, closing.reason, closing.accepted, v, false)
+		closing.row, closing.after, err = s.reviewDoneTodoLocked(ctx, id, closing, v, false)
+		closing.closed = closing.row != nil
 		if err != nil {
 			return Supervision{}, false, err
 		}

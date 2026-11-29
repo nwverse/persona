@@ -164,6 +164,14 @@ func (s *Service) toolTodoGet(ctx context.Context, machine, self string, args js
 	now, loc := time.Now(), s.location(ctx)
 	var b strings.Builder
 	b.WriteString(todoLine(t, now, loc) + "\n")
+	if t.DoneAt == nil {
+		task, err := s.readinessPlan(ctx, t)
+		if err != nil {
+			s.logf("todo %s: read placement wait: %v", t.ID, err)
+		} else if reason := s.placementWaitReason(ctx, &task); reason != "" {
+			fmt.Fprintf(&b, "placement wait: %s\n", reason)
+		}
+	}
 	fmt.Fprintf(&b, "created %s, updated %s\n", t.CreatedAt.In(loc).Format(toolTimeLayout), t.UpdatedAt.In(loc).Format(toolTimeLayout))
 	if brief, ok := s.briefOfTodo(t.ID); ok {
 		fmt.Fprintf(&b, "scope_revision: %s\n", brief.scopeRevision().Format(time.RFC3339Nano))
@@ -317,7 +325,8 @@ func (s *Service) toolTodoCreate(ctx context.Context, machine, self string, args
 	}
 	if a.TopicMessageID != "" {
 		if a.Due != "" || a.Remind != "" || a.Priority != "" || a.Project != "" || a.Kind != "" ||
-			a.Audience != "" || a.DirectionID != "" || a.PartOf != nil || a.After != nil || a.RepositoryBindings != nil {
+			a.Audience != "" || a.DirectionID != "" || a.PartOf != nil || a.After != nil || a.RepositoryBindings != nil ||
+			len(a.BlockedByPR) > 0 || a.UnlockStage != "" || len(a.UnlockContracts) > 0 {
 			return "", errors.New("creating a Lark topic to-do takes only title, notes and topic_message_id")
 		}
 		run, ok := s.decidingTopicRun(ctx, machine, self, a.TopicMessageID)
@@ -364,24 +373,19 @@ func (s *Service) toolTodoCreate(ctx context.Context, machine, self string, args
 	if dir := strings.TrimSpace(a.DirectionID); dir != "" {
 		plan.DirectionID = &dir
 	}
-	var blockedByPR []string
-	var unlockStage string
-	var unlockContracts []string
-	if s.settings(ctx).todosV2On() {
-		if len(a.BlockedByPR) > 0 {
-			var prErr error
-			blockedByPR, prErr = parseBlockedByPRURLs(a.BlockedByPR)
-			if prErr != nil {
-				return "", prErr
-			}
+	cfg := s.settings(ctx)
+	blockers := todoBlockerBindings{mirrorAfter: cfg.todosV2On()}
+	if cfg.todosV2On() {
+		blockers.prs, err = parseBlockedByPRURLs(a.BlockedByPR)
+		if err != nil {
+			return "", err
 		}
-		var unlockErr error
-		unlockStage, unlockContracts, unlockErr = parseUnlockStageRule(a.UnlockStage, a.UnlockContracts)
-		if unlockErr != nil {
-			return "", unlockErr
+		blockers.unlock.stage, blockers.unlock.contracts, err = parseUnlockStageRule(a.UnlockStage, a.UnlockContracts)
+		if err != nil {
+			return "", err
 		}
 	}
-	if s.settings(ctx).todosV2On() && strings.TrimSpace(a.ItemType) != "" {
+	if cfg.todosV2On() && strings.TrimSpace(a.ItemType) != "" {
 		it, err := todoItemType(a.ItemType)
 		if err != nil {
 			return "", err
@@ -403,64 +407,64 @@ func (s *Service) toolTodoCreate(ctx context.Context, machine, self string, args
 		return "", err
 	}
 	plan.PartOf, plan.After = links.PartOf, links.After
+	if cfg.todosV2On() && plan.DirectionID == nil {
+		if callerConv := strings.TrimSpace(self); callerConv != "" && callerConv != cfg.Main && slices.Contains(cfg.Leaders, callerConv) {
+			dir := callerConv
+			plan.DirectionID = &dir
+		} else if plan.PartOf != nil && *plan.PartOf != "" {
+			if parent, ok := s.todoNow(*plan.PartOf); ok {
+				if parentDir := strings.TrimSpace(parent.DirectionID); parentDir != "" {
+					plan.DirectionID = &parentDir
+				}
+			}
+		}
+	}
+	row := newPlannedTodo(title, strings.TrimSpace(a.Notes), plan)
+	row.Kind = kind
 	if t, ok := s.openTodoLike(title, kind, plan); ok {
-		if bindings != nil {
-			return "", fmt.Errorf("to-do %s already exists; associations were not changed: read todo_repositories_get and edit with todo_repositories_set", t.ID)
+		if err := checkTodoCreateRetry(ctx, s.todoBlockerDB(), t, row, bindings, blockers); err != nil {
+			return "", err
 		}
 		return "Already there, not created again: " + todoLine(t, now, loc), nil
 	}
+	leader, piece := false, false
 	if kind == db.KindConcern {
-		t, err := s.createConcern(ctx, title, strings.TrimSpace(a.Notes), plan, bindings)
-		if err != nil {
-			return "", fmt.Errorf("the concern could not be saved, nothing changed: %w", err)
+		if s.todoDB() == nil {
+			return "", fmt.Errorf("the concern could not be saved, nothing changed: %w", errConcernNoStore)
 		}
-		return "Concern recorded (it stays open until you report its outcome with concern_report): " + todoLine(t, now, loc), nil
+		row.Origin = cfg.Main
+	} else {
+		if ok, outcome, err := s.confirmOutbound(ctx, machine, self, "todo_create", "", title, args); err != nil || !ok {
+			return todoNotAllowed(outcome, err)
+		}
+		leader = s.isLeader(ctx, self)
+		piece = !leader && row.PartOf != "" && self != "" && s.workerRefusal(ctx, machine, self) == nil
+		if leader || piece {
+			row.Origin, row.Quiet = self, s.quietTask(ctx, self)
+		}
 	}
-	if ok, outcome, err := s.confirmOutbound(ctx, machine, self, "todo_create", "", title, args); err != nil || !ok {
-		return todoNotAllowed(outcome, err)
-	}
-	if s.isLeader(ctx, self) {
-		t, err := s.createDirectionTodo(ctx, self, title, strings.TrimSpace(a.Notes), plan, bindings)
-		if err != nil {
-			return "", fmt.Errorf("the to-do could not be saved, nothing changed: %w", err)
-		}
-		if err := s.persistExternalPRBlockers(ctx, t.ID, blockedByPR); err != nil {
-			s.logf("todo %s: persist external_pr blockers: %v", t.ID, err)
-		}
-		if len(t.After) > 0 {
-			s.syncAfterBlockers(ctx, t.ID, t.After, unlockStage, unlockContracts)
-		}
-		return "Created under your direction (you supervise it; to have an Agent do it, use task_plan with todo_id " + t.ID +
-			"): " + todoLine(t, now, loc) +
-			reuseHintText("todo_create", s.activeReuseHints(ctx, self, 3)), nil
-	}
-	if plan.PartOf != nil && *plan.PartOf != "" && self != "" && s.workerRefusal(ctx, machine, self) == nil {
-		// a piece the conversation will hand out itself: its own, so that task_plan's todo_id can run an Agent on it
-		t, err := s.createPieceTodo(ctx, self, title, strings.TrimSpace(a.Notes), plan, bindings)
-		if err != nil {
-			return "", fmt.Errorf("the to-do could not be saved, nothing changed: %w", err)
-		}
-		if err := s.persistExternalPRBlockers(ctx, t.ID, blockedByPR); err != nil {
-			s.logf("todo %s: persist external_pr blockers: %v", t.ID, err)
-		}
-		if len(t.After) > 0 {
-			s.syncAfterBlockers(ctx, t.ID, t.After, unlockStage, unlockContracts)
-		}
-		return "Created as a piece of " + t.PartOf + " (to have an Agent do it when its turn comes, use task_plan with todo_id " + t.ID +
-			"): " + todoLine(t, now, loc), nil
-	}
-	t, err := s.createPlainTodo(ctx, title, strings.TrimSpace(a.Notes), plan, bindings)
+	t, duplicate, err := s.insertToolTodo(ctx, row, plan, bindings, blockers)
 	if err != nil {
 		return "", fmt.Errorf("the to-do could not be saved, nothing changed: %w", err)
 	}
-	if err := s.persistExternalPRBlockers(ctx, t.ID, blockedByPR); err != nil {
-		s.logf("todo %s: persist external_pr blockers: %v", t.ID, err)
+	switch {
+	case duplicate:
+		return "Already there, not created again: " + todoLine(t, now, loc), nil
+	case kind == db.KindConcern:
+		return "Concern recorded (it stays open until you report its outcome with concern_report): " + todoLine(t, now, loc), nil
+	case leader:
+		t, err = s.assignNewDirectionTodo(ctx, t)
+		if err != nil {
+			return "", fmt.Errorf("the to-do could not be saved, nothing changed: %w", err)
+		}
+		return "Created under your direction (you supervise it; to have an Agent do it, use task_plan with todo_id " + t.ID +
+			"): " + todoLine(t, now, loc) + reuseHintText("todo_create", s.activeReuseHints(ctx, self, 3)), nil
+	case piece:
+		return "Created as a piece of " + t.PartOf + " (to have an Agent do it when its turn comes, use task_plan with todo_id " + t.ID +
+			"): " + todoLine(t, now, loc), nil
+	default:
+		return "Created: " + todoLine(t, now, loc) + reuseHintText("todo_create", s.activeReuseHints(ctx, self, 3)), nil
 	}
-	if len(t.After) > 0 {
-		s.syncAfterBlockers(ctx, t.ID, t.After, unlockStage, unlockContracts)
-	}
-	return "Created: " + todoLine(t, now, loc) +
-		reuseHintText("todo_create", s.activeReuseHints(ctx, self, 3)), nil
 }
 
 func (s *Service) toolTodoUpdate(ctx context.Context, machine, self string, args json.RawMessage) (string, error) {
@@ -567,9 +571,6 @@ func (s *Service) toolTodoUpdate(ctx context.Context, machine, self string, args
 	if err != nil {
 		return "", fmt.Errorf("the change could not be saved, nothing changed: %w", err)
 	}
-	if e.After != nil {
-		s.syncAfterBlockers(ctx, out.ID, out.After, "", nil)
-	}
 	return "Updated: " + todoLine(out, now, loc), nil
 }
 
@@ -609,10 +610,12 @@ func (s *Service) toolTodoDone(ctx context.Context, machine, self, name string, 
 	if err != nil {
 		return "", fmt.Errorf("the change could not be saved, nothing changed: %w", s.taskCloseToolError(ctx, err))
 	}
-	if complete && s.settings(ctx).todosV2On() {
+	if complete && s.supervisedTaskRecoveryEnabled(ctx) {
 		if recErr := s.ResetSupervisedTaskRecovery(ctx, t.ID); recErr != nil {
-			s.logf("todo %s: reset todos_v2 restart recovery: %v", t.ID, recErr)
+			s.logf("todo %s: reset restart recovery: %v", t.ID, recErr)
 		}
+	}
+	if complete && s.settings(ctx).todosV2On() {
 		if _, blkErr := s.ReconcileTodoBlockers(ctx, t.ID); blkErr != nil {
 			s.logf("todo %s: reconcile todos_v2 blockers: %v", t.ID, blkErr)
 		}

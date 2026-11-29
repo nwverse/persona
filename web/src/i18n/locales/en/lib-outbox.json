@@ -1,6 +1,7 @@
 {
   "input_draft": "There's unsent text in the input box on the computer",
   "dialog_open": "A dialog is open on the computer. Deal with it, then send",
+  "dialog_open_named": "A dialog is open on the computer: “{dialog}”. Deal with it, then send",
   "delivery_unknown": "Not sure it arrived. Check the chat before sending again",
   "delivery_failed": "Confirmed failure",
   "not_confirmed": "Not confirmed before the page closed. Retry won't send it twice",
@@ -13,5 +14,6 @@
   "still_unknown": "Not in the chat yet. Look on the computer before sending it again",
   "relayed_busy": "Sent through the Agent's message inbox while it was busy: it may not take this as your approval. If it needs your go-ahead, send it again once the Agent is waiting for you",
   "relayed_plugin": "Sent through the Agent's message inbox, not as your own input: it may not take this as your approval",
-  "relayed_old_plugin": "Sent through the session's message inbox: it runs an older Persona plugin, so while it works your message can't go in as your own input, and it may not take it as your approval. Reopen the session on the computer once to fix this"
+  "relayed_old_plugin": "Sent through the session's message inbox: it runs an older Persona plugin, so while it works your message can't go in as your own input, and it may not take it as your approval. Reopen the session on the computer once to fix this",
+  "conversation_switching": "This conversation is switching to another launcher, so this message did not go in. Retry once the switch finishes; a stuck switch is undone within a few minutes."
 }

@@ -311,6 +311,7 @@ nonisolated struct DetectedEngine: Codable, Hashable, Identifiable, Sendable {
     var available: Bool
     var version: String?
     var note: String?
+    var state: String? = nil
 }
 
 /// What a Mac can do for the live-screen hardware video channel (#3954, docs/extensions/computer-use.md "Live screen
@@ -1238,6 +1239,9 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     /// `context_window`, #2430); nil while the node cannot tell (no reply yet, a window it does not know, an older node).
     var contextTokens: Int? = nil
     var contextWindow: Int? = nil
+    /// When this Claude Code Agent's prompt cache most likely expires and how many tokens the next message then writes
+    /// to it again (#18249, `prompt_cache`, `PromptCacheText`); nil for a smaller context, other agents, an older node.
+    var promptCache: PromptCache? = nil
     /// Claude Code's session-only ultracode switch (#3427, docs/protocol/protocol.md "Claude Code ultracode"): what the
     /// node last saw, nil while unknown (no evidence yet, an older node, not Claude); never what was asked for.
     var ultracode: Bool? = nil
@@ -1281,7 +1285,12 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     /// project → branch → agents with them (`RepoPlace`).
     var worktree: String? = nil
     var branch: String? = nil
+    /// The legacy state the hub still sends (`state`, frozen): read only by `AgentViewFallback` and the screens not yet
+    /// moved to `agentView` (docs/plans/plan-typed-core.md, P5b).
     var state: AgentState
+    /// Its five-phase view as the hub's manager computed it (`view`, docs/protocol/agent-states.md "Five phases"): nil
+    /// from a hub without `agent_view`. Read through `agentView`, which falls back to `AgentViewFallback`.
+    var view: AgentView? = nil
     var seenAt: Date?
     /// When the hub saw it enter its current state (`state_since`).
     var stateSince: Date? = nil
@@ -1416,24 +1425,20 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     /// Awaiting Reply (#5096): seen, stopped on a question to the user nobody answered yet, and not muted. The one rule
     /// for the lists' order and folds (`AgentListOrder.awaitsReply`) and for every word, color and question a row shows:
     /// a muted one is plain Seen everywhere, so callers say whether it is muted.
-    func awaitsYourReply(muted: Bool) -> Bool { state == .idle && awaitsReply && !muted }
-    func isJustFinished(muted: Bool) -> Bool { state == .idle && work?.justFinished == true && !muted }
+    func awaitsYourReply(muted: Bool) -> Bool { agentView.asksSeen && !muted }
+    func isJustFinished(muted: Bool) -> Bool { agentView.isJustFinished && !muted }
 
-    /// Group actions check mute preferences only for flagged idle rows.
+    /// Group actions check mute preferences only for flagged idle rows. Marking it seen changes nothing here: the hub's
+    /// next list says it is seen (an optimistic update never invents a state, docs/plans/plan-typed-core.md 2.4).
     func needsSeen(muted: @autoclosure () -> Bool = false) -> Bool {
-        state == .unread || (isJustFinished(muted: false) && !muted())
-    }
-
-    mutating func markLocallySeen() {
-        if state == .unread { state = .idle }
-        if work?.justFinished == true { work?.justFinished = nil }
+        agentView.isUnseen || (isJustFinished(muted: false) && !muted())
     }
 
     /// Waiting in the background (#6045): working, but all it runs is waiting. Shown apart from Working and lighter, and
     /// left out of Working's counts and filter; whatever acts on a working agent (stop, queue) still treats it as one.
     /// A list copy whose state was rewritten to working because a child is working is not waiting in the background.
     var waitsInBackground: Bool {
-        state == .working && backgroundWaiting && (children?.working ?? 0) == 0 && (children?.needsYou ?? 0) == 0
+        agentView.waitsInBackground && (children?.working ?? 0) == 0 && (children?.needsYou ?? 0) == 0
     }
     /// How many subagents the row says are running: its own reported count and its working folded children, once.
     var shownRunningChildren: Int { ChildSessions.shownRunning(self) }
@@ -1455,12 +1460,13 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     }
     /// The state counts and the quick filters go by: one that only waits in the background is counted with the quiet
     /// ones, not as Working (#6045).
-    var countedState: AgentState { waitsInBackground ? .idle : state }
+    /// Read off its view (`AgentView.legacyState`) for the screens that still take a legacy state.
+    var countedState: AgentState { waitsInBackground ? .idle : agentView.legacyState }
     /// Unique across groups; for the default group exactly what it always was.
     var id: String { (hubGroup.map { $0 + "|" } ?? "") + machineID + "/" + sessionID }
     /// What lists sort by, newest first: a working agent's updated_at moves on every step, so working ones keep
     /// the time they started working and stay put.
-    var sortDate: Date { (state == .working ? stateSince : nil) ?? updatedAt ?? .distantPast }
+    var sortDate: Date { (agentView.phase == .working ? stateSince : nil) ?? updatedAt ?? .distantPast }
     var key: SessionKey { SessionKey(group: group, machineID: machineID, sessionID: sessionID) }
     var machineRef: MachineRef { MachineRef(group: group, id: machineID) }
     /// The group it came from ("" = the default group).
@@ -1681,11 +1687,11 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         case agentLabelHint = "agent_label"
         case agentSurface = "agent_surface"
         case permissionMode = "permission_mode", bypassAvailable = "bypass_available", bypassPending = "bypass_pending"
-        case contextTokens = "context_tokens", contextWindow = "context_window"
+        case contextTokens = "context_tokens", contextWindow = "context_window", promptCache = "prompt_cache"
         case ultracode, ultracodeNote = "ultracode_note", ultracodePending = "ultracode_pending", ultracodeLostAt = "ultracode_lost_at"
         case repoRoot = "repo_root", worktree, branch
         case machineID = "machine_id", sessionID = "session_id", paneID = "pane_id", tabID = "tab_id",
-             workspaceID = "workspace_id", agentName = "agent_name", startedByPersona = "started_by_persona", assistant, archived, state,
+             workspaceID = "workspace_id", agentName = "agent_name", startedByPersona = "started_by_persona", assistant, archived, state, view,
              assistantSpace = "space",
              spaceKind = "space_kind", host, spaceID = "space_id", spaceName = "space_name", spaceIndex = "space_index", parentSpaceID = "parent_space_id",
              slotID = "slot_id", slotName = "slot_name", slotIndex = "slot_index", paneIndex = "pane_index", seenAt = "seen_at", stateSince = "state_since", queued, background, loop, goal, subagents, workflows, ports,
@@ -1759,6 +1765,7 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         modelPick = (try? c.decodeIfPresent(ModelPick.self, forKey: .modelPick)).flatMap { $0 }
         contextTokens = try? c.decodeIfPresent(Int.self, forKey: .contextTokens) // an odd one never drops the session
         contextWindow = try? c.decodeIfPresent(Int.self, forKey: .contextWindow)
+        promptCache = (try? c.decodeIfPresent(PromptCache.self, forKey: .promptCache)).flatMap { $0 }
         // An odd ultracode field never drops the session; omitted is unknown (an older hub or node), not off.
         ultracode = (try? c.decodeIfPresent(Bool.self, forKey: .ultracode)).flatMap { $0 }
         ultracodeNote = (try? c.decodeIfPresent(String.self, forKey: .ultracodeNote)).flatMap { $0 }.flatMap { $0.isEmpty ? nil : $0 }
@@ -1803,6 +1810,8 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         workflows = (try? c.decodeIfPresent([Lossy<WorkflowRun>].self, forKey: .workflows))?.compactMap(\.value)
         ports = try c.decodeIfPresent([ListeningPort].self, forKey: .ports)
         state = try c.decodeIfPresent(AgentState.self, forKey: .state) ?? AgentState(status: status)
+        // An odd view never drops the session: the row falls back to `AgentViewFallback`.
+        view = (try? c.decodeIfPresent(AgentView.self, forKey: .view)).flatMap { $0 }
         updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt)
         lastText = try c.decodeIfPresent(String.self, forKey: .lastText)
         asks = (try? c.decodeIfPresent(String.self, forKey: .asks)).flatMap { $0 } // an odd one never drops the session
@@ -2415,7 +2424,7 @@ extension Session {
     }
 
     /// Idle or unclassified: folded away in busy spaces (an Awaiting Reply one stays out: `AgentListOrder.stays`).
-    nonisolated var isQuiet: Bool { state == .idle || state == .unknown }
+    nonisolated var isQuiet: Bool { agentView.isQuiet }
 }
 
 /// Unified agent state (docs/protocol/agent-states.md), computed by the hub from herdr status, pending interactions and
@@ -2650,9 +2659,11 @@ nonisolated struct Fold: Codable, Hashable, Sendable {
     var usage: [TokenUsage]? = nil
     /// Declarative UI views returned out-of-band by folded tool results (`Fold.toolViews`, UI version 12).
     var toolViews: [FoldToolView]? = nil
+    /// Successful BotMux replies retained while their sending calls are folded away.
+    var botmux: [BotmuxMessage]? = nil
 
     enum CodingKeys: String, CodingKey {
-        case items, tools, thoughts, until, images, tasks, changes, usage
+        case items, tools, thoughts, until, images, tasks, changes, usage, botmux
         case toolViews = "tool_views"
         case supervisionUser = "supervision_user"
         case throughSeq = "through_seq", throughID = "through_id"
@@ -2908,9 +2919,11 @@ nonisolated struct Item: Codable, Identifiable, Hashable, Sendable {
     var model: String? = nil
     /// kind == .toolResult: out-of-band declarative UI views (maps, routes, search pins) drawn in the chat, never shown to models.
     var toolViews: [ExtensionView]? = nil
+    /// Display-only BotMux metadata; text remains the original transcript.
+    var botmux: BotmuxMessage? = nil
 
     enum CodingKeys: String, CodingKey {
-        case id, seq, ts, role, kind, text, image, queued, from, wake, fold, task, compact, injected, source, outcome, usage, model
+        case id, seq, ts, role, kind, text, image, queued, from, wake, fold, task, compact, injected, source, outcome, usage, model, botmux
         case modelRefusal = "model_refusal", narration, codexHeartbeatQuiet = "codex_heartbeat_quiet"
         case sourceFingerprint = "source_fingerprint"
         case toolUseID = "tool_use_id", toolName = "tool_name", toolInput = "tool_input", isError = "is_error", fullSize = "full_size",
@@ -2922,6 +2935,42 @@ nonisolated struct Item: Codable, Identifiable, Hashable, Sendable {
     var cutText: String {
         guard fullSize != nil, let text, let r = text.range(of: "\n…（已截断", options: .backwards) else { return text ?? "" } // i18n-ignore: matches the hub's text
         return String(text[..<r.lowerBound])
+    }
+}
+
+/// Safe display metadata from the node. Unknown kinds remain decodable and fall back to the original transcript.
+nonisolated struct BotmuxMessage: Codable, Hashable, Sendable {
+    var kind: String
+    var text: String
+    var sender: String?
+    var senderType: String?
+    var quoted: Bool?
+    var topicContext: Bool?
+    var thread: Bool?
+    var attachments: Int?
+    var attachmentMeta: [Attachment]?
+    var mentions: [String]?
+    var source: String?
+    var final: Bool?
+    var voice: Bool?
+    var truncated: Bool?
+
+    var isInbound: Bool { kind == "message" || kind == "trigger" }
+
+    enum CodingKeys: String, CodingKey {
+        case kind, text, sender, quoted, thread, attachments, mentions, source, final, voice, truncated
+        case senderType = "sender_type", topicContext = "topic_context", attachmentMeta = "attachment_meta"
+    }
+
+    nonisolated struct Attachment: Codable, Hashable, Sendable {
+        var kind: String
+        var name: String?
+        var mimeType: String?
+
+        enum CodingKeys: String, CodingKey {
+            case kind, name
+            case mimeType = "mime_type"
+        }
     }
 }
 
@@ -2973,6 +3022,62 @@ nonisolated struct Question: Codable, Hashable, Sendable, Identifiable {
     }
 }
 
+/// A decoded optional Date that also retains its RFC3339 text for exact occurrence
+/// comparisons. Assigning a Date directly clears the wire text and keeps the old
+/// memberwise-initializer behavior; equality remains the old Date-only equality.
+/// This is plain storage rather than a property wrapper on Interaction: Swift 6.2
+/// does not allow a property wrapper on a stored property of a nonisolated type.
+nonisolated struct InteractionOccurrenceDate: Codable, Hashable, Sendable {
+    private var raw: String?
+    var wrappedValue: Date? {
+        didSet { raw = nil }
+    }
+    var projectedValue: String? { raw }
+
+    init() {
+        wrappedValue = nil
+        raw = nil
+    }
+
+    init(wrappedValue: Date?) {
+        self.wrappedValue = wrappedValue
+        raw = nil
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if try container.decodeNil() {
+            self.init()
+            return
+        }
+        // Match JSON.decoder's existing date behavior, including an invalid value
+        // becoming the zero Date rather than dropping the whole interaction.
+        let text = (try? container.decode(String.self)) ?? ""
+        self.init(wrappedValue: JSON.parseDate(text) ?? Date(timeIntervalSince1970: 0))
+        raw = text.isEmpty ? nil : text
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        if let raw {
+            try container.encode(raw)
+        } else {
+            try container.encode(wrappedValue)
+        }
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.wrappedValue == rhs.wrappedValue }
+    func hash(into hasher: inout Hasher) { hasher.combine(wrappedValue) }
+}
+
+/// Whether an answer completion may remove a pending card. A dated answer removes only the exact displayed
+/// occurrence; an old timestamp-less card keeps the legacy ID-only behavior.
+nonisolated func interactionRemovalMatches(_ candidate: Interaction, resolved: Interaction) -> Bool {
+    guard candidate.uid == resolved.uid else { return false }
+    guard let occurrence = resolved.createdAtWire else { return true }
+    return candidate.createdAtWire == occurrence
+}
+
 nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
     var id: String
     var machineID: String
@@ -2983,7 +3088,13 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
     var taskTitle: String?
     var cwd: String?
     var kind: InteractionKind
-    var createdAt: Date?
+    /// Display precision stays Date-compatible; `createdAtWire` retains the full occurrence timestamp.
+    /// The separate box is not a CodingKey: encoding below writes it as created_at, preserving the exact input text.
+    var createdAt: Date? = nil {
+        didSet { createdAtOccurrence = InteractionOccurrenceDate(wrappedValue: createdAt) }
+    }
+    /// Internal only because a private stored property would make Interaction's memberwise initializer private.
+    var createdAtOccurrence = InteractionOccurrenceDate()
     var expiresAt: Date?
     var toolName: String?
     var toolUseID: String?
@@ -3064,6 +3175,10 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
     /// The manager that reported it (docs/protocol/protocol.md "Per-manager routing"). Once it is no longer pending
     /// the hub routes by the manager a request names, so Change Answer names this one.
     var manager: String?
+    /// The authoritative interaction whose display-only copy this is. Conversation views keep both cards; aggregate
+    /// pages, counts and arrival feedback count only the authoritative one.
+    var mirrorOf: String? = nil
+    var isDisplayMirror: Bool { mirrorOf?.isEmpty == false }
     /// An `elicitation` card's form or link, and who asks: the MCP server, where it is configured, and the subagent that
     /// called it, each only when the source gave it.
     var elicitation: ElicitationRequest?
@@ -3114,6 +3229,8 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
     }
 
     var sessionKey: SessionKey { SessionKey(group: group, machineID: machineID, sessionID: sessionID) }
+    /// The exact timestamp received from the hub; nil for a directly constructed card.
+    var createdAtWire: String? { createdAtOccurrence.projectedValue }
     /// The computer of the session the card is shown on (the ancestor's machine for a cross-machine fold, else `machineID`).
     var requestHomeMachineID: String {
         guard let under = foldedUnder, !under.isEmpty else { return machineID }
@@ -3146,6 +3263,7 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case id, kind, questions, plan, summary, format, screen, cwd, dialog, secret, fields, agent, reason, delegating, delegate, manager
+        case mirrorOf = "mirror_of"
         case suggestion, canCancel = "can_cancel"
         case planThen = "plan_then"
         case machineID = "machine_id", sessionID = "session_id", sessionTitle = "session_title", taskTitle = "task_title",
@@ -3158,6 +3276,123 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
              foldedSideText = "folded_side", approvalBatchID = "approval_batch_id", approvalItemID = "approval_item_id",
              ownerProposal = "owner_proposal", noExpiry = "no_expiry", ownerApprovalPhrases = "owner_approval_phrases",
              noHandBack = "no_hand_back"
+    }
+}
+
+nonisolated extension Interaction {
+    // Keep the old missing/null date behavior and the memberwise initializer. The plain occurrence box avoids
+    // Swift 6.2's property-wrapper restriction on nonisolated types; its raw text also drives encoding below.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        machineID = try c.decode(String.self, forKey: .machineID)
+        sessionID = try c.decode(String.self, forKey: .sessionID)
+        sessionTitle = try c.decodeIfPresent(String.self, forKey: .sessionTitle)
+        taskTitle = try c.decodeIfPresent(String.self, forKey: .taskTitle)
+        cwd = try c.decodeIfPresent(String.self, forKey: .cwd)
+        kind = try c.decode(InteractionKind.self, forKey: .kind)
+        let occurrence = try c.decodeIfPresent(InteractionOccurrenceDate.self, forKey: .createdAt) ?? InteractionOccurrenceDate()
+        createdAt = occurrence.wrappedValue
+        createdAtOccurrence = occurrence
+        expiresAt = try c.decodeIfPresent(Date.self, forKey: .expiresAt)
+        toolName = try c.decodeIfPresent(String.self, forKey: .toolName)
+        toolUseID = try c.decodeIfPresent(String.self, forKey: .toolUseID)
+        questions = try c.decodeIfPresent([Question].self, forKey: .questions)
+        canCancel = try c.decodeIfPresent(Bool.self, forKey: .canCancel)
+        plan = try c.decodeIfPresent(String.self, forKey: .plan)
+        planThen = try c.decodeIfPresent(String.self, forKey: .planThen)
+        toolInput = try c.decodeIfPresent(JSONValue.self, forKey: .toolInput)
+        summary = try c.decodeIfPresent(String.self, forKey: .summary)
+        format = try c.decodeIfPresent(String.self, forKey: .format)
+        screen = try c.decodeIfPresent(String.self, forKey: .screen)
+        dialog = try c.decodeIfPresent(ScreenDialog.self, forKey: .dialog)
+        secret = try c.decodeIfPresent(Bool.self, forKey: .secret)
+        fields = try c.decodeIfPresent([InteractionField].self, forKey: .fields)
+        agent = try c.decodeIfPresent(String.self, forKey: .agent)
+        reason = try c.decodeIfPresent(String.self, forKey: .reason)
+        alwaysLabel = try c.decodeIfPresent(String.self, forKey: .alwaysLabel)
+        alwaysKeys = try c.decodeIfPresent([String].self, forKey: .alwaysKeys)
+        alwaysHonored = try c.decodeIfPresent(Bool.self, forKey: .alwaysHonored)
+        toolTitle = try c.decodeIfPresent(String.self, forKey: .toolTitle)
+        agentLabelHint = try c.decodeIfPresent(String.self, forKey: .agentLabelHint)
+        hubGroup = try c.decodeIfPresent(String.self, forKey: .hubGroup)
+        mutedFlag = try c.decodeIfPresent(Bool.self, forKey: .mutedFlag)
+        delegating = try c.decodeIfPresent(Bool.self, forKey: .delegating)
+        delegate = try c.decodeIfPresent(Delegate.self, forKey: .delegate)
+        suggestion = try c.decodeIfPresent(RuleSuggestion.self, forKey: .suggestion)
+        manager = try c.decodeIfPresent(String.self, forKey: .manager)
+        mirrorOf = try c.decodeIfPresent(String.self, forKey: .mirrorOf)
+        elicitation = try c.decodeIfPresent(ElicitationRequest.self, forKey: .elicitation)
+        mcpServerName = try c.decodeIfPresent(String.self, forKey: .mcpServerName)
+        mcpConfigSource = try c.decodeIfPresent(String.self, forKey: .mcpConfigSource)
+        agentID = try c.decodeIfPresent(String.self, forKey: .agentID)
+        agentType = try c.decodeIfPresent(String.self, forKey: .agentType)
+        foldedUnderText = try c.decodeIfPresent(LenientText.self, forKey: .foldedUnderText)
+        foldedUnderMachineIDText = try c.decodeIfPresent(LenientText.self, forKey: .foldedUnderMachineIDText)
+        foldedAsText = try c.decodeIfPresent(LenientText.self, forKey: .foldedAsText)
+        foldedSideText = try c.decodeIfPresent(LenientText.self, forKey: .foldedSideText)
+        approvalBatchID = try c.decodeIfPresent(String.self, forKey: .approvalBatchID)
+        approvalItemID = try c.decodeIfPresent(String.self, forKey: .approvalItemID)
+        ownerProposal = try c.decodeIfPresent(Bool.self, forKey: .ownerProposal)
+        noExpiry = try c.decodeIfPresent(Bool.self, forKey: .noExpiry)
+        ownerApprovalPhrases = try c.decodeIfPresent([String].self, forKey: .ownerApprovalPhrases)
+        noHandBack = try c.decodeIfPresent(Bool.self, forKey: .noHandBack)
+    }
+
+    // Explicit rather than synthesized so created_at uses the occurrence box's exact RFC3339 text.
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(machineID, forKey: .machineID)
+        try c.encode(sessionID, forKey: .sessionID)
+        try c.encodeIfPresent(sessionTitle, forKey: .sessionTitle)
+        try c.encodeIfPresent(taskTitle, forKey: .taskTitle)
+        try c.encodeIfPresent(cwd, forKey: .cwd)
+        try c.encode(kind, forKey: .kind)
+        try c.encode(createdAtOccurrence, forKey: .createdAt)
+        try c.encodeIfPresent(expiresAt, forKey: .expiresAt)
+        try c.encodeIfPresent(toolName, forKey: .toolName)
+        try c.encodeIfPresent(toolUseID, forKey: .toolUseID)
+        try c.encodeIfPresent(questions, forKey: .questions)
+        try c.encodeIfPresent(canCancel, forKey: .canCancel)
+        try c.encodeIfPresent(plan, forKey: .plan)
+        try c.encodeIfPresent(planThen, forKey: .planThen)
+        try c.encodeIfPresent(toolInput, forKey: .toolInput)
+        try c.encodeIfPresent(summary, forKey: .summary)
+        try c.encodeIfPresent(format, forKey: .format)
+        try c.encodeIfPresent(screen, forKey: .screen)
+        try c.encodeIfPresent(dialog, forKey: .dialog)
+        try c.encodeIfPresent(secret, forKey: .secret)
+        try c.encodeIfPresent(fields, forKey: .fields)
+        try c.encodeIfPresent(agent, forKey: .agent)
+        try c.encodeIfPresent(reason, forKey: .reason)
+        try c.encodeIfPresent(alwaysLabel, forKey: .alwaysLabel)
+        try c.encodeIfPresent(alwaysKeys, forKey: .alwaysKeys)
+        try c.encodeIfPresent(alwaysHonored, forKey: .alwaysHonored)
+        try c.encodeIfPresent(toolTitle, forKey: .toolTitle)
+        try c.encodeIfPresent(agentLabelHint, forKey: .agentLabelHint)
+        try c.encodeIfPresent(hubGroup, forKey: .hubGroup)
+        try c.encodeIfPresent(mutedFlag, forKey: .mutedFlag)
+        try c.encodeIfPresent(delegating, forKey: .delegating)
+        try c.encodeIfPresent(delegate, forKey: .delegate)
+        try c.encodeIfPresent(suggestion, forKey: .suggestion)
+        try c.encodeIfPresent(manager, forKey: .manager)
+        try c.encodeIfPresent(mirrorOf, forKey: .mirrorOf)
+        try c.encodeIfPresent(elicitation, forKey: .elicitation)
+        try c.encodeIfPresent(mcpServerName, forKey: .mcpServerName)
+        try c.encodeIfPresent(mcpConfigSource, forKey: .mcpConfigSource)
+        try c.encodeIfPresent(agentID, forKey: .agentID)
+        try c.encodeIfPresent(agentType, forKey: .agentType)
+        try c.encodeIfPresent(foldedUnderText, forKey: .foldedUnderText)
+        try c.encodeIfPresent(foldedUnderMachineIDText, forKey: .foldedUnderMachineIDText)
+        try c.encodeIfPresent(foldedAsText, forKey: .foldedAsText)
+        try c.encodeIfPresent(foldedSideText, forKey: .foldedSideText)
+        try c.encodeIfPresent(approvalBatchID, forKey: .approvalBatchID)
+        try c.encodeIfPresent(approvalItemID, forKey: .approvalItemID)
+        try c.encodeIfPresent(ownerProposal, forKey: .ownerProposal)
+        try c.encodeIfPresent(noExpiry, forKey: .noExpiry)
+        try c.encodeIfPresent(ownerApprovalPhrases, forKey: .ownerApprovalPhrases)
+        try c.encodeIfPresent(noHandBack, forKey: .noHandBack)
     }
 }
 
