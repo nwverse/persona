@@ -66,7 +66,7 @@ func resolvePoolCandidateVerdict(decl execDecl, cand proto.ExecutionPoolCandidat
 	// out are the launcher's, and the start keeps its name even where another launcher runs the same pair. One that is
 	// gone blocks the candidate, so the pool's next one is tried instead of whatever else happens to run.
 	a, ok := decl.alias(cand.Launcher)
-	if !ok {
+	if !ok || !launcherAgrees(a, spec) { // gone, or no longer what the candidate says beside it (a save refuses that)
 		v := execVerdict{spec: spec, launcher: cand.Launcher}
 		v.add(proto.ReasonChannelUnknown, "channel", i18n.Args{"channel": cand.Launcher})
 		return v

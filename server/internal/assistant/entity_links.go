@@ -463,15 +463,15 @@ func (s *Service) attachSessionStartLinks(ctx context.Context, sessRef proto.Ent
 	return links, nil
 }
 
-// withoutHiddenSessionLinks is v as a token that is not a full device's reads it (docs/extensions/extensions.md, "Never
-// shown to extensions"): without the links that have an end in a session it is not shown (one of a space hidden from
-// it, or one its computer does not list, whose space cannot be told), and without the resources only those links name.
-// The graph names sessions by id and carries notes about them, so it follows the rule the session lists follow.
-func (s *Service) withoutHiddenSessionLinks(r *http.Request, v proto.EntityLinksView) proto.EntityLinksView {
+// hiddenSessionRef says, for the token that sent r (not a full device's), whether an entity is a session it is not
+// shown (docs/extensions/extensions.md, "Never shown to extensions"), as the session and conversation lists decide it:
+// a conversation by its own categories, another session by its space, and one its computer does not list always (its
+// space cannot be told). The graph names sessions by id and carries notes about them, so it follows their rule.
+func (s *Service) hiddenSessionRef(r *http.Request) func(proto.EntityRef) bool {
 	ctx := r.Context()
 	extension := r.Header.Get(RoleHeader) == roleExtension
 	listed := map[string]map[string]proto.Session{} // by computer, read once
-	hidden := func(ref proto.EntityRef) bool {
+	return func(ref proto.EntityRef) bool {
 		rest, ok := strings.CutPrefix(string(ref), "session:")
 		if !ok {
 			return false
@@ -488,14 +488,21 @@ func (s *Service) withoutHiddenSessionLinks(r *http.Request, v proto.EntityLinks
 			listed[machine] = rows
 		}
 		c, ok := rows[sid]
-		if !ok {
+		switch {
+		case !ok:
 			return true
+		case !extension:
+			return runSpace(c) != "" // a scoped device's token is shown no space's conversation
+		case c.Assistant:
+			return s.extensionHidesConversation(ctx, c)
 		}
-		if extension {
-			return s.extensionHides(ctx, runSpace(c))
-		}
-		return runSpace(c) != "" // a scoped device's token is shown no space's conversation
+		return s.extensionHides(ctx, runSpace(c))
 	}
+}
+
+// withoutHiddenSessionLinks is v as the token hidden decides for reads it: without the links that have an end in a
+// session it is not shown, and without the resources only those links name.
+func withoutHiddenSessionLinks(v proto.EntityLinksView, hidden func(proto.EntityRef) bool) proto.EntityLinksView {
 	out := proto.EntityLinksView{Revision: v.Revision, Links: []proto.EntityLink{}, Resources: []proto.ResourceEntity{}}
 	named := map[proto.EntityRef]bool{}
 	for _, l := range v.Links {
@@ -507,6 +514,26 @@ func (s *Service) withoutHiddenSessionLinks(r *http.Request, v proto.EntityLinks
 	}
 	for _, res := range v.Resources {
 		if named[proto.ResourceEntityRef(res.ID)] {
+			out.Resources = append(out.Resources, res)
+		}
+	}
+	return out
+}
+
+// withoutHiddenSessionResources is v without the resources that only links to hidden sessions name: such a resource
+// says what a session the token is not shown produced or read. One no link names, or one a shown link names, stays.
+func withoutHiddenSessionResources(v proto.EntityResourcesView, links []proto.EntityLink, hidden func(proto.EntityRef) bool) proto.EntityResourcesView {
+	shown, kept := map[proto.EntityRef]bool{}, map[proto.EntityRef]bool{}
+	for _, l := range links {
+		open := !hidden(l.From) && !hidden(l.To)
+		for _, ref := range []proto.EntityRef{l.From, l.To} {
+			kept[ref] = true
+			shown[ref] = shown[ref] || open
+		}
+	}
+	out := proto.EntityResourcesView{Revision: v.Revision, Resources: []proto.ResourceEntity{}}
+	for _, res := range v.Resources {
+		if ref := proto.ResourceEntityRef(res.ID); !kept[ref] || shown[ref] {
 			out.Resources = append(out.Resources, res)
 		}
 	}
@@ -540,6 +567,14 @@ func (s *Service) entityLinksRoutes() {
 		if err != nil {
 			apierr.Write(w, http.StatusInternalServerError, err)
 			return
+		}
+		if !fullRole(r) {
+			all, err := s.listEntityLinks(r.Context(), "", "", "", "")
+			if err != nil {
+				apierr.Write(w, http.StatusInternalServerError, err)
+				return
+			}
+			v = withoutHiddenSessionResources(v, all.Links, s.hiddenSessionRef(s.extensionReaderRequest(r)))
 		}
 		apierr.WriteJSON(w, v)
 	})
@@ -576,7 +611,7 @@ func (s *Service) entityLinksRoutes() {
 			return
 		}
 		if !fullRole(r) {
-			v = s.withoutHiddenSessionLinks(s.extensionReaderRequest(r), v)
+			v = withoutHiddenSessionLinks(v, s.hiddenSessionRef(s.extensionReaderRequest(r)))
 		}
 		apierr.WriteJSON(w, v)
 	})

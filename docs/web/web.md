@@ -3265,7 +3265,8 @@ runtime, channel, model, effort). A hub without the routes (404) keeps the launc
   with their ordered routes (a local sign-in or a gateway), computers and concurrency cap, **Test routing**, the last 10
   rollback points and the topology zones. A slot's select sends only that slot. Saving a pool keeps every field of a
   route the editor does not show (its launcher, effort, speed and permission mode); changing a route's mode, runtime or
-  channel drops its launcher, which the hub names again on save. A new pool or zone gets an ID nothing uses (`-2`, `-3`
+  channel drops its launcher, which the hub names again on save, and clicking the mode a route already has changes
+  nothing. A new pool or zone gets an ID nothing uses (`-2`, `-3`
   after a name already taken; never `slots`, `rollback` or `resolve`), and a typed ID that exists is refused before
   anything is sent. Writes carry the loaded revision; **Add zone** stays disabled until the topology has loaded, since
   its save replaces the whole document. The card is not drawn on a hub that answers 404.

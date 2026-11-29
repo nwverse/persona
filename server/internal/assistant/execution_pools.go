@@ -333,6 +333,11 @@ func cleanUniqueStrings(in []string) []string {
 	return out
 }
 
+// launcherAgrees: spec names no runtime and no channel other than launcher a's own.
+func launcherAgrees(a execAlias, spec proto.ExecutionSpec) bool {
+	return (spec.Runtime == "" || spec.Runtime == a.spec.Runtime) && (spec.Channel == "" || spec.Channel == a.spec.Channel)
+}
+
 func poolHasAnyTarget(c proto.ExecutionPoolCandidate) bool {
 	return c.Launcher != "" || c.Spec.Runtime != "" || c.Spec.Channel != "" || c.Spec.Model != ""
 }
@@ -396,8 +401,9 @@ func checkExecutionPool(in proto.ExecutionPoolConfig, existing []storedExecution
 			return p, bad("permission_mode")
 		}
 		// A candidate starts under the launcher it names (resolvePoolCandidateVerdict), so one that also names a
-		// runtime its launcher does not run says two things: the pool would start one while it shows the other.
-		if a, ok := decl.alias(c.Launcher); ok && c.Spec.Runtime != "" && c.Spec.Runtime != a.spec.Runtime {
+		// runtime or a channel that is not its launcher's says two things: the pool would start one while it shows
+		// and checks the other.
+		if a, ok := decl.alias(c.Launcher); ok && !launcherAgrees(a, c.Spec) {
 			return p, bad("launcher")
 		}
 		if p.Kind == proto.ExecutionPoolNode {
@@ -986,9 +992,16 @@ func (s *Service) poolSlotRecords(ctx context.Context, p proto.ExecutionPoolConf
 		err = i18n.Err("assistant-models.err_provider_missing")
 		for _, providerID := range providerIDs {
 			b.Provider = providerID
-			if err = s.validateModel(ctx, purpose, mergeModel(base, b), providers); err == nil {
-				break
+			if err = s.validateModel(ctx, purpose, mergeModel(base, b), providers); err != nil {
+				continue
 			}
+			// A purpose the hub calls itself is left callable (an address, a model, a key), as triageInUse holds
+			// inbox.triage on its own route: a slot never trades a working purpose for one that cannot run.
+			if purpose.Kind == "api" && !s.modelUsable(ctx, effectiveModel(purpose, base, b)) {
+				err = i18n.Err("assistant-models.err_not_callable")
+				continue
+			}
+			break
 		}
 		if err != nil {
 			return err
@@ -1010,7 +1023,9 @@ func (s *Service) poolProviderIDs(ctx context.Context, kind proto.ExecutionPoolK
 		}
 	}
 	runtime, channel := strings.TrimSpace(c.Spec.Runtime), strings.TrimSpace(c.Spec.Channel)
-	add(launcherProvider(strings.TrimSpace(c.Launcher)))
+	if launcher := strings.TrimSpace(c.Launcher); launcher != "" {
+		return []string{launcherProvider(launcher)} // the launcher it names, and no other in its place
+	}
 	if kind == proto.ExecutionPoolNode {
 		switch {
 		case runtime != "" && channel != "":
@@ -1033,6 +1048,7 @@ func (s *Service) poolProviderIDs(ctx context.Context, kind proto.ExecutionPoolK
 		return ids
 	}
 	var gateways []string
+	caps := s.execDecl(ctx).runtimes
 	for _, l := range s.storedLaunchers(ctx) {
 		if l.Name != channel && l.Channel != channel {
 			continue
@@ -1040,7 +1056,9 @@ func (s *Service) poolProviderIDs(ctx context.Context, kind proto.ExecutionPoolK
 		switch {
 		case l.Kind == "api":
 			add(launcherProvider(l.Name))
-		case messagesAPI(l.API):
+		case managedProtocol(l.ManagedLauncher, caps) == proto.ProtocolAnthropicMessages:
+			// The hub calls a runtime's gateway as Messages (apiConfig): one whose runtime speaks another
+			// protocol to it (Codex, Responses) is not one it can call.
 			gateways = append(gateways, launcherProvider(l.Name))
 		}
 	}

@@ -237,6 +237,45 @@ describe("ExecutionPoolsCard", () => {
     ]);
   });
 
+  it("keeps a route's channel and launcher when the mode it already has is clicked again", async () => {
+    view.pools = [
+      {
+        id: "gw-pool",
+        name: "Gateway Pool",
+        kind: "node",
+        member_mode: "auto_matching",
+        candidates: [{ spec: { runtime: "codex", channel: "gw", model: "model-1" }, launcher: "gw-codex" }],
+        source: "explicit",
+        materialized: true,
+        ready_machines: [],
+        active_tasks: 0,
+        available_slots: -1,
+      },
+    ];
+
+    await act(async () => { root.render(<ExecutionPoolsCard />); });
+    await flush();
+
+    const gatewayBtn = Array.from(host.querySelectorAll("button")).find((b) => b.textContent?.trim() === t("execution.pool_mode_gateway"));
+    await act(async () => { gatewayBtn!.click(); });
+    await flush();
+    const nameInput = host.querySelector('input[placeholder="Coding Pool"]') as HTMLInputElement;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+      setter.call(nameInput, "Renamed Gateway Pool");
+      nameInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await flush();
+    const saveBtn = Array.from(host.querySelectorAll("button")).find((b) => b.textContent?.trim() === t("execution.pool_save"));
+    await act(async () => { saveBtn!.click(); });
+    await flush();
+
+    const putCall = calls.find((c) => c.method === "PUT" && c.url.endsWith("/execution/pools/gw-pool"));
+    expect(putCall?.body?.candidates).toEqual([
+      { spec: { runtime: "codex", channel: "gw", model: "model-1" }, launcher: "gw-codex" },
+    ]);
+  });
+
   it("preserves an API candidate runtime and effort when only the pool name changes", async () => {
     view.pools = [
       {

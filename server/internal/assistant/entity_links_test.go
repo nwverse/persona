@@ -217,4 +217,29 @@ func TestEntityLinksHideSessionsExtensionsAreNotShown(t *testing.T) {
 	if w := serveExtension(s, "third-party", "/api/v1/entities/links?node="+string(finance)); strings.Contains(w.Body.String(), "March bills") {
 		t.Fatalf("an extension asking for a hidden session's links by its id read them: %s", w.Body.String())
 	}
+	// The resources list follows: one only a hidden session's link names is not listed, one no link names is.
+	if w := request(s, http.MethodPut, "/api/v1/entities/resources/loose", `{"kind":"note","title":"Loose note"}`); w.Code != http.StatusOK {
+		t.Fatalf("PUT resource: %d %s", w.Code, w.Body.String())
+	}
+	listed := func(w *httptest.ResponseRecorder) string {
+		t.Helper()
+		var v proto.EntityResourcesView
+		if err := json.Unmarshal(w.Body.Bytes(), &v); err != nil || w.Code != http.StatusOK {
+			t.Fatalf("GET resources: %d %s (%v)", w.Code, w.Body.String(), err)
+		}
+		var ids []string
+		for _, res := range v.Resources {
+			ids = append(ids, string(res.ID))
+		}
+		return strings.Join(ids, ",")
+	}
+	if got := listed(request(s, http.MethodGet, "/api/v1/entities/resources", "")); got != "budget,loose,rfc" {
+		t.Fatalf("a full device lists resources %q, want all three", got)
+	}
+	if got := listed(serveExtension(s, "third-party", "/api/v1/entities/resources")); got != "loose,rfc" {
+		t.Fatalf("an extension lists resources %q, want loose and rfc", got)
+	}
+	if got := listed(serveExtension(s, "third-party", "/api/v1/entities/resources?q=budget")); got != "" {
+		t.Fatalf("an extension searching for a hidden session's resource found %q", got)
+	}
 }

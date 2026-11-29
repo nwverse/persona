@@ -142,6 +142,8 @@ func TestExecutionPoolRejectsALauncherOfAnotherRuntime(t *testing.T) {
 		`{"launcher":"gw-codex","spec":{"runtime":"codex","channel":"gw","model":"m1"}}`:  200,
 		`{"launcher":"gw-codex","spec":{"model":"m1"}}`:                                   200,
 		`{"launcher":"gw-codex","spec":{"runtime":"claude","channel":"gw","model":"m1"}}`: 400,
+		// The same runtime on another channel: the pool would check one account and start on the other.
+		`{"launcher":"gw-codex","spec":{"runtime":"codex","channel":"native:codex"}}`: 400,
 	} {
 		if code, raw := launcherCall(t, mux, "PUT", "/api/v1/execution/pools/coding", body); code != want {
 			t.Errorf("PUT %s = %d %s, want %d", body, code, raw, want)

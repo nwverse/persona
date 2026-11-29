@@ -45,8 +45,9 @@ rows (preserving the empty-table invariant for `db.CopyTables`):
 5. Declared candidate order, then higher known headroom, then machine ID.
 
 A candidate that names a `launcher` starts under that launcher and no other: the runtime and channel it leaves out
-are the launcher's, a launcher that no longer exists blocks the candidate (the pool's next one is tried), and a
-candidate cannot be saved with a launcher and a runtime that launcher does not run. A project route that names a zone
+are the launcher's, and one it names must be the launcher's own. A save refuses a candidate that disagrees with its
+launcher, and a launcher that no longer exists, or no longer agrees, blocks the candidate (the pool's next one is
+tried). A project route that names a zone
 or computers holds while nothing is there: the project then resolves to no computer, never to the rest of the pool.
 
 `PlanTask.Pool` (`task_plan`) and `agent_start.pool` optionally name a pool ID or alias. When set, Persona resolves
@@ -55,7 +56,9 @@ the target computer and launch defaults from the pool, while explicit `launcher`
 refuses a computer that is not one of its own; without one, the previous todo's machine (`continues`) is the
 `sticky_machine` preference. A pool's task stays on the computer the pool chose (`machine_policy` is `fixed`): the load
 and health detours choose among every computer, so a full computer queues the task instead. A candidate's
-`permission_mode` becomes the mode the start asks for, the one the plan card shows. Pools with
+`permission_mode` becomes the mode the start asks for, the one the plan card shows; a continuation does not replace
+it with its predecessor's. `agent_start` follows the same rules: the pool sees the start's directory (a project route
+matches it) and the start stays on the pool's computer when its launcher fails the health check there. Pools with
 `max_concurrent_tasks > 0` also enforce their concurrency cap through the admission gate (`withPoolLimit`), queueing
 saturated plan tasks until a slot frees up. Tasks that omit `pool` behave unchanged.
 
@@ -75,7 +78,9 @@ a slot left out keeps its value, and `""` clears one. A slot named with the pool
 for a slot nobody set) is kept without touching its purposes, so a client that sends back what it was shown overwrites
 nothing the owner configured. Each record keeps what the purpose has of its own (its permission mode, the main chat's
 Claude profile) and takes the pool's provider, model and effort, on a provider the hub can call (an API pool's channel
-becomes one of its launchers); it is validated as `PATCH /api/v1/model-config/purposes/{id}` validates it, and the
+becomes a direct API or Messages launcher it keeps, never one only another protocol's runtime speaks to; a candidate
+that names a launcher is written as that launcher or not at all). It is validated as
+`PATCH /api/v1/model-config/purposes/{id}` validates it, a purpose the hub calls itself must end up callable, and the
 slots and the records are written together or not at all. A purpose that cannot run on the pool refuses the change.
 
 Editing a pool afterwards does not rewrite the purposes of a slot that names it: choose the slot again (another pool,
@@ -108,8 +113,8 @@ then back) to apply the pool's new first candidate.
     targets, and manage peer links.
   - The graph names sessions by id and carries notes about them, so its reads follow the session lists' rule
     (`docs/extensions/extensions.md`, "Never shown to extensions"): a token that is not a full device's is not shown a
-    link with an end in a session hidden from it (a space's, or one its computer does not list), nor a resource only
-    such links name. Resources and links carry no owner: any token that may write the graph may replace or delete
+    link with an end in a session hidden from it (a conversation by its own categories, another session by its
+    space, one its computer does not list always), nor, in either list, a resource only such links name. Resources and links carry no owner: any token that may write the graph may replace or delete
     any of them.
 - On managed gateway channels, per-model `edges` restrict which runtimes may execute a given model even when a pool
   route leaves `runtime` empty for late per-machine selection.

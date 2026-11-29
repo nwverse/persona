@@ -613,6 +613,7 @@ export function ExecutionPoolsCard() {
                                   size="sm"
                                   tone={row.mode === "local" ? "primary" : "quiet"}
                                   onClick={() => {
+                                    if (row.mode === "local") return; // the mode it has: nothing of the route changes
                                     const next = [...draft.routes];
                                     const rt = row.runtime || "claude";
                                     next[idx] = { ...row, mode: "local", runtime: rt, channel: `native:${rt}`, launcher: "" };
@@ -626,6 +627,7 @@ export function ExecutionPoolsCard() {
                                   size="sm"
                                   tone={row.mode === "gateway" ? "primary" : "quiet"}
                                   onClick={() => {
+                                    if (row.mode === "gateway") return; // the mode it has: its channel and launcher stay
                                     const next = [...draft.routes];
                                     next[idx] = {
                                       ...row,

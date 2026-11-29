@@ -844,6 +844,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			tmp := PlanTask{
 				Pool:       a.Pool,
 				Machine:    strings.TrimSpace(a.Machine),
+				Cwd:        strings.TrimSpace(a.Cwd), // a project route matches the directory (applyTaskPool)
 				Launcher:   strings.TrimSpace(a.Launcher),
 				Model:      strings.TrimSpace(a.Model),
 				Effort:     strings.TrimSpace(a.Effort),
@@ -1038,7 +1039,10 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		// A launcher that failed its health check here runs on a machine where it works (launcher_health_check.go).
 		picked, _ := params["launcher"].(string)
 		launcher := s.startLauncher(ctx, picked)
-		alt, note, moved := s.healthDetour(ctx, am, launcher)
+		alt, note, moved := am, "", false
+		if a.Pool == "" { // a pool chose the computer among its own: the detour chooses among every computer
+			alt, note, moved = s.healthDetour(ctx, am, launcher)
+		}
 		decision.Reason = note
 		if moved {
 			decision.Choice = alt.ID

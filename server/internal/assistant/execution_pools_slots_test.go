@@ -119,6 +119,30 @@ func TestExecutionPoolSlotsWriteOnlyWhatChanges(t *testing.T) {
 		t.Fatalf("PUT agent slot back = %d %s", code, raw)
 	}
 
+	// A pool that names a launcher puts its slot on that launcher or on nothing: one that is gone refuses the
+	// change instead of writing another launcher of the same runtime and channel.
+	if code, raw := launcherCall(t, mux, "PUT", "/api/v1/execution/pools/named", `{"kind":"node","launcher":"gone-launcher","spec":{"model":"m1"}}`); code != 200 {
+		t.Fatalf("seed pool named: %d %s", code, raw)
+	}
+	if code, raw := launcherCall(t, mux, "PUT", "/api/v1/execution/pools/slots", `{"agent":"named"}`); code != 400 {
+		t.Fatalf("PUT a pool whose launcher is gone in the agent slot = %d %s, want 400", code, raw)
+	}
+	if rec, err := s.modelRecord(ctx, "agent.new"); err != nil || rec.Binding.Provider != "launcher.gw-claude" {
+		t.Errorf("model_config.agent.new = %+v err=%v after a refused slot, want it on the review pool's launcher", rec.Binding, err)
+	}
+	// A channel only Codex speaks to (Responses, no direct API) is nothing the hub can call for a background purpose.
+	if code, raw := launcherCall(t, mux, "PUT", "/api/v1/execution/channels/rsp", `{"base_url":"https://rsp.example.com","api_key":"`+fakeKey+`",
+		"endpoints":["openai_responses"],"models":[{"canonical":"m1"}]}`); code != 200 {
+		t.Fatalf("seed channel rsp: %d %s", code, raw)
+	}
+	if code, raw := launcherCall(t, mux, "PUT", "/api/v1/execution/pools/rsp-api", `{"kind":"api","spec":{"channel":"rsp","model":"m1"}}`); code != 200 {
+		t.Fatalf("seed pool rsp-api: %d %s", code, raw)
+	}
+	if code, raw := launcherCall(t, mux, "PUT", "/api/v1/execution/pools/slots", `{"background":"rsp-api"}`); code != 400 {
+		t.Fatalf("PUT a Responses-only channel's pool in the background slot = %d %s, want 400", code, raw)
+	}
+	untouched("after a slot the hub cannot call")
+
 	// A pool nothing callable serves refuses the slot, and nothing of the change is kept.
 	if code, raw := launcherCall(t, mux, "PUT", "/api/v1/execution/pools/slots", `{"agent":"coding","background":"dead"}`); code != 400 {
 		t.Fatalf("PUT a background pool nothing serves = %d %s, want 400", code, raw)

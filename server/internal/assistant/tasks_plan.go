@@ -139,6 +139,9 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 			if err := s.applyTaskPool(ctx, t); err != nil {
 				return "", fmt.Errorf("task %d: %w", i+1, err)
 			}
+			// The pool's mode counts as the one asked for: a continuation that switches provider does not
+			// replace it with its predecessor's (below).
+			asked = *t.CallerPermission
 		}
 		if err := s.normalizePlacementConstraints(ctx, t); err != nil {
 			return "", fmt.Errorf("task %d: %w", i+1, err)
