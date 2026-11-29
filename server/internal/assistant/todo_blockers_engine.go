@@ -459,7 +459,7 @@ func resolveTodoStageBlocker(b todoBlockerRecord, facts todoBlockerFactSnapshot)
 		}
 	}
 
-	if len(reqContracts) > 0 {
+	if len(reqContracts) > 0 && !todo.Done {
 		have := make(map[string]struct{}, len(todo.Contracts))
 		for _, c := range todo.Contracts {
 			if norm := strings.ToLower(strings.TrimSpace(c)); norm != "" {

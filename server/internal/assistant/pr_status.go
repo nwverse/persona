@@ -887,15 +887,22 @@ func (s *Service) applyPRStatus(ctx context.Context, t Todo, status TodoPRStatus
 			}
 		}
 	}
-	if status.URL == t.PRURL && status.State == "merged" && stageIndex(t.Stage) < stageIndex("merge") {
+	v2 := s.settings(ctx).todosV2On()
+	if terminal && v2 {
+		if current, ok := s.todoNow(t.ID); ok && current.DoneAt == nil && current.PRURL != "" && stageIndex(current.Stage) < stageIndex("merge") {
+			if merged, err := s.todoPrerequisiteMergedPRs(ctx, current, true); err == nil && len(merged) > 0 {
+				s.setTaskStageOn(ctx, t.ID, "merge", "", "", false, current.PRURL)
+			}
+		}
+	} else if status.URL == t.PRURL && status.State == "merged" && stageIndex(t.Stage) < stageIndex("merge") {
 		s.setTaskStageOn(ctx, t.ID, "merge", "", "", false, status.URL)
 	}
 	s.onPRStatusMergeTrain(ctx, t, status)
 	if terminalState {
 		reconcileTerminalBlockers()
 	}
-	if s.settings(ctx).todosV2On() {
-		// Stage/contract after edges can become ready when the tracked PR changes.
+	if v2 {
+		// Structured stage prerequisites can become ready when delivery facts change.
 		if _, err := s.ReconcileTodoBlockers(ctx, t.ID); err != nil {
 			s.logf("task %s: reconcile PR stage prerequisites: %v", t.ID, err)
 		}
@@ -906,8 +913,6 @@ func (s *Service) applyPRStatus(ctx context.Context, t Todo, status TodoPRStatus
 		} else {
 			s.maybeEmitUnparkedPRMerged(ctx, t.ID, status.URL, held, parkWoke, wasOpen, preStage)
 		}
-		s.drainWorkspaceQueuesForPrereq(ctx, t.ID)
-		s.evaluateTodoAfterDependents(ctx, t.ID)
 	} else if status.State == "closed" && !parkWoke && !needsUserMergeHandled {
 		// The last open delivery PR closed unmerged after another merged: the delivery is as complete as it gets, which
 		// its supervisor hears through the merged one (#14049). This closing is that completion, whether or not the closed
@@ -916,6 +921,10 @@ func (s *Service) applyPRStatus(ctx context.Context, t Todo, status TodoPRStatus
 			newlyClosed := old == nil || !strings.EqualFold(old.State, "closed")
 			s.maybeEmitUnparkedPRMerged(ctx, t.ID, u, held, parkWoke, newlyClosed, preStage)
 		}
+	}
+	if status.State == "merged" || v2 && status.State == "closed" {
+		s.drainWorkspaceQueuesForPrereq(ctx, t.ID)
+		s.evaluateTodoAfterDependents(ctx, t.ID)
 	}
 	return nil
 }

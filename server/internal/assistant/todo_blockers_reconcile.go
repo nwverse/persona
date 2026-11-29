@@ -329,12 +329,6 @@ func writeAfterBlockers(ctx context.Context, st todoBlockerWriter, todo Todo, af
 	}
 	normContracts := stagegate.NormalizeContracts(unlockContracts)
 	if normStage == "" && len(normContracts) == 0 {
-		if rule, hasRule := parseTodoStageUnlockRule(todo); hasRule {
-			normStage = string(rule.Stage)
-			normContracts = rule.Contracts
-		}
-	}
-	if normStage == "" && len(normContracts) == 0 {
 		for _, r := range existing {
 			if r.Kind == todoBlockerKindTodoStage && r.State == db.TodoBlockerStateActive {
 				if rule, hasRule := decodeTodoStageBlockerCondition(r.ConditionJSON); hasRule {
@@ -817,41 +811,25 @@ func (s *Service) buildBlockerFactSnapshot(ctx context.Context, active []todoBlo
 		MergeTrains: make(map[string]todoBlockerMergeTrainFact),
 	}
 
+	stageTargets := make(map[string]Todo)
+	for _, blocker := range active {
+		if blocker.Kind == todoBlockerKindTodoStage {
+			stageTargets[strings.TrimSpace(blocker.TargetRef)] = Todo{}
+		}
+	}
 	s.todos.mu.RLock()
 	for id, t := range s.todos.todos {
 		cp := copyTodoLocked(t)
+		if _, needed := stageTargets[id]; needed {
+			stageTargets[id] = cp
+		}
 		cancelled := cp.Cancelled()
-		accepted := cp.DoneAt != nil && cp.DoneBy == db.DoneByReview &&
-			cp.Supervision != nil && cp.Supervision.state(cp) == reviewAccepted
-		stage, contracts := parseTodoStageAndContracts(cp)
-		if norm, ok := stagegate.NormalizeStage(cp.Stage); ok {
-			stage = maxStageGateStage(stage, norm)
-		} else {
-			switch strings.ToLower(strings.TrimSpace(cp.Stage)) {
-			case "review":
-				stage = maxStageGateStage(stage, stagegate.StagePROpen)
-			case "merge", "deploy", "verify":
-				stage = maxStageGateStage(stage, stagegate.StageMerged)
-			}
-		}
-		if cp.DoneAt != nil {
-			stage = maxStageGateStage(stage, stagegate.StageDone)
-		} else if (cp.PRStatus != nil && strings.EqualFold(cp.PRStatus.State, "merged")) ||
-			(cp.Delivery != nil && (cp.Delivery.State == deliveryMerged || cp.Delivery.State == deliveryLive)) {
-			stage = maxStageGateStage(stage, stagegate.StageMerged)
-		} else if todoHasOpenPR(cp, nil) {
-			stage = maxStageGateStage(stage, stagegate.StagePROpen)
-		} else if todoHasActiveAgent(cp) || len(cp.Agents) > 0 {
-			stage = maxStageGateStage(stage, stagegate.StageDevelop)
-		}
 		_, hasAsk := asks[id]
 		facts.Todos[id] = todoBlockerTodoFact{
 			ID:              id,
-			Done:            cp.DoneAt != nil,
-			Accepted:        accepted,
+			Done:            cp.DoneAt != nil && cp.StartError == "",
+			Accepted:        cp.StartError == "" && todoPrerequisiteAccepted(cp),
 			Cancelled:       cancelled,
-			Stage:           string(stage),
-			Contracts:       contracts,
 			HasActiveAgent:  todoHasActiveAgent(cp),
 			HasOpenDecision: hasAsk,
 		}
@@ -876,6 +854,24 @@ func (s *Service) buildBlockerFactSnapshot(ctx context.Context, active []todoBlo
 		}
 	}
 	s.todos.mu.RUnlock()
+
+	for id, todo := range stageTargets {
+		if todo.ID == "" || todo.Cancelled() || todo.StartError != "" {
+			continue
+		}
+		var merged []string
+		if todo.DoneAt == nil {
+			var err error
+			merged, err = s.todoPrerequisiteMergedPRs(ctx, todo, true)
+			if err != nil {
+				s.logf("todo %s: read stage delivery facts: %v", id, err)
+				continue
+			}
+		}
+		fact := facts.Todos[id]
+		fact.Stage = string(todoPrerequisiteStage(todo, len(merged) > 0))
+		facts.Todos[id] = fact
+	}
 
 	snap := s.mergeTrainSnapshot(ctx)
 	for _, repo := range snap.Repos {
