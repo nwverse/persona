@@ -1747,6 +1747,13 @@ struct StarterComposer: View {
 
     /// A PhotosPicker inside a Menu never presents (the menu dismisses first): the buttons present it from here.
     @ViewBuilder private var attachments: some View {
+        #if os(iOS)
+        RecentScreenshotMenuItems { img in // the screenshot just taken, first (#1994)
+            let before = images.count
+            add(img)
+            return images.count > before
+        }
+        #endif
         Button { showPhotos = true } label: { Label("Photos", systemImage: Theme.Icon.photos) }
         Button { showFiles = true } label: { Label("Files", systemImage: Theme.Icon.file) }
         if shell != nil { // the @ list is the shell composer's (#2319)
@@ -1943,7 +1950,7 @@ struct BeautifulStarterComposer: View {
             if !images.isEmpty { ComposerImages.editable(draft.held) } // a tap marks it up, as in a conversation
             PromptComposer(placeholder: placeholder ?? String(localized: "Ask \(model.assistantShownName)…"), text: textBinding, selection: $selection, focused: $focused,
                            hasAttachments: !images.isEmpty || !videos.items.isEmpty || !files.items.isEmpty || !quotes.isEmpty, disabled: disabled,
-                           attach: PromptItems.attachments(camera: false),
+                           attach: PromptItems.attachments(camera: false, recentScreenshot: PromptItems.recentScreenshot),
                            mentions: { PromptItems.sessions(model.sessionsNow, except: nil) },
                            commands: offersClear ? [PromptCommand("/clear", detail: String(localized: "Clear the chat and start over"))] : [],
                            models: models,
@@ -1955,6 +1962,16 @@ struct BeautifulStarterComposer: View {
                            onAttach: { source in
                                switch source.id {
                                case "photo": showPhotos = true
+                               #if os(iOS)
+                               case PromptItems.recentScreenshotID:
+                                   Task {
+                                       await RecentScreenshots.shared.take { img in
+                                           let before = images.count
+                                           add(img)
+                                           return images.count > before
+                                       }
+                                   }
+                               #endif
                                default: showFiles = true
                                }
                            },

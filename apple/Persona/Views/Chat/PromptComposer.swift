@@ -187,10 +187,27 @@ struct PromptComposer: View {
 
 /// What the composer's menus offer.
 enum PromptItems {
+    /// The attach list's first row while a screenshot was just taken (#1994): picking it attaches that one.
+    static let recentScreenshotID = "recent-screenshot"
+
+    /// The screenshot the menu offers now, if any (`RecentScreenshots`); nil elsewhere than on iOS.
+    static var recentScreenshot: Date? {
+        #if os(iOS)
+        RecentScreenshots.shared.offer?.taken
+        #else
+        nil
+        #endif
+    }
+
     /// `modules`: the active modules' composer actions (`Modules.registry.composerActions`), after the camera; a source's
-    /// id is the action's id.
-    static func attachments(camera: Bool, modules: [ModuleComposerAction] = []) -> [PromptSource] {
-        var out = [PromptSource(id: "photo", name: String(localized: "Photos"), detail: String(localized: "Photos or videos"), icon: .symbol(Theme.Icon.photos), kind: .attach)]
+    /// id is the action's id. `recentScreenshot`: the screenshot just taken, offered first (#1994).
+    static func attachments(camera: Bool, modules: [ModuleComposerAction] = [], recentScreenshot: Date? = nil) -> [PromptSource] {
+        var out: [PromptSource] = []
+        if let taken = recentScreenshot {
+            out.append(PromptSource(id: recentScreenshotID, name: String(localized: "Recent Screenshot"),
+                                    detail: taken.formatted(.relative(presentation: .named)), icon: .symbol(Theme.Icon.screenshot), kind: .attach))
+        }
+        out.append(PromptSource(id: "photo", name: String(localized: "Photos"), detail: String(localized: "Photos or videos"), icon: .symbol(Theme.Icon.photos), kind: .attach))
         if camera { out.append(PromptSource(id: "camera", name: String(localized: "Take Photo [Chat View 6e3a10]"), detail: String(localized: "Take one with the camera"), icon: .symbol("camera"), kind: .attach)) }
         out += modules.map { PromptSource(id: $0.id, name: String(localized: $0.title), detail: String(localized: $0.detail), icon: .symbol($0.symbol), kind: .attach) }
         out.append(PromptSource(id: "file", name: String(localized: "Files"), detail: String(localized: "Uploads to that computer and inserts the path"), icon: .symbol("doc"), kind: .attach))

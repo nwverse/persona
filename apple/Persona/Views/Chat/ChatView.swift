@@ -6410,6 +6410,11 @@ struct Composer: View, Equatable {
                                  dictationHints: { [model, key] in DictationLanguage.ownerTexts(model.chat(key).items) },
                                  send: { deliverOrGate() }) {
                     #if os(iOS)
+                    RecentScreenshotMenuItems { img in // the screenshot just taken, first (#1994)
+                        let before = images.count
+                        add(img)
+                        return images.count > before
+                    }
                     // The iPhone's tap opens the panel, its touch and hold this menu; the iPad's + is the menu, with
                     // Photos and Files first. The rest is the panel's More tab (#3225).
                     if attachOpener == nil {
@@ -6447,7 +6452,7 @@ struct Composer: View, Equatable {
                                text: textBinding, selection: $selection, focused: $focused,
                                hasAttachments: hasAttachments,
                                stop: status.isActive && model.session(key)?.canInterrupt == true ? { Task { await model.interrupt(key) } } : nil,
-                               attach: PromptItems.attachments(camera: CameraPicker.isAvailable, modules: Modules.registry.composerActions)
+                               attach: PromptItems.attachments(camera: CameraPicker.isAvailable, modules: Modules.registry.composerActions, recentScreenshot: PromptItems.recentScreenshot)
                                    + (model.voice?.listsVoiceChat == true ? [PromptItems.voice] : []),
                                mentions: mentions,
                                commands: promptCommands,
@@ -6469,6 +6474,16 @@ struct Composer: View, Equatable {
                                    if let action = Modules.registry.composerAction(id: source.id) { moduleSheet = action; return }
                                    switch source.id {
                                    case "photo": showPhotos = true
+                                   #if os(iOS)
+                                   case PromptItems.recentScreenshotID:
+                                       Task {
+                                           await RecentScreenshots.shared.take { img in
+                                               let before = images.count
+                                               add(img)
+                                               return images.count > before
+                                           }
+                                       }
+                                   #endif
                                    case "camera": showCamera = true
                                    case PromptItems.voice.id: startVoice()
                                    default: showFiles = true
@@ -6522,6 +6537,13 @@ struct Composer: View, Equatable {
                             send: { deliverOrGate() }, quotes: contexts,
                             gate: gate) {
                     // A PhotosPicker inside a Menu never presents (the menu dismisses first): present it from here.
+                    #if os(iOS)
+                    RecentScreenshotMenuItems { img in // the screenshot just taken, first (#1994)
+                        let before = images.count
+                        add(img)
+                        return images.count > before
+                    }
+                    #endif
                     Button { showPhotos = true } label: { Label("Photos", systemImage: Theme.Icon.photos) }
                     if CameraPicker.isAvailable {
                         Button { showCamera = true } label: { Label("Take Photo [Chat View 6e3a10]", systemImage: Theme.Icon.camera) }
