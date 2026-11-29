@@ -187,10 +187,12 @@ export function useExtensionConfiguration(id: string, binding: ExtensionBinding,
     : pendingCount > 0 ? t("settings-extensions.fields_to_save", { count: pendingCount }) : undefined;
   const editable = !!detail && canEdit(detail);
   const error = state.saveError?.label === "config" ? state.saveError.error : null;
-  const refused = configError(error);
-  const fieldErrors = refused ? { [refused.field]: refused.message } : {};
+  const fieldErrors = useMemo<Record<string, string>>(() => {
+    const refused = configError(error);
+    return refused ? { [refused.field]: refused.message } : {};
+  }, [error]);
   const checkFailed = detail?.revision && isExtensionConfigConflict(error) ? t("settings-extensions.config_conflict_review")
-    : state.unconfirmed ? t("settings-configuration.error_unconfirmed") : error && !refused ? errorText(error) : "";
+    : state.unconfirmed ? t("settings-configuration.error_unconfirmed") : error && !Object.keys(fieldErrors).length ? errorText(error) : "";
 
   const remove = useCallback(() => {
     if (!active.current) return;
