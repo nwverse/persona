@@ -29,21 +29,40 @@ type Handshake struct {
 	LastSeq   uint64 `json:"last_seq"`
 }
 
-// Request types: input (raw bytes encoded as JSON base64), signal (term/kill),
-// heartbeat, idle (explicit busy state), exit_idle (only stops an idle child).
+type RequestType string
+
+const (
+	RequestInput     RequestType = "input"
+	RequestSignal    RequestType = "signal"
+	RequestHeartbeat RequestType = "heartbeat"
+	RequestIdle      RequestType = "idle"
+	RequestExitIdle  RequestType = "exit_idle"
+)
+
 type Request struct {
-	Type   string `json:"type"`
-	Data   []byte `json:"data,omitempty"`
-	Signal string `json:"signal,omitempty"`
-	Idle   bool   `json:"idle,omitempty"`
+	Type   RequestType `json:"type"`
+	Data   []byte      `json:"data,omitempty"`
+	Signal string      `json:"signal,omitempty"`
+	Idle   bool        `json:"idle,omitempty"`
 }
 
+type EventType string
+
+const (
+	EventReady     EventType = "ready"
+	EventOutput    EventType = "output"
+	EventHeartbeat EventType = "heartbeat"
+	EventError     EventType = "error"
+	EventExit      EventType = "exit"
+)
+
 type Event struct {
-	Type   string `json:"type"`
-	Seq    uint64 `json:"seq,omitempty"`
-	Stream string `json:"stream,omitempty"`
-	Data   []byte `json:"data,omitempty"`
-	Error  string `json:"error,omitempty"`
+	Type   EventType `json:"type"`
+	Seq    uint64    `json:"seq,omitempty"`
+	Stream string    `json:"stream,omitempty"`
+	Data   []byte    `json:"data,omitempty"`
+	// Message carries the diagnostic for EventError or EventExit in the runner_v1 error field.
+	Message string `json:"error,omitempty"`
 }
 
 func (m Metadata) Handshake(last uint64) Handshake {

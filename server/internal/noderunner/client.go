@@ -31,8 +31,8 @@ func Dial(ctx context.Context, m runnerproto.Metadata, last uint64) (*Client, er
 	if err = json.NewEncoder(c).Encode(m.Handshake(last)); err == nil {
 		var e runnerproto.Event
 		e, err = client.Next()
-		if err == nil && e.Type != "ready" {
-			err = errors.New(e.Error)
+		if err == nil && e.Type != runnerproto.EventReady {
+			err = errors.New(e.Message)
 		}
 	}
 	if err != nil {

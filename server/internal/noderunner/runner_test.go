@@ -291,9 +291,12 @@ func TestMalformedHandshake(t *testing.T) {
 	}
 	_ = json.NewEncoder(c).Encode(runnerproto.Request{Type: "input"})
 	_ = c.SetReadDeadline(time.Now().Add(time.Second))
-	var event runnerproto.Event
-	if e = json.NewDecoder(c).Decode(&event); e == nil && event.Type != "error" {
-		t.Fatal(event)
+	var event struct {
+		Type  string `json:"type"`
+		Error string `json:"error"`
+	}
+	if e = json.NewDecoder(c).Decode(&event); e != nil || event.Type != "error" || event.Error != "runner identity or protocol mismatch" {
+		t.Fatalf("legacy handshake rejection: %+v, %v", event, e)
 	}
 	c.Close()
 	cancel()

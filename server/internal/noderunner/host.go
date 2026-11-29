@@ -233,11 +233,11 @@ func (h *host) serve(c net.Conn) {
 	}
 	identity := osproc.ProcIdentity{Start: hello.StartTime}
 	if hello.Conv != h.meta.Conv || hello.PID != h.meta.PID || hello.StartTime != h.meta.StartTime || hello.Protocol != runnerproto.Protocol || !identity.StillIs(hello.PID) {
-		_ = send(runnerproto.Event{Type: "error", Error: "runner identity or protocol mismatch"})
+		_ = send(runnerproto.Event{Type: runnerproto.EventError, Message: "runner identity or protocol mismatch"})
 		return
 	}
 	if _, _, _, err := h.journal.read(hello.LastSeq); err != nil {
-		_ = send(runnerproto.Event{Type: "error", Error: err.Error()})
+		_ = send(runnerproto.Event{Type: runnerproto.EventError, Message: err.Error()})
 		return
 	}
 	h.mu.Lock()
@@ -255,7 +255,7 @@ func (h *host) serve(c net.Conn) {
 		h.mu.Unlock()
 	}()
 	_ = c.SetReadDeadline(time.Now().Add(90 * time.Second))
-	if send(runnerproto.Event{Type: "ready"}) != nil {
+	if send(runnerproto.Event{Type: runnerproto.EventReady}) != nil {
 		return
 	}
 	done := make(chan struct{})
@@ -271,26 +271,26 @@ func (h *host) serve(c net.Conn) {
 			}
 			var r runnerproto.Request
 			if json.Unmarshal(sc.Bytes(), &r) != nil {
-				_ = send(runnerproto.Event{Type: "error", Error: "invalid control frame"})
+				_ = send(runnerproto.Event{Type: runnerproto.EventError, Message: "invalid control frame"})
 				return
 			}
 			_ = c.SetReadDeadline(time.Now().Add(90 * time.Second))
 			var err error
 			switch r.Type {
-			case "input":
+			case runnerproto.RequestInput:
 				h.mu.Lock()
 				h.idle = false
 				h.mu.Unlock()
 				h.inputMu.Lock()
 				_, err = h.stdin.Write(r.Data)
 				h.inputMu.Unlock()
-			case "heartbeat":
-				err = send(runnerproto.Event{Type: "heartbeat"})
-			case "idle":
+			case runnerproto.RequestHeartbeat:
+				err = send(runnerproto.Event{Type: runnerproto.EventHeartbeat})
+			case runnerproto.RequestIdle:
 				h.mu.Lock()
 				h.idle = r.Idle
 				h.mu.Unlock()
-			case "exit_idle":
+			case runnerproto.RequestExitIdle:
 				h.mu.Lock()
 				idle := h.idle
 				h.mu.Unlock()
@@ -299,7 +299,7 @@ func (h *host) serve(c net.Conn) {
 				} else {
 					err = errors.New("runner child is busy")
 				}
-			case "signal":
+			case runnerproto.RequestSignal:
 				switch r.Signal {
 				case "term":
 					err = osproc.StopGroup(h.child.Process.Pid, false)
@@ -312,7 +312,7 @@ func (h *host) serve(c net.Conn) {
 				err = errors.New("unsupported runner request")
 			}
 			if err != nil {
-				if send(runnerproto.Event{Type: "error", Error: err.Error()}) != nil {
+				if send(runnerproto.Event{Type: runnerproto.EventError, Message: err.Error()}) != nil {
 					return
 				}
 			}
@@ -322,7 +322,7 @@ func (h *host) serve(c net.Conn) {
 	for {
 		events, wake, ended, err := h.journal.read(cursor)
 		if err != nil {
-			_ = send(runnerproto.Event{Type: "error", Error: err.Error()})
+			_ = send(runnerproto.Event{Type: runnerproto.EventError, Message: err.Error()})
 			return
 		}
 		for _, e := range events {
@@ -335,7 +335,7 @@ func (h *host) serve(c net.Conn) {
 			continue
 		}
 		if ended {
-			_ = send(runnerproto.Event{Type: "exit", Error: h.journal.exitStatus()})
+			_ = send(runnerproto.Event{Type: runnerproto.EventExit, Message: h.journal.exitStatus()})
 			return
 		}
 		select {

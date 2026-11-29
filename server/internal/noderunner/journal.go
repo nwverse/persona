@@ -48,7 +48,7 @@ func (j *journal) notify() { close(j.wake); j.wake = make(chan struct{}) }
 func (j *journal) append(stream string, data []byte) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	e := runnerproto.Event{Type: "output", Seq: j.seq + 1, Stream: stream, Data: append([]byte(nil), data...)}
+	e := runnerproto.Event{Type: runnerproto.EventOutput, Seq: j.seq + 1, Stream: stream, Data: append([]byte(nil), data...)}
 	b, err := json.Marshal(e)
 	if err != nil {
 		return err
