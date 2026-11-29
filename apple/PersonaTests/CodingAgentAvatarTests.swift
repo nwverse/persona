@@ -139,4 +139,12 @@ struct CodingAgentAvatarTests {
         #expect(HostingEngine.t3code.displayName == "T3 Code")
         #expect(HostingEngine.paseo.displayName == "Paseo")
     }
+
+    @Test func agentIconPrefsExposeExpectedDefaultsAndCases() {
+        #expect(AgentIconPrefs.backdropKey == "persona.agentIconBackdrop")
+        #expect(AgentIconPrefs.showEngineBadgeKey == "persona.agentEngineBadge")
+        #expect(AgentIconPrefs.Backdrop.allCases == [.none, .circle])
+        #expect(AgentIconPrefs.Backdrop(rawValue: "circle") == .circle)
+        #expect(AgentIconPrefs.Backdrop(rawValue: "unknown") == nil)
+    }
 }
