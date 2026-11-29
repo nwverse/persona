@@ -185,7 +185,7 @@ func newNetFakeNode(id string, exposed ...int) *netFakeNode {
 		id:           id,
 		uid:          "uid-" + id,
 		protocol:     nodeproto.Version,
-		capabilities: append(slices.Clone(nodeproto.Announced), nodeproto.NetTunnel),
+		capabilities: append(announcedWithoutNetTunnel(), nodeproto.NetTunnel),
 		exposed:      slices.Clone(exposed),
 		eventCh:      make(chan netStreamEvent, 256),
 		eventSig:     make(chan struct{}),
@@ -436,7 +436,7 @@ func TestNetFeatureAndExposedPorts(t *testing.T) {
 	}
 	a := newNetFakeNode("a", 22)
 	old := newNetFakeNode("old")
-	old.capabilities = slices.Clone(nodeproto.Announced) // no NetTunnel
+	old.capabilities = announcedWithoutNetTunnel()
 
 	h := newNetTestHarness(t,
 		[]MachineConfig{
@@ -610,7 +610,7 @@ func TestNetDialRefusals(t *testing.T) {
 		off := newNetFakeNode("off", 22)
 		off.gone = true
 		old := newNetFakeNode("old", 22)
-		old.capabilities = slices.Clone(nodeproto.Announced) // lacks NetTunnel
+		old.capabilities = announcedWithoutNetTunnel()
 		b := newNetFakeNode("b", 22)
 
 		h := newNetTestHarness(t,
@@ -1793,4 +1793,10 @@ func TestNetHubRelaysCannotBypassBridge(t *testing.T) {
 		r, ok := h.st.find(string(reply.Tunnel))
 		return ok && r.State == string(nodeproto.NetStateDone) && r.BytesOut == int64(len(realPayload)) && r.BytesIn == 0
 	})
+}
+
+// announcedWithoutNetTunnel is what this build's node announces, less net_tunnel_v1: an older node's capabilities,
+// whether or not this build's node already announces tunnels.
+func announcedWithoutNetTunnel() []string {
+	return slices.DeleteFunc(slices.Clone(nodeproto.Announced), func(c string) bool { return c == nodeproto.NetTunnel })
 }

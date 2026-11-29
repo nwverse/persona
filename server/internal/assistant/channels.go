@@ -38,6 +38,7 @@ type channelPrefs struct {
 	Threads map[string]*channelThread `json:"threads,omitempty"`
 	// ThreadTopics owns topic identities, alias indexes and their current conversation bindings.
 	ThreadTopics *channelThreadTopics `json:"thread_topics,omitempty"`
+	legacyTopics bool
 }
 
 const channelRecentKeep = 5
@@ -55,8 +56,13 @@ const channelSeenKeep = 300
 type channelsBook struct {
 	mu       sync.Mutex
 	bindings threadBindingIndex
-	loaded   bool
-	prefs    map[string]*channelPrefs
+	// Load pending receipts before admitting new traffic so alias joins and pruning
+	// see the same queues after a restart.
+	admissionsLoaded bool
+	admissions       map[int64]struct{}
+	noticeSweep      sync.Mutex
+	loaded           bool
+	prefs            map[string]*channelPrefs
 	// st is what the runs wait on (channels_runs.go), loaded apart from prefs.
 	st       channelsState
 	stLoaded bool
@@ -119,6 +125,7 @@ func (s *Service) loadChannelsLocked(ctx context.Context) {
 	for _, p := range c.prefs {
 		if p != nil && p.ThreadTopics == nil && len(p.Threads) > 0 {
 			p.ThreadTopics = restoreThreadTopics(p.Threads)
+			p.legacyTopics = true
 		}
 	}
 	c.loaded = true
@@ -134,6 +141,7 @@ func (s *Service) saveChannelsLocked(id string, next channelPrefs) error {
 		return errChannelsUnread
 	}
 	previous, existed := c.prefs[id]
+	next.legacyTopics = false
 	c.prefs[id] = &next
 	st := s.store()
 	if st == nil {
@@ -158,6 +166,16 @@ func (c *channelsBook) prefsForUpdate(id string) channelPrefs {
 		return *p
 	}
 	return channelPrefs{}
+}
+
+func (c *channelsBook) prefsWith(id string, next channelPrefs) map[string]*channelPrefs {
+	prefs := make(map[string]*channelPrefs, len(c.prefs)+1)
+	for k, v := range c.prefs {
+		prefs[k] = v
+	}
+	next.legacyTopics = false
+	prefs[id] = &next
+	return prefs
 }
 
 // channelPrefLocked is channel id's settings (created on first use; the caller holds s.chans.mu).
@@ -358,7 +376,7 @@ func compareStrings(a, b string) int {
 // channelsChanged reports the snapshot again: the hub shows the channels' marks and turns from it.
 func (s *Service) channelsChanged() { go s.publish(context.Background()) }
 
-// channelLoop sweeps every few seconds: turns whose watcher was lost (a restart), every channel's.
+// channelLoop retries queue recovery and restores turns whose watcher was lost.
 func (s *Service) channelLoop(ctx context.Context) {
 	t := time.NewTicker(5 * time.Second)
 	defer t.Stop()
@@ -368,6 +386,7 @@ func (s *Service) channelLoop(ctx context.Context) {
 			return
 		case <-t.C:
 		}
+		s.recoverChannelAdmissions(ctx)
 		s.sweepChannelRuns()
 	}
 }
