@@ -879,9 +879,10 @@ private fun ChatPage(
                             return@footer
                         }
                         ChatFooterColumn(trayFooterBudget, Modifier.onSizeChanged { footerHeight = it.height }) {
-                            if (renderStyle == ChatRenderStyle.Assistant && (status.submitting ||
-                                    (status.processing && keptMessages.none { it.hasDeliveryReason }) ||
-                                    (status.unconfirmed && sendReceipts.isNotEmpty()))) StatusLine(status)
+                            if (renderStyle == ChatRenderStyle.Assistant) {
+                                assistantChatFooterStatus(status, messages, composerDeliveries, sendReceipts, keptMessages, glass)
+                                    ?.let { StatusLine(it) }
+                            }
                             if (renderStyle != ChatRenderStyle.Assistant) ChatSessionStatusLine(status, session, snapshot.turnDurationSeconds, projection.turns.lastOrNull()?.toolCount ?: 0,
                                 onDetails = { statusSheet = true }, terminal = terminal, draftSaveError = statusBindings.draftSaveError,
                                 activityInHeader = activityInHeader)

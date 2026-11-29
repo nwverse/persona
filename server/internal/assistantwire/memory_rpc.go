@@ -6,6 +6,10 @@ import (
 	"github.com/nwverse/persona/server/internal/buswire"
 )
 
+func init() {
+	Routes = append(Routes, "PATCH /api/v1/assistant/memory/{name}")
+}
+
 // MemoryCard is the app's structured view of one memory on the assistant's computer.
 // Revision is absent when that particular note cannot be edited.
 type MemoryCard struct {
