@@ -8,7 +8,7 @@ import { BASE } from "../../lib/base";
 import { settingsHref } from "./nav";
 import { integrationHref, integrationScope } from "./integrations-route";
 import { SUPERVISE_PURPOSE } from "../../lib/background-supervisor";
-import { api, credentialOwner, enc, errorText, subscribeCredentialOwner } from "../../lib/api";
+import { api, credentialOwner, errorText, subscribeCredentialOwner } from "../../lib/api";
 import { MANAGER_HEADER, useKnownDefault } from "../../lib/manager-choice";
 import { useInboxSourcesShown } from "../../lib/subscriptions";
 import { mainRuntimeDetails, type MainExecution } from "../../lib/main-runtime";
