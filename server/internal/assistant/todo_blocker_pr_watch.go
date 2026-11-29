@@ -86,11 +86,8 @@ func (c *externalPRObservations) record(ref string, fact todoBlockerPRFact, ok b
 		if !preferBlockerPRFact(fact, prev.fact) {
 			return false
 		}
-		next := fact.CheckedAt.Add(externalPRObservationTTL)
-		if fact.merged() {
-			next = finished.Add(externalPRObservationTTL) // retain a recent terminal lookup across successive waits
-		}
-		c.byURL[key] = externalPRCacheEntry{fact: fact, attemptAt: attempted, nextAt: next}
+		// Pace polls on the scheduler clock. Lookup and resolution use the observation clock.
+		c.byURL[key] = externalPRCacheEntry{fact: fact, attemptAt: attempted, nextAt: finished.Add(externalPRObservationTTL)}
 		return true
 	}
 	if !prev.fact.merged() && !attempted.Before(prev.attemptAt) {
