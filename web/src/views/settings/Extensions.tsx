@@ -25,7 +25,7 @@ import {
 import { loadLaunchers } from "../../lib/launcher-list";
 import { hubHasExt } from "../../lib/extension-api";
 import { ExtensionOwnerScope } from "../../lib/extension-owner";
-import { assistantAdminUrl } from "../../lib/scoped-assistant-api";
+import { assistantAdminUrl, currentAssistant, ownedAssistant } from "../../lib/scoped-assistant-api";
 import { Button, cx, Dialog, EASE, IconButton, Loading, Spinner, toast } from "../../ui/atoms";
 import { SEARCHABLE_SELECT_THRESHOLD, SearchableSelect } from "../../ui/SearchableSelect";
 import { TriageRuleField } from "../../ui/TriageRuleField";
@@ -140,7 +140,7 @@ function OwnedExtension({ id: _id, manager, children }: { id: string; manager?: 
 /** A page an extension draws (placement plugin_page), under the extension's name. `onBack`: none where the page's top
  *  bar has the way back (a phone), or while that page has pushed one of its own: its Back returns to the page below. */
 function ExtensionPage({ id, ui, manager, onBack, onWide }: { id: string; ui: string; manager?: string; onBack?: () => void; onWide?: (wide: boolean) => void }) {
-  const { client } = useExtensionBinding(id, manager);
+  const { client } = useExtensionBinding(id, manager === undefined ? currentAssistant : ownedAssistant(manager));
   const [d, setD] = useState<HubExtensionDetail | null>(null);
   const [n, setN] = useState(0);
   const [depth, setDepth] = useState(1);
@@ -405,7 +405,7 @@ type ExtensionDetailProps = {
 };
 
 function ExtensionDetail(props: ExtensionDetailProps) {
-  const binding = useExtensionBinding(props.id, props.manager);
+  const binding = useExtensionBinding(props.id, props.manager === undefined ? currentAssistant : ownedAssistant(props.manager));
   return <ExtensionResourceDetail key={binding.client.key} {...props} binding={binding} />;
 }
 

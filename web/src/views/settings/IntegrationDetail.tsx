@@ -667,7 +667,7 @@ type ExtensionCapabilityProps = {
 };
 
 function ExtensionCapabilityDetail(props: ExtensionCapabilityProps) {
-  const binding = useExtensionBinding(props.target.id, props.manager);
+  const binding = useExtensionBinding(props.target.id, ownedAssistant(props.manager));
   return <ExtensionCapabilityResource key={binding.client.key} {...props} binding={binding} />;
 }
 

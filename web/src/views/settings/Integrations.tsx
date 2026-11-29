@@ -301,7 +301,7 @@ function IntegrationExtensionPage({
   onBack?: () => void;
   onWide?: (wide: boolean) => void;
 }) {
-  const { client } = useExtensionBinding(id, manager);
+  const { client } = useExtensionBinding(id, ownedAssistant(manager));
   const [detail, setDetail] = useState<HubExtensionDetail | null>(null);
   const [reloadCount, setReloadCount] = useState(0);
   useEffect(() => {
