@@ -105,6 +105,19 @@ def install_sessions(sessions, sess):
                              todo={"id": "todo_handoff_" + key, "title": title}))
 
 
+def install_todos(todos, sessions, conversation):
+    """Keep the to-do links when the mock decorates fresh session rows."""
+    for row in sessions:
+        link = row.get("todo", {})
+        if link.get("id") not in {"todo_onboarding", "todo_handoff_notes", "todo_handoff_queue"}:
+            continue
+        at = _ago(hours=3)
+        todos.append({
+            **link, "notes": "", "origin": conversation, "done_at": None, "created_at": at, "updated_at": at, "spaces": [],
+            "agents": [{**{key: row[key] for key in ("machine_id", "session_id", "title", "cwd", "agent")}, "linked_at": at}],
+        })
+
+
 def handoff_route(h, method, path, machines, sessions, conversation, feed, push):
     """The alert fixture saves a queued row and lets a test finish it on demand."""
     if not ON or method != "POST":

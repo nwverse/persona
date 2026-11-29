@@ -3450,6 +3450,8 @@ if os.environ.get("MOCK_STAGE_DONE") == "1":
          "created_at": ago(hours=1), "updated_at": ago(minutes=5), "stage": "develop", "stage_kind": "general",
          "spaces": [], "agents": []},
     ])
+if machine_alerts.ON:
+    machine_alerts.install_todos(TODOS_INIT, SESSIONS, ASSISTANT_CONFIG["main"])
 TODOS = copy.deepcopy(TODOS_INIT)
 
 _DIRECTION_STATE_ORDER = {"needs_you": 0, "review": 1, "stuck": 2, "working": 3, "planned": 4}
