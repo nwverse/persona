@@ -131,8 +131,8 @@ func (s *Service) launcherViewsFrom(ctx context.Context, zshrc []zshrcLaunchers,
 		hasOwnCatalog := false
 		hasAgyAssistant := false
 		for _, l := range m.Launchers {
-			src := compat.Source(l.Source)
-			if l.Source != "" && src != "persona" && src != "builtin" {
+			src := cmp.Or(compat.Source(l.Source), "zshrc")
+			if src != "persona" && src != "builtin" {
 				hasOwnCatalog = true
 			}
 			if l.Agent == "agy" && l.Assistant {

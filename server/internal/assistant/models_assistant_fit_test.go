@@ -70,16 +70,24 @@ func TestModelConfigAssistantFitFiltersIncompatibleLaunchers(t *testing.T) {
 			t.Fatalf("unscanned machine managed compatibility mismatch: %v", p.ProviderIDs)
 		}
 
-		var m2Launchers = []proto.Launcher{{Name: "claude"}, {Name: "agy", Source: "zshrc", Agent: "agy"}}
+		var m2Launchers = []proto.Launcher{{Name: "claude"}}
 		f.answerNode(DeviceLaunchersList, func(string, json.RawMessage) (any, error) {
 			return map[string]any{"launchers": m2Launchers}, nil
 		})
+		s.zshrcLaunchers(ctx, true)
+		if p := purposeOf(t, s, "assistant"); slices.Contains(p.ProviderIDs, "launcher.agy-gw") {
+			t.Fatalf("managed agy offered with empty-source fallback catalog and no agy companion: %v", p.ProviderIDs)
+		}
+
+		m2Launchers = []proto.Launcher{{Name: "claude"}, {Name: "agy", Source: "zshrc", Agent: "agy"}}
+		s.invalidateLauncherListCache("server")
 		s.zshrcLaunchers(ctx, true)
 		if p := purposeOf(t, s, "assistant"); slices.Contains(p.ProviderIDs, "launcher.agy-gw") {
 			t.Fatalf("managed agy offered without agy companion on machine: %v", p.ProviderIDs)
 		}
 
 		m2Launchers = []proto.Launcher{{Name: "claude"}, {Name: "agy", Source: "agy", Agent: "agy", Assistant: true}}
+		s.invalidateLauncherListCache("server")
 		s.zshrcLaunchers(ctx, true)
 		if p := purposeOf(t, s, "assistant"); !slices.Contains(p.ProviderIDs, "launcher.agy-gw") {
 			t.Fatalf("managed agy omitted despite agy companion on machine: %v", p.ProviderIDs)

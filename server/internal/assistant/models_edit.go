@@ -461,7 +461,7 @@ func (s *Service) validateModel(ctx context.Context, p ModelPurpose, b ModelBind
 				machine, _ = s.pickMachine(ctx, provider.Machines, "")
 			} else if _, ok := s.device(ctx, p.MachineID); ok {
 				machine = p.MachineID
-			} else if len(provider.Machines) > 0 {
+			} else if provider != nil && len(provider.Machines) > 0 {
 				if _, ok := s.device(ctx, provider.Machines[0]); ok {
 					machine = provider.Machines[0]
 				}
