@@ -6,13 +6,23 @@ import PersonaWire
 /// known conversations (failed reads are unknown, never empty).
 @MainActor @Observable
 final class MessagingMultiSourceModel {
+    typealias ClientFactory = (ServerConfig, Int?, String) -> APIClient
+
     private struct SourceBucket {
         var conversations: [LarkConversation] = []
         var pinned: [LarkConversation] = []
         var nextCursor: String?
+        var loadedPages = 1
         var failed = false
         var pageFailed = false
         var loadingMore = false
+    }
+
+    private nonisolated struct RefreshPayload: Sendable {
+        let conversations: [LarkConversation]
+        let nextCursor: String?
+        let loadedPages: Int
+        let pinned: [LarkConversation]?
     }
 
     private(set) var conversations: [LarkConversation] = []
@@ -26,14 +36,23 @@ final class MessagingMultiSourceModel {
     @ObservationIgnored private var config: ServerConfig
     @ObservationIgnored private var account: Int?
     @ObservationIgnored private var accountName: String?
+    @ObservationIgnored private let makeClient: ClientFactory
     @ObservationIgnored private var activeSources: [ExtensionMessagingSource] = []
     @ObservationIgnored private var buckets: [String: SourceBucket] = [:]
     @ObservationIgnored private var revision = 0
 
-    init(config: ServerConfig, account: Int? = nil, accountName: String? = nil) {
+    init(
+        config: ServerConfig,
+        account: Int? = nil,
+        accountName: String? = nil,
+        makeClient: @escaping ClientFactory = { cfg, account, sourceID in
+            APIClient(config: cfg).lark(account).messaging(sourceID)
+        }
+    ) {
         self.config = config
         self.account = account
         self.accountName = accountName
+        self.makeClient = makeClient
     }
 
     func hasMore(for sourceID: String) -> Bool {
@@ -41,15 +60,18 @@ final class MessagingMultiSourceModel {
     }
 
     func configure(config: ServerConfig, sources: [ExtensionMessagingSource], account: Int? = nil, accountName: String? = nil) async {
-        let changed = self.config != config
-            || self.account != account
-            || activeSources.map(\.id) != sources.map(\.id)
+        let contextChanged = self.config != config || self.account != account
+        let changed = contextChanged || activeSources.map(\.id) != sources.map(\.id)
         self.config = config
         self.account = account
         self.accountName = accountName
         self.activeSources = sources
-        let allowed = Set(sources.map(\.id))
-        buckets = buckets.filter { allowed.contains($0.key) }
+        if contextChanged {
+            buckets = [:]
+        } else {
+            let allowed = Set(sources.map(\.id))
+            buckets = buckets.filter { allowed.contains($0.key) }
+        }
         rebuild()
         if changed {
             await refresh()
@@ -76,43 +98,70 @@ final class MessagingMultiSourceModel {
         let baseConfig = config
         let reqAccount = snapshotSources.count == 1 ? account : nil
         let reqAccountName = snapshotSources.count == 1 ? accountName : nil
+        let targetPagesBySource = Dictionary(uniqueKeysWithValues: snapshotSources.map {
+            ($0.id, max(1, buckets[$0.id]?.loadedPages ?? 1))
+        })
 
-        let results: [(String, Result<([LarkConversation], String?, [LarkConversation]), Error>)] = await withTaskGroup(
-            of: (String, Result<([LarkConversation], String?, [LarkConversation]), Error>).self
+        let results: [(String, Result<RefreshPayload, Error>)] = await withTaskGroup(
+            of: (String, Result<RefreshPayload, Error>).self
         ) { group in
             for source in snapshotSources {
                 let caps = MessagingCapabilities(source: source)
                 // Only the Lark source uses numeric Lark gateway accounts (`choice`); generic sources use opaque account IDs.
                 let useLarkAccount = source.id == "lark" && caps.hasAccounts
-                let api = APIClient(config: baseConfig).lark(useLarkAccount ? reqAccount : nil).messaging(source.id)
+                let api = makeClient(baseConfig, useLarkAccount ? reqAccount : nil, source.id)
                 let stampAccount = useLarkAccount ? reqAccount : nil
                 let stampAccountName = useLarkAccount ? reqAccountName : nil
+                let targetPages = targetPagesBySource[source.id] ?? 1
                 group.addTask {
+                    let stamp: ([LarkConversation]) -> [LarkConversation] = { items in
+                        items.map { item in
+                            var copy = item
+                            copy.sourceID = source.id
+                            copy.sourceName = source.name
+                            if let stampAccount { copy.account = stampAccount }
+                            if let stampAccountName { copy.accountName = stampAccountName }
+                            return copy
+                        }
+                    }
                     do {
-                        let page = try await api.messagingConversations(source.id, cursor: nil, pinned: false)
-                        let pinnedList: [LarkConversation]
+                        var rows: [LarkConversation] = []
+                        var seenKeys = Set<String>()
+                        var seenCursors = Set<String>()
+                        var cursor: String?
+                        var fetchedPages = 0
+                        repeat {
+                            let page = try await api.messagingConversations(source.id, cursor: cursor, pinned: false)
+                            for item in stamp(page.conversations) where seenKeys.insert(item.key).inserted {
+                                rows.append(item)
+                            }
+                            fetchedPages += 1
+                            cursor = page.nextCursor.flatMap { $0.isEmpty || !seenCursors.insert($0).inserted ? nil : $0 }
+                        } while cursor != nil && fetchedPages < targetPages
+
+                        let pinnedList: [LarkConversation]?
                         if caps.hasPinned {
-                            pinnedList = (try? await api.messagingConversations(source.id, cursor: nil, pinned: true).conversations) ?? []
+                            do {
+                                pinnedList = stamp(try await api.messagingConversations(source.id, cursor: nil, pinned: true).conversations)
+                            } catch {
+                                // Failed reads are unknown: preserve the last known pinned snapshot on transient errors.
+                                pinnedList = nil
+                            }
                         } else {
                             pinnedList = []
                         }
-                        let stamp: ([LarkConversation]) -> [LarkConversation] = { items in
-                            items.map { item in
-                                var copy = item
-                                copy.sourceID = source.id
-                                copy.sourceName = source.name
-                                if let stampAccount { copy.account = stampAccount }
-                                if let stampAccountName { copy.accountName = stampAccountName }
-                                return copy
-                            }
-                        }
-                        return (source.id, .success((stamp(page.conversations), page.nextCursor, stamp(pinnedList))))
+                        return (source.id, .success(RefreshPayload(
+                            conversations: rows,
+                            nextCursor: cursor,
+                            loadedPages: fetchedPages,
+                            pinned: pinnedList
+                        )))
                     } catch {
                         return (source.id, .failure(error))
                     }
                 }
             }
-            var collected: [(String, Result<([LarkConversation], String?, [LarkConversation]), Error>)] = []
+            var collected: [(String, Result<RefreshPayload, Error>)] = []
             for await entry in group {
                 collected.append(entry)
             }
@@ -123,10 +172,13 @@ final class MessagingMultiSourceModel {
         for (sourceID, outcome) in results {
             var bucket = buckets[sourceID] ?? SourceBucket()
             switch outcome {
-            case .success(let (items, cursor, pins)):
-                bucket.conversations = items
-                bucket.nextCursor = cursor
-                bucket.pinned = pins
+            case .success(let payload):
+                bucket.conversations = payload.conversations
+                bucket.nextCursor = payload.nextCursor
+                bucket.loadedPages = max(1, payload.loadedPages)
+                if let pins = payload.pinned {
+                    bucket.pinned = pins
+                }
                 bucket.failed = false
                 bucket.pageFailed = false
             case .failure:
@@ -159,7 +211,7 @@ final class MessagingMultiSourceModel {
                 guard let cursor = buckets[source.id]?.nextCursor else { continue }
                 let caps = MessagingCapabilities(source: source)
                 let useLarkAccount = source.id == "lark" && caps.hasAccounts
-                let api = APIClient(config: baseConfig).lark(useLarkAccount ? reqAccount : nil).messaging(source.id)
+                let api = makeClient(baseConfig, useLarkAccount ? reqAccount : nil, source.id)
                 let stampAccount = useLarkAccount ? reqAccount : nil
                 let stampAccountName = useLarkAccount ? reqAccountName : nil
                 group.addTask {
@@ -173,7 +225,8 @@ final class MessagingMultiSourceModel {
                             if let stampAccountName { copy.accountName = stampAccountName }
                             return copy
                         }
-                        return (source.id, .success((stamped, page.nextCursor)))
+                        let cleanNext = page.nextCursor.flatMap { $0.isEmpty || $0 == cursor ? nil : $0 }
+                        return (source.id, .success((stamped, cleanNext)))
                     } catch {
                         return (source.id, .failure(error))
                     }
@@ -197,6 +250,7 @@ final class MessagingMultiSourceModel {
                     bucket.conversations.append(item)
                 }
                 bucket.nextCursor = next
+                bucket.loadedPages += 1
                 bucket.pageFailed = false
             case .failure:
                 bucket.pageFailed = true

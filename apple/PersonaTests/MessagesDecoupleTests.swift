@@ -12,10 +12,35 @@ private nonisolated final class RecordedRequests: @unchecked Sendable {
         list.append((path, query))
     }
 
+    func reset() {
+        lock.lock(); defer { lock.unlock() }
+        list.removeAll()
+    }
+
     var items: [(path: String, query: [String: String])] {
         lock.lock(); defer { lock.unlock() }
         return list
     }
+}
+
+private nonisolated final class LockedValue<Value: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: Value
+
+    init(_ initial: Value) {
+        storage = initial
+    }
+
+    var value: Value {
+        get { lock.lock(); defer { lock.unlock() }; return storage }
+        set { lock.lock(); defer { lock.unlock() }; storage = newValue }
+    }
+}
+
+private nonisolated enum PinnedReplyMode: Sendable {
+    case populated
+    case failTransient
+    case empty
 }
 
 /// Unit tests for vendor-neutral Messages settings, legacy preference migration, capability resolution,
@@ -275,5 +300,142 @@ struct MessagesDecoupleTests {
 
         let client = LarkChatView.client(base, manager: nil, account: nil, source: "work_chat")
         #expect(client?.messagingSource == "work_chat")
+    }
+
+    @Test("MessagingMultiSourceModel.refresh preserves loaded pages across sync refreshes")
+    @MainActor func multiSourceRefreshPreservesLoadedPages() async throws {
+        let hubURL = URL(string: "https://multisource-pages-\(UUID().uuidString.lowercased()).example.test")!
+        let config = ServerConfig(url: hubURL, token: "test-token")
+        let workSource = try JSON.decoder.decode(
+            ExtensionMessagingSource.self,
+            from: Data("""
+            {"extension":"ext-work","id":"work_chat","name":"Work Chat","capabilities":["send","read"]}
+            """.utf8)
+        )
+        MessagingSources.setSources([workSource], for: hubURL)
+        defer { MessagingSources.setSources([], for: hubURL) }
+
+        let recorder = RecordedRequests()
+        let revision = LockedValue(1)
+
+        let model = MessagingMultiSourceModel(config: config) { cfg, account, sourceID in
+            APIClient(config: cfg, transport: { request in
+                recorder.record(request.path, request.query)
+                if request.path == "/api/v1/messaging/work_chat/me" {
+                    return Data("{\"user_id\":\"user-work\"}".utf8)
+                }
+                let rev = revision.value
+                let cursor = request.query["cursor"] ?? ""
+                if cursor.isEmpty {
+                    return Data("""
+                    {
+                      "conversations": [
+                        {"id":"c1","kind":"direct","name":"Alpha","unread":1,"preview":"Alpha v\(rev)","updated_at":"2026-11-28T10:00:00Z"}
+                      ],
+                      "next_cursor": "p2"
+                    }
+                    """.utf8)
+                }
+                if cursor == "p2" {
+                    return Data("""
+                    {
+                      "conversations": [
+                        {"id":"c2","kind":"direct","name":"Beta","unread":0,"preview":"Beta v\(rev)","updated_at":"2026-11-28T09:00:00Z"}
+                      ],
+                      "next_cursor": "p3"
+                    }
+                    """.utf8)
+                }
+                throw APIError(status: 400, message: "unexpected cursor \(cursor)")
+            }).lark(account).messaging(sourceID)
+        }
+
+        await model.configure(config: config, sources: [workSource])
+        #expect(model.conversations.map(\.id) == ["c1"])
+        #expect(model.hasMore)
+
+        await model.more()
+        #expect(model.conversations.map(\.id) == ["c1", "c2"])
+        #expect(model.hasMore)
+
+        revision.value = 2
+        recorder.reset()
+        await model.refresh()
+
+        #expect(model.conversations.map(\.id) == ["c1", "c2"])
+        #expect(model.conversations.first(where: { $0.id == "c1" })?.preview == "Alpha v2")
+        #expect(model.conversations.first(where: { $0.id == "c2" })?.preview == "Beta v2")
+        #expect(model.hasMore)
+        #expect(model.hasMore(for: "work_chat"))
+        let conversationCursors = recorder.items
+            .filter { $0.path == "/api/v1/messaging/work_chat/conversations" }
+            .map { $0.query["cursor"] ?? "" }
+        #expect(conversationCursors == ["", "p2"])
+    }
+
+    @Test("MessagingMultiSourceModel.refresh preserves pinned snapshot on transient error and clears on empty success")
+    @MainActor func multiSourceRefreshPreservesPinnedOnTransientFailure() async throws {
+        let hubURL = URL(string: "https://multisource-pinned-\(UUID().uuidString.lowercased()).example.test")!
+        let config = ServerConfig(url: hubURL, token: "test-token")
+        let workSource = try JSON.decoder.decode(
+            ExtensionMessagingSource.self,
+            from: Data("""
+            {"extension":"ext-work","id":"work_chat","name":"Work Chat","capabilities":["send","read","pinned"]}
+            """.utf8)
+        )
+        MessagingSources.setSources([workSource], for: hubURL)
+        defer { MessagingSources.setSources([], for: hubURL) }
+
+        let pinnedMode = LockedValue(PinnedReplyMode.populated)
+
+        let model = MessagingMultiSourceModel(config: config) { cfg, account, sourceID in
+            APIClient(config: cfg, transport: { request in
+                if request.path == "/api/v1/messaging/work_chat/me" {
+                    return Data("{\"user_id\":\"user-work\"}".utf8)
+                }
+                if request.path == "/api/v1/messaging/work_chat/pinned" {
+                    switch pinnedMode.value {
+                    case .populated:
+                        return Data("""
+                        {
+                          "conversations": [
+                            {"id":"p1","kind":"group","name":"Pinned Team","pinned":true,"unread":0,"preview":"Pinned note","updated_at":"2026-11-28T11:00:00Z"}
+                          ]
+                        }
+                        """.utf8)
+                    case .failTransient:
+                        throw APIError(status: 503, message: "temporarily unavailable")
+                    case .empty:
+                        return Data("{\"conversations\":[]}".utf8)
+                    }
+                }
+                return Data("""
+                {
+                  "conversations": [
+                    {"id":"c1","kind":"direct","name":"Regular","unread":0,"preview":"Latest","updated_at":"2026-11-28T10:00:00Z"}
+                  ],
+                  "next_cursor": ""
+                }
+                """.utf8)
+            }).lark(account).messaging(sourceID)
+        }
+
+        await model.configure(config: config, sources: [workSource])
+        #expect(model.pinned.map(\.id) == ["p1"])
+        #expect(model.conversations.map(\.id) == ["c1"])
+        #expect(!model.failed)
+        #expect(!model.hasMore)
+
+        pinnedMode.value = .failTransient
+        await model.refresh()
+        #expect(model.pinned.map(\.id) == ["p1"])
+        #expect(model.conversations.map(\.id) == ["c1"])
+        #expect(!model.failed)
+
+        pinnedMode.value = .empty
+        await model.refresh()
+        #expect(model.pinned.isEmpty)
+        #expect(model.conversations.map(\.id) == ["c1"])
+        #expect(!model.failed)
     }
 }
