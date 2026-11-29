@@ -25,7 +25,7 @@ let root: Root;
 let host: HTMLDivElement;
 let stored: Record<string, boolean | undefined>;
 let writes: { manager: string; body: Record<string, unknown> }[];
-let answer: ((manager: string, body: Record<string, unknown>) => Response) | undefined;
+let answer: ((manager: string, body: Record<string, unknown>) => Response | Promise<Response>) | undefined;
 const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status });
 const flush = async () => { for (let i = 0; i < 8; i++) await act(async () => { await Promise.resolve(); }); };
 const dreamingSwitch = () => host.querySelector<HTMLButtonElement>(`[role="switch"][aria-label="${t("settings-assistantsettings.memory_dreaming")}"]`);
