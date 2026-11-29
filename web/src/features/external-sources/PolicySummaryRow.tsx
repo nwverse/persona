@@ -1,9 +1,9 @@
 // Reusable channel default-policy summary row for integrations_v2 Data Flow and service detail views (#18077).
 // Displays the active channel default policy in plain language and refreshes immediately when saved in ChannelDefaultsDialog.
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { t } from "../../i18n";
 import type { IconName } from "../../ui/icons";
-import { Row } from "../../views/settings/SettingsParts";
+import { Group, Row } from "../../views/settings/SettingsParts";
 import {
   isExternalSourcesUnsupported,
   readExternalPolicy,
@@ -60,6 +60,8 @@ export interface PolicySummaryRowProps {
   anchor?: string;
   /** Called after saving in ChannelDefaultsDialog so sibling rows or containers can refresh. */
   onSaved?: (savedRef: ExternalRef, savedPolicy: ExternalPolicy) => void;
+  /** Reports whether this policy endpoint is supported so parent containers can hide empty frames on 404/501. */
+  onSupportedChange?: (key: string, supported: boolean) => void;
 }
 
 export function PolicySummaryRow({
@@ -74,6 +76,7 @@ export function PolicySummaryRow({
   reloadKey = 0,
   anchor,
   onSaved,
+  onSupportedChange,
 }: PolicySummaryRowProps) {
   const [open, setOpen] = useState(false);
   const [localRefresh, setLocalRefresh] = useState(0);
@@ -91,6 +94,13 @@ export function PolicySummaryRow({
     [manager, refJSON, reloadKey, localRefresh],
   );
   const saved = useExternalRead(read);
+  const unsupported = isExternalSourcesUnsupported(saved.error);
+
+  useEffect(() => {
+    if (!onSupportedChange) return;
+    if (unsupported) onSupportedChange(targetKey, false);
+    else if (!saved.loading) onSupportedChange(targetKey, true);
+  }, [onSupportedChange, saved.loading, targetKey, unsupported]);
 
   const rowLabel = label ?? externalRefLabel(externalRef);
   const dialogChannels = useMemo<ChannelChoice[]>(() => {
@@ -103,7 +113,7 @@ export function PolicySummaryRow({
     return [...ordered.values()];
   }, [channels, externalRef, rowLabel, targetKey]);
 
-  if (isExternalSourcesUnsupported(saved.error)) return null;
+  if (unsupported) return null;
 
   const optimisticPolicy = optimistic?.scope === scopeKey ? optimistic.policy : undefined;
   const activePolicy = saved.data ? saved.data.policy : optimisticPolicy;
@@ -151,5 +161,105 @@ export function PolicySummaryRow({
         />
       )}
     </div>
+  );
+}
+
+const EMPTY_UNSUPPORTED = new Set<string>();
+
+export interface PolicySummaryGroupItem {
+  externalRef: ExternalRef;
+  label?: string;
+  icon?: IconName;
+  description?: string;
+  fixedProvider?: string;
+  fixedChannel?: string;
+  anchor?: string;
+}
+
+export interface PolicySummaryGroupProps {
+  manager: string;
+  items: readonly PolicySummaryGroupItem[];
+  channels?: readonly ChannelChoice[];
+  reloadKey?: number;
+  anchor?: string;
+  title?: ReactNode;
+  footer?: ReactNode;
+  /** Optional sibling rows placed before the policy rows (e.g. inbox/archive toggles). */
+  leadingRows?: ReactNode;
+  /** Optional sibling rows placed after the policy rows (e.g. subscriptions or knowledge scope). */
+  extraRows?: ReactNode;
+  /** Set true when leadingRows or extraRows render visible rows even if all policy rows are unsupported (404). */
+  hasOtherRows?: boolean;
+  onSaved?: (savedRef: ExternalRef, savedPolicy: ExternalPolicy) => void;
+}
+
+/**
+ * Self-hiding container for one or more PolicySummaryRow entries.
+ * Unmounts the entire Group card whenever every policy endpoint reports 404/unsupported and no other rows are present,
+ * preventing 0px ghost cards with floating titles or footers.
+ */
+export function PolicySummaryGroup({
+  manager,
+  items,
+  channels,
+  reloadKey = 0,
+  anchor,
+  title,
+  footer,
+  leadingRows,
+  extraRows,
+  hasOtherRows = false,
+  onSaved,
+}: PolicySummaryGroupProps) {
+  const itemsKey = useMemo(() => items.map((item) => refKey(item.externalRef)).join("|"), [items]);
+  const scopeKey = `${manager}:${reloadKey}:${itemsKey}`;
+  const [unsupported, setUnsupported] = useState<{ scope: string; keys: ReadonlySet<string> }>({
+    scope: "",
+    keys: EMPTY_UNSUPPORTED,
+  });
+  const unsupportedKeys = unsupported.scope === scopeKey ? unsupported.keys : EMPTY_UNSUPPORTED;
+
+  const handleSupportedChange = useCallback((key: string, supported: boolean) => {
+    setUnsupported((prev) => {
+      const current = prev.scope === scopeKey ? prev.keys : EMPTY_UNSUPPORTED;
+      const has = current.has(key);
+      if (supported && !has) return prev.scope === scopeKey ? prev : { scope: scopeKey, keys: EMPTY_UNSUPPORTED };
+      if (!supported && has) return prev;
+      const next = new Set(current);
+      if (supported) next.delete(key);
+      else next.add(key);
+      return { scope: scopeKey, keys: next };
+    });
+  }, [scopeKey]);
+
+  const visibleItems = useMemo(
+    () => items.filter((item) => !unsupportedKeys.has(refKey(item.externalRef))),
+    [items, unsupportedKeys],
+  );
+
+  if (visibleItems.length === 0 && !hasOtherRows) return null;
+
+  return (
+    <Group anchor={anchor} title={title} footer={footer}>
+      {leadingRows}
+      {visibleItems.map((item) => (
+        <PolicySummaryRow
+          key={refKey(item.externalRef)}
+          manager={manager}
+          externalRef={item.externalRef}
+          label={item.label}
+          icon={item.icon}
+          description={item.description}
+          fixedProvider={item.fixedProvider}
+          fixedChannel={item.fixedChannel}
+          channels={channels}
+          reloadKey={reloadKey}
+          anchor={item.anchor}
+          onSaved={onSaved}
+          onSupportedChange={handleSupportedChange}
+        />
+      ))}
+      {extraRows}
+    </Group>
   );
 }

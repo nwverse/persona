@@ -53,13 +53,17 @@ func (s *Service) countedClient(purpose, operation, provider string, c ai.Config
 		if st == nil {
 			return
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if werr := st.AddModelCall(ctx, time.Now(), db.ModelCall{Purpose: purpose, Route: route, Provider: provider, Model: model,
+		at := time.Now()
+		call := db.ModelCall{Purpose: purpose, Route: route, Provider: provider, Model: model,
 			Failed: err != nil, InputTokens: int64(u.InputTokens), OutputTokens: int64(u.OutputTokens),
-			CacheReadInputTokens: int64(u.CacheReadInputTokens), CacheCreationInputTokens: int64(u.CacheCreationInputTokens)}); werr != nil {
-			s.logf("model_usage: count: %v", werr)
-		}
+			CacheReadInputTokens: int64(u.CacheReadInputTokens), CacheCreationInputTokens: int64(u.CacheCreationInputTokens)}
+		s.startEventWrite(func() {
+			ctx, cancel := context.WithTimeout(s.runCtx(), db.BackgroundWriteTimeout)
+			defer cancel()
+			if err := st.AddModelCall(ctx, at, call); err != nil {
+				s.logf("model_usage: count: %v", err)
+			}
+		})
 	})
 }
 

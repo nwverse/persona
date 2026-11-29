@@ -256,7 +256,8 @@ export function Settings({ onToggleSidebar }: { onToggleSidebar: () => void }) {
   const { sub } = at;
   // Settings › Models is pages (settings/models-pages.ts): the one this address asks for, each with its own spot.
   const modelsPage = tab === "models" ? requestedModelsPage(canonical.search, canonical.hash, sub) : null;
-  useScrollMemory(scroller, listed ? "settings" : `settings/${tab}/${namedManager ? `${namedManager}/` : ""}${itemIsPage(tab) ? (at.sub ?? "") : (modelsPage ?? "")}`);
+  const flowScrollKey = integration?.view.kind === "data-flow" && integration.view.tab ? `:${integration.view.tab}` : "";
+  useScrollMemory(scroller, listed ? "settings" : `settings/${tab}/${namedManager ? `${namedManager}/` : ""}${itemIsPage(tab) ? `${at.sub ?? ""}${flowScrollKey}` : (modelsPage ?? "")}`);
   const view = integration?.view;
   const legacyChannel = view?.kind === "channel" || view?.kind === "builtin"
     ? view.id === "feishu-bot" ? "feishu" : view.id
@@ -288,11 +289,13 @@ export function Settings({ onToggleSidebar }: { onToggleSidebar: () => void }) {
     history.replaceState(categoryState(history.state), "", BASE + settingsHref(tab, null, phone));
     setAddress(readSettingsLocation());
   }, [tab, sub, phone, picked, namedManager]);
+  const rawHashAnchor = canonical.hash.startsWith("#") ? canonical.hash.slice(1) : "";
   useEffect(() => {
-    if (!at.section || listed) return;
-    const section = document.getElementById(`settings-${at.section}`);
+    const targetAnchor = at.section ?? (tab === "integrations" && rawHashAnchor ? rawHashAnchor : null);
+    if (!targetAnchor || listed) return;
+    const section = at.section ? document.getElementById(`settings-${at.section}`) : null;
     if (!section) {
-      setScrollAnchor(at.section);
+      setScrollAnchor(targetAnchor);
       return;
     }
     section.scrollIntoView?.({ block: "start" });
@@ -302,7 +305,7 @@ export function Settings({ onToggleSidebar }: { onToggleSidebar: () => void }) {
     if (scroller.current) observer.observe(scroller.current);
     const timer = setTimeout(() => observer.disconnect(), 500);
     return () => { clearTimeout(timer); observer.disconnect(); };
-  }, [tab, at.section, listed]);
+  }, [tab, at.section, rawHashAnchor, listed]);
   // "Extensions" only on a hub with the extension base (docs/extensions/extensions.md "The hub's API"); a link to it still opens it.
   const hasExtensions = useStore((s) => hubHasExt(s.features, "manager"));
   const hasChannels = useStore((s) => s.features.includes("channels"));
@@ -518,7 +521,7 @@ export function Settings({ onToggleSidebar }: { onToggleSidebar: () => void }) {
     tab === "connectors" ||
     tab === "extensions" ||
     (tab === "sources" && sourcesGraph);
-  const useTocLayout = !listed && !integrationsSplit && !widePage;
+  const useTocLayout = !listed && !integrationsSplit && !widePage && tab !== "sources";
   const pageAnimation = { animation: `fade-up 320ms ${EASE} both` };
   const tabBody = (
     <>
@@ -682,7 +685,9 @@ export function Settings({ onToggleSidebar }: { onToggleSidebar: () => void }) {
                       "mx-auto px-5 py-6 sm:px-8",
                       onExtensionPage && extensionPageWide
                         ? "max-w-[1680px]"
-                        : "max-w-[1120px]",
+                        : widePage
+                          ? "max-w-[1120px]"
+                          : "max-w-[760px]",
                     )
               }
               style={pageAnimation}

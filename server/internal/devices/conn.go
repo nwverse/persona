@@ -417,9 +417,11 @@ func (m *Machine) serve(ctx context.Context, c *nodeConn) error {
 	}
 	p, via, rev := c.path, c.via, c.routeRev
 	m.d.pathConnected(p)
+	launchersReady := make(chan struct{})
 	listed := make(chan struct{})
 	m.mu.Lock()
 	m.peer, m.info, m.online, m.err, m.lastSeen = c.peer, c.info, true, "", time.Now().UTC()
+	m.launchersReady = launchersReady
 	m.sessionsListed = false
 	m.sessionsReady = listed
 	m.reloadUntil = time.Time{}
@@ -500,6 +502,7 @@ func (m *Machine) serve(ctx context.Context, c *nodeConn) error {
 		} else {
 			m.configureNode(ctx, c.peer, m.d.withOwn(ctx, m.cfg.ID, reply), true)
 		}
+		close(launchersReady)
 		var list struct {
 			Sessions []proto.Session `json:"sessions"`
 		}
@@ -509,6 +512,7 @@ func (m *Machine) serve(ctx context.Context, c *nodeConn) error {
 			updates = true
 		}
 	} else {
+		close(launchersReady)
 		rewatch = nil
 		updates = true // node.update.* stays available so this node can become compatible again
 	}
