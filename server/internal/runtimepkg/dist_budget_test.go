@@ -130,9 +130,11 @@ import (
 // the manager continues it once, adds 472 B (331,014 B -> 331,486 B, #18239).
 // Recovering the DONE / PLANNER_RESPONSE step-desync variants without naming tools as not run, and never cold-starting an
 // agy acp worker for quota while a conversation runs natively or a turn is busy, add 129 B (331,407 B -> 331,536 B on main).
+// Bounded Antigravity cold-start waits, cancellable single-flight startup and capped 25-minute Assistant idle
+// retention add 1,053 B of required runtime code (331,536 B -> 332,589 B).
 // Raise the budget only for code a runtime needs, never to embed the packages raw again.
 func TestDistBudget(t *testing.T) {
-	const budget = 331_536
+	const budget = 332_589
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
