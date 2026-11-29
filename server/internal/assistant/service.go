@@ -234,6 +234,9 @@ type Service struct {
 	logicalInputClock func() time.Time
 	// retryNow is the clock a due retry checks the task's time against (retryStillDue; nil: time.Now, tests set it).
 	retryNow func() time.Time
+	// failureNoticeNow is the clock failure-notice settlement and backoff read (schedule_failure_notices.go; nil:
+	// time.Now, tests set it).
+	failureNoticeNow func() time.Time
 	// machineNow is the clock collectMachineSnapshots checks sample freshness and silent-node age against (nil: time.Now, tests set it).
 	machineNow func() time.Time
 

@@ -205,6 +205,27 @@ class AgentMarkTest {
         rule.onAllNodesWithContentDescription("Claude Code · Orca", useUnmergedTree = true).assertCountEquals(0)
     }
 
+    @Test fun agentIconBackdropAndBadgePreferencesPersistCleanlyInAppStyleStore() {
+        val context = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+        val store = AppStyleStore(context)
+        assertEquals(AgentIconBackdrop.None, store.agentIconBackdrop.value)
+        assertEquals(true, store.agentEngineBadge.value)
+
+        store.setAgentIconBackdrop(AgentIconBackdrop.Circle)
+        store.setAgentEngineBadge(false)
+        assertEquals(AgentIconBackdrop.Circle, store.agentIconBackdrop.value)
+        assertEquals(false, store.agentEngineBadge.value)
+
+        val reloaded = AppStyleStore(context)
+        assertEquals(AgentIconBackdrop.Circle, reloaded.agentIconBackdrop.value)
+        assertEquals(false, reloaded.agentEngineBadge.value)
+
+        reloaded.setAgentIconBackdrop(AgentIconBackdrop.None)
+        reloaded.setAgentEngineBadge(true)
+        assertEquals(AgentIconBackdrop.None, AppStyleStore(context).agentIconBackdrop.value)
+        assertEquals(true, AppStyleStore(context).agentEngineBadge.value)
+    }
+
     @Test fun engineBadgeScalesProportionallyWithMinAndMaxBounds() {
         assertEquals(8.dp, engineBadgeSize(16.dp))
         assertEquals(26.dp * 0.48f, engineBadgeSize(26.dp))
