@@ -29,6 +29,7 @@ import { justFinished } from "./agent-groups";
 import { activityOf, sessionCan, sessionMenuActions } from "./format";
 import { timeMs, timeNs } from "./times";
 import { agentKey, NO_PINS, pinsOf, type AgentPins } from "./pins";
+import { subscribeRoute } from "./router";
 import { holdNotedSeen, recordMarkedSeen, releaseOpenSeen, releaseSeen, resetSeenVisit } from "./seen-rows";
 import type { AssistantInfo, Interaction, Item, Machine, MeshHub, Session } from "./types";
 import type { Resolution } from "./answered";
@@ -2227,6 +2228,16 @@ function cacheAssistant(manager: string, assistant: AssistantInfo) {
 // The manager whose page is drawn (null: the default's, before the roster said which that is).
 let drawnPage = { page: pageOf(), manager: null as string | null };
 
+// Opening a panel or changing a view in the same page keeps the reading order. A different page starts a new visit.
+const seenPage = () => typeof location === "undefined" ? "" : location.pathname;
+let lastSeenPage = seenPage();
+subscribeRoute(() => {
+  const page = seenPage();
+  if (page === lastSeenPage) return;
+  lastSeenPage = page;
+  resetSeenVisit(true);
+});
+
 // Another manager picked on the assistant page, or the default moved while its page is shown: that manager's page, from
 // what this page kept of it until the hub answers. The placeholder default becoming the roster's is the same page.
 onManagerChoice(() => {
@@ -2235,6 +2246,7 @@ onManagerChoice(() => {
   const same = page === drawnPage.page && (drawnPage.manager === null || manager === null || manager === drawnPage.manager);
   drawnPage = { page, manager };
   if (same) return;
+  resetSeenVisit();
   assistantAsked.forget();
   restoredAssistant = null;
   let assistant = assistantByManager.get(cacheKey());

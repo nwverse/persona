@@ -1231,6 +1231,9 @@ type todoHandoffPostRequest struct {
 	Preview               bool   `json:"preview,omitempty"`
 	Regenerate            bool   `json:"regenerate,omitempty"`
 	DeferOnMissingSources bool   `json:"defer_on_missing_sources,omitempty"`
+
+	// Set only by the batch worker. An HTTP request for a single to-do cannot choose a different predecessor.
+	expectedSource SessionRef
 }
 
 func (s *Service) todoHandoffRoutes() {
@@ -1383,6 +1386,14 @@ func (s *Service) prepareOwnerTodoHandoff(ctx context.Context, todo Todo, req to
 		return ownerTodoHandoffPlan{}, http.StatusBadRequest, "invalid_workspace", i18n.Err("rpc-errors.agent_assistant_workspace")
 	}
 
+	if req.expectedSource.SessionID != "" {
+		ws, err := s.taskWorkspaceResolve(ctx, m.ID, targetCwd)
+		if err != nil || !ws.Available || !proto.NodeAbs(ws.Cwd) || assistantWorkspace(m, ws.Cwd) {
+			return ownerTodoHandoffPlan{}, http.StatusConflict, "workspace_unavailable", i18n.Err("assistant-machine_handoff.workspace")
+		}
+		targetCwd = ws.Cwd
+	}
+
 	// Verify target launcher existence, readonly compatibility, requested modes/effort, and health before
 	// stopping or unlinking the predecessor.
 	fitParams := map[string]any{
@@ -1445,7 +1456,7 @@ func (s *Service) executeOwnerTodoHandoff(ctx context.Context, todoID string, re
 	req.Effort = strings.TrimSpace(req.Effort)
 	req.Prompt = strings.TrimSpace(req.Prompt)
 	req.Permission = strings.TrimSpace(req.Permission)
-	if req.Launcher == "" {
+	if req.Launcher == "" && req.expectedSource.SessionID == "" {
 		return nil, http.StatusBadRequest, "invalid_request", errors.New("launcher is required")
 	}
 	if req.Model != "" && !proto.ValidModelID(req.Model) {
@@ -1504,6 +1515,21 @@ func (s *Service) executeOwnerTodoHandoff(ctx context.Context, todoID string, re
 	todo, ok = s.todoNow(todoID)
 	if !ok {
 		return nil, http.StatusNotFound, "todo_not_found", i18n.Err("assistant-todos.not_found")
+	}
+	if source := req.expectedSource; source.SessionID != "" {
+		pred, ok := s.todoPredecessor(ctx, todo)
+		if !ok || pred.agent.SessionID != source.SessionID || pred.agent.MachineID != source.MachineID ||
+			!machineHandoffOwnsAgent(todo, source.MachineID, source.SessionID) {
+			return nil, http.StatusConflict, "source_changed", i18n.Err("assistant-machine_handoff.agent_changed")
+		}
+		history, err := s.listTodoContextHandoffs(ctx, todoID)
+		if err != nil {
+			return nil, http.StatusServiceUnavailable, "handoff_unavailable", err
+		}
+		if len(history) > 0 && (history[0].DeliveryStatus == handoffDeliveryPending || history[0].DeliveryStatus == handoffDeliveryUnknown) {
+			return nil, http.StatusConflict, "prior_unconfirmed", i18n.Err("assistant-machine_handoff.prior_unconfirmed")
+		}
+		req.Launcher = pred.launcher()
 	}
 	prep, status, code, err := s.prepareOwnerTodoHandoff(ctx, todo, req)
 	if err != nil {
