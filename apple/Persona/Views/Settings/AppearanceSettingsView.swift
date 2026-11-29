@@ -77,12 +77,18 @@ struct AppearanceSection: View {
                     }
                     .accessibilityIdentifier("settings-agent-icon-backdrop")
                 } else {
-                    LabeledContent(String(localized: "Agent Icon Backdrop")) {
+                    LabeledContent {
                         Picker(String(localized: "Agent Icon Backdrop"), selection: agentBackdropBinding) {
                             ForEach(AgentIconPrefs.Backdrop.allCases) { Text($0.title).tag($0) }
                         }
                         .pickerStyle(.segmented)
                         .fixedSize()
+                    } label: {
+                        Label {
+                            Text(String(localized: "Agent Icon Backdrop"))
+                        } icon: {
+                            ThemedIcon(Theme.Icon.agents)
+                        }
                     }
                     .accessibilityIdentifier("settings-agent-icon-backdrop")
                 }
