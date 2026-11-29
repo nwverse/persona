@@ -348,3 +348,59 @@ func TestStartSessionWithPoolDualMachineRoutingAndConflict(t *testing.T) {
 		}
 	})
 }
+
+// A pool is its manager's: a start that names a manager has that manager resolve it, not the default one, which may
+// keep another pool of the same name on other computers.
+func TestStartSessionResolvesThePoolOnTheRequestsManager(t *testing.T) {
+	h := newTestHub(t)
+	h.store = newMemStore()
+	h.bus.idents = &memIdents{}
+	mux := http.NewServeMux()
+	h.busRoutes(mux)
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	var mu sync.Mutex
+	asked := map[string]int{}
+	answer := func(id string) func(string, json.RawMessage) (any, error) {
+		return func(method string, _ json.RawMessage) (any, error) {
+			if method != assistantwire.MethodExecutionPoolResolve {
+				return map[string]any{}, nil
+			}
+			mu.Lock()
+			asked[id]++
+			mu.Unlock()
+			return proto.ExecutionPoolResolveResult{PoolID: "coding", Kind: proto.ExecutionPoolNode,
+				Verdict: proto.CombinationVerdict{Level: proto.CombinationBlocked}}, nil
+		}
+	}
+	const other = "m-0b0b0b"
+	connectGuardManager(t, h, srv.URL, assistantwire.AssistantID, answer(assistantwire.AssistantID))
+	connectGuardManager(t, h, srv.URL, other, answer(other))
+
+	start := func(manager string) int {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/sessions", strings.NewReader(`{"pool":"coding","prompt":"go"}`))
+		if manager != "" {
+			req.Header.Set(assistantwire.ManagerHeader, manager)
+		}
+		req = req.WithContext(context.WithValue(req.Context(), principalKey{}, principal{Role: roleFull}))
+		w := httptest.NewRecorder()
+		h.startSession(w, req)
+		return w.Code
+	}
+	count := func(id string) int {
+		mu.Lock()
+		defer mu.Unlock()
+		return asked[id]
+	}
+	// Both managers answer "nothing is ready", so each start ends at 400 once its manager was asked.
+	if code := start(""); code != http.StatusBadRequest || count(assistantwire.AssistantID) != 1 || count(other) != 0 {
+		t.Fatalf("a start naming no manager: %d, asked %v", code, asked)
+	}
+	if code := start(other); code != http.StatusBadRequest || count(other) != 1 || count(assistantwire.AssistantID) != 1 {
+		t.Fatalf("a start naming %s: %d, asked %v", other, code, asked)
+	}
+	if code := start("m-0c0c0c"); code != http.StatusNotFound || count(other) != 1 || count(assistantwire.AssistantID) != 1 {
+		t.Fatalf("a start naming a manager the hub does not know: %d, asked %v", code, asked)
+	}
+}

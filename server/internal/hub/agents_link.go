@@ -112,22 +112,24 @@ func (h *Hub) resolveExecutionPool(ctx context.Context, owner string, req proto.
 	return res, err
 }
 
-// attachSessionLinks persists initial peer links requested on POST /api/v1/sessions {links}.
-func (h *Hub) attachSessionLinks(ctx context.Context, owner, machineID, sessionID string, links []proto.EntityLinkInput) {
+// attachSessionLinks has the manager keep the links a start asked for (POST /api/v1/sessions parent and links): all of
+// them or none. The session runs either way, so the start's answer carries the error for the caller to attach them again.
+func (h *Hub) attachSessionLinks(ctx context.Context, owner, machineID, sessionID string, links []proto.EntityLinkInput) error {
 	if len(links) == 0 || machineID == "" || sessionID == "" {
-		return
+		return nil
 	}
-	if !h.waitManagerOf(ctx, owner) {
-		h.logf("session links %s/%s: manager %s offline", machineID, sessionID, owner)
-		return
+	err := errBusOffline
+	if h.waitManagerOf(ctx, owner) {
+		var out map[string]any
+		err = h.asstOf(owner).call(ctx, assistantwire.MethodEntitySessionLinks, assistantwire.EntitySessionLinksParams{
+			Session: proto.SessionEntityRef(machineID, sessionID),
+			Links:   links,
+		}, &out)
 	}
-	var out map[string]any
-	if err := h.asstOf(owner).call(ctx, assistantwire.MethodEntitySessionLinks, assistantwire.EntitySessionLinksParams{
-		Session: proto.SessionEntityRef(machineID, sessionID),
-		Links:   links,
-	}, &out); err != nil {
+	if err != nil {
 		h.logf("session links %s/%s: %v", machineID, sessionID, err)
 	}
+	return err
 }
 
 // agentStartParams has the manager fill in params, an Agent the app starts on m (POST /api/v1/sessions): what it runs

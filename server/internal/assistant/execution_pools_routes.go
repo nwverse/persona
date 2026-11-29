@@ -14,7 +14,7 @@ import (
 //
 //	GET    /api/v1/execution/pools              all effective pools (materialized + lazily synthesized legacy) and rollback points
 //	GET    /api/v1/execution/pools/{id}         one pool by id or alias
-//	PUT    /api/v1/execution/pools/slots        update the 3 default pool slots (chat, background, agent) and dual-sync legacy purposes
+//	PUT    /api/v1/execution/pools/slots        set the default pool slots it names (chat, background, agent) and put each changed slot's purposes on its pool
 //	PUT    /api/v1/execution/pools/{id}         create, update, or materialize a pool (optional "revision"); {ok, pool, revision}
 //	DELETE /api/v1/execution/pools/{id}         remove a materialized pool (?revision=); {ok, revision}
 //	POST   /api/v1/execution/pools/rollback     restore a rollback point ({revision?}); {ok, revision}
@@ -73,7 +73,7 @@ func (s *Service) executionPoolRoutes() {
 	})
 
 	s.handle("PUT /api/v1/execution/pools/slots", full(func(w http.ResponseWriter, r *http.Request) {
-		var in proto.ExecutionPoolDefaultSlots
+		var in poolSlotsUpdate
 		if err := decodeBody(w, r, &in, 1<<12); err != nil {
 			writeBodyErr(w, err, err)
 			return
@@ -145,7 +145,11 @@ func (s *Service) executionPoolRoutes() {
 	})
 
 	s.handle("GET /api/v1/execution/topology", func(w http.ResponseWriter, r *http.Request) {
+		// The document and its revision are two settings: read between a save's, never one from before it with the
+		// other from after, or the next save would pass its revision check over a change this reader never saw.
+		s.models.mu.Lock()
 		v, err := s.executionTopologyView(r.Context())
+		s.models.mu.Unlock()
 		if err != nil {
 			apierr.Write(w, http.StatusInternalServerError, err)
 			return

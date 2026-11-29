@@ -1069,6 +1069,14 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 		writeErr(w, http.StatusForbidden, errors.New("read-only role cannot modify todos"))
 		return
 	}
+	// A start that attaches links changes the entity graph, which takes the role its own routes take (the manager's
+	// todoWriter): a full device or an extension, never a scoped token that may only start agents.
+	if p.Parent != "" || len(p.Links) > 0 {
+		if role := principalOf(r.Context()).Role; role != roleFull && role != roleExtension {
+			writeErr(w, http.StatusForbidden, errors.New("this role cannot attach entity links"))
+			return
+		}
+	}
 	// Resolve an optional Execution Pool before machine lookup so callers can omit machine_id and let Core route.
 	if poolName := strings.TrimSpace(p.Pool); poolName != "" && p.ResumeSessionID == "" {
 		explicitMachine := strings.TrimSpace(p.MachineID)
@@ -1085,7 +1093,13 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 			}
 			allowed = []string{explicitMachine}
 		}
-		resolved, rerr := h.resolveExecutionPool(r.Context(), h.defaultOwner(r.Context()), proto.ExecutionPoolResolveRequest{
+		// The pool is the request's manager's, the one whose pools the caller listed: the same name on another manager
+		// is another pool, on other computers.
+		poolOwner, ok := h.owner(w, r, h.byRequest)
+		if !ok {
+			return
+		}
+		resolved, rerr := h.resolveExecutionPool(r.Context(), poolOwner, proto.ExecutionPoolResolveRequest{
 			Pool:            poolName,
 			StickyMachine:   cmp.Or(strings.TrimSpace(p.StickyMachine), explicitMachine),
 			AllowedMachines: allowed,
@@ -1223,6 +1237,9 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 		// Instead: what an engine that runs only its own launchers ran in place of what was asked (#8140, the node's
 		// answer passed on); launcher_note says it.
 		Instead *proto.StartInstead `json:"instead,omitempty"`
+		// LinksError: the session started, but none of the parent and links the start asked for was kept, and why.
+		// The caller attaches them again through /api/v1/entities/links.
+		LinksError string `json:"links_error,omitempty"`
 	}
 	raw, _ := json.Marshal(p)
 	params := map[string]any{}
@@ -1398,7 +1415,9 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 			})
 		}
 		allLinks = append(allLinks, p.Links...)
-		h.attachSessionLinks(parent, h.machineOwner(m.cfg.ID), m.cfg.ID, res.Session.SessionID, allLinks)
+		if err := h.attachSessionLinks(parent, h.machineOwner(m.cfg.ID), m.cfg.ID, res.Session.SessionID, allLinks); err != nil {
+			res.LinksError = err.Error()
+		}
 	}
 	namingSession := res.Session
 	if shown, ok := h.awaitListed(ctx, m, res.Session.SessionID); ok {

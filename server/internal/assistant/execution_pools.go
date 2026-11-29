@@ -45,6 +45,15 @@ const (
 
 var execPoolIDPattern = lazyre.New(`^[a-z0-9][a-z0-9_-]{0,31}$`)
 
+// reservedPoolIDs are the path words under /api/v1/execution/pools/: a pool called one could not be saved at its own
+// address (PUT .../slots is the default slots').
+var reservedPoolIDs = []string{"slots", "rollback", "resolve"}
+
+// validPoolID: id can be a pool's id.
+func validPoolID(id string) bool {
+	return execPoolIDPattern.MatchString(id) && !slices.Contains(reservedPoolIDs, id)
+}
+
 var (
 	errPoolRevision   = errors.New("execution pool catalog revision mismatch")
 	errPoolNotFound   = errors.New("no such execution pool")
@@ -210,25 +219,30 @@ func (s *Service) storePoolRecords(ctx context.Context, r execPoolRecords) error
 	if ledger == nil {
 		ledger = []ledgerExecutionPool{}
 	}
-	values := map[string]any{
+	if err := putSettingsTogether(ctx, st, map[string]any{
 		execPoolsKey:      catalog,
 		execPoolStateKey:  r.state,
 		execPoolLedgerKey: ledger,
+	}); err != nil {
+		return err
 	}
+	s.execPools.set(catalog)
+	return nil
+}
+
+// putSettingsTogether writes values in one transaction where the store has one (the database does), so a change that
+// spans settings is never half kept; a store without one writes them in key order and stops at the first failure.
+func putSettingsTogether(ctx context.Context, st Store, values map[string]any) error {
 	if batch, ok := st.(interface {
 		PutSettings(context.Context, map[string]any) error
 	}); ok {
-		if err := batch.PutSettings(ctx, values); err != nil {
+		return batch.PutSettings(ctx, values)
+	}
+	for _, k := range slices.Sorted(maps.Keys(values)) {
+		if err := st.PutSetting(ctx, k, values[k]); err != nil {
 			return err
 		}
-	} else {
-		for k, v := range values {
-			if err := st.PutSetting(ctx, k, v); err != nil {
-				return err
-			}
-		}
 	}
-	s.execPools.set(catalog)
 	return nil
 }
 
@@ -329,7 +343,7 @@ func checkExecutionPool(in proto.ExecutionPoolConfig, existing []storedExecution
 	bad := func(field string) error {
 		return i18n.Err("assistant-execution.err_pool_field", i18n.Args{"pool": cmp.Or(idStr, "(empty)"), "field": field})
 	}
-	if !execPoolIDPattern.MatchString(idStr) {
+	if !validPoolID(idStr) {
 		return p, i18n.Err("assistant-execution.err_pool_id", i18n.Args{"id": idStr})
 	}
 	if len([]rune(p.Name)) > poolNameLimit {
@@ -374,8 +388,17 @@ func checkExecutionPool(in proto.ExecutionPoolConfig, existing []storedExecution
 		if c.Spec.Model != "" && !proto.ValidModelID(c.Spec.Model) {
 			return p, bad("model")
 		}
-		if c.Speed != "" && !slices.Contains([]string{"standard", "fast", "ultrafast"}, c.Speed) {
+		if c.Speed != "" && !slices.Contains(proto.Speeds, c.Speed) {
 			return p, bad("speed")
+		}
+		// As every other start path holds it: a mode no start takes is refused here, not by a node's CLI later.
+		if c.PermissionMode != "" && !slices.Contains(proto.PermissionModes, c.PermissionMode) {
+			return p, bad("permission_mode")
+		}
+		// A candidate starts under the launcher it names (resolvePoolCandidateVerdict), so one that also names a
+		// runtime its launcher does not run says two things: the pool would start one while it shows the other.
+		if a, ok := decl.alias(c.Launcher); ok && c.Spec.Runtime != "" && c.Spec.Runtime != a.spec.Runtime {
+			return p, bad("launcher")
 		}
 		if p.Kind == proto.ExecutionPoolNode {
 			// Native local-login channel ("native:<runtime>"): valid even before any computer reports the login online.
@@ -509,7 +532,7 @@ func (s *Service) effectiveExecutionPools(ctx context.Context) []effectivePool {
 			if takenID[tierName] || takenAlias[tierName] || takenLegacyRef[legacyRef] {
 				continue
 			}
-			if !execPoolIDPattern.MatchString(tierName) {
+			if !validPoolID(tierName) {
 				continue
 			}
 			tier := p.Tiers[tierName]
@@ -561,21 +584,24 @@ func (s *Service) effectiveExecutionPools(ctx context.Context) []effectivePool {
 	}
 
 	// 2. Lazy auto-migration from direct-API model_config.* purposes → api pools.
-	// Skip synthesizing duplicates for legacy purposes that simply mirror the configured background API slot.
+	// Skip synthesizing duplicates for legacy purposes that simply mirror the configured background API slot: the
+	// records saveExecutionPoolSlots wrote for it, on one of the providers that pool can be written as.
 	var bgSlotSpec *proto.ExecutionSpec
+	var bgSlotProviders []string
 	if st := s.store(); st != nil {
 		var slots proto.ExecutionPoolDefaultSlots
 		if _, err := memoSetting(ctx, st, execPoolSlotsKey, &slots); err == nil && slots.Background != "" {
 			for _, ep := range out {
 				if ep.materialized && ep.config.ID == slots.Background && ep.config.Kind == proto.ExecutionPoolAPI {
-					spec := ep.config.Spec.Trimmed()
-					bgSlotSpec = &spec
+					c0 := poolCandidates(ep.config)[0]
+					spec := c0.Spec.Trimmed()
+					bgSlotSpec, bgSlotProviders = &spec, s.poolProviderIDs(ctx, proto.ExecutionPoolAPI, c0)
 					break
 				}
 			}
 		}
 	}
-	for _, purposeID := range []string{"kb", "inbox.triage", "agent.delegate", "translate"} {
+	for _, purposeID := range legacyAPIPurposes {
 		legacyRef := "purpose:" + purposeID
 		if takenLegacyRef[legacyRef] {
 			continue
@@ -595,7 +621,7 @@ func (s *Service) effectiveExecutionPools(ctx context.Context) []effectivePool {
 			Model:   strings.TrimSpace(rec.Binding.Model),
 			Effort:  strings.TrimSpace(rec.Binding.Effort),
 		}
-		if bgSlotSpec != nil && spec.Channel == bgSlotSpec.Channel && spec.Model == bgSlotSpec.Model && spec.Effort == bgSlotSpec.Effort {
+		if bgSlotSpec != nil && slices.Contains(bgSlotProviders, provider) && spec.Model == bgSlotSpec.Model && spec.Effort == bgSlotSpec.Effort {
 			continue
 		}
 		cfg := normalizePoolConfig(proto.ExecutionPoolConfig{
@@ -645,7 +671,11 @@ func (s *Service) lookupEffectivePool(ctx context.Context, idOrAlias string) (ef
 	if needle == "" {
 		return effectivePool{}, false
 	}
-	pools := s.effectiveExecutionPools(ctx)
+	return findEffectivePool(s.effectiveExecutionPools(ctx), needle)
+}
+
+// findEffectivePool is lookupEffectivePool over pools: the one whose id is needle, else the one that keeps it as an alias.
+func findEffectivePool(pools []effectivePool, needle string) (effectivePool, bool) {
 	for _, p := range pools {
 		if p.config.ID.String() == needle {
 			return p, true
@@ -711,7 +741,7 @@ func (s *Service) detectLegacyPoolRef(ctx context.Context, id string) string {
 			return "tier:" + id
 		}
 	}
-	for _, purposeID := range []string{"kb", "inbox.triage", "agent.delegate", "translate"} {
+	for _, purposeID := range legacyAPIPurposes {
 		if legacyAPIPoolID(purposeID) == id {
 			return "purpose:" + purposeID
 		}
@@ -851,112 +881,173 @@ func (s *Service) effectivePoolSlots(ctx context.Context, effective []effectiveP
 	}
 }
 
-// saveExecutionPoolSlots validates and saves the 3 default pool slots, dual-writing compatible legacy
-// model_config.* records so background jobs and legacy callers follow the chosen pools seamlessly.
-func (s *Service) saveExecutionPoolSlots(ctx context.Context, in proto.ExecutionPoolDefaultSlots) (proto.ExecutionPoolDefaultSlots, error) {
+// poolSlotsUpdate is PUT /api/v1/execution/pools/slots: the slots it names, each a pool's id or alias, "" to clear
+// one. A slot it leaves out keeps what it has.
+type poolSlotsUpdate struct {
+	Chat       *proto.ExecutionPoolID `json:"chat,omitempty"`
+	Background *proto.ExecutionPoolID `json:"background,omitempty"`
+	Agent      *proto.ExecutionPoolID `json:"agent,omitempty"`
+}
+
+// The model_config.* purposes each default slot stands in front of. They, not the slots, decide what runs, so a slot
+// that changes writes its pool into them.
+var (
+	chatSlotPurposes  = []string{"assistant"}
+	agentSlotPurposes = []string{"agent.new"}
+	// legacyAPIPurposes are the direct-API purposes: each is synthesized as an api pool, and the background slot's.
+	legacyAPIPurposes = []string{"kb", "inbox.triage", "agent.delegate", "translate"}
+)
+
+// saveExecutionPoolSlots sets the default slots in names and, for each one it changes, puts the slot's purposes on
+// the new pool. A slot it names with the pool every client already shows there (GET infers one for a slot nobody set)
+// is kept without touching its purposes, so a client that sends back what it was shown overwrites nothing the owner
+// configured. Every record is validated as PATCH /api/v1/model-config/purposes/{id} validates it before anything is
+// written, and the slots and the records are written together or not at all.
+func (s *Service) saveExecutionPoolSlots(ctx context.Context, in poolSlotsUpdate) (proto.ExecutionPoolDefaultSlots, error) {
 	s.models.mu.Lock()
 	defer s.models.mu.Unlock()
 
+	none := proto.ExecutionPoolDefaultSlots{}
 	st := s.store()
 	if st == nil {
-		return proto.ExecutionPoolDefaultSlots{}, errors.New("settings store is unavailable")
+		return none, errors.New("settings store is unavailable")
 	}
-	resolveSlot := func(raw proto.ExecutionPoolID, requireNode bool) (effectivePool, bool, error) {
-		id := strings.TrimSpace(raw.String())
-		if id == "" {
-			return effectivePool{}, false, nil
+	var next proto.ExecutionPoolDefaultSlots
+	if _, err := st.Setting(ctx, execPoolSlotsKey, &next); err != nil {
+		return none, err
+	}
+	effective := s.effectiveExecutionPools(ctx)
+	shown := s.effectivePoolSlots(ctx, effective)
+	values := map[string]any{}
+	set := func(named, slot *proto.ExecutionPoolID, was proto.ExecutionPoolID, requireNode bool, purposes []string) error {
+		if named == nil {
+			return nil
 		}
-		ep, ok := s.lookupEffectivePool(ctx, id)
+		id := strings.TrimSpace(named.String())
+		if id == "" {
+			*slot = ""
+			return nil
+		}
+		ep, ok := findEffectivePool(effective, id)
 		if !ok {
-			return effectivePool{}, false, errPoolNotFound
+			return errPoolNotFound
 		}
 		if requireNode && ep.config.Kind != proto.ExecutionPoolNode {
-			return effectivePool{}, false, i18n.Err("assistant-execution.err_pool_not_node", i18n.Args{"pool": ep.config.ID.String()})
+			return i18n.Err("assistant-execution.err_pool_not_node", i18n.Args{"pool": ep.config.ID.String()})
 		}
-		return ep, true, nil
+		*slot = ep.config.ID
+		if ep.config.ID == was {
+			return nil
+		}
+		return s.poolSlotRecords(ctx, ep.config, purposes, values)
 	}
-
-	chatPool, hasChat, err := resolveSlot(in.Chat, true)
-	if err != nil {
-		return proto.ExecutionPoolDefaultSlots{}, err
+	if err := set(in.Chat, &next.Chat, shown.Chat, true, chatSlotPurposes); err != nil {
+		return none, err
 	}
-	bgPool, hasBg, err := resolveSlot(in.Background, false)
-	if err != nil {
-		return proto.ExecutionPoolDefaultSlots{}, err
+	if err := set(in.Background, &next.Background, shown.Background, false, legacyAPIPurposes); err != nil {
+		return none, err
 	}
-	agentPool, hasAgent, err := resolveSlot(in.Agent, true)
-	if err != nil {
-		return proto.ExecutionPoolDefaultSlots{}, err
+	if err := set(in.Agent, &next.Agent, shown.Agent, true, agentSlotPurposes); err != nil {
+		return none, err
 	}
-
-	saved := proto.ExecutionPoolDefaultSlots{}
-	if hasChat {
-		saved.Chat = chatPool.config.ID
+	values[execPoolSlotsKey] = next
+	if err := putSettingsTogether(ctx, st, values); err != nil {
+		return none, err
 	}
-	if hasBg {
-		saved.Background = bgPool.config.ID
-	}
-	if hasAgent {
-		saved.Agent = agentPool.config.ID
-	}
-	if err := st.PutSetting(ctx, execPoolSlotsKey, saved); err != nil {
-		return proto.ExecutionPoolDefaultSlots{}, err
-	}
-
-	// Best-effort dual-sync to legacy model_config.* purposes so existing background jobs and apps follow.
-	if hasChat {
-		s.syncPoolToLegacyPurposes(ctx, chatPool.config, []string{"assistant"})
-	}
-	if hasAgent {
-		s.syncPoolToLegacyPurposes(ctx, agentPool.config, []string{"agent.new"})
-	}
-	if hasBg && bgPool.config.Kind == proto.ExecutionPoolAPI {
-		s.syncPoolToLegacyPurposes(ctx, bgPool.config, []string{"kb", "inbox.triage", "agent.delegate", "translate"})
-	}
-
 	return s.effectivePoolSlots(ctx, s.effectiveExecutionPools(ctx)), nil
 }
 
-func (s *Service) syncPoolToLegacyPurposes(ctx context.Context, p proto.ExecutionPoolConfig, purposeIDs []string) {
-	st := s.store()
-	if st == nil {
-		return
-	}
-	cands := poolCandidates(p)
-	if len(cands) == 0 {
-		return
-	}
-	c0 := cands[0]
-	var provider string
-	if p.Kind == proto.ExecutionPoolNode {
-		launcher := cmp.Or(strings.TrimSpace(c0.Launcher), strings.TrimSpace(c0.Spec.Runtime))
-		if launcher == "" {
-			return
+// poolSlotRecords adds to values the model_config.* records that put purposes on pool p's first candidate: its
+// provider, model and effort over what each purpose keeps of its own (its permission mode, the main chat's Claude
+// profile). Nothing is written here. A purpose that cannot run on the pool refuses the change with the reason
+// Settings › Model configuration would give; one that follows another purpose's record is left to that record.
+func (s *Service) poolSlotRecords(ctx context.Context, p proto.ExecutionPoolConfig, purposes []string, values map[string]any) error {
+	c0 := poolCandidates(p)[0]
+	providerIDs := s.poolProviderIDs(ctx, p.Kind, c0)
+	providers := s.modelProviders(ctx)
+	for _, id := range purposes {
+		purpose, err := s.modelPurpose(ctx, id, providers)
+		if err != nil {
+			return err
 		}
-		provider = "launcher." + launcher
-	} else {
-		channel := strings.TrimSpace(c0.Spec.Channel)
-		if channel == "" {
-			return
-		}
-		provider = channel
-	}
-	for _, purposeID := range purposeIDs {
-		var rec modelRecord
-		if _, err := st.Setting(ctx, modelRecordKey(purposeID), &rec); err != nil {
-			s.logf("execution: read legacy %s for pool sync: %v", purposeID, err)
+		if modelRecordID(purpose) != id {
 			continue
 		}
-		next := ModelBinding{
-			Provider:  provider,
-			Model:     strings.TrimSpace(c0.Spec.Model),
-			Effort:    strings.TrimSpace(c0.Spec.Effort),
-			ConfigDir: rec.Binding.ConfigDir,
+		base, _, err := s.modelBaseline(ctx, purpose)
+		if err != nil {
+			return err
 		}
-		if err := s.saveModelRecord(ctx, purposeID, rec.Revision, next); err != nil {
-			s.logf("execution: sync pool %s -> model_config.%s: %v", p.ID, purposeID, err)
+		rec, err := s.modelRecord(ctx, id)
+		if err != nil {
+			return err
+		}
+		b := rec.Binding
+		b.Model, b.Effort = strings.TrimSpace(c0.Spec.Model), strings.TrimSpace(c0.Spec.Effort)
+		err = i18n.Err("assistant-models.err_provider_missing")
+		for _, providerID := range providerIDs {
+			b.Provider = providerID
+			if err = s.validateModel(ctx, purpose, mergeModel(base, b), providers); err == nil {
+				break
+			}
+		}
+		if err != nil {
+			return err
+		}
+		rec.Revision, rec.Binding = rec.Revision+1, b
+		values[modelRecordKey(id)] = rec
+	}
+	return nil
+}
+
+// poolProviderIDs are the model providers a model_config.* record can name for pool candidate c, best first: its
+// launcher for a computers' pool; for an API pool the connection its channel names, then the ones the channel keeps
+// that the hub can call (a direct API before a Messages gateway). validateModel picks the first a purpose takes.
+func (s *Service) poolProviderIDs(ctx context.Context, kind proto.ExecutionPoolKind, c proto.ExecutionPoolCandidate) []string {
+	var ids []string
+	add := func(id string) {
+		if id != "" && !slices.Contains(ids, id) {
+			ids = append(ids, id)
 		}
 	}
+	runtime, channel := strings.TrimSpace(c.Spec.Runtime), strings.TrimSpace(c.Spec.Channel)
+	add(launcherProvider(strings.TrimSpace(c.Launcher)))
+	if kind == proto.ExecutionPoolNode {
+		switch {
+		case runtime != "" && channel != "":
+			add(launcherProvider(s.execDecl(ctx).launcherFor(runtime, channel)))
+		case channel == "":
+			add(launcherProvider(runtime)) // a runtime named alone is its own plain launcher
+		default:
+			// The runtime is chosen per computer at dispatch: a purpose's record names one launcher, any the
+			// channel keeps that the purpose takes.
+			for _, a := range s.execDecl(ctx).aliases {
+				if a.spec.Channel == channel {
+					add(launcherProvider(a.name))
+				}
+			}
+		}
+		return ids
+	}
+	if strings.HasPrefix(channel, "legacy.") {
+		add(channel)
+		return ids
+	}
+	var gateways []string
+	for _, l := range s.storedLaunchers(ctx) {
+		if l.Name != channel && l.Channel != channel {
+			continue
+		}
+		switch {
+		case l.Kind == "api":
+			add(launcherProvider(l.Name))
+		case messagesAPI(l.API):
+			gateways = append(gateways, launcherProvider(l.Name))
+		}
+	}
+	for _, id := range gateways {
+		add(id)
+	}
+	return ids
 }
 
 func (s *Service) buildExecutionPoolView(ctx context.Context, ep effectivePool, decl execDecl) proto.ExecutionPoolView {

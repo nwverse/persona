@@ -44,21 +44,42 @@ rows (preserving the empty-table invariant for `db.CopyTables`):
 4. Combination verdict quality (`allowed` before `notice`, native before bridged).
 5. Declared candidate order, then higher known headroom, then machine ID.
 
+A candidate that names a `launcher` starts under that launcher and no other: the runtime and channel it leaves out
+are the launcher's, a launcher that no longer exists blocks the candidate (the pool's next one is tried), and a
+candidate cannot be saved with a launcher and a runtime that launcher does not run. A project route that names a zone
+or computers holds while nothing is there: the project then resolves to no computer, never to the rest of the pool.
+
 `PlanTask.Pool` (`task_plan`) and `agent_start.pool` optionally name a pool ID or alias. When set, Persona resolves
-the target computer and launch defaults from the pool (using an explicit `machine` or the previous todo's machine via
-`continues` as `sticky_machine` when given, while explicit `launcher`, `model`, `effort`, `speed`, and `permission` on
-the task still win). Pools with `max_concurrent_tasks > 0` also enforce their concurrency cap through the admission gate
-(`withPoolLimit`), queueing saturated plan tasks until a slot frees up. Tasks that omit `pool` behave unchanged.
+the target computer and launch defaults from the pool, while explicit `launcher`, `model`, `effort`, `speed`, and
+`permission` on the task still win. A `machine` the task names is where it runs: the pool chooses what runs there and
+refuses a computer that is not one of its own; without one, the previous todo's machine (`continues`) is the
+`sticky_machine` preference. A pool's task stays on the computer the pool chose (`machine_policy` is `fixed`): the load
+and health detours choose among every computer, so a full computer queues the task instead. A candidate's
+`permission_mode` becomes the mode the start asks for, the one the plan card shows. Pools with
+`max_concurrent_tasks > 0` also enforce their concurrency cap through the admission gate (`withPoolLimit`), queueing
+saturated plan tasks until a slot frees up. Tasks that omit `pool` behave unchanged.
 
 ## Default pool slots
 
 Three top-level slots simplify day-to-day selection (`GET /api/v1/execution/pools` -> `default_slots`, updated via
 `PUT /api/v1/execution/pools/slots`):
 
-- `chat` (node pool) — dual-syncs legacy `model_config.assistant`.
-- `background` (API or node pool) — when set to an API pool, dual-syncs legacy `model_config.kb`, `inbox.triage`,
-  `agent.delegate`, and `translate`.
-- `agent` (node pool) — dual-syncs legacy `model_config.agent.new`.
+- `chat` (node pool) stands in front of `model_config.assistant`.
+- `background` (API or node pool) stands in front of `model_config.kb`, `inbox.triage`, `agent.delegate`, and
+  `translate`.
+- `agent` (node pool) stands in front of `model_config.agent.new`.
+
+The `model_config.*` records, not the slots, decide what runs, so a slot that changes writes its pool's first
+candidate into its purposes. The update is partial: the body names only the slots to change (`{"agent":"review"}`),
+a slot left out keeps its value, and `""` clears one. A slot named with the pool it already shows (`GET` infers one
+for a slot nobody set) is kept without touching its purposes, so a client that sends back what it was shown overwrites
+nothing the owner configured. Each record keeps what the purpose has of its own (its permission mode, the main chat's
+Claude profile) and takes the pool's provider, model and effort, on a provider the hub can call (an API pool's channel
+becomes one of its launchers); it is validated as `PATCH /api/v1/model-config/purposes/{id}` validates it, and the
+slots and the records are written together or not at all. A purpose that cannot run on the pool refuses the change.
+
+Editing a pool afterwards does not rewrite the purposes of a slot that names it: choose the slot again (another pool,
+then back) to apply the pool's new first candidate.
 
 ## Network device topology and extensions
 
@@ -70,9 +91,14 @@ Three top-level slots simplify day-to-day selection (`GET /api/v1/execution/pool
     so callers and workspace extensions can resolve the selected machine's local working directory (`resolved_cwd`)
     without Core storing project or board concepts.
   - `POST /api/v1/sessions` natively accepts `pool` (allowing `machine_id` to be omitted), `allowed_machines`,
-    `machine_dirs`, `sticky_machine`, and optional initial `links[]`. Core resolves the target machine, launcher,
-    model, effort, speed, permission mode, and `cwd` before launching on the node, and attaches any initial peer links
-    once started.
+    `machine_dirs`, `sticky_machine`, and optional initial `parent` and `links[]`. The pool is the request's
+    manager's (the one it names, an extension's own, else the default). Core resolves the target machine, launcher,
+    model, effort, speed, permission mode, and `cwd` before launching on the node; `machine_id` is a hard constraint
+    and `sticky_machine` a preference.
+  - `parent` and `links[]` only add links, each under an id the manager mints, so a start never replaces a link.
+    They take the role the graph's own writes take (a full device or an extension) and are kept together or not at
+    all. The session runs either way: when they could not be kept, the answer carries `links_error` and the caller
+    attaches them again through `/api/v1/entities/links`.
 - **Peer Entity Graph (`GET/PUT/DELETE /api/v1/entities/resources` and `/api/v1/entities/links`)**:
   - Live `session:<machine>/<session>` nodes, peer `resource:<id>` nodes (`pr`, `issue`, `doc`, `branch`, `commit`,
     `link`, `note`), and extension-owned `ext:<namespace>/<id>` nodes are equal-class peers linked freely via typed
@@ -80,6 +106,11 @@ Three top-level slots simplify day-to-day selection (`GET /api/v1/execution/pool
   - Feature flags `execution_pools` and `entity_links` announce both capabilities, and extension tokens with
     `assistant.start_defaults` / `machines.read` / `agents.read` / `agents.control` scopes can read pools, resolve
     targets, and manage peer links.
+  - The graph names sessions by id and carries notes about them, so its reads follow the session lists' rule
+    (`docs/extensions/extensions.md`, "Never shown to extensions"): a token that is not a full device's is not shown a
+    link with an end in a session hidden from it (a space's, or one its computer does not list), nor a resource only
+    such links name. Resources and links carry no owner: any token that may write the graph may replace or delete
+    any of them.
 - On managed gateway channels, per-model `edges` restrict which runtimes may execute a given model even when a pool
   route leaves `runtime` empty for late per-machine selection.
 
@@ -89,8 +120,8 @@ Three top-level slots simplify day-to-day selection (`GET /api/v1/execution/pool
 | --- | --- |
 | `GET /api/v1/execution/pools` | All effective pools (materialized and lazily synthesized) with readiness, active tasks, slots, default slots, and rollback points |
 | `GET /api/v1/execution/pools/{id}` | One pool by ID or alias |
-| `PUT /api/v1/execution/pools/slots` | Update default pool slots (`chat`, `background`, `agent`; full role) and dual-sync legacy `model_config.*` |
-| `PUT /api/v1/execution/pools/{id}` | Create, update, or materialize a pool (full role, optional `revision` check returning 409 on conflict) |
+| `PUT /api/v1/execution/pools/slots` | Set the default pool slots the body names (`chat`, `background`, `agent`; full role) and put each changed slot's `model_config.*` purposes on its pool |
+| `PUT /api/v1/execution/pools/{id}` | Create, update, or materialize a pool (full role, optional `revision` check returning 409 on conflict); `slots`, `rollback` and `resolve` are no pool's ID |
 | `DELETE /api/v1/execution/pools/{id}?revision=` | Delete a materialized pool (full role, 409 on stale revision) |
 | `POST /api/v1/execution/pools/rollback` | Restore a rollback point (`{revision?}`, newest if omitted; full role) |
 | `POST /api/v1/execution/pools/resolve` | Resolve a pool request (`pool`, `project?`, `sticky_machine?`, `allowed_machines?`, `machine_dirs?`, `spec_override?`) with `resolved_cwd` and diagnostics |

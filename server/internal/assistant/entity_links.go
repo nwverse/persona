@@ -308,34 +308,44 @@ func (s *Service) listEntityLinks(ctx context.Context, node, from, to, relation 
 	}, nil
 }
 
-func (s *Service) upsertEntityLink(ctx context.Context, in proto.EntityLink) (proto.EntityLink, int64, error) {
-	s.models.mu.Lock()
-	defer s.models.mu.Unlock()
+// checkEntityLink is in as the graph keeps it (its id, ends and relation in their canonical form), or why it cannot
+// be a link. It reads nothing: whether it closes a parent cycle is the graph's to say.
+func checkEntityLink(in proto.EntityLink) (proto.EntityLink, error) {
 	id, err := proto.ValidateEntitySlug(string(in.ID))
 	if err != nil {
-		return proto.EntityLink{}, 0, err
+		return proto.EntityLink{}, err
 	}
 	from, err := proto.ValidateEntityRef(in.From)
 	if err != nil {
-		return proto.EntityLink{}, 0, err
+		return proto.EntityLink{}, err
 	}
 	to, err := proto.ValidateEntityRef(in.To)
 	if err != nil {
-		return proto.EntityLink{}, 0, err
+		return proto.EntityLink{}, err
 	}
 	if from == to {
-		return proto.EntityLink{}, 0, errors.New("cannot link an entity to itself")
+		return proto.EntityLink{}, errors.New("cannot link an entity to itself")
 	}
 	rel, err := parseEntityLinkRelation(in.Relation)
 	if err != nil {
-		return proto.EntityLink{}, 0, err
+		return proto.EntityLink{}, err
 	}
-	now := time.Now().UTC()
 	in.ID = proto.EntityLinkID(id)
 	in.From = from
 	in.To = to
 	in.Relation = rel
 	in.Note = strings.TrimSpace(in.Note)
+	return in, nil
+}
+
+func (s *Service) upsertEntityLink(ctx context.Context, in proto.EntityLink) (proto.EntityLink, int64, error) {
+	s.models.mu.Lock()
+	defer s.models.mu.Unlock()
+	in, err := checkEntityLink(in)
+	if err != nil {
+		return proto.EntityLink{}, 0, err
+	}
+	now := time.Now().UTC()
 	in.Updated = now
 
 	doc, st, err := s.readEntityGraph(ctx)
@@ -409,7 +419,9 @@ func newAutoEntityLinkID() proto.EntityLinkID {
 	return proto.EntityLinkID(fmt.Sprintf("lnk-%x", time.Now().UTC().UnixNano()))
 }
 
-// attachSessionStartLinks persists initial peer links requested on POST /api/v1/sessions.
+// attachSessionStartLinks keeps the links a start asked for (POST /api/v1/sessions parent and links), all of them or
+// none: each is checked, and the parent ones against the graph with the earlier ones in it, before one write. Every
+// link is new, under an id minted here, so a start never replaces a link that exists.
 func (s *Service) attachSessionStartLinks(ctx context.Context, sessRef proto.EntityRef, inputs []proto.EntityLinkInput) ([]proto.EntityLink, error) {
 	if len(inputs) == 0 {
 		return nil, nil
@@ -418,37 +430,87 @@ func (s *Service) attachSessionStartLinks(ctx context.Context, sessRef proto.Ent
 	if err != nil {
 		return nil, err
 	}
-	var created []proto.EntityLink
+	links := make([]proto.EntityLink, 0, len(inputs))
 	for _, inp := range inputs {
-		peer, err := proto.ValidateEntityRef(inp.Peer)
-		if err != nil {
-			return created, err
-		}
-		from, to := sessRef, peer
+		from, to := sessRef, inp.Peer
 		if strings.EqualFold(strings.TrimSpace(inp.Direction), "from") {
-			from, to = peer, sessRef
+			from, to = inp.Peer, sessRef
 		}
-		rel, err := parseEntityLinkRelation(inp.Relation)
+		link, err := checkEntityLink(proto.EntityLink{ID: newAutoEntityLinkID(), From: from, To: to, Relation: inp.Relation, Note: inp.Note})
 		if err != nil {
-			return created, err
+			return nil, err
 		}
-		lid := inp.ID
-		if lid == "" {
-			lid = newAutoEntityLinkID()
-		}
-		saved, _, err := s.upsertEntityLink(ctx, proto.EntityLink{
-			ID:       lid,
-			From:     from,
-			To:       to,
-			Relation: rel,
-			Note:     inp.Note,
-		})
-		if err != nil {
-			return created, err
-		}
-		created = append(created, saved)
+		links = append(links, link)
 	}
-	return created, nil
+
+	s.models.mu.Lock()
+	defer s.models.mu.Unlock()
+	doc, st, err := s.readEntityGraph(ctx)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().UTC()
+	for i := range links {
+		if parentLinkCreatesCycle(doc.Links, links[i]) {
+			return nil, errEntityCycle
+		}
+		links[i].Created, links[i].Updated = now, now
+		doc.Links = append(doc.Links, links[i])
+	}
+	if err := s.writeEntityGraph(ctx, doc, st.Revision+1); err != nil {
+		return nil, err
+	}
+	return links, nil
+}
+
+// withoutHiddenSessionLinks is v as a token that is not a full device's reads it (docs/extensions/extensions.md, "Never
+// shown to extensions"): without the links that have an end in a session it is not shown (one of a space hidden from
+// it, or one its computer does not list, whose space cannot be told), and without the resources only those links name.
+// The graph names sessions by id and carries notes about them, so it follows the rule the session lists follow.
+func (s *Service) withoutHiddenSessionLinks(r *http.Request, v proto.EntityLinksView) proto.EntityLinksView {
+	ctx := r.Context()
+	extension := r.Header.Get(RoleHeader) == roleExtension
+	listed := map[string]map[string]proto.Session{} // by computer, read once
+	hidden := func(ref proto.EntityRef) bool {
+		rest, ok := strings.CutPrefix(string(ref), "session:")
+		if !ok {
+			return false
+		}
+		machine, sid, _ := strings.Cut(rest, "/")
+		rows, read := listed[machine]
+		if !read {
+			rows = map[string]proto.Session{}
+			if list, err := s.sessions(ctx, machine); err == nil {
+				for _, c := range list {
+					rows[c.SessionID] = c
+				}
+			}
+			listed[machine] = rows
+		}
+		c, ok := rows[sid]
+		if !ok {
+			return true
+		}
+		if extension {
+			return s.extensionHides(ctx, runSpace(c))
+		}
+		return runSpace(c) != "" // a scoped device's token is shown no space's conversation
+	}
+	out := proto.EntityLinksView{Revision: v.Revision, Links: []proto.EntityLink{}, Resources: []proto.ResourceEntity{}}
+	named := map[proto.EntityRef]bool{}
+	for _, l := range v.Links {
+		if hidden(l.From) || hidden(l.To) {
+			continue
+		}
+		out.Links = append(out.Links, l)
+		named[l.From], named[l.To] = true, true
+	}
+	for _, res := range v.Resources {
+		if named[proto.ResourceEntityRef(res.ID)] {
+			out.Resources = append(out.Resources, res)
+		}
+	}
+	return out
 }
 
 func (s *Service) entityLinksRoutes() {
@@ -512,6 +574,9 @@ func (s *Service) entityLinksRoutes() {
 		if err != nil {
 			apierr.Write(w, http.StatusInternalServerError, err)
 			return
+		}
+		if !fullRole(r) {
+			v = s.withoutHiddenSessionLinks(s.extensionReaderRequest(r), v)
 		}
 		apierr.WriteJSON(w, v)
 	})

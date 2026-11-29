@@ -2,7 +2,9 @@ package assistant
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -120,5 +122,99 @@ func TestAttachSessionStartLinksAutoIDsDoNotCollide(t *testing.T) {
 	}
 	if len(view.Links) != n {
 		t.Fatalf("expected %d persisted parent links without overwrites, got %d", n, len(view.Links))
+	}
+}
+
+// The links a start asks for are kept together or not at all, and each is new: a start never replaces a link.
+func TestAttachSessionStartLinksAreAllOrNothing(t *testing.T) {
+	s := newTestService(t, newFakeHub())
+	root, child := proto.SessionEntityRef("devbox", "root"), proto.SessionEntityRef("mac", "child")
+	if _, err := s.attachSessionStartLinks(t.Context(), child, []proto.EntityLinkInput{
+		{Peer: root, Direction: "from", Relation: proto.EntityLinkParent},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := s.listEntityLinks(t.Context(), "", "", "", "")
+	if err != nil || len(before.Links) != 1 {
+		t.Fatalf("links before = %+v err=%v", before.Links, err)
+	}
+
+	// The second link would make the child its own ancestor: the first, valid one is not kept either.
+	created, err := s.attachSessionStartLinks(t.Context(), root, []proto.EntityLinkInput{
+		{Peer: proto.ResourceEntityRef("rfc-pools"), Relation: proto.EntityLinkReferences},
+		{Peer: child, Direction: "from", Relation: proto.EntityLinkParent},
+	})
+	if !errors.Is(err, errEntityCycle) || len(created) != 0 {
+		t.Fatalf("a batch that closes a cycle = %+v err=%v, want errEntityCycle and nothing kept", created, err)
+	}
+	after, err := s.listEntityLinks(t.Context(), "", "", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Revision != before.Revision || len(after.Links) != 1 || after.Links[0] != before.Links[0] {
+		t.Fatalf("a refused batch changed the graph: revision %d -> %d, links %+v", before.Revision, after.Revision, after.Links)
+	}
+
+	// Two links of one batch that close a cycle between them are refused as well.
+	a, b := proto.SessionEntityRef("mac", "a"), proto.SessionEntityRef("mac", "b")
+	if _, err := s.attachSessionStartLinks(t.Context(), a, []proto.EntityLinkInput{
+		{Peer: b, Direction: "from", Relation: proto.EntityLinkParent},
+		{Peer: b, Direction: "to", Relation: proto.EntityLinkParent},
+	}); !errors.Is(err, errEntityCycle) {
+		t.Fatalf("a batch that is a cycle in itself: err=%v, want errEntityCycle", err)
+	}
+	if again, err := s.listEntityLinks(t.Context(), "", "", "", ""); err != nil || len(again.Links) != 1 {
+		t.Fatalf("links = %+v err=%v, want the one kept before", again.Links, err)
+	}
+}
+
+// A token that is not a full device's reads no link that names a session it is not shown: a space's hidden from it, or
+// one its computer does not list. The full device reads them all.
+func TestEntityLinksHideSessionsExtensionsAreNotShown(t *testing.T) {
+	s, _ := trackConversationsService(t)
+	open, finance, gone := proto.SessionEntityRef("server", "main-0000-0000"), proto.SessionEntityRef("server", "fin-00-0000"),
+		proto.SessionEntityRef("server", "not-listed-0000")
+	if w := request(s, http.MethodPut, "/api/v1/entities/resources/budget", `{"kind":"doc","title":"Budget sheet"}`); w.Code != http.StatusOK {
+		t.Fatalf("PUT resource: %d %s", w.Code, w.Body.String())
+	}
+	if w := request(s, http.MethodPut, "/api/v1/entities/resources/rfc", `{"kind":"doc","title":"RFC"}`); w.Code != http.StatusOK {
+		t.Fatalf("PUT resource: %d %s", w.Code, w.Body.String())
+	}
+	for id, body := range map[string]string{
+		"l-open":    `{"from":"` + string(open) + `","to":"resource:rfc","relation":"references"}`,
+		"l-finance": `{"from":"` + string(finance) + `","to":"resource:budget","relation":"produced","note":"March bills"}`,
+		"l-gone":    `{"from":"` + string(open) + `","to":"` + string(gone) + `","relation":"parent"}`,
+	} {
+		if w := request(s, http.MethodPut, "/api/v1/entities/links/"+id, body); w.Code != http.StatusOK {
+			t.Fatalf("PUT link %s: %d %s", id, w.Code, w.Body.String())
+		}
+	}
+	read := func(w *httptest.ResponseRecorder) (links, resources string) {
+		t.Helper()
+		if w.Code != http.StatusOK {
+			t.Fatalf("GET links: %d %s", w.Code, w.Body.String())
+		}
+		var v proto.EntityLinksView
+		if err := json.Unmarshal(w.Body.Bytes(), &v); err != nil {
+			t.Fatal(err)
+		}
+		var ls, rs []string
+		for _, l := range v.Links {
+			ls = append(ls, string(l.ID))
+		}
+		for _, res := range v.Resources {
+			rs = append(rs, string(res.ID))
+		}
+		return strings.Join(ls, ","), strings.Join(rs, ",")
+	}
+	if links, resources := read(request(s, http.MethodGet, "/api/v1/entities/links", "")); links != "l-finance,l-gone,l-open" || resources != "budget,rfc" {
+		t.Fatalf("a full device reads links %q and resources %q, want all of them", links, resources)
+	}
+	links, resources := read(serveExtension(s, "third-party", "/api/v1/entities/links"))
+	if links != "l-open" || resources != "rfc" {
+		t.Fatalf("an extension reads links %q and resources %q, want only l-open and rfc", links, resources)
+	}
+	if w := serveExtension(s, "third-party", "/api/v1/entities/links?node="+string(finance)); strings.Contains(w.Body.String(), "March bills") {
+		t.Fatalf("an extension asking for a hidden session's links by its id read them: %s", w.Body.String())
 	}
 }

@@ -370,20 +370,17 @@ func TestExecutionPoolDefaultSlotsStickyContinuesAndAdmissionCap(t *testing.T) {
 		t.Fatalf("api pool in chat slot = %d %s, want 400", code, raw)
 	}
 
-	// Saving valid slots dual-writes legacy model_config.assistant, agent.new, and kb.
+	// Saving the slots as they were inferred keeps them and writes no model_config.* record: a slot is written into
+	// its purposes only when it changes (execution_pools_slots_test.go).
 	if code, raw := launcherCall(t, mux, "PUT", "/api/v1/execution/pools/slots", `{"chat":"coding","background":"bg-api","agent":"coding"}`); code != 200 {
 		t.Fatalf("PUT slots = %d %s", code, raw)
 	}
-	if rec, err := s.modelRecord(ctx, "assistant"); err != nil || rec.Binding.Provider != "launcher.gw-codex" || rec.Binding.Model != "m1" {
-		t.Fatalf("dual-sync assistant = %+v err=%v", rec, err)
+	for _, id := range []string{"assistant", "agent.new", "kb"} {
+		if rec, err := s.modelRecord(ctx, id); err != nil || rec.Binding != (ModelBinding{}) {
+			t.Fatalf("model_config.%s after saving the inferred slots = %+v err=%v, want it untouched", id, rec, err)
+		}
 	}
-	if rec, err := s.modelRecord(ctx, "agent.new"); err != nil || rec.Binding.Provider != "launcher.gw-codex" || rec.Binding.Model != "m1" {
-		t.Fatalf("dual-sync agent.new = %+v err=%v", rec, err)
-	}
-	if rec, err := s.modelRecord(ctx, "kb"); err != nil || rec.Binding.Provider != "gw" || rec.Binding.Model != "m1" || rec.Binding.Effort != "low" {
-		t.Fatalf("dual-sync kb = %+v err=%v", rec, err)
-	}
-	// Dual-synced legacy API purposes must not spawn redundant api-* duplicates alongside bg-api.
+	// The slots' pools are the only ones listed: no api-* pool beside bg-api.
 	code, body = launcherCall(t, mux, "GET", "/api/v1/execution/pools", "")
 	if code != 200 {
 		t.Fatalf("GET pools after slot sync = %d %s", code, body)

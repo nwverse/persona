@@ -59,18 +59,21 @@ func poolCandidateMachines(p proto.ExecutionPoolConfig, decl execDecl, allowed [
 // resolvePoolCandidateVerdict evaluates one pool candidate on machine using the four-dimension matrix.
 func resolvePoolCandidateVerdict(decl execDecl, cand proto.ExecutionPoolCandidate, machine string, override proto.ExecutionSpec) execVerdict {
 	spec := override.Trimmed().Inherit(cand.Spec.Trimmed())
-	// When the candidate names only a launcher, infer its (runtime, channel) so execDecl can judge readiness.
-	if cand.Launcher != "" && (spec.Runtime == "" || spec.Channel == "") {
-		if inferred, ok := decl.specOfLauncher(cand.Launcher, spec.Model, spec.Effort); ok {
-			spec.Runtime = cmp.Or(spec.Runtime, inferred.Runtime)
-			spec.Channel = cmp.Or(spec.Channel, inferred.Channel)
-		}
+	if cand.Launcher == "" {
+		return decl.resolve(spec, machine)
 	}
+	// A candidate that names its launcher runs under that launcher and nothing else: the runtime and channel it leaves
+	// out are the launcher's, and the start keeps its name even where another launcher runs the same pair. One that is
+	// gone blocks the candidate, so the pool's next one is tried instead of whatever else happens to run.
+	a, ok := decl.alias(cand.Launcher)
+	if !ok {
+		v := execVerdict{spec: spec, launcher: cand.Launcher}
+		v.add(proto.ReasonChannelUnknown, "channel", i18n.Args{"channel": cand.Launcher})
+		return v
+	}
+	spec.Runtime, spec.Channel = cmp.Or(spec.Runtime, a.spec.Runtime), cmp.Or(spec.Channel, a.spec.Channel)
 	v := decl.resolve(spec, machine)
-	// Preserve an explicit candidate launcher alias when the spec has no alias override.
-	if v.launcher == "" && cand.Launcher != "" {
-		v.launcher = cand.Launcher
-	}
+	v.launcher = cand.Launcher
 	return v
 }
 
@@ -192,9 +195,15 @@ func (s *Service) resolveExecutionPool(ctx context.Context, req proto.ExecutionP
 	if proj := strings.TrimSpace(req.Project); proj != "" {
 		if route, projMachines := s.resolveProjectPlacement(ctx, proj); route != nil {
 			out.MatchedProject = route.ID
-			if len(projMachines) > 0 {
+			// A route that names where its project runs holds even while nothing is there (an empty zone): the
+			// project then has no computer, rather than every computer of the pool.
+			if route.Zone != "" || len(route.Machines) > 0 {
 				projectConstrained = true
-				allowed = intersectMachineLists(allowed, projMachines)
+				if len(projMachines) == 0 {
+					allowed = nil
+				} else {
+					allowed = intersectMachineLists(allowed, projMachines)
+				}
 			}
 		}
 	}
@@ -380,8 +389,15 @@ func (s *Service) applyTaskPool(ctx context.Context, t *PlanTask) error {
 			Effort: strings.TrimSpace(t.Effort),
 		},
 	}
+	explicit := ""
 	if m := strings.TrimSpace(t.Machine); m != "" && m != "auto" {
-		req.StickyMachine = m
+		// A computer the task names is where it runs, as POST /api/v1/sessions holds machine_id: the pool chooses
+		// what runs there, and refuses a computer that is not one of its own.
+		explicit = m
+		if named, ok := s.machineByName(ctx, m); ok {
+			explicit = named.ID
+		}
+		req.StickyMachine, req.AllowedMachines = explicit, []string{explicit}
 	} else if cont := strings.TrimSpace(t.Continues); cont != "" {
 		if prevTodo, ok := s.todoNow(cont); ok {
 			for i := len(prevTodo.Agents) - 1; i >= 0; i-- {
@@ -406,9 +422,13 @@ func (s *Service) applyTaskPool(ctx context.Context, t *PlanTask) error {
 		}
 		return fmt.Errorf("pool %q: %s", poolID, msg)
 	}
-	if t.Machine == "" || t.Machine == "auto" {
-		t.Machine = res.Machine
+	if explicit != "" && res.Machine != explicit {
+		return fmt.Errorf("pool %q: %s", poolID, i18n.T(i18n.Lang("en"), "assistant-execution.err_pool_no_ready_machine", i18n.Args{"pool": poolID}))
 	}
+	t.Machine = res.Machine
+	// The pool chose the computer among its own; the load and health detours choose among every computer, so they
+	// leave a pool's task where it is (a full computer queues it, admission.go).
+	t.MachinePolicy = machineFixed
 	if res.ResolvedCwd != "" {
 		t.Cwd = res.ResolvedCwd
 	}
@@ -425,7 +445,10 @@ func (s *Service) applyTaskPool(ctx context.Context, t *PlanTask) error {
 		t.Speed = res.Speed
 	}
 	if t.Permission == "" && !t.Readonly && res.PermissionMode != "" {
-		t.Permission = res.PermissionMode
+		// The pool's mode is the one this start asks for, as if the caller had named it: a start settles its mode from
+		// CallerPermission, and from an empty one a runtime that allows everything starts wider than the plan showed.
+		mode := res.PermissionMode
+		t.Permission, t.CallerPermission = mode, &mode
 	}
 	return nil
 }
