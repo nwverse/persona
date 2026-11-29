@@ -1149,6 +1149,8 @@ export interface TodosV2AttentionPrefs {
 }
 
 export interface AssistantInfo {
+  /** The assistant can save and track an owner-confirmed move in its main chat. */
+  machine_handoffs?: boolean;
   /** The manager that answered, including the default whose request carried no manager header. */
   manager?: string;
   machine_id: string;

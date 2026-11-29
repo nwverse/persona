@@ -830,6 +830,10 @@ func (s *Service) saveHandoff(ctx context.Context, h mainHandoff) error {
 func (s *Service) startMain(ctx context.Context, p StartParams) (proto.Session, error) {
 	s.main.mu.Lock()
 	defer s.main.mu.Unlock()
+	return s.startMainLocked(ctx, p)
+}
+
+func (s *Service) startMainLocked(ctx context.Context, p StartParams) (proto.Session, error) {
 	handoff, err := s.readHandoff(ctx)
 	if err != nil {
 		return proto.Session{}, err // an unreadable carried choice is not permission to fall back
