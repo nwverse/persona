@@ -62,6 +62,11 @@ const (
 	// DeviceSessionSendOnce: the node's session.send params (with client_msg_id) → {}: sent under the apps' once-only
 	// guard — a message id already delivered is not sent again, one whose send was cut off is refused.
 	DeviceSessionSendOnce = "session.send_once"
+	// DeviceChannelStart is a node-scoped once-only guard for a plugin channel's
+	// first turn. An empty request reads the epoch before the manager pins it.
+	DeviceChannelStart     = "assistant.channel_start"
+	CodeChannelStartEpoch  = "channel_start_epoch_changed"
+	CodeChannelSendInDoubt = "channel_send_in_doubt"
 
 	// ClarificationProofParam carries an opaque, one-time hub- or extension-manager-issued proof on
 	// session.send_once. ClarificationInteractionParam binds it to the prepared card. Both are stripped
@@ -203,6 +208,16 @@ type ChannelReceive struct {
 	Message json.RawMessage `json:"message"` // channel.Message
 	// Action is the owner's action: what answers a card with this message passes it (InteractionsResolve).
 	Action string `json:"action,omitempty"`
+}
+
+type ChannelStartRequest struct {
+	Epoch  string          `json:"epoch"`
+	ID     string          `json:"id"`
+	Params json.RawMessage `json:"params"`
+}
+
+type ChannelStartResult struct {
+	Epoch string `json:"epoch"`
 }
 
 // ChannelUnbound is channels.unbound's params.

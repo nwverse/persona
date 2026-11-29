@@ -259,6 +259,7 @@ type Node struct {
 	usageWin      usageWindowsState // subscription rate-limit windows (usagewindows.go, #2432)
 	machineID     string
 	sends         sentLog           // recent client_msg_ids (sendsafe.go)
+	channelStarts channelStartBook  // receipts for plugin-channel first turns
 	echoes        echoLog           // sends tied to their transcript lines (echo.go)
 	typing        typingLocks       // one send at a time per session (sendsafe_turns.go)
 	recovery      typingLocks       // guarded resumes and user closures; first-message delivery takes typing independently
@@ -870,7 +871,7 @@ func (n *Node) hubSupportsPersonaContracts() bool { return n.hubPersonaContracts
 
 func (n *Node) handle(ctx context.Context, method string, params json.RawMessage) (result any, resultErr error) {
 	if n.reload != nil {
-		if method == "assistant.send" || method == "assistant.warm" {
+		if method == "assistant.send" || method == "assistant.warm" || method == assistantwire.DeviceChannelStart {
 			if err := n.reload.enterHeadless(); err != nil {
 				return nil, err
 			}
@@ -887,6 +888,11 @@ func (n *Node) handle(ctx context.Context, method string, params json.RawMessage
 }
 
 func (n *Node) handleMethod(ctx context.Context, method string, params json.RawMessage) (result any, resultErr error) {
+	if method == assistantwire.DeviceChannelStart {
+		return n.channelStarts.call(ctx, params, func(ctx context.Context, raw json.RawMessage) (any, error) {
+			return n.handleMethod(ctx, "assistant.send", raw)
+		})
+	}
 	if strings.HasPrefix(method, "agentbot.") {
 		return n.handleAgentBot(ctx, method, params)
 	}
