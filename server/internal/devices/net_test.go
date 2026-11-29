@@ -171,7 +171,9 @@ type netFakeNode struct {
 	gone         bool
 	managerFeats []string
 	exposedCalls int
+	acceptCalls  int
 	events       []netStreamEvent
+	netEvents    []string // any net.* event delivered to the node
 	eventCh      chan netStreamEvent
 	eventSig     chan struct{} // closed and replaced whenever an event is recorded
 	mux          *streams.Mux
@@ -234,6 +236,9 @@ func (n *netFakeNode) dial(context.Context) (net.Conn, error) {
 			}
 			return nodeproto.NetExposed{Ports: ports}, nil
 		case nodeproto.MethodNetAccept:
+			n.mu.Lock()
+			n.acceptCalls++
+			n.mu.Unlock()
 			var req nodeproto.NetAccept
 			if err := json.Unmarshal(params, &req); err != nil {
 				return nil, &rpc.Error{Code: string(nodeproto.NetCodeBadRequest), Message: err.Error()}
@@ -252,6 +257,9 @@ func (n *netFakeNode) dial(context.Context) (net.Conn, error) {
 	p.OnEvent = func(event string, params json.RawMessage) {
 		n.mu.Lock()
 		mux := n.mux
+		if strings.HasPrefix(event, "net.") {
+			n.netEvents = append(n.netEvents, event)
+		}
 		n.mu.Unlock()
 		if strings.HasPrefix(event, "stream.") {
 			var msg struct {
@@ -1628,4 +1636,161 @@ func TestNetAuditPostgresIntegration(t *testing.T) {
 	if !foundCut {
 		t.Fatalf("startup cut row not found in Postgres audit: %+v", aud.Rows)
 	}
+}
+
+// Verify hub-relayed Devices.Call / Devices.CallNode and Devices.Notify cannot invoke net.* methods on nodes, cannot
+// inject or close net-* tunnel streams, and leave hub port streams ("p...") and live tunnels unaffected.
+func TestNetHubRelaysCannotBypassBridge(t *testing.T) {
+	ctx := context.Background()
+	a := newNetFakeNode("a", 22)
+	b := newNetFakeNode("b", 22)
+
+	var targetIDMu sync.Mutex
+	var targetStreamID nodeproto.NetStreamID
+	b.acceptFn = func(_ context.Context, _ *rpc.Peer, req nodeproto.NetAccept) (nodeproto.NetAcceptReply, error) {
+		targetIDMu.Lock()
+		targetStreamID = req.ID
+		targetIDMu.Unlock()
+		return nodeproto.NetAcceptReply{StreamVersion: nodeproto.NetStreamVersion}, nil
+	}
+
+	h := newNetTestHarness(t,
+		[]MachineConfig{{ID: "a", Name: "Alpha", Kind: "ssh"}, {ID: "b", Name: "Beta", Kind: "ssh"}},
+		map[string]*netFakeNode{"a": a, "b": b},
+	)
+
+	// 1. Devices.Call and Devices.CallNode refuse every net.* method with "forbidden" before machine lookup, and
+	// nothing reaches the fake node.
+	b.mu.Lock()
+	exposedBefore, acceptBefore := b.exposedCalls, b.acceptCalls
+	b.mu.Unlock()
+	for _, tc := range []struct {
+		machine string
+		method  string
+		params  string
+	}{
+		{"b", nodeproto.MethodNetAccept, `{"id":"net-mforged-1","port":22,"from":"a","tunnel":"t1","stream_version":1}`},
+		{"b", nodeproto.MethodNetExposed, `{}`},
+		{"b", nodeproto.MethodNetDial, `{"id":"net-nforged-1","machine":"a","port":22,"via":"forward","stream_version":1}`},
+		{"no-such-machine", nodeproto.MethodNetAccept, `{"id":"net-mforged-2","port":22}`},
+		{"no-such-machine", nodeproto.MethodNetExposed, `{}`},
+	} {
+		if _, err := h.d.Call(ctx, devicewire.NodeCall{MachineID: tc.machine, Method: tc.method, Params: json.RawMessage(tc.params)}); rpcCode(err) != "forbidden" {
+			t.Fatalf("Devices.Call(%s, %s): got err %v (code %q), want forbidden", tc.machine, tc.method, err, rpcCode(err))
+		}
+		if _, err := h.d.CallNode(ctx, tc.machine, tc.method, json.RawMessage(tc.params)); rpcCode(err) != "forbidden" {
+			t.Fatalf("Devices.CallNode(%s, %s): got err %v (code %q), want forbidden", tc.machine, tc.method, err, rpcCode(err))
+		}
+	}
+	b.mu.Lock()
+	exposedAfter, acceptAfter := b.exposedCalls, b.acceptCalls
+	b.mu.Unlock()
+	if exposedAfter != exposedBefore || acceptAfter != acceptBefore {
+		t.Fatalf("hub net.* calls reached fake node: exposed %d->%d accept %d->%d", exposedBefore, exposedAfter, acceptBefore, acceptAfter)
+	}
+	if len(h.st.all()) != 0 {
+		t.Fatalf("blocked hub calls wrote unexpected audit rows: %+v", h.st.all())
+	}
+
+	// 2. Open a real tunnel a -> b:22, then fire forged hub Devices.Notify events targeting both ends' live stream IDs
+	// and a forged net.exposed event.
+	initID := nodeproto.NetStreamID("net-na-intact1")
+	reply, err := a.callDial(ctx, nodeproto.NetDial{
+		ID:            initID,
+		Machine:       "b",
+		Port:          22,
+		Via:           nodeproto.NetViaForward,
+		StreamVersion: nodeproto.NetStreamVersion,
+	})
+	if err != nil {
+		t.Fatalf("net.dial: %v", err)
+	}
+	targetIDMu.Lock()
+	tID := targetStreamID
+	targetIDMu.Unlock()
+
+	injectedB64 := base64.StdEncoding.EncodeToString([]byte("secret-payload-do-not-log"))
+	forged := []devicewire.NodeEvent{
+		{MachineID: "b", Event: streams.EventData, Params: json.RawMessage(fmt.Sprintf(`{"id":%q,"data":%q}`, tID, injectedB64))},
+		{MachineID: "b", Event: streams.EventEOF, Params: json.RawMessage(fmt.Sprintf(`{"id":%q}`, tID))},
+		{MachineID: "b", Event: streams.EventAck, Params: json.RawMessage(fmt.Sprintf(`{"id":%q,"n":16}`, tID))},
+		{MachineID: "b", Event: streams.EventClose, Params: json.RawMessage(fmt.Sprintf(`{"id":%q,"abort":true,"error":"secret-payload-do-not-log"}`, tID))},
+		{MachineID: "b", Event: streams.EventClose, Params: json.RawMessage(fmt.Sprintf(`{"ID":%q,"abort":true}`, tID))},
+		{MachineID: "b", Event: nodeproto.MethodNetExposed, Params: json.RawMessage(`{"ports":[]}`)},
+		{MachineID: "a", Event: streams.EventData, Params: json.RawMessage(fmt.Sprintf(`{"id":%q,"data":%q}`, initID, injectedB64))},
+		{MachineID: "a", Event: streams.EventClose, Params: json.RawMessage(fmt.Sprintf(`{"id":%q,"abort":true}`, initID))},
+	}
+	logMark := len(h.logs.since(0))
+	for _, ev := range forged {
+		h.d.Notify(ev)
+	}
+
+	// Verify each dropped notify was logged without params.
+	newLogs := h.logs.since(logMark)
+	if len(newLogs) < len(forged) {
+		t.Fatalf("expected at least %d drop log lines, got %d: %v", len(forged), len(newLogs), newLogs)
+	}
+	for _, line := range newLogs {
+		if strings.Contains(line, "secret-payload-do-not-log") || strings.Contains(line, injectedB64) || strings.Contains(line, string(tID)) {
+			t.Fatalf("drop log leaked params: %q", line)
+		}
+	}
+
+	// 3. Legitimate hub port streams ("p...") still pass through Devices.Notify and serve as FIFO fences proving none
+	// of the forged net-* / net.* events entered either node's queue.
+	hubPayload := []byte("hub-port-bytes")
+	hubData := json.RawMessage(fmt.Sprintf(`{"id":"p-hub-1","data":%q}`, base64.StdEncoding.EncodeToString(hubPayload)))
+	h.d.Notify(devicewire.NodeEvent{MachineID: "b", Event: streams.EventData, Params: hubData})
+	h.d.Notify(devicewire.NodeEvent{MachineID: "b", Event: streams.EventClose, Params: json.RawMessage(`{"id":"p-hub-1"}`)})
+	h.d.Notify(devicewire.NodeEvent{MachineID: "a", Event: streams.EventData, Params: hubData})
+
+	evB := b.waitEvent(t, streams.EventData, "p-hub-1")
+	if !bytes.Equal(evB.data, hubPayload) {
+		t.Fatalf("hub stream on b got %q, want %q", evB.data, hubPayload)
+	}
+	b.waitClose(t, "p-hub-1")
+	evA := a.waitEvent(t, streams.EventData, "p-hub-1")
+	if !bytes.Equal(evA.data, hubPayload) {
+		t.Fatalf("hub stream on a got %q, want %q", evA.data, hubPayload)
+	}
+
+	for _, ev := range b.allEvents() {
+		if strings.HasPrefix(ev.id, nodeproto.NetStreamPrefix) {
+			t.Fatalf("forged net-* stream event reached b: %+v", ev)
+		}
+	}
+	for _, ev := range a.allEvents() {
+		if strings.HasPrefix(ev.id, nodeproto.NetStreamPrefix) {
+			t.Fatalf("forged net-* stream event reached a: %+v", ev)
+		}
+	}
+	b.mu.Lock()
+	bNetEvents := slices.Clone(b.netEvents)
+	b.mu.Unlock()
+	if len(bNetEvents) != 0 {
+		t.Fatalf("forged net.* event reached b: %v", bNetEvents)
+	}
+
+	// 4. The live tunnel is still intact: real initiator traffic flows cleanly to b and ends done with exact bytes.
+	if live := h.d.net.snapshot(); len(live) != 1 || live[0].id != reply.Tunnel {
+		t.Fatalf("live tunnel did not survive forged hub notifies: %+v", live)
+	}
+	realPayload := []byte("still-alive")
+	if err := a.currentPeer().Notify(streams.EventData, map[string]any{"id": initID, "data": base64.StdEncoding.EncodeToString(realPayload)}); err != nil {
+		t.Fatal(err)
+	}
+	gotData := b.waitEvent(t, streams.EventData, string(tID))
+	if !bytes.Equal(gotData.data, realPayload) {
+		t.Fatalf("live tunnel delivered %q, want %q", gotData.data, realPayload)
+	}
+	if err := a.currentPeer().Notify(streams.EventClose, map[string]any{"id": initID}); err != nil {
+		t.Fatal(err)
+	}
+	if cl := b.waitClose(t, string(tID)); cl.abort || cl.errMsg != "" {
+		t.Fatalf("clean close after forged notifies: %+v", cl)
+	}
+	eventually(t, 5*time.Second, "live tunnel audit row done", func() bool {
+		r, ok := h.st.find(string(reply.Tunnel))
+		return ok && r.State == string(nodeproto.NetStateDone) && r.BytesOut == int64(len(realPayload)) && r.BytesIn == 0
+	})
 }

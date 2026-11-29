@@ -12,9 +12,51 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/nodeproto"
+	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/streams"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
+
+// errReservedNetMethod is returned when a generic relay (Devices.Call / Devices.CallNode) tries to invoke a net.*
+// method directly on a node, bypassing tunnel policy and audit.
+var errReservedNetMethod = &rpc.Error{
+	Code:    "forbidden",
+	Message: "only the manager's tunnel bridge may call net.* on a node",
+}
+
+// hubEventBlocked reports whether a hub-relayed devices.notify event targets the manager's reserved net.* methods or
+// net-* tunnel streams and must be dropped before reaching any node queue.
+func hubEventBlocked(event string, params json.RawMessage) bool {
+	if strings.HasPrefix(event, "net.") {
+		return true
+	}
+	if !strings.HasPrefix(event, "stream.") {
+		return false
+	}
+	dec := json.NewDecoder(bytes.NewReader(params))
+	tok, err := dec.Token()
+	if err != nil || tok != json.Delim('{') {
+		return false
+	}
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return false
+		}
+		key, _ := keyTok.(string)
+		var val json.RawMessage
+		if err := dec.Decode(&val); err != nil {
+			return false
+		}
+		if strings.EqualFold(key, "id") {
+			var id string
+			if json.Unmarshal(val, &id) == nil && strings.HasPrefix(id, nodeproto.NetStreamPrefix) {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 // In-memory bridge for tunnels between computers (#18406, docs/protocol/protocol.md "Tunnels between computers (net.*)"):
 // each live tunnel pairs an initiator stream (net-n…) with a target stream (net-m…) on two machines connected to this

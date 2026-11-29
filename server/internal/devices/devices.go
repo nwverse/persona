@@ -723,6 +723,9 @@ func (d *Devices) callNode(ctx context.Context, p devicewire.NodeCall) (json.Raw
 	if strings.HasPrefix(p.Method, "session.codex.takeover.") {
 		return nil, &rpc.Error{Code: "user_confirmation_required", Message: i18n.Err("codex-takeover.user_only").Error()}
 	}
+	if strings.HasPrefix(p.Method, "net.") {
+		return nil, errReservedNetMethod
+	}
 	m := d.machineByID(p.MachineID)
 	if m == nil {
 		return nil, &rpc.Error{Code: devicewire.CodeNoDevice, Message: fmt.Sprintf("no machine %q", p.MachineID)}
@@ -869,6 +872,10 @@ func (d *Devices) Notify(p devicewire.NodeEvent) {
 		}
 	}
 	if strings.HasPrefix(p.Event, "session.codex.takeover.") {
+		return
+	}
+	if hubEventBlocked(p.Event, p.Params) {
+		d.logf("[%s] dropped hub %s for reserved tunnel namespace", p.MachineID, p.Event)
 		return
 	}
 	m := d.machineByID(p.MachineID)
@@ -1104,6 +1111,9 @@ func (d *Devices) NodeAnnounced(id, capability string) bool {
 func (d *Devices) CallNode(ctx context.Context, id, method string, params json.RawMessage) (json.RawMessage, error) {
 	if reservedOwnerControl(method) {
 		return nil, errReservedOwnerControl
+	}
+	if strings.HasPrefix(method, "net.") {
+		return nil, errReservedNetMethod
 	}
 	m := d.machineByID(id)
 	if m == nil {
