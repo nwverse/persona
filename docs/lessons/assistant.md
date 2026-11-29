@@ -1237,7 +1237,6 @@ that starts an Agent readies its start with the same steps as the others (`agent
 `server/internal/assistant/start_host.go`), refuses what it can before anything is recorded, and keeps a definite
 refusal's reason; only an outcome that is really unknown says it is unknown.
 
-
 ## A CLI that ends normally may have answered with its own error (#18444)
 
 Reply translation on an Antigravity launcher failed with a generic 502 while the connection test said the launcher

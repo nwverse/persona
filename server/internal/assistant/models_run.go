@@ -71,8 +71,8 @@ func (s *Service) modelRun(ctx context.Context, c ai.Config, r ai.Request) (ai.R
 		return ai.Reply{}, fmt.Errorf("model.run: bad answer: %w", err)
 	}
 	if kind, words := proto.CLIErrorKind(a.Text); kind != "" {
-		// The CLI ended its run normally with its own error where the answer would be (#18444). Checked here rather than
-		// only on the node, so a computer whose node still returns the line as an answer is covered too.
+		// The CLI ended its run normally with its own error where the answer would be (#18444). Judged here, in the
+		// manager, so every computer's answer is read the same way, an un-updated node's included.
 		return ai.Reply{Model: a.Model, Usage: a.Usage}, s.modelRunAnswerErr(ctx, c, kind, words, a.Text)
 	}
 	return ai.Reply{Text: a.Text, Model: a.Model, Usage: a.Usage}, nil
