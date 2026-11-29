@@ -60,6 +60,7 @@ import persona.core.domain.sort.canChangeModes
 import persona.core.domain.sort.canContinueCodex
 import persona.core.domain.sort.canSwitchListedModes
 import persona.core.domain.sort.canInterrupt
+import persona.core.domain.sort.isForegroundWorking
 import persona.core.domain.sort.canSend
 import persona.core.domain.sort.isStoppedAgent
 import persona.core.domain.sort.TerminalResume
@@ -275,7 +276,6 @@ private fun ChatPage(
         heldChatMessages(undelivered, snapshot.items, pageRequests.messages)
     }
     val messages = held.outbox
-    var undeliveredEdits by flags.undeliveredEdits
     val keptMessages = rememberChatPageKeptMessages(session, renderStyle, snapshot.items, messages, flags.undeliveredEdits)
     val composerDeliveries by pageRequests.composerDeliveries
     val linkContextsState = rememberSaveable(stateSaver = ChatLinkContextsSaver) { mutableStateOf(emptyList<ChatLinkContext>()) }
@@ -330,38 +330,9 @@ private fun ChatPage(
     var sendingId by interactionController.sendingId
     fun removed(message: OutboxMessage) = interactionController.removed(message)
     fun deliveryAction(message: OutboxMessage, action: DeliveryAction) = interactionController.deliveryAction(message, action)
-    fun undeliveredAction(message: UndeliveredMessage, action: DeliveryAction) {
-        val service = chrome.actions ?: return
-        val target = session ?: return
-        if (message.id in undeliveredBusy) return
-        val before = undeliveredEdits[message.id]?.before ?: message
-        undeliveredBusy = undeliveredBusy + message.id
-        scope.launch {
-            try {
-                when (action) {
-                    DeliveryAction.Retry -> {
-                        service.retryUndelivered(target, message.id)
-                        undeliveredEdits = undeliveredEdits + (message.id to UndeliveredEdit(before, message.copy(
-                            state = "waiting", attempts = 0, nextAt = null, error = null)))
-                    }
-                    DeliveryAction.Delete -> {
-                        service.deleteUndelivered(target, message.id)
-                        undeliveredEdits = undeliveredEdits + (message.id to UndeliveredEdit(before, null))
-                    }
-                    else -> return@launch
-                }
-            } catch (e: CancellationException) { throw e }
-            catch (e: Exception) {
-                if (feedback?.failure(e) != true)
-                    notice = res.getString(R.string.chat_undelivered_action_failed, operationFeedback(e).text.resolve(res))
-            } finally {
-                // Summary rows omit undelivered. Reload the complete row even when rev and receipts are unchanged.
-                try { pageSession.refreshDetail() } catch (e: CancellationException) { throw e } catch (_: Exception) { }
-                try { sessions.refresh() } catch (e: CancellationException) { throw e } catch (_: Exception) { }
-                undeliveredBusy = undeliveredBusy - message.id
-            }
-        }
-    }
+    fun undeliveredAction(message: UndeliveredMessage, action: DeliveryAction) = runUndeliveredAction(
+        session, chrome.actions, message, action, scope, res, feedback, flags.undeliveredBusy, flags.undeliveredEdits,
+        pageSession.refreshDetail, sessions::refresh) { notice = it }
     var stackOverlay by flags.stackOverlay
     val overlay = stackOverlay
     val terminalHelpState = flags.terminalHelp
@@ -390,7 +361,7 @@ private fun ChatPage(
     // live one (it folds and opens as while it runs), but nothing is at work, so its line reads "Waiting for you" with no
     // clock, as the header does (web goes by the same state).
     val waitingOnYou = turnWaitsOnYou(session, key, requests)
-    val pageProjection = rememberChatPageProjection(snapshot.items, live, openWork, timeline,
+    val pageProjection = rememberChatPageProjection(snapshot, session, key, requests, live, openWork, timeline,
         projectionVersionState.intValue, flags.projectedFrom)
     val projectedFrom by flags.projectedFrom
     val projection = pageProjection.projection
@@ -480,7 +451,7 @@ private fun ChatPage(
     // for this: a reply drawn as plain text and then as Markdown grows after the list was placed, and in the reversed
     // list that pushes the question off the top (the newest reply is the one that keeps its place).
     val pageFolds = rememberChatPageFolds(key, onTerminal, renderStyle, readOnly, canTerminal, pairingLoader, loader,
-        onResumeInTerminal)
+        onResumeInTerminal, snapshot.history)
     var markdownReadyFor by pageFolds.markdownReadyFor
     val markdownSplit = pageFolds.markdownSplit
     var folding by pageFolds.folding
@@ -508,7 +479,7 @@ private fun ChatPage(
         if (!timeline.freezeChanged(frozenItems)) return
         timelineVersionState.intValue++
         if (currentProjectedFrom !== currentSnapshotItems ||
-            !timeline.matchesLastProjection(currentSnapshotItems, currentLive, currentOpenWork)
+            !timeline.matchesLastProjection(currentSnapshotItems, currentLive, currentOpenWork, pageProjection.currentEmptyGuards.value)
         ) {
             projectionVersionState.intValue++
         }
@@ -517,7 +488,7 @@ private fun ChatPage(
         if (!timeline.followChanged()) return
         timelineVersionState.intValue++
         if (currentProjectedFrom !== currentSnapshotItems ||
-            !timeline.matchesLastProjection(currentSnapshotItems, currentLive, currentOpenWork)
+            !timeline.matchesLastProjection(currentSnapshotItems, currentLive, currentOpenWork, pageProjection.currentEmptyGuards.value)
         ) {
             projectionVersionState.intValue++
         }
@@ -529,17 +500,18 @@ private fun ChatPage(
     fun expand(item: Item) {
         val fold = item.fold ?: return
         if (item.id in folding) return
+        val startedHistory = pageFolds.history.value
         folding = folding + item.id; foldErrors = foldErrors - item.id
         scope.launch {
             try {
-                val page = repository.expandFold(key, item.seq, fold.throughSeq)
-                require(page.isNotEmpty() && page.none { it.kind == "fold" })
-                timeline.unfold(item, page)
-                timelineVersionState.intValue++
-                projectionVersionState.intValue++
-            } catch (e: CancellationException) { throw e }
-            catch (_: Exception) { foldErrors = foldErrors + (item.id to res.getString(R.string.chat_screen_fold_failed)) }
-            finally { folding = folding - item.id }
+                val outcome = fetchFoldItems { repository.expandFold(key, item.seq, fold.throughSeq) }
+                val latestHistory = pageFolds.history.value
+                if (startedHistory != null && latestHistory != null && latestHistory != startedHistory) return@launch
+                when (outcome) {
+                    is FoldExpandOutcome.Loaded -> { timeline.unfold(item, outcome.items); timelineVersionState.intValue++; projectionVersionState.intValue++ }
+                    FoldExpandOutcome.Failed -> foldErrors = foldErrors + (item.id to res.getString(R.string.chat_screen_fold_failed))
+                }
+            } finally { folding = folding - item.id }
         }
     }
     fun toggle(id: String) {
@@ -600,7 +572,7 @@ private fun ChatPage(
     val subagentFolds = pageSubagents.subagentFolds
     val workflowCards = pageSubagents.workflowCards
     val messageActions = rememberChatRowActionPreparation(key, repository, chrome, scope, renderStyle, session,
-        projection, readOnly, canSend, session?.status == "working" || messages.isNotEmpty(), currentItems, messageMenuState) { send(it) }
+        projection, readOnly, canSend, session?.isForegroundWorking == true || messages.isNotEmpty(), currentItems, messageMenuState, pageProjection.emptyGuards, snapshot.ended, snapshot.replaced) { send(it) }
     val messageMenu = messageMenuState
     val viewerState = messageActions.viewer
     var viewer by viewerState
@@ -643,6 +615,18 @@ private fun ChatPage(
     // Drawn whatever the composer area shows: a read-only assistant conversation's task cards open their sheet too. A
     // wide window's page is drawn over the chat instead (below).
     if (pushedDetail == null) taskHost?.let { AssistantTaskSheets(it) }
+    interactionController.routeAttachmentPrompt.value?.let { prompt ->
+        JDialog(
+            onDismiss = { interactionController.routeAttachmentPrompt.value = null },
+            title = res.getString(R.string.chat_tasks_route_attachment_title, prompt.title),
+            text = res.getString(R.string.chat_tasks_route_attachment_body),
+            confirm = res.getString(R.string.chat_tasks_route_attachment_persona) to prompt.sendToPersona,
+            dismiss = res.getString(R.string.chat_tasks_route_attachment_task) to {
+                interactionController.routeAttachmentPrompt.value = null
+                openTaskChatOrDetail(taskHost, prompt.todoId)
+            },
+        )
+    }
     if (backgroundOpen) CompositionLocalProvider(LocalAssistantTaskHost provides taskHost) {
         AssistantBackgroundRecords(assistantPresentation.background, key, loader,
             onToggle = ::toggle, onFold = ::expand, folding = folding, foldErrors = foldErrors, hideTaskPrompts = foldsBackground,
@@ -895,7 +879,8 @@ private fun ChatPage(
                             return@footer
                         }
                         ChatFooterColumn(trayFooterBudget, Modifier.onSizeChanged { footerHeight = it.height }) {
-                            if (renderStyle == ChatRenderStyle.Assistant && (status.submitting || status.processing ||
+                            if (renderStyle == ChatRenderStyle.Assistant && (status.submitting ||
+                                    (status.processing && keptMessages.none { it.hasDeliveryReason }) ||
                                     (status.unconfirmed && sendReceipts.isNotEmpty()))) StatusLine(status)
                             if (renderStyle != ChatRenderStyle.Assistant) ChatSessionStatusLine(status, session, snapshot.turnDurationSeconds, projection.turns.lastOrNull()?.toolCount ?: 0,
                                 onDetails = { statusSheet = true }, terminal = terminal, draftSaveError = statusBindings.draftSaveError,
@@ -1058,8 +1043,7 @@ private fun ChatPage(
                                 val claudeCommands = session?.canTypeClaudeCommands == true
                                 // Brief and Board's "Mode" sheet: a permission mode, an effort or a model to change (a
                                 // listed model needs the computer's launcher lists), or the modes a provider lists (#8261).
-                                val modeSheet = session != null && (session.canChangeModes || session.canChangeEffortOnly ||
-                                    session.canSwitchListedModes || (chrome.worktrees != null && SessionModes.listsModels(session)))
+                                val modeSheet = SessionModes.hasModeSheet(session, chrome.worktrees != null)
                                 // Persona's queue: its own messages, then those relayed from elsewhere, under its entries and right
                                 // above the composer, as iOS's footer has it (every style: it is behaviour; each draws its own strip, #4339 C6).
                                 if (renderStyle == ChatRenderStyle.Assistant && SlashCommand.mainSuggestions(composer.value.text,
@@ -1068,9 +1052,12 @@ private fun ChatPage(
                                     ChatQueueStrip(session, chrome.actions, composer, { notice = it }, sessions::refresh,
                                         imageLimits = imageLimits,
                                         onRestoreContexts = { restored -> linkContexts = restored.fold(linkContexts, ::withQuote) })
+                                if (renderStyle == ChatRenderStyle.Assistant || session?.assistant == true) ChatDeliveryBanner(
+                                    keptMessages, undeliveredBusy, canSend, if (readOnly || chrome.actions == null) null else ::undeliveredAction,
+                                    Modifier.padding(horizontal = Tokens.Space.m))
                                 if (embedded && assistantChat) LocalMainChatGuidance.current?.invoke()
                                 val offlineHint = if (agentChat) offlineAgentPlaceholder(session, machine, heldActions != null) else null
-                                LargeWindowComposer(key, composer, session?.status == "working" && !(agentChat && machine?.online == false),
+                                LargeWindowComposer(key, composer, session?.isForegroundWorking == true && !(agentChat && machine?.online == false),
                                     sending || submittedDraft != null,
                                     // /clear and /model type into Claude's pane: Claude in a terminal engine only (positive check).
                                     canClear = clearingPane == null && session?.canTypeClaudeCommands == true,

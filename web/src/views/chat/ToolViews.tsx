@@ -1,10 +1,16 @@
 // Out-of-band declarative UI cards attached to tool calls (#14730, #14998): rendered in a turn between work rows
 // and the final assistant answer through view-sections-lazy so first-screen bundle limits stay intact.
-import { memo } from "react";
+import { memo, useMemo } from "react";
 import { t } from "../../i18n";
 import { ExtensionOwnerScope } from "../../lib/extension-owner";
-import type { TurnToolView } from "../../lib/turn-tool-views";
+import { turnToolViews, type TurnToolView } from "../../lib/turn-tool-views";
+import type { Step } from "../../lib/turns";
 import { INERT, ViewSections } from "../extensions/view-sections-lazy";
+
+export function TurnToolViews({ steps, mid, sid }: { steps: readonly Step[]; mid: string; sid: string }) {
+  const views = useMemo(() => turnToolViews(steps, mid, sid), [steps, mid, sid]);
+  return <ToolViews views={views} />;
+}
 
 export const ToolViews = memo(function ToolViews({ views }: { views: readonly TurnToolView[] }) {
   if (!views.length) return null;

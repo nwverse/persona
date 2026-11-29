@@ -114,4 +114,51 @@ describe("legacy integration destinations", () => {
       act(() => chooseManager(null));
     }
   });
+
+  it("keeps legacy Connectors Mail and Lark Gateway views 100% unchanged when v2 props are omitted", async () => {
+    if (installedMailbox) {
+      await preloadMailbox("Settings");
+      await preloadMailbox("InboxSwitch");
+    }
+    fetcher.mockImplementation(async (url: string) => {
+      if (url.includes("/mail/accounts")) {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ accounts: [{ id: "m1", email: "alice@example.com", provider: "imap", status: "ok" }] }) };
+      }
+      if (url.includes("/lark/status")) {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ configured: true, connected: true, name: "Team Lark" }) };
+      }
+      if (url.includes("/lark/accounts")) {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ default: 1, accounts: [{ id: 1, name: "Alice", signed_in: true, unread: 2 }] }) };
+      }
+      if (url.includes("/connectors")) {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ connectors: [{ id: "mail", inbox: true }] }) };
+      }
+      return { ok: true, status: 200, text: async () => JSON.stringify({ bindings: [] }) };
+    });
+
+    if (installedMailbox) {
+      act(() => root.render(<Connectors open="mail" onOpen={() => {}} />));
+      await flush();
+      await act(async () => vi.dynamicImportSettled());
+      await flush();
+      const mailGroup = host.querySelector('[data-settings-group="mail"]')!;
+      expect(mailGroup).not.toBeNull();
+      // Legacy Mail still has header "+ Add email" button and inline inbox switch + ExternalSourceSettingsEntry.
+      expect(mailGroup.textContent).toContain(t("settings-connectors.add_mail"));
+      expect(mailGroup.textContent).toContain(t("settings-hubconnector.to_inbox"));
+      expect(host.querySelector("[data-external-source-settings]")).not.toBeNull();
+    }
+
+    act(() => root.render(<Connectors open="lark" onOpen={() => {}} />));
+    await flush();
+    await act(async () => vi.dynamicImportSettled());
+    await flush();
+    const larkGroup = host.querySelector('[data-settings-group="lark"]')!;
+    expect(larkGroup).not.toBeNull();
+    // Legacy Lark Gateway still has inline status header, local refresh button, expanded 4 USES lines, and ExternalSourceSettingsEntry.
+    expect(larkGroup.querySelector(`button[aria-label="${t("settings-connectors.recheck")}"]`)).not.toBeNull();
+    expect(larkGroup.textContent).toContain(t("settings-connectors.lark_uses"));
+    expect(larkGroup.textContent).toContain(t("settings-connectors.use_inbox_detail"));
+    expect(host.querySelector("[data-external-source-settings]")).not.toBeNull();
+  });
 });

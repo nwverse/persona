@@ -25,6 +25,7 @@
   "new_version": "新しいバージョン {version}",
   "saved_restart": "保存しました。拡張機能が再起動します",
   "not_saved": "保存できませんでした：{error}",
+  "config_conflict_review": "別の場所で設定が変わりました。現在の設定を確認して、もう一度保存してください。編集中の内容は残っています。",
   "auto_upgrade_on": "自動アップグレードをオンにしました",
   "auto_upgrade_off": "自動アップグレードをオフにしました",
   "auto_upgrade_on_failed": "自動アップグレードをオンにできませんでした：{error}",

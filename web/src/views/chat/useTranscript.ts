@@ -33,22 +33,31 @@ const LARGE_ITEMS_BATCH_THRESHOLD = 100;
 // can land after a newer one and roll its own view and the shared page cache back to a stale snapshot.
 interface PageReadHub {
   committed: number;
+  reading: Set<AbortSignal>;
   listeners: Set<(page: ItemsPage) => void>;
+  idle: Set<() => void>;
 }
 const pageReadHubs = new Map<string, PageReadHub>();
 let nextPageReadTicket = 0;
 
-function listenPageReads(key: string, listener: (page: ItemsPage) => void): () => void {
+function listenPageReads(key: string, listener: (page: ItemsPage) => void, onIdle: () => void): [PageReadHub, () => void] {
   let hub = pageReadHubs.get(key);
   if (!hub) {
-    hub = { committed: 0, listeners: new Set() };
+    hub = { committed: 0, reading: new Set(), listeners: new Set(), idle: new Set() };
     pageReadHubs.set(key, hub);
   }
   hub.listeners.add(listener);
-  return () => {
+  hub.idle.add(onIdle);
+  return [hub, () => {
     hub.listeners.delete(listener);
+    hub.idle.delete(onIdle);
     if (!hub.listeners.size && pageReadHubs.get(key) === hub) pageReadHubs.delete(key);
-  };
+  }];
+}
+
+function finishPageRead(hub: PageReadHub, signal: AbortSignal): void {
+  if (!hub.reading.delete(signal) || hub.reading.size > 0) return;
+  for (const fn of [...hub.idle]) fn();
 }
 
 function publishPageRead(key: string, ticket: number, page: ItemsPage): void {
@@ -255,7 +264,10 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
       }
     };
     replacing.current = false;
+    const pageReadKey = sessionPath(mid, sid);
     const ctl = new AbortController();
+    let pullCtl: AbortController | undefined;
+    let pendingGapFill = false;
     const itemCoalescer = createItemCoalescer(apply);
     coalescer.current = itemCoalescer;
     // Older pages and folds still on their way were asked for from what is shown now: they must not land on what replaces it.
@@ -269,6 +281,9 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
       dead = true;
       cancelSave();
       clearTimeout(handoffTimer);
+      pendingGapFill = false;
+      finishPageRead(pageHub, ctl.signal);
+      pullCtl?.abort();
       ctl.abort();
       itemCoalescer.cancel();
       if (coalescer.current === itemCoalescer) coalescer.current = null;
@@ -389,6 +404,8 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
       replacementReplay = undefined;
       pendingDelta = undefined;
       pendingEnd = false;
+      pendingGapFill = false;
+      pullCtl?.abort();
       clearTimeout(gapTimer.current);
       gapTimer.current = undefined;
       if (cacheScope) discardFeedCache(cacheScope);
@@ -478,10 +495,11 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
     const pull = async (): Promise<number> => {
       const version = pageRequest;
       const sent = revs.sending();
+      const sig = (pullCtl = new AbortController()).signal;
       let fresh = 0;
-      for (let n = 0; n < 8 && !dead; n++) {
-        const p = await api<ItemsPage>(`${sessionPath(mid, sid)}/items?after_seq=${covered.current}&lazy_images=1`, { signal: ctl.signal, dedupe: false });
-        if (dead || version !== pageRequest) return fresh;
+      for (let n = 0; n < 8 && !dead && !sig.aborted; n++) {
+        const p = await api<ItemsPage>(`${pageReadKey}/items?after_seq=${covered.current}&lazy_images=1`, { signal: sig, dedupe: false });
+        if (dead || version !== pageRequest || sig.aborted) return fresh;
         if (p.history && history.current && p.history !== history.current) {
           rewritten(p.history);
           return fresh;
@@ -503,23 +521,36 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
           return fresh;
         }
       }
-      if (!dead && version === pageRequest) rewritten(history.current);
+      if (!dead && version === pageRequest && !sig.aborted) rewritten(history.current);
       return fresh;
     };
     // Every automatic read of what came after goes through the session's gate (lib/pull-gate.ts): one at a time across
     // this tab's views of the session, and after a failure the next waits longer (#13677).
     const gateKey = gateKeyOf("after", mid, sid);
+    const pullBlocked = () => dead || !ready || replacing.current || pageHub.reading.size > 0;
     const gatedPull = (): Promise<number> | undefined => {
-      if (startPull(gateKey, Date.now()) > 0) return undefined;
+      if (pullBlocked() || startPull(gateKey, Date.now()) > 0) return undefined;
       return pull().then(
         (fresh) => { endPull(gateKey, "ok", Date.now()); return fresh; },
         (e: unknown) => { endPull(gateKey, isAbort(e) ? "aborted" : "failed", Date.now()); throw e; },
       );
     };
     const queueGapFill = () => {
+      if (dead || replacing.current) return;
+      // Defer gap fills discovered while any readPage() is in flight (including commitPage() itself) until reads settle.
+      if (!ready || pageHub.reading.size > 0) {
+        pendingGapFill = true;
+        return;
+      }
+      pendingGapFill = false;
       // Schedule once per gap so frequent pushes cannot postpone the fill.
       gapTimer.current ??= window.setTimeout(() => {
         gapTimer.current = undefined;
+        if (dead || replacing.current) return;
+        if (!ready || pageHub.reading.size > 0) {
+          pendingGapFill = true;
+          return;
+        }
         void gatedPull()?.catch(() => {});
       }, 1500);
     };
@@ -529,9 +560,10 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
     });
 
     // The safety net (lib/stale-page.ts): the list says the transcript grew past what we hold and no push came. Not while
-    // a refused first read waits for the backlog: that read is the one asked for, and the runtime refuses this one too.
+    // a refused first read waits for the backlog, while any view of this session is already running readPage(), or before
+    // a first page/replay established an authoritative cursor (avoiding after_seq=0 full scans after a slow timeout).
     const checkStale = () => {
-      if (dead || !ready || refused || replacing.current) return;
+      if (pullBlocked() || refused || (!authoritative && !covered.current)) return;
       const now = Date.now();
       const asked = updatedAt.current;
       if (!shouldPull({
@@ -665,6 +697,7 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
         cancelSave();
         queueGapFill();
       } else {
+        pendingGapFill = false;
         cancelSave();
         save();
         covered.current = Math.max(replace ? 0 : covered.current, p.to_seq ?? Math.max(0, ...batch.map((i) => i.seq)));
@@ -678,14 +711,15 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
       pendingEnd = false;
     }
 
-    const pageReadKey = sessionPath(mid, sid);
-    const offPageReads = listenPageReads(pageReadKey, (p) => {
+    const [pageHub, offPageReads] = listenPageReads(pageReadKey, (p) => {
       if (dead) return;
       if (pendingHistory && p.history && pendingHistory !== p.history) {
         rewritten(); // Take a fresh snapshot after both conflicting observations.
         return;
       }
       commitPage(p);
+    }, () => {
+      if (pendingGapFill && !pullBlocked()) queueGapFill();
     });
 
     async function readPage(openWatch = true, options?: { forceResubscribe?: boolean }) {
@@ -695,12 +729,18 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
       const version = ++pageRequest;
       const ticket = ++nextPageReadTicket;
       ready = false;
+      pendingGapFill = false;
+      pullCtl?.abort();
+      clearTimeout(gapTimer.current);
+      gapTimer.current = undefined;
       historyMissing.current = true;
       if (!itemsRef.current.length && !liveRaw.current) setLoading(true);
       clearTimeout(refused);
       refused = undefined;
+      if (dead) return;
+      pageHub.reading.add(ctl.signal);
       try {
-        const p = await api<ItemsPage>(`${sessionPath(mid, sid)}/items?${PAGE}`, { signal: ctl.signal, dedupe: false });
+        const p = await api<ItemsPage>(`${pageReadKey}/items?${PAGE}`, { signal: ctl.signal, dedupe: false });
         if (dead || version !== pageRequest) return;
         publishPageRead(pageReadKey, ticket, p);
         revs.answered(sent);
@@ -729,6 +769,7 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
           lastArrival = Date.now();
           ready = true;
         }
+        if (version === pageRequest) finishPageRead(pageHub, ctl.signal);
       }
       if (!dead && version === pageRequest && (openWatch || before !== history.current)) {
         if (options?.forceResubscribe && subscribed && !readOnly && !conversationDeleted(mid, sid)) {
@@ -753,6 +794,9 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
       flushSave();
       dead = true;
       invalidateHistoryReads();
+      pendingGapFill = false;
+      finishPageRead(pageHub, ctl.signal);
+      pullCtl?.abort();
       ctl.abort();
       offDeleted();
       off();

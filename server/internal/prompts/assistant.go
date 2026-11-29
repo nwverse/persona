@@ -69,6 +69,11 @@ type AssistantClaudeMD struct {
 	// PhoneTools reports a real device phone_* tool other than calendar, whose query guidance is gated separately.
 	// Always-available write-queue tools and a lone calendar tool do not enable unrelated iPhone procedures.
 	PhoneTools bool
+	// PhoneLocationReminders gates location-based reminder procedures on phone_reminders_create being available.
+	PhoneLocationReminders bool
+	// PhoneSystemOps gates iPhone system operation procedures (contacts, messages, calls, maps, media, alarms,
+	// shortcuts, home) on at least one corresponding device tool being available.
+	PhoneSystemOps bool
 	// PhoneCalendar keeps calendar-specific guidance conditional on that device tool being available.
 	PhoneCalendar bool
 	// PhoneCalendarWrite keeps the exact-occurrence safeguards when only calendar update/delete tools are mounted.
@@ -264,6 +269,7 @@ type SnapshotTask struct {
 	ID, Title, State string
 	Machine, Session string // its latest agent, when it has one
 	Last             string // what that agent said last, in a line
+	PlacementWait    string // additional placement detail when another state takes precedence
 	// Doing: the step that agent is on (its latest tool call, transcript.Activity) while it works or has said nothing
 	// yet, and DoingFor how long that step has gone on ("3 minutes"), "" when unknown or not working.
 	Doing, DoingFor string

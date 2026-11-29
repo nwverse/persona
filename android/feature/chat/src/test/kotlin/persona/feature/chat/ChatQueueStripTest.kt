@@ -27,6 +27,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import kotlinx.coroutines.CompletableDeferred
 import org.junit.Test
 import persona.core.contracts.ImagePayload
 import persona.core.contracts.ProtocolCompatibility
@@ -60,8 +61,19 @@ class ChatQueueStripTest {
         override suspend fun verify(session: Session, action: ChatAction): ChatActionResult = ChatActionResult.Done
         /** The photos the hub returns beside the queue (a Persona conversation's), by message. */
         var photos: List<List<ImagePayload>?> = emptyList()
-        override suspend fun editQueue(session: Session, keep: List<Int>): QueueEdit { kept += keep; return QueueEdit(session.queued.orEmpty(), photos) }
-        override suspend fun sendQueuedNow(session: Session) { refusal?.let { throw it }; sentNow++ }
+        var editFailure: Exception? = null
+        var gate: CompletableDeferred<Unit>? = null
+        override suspend fun editQueue(session: Session, keep: List<Int>): QueueEdit {
+            gate?.await()
+            editFailure?.let { throw it }
+            kept += keep
+            return QueueEdit(session.queued.orEmpty(), photos)
+        }
+        override suspend fun sendQueuedNow(session: Session) {
+            gate?.await()
+            refusal?.let { throw it }
+            sentNow++
+        }
     }
 
     private class Refusal(override val status: Int?, override val code: String?, message: String) : Exception(message), HubCodedFailure
@@ -121,6 +133,9 @@ class ChatQueueStripTest {
         assertEquals(1, queue.sentNow)
         assertEquals(listOf("已立即发给 Agent"), notices)
         rule.onAllNodes(isDialog()).assertCountEquals(0)
+        // Optimistic hide clears after the settle window when the hub snapshot did not change.
+        rule.mainClock.advanceTimeBy(QUEUE_HOLD_MS + 100L)
+        rule.waitForIdle()
         queue.refusal = Refusal(409, "nothing_queued", "排队里已经没有消息了")
         rule.onNodeWithText("立即发送").performClick()
         rule.waitForIdle()
@@ -139,6 +154,8 @@ class ChatQueueStripTest {
         rule.onNodeWithContentDescription("第 1 条：先跑测试").performClick()
         rule.onNodeWithText("上移").assertIsNotEnabled()
         rule.onNodeWithText("下移").assertIsEnabled().performClick()
+        rule.waitForIdle()
+        rule.mainClock.advanceTimeBy(QUEUE_HOLD_MS + 100L)
         rule.waitForIdle()
         rule.onNodeWithContentDescription("第 2 条：再改 README").performClick()
         rule.onNodeWithText("上移").performClick()
@@ -234,11 +251,15 @@ class ChatQueueStripTest {
         rule.onNodeWithText("下移").assertIsNotEnabled()
         rule.onNodeWithText("上移").assertIsEnabled().performClick()
         rule.waitForIdle()
+        rule.mainClock.advanceTimeBy(QUEUE_HOLD_MS + 100L)
+        rule.waitForIdle()
         rule.onNodeWithContentDescription("第 1 条：顺便把下周三的会也挪到下午").performClick()
         rule.onNodeWithText("删除").performClick()
         rule.waitForIdle()
         assertEquals(listOf(listOf(1, 0), listOf(1)), queue.kept)
         assertEquals("已从队列删除", notices.last())
+        rule.mainClock.advanceTimeBy(QUEUE_HOLD_MS + 100L)
+        rule.waitForIdle()
         // Send Now hands over the queue at one press, speaking Persona's words and not the agent's (#7170).
         assertSendNowSpeaks(res.getString(R.string.chat_queue_send_now_message_persona, "Persona"))
         rule.onNodeWithText(res.getString(R.string.chat_queue_send_now_message)).assertDoesNotExist()
@@ -283,6 +304,8 @@ class ChatQueueStripTest {
             rule.onNodeWithContentDescription("第 2 条：再查一下航班").performClick()
             rule.onNodeWithText("下移").assertIsNotEnabled()
             rule.onNodeWithText("上移").performClick()
+            rule.waitForIdle()
+            rule.mainClock.advanceTimeBy(QUEUE_HOLD_MS + 100L)
             rule.waitForIdle()
         }
         assertEquals(listOf(listOf(1, 0), listOf(1, 0)), queue.kept)
@@ -399,6 +422,8 @@ class ChatQueueStripTest {
         assertEquals(listOf(listOf(1)), queue.kept)
         // One with no photos brings none.
         notices.clear()
+        rule.mainClock.advanceTimeBy(QUEUE_HOLD_MS + 100L)
+        rule.waitForIdle()
         rule.onNodeWithContentDescription("第 2 条", substring = true).performClick()
         rule.onNodeWithText("撤回编辑").performClick()
         rule.waitUntil(10_000) { notices.isNotEmpty() }
@@ -704,6 +729,8 @@ class ChatQueueStripTest {
         assertEquals("Legacy quoted body", restoredContexts.single().text)
 
         // Row 2 (quote-only): Copy puts clean quoted content on the clipboard, Edit restores context without stand-in text.
+        rule.mainClock.advanceTimeBy(QUEUE_HOLD_MS + 100L)
+        rule.waitForIdle()
         rule.onNodeWithContentDescription("第 2 条：上下文 · 设计文档").performClick()
         rule.waitForIdle()
         rule.onNodeWithText("拷贝").performClick()
@@ -719,6 +746,8 @@ class ChatQueueStripTest {
         assertEquals("3600@0", restoredContexts[1].msg)
 
         // Relayed row with legacy context renders and copies clean text with no raw XML.
+        rule.mainClock.advanceTimeBy(QUEUE_HOLD_MS + 100L)
+        rule.waitForIdle()
         rule.onNodeWithContentDescription("还有 1 条别的对话在排队").performClick()
         rule.waitForIdle()
         rule.onAllNodesWithText("-context", substring = true).assertCountEquals(0)
@@ -727,5 +756,112 @@ class ChatQueueStripTest {
         rule.onNodeWithText("拷贝").performClick()
         rule.waitForIdle()
         assertEquals("来自「早报」：会议纪要已整理", clipboard.primaryClip?.getItemAt(0)?.text?.toString())
+    }
+
+    @Test fun deleteHidesRowAtZeroMsHidesLastRowAndRollsBackOnFailure() {
+        val gate = CompletableDeferred<Unit>()
+        val queue = Queue().apply {
+            this.gate = gate
+            editFailure = java.io.IOException("network down")
+        }
+        val notices = mutableListOf<String>()
+        val single = claude.copy(queued = listOf("唯一一条"))
+        rule.setContent {
+            PersonaTheme(style = AppStyle.Glass, reduceMotion = true) {
+                ChatQueueStrip(single, queue, ChatComposerState(), { notices += it }, {}, initiallyExpanded = true)
+            }
+        }
+        rule.onNodeWithContentDescription("第 1 条：唯一一条").performClick()
+        rule.onNodeWithText("删除").performClick()
+        rule.waitForIdle()
+        // Hidden immediately at 0ms before editQueue completes.
+        rule.onNodeWithContentDescription("第 1 条：唯一一条").assertDoesNotExist()
+        rule.onNodeWithText("立即发送").assertDoesNotExist()
+
+        // Failure rolls back the row immediately and reports the error notice.
+        gate.complete(Unit)
+        rule.waitUntil(10_000) { notices.isNotEmpty() }
+        rule.waitForIdle()
+        rule.onNodeWithContentDescription("第 1 条：唯一一条").assertExists()
+        assertTrue(notices.last().startsWith(res.getString(R.string.chat_queue_failed, "")))
+    }
+
+    @Test fun editHidesRowAtZeroMsAndRollsBackOnFailure() {
+        val gate = CompletableDeferred<Unit>()
+        val queue = Queue().apply {
+            this.gate = gate
+            editFailure = java.io.IOException("timeout")
+        }
+        val notices = mutableListOf<String>()
+        rule.setContent {
+            PersonaTheme(style = AppStyle.Glass, reduceMotion = true) {
+                ChatQueueStrip(claude, queue, ChatComposerState(), { notices += it }, {}, initiallyExpanded = true)
+            }
+        }
+        rule.onNodeWithContentDescription("第 1 条：先跑测试").performClick()
+        rule.onNodeWithText("撤回编辑").performClick()
+        rule.waitForIdle()
+        // Target row is hidden at 0ms while editQueue is still in flight; remaining rows shift up.
+        rule.onNodeWithContentDescription("第 1 条：再改 README").assertExists()
+        rule.onNodeWithContentDescription("第 2 条：最后提交").assertExists()
+        rule.onAllNodesWithText("先跑测试").assertCountEquals(0)
+
+        // Failure restores the row and surfaces the error notice.
+        gate.complete(Unit)
+        rule.waitUntil(10_000) { notices.isNotEmpty() }
+        rule.waitForIdle()
+        rule.onNodeWithContentDescription("第 1 条：先跑测试").assertExists()
+        assertTrue(notices.last().startsWith(res.getString(R.string.chat_queue_failed, "")))
+    }
+
+    @Test fun sendNowHidesOwnRowsAtZeroMsAndRollsBackOnRefusal() {
+        val gate = CompletableDeferred<Unit>()
+        val queue = Queue().apply {
+            this.gate = gate
+            refusal = Refusal(409, "nothing_queued", "排队里已经没有消息了")
+        }
+        val notices = mutableListOf<String>()
+        rule.setContent {
+            PersonaTheme(style = AppStyle.Glass, reduceMotion = true) {
+                ChatQueueStrip(claude, queue, ChatComposerState(), { notices += it }, {}, initiallyExpanded = true)
+            }
+        }
+        rule.onNodeWithText("立即发送").performClick()
+        rule.waitForIdle()
+        // All own rows are hidden immediately while sendQueuedNow is suspended.
+        rule.onNodeWithContentDescription("第 1 条：先跑测试").assertDoesNotExist()
+        rule.onNodeWithText("立即发送").assertDoesNotExist()
+
+        // 409 refusal rolls back the rows and shows the hub's words.
+        gate.complete(Unit)
+        rule.waitUntil(10_000) { notices.isNotEmpty() }
+        rule.waitForIdle()
+        rule.onNodeWithContentDescription("第 1 条：先跑测试").assertExists()
+        assertEquals("排队里已经没有消息了", notices.last())
+    }
+
+    @Test fun ownCountShrinkReleasesOptimisticHoldWithoutIndexOutOfBounds() {
+        val queue = Queue()
+        var session by mutableStateOf(persona.copy(queued = listOf("第一条", "第二条"), queuedRelayed = 0))
+        rule.setContent {
+            PersonaTheme(style = AppStyle.Glass, reduceMotion = true) {
+                ChatQueueStrip(session, queue, ChatComposerState(), {}, {}, initiallyExpanded = true)
+            }
+        }
+        // Delete index 0 -> optimistic hold keeps index [1] ("第二条").
+        rule.onNodeWithContentDescription("第 1 条：第一条").performClick()
+        rule.onNodeWithText("删除").performClick()
+        rule.waitForIdle()
+        rule.onNodeWithContentDescription("第 1 条：第二条").assertExists()
+        rule.onAllNodesWithText("第一条").assertCountEquals(0)
+
+        // Hub raises queuedRelayed to 1 while queued strings stay identical (own shrinks from 2 to 1).
+        // Index 1 is now out-of-bounds for own; hold must release cleanly without crashing and unlock row 0.
+        session = session.copy(queuedRelayed = 1)
+        rule.waitForIdle()
+        rule.onNodeWithContentDescription("第 1 条：第一条").assertExists()
+        rule.onNodeWithContentDescription("第 1 条：第一条").performClick()
+        rule.waitForIdle()
+        rule.onNodeWithText("删除").assertIsEnabled()
     }
 }

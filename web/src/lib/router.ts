@@ -46,6 +46,8 @@ export type Route =
   // `manager`: whose item it is when that is another manager than the default (`?manager=`, docs/assistant/managers.md
   // "Clients"): two managers may list the same id
   | { name: "inbox"; id?: string; manager?: string }
+  // First-class Messages surface: aggregates enabled `contributes.messaging` sources, AI assistants, and coding Agents.
+  | { name: "messages"; path: string[] }
   | { name: "starred" }
   | { name: "routines" }
   | { name: "kb"; kind?: string; id?: string }
@@ -133,6 +135,7 @@ export function parse(path: string, search = ""): Route {
     const manager = p[1] ? new URLSearchParams(search).get("manager") : null;
     return manager ? { name: "inbox", id: p[1], manager } : { name: "inbox", id: p[1] };
   }
+  if (p[0] === "messages") return { name: "messages", path: p.slice(1) };
   if (p[0] === "starred" && p.length === 1) return { name: "starred" };
   if (p[0] === "routines") return { name: "routines" };
   // An entry of a kind only a feature module draws is unknown while that module is off. Existing recordings are the
@@ -241,6 +244,8 @@ export function routePath(r: Route): string {
       return "/assistant";
     case "inbox":
       return r.id ? `/inbox/${encodeURIComponent(r.id)}${r.manager ? `?manager=${encodeURIComponent(r.manager)}` : ""}` : "/inbox";
+    case "messages":
+      return r.path.length ? `/messages/${r.path.map(encodeURIComponent).join("/")}` : "/messages";
     case "starred":
       return "/starred";
     case "routines":
@@ -321,6 +326,12 @@ if (typeof addEventListener !== "undefined") {
     revision++;
     listeners.forEach((l) => l());
   });
+}
+
+/** Redirect the entry just reached by Back or Forward, keeping scroll restoration on its final URL. */
+export function replaceReturnedEntry(url: string, state: unknown) {
+  history.replaceState(state, "", url);
+  returnedTo = location.pathname + location.search;
 }
 
 /** Whether the page now at the address was reached by Back / Forward (once: the next call says no). */

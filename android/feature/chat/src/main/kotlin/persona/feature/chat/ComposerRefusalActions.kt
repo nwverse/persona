@@ -44,7 +44,15 @@ internal fun ComposerRefusalActions(
         when (code) {
             "input_draft" -> Text(stringResource(if (refusal?.clearable.isNullOrEmpty())
                 R.string.chat_refusal_draft_terminal else R.string.chat_refusal_draft_clearable), style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink2)
-            "dialog_open" -> Text(stringResource(R.string.chat_refusal_dialog_open), style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink2)
+            "dialog_open" -> {
+                val dialog = refusal?.dialog?.trim()?.takeIf { it.isNotEmpty() }
+                Text(
+                    if (dialog != null) stringResource(R.string.chat_refusal_dialog_open_named, dialog)
+                    else stringResource(R.string.chat_refusal_dialog_open),
+                    style = PersonaTheme.type.caption,
+                    color = PersonaTheme.palette.ink2,
+                )
+            }
         }
         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
             if (canSend && code == "input_draft" && !refusal?.clearable.isNullOrEmpty()) JButton(stringResource(R.string.chat_refusal_clear_and_send), { confirm = true }, size = JButtonSize.Small, kind = JButtonKind.Secondary, enabled = !busy)

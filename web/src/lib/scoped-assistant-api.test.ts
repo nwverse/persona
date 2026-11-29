@@ -58,16 +58,18 @@ it("names an owned default explicitly while current follows the sidebar at bindi
   expect(fetcher.mock.calls.filter(targetRequest).map(([, init]) => manager(init))).toEqual([work.id, work.id, home.id, home.id]);
 });
 
-it("starts headerless with one installed assistant and verifies the same owner before sending queued work after expansion", async () => {
+it("names the only installed assistant even when another becomes the default before the browser learns about it", async () => {
   setRoster({ default: home.id, managers: [home, { ...work, installing: "2030-01-01T00:00:00Z" }] });
-  hub();
+  let hubDefault = home.id;
+  const fetcher = hub((_, init) => json({ manager: manager(init) ?? hubDefault }));
   const client = bindScopedAssistant(currentAssistant, resource);
-  await expect(client.request(path)).resolves.toEqual({ manager: null });
-  const queuedSave = () => client.request(`${path}/notes`, write);
+  await expect(client.request(path)).resolves.toEqual({ manager: home.id });
+  hubDefault = work.id;
+  await expect(client.request(`${path}/notes`, write)).resolves.toEqual({ manager: home.id });
 
   setRoster({ ...roster, default: work.id });
-  await expect(queuedSave()).resolves.toEqual({ manager: home.id });
   await expect(bindScopedAssistant(currentAssistant, resource).request(path)).resolves.toEqual({ manager: work.id });
+  expect(fetcher.mock.calls.filter(targetRequest).map(([, init]) => manager(init))).toEqual([home.id, home.id, work.id]);
 });
 
 it("uses the historical request on a legacy hub and requires reopening an unverified target if the discovered default differs", async () => {
@@ -83,28 +85,31 @@ it("uses the historical request on a legacy hub and requires reopening an unveri
   await expect(defaultOwner().request(path)).resolves.toEqual({ manager: home.id });
 });
 
-it("keeps a target pending on roster failure and refuses an ambiguous headerless route", async () => {
+it("keeps a target pending on roster failure and refuses an ambiguous legacy fallback", async () => {
   const fetcher = hub(() => json({ error: "Unavailable" }, 503));
   const client = defaultOwner();
   await expect(client.request(path)).rejects.toMatchObject({ status: 503 });
   expect(fetcher.mock.calls.map(([url]) => url)).toEqual(["/api/v1/managers"]);
 
-  setRoster({ default: home.id, managers: [home] });
+  hub((url) => url.endsWith("/managers") ? json({ error: "Missing route" }, 404) : json({}));
   const unpin = pinManager(path, work.id);
-  await expect(client.request(path)).rejects.toBeInstanceOf(AssistantScopeUnverified);
+  const legacy = vi.fn(async () => ({}));
+  await expect(client.request(path, undefined, legacy)).rejects.toBeInstanceOf(AssistantScopeUnverified);
+  expect(legacy).not.toHaveBeenCalled();
+  hub();
+  await expect(client.request(path)).resolves.toEqual({ manager: null });
   unpin();
   await expect(client.request(`${path}?manager=work`)).rejects.toBeInstanceOf(AssistantScopeUnverified);
   expect(fetcher.mock.calls.filter(targetRequest)).toHaveLength(0);
-  hub();
-  await expect(client.request(path)).resolves.toEqual({ manager: null });
 });
 
-it("ignores an unheaded response after roster expansion and rereads the original target by name", async () => {
-  setRoster({ default: home.id, managers: [home] });
+it("ignores a legacy response once the hub supplies a roster and rereads the original target by name", async () => {
   const late = deferred<Response>();
-  const fetcher = hub((_, init) => manager(init) ? json({ manager: manager(init) }) : late.promise);
+  const fetcher = hub((url, init) => url.endsWith("/managers") ? json({ error: "Missing route" }, 404)
+    : manager(init) ? json({ manager: manager(init) }) : late.promise);
   const client = defaultOwner();
   const pending = client.request(path);
+  await vi.waitFor(() => expect(fetcher.mock.calls.filter(targetRequest)).toHaveLength(1));
   setRoster({ ...roster, default: work.id });
   await expect(client.request(path)).resolves.toEqual({ manager: home.id });
   late.resolve(json({ manager: work.id }));

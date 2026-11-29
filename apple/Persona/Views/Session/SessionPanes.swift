@@ -19,9 +19,9 @@ enum SessionPane: String, CaseIterable, Identifiable {
     var symbol: String {
         switch self {
         case .chat: Theme.Icon.agentChat
-        case .terminal: "terminal"
+        case .terminal: Theme.Icon.terminal
         case .git: Theme.Icon.gitBranch
-        case .files: "folder"
+        case .files: Theme.Icon.folder
         }
     }
 }

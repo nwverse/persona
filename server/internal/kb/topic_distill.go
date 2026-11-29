@@ -373,11 +373,15 @@ func (e *Engine) fileCandidates(src distillSource, points []distillPoint, mark t
 				dropped++
 				continue
 			}
-			slug := s.newTopicSlug(name)
+			cleanName := shownName(name)
+			if cleanName == "" {
+				cleanName = name
+			}
+			slug := s.newTopicSlug(cleanName)
 			if slug == "" {
 				continue
 			}
-			t = &Topic{Slug: slug, Name: name, Created: now.UTC()}
+			t = &Topic{Slug: slug, Name: cleanName, Created: now.UTC()}
 			topics = append(topics, t)
 			opened++
 		}

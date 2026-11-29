@@ -43,10 +43,15 @@ data class PlanTask(
     val tier: String? = null,
     /** The hub-owned brief Start confirms; decoded for the card, never sent back by PlanTaskSerializer. */
     val brief: TaskBrief? = null,
+    val queue: TaskStartQueue? = null,
 ) {
+    val placementWait get() = queue?.takeIf { it.key == "pending_placement" }?.reason?.takeIf(String::isNotBlank)
     /** The directory's last part: how the user names a project. */
     val project get() = compactFolderName(cwd)
 }
+
+@Serializable
+data class TaskStartQueue(val key: String? = null, val reason: String = "")
 
 @KeepGeneratedSerializer
 @Serializable(with = TaskPlanSerializer::class)
@@ -598,7 +603,7 @@ data class AssistantViewActionEvent(val conversation: String = "", val action: J
 data class AssistantViewBlockEvent(val conversation: String = "", val key: String = "") : ServerEvent
 
 object PlanTaskSerializer : WireSerializer<PlanTask>(PlanTask.generatedSerializer()) {
-    override fun serialize(encoder: Encoder, value: PlanTask) = super.serialize(encoder, value.copy(brief = null))
+    override fun serialize(encoder: Encoder, value: PlanTask) = super.serialize(encoder, value.copy(brief = null, queue = null))
 }
 object TaskPlanSerializer : WireSerializer<TaskPlan>(TaskPlan.generatedSerializer())
 object FeedItemSerializer : WireSerializer<FeedItem>(FeedItem.generatedSerializer())
