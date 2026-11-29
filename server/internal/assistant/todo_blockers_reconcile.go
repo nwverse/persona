@@ -217,15 +217,37 @@ func parseBlockedByPRURLs(raw []string) ([]string, error) {
 	return out, nil
 }
 
-// persistExternalPRBlockers writes external_pr blocker rows for todoID strictly when todos_v2 is enabled.
-func (s *Service) persistExternalPRBlockers(ctx context.Context, todoID string, urls []string) error {
-	if s == nil || !s.settings(ctx).todosV2On() || len(urls) == 0 {
-		return nil
+type todoBlockerBindings struct {
+	prs         []string
+	unlock      todoStageUnlockSpec
+	mirrorAfter bool
+}
+
+func (s *Service) approvedTaskBlockerBindings(ctx context.Context, task PlanTask) todoBlockerBindings {
+	return todoBlockerBindings{
+		prs: task.BlockedByPR, unlock: todoStageUnlockSpec{stage: task.UnlockStage, contracts: task.UnlockContracts},
+		mirrorAfter: s.settings(ctx).todosV2On() || task.UnlockStage != "" || len(task.UnlockContracts) > 0,
 	}
-	for _, u := range urls {
-		if _, err := s.AddTodoBlocker(ctx, todoID, todoBlockerKindExternalPR, u, ""); err != nil {
-			return err
+}
+
+func (b todoBlockerBindings) needed(after []string) bool {
+	return len(b.prs) > 0 || b.mirrorAfter && len(after) > 0
+}
+
+func (b todoBlockerBindings) write(ctx context.Context, st todoBlockerWriter, todo Todo, at time.Time) error {
+	if len(b.prs) > 0 && st == nil {
+		return errors.New("to-do blocker store is unavailable")
+	}
+	for _, ref := range b.prs {
+		if _, err := st.UpsertTodoBlocker(ctx, db.TodoBlockerRow{
+			ID: todoBlockerID(todo.ID, todoBlockerKindExternalPR, ref), TodoID: todo.ID,
+			Kind: todoBlockerKindExternalPR, TargetRef: ref, State: db.TodoBlockerStateActive, CreatedAt: at,
+		}); err != nil {
+			return fmt.Errorf("bind external PR blocker: %w", err)
 		}
+	}
+	if b.mirrorAfter {
+		return writeAfterBlockers(ctx, st, todo, todo.After, b.unlock.stage, b.unlock.contracts, at)
 	}
 	return nil
 }
@@ -283,32 +305,13 @@ func normalizeBlockerConditionJSON(raw string) string {
 	return s
 }
 
-// syncAfterBlockers mirrors Todo.After edges into persistent todo_blockers (todo_done or todo_stage) strictly
-// when todos_v2 is enabled. It upserts active edges for current afterIDs, skips already-resolved identical edges,
-// and cancels stale active mirrored todo_done/todo_stage edges whose target_ref was removed without touching
-// external_pr, merge_train, or other blocker kinds.
-func (s *Service) syncAfterBlockers(ctx context.Context, todoID string, afterIDs []string, unlockStage string, unlockContracts []string) {
-	if s == nil || !s.settings(ctx).todosV2On() {
-		return
-	}
-	todoID = strings.TrimSpace(todoID)
-	if todoID == "" {
-		return
-	}
-
-	todo, _ := s.todoNow(todoID)
-	todo.ID = todoID
-	if err := writeAfterBlockers(ctx, s.todoBlockerDB(), todo, afterIDs, unlockStage, unlockContracts, time.Now().UTC()); err != nil {
-		s.logf("todo %s: sync after blockers: %v", todoID, err)
-	}
-}
-
 type todoBlockerWriter interface {
 	ListTodoBlockersByTodo(context.Context, string) ([]db.TodoBlockerRow, error)
 	UpsertTodoBlocker(context.Context, db.TodoBlockerRow) (*db.TodoBlockerRow, error)
 	CancelTodoBlocker(context.Context, string, time.Time) (*db.TodoBlockerRow, error)
 }
 
+// writeAfterBlockers keeps mirrors of the current prerequisite links and cancels stale mirrors.
 func writeAfterBlockers(ctx context.Context, st todoBlockerWriter, todo Todo, afterIDs []string, unlockStage string, unlockContracts []string, now time.Time) error {
 	if st == nil {
 		return nil
@@ -329,20 +332,20 @@ func writeAfterBlockers(ctx context.Context, st todoBlockerWriter, todo Todo, af
 	}
 	normContracts := stagegate.NormalizeContracts(unlockContracts)
 	if normStage == "" && len(normContracts) == 0 {
-		if rule, hasRule := parseTodoStageUnlockRule(todo); hasRule {
-			normStage = string(rule.Stage)
-			normContracts = rule.Contracts
-		}
-	}
-	if normStage == "" && len(normContracts) == 0 {
 		for _, r := range existing {
-			if r.Kind == todoBlockerKindTodoStage && r.State == db.TodoBlockerStateActive {
+			if r.Kind == todoBlockerKindTodoStage && r.State != db.TodoBlockerStateCancelled {
 				if rule, hasRule := decodeTodoStageBlockerCondition(r.ConditionJSON); hasRule {
 					normStage = string(rule.Stage)
 					normContracts = rule.Contracts
 					break
 				}
 			}
+		}
+	}
+	if normStage == "" && len(normContracts) == 0 {
+		if rule, hasRule := parseTodoStageUnlockRule(todo); hasRule {
+			normStage = string(rule.Stage)
+			normContracts = rule.Contracts
 		}
 	}
 

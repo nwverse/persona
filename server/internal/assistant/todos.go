@@ -637,9 +637,13 @@ func (s *Service) createTaskTodo(ctx context.Context, title, notes, origin, plan
 }
 
 func (s *Service) createTaskTodoAs(ctx context.Context, id, title, notes, origin, planID, project, inboxItem, audience, directionID string) (Todo, error) {
+	return s.insertTodo(ctx, s.newTaskTodoRow(ctx, id, title, notes, origin, planID, project, inboxItem, audience, directionID))
+}
+
+func (s *Service) newTaskTodoRow(ctx context.Context, id, title, notes, origin, planID, project, inboxItem, audience, directionID string) db.TodoRow {
 	now := time.Now().UTC()
-	return s.insertTodo(ctx, db.TodoRow{ID: id, Title: title, Notes: notes, CreatedAt: now, UpdatedAt: now,
-		Origin: origin, PlanID: planID, Quiet: s.quietTask(ctx, origin), Project: project, InboxItem: inboxItem, Audience: audience, DirectionID: strings.TrimSpace(directionID)})
+	return db.TodoRow{ID: id, Title: title, Notes: notes, CreatedAt: now, UpdatedAt: now,
+		Origin: origin, PlanID: planID, Quiet: s.quietTask(ctx, origin), Project: project, InboxItem: inboxItem, Audience: audience, DirectionID: strings.TrimSpace(directionID)}
 }
 
 // newTodo is createTodo, quiet or not as given (a launcher repair's has no conversation and is quiet,

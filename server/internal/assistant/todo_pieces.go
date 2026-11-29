@@ -409,20 +409,22 @@ func (s *Service) planPieces(t *PlanTask) error {
 // than failing a start the owner approved.
 func (s *Service) startPieces(ctx context.Context, t PlanTask, todo Todo) (Todo, error) {
 	p := t.pieceEdit()
-	if p.empty() {
+	blockers := s.approvedTaskBlockerBindings(ctx, t)
+	explicitWait := blockers.needed(slices.Concat(t.After, todo.After))
+	if p.empty() && !explicitWait {
 		return todo, nil
 	}
 	links, err := s.checkPieces(todo.ID, p)
 	if err != nil {
-		if t.RequestGate != "" {
+		if t.RequestGate != "" || explicitWait {
 			return todo, err
 		}
 		s.logf("task %s: part_of/after left out: %v", todo.ID, err)
 		return todo, nil
 	}
-	out, err := s.editTodo(ctx, todo.ID, links)
+	out, err := s.editTodoWithBlockers(ctx, todo.ID, links, false, blockers)
 	if err != nil {
-		if t.RequestGate != "" {
+		if t.RequestGate != "" || explicitWait {
 			return todo, err
 		}
 		s.logf("task %s: part_of/after: %v", todo.ID, err) // a *pieceError when a write since changed the request
