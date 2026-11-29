@@ -219,7 +219,7 @@ export function Settings({ onToggleSidebar }: { onToggleSidebar: () => void }) {
   const integration = integrationAddress?.route;
   const namedManager = integration && integrationManager(integration.scope);
   const other = namedManager && namedManager !== targetManager ? namedManager : undefined;
-  const otherMode = useOtherIntegrationsMode(other);
+  const { mode: otherMode, retry: retryOtherMode } = useOtherIntegrationsMode(other);
   const mode = other ? otherMode : integrationsMode;
   const unavailable = integration?.view.kind === "unavailable" || mode === "unavailable";
   const redirect = redirectLegacySettings(searchAt, address.hash, path, mode === "unavailable" ? "loading" : mode, integrationAddress);
@@ -606,9 +606,25 @@ export function Settings({ onToggleSidebar }: { onToggleSidebar: () => void }) {
               </>}
               {unavailable && (
                 <Group>
-                  <div className="px-4 py-3">
+                  <div className="px-4 py-3" data-integrations-unavailable>
                     {!phone && <Button tone="quiet" icon="chevronLeft" onClick={backIntegration} className="-ml-2">{integrationBackLabel(tab, parent?.view)}</Button>}
-                    <SettingsHint>{t(integration?.view.kind === "unavailable" ? "settings-integrations.link_conflict" : "settings.start_page_unavailable")}</SettingsHint>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="min-w-0 flex-1">
+                        <SettingsHint>{t(integration?.view.kind === "unavailable" ? "settings-integrations.link_conflict" : "settings.start_page_unavailable")}</SettingsHint>
+                      </div>
+                      {other && mode === "unavailable" && integration?.view.kind !== "unavailable" && (
+                        <Button
+                          size="sm"
+                          tone="secondary"
+                          icon="retry"
+                          className="whitespace-nowrap"
+                          data-retry-integrations-mode
+                          onClick={retryOtherMode}
+                        >
+                          {t("settings-channels.retry")}
+                        </Button>
+                      )}
+                    </div>
                   </div>
                 </Group>
               )}

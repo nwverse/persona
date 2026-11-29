@@ -45,7 +45,8 @@ async function fixture(t, options = {}) {
   if (options.modelsTimeoutMs) execFileSync(bin, ['--warm'])
   const n = await startFakeNode(t)
   const runtime = createAgyRuntime({ home, agyDir, agyBin: bin, checkTimeoutMs: options.checkTimeoutMs, personadBin: '/missing', socketPath: n.path, log: () => {},
-    modelsTimeoutMs: options.modelsTimeoutMs, catalogEveryMs: options.catalogEveryMs, catalogTtlMs: options.catalogTtlMs, catalogMaxMs: options.catalogMaxMs })
+    modelsTimeoutMs: options.modelsTimeoutMs, catalogEveryMs: options.catalogEveryMs, catalogTtlMs: options.catalogTtlMs, catalogMaxMs: options.catalogMaxMs,
+    catalogIdleMs: options.catalogIdleMs })
   t.after(async () => { await runtime.stop(); rmSync(home, { recursive: true, force: true }) })
   runtime.start()
   await n.ready
@@ -76,6 +77,23 @@ async function modePermissionFixture(t, controls = {}, startParams = {}) {
   const answers = () => f.calls().filter((call) => typeof call.id === 'string' && call.id.startsWith('read-permission-') && call.result)
   const items = () => f.n.peer.call('session.items', { session_id: sessionId })
   return { ...f, session, sessionId, row, answers, items }
+}
+
+async function pendingPermission(fixture) {
+  let answer
+  fixture.n.resolve = (interaction) => {
+    assert.equal(interaction.kind, 'permission')
+    return new Promise((resolve) => { answer = resolve })
+  }
+  const modes = fixture.n.peer.call('session.modes', { session_id: resumedSession, model: entries[2].modelId })
+  await until('the resume permission is pending', () => fixture.n.asked.length === 1 && fixture.calls().some((call) => call.method === 'fake/permission'))
+  return {
+    modes,
+    answered() {
+      assert.ok(answer, 'the permission resolver was installed')
+      answer({ allow: true })
+    },
+  }
 }
 
 const selected = (optionId) => ({ outcome: { outcome: 'selected', optionId } })
@@ -551,6 +569,33 @@ test('default runtime discovers models once at startup and refreshes on demand w
   assert.equal(modelsCalls().length, 1, 'no periodic background polling runs while idle')
   await n.peer.call('launchers.models', {})
   assert.equal(modelsCalls().length, 2, 'expired TTL refreshes on demand')
+})
+
+test('timed catalog refresh waits for a pending permission before discovery', { timeout: 10_000 }, async (t) => {
+  const f = await fixture(t, { noStart: true, catalogEveryMs: 1000, catalogIdleMs: 10 })
+  await until('startup discovery finishes', () => f.modelsCalls().length === 1 && f.n.last('runtime.launchers')?.launchers[0].models.length === entries.length)
+  f.catalog({ models: entries, askPermissionOnResume: true })
+  const permission = await pendingPermission(f)
+  const before = f.modelsCalls().length
+  await new Promise((resolve) => setTimeout(resolve, 1100))
+  assert.equal(f.modelsCalls().length, before, 'timed refresh must not start agy models while a permission is pending')
+  permission.answered()
+  await permission.modes
+  await until('one refresh after the permission is answered', () => f.modelsCalls().length === before + 1)
+})
+
+test('on-demand catalog refresh waits for a pending permission before discovery', async (t) => {
+  const f = await fixture(t, { noStart: true, catalogIdleMs: 10 })
+  await until('startup discovery finishes', () => f.modelsCalls().length === 1 && f.n.last('runtime.launchers')?.launchers[0].models.length === entries.length)
+  f.catalog({ models: entries, askPermissionOnResume: true })
+  const permission = await pendingPermission(f)
+  const before = f.modelsCalls().length
+  const result = await f.n.peer.call('launchers.models', { refresh: true })
+  assert.equal(result.models.length, entries.length)
+  assert.equal(f.modelsCalls().length, before, 'on-demand refresh must answer from cache while a permission is pending')
+  permission.answered()
+  await permission.modes
+  await until('one coalesced refresh after the permission is answered', () => f.modelsCalls().length === before + 1)
 })
 
 test('periodic discovery publishes a changed catalog while idle, before the cached list expires', async (t) => {
