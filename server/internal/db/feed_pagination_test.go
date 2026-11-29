@@ -126,12 +126,20 @@ func TestFeedPageIncludesDispatchedPlanAtItsOriginalPosition(t *testing.T) {
 	if ok, err := d.UpdateTaskPlan(ctx, plan.ID, "open", "started", plan.Tasks, since.Add(time.Minute)); err != nil || !ok {
 		t.Fatalf("start: %v %v", ok, err)
 	}
-	rows, err := d.FeedPage(ctx, plan.Conversation, since, until, time.Time{}, "", 5)
-	if err != nil || len(rows) != 1 || rows[0].ID != item.ID || !rows[0].At.Equal(at) {
-		t.Fatalf("incremental page: %+v %v", rows, err)
+	handoff := FeedRow{ID: "feed-handoff", Conversation: plan.Conversation, At: at.Add(-time.Second), Kind: "machine_handoff", Body: []byte("{}")}
+	if err := d.AppendFeed(ctx, handoff); err != nil {
+		t.Fatal(err)
 	}
-	rows, err = d.Feed(ctx, plan.Conversation, since, 5)
-	if err != nil || len(rows) != 1 || rows[0].ID != item.ID || !rows[0].At.Equal(at) {
-		t.Fatalf("incremental feed: %+v %v", rows, err)
+	if ok, err := d.UpdateMachineHandoff(ctx, handoff.ID, handoff.Body, []byte(`{"updated":true}`), since.Add(time.Minute)); err != nil || !ok {
+		t.Fatalf("update machine handoff: %v %v", ok, err)
 	}
+	check := func(rows []FeedRow, err error) {
+		t.Helper()
+		if err != nil || len(rows) != 2 || rows[0].ID != handoff.ID || !rows[0].At.Equal(handoff.At) ||
+			rows[1].ID != item.ID || !rows[1].At.Equal(item.At) {
+			t.Fatalf("expected both changed cards at their original positions: %+v %v", rows, err)
+		}
+	}
+	check(d.FeedPage(ctx, plan.Conversation, since, until, time.Time{}, "", 5))
+	check(d.Feed(ctx, plan.Conversation, since, 5))
 }

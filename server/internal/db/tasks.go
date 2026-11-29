@@ -296,7 +296,7 @@ func insertFeed(ctx context.Context, tx pgx.Tx, f FeedRow) error {
 }
 
 // Feed lists a conversation's items after since (zero: from the start), oldest first, at most limit, and the
-// older message and plan cards that changed after since, at their original positions.
+// older message, plan, and machine handoff cards that changed after since, at their original positions.
 func (d *DB) Feed(ctx context.Context, conversation string, since time.Time, limit int) ([]FeedRow, error) {
 	q := `SELECT id, conversation, at, kind, ref, body FROM assistant_feed
 		WHERE conversation = $1 AND at > $2 ORDER BY at, id LIMIT $3`
