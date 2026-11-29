@@ -90,7 +90,6 @@
   "revert": "Revert",
   "memory_saved": "Memory saved",
   "deleted": "Deleted \"{title}\"",
-  "close": "Close",
   "delete_confirm": "Persona will forget \"{title}\".",
   "delete": "Delete",
   "edit": "Edit",

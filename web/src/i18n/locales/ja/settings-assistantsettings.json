@@ -88,7 +88,6 @@
   "revert": "元に戻す",
   "memory_saved": "メモリを保存しました",
   "deleted": "「{title}」を削除しました",
-  "close": "閉じる",
   "delete_confirm": "Persona は今後「{title}」を覚えていません。",
   "delete": "削除",
   "edit": "編集",

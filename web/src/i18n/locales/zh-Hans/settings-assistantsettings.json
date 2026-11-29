@@ -88,7 +88,6 @@
   "revert": "还原",
   "memory_saved": "记忆已保存",
   "deleted": "已删除「{title}」",
-  "close": "关闭",
   "delete_confirm": "Persona 将不再记得「{title}」。",
   "delete": "删除",
   "edit": "编辑",
