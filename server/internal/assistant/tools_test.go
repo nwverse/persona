@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -177,6 +178,46 @@ func TestAgentStartReportsStartedWhenTaskClosesDuringLaunch(t *testing.T) {
 	todo := onlyTodo(s)
 	if todo.DoneAt == nil || len(todo.Agents) != 1 {
 		t.Fatalf("the started Agent is not linked to the closed card for cleanup: %+v", todo)
+	}
+}
+
+func TestAgentStartResultCannotChangeNewRun(t *testing.T) {
+	for _, result := range []string{"session", "failure"} {
+		t.Run(result, func(t *testing.T) {
+			ctx := t.Context()
+			database := todoTestDB(t)
+			s, f := newQuietServiceOn(t, database)
+			var id string
+			var current db.TodoRun
+			f.onStart = func(_ *fakeHub, args map[string]any) {
+				id = args["creation_id"].(string)
+				for _, done := range []bool{true, false} {
+					if _, err := database.UpdateTodo(ctx, id, nil, nil, &done, time.Now().UTC()); err != nil {
+						t.Fatal(err)
+					}
+				}
+				var err error
+				current, err = database.QueueTodoRun(ctx, id, false, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if result == "failure" {
+				f.failStart = &rpc.Error{Code: "open_elsewhere", Message: "open elsewhere"}
+			}
+			_, err := s.runTool(ctx, "server", "conv1", "agent_start",
+				json.RawMessage(`{"machine":"box","cwd":"/code/app","prompt":"Check CI"}`))
+			if (err != nil) != (result == "failure") || id == "" {
+				t.Fatalf("start did not return the node result: %v", err)
+			}
+			state, err := database.ReadTodoState(ctx, id)
+			if err != nil || state.State.RunEpoch != current.RunEpoch || state.State.ExecutionState != "queued" || state.Legacy.StartError != "" {
+				t.Fatalf("the old node result changed the new attempt: %+v, %v", state, err)
+			}
+			if links, err := database.ListAllTodoAgents(ctx); err != nil || len(links) != 0 {
+				t.Fatalf("the old session was linked: %+v, %v", links, err)
+			}
+		})
 	}
 }
 

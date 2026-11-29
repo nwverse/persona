@@ -2067,15 +2067,15 @@ func (s *Service) voidTodoSpaceInMemory(machineID, oldSpace string) {
 }
 
 // linkTodoAgent links or reactivates an agent by hand on todoID (the user's link, a task's started agent, a hand-off).
-func (s *Service) linkTodoAgent(ctx context.Context, todoID, mid, sid, title, cwd, agent string) error {
-	return s.linkTodoAgentWithSource(ctx, todoID, mid, sid, title, cwd, agent, "", "manual", "")
+func (s *Service) linkTodoAgent(ctx context.Context, todoID, mid, sid, title, cwd, agent string, runs ...*db.TodoRun) error {
+	return s.linkTodoAgentWithSourceAllowingDone(ctx, todoID, mid, sid, title, cwd, agent, "", "manual", "", false, runs...)
 }
 
 // linkTodoAgentOfDoneTask links the agent of a task that started while the user finished it, to that done todo: the
 // task keeps the agent (and shows it) instead of the start reading as failed, and the close loop (tasks_close.go)
 // retires it. Unlike linkTodoAgent, a finished todo is not refused.
-func (s *Service) linkTodoAgentOfDoneTask(ctx context.Context, todoID, mid, sid, title, cwd, agent string) error {
-	return s.linkTodoAgentWithSourceAllowingDone(ctx, todoID, mid, sid, title, cwd, agent, "", "manual", "", true)
+func (s *Service) linkTodoAgentOfDoneTask(ctx context.Context, todoID, mid, sid, title, cwd, agent string, runs ...*db.TodoRun) error {
+	return s.linkTodoAgentWithSourceAllowingDone(ctx, todoID, mid, sid, title, cwd, agent, "", "manual", "", true, runs...)
 }
 
 // linkTodoAgentWithSource links an agent with a specific source ("manual", "space", "spawned") and via.
