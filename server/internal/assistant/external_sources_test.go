@@ -305,6 +305,9 @@ func TestExternalSourceHTTPSummaryIncludeDone(t *testing.T) {
 			if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &got) != nil {
 				t.Fatalf("summary: %d %s", w.Code, w.Body)
 			}
+			if strings.Contains(w.Body.String(), `"page":`) {
+				t.Fatalf("legacy summary contains pagination metadata: %s", w.Body)
+			}
 			if !reflect.DeepEqual(got.Bindings, tc.want) || !reflect.DeepEqual(got.OmittedDoneCount, tc.omitted) || got.TotalCount != len(tc.want) {
 				t.Fatalf("summary: %s, want bindings %+v and total %d", w.Body, tc.want, len(tc.want))
 			}
@@ -398,5 +401,79 @@ func TestExternalSourceHTTPSummaryDoneOnly(t *testing.T) {
 		if w.Code != http.StatusBadRequest || json.Unmarshal(w.Body.Bytes(), &got) != nil || got.Code != "invalid_done_only" {
 			t.Fatalf("invalid done_only %q: %d %s", value, w.Code, w.Body)
 		}
+	}
+}
+
+func TestExternalSourceHTTPSummaryPagination(t *testing.T) {
+	s, store := externalSourceHTTPFixture(t)
+	ctx := t.Context()
+	at := time.Date(2025, time.January, 1, 0, 0, 0, 0, time.UTC)
+	for i, id := range []string{"closed", "older", "newer"} {
+		row := db.TodoRow{ID: id, Title: id, CreatedAt: at, UpdatedAt: at.Add(time.Duration(i) * time.Minute)}
+		if i == 0 {
+			row.DoneAt, row.DoneBy = &row.UpdatedAt, db.DoneByCancelled
+		}
+		if err := store.CreateTodo(ctx, row); err != nil {
+			t.Fatal(err)
+		}
+		link := fmt.Sprintf("https://github.com/example/web/issues/%d", i+1)
+		if _, _, err := store.ImportTodoRepositoryLinks(ctx, id, []string{link}, "explicit"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, provider := range []assistantwire.ExternalProvider{"github", "lark"} {
+		if _, err := store.CreateExternalBinding(ctx, assistantwire.ExternalBindingInput{
+			ExternalRef: assistantwire.ExternalRef{Provider: provider}, TargetKind: assistantwire.ExternalTargetDirection, TargetID: "dir_source",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const endpoint = assistantwire.ExternalBindingsPath + "/summary"
+	for _, tc := range []struct {
+		query          string
+		ids            []assistantwire.ExternalTargetID
+		total, omitted int
+		limit, offset  int
+		hasMore        bool
+	}{
+		{"provider=github&limit=2", []assistantwire.ExternalTargetID{"dir_source", "newer"}, 3, 1, 2, 0, true},
+		{"provider=github&limit=2&offset=2", []assistantwire.ExternalTargetID{"older"}, 3, 1, 2, 2, false},
+		{"provider=github&limit=2&offset=3", nil, 3, 1, 2, 3, false},
+		{"provider=github&limit=2&offset=1000000", nil, 3, 1, 2, 1_000_000, false},
+		{"provider=github&include_done=1&limit=100&offset=2", []assistantwire.ExternalTargetID{"older", "closed"}, 4, 0, 100, 2, false},
+		{"provider=github&done_only=true&limit=1", []assistantwire.ExternalTargetID{"closed"}, 1, 0, 1, 0, false},
+		{"provider=github&done_only=true&limit=1&offset=1", nil, 1, 0, 1, 1, false},
+		{"provider=github&channel=&offset=1", []assistantwire.ExternalTargetID{"newer", "older"}, 3, 1, 50, 1, false},
+		{"provider=github&channel=https://git.example.com&limit=2", nil, 0, 0, 2, 0, false},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			w := placeDo(s, "", http.MethodGet, endpoint+"?"+tc.query, "")
+			var out assistantwire.ExternalSourceSummary
+			if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &out) != nil || out.Page == nil || out.Bindings == nil {
+				t.Fatalf("page: %d %s", w.Code, w.Body)
+			}
+			if out.Page.Limit != tc.limit || out.Page.Offset != tc.offset || out.Page.Total != tc.total || out.Page.HasMore != tc.hasMore ||
+				out.OmittedDoneCount != tc.omitted || out.TotalCount != len(tc.ids) || !out.DoneOnlySupported {
+				t.Fatalf("unexpected page metadata: %s", w.Body)
+			}
+			var ids []assistantwire.ExternalTargetID
+			for _, match := range out.Bindings {
+				ids = append(ids, match.TargetID)
+			}
+			if !slices.Equal(ids, tc.ids) {
+				t.Fatalf("page IDs %v, want %v", ids, tc.ids)
+			}
+		})
+	}
+	for _, query := range []string{
+		"limit=0", "limit=101", "limit=-1", "limit=", "limit=1&limit=2", "limit=1.0", "limit=%2B2", "limit=4294967296",
+		"offset=-1", "offset=1000001", "offset=", "offset=1&offset=2", "offset=%202", "offset=18446744073709551616",
+	} {
+		t.Run(query, func(t *testing.T) {
+			w := placeDo(s, "", http.MethodGet, endpoint+"?"+query, "")
+			if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), `"code":"invalid_summary_pagination"`) {
+				t.Fatalf("bad pagination: %d %s", w.Code, w.Body)
+			}
+		})
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/externalbinding/externalbindingadapt"
@@ -203,6 +204,11 @@ func (x externalSourceRoutes) summary(w http.ResponseWriter, r *http.Request, st
 		writeExternalSourceError(w, http.StatusBadRequest, "invalid_done_only")
 		return
 	}
+	page, valid := externalSummaryPage(q)
+	if !valid {
+		writeExternalSourceError(w, http.StatusBadRequest, "invalid_summary_pagination")
+		return
+	}
 	filter := assistantwire.ExternalSummaryOpen
 	switch {
 	case doneOnly:
@@ -235,7 +241,49 @@ func (x externalSourceRoutes) summary(w http.ResponseWriter, r *http.Request, st
 		x.storeError(w, err)
 		return
 	}
+	if page != nil {
+		page.Total = len(summary.Bindings)
+		start := min(page.Offset, page.Total)
+		end := min(start+page.Limit, page.Total)
+		page.HasMore = end < page.Total
+		summary.Bindings = summary.Bindings[start:end]
+		summary.TotalCount = len(summary.Bindings)
+		summary.Page = page
+	}
 	apierr.WriteJSON(w, summary)
+}
+
+const (
+	externalSummaryDefaultLimit = 50
+	externalSummaryMaxLimit     = 100
+	externalSummaryMaxOffset    = 1_000_000
+)
+
+func externalSummaryPage(q url.Values) (*assistantwire.ExternalSummaryPage, bool) {
+	if !q.Has("limit") && !q.Has("offset") {
+		return nil, true
+	}
+	limit, valid := externalSummaryNumber(q, "limit", externalSummaryDefaultLimit, externalSummaryMaxLimit)
+	if !valid || limit == 0 {
+		return nil, false
+	}
+	offset, valid := externalSummaryNumber(q, "offset", 0, externalSummaryMaxOffset)
+	if !valid {
+		return nil, false
+	}
+	return &assistantwire.ExternalSummaryPage{Limit: limit, Offset: offset}, true
+}
+
+func externalSummaryNumber(q url.Values, key string, defaultValue, maxValue int) (int, bool) {
+	values, present := q[key]
+	if !present {
+		return defaultValue, true
+	}
+	if len(values) != 1 {
+		return 0, false
+	}
+	n, err := strconv.ParseUint(values[0], 10, 32)
+	return int(n), err == nil && n <= uint64(maxValue)
 }
 
 func externalSummaryBool(q url.Values, key string) (value, valid bool) {

@@ -199,6 +199,15 @@ type ExternalSourceSummary struct {
 	OmittedDoneCount  int                    `json:"omitted_done_count,omitempty"`
 	TotalCount        int                    `json:"total_count,omitempty"`
 	DoneOnlySupported bool                   `json:"done_only_supported,omitempty"`
+	Page              *ExternalSummaryPage   `json:"page,omitempty"`
+}
+
+// ExternalSummaryPage describes an explicit window. Total counts matching rows before applying the window.
+type ExternalSummaryPage struct {
+	Limit   int  `json:"limit"`
+	Offset  int  `json:"offset"`
+	Total   int  `json:"total"`
+	HasMore bool `json:"has_more"`
 }
 
 // ExternalSummaryFilter selects the rows returned by a summary request.

@@ -2820,9 +2820,19 @@ over `reference`. Explicit rows and distinct to-dos on the same reference are se
 
 An omitted `include_done`, `include_done=false`, or `include_done=0` hides closed to-do rows. Supply the parameter
 at most once. An invalid value returns 400 `invalid_include_done`. A malformed query string returns 400
-`invalid_external_query`. After provider and channel filtering and repository role deduplication, `total_count`
-is the number of rows in `bindings` and `omitted_done_count` is the number of rows hidden because the to-do is
-closed. Zero counts are omitted. The summary returns an empty `bindings` array when no rows are visible.
+`invalid_external_query`. Set `done_only=true` or `1` to return only closed to-dos. It takes precedence over
+`include_done`. The response advertises this filter with `done_only_supported: true`.
+
+Supply `limit` (1–100) or `offset` (0–1,000,000) to request a page of the filtered, ordered summary. The defaults
+for a page are `limit=50` and `offset=0`. Supply each parameter at most once as an unsigned decimal integer.
+Invalid pagination returns 400 `invalid_summary_pagination`. When both parameters are omitted, the response
+contains the full list and omits `page`.
+
+After provider and channel filtering and repository role deduplication, `total_count` is the number of rows in
+`bindings` for this response. `omitted_done_count` counts all rows hidden by the default open filter. Zero counts
+are omitted. A paged response also includes `page: {limit, offset, total, has_more}`. `total` counts all matches
+after filtering and before pagination, including zero. `has_more` reports whether another matching row follows
+this page. The summary returns an empty `bindings` array when the page has no rows.
 
 A duplicate explicit reference and target pair returns 409 `external_binding_exists`. Missing or unrelated
 bindings and missing targets return 404 with `external_binding_not_found` or `external_target_not_found`.
