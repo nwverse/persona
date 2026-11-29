@@ -436,7 +436,8 @@ func (lc *liveCodex) caseAsyncBusy(_ int) error {
 		return err
 	}
 	if err := lc.until(20*time.Second, "the sleeping command", func() bool {
-		return strings.Contains(lc.plain(), "sleep 30") && codexWorking(lc.plain())
+		plain := lc.plain()
+		return strings.Contains(plain, "background te") && codexWorking(plain)
 	}); err != nil {
 		return err
 	}
