@@ -16,16 +16,20 @@ nonisolated enum EngineBadgeTokens {
     static let botmux = Color(light: 0x0E7490, dark: 0x22D3EE)
     static let custom = Color(light: 0x52525B, dark: 0xA1A1AA)
 
-    /// Share of the avatar frame occupied by the centered bare Agent mark.
-    static let markRatio: CGFloat = 1.0
+    /// Share of the avatar frame occupied by the centered bare Agent mark at standard sizes.
+    static let markRatio: CGFloat = 0.92
+    /// Share of the avatar frame occupied by the centered bare Agent mark at contact-avatar scale (`Theme.Size.avatar`+).
+    static let largeMarkRatio: CGFloat = 0.84
     /// Share of the avatar frame occupied by the bottom-trailing hosting engine cutout badge.
-    static let badgeRatio: CGFloat = 0.46
+    static let badgeRatio: CGFloat = 0.48
     /// Minimum point size for the hosting engine cutout badge before Dynamic Type scaling.
-    static let badgeMinSide: CGFloat = 10
+    static let badgeMinSide: CGFloat = 8
     /// Maximum point size for the hosting engine cutout badge before Dynamic Type scaling.
-    static let badgeMaxSide: CGFloat = 15
+    static let badgeMaxSide: CGFloat = 16
     /// Outward corner overhang for the bottom-trailing engine badge (kept clear of the top-trailing status dot).
     static let cornerOffset: CGFloat = 2.5
+    /// Tighter corner overhang for compact avatars (`Theme.Size.iconXS` and smaller).
+    static let compactCornerOffset: CGFloat = 1.5
     /// Cutout halo stroke width factor (fraction of badge side) separating the engine mark from the Agent mark beneath it.
     static let cutoutFactor: CGFloat = 0.24
     /// Stroke scale for stroked vector glyphs (Paseo ribbon loop, Botmux mux lines).

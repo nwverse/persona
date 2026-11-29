@@ -223,6 +223,23 @@ describe("CodingAgentAvatar & HostingEngineBadge rendering", () => {
     expect(html).toContain("Antigravity CLI · Paseo");
   });
 
+  it("uses compact badge tucking at sidebar scale and balanced default markSize for larger avatars", () => {
+    const compact = renderToStaticMarkup(
+      <CodingAgentAvatar session={{ agent: "claude", host: "orca" }} size={16} markSize={15} />,
+    );
+    expect(compact).toContain("width:16px;height:16px");
+    expect(compact).toContain("width:15px;height:15px");
+    expect(compact).toMatch(/data-engine-badge="orca"[^>]*class="[^"]*-right-0\.5 -bottom-0\.5/);
+    expect(compact).toMatch(/data-engine-badge="orca"[^>]*style="width:8px;height:8px/);
+
+    const feed = renderToStaticMarkup(
+      <CodingAgentAvatar session={{ agent: "codex", host: "herdr" }} size={40} />,
+    );
+    expect(feed).toContain("width:40px;height:40px");
+    expect(feed).toContain("width:34px;height:34px");
+    expect(feed).toMatch(/data-engine-badge="herdr"[^>]*style="width:16px;height:16px/);
+  });
+
   it("ships compact monochrome cutout marks for Orca, Herdr, Herdr App, T3 Code, and Paseo as external mask SVGs", () => {
     const readEngine = (name: string) => readFileSync(fileURLToPath(new URL(`./engines/${name}.svg`, import.meta.url)), "utf8");
     const orca = readEngine("orca");

@@ -1399,7 +1399,8 @@ extension AssistantSidebar {
             VStack(alignment: .leading, spacing: 0) {
                 meetingRow
                 if showsInbox {
-                    action(String(localized: "Inbox"), Theme.Icon.inbox, id: "sidebar-inbox", count: InboxStore.shared.unreadCount, place: .inbox, run: openInbox)
+                    action(String(localized: "Inbox"), Theme.Icon.inbox, id: "sidebar-inbox", count: InboxStore.shared.unreadCount,
+                           badgeLook: .needs, place: .inbox, run: openInbox)
                 }
                 if let openMessages {
                     action(String(localized: "Messages [Quote Views 4da199]"), Theme.Icon.messages, id: "sidebar-messages", place: .messages, run: openMessages)
@@ -1434,7 +1435,8 @@ extension AssistantSidebar {
     @ViewBuilder private var starredRow: some View {
         #if os(iOS)
         if let openStarred, let count = StarredStore.shared.count {
-            action(String(localized: "Starred"), Theme.Icon.starredMessage, id: "sidebar-starred", count: count, place: .starred, run: openStarred)
+            action(String(localized: "Starred"), Theme.Icon.starredMessage, id: "sidebar-starred", count: count,
+                   badgeLook: .neutral, place: .starred, run: openStarred)
         }
         #endif
     }
@@ -1569,10 +1571,12 @@ extension AssistantSidebar {
                 todoPlaceRow(item)
             }
         } else {
-            action(String(localized: "To-dos"), Theme.Icon.todo, id: "sidebar-todos", count: TodoStore.shared.sidebarCount, place: .todos, run: run)
+            action(String(localized: "To-dos"), Theme.Icon.todo, id: "sidebar-todos", count: TodoStore.shared.sidebarCount,
+                   badgeLook: .needs, place: .todos, run: run)
         }
         #else
-        action(String(localized: "To-dos"), Theme.Icon.todo, id: "sidebar-todos", count: TodoStore.shared.sidebarCount, place: .todos, run: run)
+        action(String(localized: "To-dos"), Theme.Icon.todo, id: "sidebar-todos", count: TodoStore.shared.sidebarCount,
+               badgeLook: .needs, place: .todos, run: run)
         #endif
     }
 
@@ -1592,7 +1596,7 @@ extension AssistantSidebar {
                 .accessibilityIdentifier("sidebar-todos")
                 .overlay(alignment: .trailing) { fold.overRow() }
             } else {
-                plainAction(title, Theme.Icon.todo, id: "sidebar-todos", count: count, run: run)
+                plainAction(title, Theme.Icon.todo, id: "sidebar-todos", count: count, badgeLook: .needs, run: run)
                     .accessibilityAddTraits(selected ? .isSelected : [])
                     .safeAreaInset(edge: .trailing, spacing: Theme.Space.flush) { fold }
                     .background {
@@ -1600,7 +1604,7 @@ extension AssistantSidebar {
                     }
             }
         } else {
-            action(title, Theme.Icon.todo, id: "sidebar-todos", count: count, place: .todos, run: run)
+            action(title, Theme.Icon.todo, id: "sidebar-todos", count: count, badgeLook: .needs, place: .todos, run: run)
         }
     }
 
@@ -1620,7 +1624,8 @@ extension AssistantSidebar {
             } else {
                 HStack(spacing: Theme.Sidebar.gap) {
                     Color.clear.scaledFrame(width: Theme.Sidebar.glyphColumn)
-                    plainAction(item.title, item.symbol, id: item.identifier, count: item.count, selected: item.selected, run: item.run)
+                    plainAction(item.title, item.symbol, id: item.identifier, count: item.count,
+                                badgeLook: .needs, selected: item.selected, run: item.run)
                         .accessibilityLabel(item.title)
                         .accessibilityValue(count)
                 }
@@ -1631,21 +1636,23 @@ extension AssistantSidebar {
     #endif
 
     /// A place to go; `place`: what it shows beside the Sidebar layout's sidebar, its row shaded while it does.
-    @ViewBuilder private func action(_ title: String, _ symbol: String, id: String? = nil, count: Int = 0, place: ShellPage? = nil,
+    @ViewBuilder private func action(_ title: String, _ symbol: String, id: String? = nil, count: Int = 0,
+                                     badgeLook: CountBadge.Look = .neutral, place: ShellPage? = nil,
                                      run: @escaping () -> Void) -> some View {
         let selected = place != nil && place == shownPlace
         if AppStyle.current.usesBeautifulUI {
             // SidebarNav's primary items.
             BUISidebarRow(title, symbol: Theme.Icon.styled(symbol), isActive: selected, action: run) {
-                if count > 0 { CountBadge(count: count, look: .needs) }
+                if count > 0 { CountBadge(count: count, look: badgeLook) }
             }
             .accessibilityIdentifier(id ?? "sidebar-" + title)
         } else {
-            plainAction(title, symbol, id: id, count: count, selected: selected, run: run)
+            plainAction(title, symbol, id: id, count: count, badgeLook: badgeLook, selected: selected, run: run)
         }
     }
 
-    private func plainAction(_ title: String, _ symbol: String, id: String? = nil, count: Int = 0, selected: Bool = false,
+    private func plainAction(_ title: String, _ symbol: String, id: String? = nil, count: Int = 0,
+                             badgeLook: CountBadge.Look, selected: Bool = false,
                              run: @escaping () -> Void) -> some View {
         Button(action: run) {
             HStack(spacing: Theme.Sidebar.gap) {
@@ -1655,7 +1662,7 @@ extension AssistantSidebar {
                     .scaledFrame(width: Theme.Sidebar.glyphColumn)
                 Text(title).font(Theme.Font.body).foregroundStyle(Color.primary).lineLimit(1)
                 Spacer(minLength: 0)
-                if count > 0 { CountBadge(count: count, look: .needs) }
+                if count > 0 { CountBadge(count: count, look: badgeLook) }
             }
             .padding(.horizontal, Theme.Space.m)
             .padding(.vertical, Theme.Sidebar.rowPadding)

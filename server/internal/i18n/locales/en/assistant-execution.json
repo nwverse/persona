@@ -28,5 +28,6 @@
   "err_replace": "\"{launcher}\" can't be folded into channel \"{channel}\": it must be a launcher of its own with a binding of the same name in the channel.",
   "err_runtime_unmanaged": "\"{runtime}\" can't run as a managed launcher, so it can't be bound to a channel.",
   "err_no_last_good": "This conversation has no record of a run that went well yet.",
-  "err_channel_key_is_reference": "Channel \"{channel}\": the key field takes the key itself, not a secret reference. Put the reference in the reference field, and it is read once while you save."
+  "err_channel_key_is_reference": "Channel \"{channel}\": the key field takes the key itself, not a secret reference. Put the reference in the reference field, and it is read once while you save.",
+  "err_rotate_manual": "Channel \"{channel}\" has a key typed in, not one read from a secret provider, so there is nothing to read again. Enter the new key to replace it."
 }

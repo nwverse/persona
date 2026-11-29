@@ -1,6 +1,8 @@
 package persona.platform.shortcuts
 
 import persona.core.designsystem.resolve
+import android.appwidget.AppWidgetManager
+import android.content.ComponentName
 import android.content.Context
 import android.os.Build
 import androidx.compose.runtime.Composable
@@ -169,11 +171,21 @@ class PersonaWidget : GlanceAppWidget() {
     }
 
     companion object {
-        /** Redraws every placed widget (cheap when none is placed). */
-        suspend fun refresh(context: Context) {
-            WidgetLook.invalidate()
+        /** Redraws placed widgets for data changes without invalidating cached appearance tokens. */
+        suspend fun refreshData(context: Context) {
+            if (!hasPlacedAppWidgets(context, PersonaWidgetReceiver::class.java)) return
             val _ = runCatching { PersonaWidget().updateAll(context.applicationContext) }
         }
+
+        /** Invalidates appearance tokens and redraws placed widgets when style, color, or persona changes. */
+        suspend fun refreshAppearance(context: Context) {
+            WidgetLook.invalidate()
+            if (!hasPlacedAppWidgets(context, PersonaWidgetReceiver::class.java)) return
+            val _ = runCatching { PersonaWidget().updateAll(context.applicationContext) }
+        }
+
+        /** Redraws every placed widget (no-op when none is placed). */
+        suspend fun refresh(context: Context) = refreshData(context)
 
         /**
          * Emits whenever widget appearance changes: interface style, theme color, or (when [ThemeColor.Persona] is
@@ -192,6 +204,19 @@ class PersonaWidget : GlanceAppWidget() {
 
 class PersonaWidgetReceiver : GlanceAppWidgetReceiver() {
     override val glanceAppWidget: GlanceAppWidget = PersonaWidget()
+}
+
+/**
+ * Returns true when at least one widget instance is currently bound for [providerClass].
+ * Falls back to false if [AppWidgetManager] is unavailable or throws in restricted/test environments.
+ */
+internal fun hasPlacedAppWidgets(context: Context, providerClass: Class<*>): Boolean {
+    val appContext = context.applicationContext ?: context
+    val ids = runCatching {
+        val manager = AppWidgetManager.getInstance(appContext) ?: return false
+        manager.getAppWidgetIds(ComponentName(appContext, providerClass))
+    }.getOrNull() ?: return false
+    return ids.isNotEmpty()
 }
 
 /** System widget corner radius on Android 12+, falling back to the design system's panel radius on Android 11. */
