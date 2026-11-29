@@ -5153,3 +5153,17 @@ it automatically upgrades to the reusable `SearchableSelect` (`web/src/ui/Search
 - **Keyboard & feedback**: supports `ArrowDown` / `ArrowUp` navigation, `Enter` to select and restore focus to the
   trigger, `Escape` or outside pointer interaction to dismiss without mutating the value, `bg-accent-tint` /
   `text-accent-ink` + check mark on the active selection, and a localized empty state when nothing matches.
+
+## Native sidebar space conversations
+
+Audience: everyday Assistant users organizing conversations by space. Each active space from the tracks API has an
+independent disclosure header, expanded by default, remembered per hub and space on the device. Extension navigation
+contributions do not control whether native spaces appear. Health keeps its existing entry and track kinds remain supported.
+
+Expanded spaces reuse the ordinary conversation row and opener, including unread and needs-you state. Collapsing a
+space keeps its needs-you conversations visible. About this space opens the native home for its description and management;
+New Chat opens that same home's space-bound composer. Requests that fail keep existing conversations and offer Retry.
+Headers use the existing sidebar glyph, spacing, type and disclosure tokens; every button label stays on one line.
+Foreground extension navigation supersedes older HTTP results, and unsuccessful tab changes restore authoritative selection.
+The UI change self-check follows principles 1–4 and 7; light/dark simulator review and optimized-build measurements remain
+required on an Apple build host before merge.
