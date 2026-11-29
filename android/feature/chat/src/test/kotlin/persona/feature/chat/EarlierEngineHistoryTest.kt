@@ -202,4 +202,26 @@ class EarlierEngineHistoryTest {
         assertTrue(pager.folding.isEmpty())
         assertTrue(pager.folds.isEmpty())
     }
+
+    @Test fun emptyFoldRangeStopsSpinningMarksFailureAndRecoversOnRetry() = runBlocking {
+        val fold = item("fold", 1, 1).copy(kind = "fold", fold = Fold(throughSeq = 2, throughId = "step-2"))
+        var attempts = 0
+        val repo = object : HistoryRepo() {
+            override suspend fun loadRange(session: SessionKey, fromSeq: Int, throughSeq: Int): List<Item> {
+                attempts++
+                return if (attempts == 1) emptyList() else listOf(item("step-1", 1, 1), item("step-2", 2, 1))
+            }
+        }
+        val pager = EarlierEngineHistory(repo)
+        val lineKey = EngineLineKey(windows[0], fold.id)
+        pager.expand(windows[0], fold)
+        assertTrue(pager.folding.isEmpty())
+        assertTrue(lineKey in pager.failedFolds)
+        assertTrue(pager.folds.isEmpty())
+
+        pager.expand(windows[0], fold)
+        assertTrue(pager.folding.isEmpty())
+        assertFalse(lineKey in pager.failedFolds)
+        assertEquals(listOf("step-1", "step-2"), pager.folds[lineKey]?.map(Item::id))
+    }
 }

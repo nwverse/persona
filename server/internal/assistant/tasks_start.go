@@ -12,11 +12,13 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/repositorywire"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
 )
@@ -235,6 +237,7 @@ func (s *Service) startPlan(ctx context.Context, id string, edits []PlanTask, re
 			continue
 		}
 		var todo Todo
+		createdWithBlockers := false
 		if t.ReuseTodo != "" {
 			var pred todoPredecessorInfo
 			var hasPred bool
@@ -288,10 +291,16 @@ func (s *Service) startPlan(ctx context.Context, id string, edits []PlanTask, re
 				s.tasks.reusing[t.ReservedTodoID] = true
 				s.tasks.mu.Unlock()
 			}
+			row := s.newTaskTodoRow(ctx, t.ReservedTodoID, title, t.Prompt, p.Conversation, p.ID, t.Project, t.InboxItem, t.Audience, t.DirectionID)
+			blockers := s.approvedTaskBlockerBindings(ctx, *t)
+			createdWithBlockers = blockers.needed(t.After)
+			if createdWithBlockers {
+				row.PartOf, row.After = t.PartOf, t.After
+			}
 			if t.containerWorkspace() && len(t.Workspace.Container.SelectedRepoIDs) > 0 {
-				todo, err = s.createTaskTodoWithRepositoriesAndAudience(ctx, t.ReservedTodoID, title, t.Prompt, p.Conversation, p.ID, t.Project, t.InboxItem, t.Audience, t.DirectionID, t.Workspace.Container.SelectedRepoIDs)
+				todo, err = s.insertTaskTodoWithRepositories(ctx, row, t.Workspace.Container.SelectedRepoIDs, blockers)
 			} else {
-				todo, err = s.createTaskTodoAs(ctx, t.ReservedTodoID, title, t.Prompt, p.Conversation, p.ID, t.Project, t.InboxItem, t.Audience, t.DirectionID)
+				todo, err = s.insertTaskTodo(ctx, row, nil, blockers)
 			}
 			if err != nil {
 				if t.InboxItem != "" {
@@ -321,20 +330,15 @@ func (s *Service) startPlan(ctx context.Context, id string, edits []PlanTask, re
 			}
 			continue
 		}
-		todo, err = s.startPieces(ctx, *t, todo)
-		if err != nil {
-			t.Error = err.Error()
-			s.releaseTakenTodo(t.ReuseTodo)
-			continue
-		}
-		t.TodoID = todo.ID
-		s.saveApprovedPRBlockers(ctx, todo.ID, t.BlockedByPR, true)
-		if s.settings(ctx).todosV2On() {
-			afterIDs := cleanIDs(slices.Concat(t.After, todo.After))
-			if len(afterIDs) > 0 {
-				s.syncAfterBlockers(ctx, todo.ID, afterIDs, t.UnlockStage, t.UnlockContracts)
+		if !createdWithBlockers {
+			todo, err = s.startPieces(ctx, *t, todo)
+			if err != nil {
+				t.Error = err.Error()
+				s.releaseTakenTodo(t.ReuseTodo)
+				continue
 			}
 		}
+		t.TodoID = todo.ID
 		if t.RequestGate != "" {
 			// Persist the approved edges, including edges inherited from a reused to-do.
 			t.After = cleanIDs(slices.Concat(t.After, todo.After))
@@ -411,9 +415,9 @@ func (s *Service) startPlan(ctx context.Context, id string, edits []PlanTask, re
 			return nil, err
 		}
 	} else {
-		s.rememberPlannedWriteScopes(ctx, p)
+		s.signalPlannedWriteConflicts(ctx, p)
 	}
-	s.event(ctx, map[string]any{"type": "task_plan", "plan": s.planWithSpace(ctx, p)})
+	s.broadcastEvent(ctx, assistantwire.TaskPlanEvent[*TaskPlan]{Type: assistantwire.TaskPlanChanged, Plan: s.planWithSpace(ctx, p)})
 	// Pre-claim workspaces that have a later queued sibling in this same plan so deterministic FIFO order holds
 	// before goroutines reach admitTaskWorkspace.
 	for i := range p.Tasks {
@@ -1159,6 +1163,26 @@ func (s *Service) releaseTakenTodo(id string) {
 // (node's claudeStartWait, #1396).
 var taskStartTimeout = 5 * time.Minute
 
+func (t *PlanTask) planStartTimeout() time.Duration {
+	repositories := 0
+	if w := t.WorkspaceResolved; w != nil {
+		repositories = len(w.Repositories)
+	}
+	if t.containerWorkspace() {
+		repositories = max(repositories, len(t.Workspace.Container.SelectedRepoIDs))
+	}
+	if repositories == 0 && t.WorkspaceResolved == nil && t.backendOperationID() != "" {
+		// Admission loads an unresolved operation's frozen repository set after the start deadline is set.
+		repositories = repositorywire.MaxTaskRepositories
+	}
+	if repositories == 0 {
+		return taskStartTimeout
+	}
+	// Leave room for an old workspace's cancellation and the new workspace's acquisition,
+	// in addition to mirror preparation, direct checkout, and launching the agent.
+	return taskStartTimeout + assistantwire.BackendWorkspacePrepareTimeout(repositories) + 2*assistantwire.BackendWorkspaceRPCTimeout
+}
+
 // taskFailTimeout bounds recording a failed start (the todo, the plan, the receipt), after the start's own time.
 const taskFailTimeout = 30 * time.Second
 
@@ -1248,7 +1272,7 @@ func (s *Service) deferBlockedTaskStart(ctx context.Context, t PlanTask, blocked
 // runPlanTaskStart is the shared start body; its caller owns the idle reservation through every return path.
 func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTask, retry bool) {
 	t.planID, t.planIndex = planID, i
-	ctx, cancel := context.WithTimeout(context.Background(), taskStartTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), t.planStartTimeout())
 	defer cancel()
 	if t.RequestGate != "" {
 		queued := t.Queue
@@ -1289,7 +1313,7 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 		// a whole start's time of its own (the first may have spent its own on the dead link). Not counted against
 		// the launcher (#7511).
 		s.logf("task %s: start: %v; the link to %s dropped and came back without the agent; starting once more", t.TodoID, err, t.Machine)
-		rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), taskStartTimeout)
+		rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), t.planStartTimeout())
 		defer rcancel()
 		ctx = rctx
 		mid, sid, err = s.startTaskAgent(ctx, &t, retry)
@@ -1439,10 +1463,10 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 		s.closeDeferredTaskStart(ctx, &t, mid, sid)
 	}
 	if err == nil {
-		if !linkedDone && s.settings(ctx).todosV2On() {
+		if !linkedDone && s.supervisedTaskRecoveryEnabled(ctx) {
 			rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), taskFailTimeout)
 			if recErr := s.RecordSupervisedTaskActive(rctx, t.TodoID, mid, sid, s.runtimeBootEpoch()); recErr != nil {
-				s.logf("task %s: record todos_v2 active checkpoint: %v", t.TodoID, recErr)
+				s.logf("task %s: record active recovery checkpoint: %v", t.TodoID, recErr)
 			}
 			rcancel()
 		}
@@ -2134,6 +2158,6 @@ func (s *Service) dismissPlan(ctx context.Context, id string) (*TaskPlan, error)
 	if !ok {
 		return nil, errPlanNotOpen
 	}
-	s.event(ctx, map[string]any{"type": "task_plan", "plan": s.planWithSpace(ctx, p)})
+	s.broadcastEvent(ctx, assistantwire.TaskPlanEvent[*TaskPlan]{Type: assistantwire.TaskPlanChanged, Plan: s.planWithSpace(ctx, p)})
 	return p, nil
 }

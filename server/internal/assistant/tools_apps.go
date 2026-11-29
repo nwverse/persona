@@ -49,7 +49,7 @@ func (s *Service) toolKB(ctx context.Context, name string, args json.RawMessage)
 		var hits []kb.Hit
 		switch {
 		case a.Kind == "":
-			hits = e.Search(a.Query, messages, limit, profileSkip(ctx)...)
+			hits = e.SearchRanked(a.Query, messages, limit, profileSkip(ctx)...)
 		case kbRPCKind(a.Kind):
 			hits = e.SearchKind(a.Query, a.Kind, messages, limit, profileSkip(ctx)...)
 		default:
@@ -401,6 +401,9 @@ func (s *Service) toolInteractionAnswer(ctx context.Context, self string, args j
 	}
 	if !res.OK {
 		return "", interactionEnded(ix.ID, res.Status)
+	}
+	if res.Status == proto.AnswerQueued {
+		return "The answer is queued and will be delivered when the Agent can receive it.", nil
 	}
 	if routed {
 		s.askAnswered(ctx, todo, self, ix, answers, a.Reason)

@@ -143,6 +143,47 @@ func (lim admissionLimits) withLauncher(cfg AdmissionSettings, launcher string) 
 	return lim
 }
 
+// withPoolLimit applies an execution pool's max_concurrent_tasks cap as a synthetic launcher group when no explicit
+// admission launcher_group already governs this start, letting pool saturation reuse claimIfAllowed and TaskQueue.
+func (s *Service) withPoolLimit(ctx context.Context, lim admissionLimits, poolID, launcher string) admissionLimits {
+	if lim.grouped || strings.TrimSpace(poolID) == "" {
+		return lim
+	}
+	ep, ok := s.lookupEffectivePool(ctx, poolID)
+	if !ok || ep.config.Kind != proto.ExecutionPoolNode || ep.config.MaxConcurrentTasks <= 0 {
+		return lim
+	}
+	var launchers []string
+	add := func(name string) {
+		name = strings.TrimSpace(name)
+		if name != "" && !strings.Contains(name, " ") {
+			for _, existing := range launchers {
+				if existing == name {
+					return
+				}
+			}
+			launchers = append(launchers, name)
+		}
+	}
+	for _, c := range poolCandidates(ep.config) {
+		add(c.Launcher)
+		if c.Launcher == "" {
+			add(c.Spec.Runtime)
+		}
+	}
+	add(launcher)
+	if len(launchers) == 0 {
+		return lim
+	}
+	lim.grouped = true
+	lim.group = LauncherGroup{
+		Name:      "pool:" + ep.config.ID.String(),
+		Launchers: launchers,
+		Cap:       ep.config.MaxConcurrentTasks,
+	}
+	return lim
+}
+
 // admissionBook keeps the setting cache and the in-flight claims that make check-then-start atomic: a start counts
 // against its machine, direction and launcher group from the moment it passes until its agent is linked into the todo
 // (or the start fails), so neither concurrent admits nor the 10-second metrics gap can let two starts take the last slot.
@@ -402,8 +443,20 @@ func (s *Service) machineViolationWith(p *placement, machineID string, lim admis
 	return first
 }
 
+// hasExplicitRecommendMinMemory reports whether machineID has a hub or per-machine minimum memory line that
+// automatic selection must respect instead of raising to the generic 4 GiB recommendation floor.
+func (s *Service) hasExplicitRecommendMinMemory(ctx context.Context, machineID string, cfg AdmissionSettings) bool {
+	if hubMachine := s.settings(ctx).MachineID; hubMachine != "" && machineID == hubMachine {
+		return true
+	}
+	if over, ok := cfg.Machines[machineID]; ok && over.MinMemoryBytes != nil && *over.MinMemoryBytes > 0 {
+		return true
+	}
+	return false
+}
+
 // recommendMachine names the reachable computer best able to take work now: fresh metrics, every machine line
-// passing (including at least 4 GiB available memory), lowest working-to-slot ratio
+// passing (including at least 4 GiB available memory unless the hub or per-machine floor applies), lowest working-to-slot ratio
 // ((working_agents + claims) / (available_memory / 2.5 GiB)), breaking ties toward more available memory and then
 // lower load1-per-core. except and the optional suitable filter narrow the field.
 func (s *Service) recommendMachine(ctx context.Context, except string, suitable func(Device) bool) (Device, bool) {
@@ -443,7 +496,7 @@ func (s *Service) recommendMachine(ctx context.Context, except string, suitable 
 			continue
 		}
 		lim := s.limitsFor(ctx, d.ID, "", "", cfg)
-		if lim.minMemory < recommendMinMemoryBytes {
+		if !s.hasExplicitRecommendMinMemory(ctx, d.ID, cfg) && lim.minMemory < recommendMinMemoryBytes {
 			lim.minMemory = recommendMinMemoryBytes
 		}
 		s.admission.mu.Lock()
@@ -615,14 +668,22 @@ func (s *Service) admissionRefused(ctx context.Context, machineID, direction str
 // phone confirmation card so the user is never asked to approve a start that will be refused. launcher is the one the
 // start runs (startLauncher already applied).
 func (s *Service) checkAgentStart(ctx context.Context, machineID, launcher string) error {
-	_, err := s.placeStart(ctx, &PlanTask{Machine: machineID, Launcher: launcher}, placementPreflight)
+	return s.checkAgentStartInPool(ctx, machineID, launcher, "")
+}
+
+func (s *Service) checkAgentStartInPool(ctx context.Context, machineID, launcher, pool string) error {
+	_, err := s.placeStart(ctx, &PlanTask{Machine: machineID, Launcher: launcher, Pool: pool}, placementPreflight)
 	return err
 }
 
 // admitAgentStart re-checks the (possibly rerouted) target and atomically reserves its machine slot. The release runs
 // when the tool call ends, after the start attempt. A full launcher group refuses it at once: a tool call cannot wait in the admission queue.
 func (s *Service) admitAgentStart(ctx context.Context, machineID, launcher string) (func(), error) {
-	return s.placeStart(ctx, &PlanTask{Machine: machineID, Launcher: launcher}, placementReserve)
+	return s.admitAgentStartInPool(ctx, machineID, launcher, "")
+}
+
+func (s *Service) admitAgentStartInPool(ctx context.Context, machineID, launcher, pool string) (func(), error) {
+	return s.placeStart(ctx, &PlanTask{Machine: machineID, Launcher: launcher, Pool: pool}, placementReserve)
 }
 
 // claimIfAllowed evaluates every line against the current claims and, only when they all pass, reserves one slot on

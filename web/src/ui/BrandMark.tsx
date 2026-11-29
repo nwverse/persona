@@ -3,8 +3,10 @@
 // A connector with no mark of its own (see `connectorBrand`) draws the generic icon where it is shown, not one of these.
 import type { BrandId } from "../lib/connectors";
 import larkMark from "../views/inbox/lark.svg";
-import githubMark from "./brands/github.svg";
-import telegramMark from "./brands/telegram.svg";
+import { Icon } from "./icons";
+import { useMarkFailed } from "./mark-file";
+import githubMark from "./brands/github.svg?no-inline";
+import telegramMark from "./brands/telegram.svg?no-inline";
 
 /** Where a mark is drawn: the tile of a settings row, or the badge in an avatar's corner. */
 export type BrandFit = "tile" | "badge";
@@ -21,6 +23,16 @@ const MARKS: Record<BrandId, { src: string; template?: boolean; tile: number; ba
 export function BrandMark({ brand, size, fit, className = "" }: { brand: BrandId; size: number; fit: BrandFit; className?: string }) {
   const { src, template, ...share } = MARKS[brand];
   const px = Math.round(size * share[fit]);
+  // the marks are files of their own (ui/mark-file.ts): one that cannot load draws the generic icon a connector without a
+  // mark has, in the same box
+  const broken = useMarkFailed(src);
+  if (broken) {
+    return (
+      <span aria-hidden data-brand-fallback className={`inline-flex shrink-0 items-center justify-center text-ink-2 ${className}`} style={{ width: px, height: px }}>
+        <Icon name="link" size={Math.round(size * (fit === "tile" ? 0.45 : 0.62))} />
+      </span>
+    );
+  }
   if (template) {
     const mask = `url("${src}") center / contain no-repeat`;
     return <span aria-hidden className={`inline-block shrink-0 bg-ink ${className}`} style={{ width: px, height: px, mask, WebkitMask: mask }} />;

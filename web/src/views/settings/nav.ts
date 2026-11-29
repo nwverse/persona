@@ -8,9 +8,9 @@ import { t } from "../../i18n";
 import { settingsTab } from "../../lib/channels";
 import type { IconName } from "../../ui/icons";
 import { SUB } from "./href";
+import { INTEGRATIONS_SETTINGS_REGISTRATION } from "./integrations-registration";
 import {
   integrationManager,
-  integrationQuery,
   isLegacyIntegrationTab,
   parseSettingsPath,
   readIntegrationsAddress,
@@ -18,17 +18,18 @@ import {
 } from "./integrations-route";
 
 export { settingsHref } from "./href";
+export { INTEGRATIONS_SETTINGS_REGISTRATION } from "./integrations-registration";
 
-export type CoreTab = "general" | "persona" | "prompts" | "notifications" | "models" | "agents" | "integrations" | "channels" | "connectors" | "sources" | "extensions" | "shortcuts" | "advanced" | "devices" | "hub" | "managers" | "knowledge" | "avatar" | "labs";
+export type CoreTab = "general" | "appearance" | "messaging" | "persona" | "prompts" | "notifications" | "models" | "agents" | "integrations" | "channels" | "connectors" | "sources" | "extensions" | "shortcuts" | "advanced" | "devices" | "hub" | "managers" | "knowledge" | "avatar" | "labs";
 /** A feature module's category (core/module-host.ts `settingsTabs`): its key, never a core one. */
 export type ModuleTab = string & { readonly moduleTab?: never };
 /** A category: one of the core's, or an enabled module's. */
 export type Tab = CoreTab | ModuleTab;
 /** The core's categories (core/module-host.ts CORE_SETTINGS_TABS names the same; nav.test.ts keeps them in step). */
-export const TABS: CoreTab[] = ["general", "persona", "prompts", "notifications", "models", "agents", "integrations", "channels", "connectors", "sources", "extensions", "shortcuts", "advanced", "devices", "hub", "managers", "knowledge", "avatar", "labs"];
+export const TABS: CoreTab[] = ["general", "appearance", "messaging", "persona", "prompts", "notifications", "models", "agents", "integrations", "channels", "connectors", "sources", "extensions", "shortcuts", "advanced", "devices", "hub", "managers", "knowledge", "avatar", "labs"];
 export const AGENT_KINDS = ["claude", "codex", "agy", "omp", "grok"] as const;
 export type AgentTab = (typeof AGENT_KINDS)[number];
-export type SettingsSection = "providers" | "model-config" | "runtimes" | "execution-channels" | "translation" | "seen-rows" | "repositories" | "knowledge-items" | AgentTab;
+export type SettingsSection = "providers" | "model-config" | "runtimes" | "execution-channels" | "execution-pools" | "execution-zones" | "translation" | "seen-rows" | "repositories" | "knowledge-items" | AgentTab;
 /** A host-owned secondary page, not a connector ID. */
 export const SENT_SUB = "-sent";
 
@@ -46,9 +47,28 @@ const LEGACY_TABS: Record<string, { tab: Tab; section: SettingsSection | null }>
   sent: { tab: "connectors", section: null },
 };
 
+const LEGACY_APPEARANCE_ANCHORS = new Set([
+  "appearance",
+  "theme",
+  "text-size",
+  "surface-style",
+  "glass-translucency",
+  "theme-color",
+  "extension-theme",
+  "typography",
+  "font",
+  "icons-nav",
+  "agent-icon-backdrop",
+  "agent-engine-badge",
+  "sidebar-icons",
+  "phone-nav",
+]);
+
 // `hint`: one short line under the category on the phone's list (#3636), so what it holds is clear without opening it.
 export const TAB_INFO: Record<CoreTab, { label: string; icon: IconName; hint: string }> = {
   general: { label: t("settings-nav.tab_general"), icon: "gear", hint: t("settings-nav.hint_general") },
+  appearance: { label: t("settings-nav.tab_appearance"), icon: "sun", hint: t("settings-nav.hint_appearance") },
+  messaging: { label: t("settings-nav.tab_messaging"), icon: "send", hint: t("settings-nav.hint_messaging") },
   persona: { label: t("settings-nav.tab_profile"), icon: "spark", hint: t("settings-nav.hint_persona") },
   avatar: { label: t("settings.avatar"), icon: "smile", hint: t("settings-nav.hint_avatar") },
   // the user's own "/" prompts, this assistant's (#7329, SavedPrompts.tsx)
@@ -83,10 +103,14 @@ export const TAB_INFO: Record<CoreTab, { label: string; icon: IconName; hint: st
 export type NavGroup = "assistant" | "device" | "hub" | "labs";
 export const NAV_GROUPS: { key: NavGroup; tabs: CoreTab[] }[] = [
   { key: "assistant", tabs: ["models", "persona", "prompts", "integrations", "channels", "connectors", "sources", "extensions", "knowledge", "agents"] },
-  { key: "device", tabs: ["general", "notifications", "shortcuts", "advanced"] },
-  { key: "hub", tabs: ["hub", "managers", "avatar", "devices"] },
+  { key: "device", tabs: ["general", "appearance", "messaging", "notifications", "shortcuts", "advanced"] },
+  { key: "hub", tabs: ["hub", "avatar"] },
   { key: "labs", tabs: ["labs"] },
 ];
+
+/** Hub-wide pages reached from Advanced, with their original category URLs and search entries. */
+export const ADVANCED_HUB_TABS: readonly CoreTab[] = ["managers", "devices"];
+export const isAdvancedHubTab = (tab: Tab) => ADVANCED_HUB_TABS.some(k => k === tab);
 
 export const isCoreTab = (k: string): k is CoreTab => (TABS as string[]).includes(k);
 
@@ -106,9 +130,10 @@ export function tabInfo(k: Tab): { label: string; icon: IconName; hint: string }
  *  When `integrationsV2` is true, collapses `channels`, `connectors`, `extensions`, and `sources` into `integrations`. */
 export function navGroups(integrationsV2 = false): { key: NavGroup; tabs: Tab[] }[] {
   const extra = enabledSettingsTabs();
+  const unifiedVisible = INTEGRATIONS_SETTINGS_REGISTRATION.isVisible({ integrationsV2 });
   return NAV_GROUPS.map((g) => {
     const coreTabs = g.tabs.filter((k) =>
-      integrationsV2 ? !isLegacyIntegrationTab(k) : k !== "integrations",
+      unifiedVisible ? !isLegacyIntegrationTab(k) : k !== INTEGRATIONS_SETTINGS_REGISTRATION.id,
     );
     const modTabs = extra.filter((m) => m.group === g.key).map((m) => m.key);
     return { key: g.key, tabs: modTabs.length ? [...coreTabs, ...modTabs] : coreTabs };
@@ -148,12 +173,9 @@ export function redirectLegacySettings(
   integration = readIntegrationsAddress(search, path),
 ): string | null {
   if (integration?.route.view.kind === "unavailable") return null;
+  const redirected = INTEGRATIONS_SETTINGS_REGISTRATION.redirectAddress(search, hash, path, integrationsV2, integration);
+  if (redirected) return redirected;
   const q = new URLSearchParams(search);
-  if (integration && integrationsV2 !== "loading" && integrationsV2 !== (integration.tab === "integrations")) {
-    for (const key of ["tab", "manager", "integration", "filter", "channel", "connector", "extension", "plugin", "state", "set", "purpose"]) q.delete(key);
-    integrationQuery(integration.route, integrationsV2).forEach((value, key) => q.set(key, value));
-    return `/settings?${q.toString()}${hash}`;
-  }
   const pathRoute = parseSettingsPath(path);
   let changed = false;
   if (pathRoute) {
@@ -182,7 +204,11 @@ export function redirectLegacySettings(
   }
 
   const currentTab = settingsTab(q.get("tab"));
-  if (currentTab === "extensions") {
+  const hashAnchor = hash.startsWith("#") ? hash.slice(1) : "";
+  if ((currentTab === "advanced" || currentTab === "general") && LEGACY_APPEARANCE_ANCHORS.has(hashAnchor)) {
+    changed = true;
+    q.set("tab", "appearance");
+  } else if (currentTab === "extensions") {
     const extSub = q.get("extension") ?? q.get("plugin");
     if (extSub === "-channels") {
       changed = true;
@@ -213,7 +239,7 @@ function sectionOfHash(hash: string, tab: Tab): SettingsSection | null {
   if (tab === "persona" && hash === "#repositories") return "repositories";
   if (tab === "knowledge" && hash === "#knowledge-items") return "knowledge-items";
   const section = hash.startsWith("#settings-") ? hash.slice("#settings-".length) : "";
-  if (tab === "models" && (section === "providers" || section === "model-config" || section === "runtimes" || section === "execution-channels")) return section;
+  if (tab === "models" && (section === "providers" || section === "model-config" || section === "runtimes" || section === "execution-channels" || section === "execution-pools" || section === "execution-zones")) return section;
   if (tab === "agents" && (AGENT_KINDS as readonly string[]).includes(section)) return section as AgentTab;
   if (tab === "general" && (section === "translation" || section === "seen-rows")) return section;
   return null;

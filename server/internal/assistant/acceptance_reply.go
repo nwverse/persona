@@ -141,6 +141,25 @@ func (s *Service) acceptReply(ctx context.Context, messageID, text string, media
 		}
 		return true
 	}
+	if decideAsk(&ask) && ask.Check != "" {
+		if option := exactDecisionOption(text, ask.Options); option != "" {
+			result, err := s.chooseOption(ctx, id, ask.AskedAt.UTC().Format(timeKeyLayout), option)
+			switch {
+			case errors.Is(err, errAcceptStore):
+				s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.T(l, "http-status.unavailable"))
+			case err != nil:
+				s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.T(l, "assistant-reports.accept_not_taken", i18n.Args{"error": clip(oneLine(i18n.Localize(err, l)), 120)}))
+			case !result.taken:
+				s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.T(l, "assistant-feishu_cards.already_handled"))
+			default:
+				if option != ask.Recommend {
+					ask.Chosen, ask.OptionTaken = option, true
+				}
+				s.chat().Note(ctx, larkhost.Target{}, messageID, withMediaDropped(l, acceptedNote(l, &ask), media))
+			}
+			return true
+		}
+	}
 	// Outside decision replies take the task's action lock in answerDecisionText.
 	if decideAsk(&ask) && ask.OutsideID != "" {
 		result, err := s.answerDecisionText(ctx, id, ask.AskedAt.UTC().Format(timeKeyLayout), text)
@@ -318,6 +337,12 @@ func (s *Service) acceptTryAsDismissalLocked(ctx context.Context, id, card strin
 			return acceptResult{}, err
 		}
 	}
+	// A finding can refer to another card from the same acceptance book.
+	var findingErr error
+	if todoOK && t.Supervision != nil && (t.Supervision.State == reviewUserCheck ||
+		t.Supervision.State == reviewAccepted && t.DoneAt != nil && !t.stageVerified) {
+		findingErr = s.investigationCloseError(ctx, t)
+	}
 	b := &s.accept
 	b.mu.Lock()
 	if !s.loadAcceptLocked(ctx) {
@@ -334,11 +359,9 @@ func (s *Service) acceptTryAsDismissalLocked(ctx context.Context, id, card strin
 		b.mu.Unlock()
 		return acceptResult{}, nil
 	}
-	if ownerCheck && !decideAsk(a) && !a.Conclusion {
-		if err := s.investigationCloseError(ctx, t); err != nil {
-			b.mu.Unlock()
-			return acceptResult{}, err
-		}
+	if findingErr != nil && ownerCheck && !decideAsk(a) && !a.Conclusion {
+		b.mu.Unlock()
+		return acceptResult{}, findingErr
 	}
 	completeDismissal := func() {}
 	if a.OutsideID != "" {

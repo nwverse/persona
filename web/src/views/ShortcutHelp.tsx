@@ -2,7 +2,8 @@
 import { useCallback, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactElement, type ReactNode } from "react";
 import { errorText } from "../lib/api";
 import { closeHelp, openShortcutSettings, useHelpOpen } from "../lib/shortcut-help";
-import { chordParts, currentPlatform, LOCAL_SHORTCUTS, SCOPE_LABEL, SHORTCUTS, useBindings, useShortcutPrefs, type Bindings, type LocalShortcut, type Platform, type ShortcutDef, type ShortcutPrefs, type ShortcutScope } from "../lib/shortcuts";
+import { chordParts, currentPlatform, useBindings, useShortcutPrefs, type Bindings, type LabeledLocalShortcut, type LabeledShortcutDef, type Platform, type ShortcutPrefs, type ShortcutScope } from "../lib/shortcuts";
+import { LOCAL_SHORTCUTS, SCOPE_LABEL, SHORTCUTS } from "../lib/shortcut-catalog";
 import { navigate } from "../lib/router";
 import { sameValue } from "../lib/stable-lines";
 import { Button, Dialog, Kbd } from "../ui/atoms";
@@ -20,8 +21,8 @@ export interface ShortcutHelpViewProps {
   platform: Platform;
   scopes?: readonly ShortcutScope[];
   scopeLabels?: Readonly<Record<ShortcutScope, string>>;
-  shortcuts?: readonly ShortcutDef[];
-  localShortcuts?: readonly LocalShortcut[];
+  shortcuts?: readonly LabeledShortcutDef[];
+  localShortcuts?: readonly LabeledLocalShortcut[];
   formatChordParts?: (chord: string, platform: Platform) => string[];
   busy?: boolean;
   error?: string;
@@ -49,11 +50,11 @@ export interface ShortcutHelpDeps {
   /** Subscribe to platform updates when `platform` is a getter. */
   subscribePlatform?: (listener: () => void) => () => void;
   /** Controlled shortcut definitions (value or getter; defaults to `SHORTCUTS`). */
-  shortcuts?: readonly ShortcutDef[] | (() => readonly ShortcutDef[]);
+  shortcuts?: readonly LabeledShortcutDef[] | (() => readonly LabeledShortcutDef[]);
   /** Subscribe to shortcut definition updates when `shortcuts` is a getter. */
   subscribeShortcuts?: (listener: () => void) => () => void;
   /** Controlled terminal-fixed shortcut definitions (value or getter; defaults to `LOCAL_SHORTCUTS`). */
-  localShortcuts?: readonly LocalShortcut[] | (() => readonly LocalShortcut[]);
+  localShortcuts?: readonly LabeledLocalShortcut[] | (() => readonly LabeledLocalShortcut[]);
   /** Subscribe to local shortcut updates when `localShortcuts` is a getter. */
   subscribeLocalShortcuts?: (listener: () => void) => () => void;
   /** Controlled scope list (value or getter; defaults to `["global", "session", "sidebar"]`). */
@@ -254,8 +255,8 @@ interface ShortcutHelpBodyProps {
   platform: Platform;
   scopes: readonly ShortcutScope[];
   scopeLabels: Readonly<Record<ShortcutScope, string>>;
-  shortcuts: readonly ShortcutDef[];
-  localShortcuts: readonly LocalShortcut[];
+  shortcuts: readonly LabeledShortcutDef[];
+  localShortcuts: readonly LabeledLocalShortcut[];
   formatChordParts: (chord: string, platform: Platform) => string[];
   outerScopeToken: string;
   readOuterScopeToken: () => string;

@@ -61,6 +61,8 @@ Code: `server/internal/assistant/launcher_secrets.go`, `server/internal/extmgr/s
 - **Refresh** after a secret is rotated in the provider: `POST /api/v1/launchers/{name}/refresh-key` (full credentials only) asks the provider again for each of the provider's keys that is a reference (its own first, then each computer's own), whatever is kept. All answered: `{launcher, refreshed: [{machine?}]}`, the new values kept (for every computer's use of each reference) and the computers told to pull again; never a value in the answer. The first that is not answers `code: "launcher_key_unresolved"` with the provider's words, `secret_code` (the provider's code), `machine` (for a computer's own key) and `kept`: `409` with `kept: false` for `not_found` / `refused` (what was kept of the reference is dropped), `503` with `kept: true` for a failure that may pass (what was kept still answers). A provider with no key that is a reference: 400; no such provider: 404. Saving a new reference is the other way to replace a value: it is checked against the provider then.
 - **Details**: a provider's view answers `key_reference` and `machine_key_references: {"<machine id>": …}` (`{provider, provider_name, reference, title}`, as for an extension secret) and never the key; `has_key` and `key_machines` stay as they were. A provider extension's `secret_users` lists them as `{kind: "launcher", launcher, launcher_name, machine?, reference}` next to the extensions' secrets (`kind: "extension"`).
 
+- **Channels**: a managed channel's key (`PUT /api/v1/execution/channels/{name}`) takes a reference only in `api_key_reference`, read once while the owner saves (`ChannelSecret`, purpose `{kind: "launcher", id: <channel name>}`, nothing kept in `secrets.launcher_kept`); the channel keeps the value sealed and the computers' pulls, and the manager's own calls, never ask the provider; `POST /api/v1/execution/channels/{name}/rotate-key` is the only later read. A reference in `api_key` is refused ([execution-spec.md](../assistant/execution-spec.md) "Channel credentials").
+
 ## The hand-off to one Agent run
 
 Values handed to one Agent start after the user approves a card (#3962): the assistant's `agent_start` takes `secret_env`, each
@@ -302,3 +304,22 @@ authorizes it only for something new (a first reference, a rotated secret, a ref
 minutes without use, discards its output, stops after a failed refresh, and stops before its locally observed 12-hour
 window. A lock or a session authorized earlier than the node observed can still require authorization. Keepalive never
 changes lock settings or approves a prompt. See [1Password's authorization model](https://developer.1password.com/docs/cli/app-integration-security/).
+
+## The CLI in the sessions Persona starts
+
+1Password authorizes `op` per process chain: the resident node and the provider extension hold the approval, and a
+process they did not start is another chain. An Agent Persona starts is such a chain, so an `op` call from its shell
+would ask for a new approval; on a Mac without Touch ID nobody can answer it, and it waits until it expires (#17679).
+
+The node therefore refuses those calls before they run, at once and with no card: `server/internal/node/op_gate.go`
+reads the Bash command (after variable assignments and wrappers such as `env`, `sudo` and `timeout`, inside
+`sh`/`bash`/`zsh -c`, and through absolute paths) and refuses every `op` call except `op --version` and `op whoami`.
+The refusal names the tools that keep the secret out of the model's context: `onepassword_vaults`,
+`onepassword_items` and `onepassword_item` for references, `agent_start` with `secret_env` for a value, and
+`personad tool secret_store --from-file -` for a write. `OP_SERVICE_ACCOUNT_TOKEN` authorizes without the App, so a
+command that carries one (in the session's environment or inline) passes.
+
+Limits: a script that starts `op` in a way its command line does not show is not covered, and the sessions the user
+starts themselves keep their report-only global hooks, so they are not blocked either. Dispatch instructions must not
+tell an Agent to run `op read`; the template that still does lives in the `onepassword` extension's documentation
+(`nwverse/persona-extensions`), outside this repository.

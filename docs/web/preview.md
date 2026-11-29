@@ -128,11 +128,17 @@ Headless Chromium draws native `<select>` popups in an OS widget outside the scr
 
 ## iPhone
 
-The iPhone needs no browser on the computer: it already opens a computer's port in the link card through the port forwarding
-([ports.md](../operations/ports.md) "Forwarding"), so the page runs in the app's own WKWebView and only the server list,
-Start, a screenshot and picking are added. The iPad keeps the same card for now (a column beside the chat is a follow-up);
-the Mac app is frozen and has none of it.
+The iPhone supports two preview modes inside the same link card (`LinkSheet` + `PreviewPage`):
 
+1. **Direct loopback forwarding (default)**: opens the computer's port through `PortForwarder` ([ports.md](../operations/ports.md) "Forwarding") and runs the page natively in `WKWebView`. No browser on the computer is required.
+2. **View through the computer (headless browser stream)**: reuses the hub/node WebSocket stream (`GET /api/v1/machines/{mid}/preview/connect?port=&path=&w=&h=&dpr=&mobile=1`) implemented in `PreviewStreamView.swift` and `PreviewStreamModel.swift` (`@MainActor @Observable` with `Deps` injection). It draws binary `f` frames decoded off the main actor via ImageIO (detecting PNG `89 50 4E 47` and JPEG `FF D8 FF` by magic bytes) and sends `ack {seq}` for every frame, announces `features {select: true, png: true}` after every `ready`, sends `size` with `mobile: true` and `dpr: min(displayScale, 2)`, translates taps into `mouse` move/down/up and drags into `wheel`, bridges software/IME typing through a hidden `UITextField` (`key`/`text`) toggled from the bottom bar, updates title/URL/back/forward from `page`, routes `external` through the card's normal in-app link handling, presents native SwiftUI alerts for `dialog` (`alert`/`confirm`/`prompt`/`beforeunload`) and replies with `dialog`, and opens `PreviewSelectSheet` for `select_open` (grouped options, disabled rows, selected checkmark), sending `select_choose {id, index}` on selection or `select_close {id}` on dismiss and closing locally without echo on a node `select_close`. Screenshots (`shot`) and element picking (`pick` / `picked` / `pick_failed`) reuse the same bottom bar controls and composer comment flow as direct mode.
+
+The iPad keeps the same card for now (a column beside the chat is a follow-up); the Mac app is frozen and has none of it.
+
+- **Switching modes and automatic fallback**:
+  - The card header's `⋯` menu switches between **View through the computer** and **View directly** while keeping the current page path. When the computer has no supported browser (`no_browser` / empty `browser` from `…/preview/servers`) or runs an older node (`node_outdated`), stream mode is not offered and the menu explains why.
+  - When direct mode hits a failure that the computer's browser can resolve (gateway/connection/TLS/timeout/listener errors), the direct error overlay shows **View through the computer** beside **Retry**. Failures that streaming cannot solve either (`port_gone`, computer offline, authentication/permission failures, hub unreachable, no internet) omit the stream button.
+  - Declining a loopback self-signed certificate, an untrusted TLS error, a direct load timeout, a local listener failure, or two consecutive recoverable direct failures automatically switch the card to **View through the computer** (when the hub advertises `preview` and stream mode is available) and show a dismissible `NoticeBanner`: *"Couldn't show the page directly, so it's shown through the computer."* The chosen mode stays pinned for the open card so it does not bounce back and forth between modes (`PreviewCardModeState`).
 - **Servers**: an Agent chat's ⋯ › Preview (when its hub lists the `preview` feature) opens `PreviewChooser`
   (`apple/Persona/Views/Link/PreviewChooser.swift`): `…/preview/servers` for the session's folder, the usable launch.json
   entries first, then the session's own ports, then the entries that cannot be used and why; with nothing, the launch.json
@@ -144,15 +150,17 @@ the Mac app is frozen and has none of it.
   until the port answers (an Agent's port counts too). The row says what it waits for and can be cancelled; the page opens
   once the port answers. `PreviewModel` holds this; `PreviewLogic` (`Preview.swift`) is the web's `lib/preview.ts`.
 - **The bar** under any forwarded page opened from a chat (`PreviewPage` in `PreviewBar.swift`): back, forward, where the
-  page is on the computer (`:5173/settings`), a screenshot (Visible Area through `takeSnapshot`, Whole Page drawn from the
-  page's PDF, at most 12,000 pixels high) into the message box, and Pick an Element.
-- **Picking** runs the node's own `preview_pick.js` in the page: the app bundles a copy
+  page is on the computer (`:5173/settings`), a keyboard toggle when viewing through the computer, a screenshot (Visible Area
+  through `takeSnapshot` or `shot {full: false}`, Whole Page from the page's PDF or `shot {full: true}`, at most 12,000
+  pixels high) into the message box, and Pick an Element.
+- **Picking** in direct mode runs the node's own `preview_pick.js` in the page: the app bundles a copy
   (`apple/Persona/Resources/Render/preview_pick.js`, kept equal by `scripts/test/test_preview_pick_copy.py`), injected with a
-  wrapper in the page's own world (an isolated world could not see what React, Vue or Svelte leave on the element). A tap that
-  does not scroll picks the element under it without pressing it; the element stays outlined with its selector and size, the
-  bar gives way to a line to write about it, and Add to Message puts an `Element comment N` card over the composer, the same
-  block the web writes. Its `Page:` is the computer's address (`http://localhost:5173/…`, `PortForwarder.key(for:)`), not
-  the phone's forwarded one. The pick comes back through the script handler `personaPreviewPick`, added while picking and
+  wrapper in the page's own world (an isolated world could not see what React, Vue or Svelte leave on the element). In stream
+  mode it sends `pick {on: true}` and consumes the node's `picked` / `pick_failed` messages. Either way, a tap that does not
+  scroll picks the element under it without pressing it; the element stays outlined with its selector and size, the bar gives
+  way to a line to write about it, and Add to Message puts an `Element comment N` card over the composer, the same block the
+  web writes. Its `Page:` is the computer's address (`http://localhost:5173/…`, `PortForwarder.key(for:)`), not the phone's
+  forwarded one. In direct mode the pick comes back through the script handler `personaPreviewPick`, added while picking and
   removed after: the pool's web views share one user content controller, so a handler left there would answer for every page.
 - **The accessibility text sizes** (#5114, #5172): a row's Running, Start… or Cancel goes on a line under its name and port; the bar
   puts the address on a line of its own above its buttons; picking's banner takes up to four lines; the comment panel
@@ -160,6 +168,93 @@ the Mac app is frozen and has none of it.
   scrolling when it is taller than the room above the keyboard; the card's header, a bar, grows with the text up to the
   largest standard size (xxxLarge), as the viewers' bars do, so its title and the server chooser stay readable beside its
   buttons. The standard sizes are unchanged.
-- **Tests**: `PreviewLogicTests` / `PreviewModelTests` (the web's cases, and Start against `FakeHub`); `PreviewUITests` against
-  `MOCK_PREVIEW=1`, whose running ports forward to the mock's own page server with the made-up app (`mock_preview.forward`).
+- **Tests**: `PreviewLogicTests` / `PreviewModelTests` (the web's cases, and Start against `FakeHub`); `PreviewStreamModelTests`
+  (frame parsing, PNG/JPEG detection, per-frame `ack`, `features` on `ready`, coordinate conversion, `select_open` /
+  `select_choose` / `select_close`, and automatic fallback policy against a fake socket); `PreviewUITests` and
+  `PreviewStreamUITests` against `MOCK_PREVIEW=1`, whose running ports forward to the mock's own page server with the made-up
+  app (`mock_preview.forward`) and stream frames / `<select>` popups over `/preview/connect`.
+
+## Isolated preview origin
+
+When `preview.domain` is configured in `hub.json` (off by default; [config.md](../operations/config.md), [network.md](../operations/network.md) "Wildcard preview origins"), the hub can also proxy a machine's dev server directly over HTTP and WebSocket (Vite / Next HMR) on a dedicated wildcard subdomain so the web app can embed the live page in an `<iframe>` with native rendering, native `<select>` controls, and zero screencast latency, while keeping the hub's `localStorage` token and APIs isolated in a separate origin.
+
+```
+web panel (hub origin)
+  ├─ 1. POST /api/v1/machines/{mid}/preview/grant {port, path?}  (Bearer full device token)
+  │     ◀─ {url: "https://<label>.<preview.domain>/__persona_preview_auth?code=…", origin, expires_at}
+  └─ 2. <iframe src={url}>
+        │  GET /__persona_preview_auth?code=…  ──▶ hub consumes code, sets __Host-persona_preview, 302 to path
+        ▼
+      preview origin (https://<label>.<preview.domain>[:port])
+        └─ HTTP + WS (HMR) ──▶ hub preview proxy ──▶ port.dial + streams.Mux ──▶ node ──▶ localhost:<port>
+```
+
+### Capability advertisement
+
+- The hub adds `preview_origin` to WebSocket `hello.features` and trusted `GET /api/v1/health` only when `preview.domain` is validly configured (extension reports cannot add it).
+- When `preview_origin` is absent, web clients stay on the headless browser stream (`GET /api/v1/machines/{mid}/preview/connect`).
+
+### Grant, redemption, and session lifecycle (`server/internal/hub/preview_origin.go`)
+
+1. **Grant (`POST /api/v1/machines/{mid}/preview/grant`)**:
+   - Request JSON: `{"port": 5173, "path": "/optional/path?q=1#hash"}` (`path` defaults to `"/"`; must start with a single `/` and cannot target `/__persona_preview_auth` or `/api`).
+   - Requires a full device credential (read-only, answer, scoped, extension, and pairing credentials get `403`). Enforces the same `portAllowed` rule as `GET /api/v1/machines/{mid}/ports/{port}/connect` (a port in some session's `ports`, or opened via `POST …/ports/{port}/open` within 24 hours; otherwise `403 port_not_allowed`). Returns `404 preview_origin_disabled` when `preview.domain` is unset, `400` on invalid port or path, and `503` when the machine is offline.
+   - Response JSON (`200 OK`): `{"url", "origin", "expires_at"}`.
+   - Each `(machine_id, port)` maps to a deterministic, opaque DNS label `p-<24 lowercase base32 chars>` computed with HMAC-SHA256 from a key derived via HKDF-SHA256 from the hub's persistent `secret.key`. Different ports and machines get distinct labels, isolating browser storage (`localStorage`, cookies, IndexedDB) between ports while keeping the label stable across restarts.
+   - The redemption `code` is 256 bits of random entropy held in hub memory for 30 seconds and bound to `(device, machine, port, label, path, verified hub origin)`.
+2. **Redemption (`GET https://<label>.<preview.domain>[:port]/__persona_preview_auth?code=…`)**:
+   - Consumes the code atomically on first use (replay, expiry, or wrong label returns `401` with `auth_failed`).
+   - Seals a self-contained AES-256-GCM session token (12-hour TTL, authenticated with AAD bound to `label`) using a separate HKDF key derived from `secret.key`, so active sessions survive hub restarts without keeping session state in memory.
+   - Sets host-only cookie `__Host-persona_preview` with `HttpOnly; Secure; SameSite=None; Partitioned; Path=/` (no `Domain` attribute).
+   - Responds `302 Found` to `Location: <path>` with `Referrer-Policy: no-referrer`, `Cache-Control: no-store`, and `Content-Security-Policy: frame-ancestors <hub web origins>`. The redemption code never remains in `location.href` or `document.referrer`.
+3. **Revocation**:
+   - Every proxied request verifies the owning credential is still active (fast in-memory revocation fence + short cache evicted on revocation + database lookup on cold cache / after restart).
+   - Active proxied HTTP requests and HMR WebSockets are tracked under the owning device credential and aborted immediately when that device token is revoked.
+   - Grants minted with the master token (loopback / LAN only) are rejected if redeemed or used from a public source.
+
+### Proxying and security boundaries
+
+- **Host isolation**: Any request whose `Host` matches `<preview.domain>` or `*.<preview.domain>` is dispatched exclusively to the preview handler and never reaches hub API, admin, sharing, or web routes. Bare `<preview.domain>` and multi-level subdomains return `404`. On preview hosts, `/api` and `/api/*` always return `404` regardless of authentication or upstream dev-server routes.
+- **Hub credential boundary**: Hub APIs accept only Bearer tokens (never ambient cookies) and never emit `Access-Control-Allow-Origin` for preview origins. Admin routes keep `SameSite=Strict`, `Sec-Fetch-Site: same-origin`, `Origin` verification, and `X-Persona-CSRF`. Because `__Host-persona_preview` has no `Domain`, is `HttpOnly`, and is `Partitioned`, sibling subdomains cannot toss cookies and scripts in the preview page cannot read it.
+- **Upstream sanitization & transparent relay**: Reuses `port.dial` + `streams.Mux` with the same `portAllowed` check and `64` concurrent streams per machine (`maxPortStreams`). Paths, query strings, `Location` redirects, dev-server cookies, and response bodies pass through unrewritten. Before forwarding to the dev server, the hub strips `Authorization`, `Proxy-Authorization`, `X-Persona-*` / `X-Jarvis-*`, `__Host-persona_preview`, and Persona admin cookies, rewrites `Host` to `localhost:<port>`, verifies incoming WebSocket `Origin` matches the preview origin (rejecting cross-origin WebSockets with `403`), and rewrites the upstream WebSocket `Origin` to `http://localhost:<port>`. Upstream `Set-Cookie` headers attempting to overwrite `__Host-persona_preview` are dropped.
+- **Framing policy**: Upstream `X-Frame-Options` and upstream CSP `frame-ancestors` directives are stripped (other upstream CSP directives stay intact), and the hub adds `Content-Security-Policy: frame-ancestors <hub web origins>` combining `public_url`, `public.advertise`, `preview.allowed_ancestors`, and the verified same-host `Origin` of the grant request.
+
+### Fallback signal (`postMessage`)
+
+When an `<iframe>` or document navigation (`GET` with `Sec-Fetch-Dest: iframe|document` or `Accept: text/html`) cannot be served, the hub returns a small self-contained HTML error page (strict nonce CSP, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`, `frame-ancestors` restricted to the hub web origins) that posts a secret-free fallback message to each allowed hub parent origin (never `"*"`):
+
+```json
+{ "persona_preview": "unreachable", "code": "<reason>" }
+```
+
+Non-HTML subresources and non-GET requests receive a JSON error body `{"error": "…", "code": "<reason>"}` instead.
+
+| `code` | HTTP status | Meaning |
+| --- | --- | --- |
+| `port_gone` | 502 | Nothing is listening on the target port (`port.dial` returned `port_gone`) |
+| `offline` | 503 | Target machine is offline or disconnected (or device store temporarily unavailable) |
+| `timeout` | 504 | Dialing the target port through the node timed out |
+| `too_many_connections` | 429 | Machine reached the 64-stream port-forwarding limit |
+| `port_not_allowed` | 403 | Port is no longer in any session's `ports` and was not opened with `POST …/ports/{port}/open` |
+| `bad_gateway` | 502 | Upstream connection error or reset while proxying |
+| `auth_failed` | 401 / 403 | Redemption code expired / replayed / invalid, preview cookie expired, or device revoked |
+
+Web clients should verify `event.origin === grant.origin` (and `event.source === iframe.contentWindow`) and `event.data?.persona_preview === "unreachable"` before acting: e.g., re-granting once on `auth_failed` if the device is still signed in, or falling back automatically to the headless browser stream (`GET /api/v1/machines/{mid}/preview/connect`) on `port_gone`, `timeout`, `bad_gateway`, or `too_many_connections`.
+
+### Web panel modes and fallback (`web/src/views/session/PreviewPanel.tsx`, `web/src/lib/preview.ts`)
+
+- **Default mode**: When `hello.features` includes `preview_origin`, opening a dev server starts directly in isolated-origin iframe mode without asking the user to pick a mode. When `preview_origin` is absent, the panel stays on the headless browser stream with unchanged behavior and controls.
+- **Direct mode iframe**: Opens the port (`POST …/ports/{port}/open`), requests `POST …/preview/grant {port, path}`, and renders `<iframe src={grant.url}>` with `sandbox="allow-scripts allow-same-origin allow-forms allow-modals allow-popups"` (no `allow-top-navigation`, so the preview page cannot navigate the hub tab) and `referrerPolicy="no-referrer"`. Desktop fills the panel; Phone renders a `390 × 844` frame scaled to fit without unmounting the iframe on toggle.
+- **Controls by mode**:
+  - **Both modes**: Reload (in direct mode reloads `grant.origin + currentPath` using the session cookie rather than replaying the one-time redemption code), Address bar (in direct mode swaps `src` directly on the same port, re-grants when navigating to another localhost port, and offers external URLs in a new tab), Desktop / Phone viewport toggle, Pick an element, and Screenshot.
+  - **Browser stream only**: Back and Forward history buttons, and live in-page address synchronization. These are hidden in direct mode because cross-origin iframe history cannot be inspected or driven without affecting the hub page's own history.
+  - **Pick an element & Screenshot in direct mode**: Both actions temporarily use the computer stream. Adding or cancelling the comment, cancelling the selection, or receiving the screenshot returns to direct view at the current address. **Return to direct view** in the temporary notice ends the action immediately, even while the stream is opening.
+- **Automatic fallback**: Direct mode falls back to the headless browser stream automatically when `preview/grant` fails (non-2xx or malformed response), when a verified `unreachable` `postMessage` arrives (`event.origin === grant.origin` and `event.source === iframe.contentWindow`; `auth_failed` retries `preview/grant` once before falling back, while all other codes fall back immediately; messages from any other origin or window are ignored), or when the iframe does not finish loading within 15 seconds (`DIRECT_LOAD_TIMEOUT_MS`). After falling back, the panel shows a dismissible notice ("Couldn't show the page directly, so it's shown through the computer.") and remembers the fallback for that `(machine, port)` within the panel session so switching servers and returning does not bounce back and forth.
+- **Manual switching**: When `preview_origin` is advertised, the preview toolbar's `⋯` menu offers **View through the computer** or **View directly**. Choosing direct view clears any remembered fallback for that port. A stream the user chose stays on after a pick or screenshot.
+
+### Verification
+
+- Go unit and integration tests live in `server/internal/hub/preview_origin_test.go`.
+- Real-browser isolation E2E test: `node scripts/test/preview_origin_isolation_e2e.mjs` (runs a throwaway Go hub + SNI wildcard TLS + dev server via `TestPreviewOriginE2EHarness` and launches Chromium with `--host-resolver-rules` to prove parent `localStorage` / `document`, `document.cookie`, cross-origin hub API fetches, same-origin `/api/v1/*`, `document.referrer`, `location.href`, and cross-origin framing are all blocked while ES modules, native `<select>`, dev cookies/redirects, HMR WebSocket, and `unreachable` `postMessage` work).
+- Web panel unit and E2E tests: `web/src/lib/preview.test.ts`, `web/src/views/session/PreviewPanel.origin.test.tsx`, and `scripts/test/web_preview_e2e.py` (with `MOCK_PREVIEW=1` and `MOCK_PREVIEW_ORIGIN=1`).
 

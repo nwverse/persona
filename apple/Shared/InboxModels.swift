@@ -499,18 +499,13 @@ nonisolated struct InboxTriageStatus: Codable, Hashable, Sendable {
     }
 }
 
-/// Core-computed retained source presence (#17399). It covers every retained open and completed item, not only this page.
-/// Absence or explicit null is unknown, never an empty archive, and keeps the previous source entries and wording.
-nonisolated struct InboxStoredSources: Decodable, Hashable, Sendable {
-    var lark: Bool
-    var mail: Bool
-}
-
 /// One answer of GET /api/v1/inbox (and of a refresh): the items, and how triage stands (nil from an older hub).
 nonisolated struct InboxListing: Decodable, Sendable {
     var items: [InboxItem]
     var triage: InboxTriageStatus?
-    /// Retained Lark/mail facts, including history outside the bounded list; nil from an old or mixed-version hub.
+    /// Retained Lark/mail facts, including history outside the bounded list (#17399; the type schema/wire generates);
+    /// nil from an old or mixed-version hub, which is unknown, never an empty archive, and keeps the previous source
+    /// entries and wording.
     var storedSources: InboxStoredSources? = nil
     /// Asked with `since` (docs/protocol/protocol.md "Inbox delta", #4740): what names this list for the next one; nil
     /// from a hub without deltas.

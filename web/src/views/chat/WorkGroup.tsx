@@ -115,13 +115,13 @@ export function summarizeWorkSteps(steps: readonly (WorkNode | Step)[]): string 
     else other++;
   }
   const parts: string[] = [];
-  if (reads) parts.push(t("chat-workgroup.summary_reads", { count: reads }));
-  if (edits) parts.push(t("chat-workgroup.summary_edits", { count: edits }));
-  if (cmds) parts.push(t("chat-workgroup.summary_cmds", { count: cmds }));
-  if (searches) parts.push(t("chat-workgroup.summary_searches", { count: searches }));
-  if (agents) parts.push(t("chat-workgroup.summary_agents", { count: agents }));
-  if (other) parts.push(t("chat-workgroup.summary_other", { count: other }));
-  return parts.join(t("chat-workgroup.summary_sep"));
+  if (reads) parts.push(t("chat-workgroup-details.summary_reads", { count: reads }));
+  if (edits) parts.push(t("chat-workgroup-details.summary_edits", { count: edits }));
+  if (cmds) parts.push(t("chat-workgroup-details.summary_cmds", { count: cmds }));
+  if (searches) parts.push(t("chat-workgroup-details.summary_searches", { count: searches }));
+  if (agents) parts.push(t("chat-workgroup-details.summary_agents", { count: agents }));
+  if (other) parts.push(t("chat-workgroup-details.summary_other", { count: other }));
+  return parts.join(t("chat-workgroup-details.summary_sep"));
 }
 
 /** Every fold under a group, nested ones too: opening it fetches their steps. */
@@ -317,11 +317,11 @@ function clusterCategoryOf(node: WorkNode): ClusterCategory | null {
 function clusterLabel(category: ClusterCategory, count: number): string {
   switch (category) {
     case "read":
-      return t("chat-workgroup.cluster_read", { count });
+      return t("chat-workgroup-details.cluster_read", { count });
     case "search":
-      return t("chat-workgroup.cluster_search", { count });
+      return t("chat-workgroup-details.cluster_search", { count });
     case "command":
-      return t("chat-workgroup.cluster_command", { count });
+      return t("chat-workgroup-details.cluster_command", { count });
   }
 }
 

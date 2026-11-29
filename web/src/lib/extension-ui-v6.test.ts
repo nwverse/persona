@@ -4,8 +4,9 @@ import { describe, expect, it } from "vitest";
 import { fieldValues, readView, seriesColors, UI_VERSION, uiContext } from "./extension-ui";
 import {
   arcPath, aspectRatio, candleColors, candleExtent, candleOf, colorOf, controlText, controlValue, hue, imageSrc, isImagePath, multilineRows, multiText, multiValues,
-  readControl, readRowActions, readSpark, shareText, sliderStep, slices, snap, sparkPoints, areaBands,
+  shareText, sliderStep, slices, snap, sparkPoints, areaBands,
 } from "./extension-ui-v6";
+import { readControl, readRowActions, readSpark } from "./extension-ui-v6-read";
 
 const PATH = "/api/v1/extensions/home/-/image/eyJhIjoxfQ.c2ln";
 

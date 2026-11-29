@@ -10,8 +10,10 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // terminals relays the terminal tab's live streams (docs/integrations/terminal.md). The first app to subscribe to a session's
@@ -487,7 +489,7 @@ func (h *Hub) terminalUnwatch(m *Machine, key [2]string) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	_ = m.call(ctx, "terminal.unwatch", map[string]any{"session_id": key[1]}, nil)
+	_ = m.call(ctx, devicewire.MethodTerminalUnwatch, devicewire.TerminalUnwatchParams{SessionID: wireids.SessionID(key[1])}, nil)
 }
 
 // terminalDrop unsubscribes a client that went away from every terminal it watched.

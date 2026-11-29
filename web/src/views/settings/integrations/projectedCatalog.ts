@@ -1,5 +1,5 @@
 import { t } from "../../../i18n";
-import type { IntegrationAvailability, IntegrationCatalogItem, IntegrationKind, IntegrationSourceAvailability } from "../../../lib/integrations-projection-wire";
+import type { IntegrationAvailability, IntegrationCatalogItem, IntegrationKind, IntegrationRef, IntegrationSourceAvailability } from "../../../lib/integrations-projection-wire";
 import { subscriptionSourceState } from "../../../lib/subscriptions";
 import type { IntegrationView } from "../integrations-route";
 import type { IntegrationItem, IntegrationTone } from "./catalog";
@@ -10,10 +10,20 @@ export const capabilityLabel = {
   tools: "settings-integrations.cap_tools",
 };
 
-export function projectionStatus({ state, reason }: IntegrationAvailability): { text: string; tone: IntegrationTone } {
+export function isPersonaAppRef(ref?: Pick<IntegrationRef, "kind" | "id">): boolean {
+  return ref?.kind === "channel" && ref.id === "apps";
+}
+
+export function projectionStatus(
+  { state, reason }: IntegrationAvailability,
+  ref?: Pick<IntegrationRef, "kind" | "id">,
+): { text: string; tone: IntegrationTone } {
+  if (isPersonaAppRef(ref) && (state === "read_only" || state === "available")) {
+    return { text: t("settings-integrations.status_default_available"), tone: "green" };
+  }
   switch (state) {
     case "available": return { text: t("settings-integrations.projection_available"), tone: "green" };
-    case "needs_setup": return { text: t("settings-integrations.status_not_configured"), tone: "orange" };
+    case "needs_setup": return { text: t("settings-integrations.status_not_configured"), tone: "idle" };
     case "disabled": return { text: t("settings-integrations.status_off"), tone: "idle" };
     case "module_off": return { text: t("settings-integrations.projection_module_off"), tone: "idle" };
     case "read_only": return { text: t("settings-integrations.projection_read_only"), tone: "idle" };
@@ -43,30 +53,48 @@ export function projectionSourceErrors(sources: readonly IntegrationSourceAvaila
   });
 }
 
+export function projectedIntegrationView({ kind, id }: IntegrationRef): IntegrationView {
+  return kind === "push_source" || kind === "subscription" ? { kind: "source", state: subscriptionSourceState(id) }
+    : { kind: kind === "service" ? "builtin" : kind, id };
+}
+
 /** Keeps the existing row layout and translates the typed server resource to a Settings address. */
 export function projectedCatalogItem(item: IntegrationCatalogItem): IntegrationItem {
   const { ref, origin, name, availability, capabilities, capability_availability } = item;
   const { id, manager } = ref;
-  const kind = ref.kind;
-  const view: IntegrationView = kind === "push_source" || kind === "subscription" ? { kind: "source", state: subscriptionSourceState(id) }
-    : { kind: kind === "service" ? "builtin" : kind, id };
+  const view = projectedIntegrationView(ref);
   const sourceState = view.kind === "source" ? view.state : undefined;
-  const status = projectionStatus(availability);
+  const status = projectionStatus(availability, ref);
   const subjectProblems = capability_availability?.filter((cap) => cap.availability.state !== "available") ?? [];
-  const subtitle = subjectProblems.map(({ capability, availability }) => t("settings-integrations.projection_capability_status", {
+  const problemSubtitle = subjectProblems.map(({ capability, availability }) => t("settings-integrations.projection_capability_status", {
     capability: t(capabilityLabel[capability]), status: projectionStatus(availability).text,
   })).join(" · ");
+  const subtitle = problemSubtitle || (isPersonaAppRef(ref) ? t("settings-integrations.persona_auto_subtitle") : "");
   const failedCapability = subjectProblems.some(({ availability }) => availability.state === "unavailable");
-
+  const alert = item.subscription_alert;
+  let subscriptionAlert: IntegrationItem["subscriptionAlert"];
+  if (alert) {
+    const stateText = t(`settings-integrations.sub_alert_${alert.state}`);
+    const label = typeof alert.label === "string" ? alert.label.trim() : "";
+    const message = typeof alert.message === "string" ? alert.message.trim() : "";
+    subscriptionAlert = {
+      count: alert.count, state: alert.state, tone: alert.state === "failing" ? "red" : "orange",
+      badgeText: alert.count > 1 ? t("settings-integrations.sub_alert_count", { count: alert.count }) : stateText,
+      detailText: label ? (message ? `${label}: ${message}` : `${label} · ${stateText}`) : message || stateText,
+    };
+  }
   return {
     ref, origin, sourceState, view, name, id, manager, capabilities,
     key: JSON.stringify([manager, ref.kind, id]),
     kind: ref.kind === "extension" ? "extension" : sourceState ? "source" : "builtin",
     builtinExtension: origin === "builtin_extension",
+    availabilityState: availability.state,
+    relationshipIssue: item.relationship_issue,
     statusText: status.text,
     tone: status.tone,
     subtitle,
     alertTone: failedCapability ? "red" : status.tone === "red" || status.tone === "orange" ? status.tone : undefined,
+    subscriptionAlert,
   };
 }
 

@@ -1,10 +1,10 @@
 // Actual extension-page navigation, with owner-bound socket sessions retained below the top of the stack.
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import type { LegacyExtensionUI } from "./ExtensionView";
-import { composeAssistant, pageHref } from "./ExtensionView";
+import { composeAssistant, openOwnExtensionSettings, pageHref } from "./ExtensionView";
 import { appUIStreamPage, type AppUIStreamPage, type NativePagePermission } from "../../lib/extension-ui-app-stream";
 import { NATIVE_STREAM_COMPONENTS, type StreamPageIdentity } from "../../lib/extension-ui-stream";
-import { composeText, MAX_STACK, uiContext, type UIPush } from "../../lib/extension-ui";
+import { composeText, extensionSettingsIntent, MAX_STACK, uiContext, type UIPush } from "../../lib/extension-ui";
 import { credentialOwner, enc, errorText } from "../../lib/api";
 import { endInteraction, getState, useStore } from "../../lib/store";
 import { apiOp } from "../../lib/ops";
@@ -25,7 +25,7 @@ import { NATIVE_UI_VERSION } from "../../lib/extension-view-cache";
 type Props = Parameters<typeof LegacyExtensionUI>[0];
 type Page = { key: string; ui: string; state?: string; title?: string; legacy?: boolean };
 export function NativeExtensionUI(props: Props & { legacy: (props: Props) => ReactNode; onLegacyFallback?: () => void }) {
-  const [manager, setManager] = useState<string | undefined>(() => confirmedDefaultManager());
+  const [manager, setManager] = useState<string | undefined>(() => props.manager ?? confirmedDefaultManager());
   const [unavailable, setUnavailable] = useState(false);
   const [stack, setStack] = useState<Page[]>(() => [{ key: uuid(), ui: props.ui, state: props.state, title: props.title }]);
   const stackRef = useRef(stack); stackRef.current = stack;
@@ -113,7 +113,9 @@ function ConnectedPage(props: Props & { legacy: (props: Props) => ReactNode; onL
           // A page's own quick prompt goes into the assistant's main composer without sending it (#16697); every
           // other answer's URL opens as a link.
           const prompt = composeText(result.open_url);
+          const settings = extensionSettingsIntent(result.open_url, props.extension);
           if (prompt) composeAssistant(prompt);
+          else if (settings) openOwnExtensionSettings(props.extension, props.manager, settings, props.client);
           else {
             const safe = safeWebURL(result.open_url, true);
             if (safe) openLink(safe);

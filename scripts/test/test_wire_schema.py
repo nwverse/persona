@@ -156,8 +156,21 @@ def integrations_projections():
                 yield name, f"{where}.expected.{key}", c["expected"][key]
 
 
+def plan_starts():
+    """(definition, sample) of every open-plan start presentation plan-start expects (#17853)."""
+    for where, c in domain_cases("plan-start"):
+        yield "PlanStartView", f"{where}.expected.start", c["expected"]["start"]
+
+
+def prompt_caches():
+    """(definition, sample) of every session's prompt cache prompt-cache replays (#18249)."""
+    for where, c in domain_cases("prompt-cache"):
+        yield "PromptCache", f"{where}.input.prompt_cache", c["input"]["prompt_cache"]
+
+
 SAMPLES = {"agent-view.schema.json": agent_views, "counts.schema.json": counts_views, "ids.schema.json": wire_ids,
            "inbox-sources.schema.json": inbox_sources, "integrations-projection.schema.json": integrations_projections,
+           "plan-start.schema.json": plan_starts, "prompt-cache.schema.json": prompt_caches,
            "recents.schema.json": recent_setups,
            "todo-view.schema.json": todo_views, "todo-wait.schema.json": todo_waits}
 

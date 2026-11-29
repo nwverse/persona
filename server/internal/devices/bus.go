@@ -118,6 +118,7 @@ func (d *Devices) Event(name string, params json.RawMessage) bool {
 		var p bus.DeviceCredential
 		if json.Unmarshal(params, &p) == nil && p.ID != "" {
 			d.heldCredentialRevoked(p.ID)
+			d.netCredentialRevoked(p.ID)
 		}
 	case devicewire.EventNotify:
 		var p devicewire.NodeEvent

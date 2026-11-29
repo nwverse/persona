@@ -397,6 +397,10 @@ func (s *Service) parkCloseout(ctx context.Context, t Todo, c proto.Session, now
 	if !ok {
 		return false
 	}
+	target, err := s.resolveParkTarget(ctx, t, p.Evidence)
+	if err != nil || verifyParkTarget(t, target) != nil {
+		return false
+	}
 	dependency := automaticDependency(p)
 	prWait := p.Evidence.Kind == "merge_review" ||
 		p.Evidence.Kind == "external_event" && parkReviewURL(p.Evidence.URL)
@@ -423,8 +427,8 @@ func (s *Service) parkCloseout(ctx context.Context, t Todo, c proto.Session, now
 		return false
 	}
 	parked := false
-	_, _, err := s.updateSupervisionGuarded(ctx, t.ID, func(cur Todo) bool {
-		return s.investigationTransitionError(ctx, cur, cur.Supervision, p.Evidence) == nil
+	_, _, err = s.updateSupervisionGuarded(ctx, t.ID, func(cur Todo) bool {
+		return verifyParkTarget(cur, target) == nil && s.investigationTransitionError(ctx, cur, cur.Supervision, p.Evidence) == nil
 	}, func(v *Supervision) bool {
 		cur, exists := s.todoNow(t.ID)
 		if !exists || cur.DoneAt != nil || v.state(cur) != "" && v.state(cur) != reviewRework || v.Waits != nil ||

@@ -619,6 +619,10 @@ engine, and reads its transcript itself; see `docs/integrations/engines.md`. The
 terminal.
 
 The web Agent session overview requests `session.info` while open for a terminal pane or a local Antigravity runtime session.
+For a runtime row without a transcript, the node adds the saved `stop_cause` to this answer, alongside the
+transcript-backed path. A runtime-owned session Persona did not start keeps that cause on its current runtime
+connection, never as a Persona-owned session record; a later working or blocked observation clears it, as a running
+terminal does.
 The node reads the conversation's `.system_generated/swarm/members.json` and adds the optional `swarm_workers`
 roster to that response. A running worker in `working` or `mentions` wake mode shows as Working or Waiting,
 respectively. Stopped and killed workers show as Stopped. The overview shows the worker count and an expandable
@@ -801,6 +805,20 @@ socket, lists CLI transcripts, and uses `agy acp` for terminal-less session crea
 serve as an assistant backend through the optional assistant contract above. It requires an installed, authenticated `agy`
 with ACP support; `--agy-bin`, `--agy-dir`, `--personad-bin`, `--socket`, `--no-update` and `--parent-stdin` override the
 executable, CLI data directory, node program, node socket, automatic updates and parent-pipe shutdown. When `--agy-dir` is passed explicitly, the companion also sets `ANTIGRAVITY_CLI_CONFIG_DIR` for its spawned `agy` child processes (`acp` and `models`) so discovery, ACP sessions, and transcript reads share the same directory.
+On macOS the node-supervised native sign-in can require a local HTTP or HTTPS forward proxy. Put its URL on a single
+line in `agy-proxy` beside the node runtime socket (normally `~/.persona/agy-proxy`, or under `PERSONA_HOME`).
+Use a loopback address such as `http://127.0.0.1:<port>`. The port is configurable. The setting is read when the
+companion starts and lives outside the versioned runtime package. Remove the file to restore inherited proxy settings
+at the next companion start. An empty, unreadable or invalid setting fails closed. Embedded credentials and remote
+proxy addresses are unsupported.
+
+With the file present, native `agy models` and `agy acp` override ambient proxy and bypass variables. A TCP check
+reports a stopped proxy before launching a request. A macOS per-process network sandbox restricts the CLI and its
+descendants to outbound IP connections to the loopback proxy port, including retries on a live ACP session.
+Unix sockets, ACP stdio and the companion's connection to AGY's local API continue to work. Tools started by a guarded
+AGY process must also use the proxy for outbound IP traffic. Other runtimes, shell sessions and managed provider
+channels retain their own networking. On systems without this macOS enforcement, an explicit setting returns an error.
+
 To run an additional companion instance alongside the default `agy` companion (for example, a wrapped `agy` executable or separate configuration directory), pass a distinct `--runtime <id>` (default `agy`), and optionally `--launcher <name>` (default `<runtime>`), `--display-name <label>` (default `Antigravity`), `--prefix <prefix>` (default `<runtime>-`), and `--assistant-for <launcher>` to point a non-assistant Agent launcher at this companion in the main-chat picker. Custom runtime IDs keep `agent: "agy"` and do not cause the node's built-in `agy` companion to yield.
 Models come from authenticated `agy models` discovery and ACP session metadata. The companion discovers the catalog at
 startup and again every five minutes in the background, with backoff on sign-in timeouts (#15481). It reuses a fresh
@@ -828,6 +846,20 @@ arrive during a replacement wait for the old process to exit and start on the ne
 same model is not replaced again while the catalog stays the same. A successful discovery after one that found the CLI
 signed out replaces the ACP process the same way: at once when nothing uses it, otherwise before the next start, send,
 model change or check that finds it idle.
+
+A sign-in with another account while the CLI stays signed in triggers neither of those, and an `agy acp` process keeps
+the account it read at startup and writes it back at every hourly token refresh (#17860). Each native OAuth ACP process
+(shared, per-channel or assistant) therefore remembers the stamp of the CLI's sign-in it started under
+(`lib/sign-in.js`): the stat of `antigravity-oauth-token`, plus, on macOS, the dates of the login-keychain item
+`security find-generic-password -s gemini -a antigravity` prints without `-g` or `-w`. Nothing reads a token. The
+companion compares the stamp every 15 seconds while a process runs and before each call; a change makes the processes
+that started under the old stamp stale. A turn that fails with a quota or sign-in error (`RESOURCE_EXHAUSTED`,
+`usage_limit`, "please sign in") makes every running process stale too, at most once every five minutes, so a fresh
+process on an account that really is out of quota is not replaced again and again. A stale process is replaced by the
+reaper as soon as it is idle (no lease, request, permission card, running turn or background task), or before the
+next call that finds it idle; it is never replaced under a running turn. Interactive `agy` sessions in a terminal that
+are still on the old account keep writing it back; that is the CLI's behavior, and Persona follows whatever the CLI is
+signed in with at the time.
 
 Idle sessions can switch model, thinking level and permission mode through ACP. Native configuration updates determine
 the displayed model and effort. Each accepted field is published even if another field fails, and failures reach the caller.
@@ -937,6 +969,48 @@ normal page limits to complete native records and serves larger items through th
 scope includes `:full` to invalidate previously cached compact pages. Parsed files are cached by file identity, size
 and nanosecond modification/change times, bounded to 16 files and 64 MiB of source data. Files modified within the
 last second bypass the cache because rapid same-size writes can share a filesystem timestamp tick.
+
+#### Compatibility probe and live smoke (#16311)
+
+The companion reads three private agy surfaces with no compatibility promise: the language server's HTTP Connect
+RPC port (the `random port at N for HTTP` line in agy's `--log-file`) and its `GetCascadeTrajectory` /
+`GetCascadeTrajectorySteps` methods, the `conversation_summaries` table in `conversation_summaries.db`, and the step
+fields of `brain/<id>/.system_generated/logs/transcript(_full).jsonl`. Both agy and the runtime package update
+themselves, so `integrations/antigravity/lib/probe.js` checks these surfaces once per agy version reported by ACP
+`initialize`. The production companion turns the probe on (`compatProbe`); library callers and tests leave it off.
+
+- **What runs**: the probe runs once per agy version, after an ACP process initializes. It does one
+  `pragma_table_info` query, reads the first and last 256 KiB of the newest transcript export, and makes two
+  trajectory reads for a nonexistent conversation, which a served method answers with `not_found`. If the port line is
+  missing, it makes the one `session/list` call that starts agy's lazily started language server, as native requests
+  already do, and shares it with them. Later processes of the same version reuse a conclusive verdict, one where every
+  surface is ok or incompatible. If any surface is absent, unverified or unreachable, the probe runs again for the
+  next process and logs only a changed line. Session reads never wait for it.
+- **What it reports**: one log line, either `agy <version> compatibility: native ok, summaries ok, transcripts ok` or
+  `agy <version> is not compatible with this Persona Antigravity runtime: <surface>: <reason>`. An incompatible
+  (missing table, column, field, method or port line) or unreachable surface fails `launchers.check` with code
+  `agy_incompatible` before any prompt, and that check is what the apps show as launcher health. The check waits at
+  most 25 seconds for an unfinished probe. Only a plain 404 or a Connect `unimplemented` answer counts as a missing
+  method; other server errors count as unreachable. A busy database, a database with no tables yet, an
+  empty agy log or a process that ended mid-probe counts as unverified, not as a failure. A native request to a
+  method agy no longer serves fails with the same readable reason, not a JSON parse error.
+- **Versions**: `VERIFIED_AGY` is the newest agy version `scripts/test/agy-live-smoke.mjs` passed. A newer version is
+  only noted in the log line.
+
+After agy updates, run `node scripts/test/agy-live-smoke.mjs` on a machine with agy installed. It starts that agy under
+a disposable `HOME`: `ANTIGRAVITY_CLI_CONFIG_DIR` alone still lets agy 1.5.18 log to and list from `~/.gemini`.
+The script runs signed out, sends no prompt and spends no tokens. It checks:
+
+- the ACP handshake and capabilities;
+- that every ACP method the runtime calls is still routed. A known method answers `Authentication required` and an
+  unknown one -32601;
+- the native service;
+- the real summaries schema;
+- the longest and newest conversations, read-only: the transcript is parsed with the runtime's mapping, the native tail
+  is read from a `VACUUM INTO` copy, and one full trajectory is read.
+
+It prints one `PASS` / `FAIL` / `TIMEOUT` line (exit 0 / 1 / 2) and removes its copies. Raise `VERIFIED_AGY` in
+the same PR as a passing run on a new agy version.
 
 ### Runtime token usage
 

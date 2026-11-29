@@ -74,6 +74,7 @@ afterEach(async () => {
   seed(before);
   localStorage.clear();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
 describe("To-dos grouped by 常驻", () => {
@@ -561,10 +562,16 @@ describe("To-dos grouped by 常驻", () => {
     expect(allGroups[2].textContent).toContain(t("todos.direction_uncategorized"));
     expect(allGroups[2].textContent).toContain("Loose Done");
 
-    // Clicking Uncategorized header jump filters cleanly to "__uncategorized__".
+    // The Uncategorized jump still filters and scrolls straight there when motion is reduced.
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: query === "(prefers-reduced-motion: reduce)",
+      addEventListener() {},
+      removeEventListener() {},
+    }));
     const uncatJumpAfter = sections().find((s) => s.dataset.group === "direction:secretary")!.querySelector<HTMLButtonElement>("[data-testid=todo-direction-review-done]")!;
     await act(async () => uncatJumpAfter.click());
     await flush();
+    expect(scrollIntoView).toHaveBeenLastCalledWith({ behavior: "auto", block: "nearest" });
     expect(chips().find((c) => c.dataset.directionId === "__uncategorized__")?.getAttribute("aria-pressed")).toBe("true");
     const uncatGroups = [...host.querySelectorAll<HTMLElement>("[data-testid=todos-done-direction-group]")];
     expect(uncatGroups).toHaveLength(1);
@@ -636,5 +643,31 @@ describe("To-dos grouped by 常驻", () => {
     await flush();
     expect(doneToggle()?.getAttribute("aria-expanded")).toBe("true");
     expect(visibleIds()).toEqual(["small-done-1", "small-done-2"]);
+  });
+
+  it("renders a labeled Directions trigger in the top header under todos_v2=true and keeps legacy icon button when off (#17938)", async () => {
+    seed({
+      todos: TODOS,
+      todoBoard: null,
+      assistant: { machine_id: "m1", main: "main", conversations: [], todos_v2: false },
+    });
+    await render();
+    expect(host.querySelector("[data-testid=todos-direction-details-trigger]")).toBeNull();
+    expect(host.querySelector(`button[aria-label="${t("external-sources.direction_details")}"]`)).toBeTruthy();
+
+    seed({
+      todos: TODOS,
+      todoBoard: null,
+      assistant: { machine_id: "m1", main: "main", conversations: [], todos_v2: true },
+    });
+    await render();
+    const trigger = host.querySelector<HTMLButtonElement>("[data-testid=todos-direction-details-trigger]")!;
+    expect(trigger).toBeTruthy();
+    expect(trigger.textContent).toContain(t("todos.header_directions"));
+    expect(trigger.getAttribute("aria-label")).toBe(t("external-sources.direction_details"));
+    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+    await act(async () => trigger.click());
+    expect(trigger.getAttribute("aria-expanded")).toBe("true");
+    expect(menuItems().map((el) => el.textContent?.trim())).toContain("Infrastructure");
   });
 });

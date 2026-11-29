@@ -32,6 +32,18 @@ func (s *Service) inboxSignalsOn(ctx context.Context) bool {
 	return v != nil && *v
 }
 
+func (m inboxModule) remindersEnabled(ctx context.Context) bool {
+	return m.s.inboxSignalsOn(ctx)
+}
+
+func (m inboxModule) taskReceivesReminder(t Todo, in *prompts.SuperviseInbox) bool {
+	return m.s.inboxSignalHolds(t) || in.AfterAcceptance && m.s.acceptedFeedbackHolds(t, in) && !m.s.agentSupervised(t)
+}
+
+func (m inboxModule) eventUnhandled(ctx context.Context, key string) bool {
+	return m.s.taskInboxUnhandled(ctx, key)
+}
+
 // superviseInbox raises the inbox signal for those of items (the twin's pass just took new content into them) that are
 // linked to a supervised task, while assistant.inbox_signals is on. linked are the items the judge linked in this pass:
 // all they hold is new to the supervisor.
@@ -152,12 +164,15 @@ func (s *Service) inboxToAgent(ctx context.Context, g superviseSignal) {
 	in := *g.Inbox
 	g.Inbox = &in
 	if t, ok := s.todoNow(g.Todo); ok && taskOpen(t) {
+		if _, kind := inboxLinkRef(in.URL); kind == "pull_request" && t.InboxItem != in.Item && !s.stagePRDelivers(ctx, t.ID, in.URL) {
+			return
+		}
 		v := t.Supervision
 		active := v != nil && (v.state(t) == "" || v.state(t) == reviewRework) && v.Waits == nil
 		e := taskInboxEvent{ID: namedClientID("task inbox\n" + t.ID + "\n" + g.Key), Key: g.Key, Todo: t.ID, Inbox: in}
 		e.Prompt = prompts.RenderInboxToAgent(prompts.InboxToAgent{Sender: in.Sender,
 			Preview: in.Preview, URL: in.URL, Count: in.Count, Event: e.ID})
-		_, err = s.sendTaskInput(ctx, t, e.Prompt, true, &e, false)
+		_, err = s.sendTaskInput(ctx, t, e.Prompt, true, &e, false, nil)
 		if err != nil {
 			_ = s.updateTaskInboxEvents(ctx, func(events map[string]taskInboxEvent) bool {
 				if cur, ok := events[e.ID]; ok && !cur.Retried {

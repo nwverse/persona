@@ -90,7 +90,18 @@ type Question struct {
 	Recommend string `json:"recommend,omitempty"`
 }
 
+const (
+	CodexAnswerBusy   = "codex_answer_busy"
+	CodexAnswerGone   = "codex_answer_gone"
+	AnswerQueued      = "queued"
+	AnswerUnconfirmed = "unconfirmed"
+)
+
 type Interaction struct {
+	// CanQueueAnswer is advertised by a node that can defer a terminal question without typing.
+	CanQueueAnswer bool `json:"can_queue_answer,omitempty"`
+	// AnswerDelivery is set by the manager while an accepted answer is queued or its delivery is unconfirmed.
+	AnswerDelivery string `json:"answer_delivery,omitempty"`
 	// Manager is the manager it belongs to (docs/assistant/managers.md, "Ownership"); the hub stamps it on what it sends the apps.
 	Manager string `json:"manager,omitempty"`
 	// Private: a Just me turn raised it (docs/assistant/meeting-minutes.md "Just me"): its push and the Fleet Live
@@ -135,6 +146,9 @@ type Interaction struct {
 	// the owner (node/larkgate.go). Runtimes cannot declare it (node/runtimes_events.go clears it), and the
 	// manager honors it only on permission cards.
 	OutwardWrite bool `json:"outward_write,omitempty"`
+	// DecisionClass identifies which of the owner's six decision classes this trusted server-produced card
+	// belongs to. Runtimes and nodes cannot declare it (node/runtimes_events.go and assistant/fleet_ix.go clear it).
+	DecisionClass DecisionClass `json:"decision_class,omitempty"`
 	// Format is a script ask's opt-in card rendering. Only "markdown" is emitted; absent keeps literal text.
 	Format          string       `json:"format,omitempty"`
 	Summary         string       `json:"summary,omitempty"`

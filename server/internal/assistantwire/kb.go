@@ -158,6 +158,13 @@ type KBKick struct {
 	Scope     string `json:"scope,omitempty"`
 }
 
+// Agent knowledge tool names are shared with the node, which supplies the calling
+// Agent's session when the MCP request comes from its pane.
+const (
+	KBAgentSearch = "kb_agent_search"
+	KBAgentRead   = "kb_agent_read"
+)
+
 // KBRemoteFolder identifies a user-configured, read-in-place knowledge source.
 type KBRemoteFolder struct {
 	Name    string `json:"name"`

@@ -529,8 +529,9 @@ class HubChatRepository(
                 while (actions.isNotEmpty()) {
                     val action = actions.single() as Action.FetchRange
                     val page = transport.items(session, ItemsQuery(fromSeq = action.fromSeq, throughSeq = action.throughSeq))
-                    check(page.items.none { it.kind == "fold" } && (!page.more ||
-                        page.items.lastOrNull()?.seq?.let { it >= action.fromSeq && it < action.throughSeq } == true))
+                    check(page.items.none { it.kind == "fold" } &&
+                        if (page.more) page.items.lastOrNull()?.seq?.let { it >= action.fromSeq && it < action.throughSeq } == true
+                        else work.isNotEmpty() || page.items.isNotEmpty())
                     actions = entry.lock.withLock {
                         check(history == entry.reducer.history)
                         check(page.history == null || history == null || page.history == history)
@@ -559,8 +560,9 @@ class HubChatRepository(
                 val action = actions.single() as Action.FetchRange
                 val page = transport.items(entry.key, ItemsQuery(fromSeq = action.fromSeq, throughSeq = action.throughSeq))
                 currentCoroutineContext().ensureActive()
-                check(page.items.none { it.kind == "fold" } && (!page.more ||
-                    page.items.lastOrNull()?.seq?.let { it >= action.fromSeq && it < action.throughSeq } == true))
+                check(page.items.none { it.kind == "fold" } &&
+                    if (page.more) page.items.lastOrNull()?.seq?.let { it >= action.fromSeq && it < action.throughSeq } == true
+                    else work.isNotEmpty() || page.items.isNotEmpty())
                 entry.lock.withLock {
                     check(history == entry.reducer.history)
                     check(page.history == null || history == null || page.history == history)

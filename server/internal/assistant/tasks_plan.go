@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -133,6 +134,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		t.WorkspaceResolved, t.ReservedTodoID, t.WorkspaceInferred = nil, "", false
 		t.OwnerStarted = false // the hub's: only the owner's Start on the card sets it (startPlan)
 		t.MemoryTopic = nil    // the hub's: the plan's own confirmation decision sets it (below)
+		t.ConfirmOutbound = nil
 		t.RequestGate, t.Queue = "", nil
 		t.CloseTabOnAccept, t.TerminalTarget, t.TerminalCleanup = false, taskTerminalTarget{}, ""
 		t.TerminalAuthorized = false
@@ -147,6 +149,14 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		t.Model = strings.TrimSpace(t.Model)
 		t.Speed = strings.TrimSpace(t.Speed)
 		t.Permission = strings.TrimSpace(t.Permission)
+		if t.Pool = strings.TrimSpace(t.Pool); t.Pool != "" {
+			if err := s.applyTaskPool(ctx, t); err != nil {
+				return "", fmt.Errorf("task %d: %w", i+1, err)
+			}
+			// The pool's mode counts as the one asked for: a continuation that switches provider does not
+			// replace it with its predecessor's (below).
+			asked = *t.CallerPermission
+		}
 		if err := s.normalizePlacementConstraints(ctx, t); err != nil {
 			return "", fmt.Errorf("task %d: %w", i+1, err)
 		}
@@ -260,6 +270,9 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 			if s.autoTaskUsesAssistantWorkspace(ctx, t) {
 				return "", fmt.Errorf("task %d: %w", i+1, i18n.Err("rpc-errors.agent_assistant_workspace"))
 			}
+			if err := s.checkPlanDirectory(ctx, *t); err != nil {
+				return "", fmt.Errorf("task %d: %w", i+1, err)
+			}
 			if _, err := validateStartSpeed(map[string]any{"speed": t.Speed}); err != nil {
 				return "", fmt.Errorf("task %d: %w", i+1, err)
 			}
@@ -297,6 +310,9 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		t.Reroute = preview.Reroute
 		if m, ok := s.machineByName(ctx, t.Machine); ok && assistantWorkspace(m, t.Cwd) {
 			return "", fmt.Errorf("task %d: %w", i+1, i18n.Err("rpc-errors.agent_assistant_workspace"))
+		}
+		if err := s.checkPlanDirectory(ctx, *t); err != nil {
+			return "", fmt.Errorf("task %d: %w", i+1, err)
 		}
 		// What it runs on the computer it lands on (#2640): a default that computer lacks is swapped now, so the card
 		// names the launcher that will run and its why says so; a launcher this plan names that it lacks is refused.
@@ -489,6 +505,12 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 				a.Tasks[i].MemoryTopic = slices.Clone(u.Categories)
 			}
 		}
+		// Keep the exact outbound wait, including u.Known=false with no categories. Reads must not invoke the model again
+		// just to decide whether the card's trust offer could remove this gate.
+		confirmOutbound := policy.ConfirmOutbound
+		for i := range a.Tasks {
+			a.Tasks[i].ConfirmOutbound = &confirmOutbound
+		}
 	}
 	var round Task
 	var inRound bool
@@ -526,9 +548,12 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		return "", err
 	}
 	// The plan goes in the item's body too: a client that missed the task_plan event (or raced it) still draws the
-	// card from the conversation itself.
+	// card from the conversation itself. Keep its read-time Start presentation out of storage; presentPlanFeed adds it back.
 	if scope == nil {
-		if _, err := s.appendFeed(ctx, sessionID, feedPlan, p.ID, map[string]any{"plan": s.planWithSpace(ctx, p)}); err != nil {
+		presented := s.planWithSpace(ctx, p)
+		stored := *presented
+		stored.Start = nil
+		if _, err := s.appendFeed(ctx, sessionID, feedPlan, p.ID, map[string]any{"plan": &stored}); err != nil {
 			s.logf("task plan %s: feed: %v", p.ID, err)
 		}
 	}
@@ -578,7 +603,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		autoStartReasons = s.planAutoStartReasons(ctx, p.Tasks, granted)
 	}
 	if needsOwner || (!orchestrates && autoStartReasons == nil) {
-		s.event(ctx, map[string]any{"type": "task_plan", "plan": s.planWithSpace(ctx, s.planWithSuggestion(ctx, p, s.lang(ctx)))})
+		s.broadcastEvent(ctx, assistantwire.TaskPlanEvent[*TaskPlan]{Type: assistantwire.TaskPlanChanged, Plan: s.planWithSpace(ctx, s.planWithSuggestion(ctx, p, s.lang(ctx)))})
 		var b strings.Builder
 		fmt.Fprintf(&b, "Plan %s needs the user's Start on its card; nothing has started through this call.\n", p.ID)
 		for _, t := range p.Tasks {

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Merge a PR only after the privacy scan passes on what it changes (CLAUDE.md "Development workflow"):
+# Merge a PR only after the privacy scan passes on what it changes (docs/operations/development-workflow.md "Development workflow"):
 #   scripts/hooks/merge-pr.sh <PR number>
 # Reads the PR once, scans its commits on top of its base and the squash commit's message (`<title> (#N)` and the body)
 # with this machine's private values (docs/operations/testing.md "Privacy scan"), then squash-merges exactly the head
@@ -113,6 +113,28 @@ python3 "$root/scripts/ci/changed_ratchets.py" --root "$root" --base "$base_sha"
 # Module-only, docs-only and tests-only PRs pass untouched.
 git -C "$root" diff --no-renames --name-only -z "$base_sha...$head" > "$tmp/changed-files" \
   || { echo "merge-pr: could not list the files #$pr changes" >&2; exit 1; }
+# A web PR's final build line is part of its evidence (docs/web/web.md "Running it"). Re-surface it when the room it
+# reports is below FIRST_SCREEN_LOW_ROOM at this head. This is deliberately advisory: no second build, no new failure,
+# and non-web PRs return before reading either the source or the body. The last such line is the final build's.
+python3 - "$root" "$head" "$tmp/changed-files" "$tmp/body" <<'PY' || echo "merge-pr: first-screen advisory unavailable; merge continues" >&2
+import re, subprocess, sys
+root, head, files_path, body_path = sys.argv[1:]
+files = open(files_path, "rb").read().split(b"\0")
+if not any(path.startswith(b"web/") for path in files):
+    raise SystemExit(0)
+body = open(body_path, encoding="utf-8").read()
+lines = list(re.finditer(r"startup-preload: first screen[^\n]*?;\s*(-?[\d,]+) B left under FIRST_SCREEN_BUDGET \([A-Za-z0-9-]+\)[^\n]*", body))
+if not lines:
+    raise SystemExit(0)
+source = subprocess.run(["git", "-C", root, "show", f"{head}:web/src/startup-preload.ts"], capture_output=True, text=True).stdout
+threshold = re.search(r"export const FIRST_SCREEN_LOW_ROOM = ([\d_]+);", source)
+if not threshold:
+    raise SystemExit(0)
+reported = lines[-1]
+room = int(reported.group(1).replace(",", ""))
+if room < int(threshold.group(1).replace("_", "")):
+    print("merge-pr: web first-screen advisory: " + reported.group(0).strip().strip("`"))
+PY
 python3 "$root/scripts/hooks/core-change-check.py" --snapshot "$tmp/pr.json" --files-from "$tmp/changed-files" "$pr"
 # The merge as it will land, counted: a weak type the PR adds to the contract packages or the hub's handlers is refused
 # here, not found on main later (scripts/ci/merge_wire_types.py, #15397). Needs Go; without it nothing is merged.

@@ -180,6 +180,98 @@ class HttpTasksApiStreamingAndPaginationTest {
     }
 
     @Test
+    fun unpaginatedFallbackRemembersModeAndReusesHubEtag304WithoutRepeating400() = runBlocking {
+        MockWebServer().use { server ->
+            // A. Multi-manager hub without todo_revision: first 400 falls back to /api/v1/todos, caches hub ETag,
+            //    and subsequent refreshes send If-None-Match directly to /api/v1/todos without repeating ?limit=200.
+            val (etagApi, etagCalls) = trackedApi(server, features = emptySet())
+            server.enqueue(MockResponse().setResponseCode(400)
+                .setBody("""{"error":"manager required","code":"todos_pagination_manager_required"}"""))
+            server.enqueue(MockResponse()
+                .addHeader("ETag", "W/\"t1-abc\"")
+                .setBody("""{"todos":[{"id":"e-1","title":"One"},{"id":"e-2","title":"Old Done","done_at":"2026-01-01T00:00:00Z"}]}"""))
+            val initial = etagApi.todos()
+            assertEquals(listOf("e-1", "e-2"), initial.map { it.id })
+            assertEquals("/api/v1/todos?limit=200", server.takeRequest().path)
+            val fallbackReq = server.takeRequest()
+            assertEquals("/api/v1/todos", fallbackReq.path)
+            assertNull(fallbackReq.getHeader("If-None-Match"))
+
+            server.enqueue(MockResponse().setResponseCode(304).addHeader("ETag", "W/\"t1-abc\""))
+            assertEquals(initial, etagApi.todos())
+            val condReq = server.takeRequest()
+            assertEquals("/api/v1/todos", condReq.path)
+            assertEquals("W/\"t1-abc\"", condReq.getHeader("If-None-Match"))
+            assertTrue("Conditional unpaginated read must allow 304 without buffering",
+                etagCalls.last().options.let { !it.buffered && it.allowNotModified })
+
+            server.enqueue(MockResponse()
+                .addHeader("ETag", "W/\"t1-def\"")
+                .setBody("""{"todos":[{"id":"e-1","title":"Updated"}]}"""))
+            val updated = etagApi.todos()
+            assertEquals(listOf("Updated"), updated.map { it.title })
+            val refreshReq = server.takeRequest()
+            assertEquals("/api/v1/todos", refreshReq.path)
+            assertEquals("W/\"t1-abc\"", refreshReq.getHeader("If-None-Match"))
+
+            // B. Multi-manager hub with todo_revision: an unrelated write bumps revision while hub ETag stays equal;
+            //    304 reuses cache AND advances lastTodoRevision from the 304 header so the next check short-circuits.
+            val (revApi, _) = trackedApi(server, features = setOf("todo_revision"))
+            server.enqueue(MockResponse()
+                .addHeader("X-Persona-Todos-Revision", "W/\"tr1-hub-1\"")
+                .setBody("""{"revision":"W/\"tr1-hub-1\""}"""))
+            server.enqueue(MockResponse().setResponseCode(400)
+                .setBody("""{"error":"manager required","code":"todos_pagination_manager_required"}"""))
+            server.enqueue(MockResponse()
+                .addHeader("X-Persona-Todos-Revision", "W/\"tr1-hub-1\"")
+                .addHeader("ETag", "W/\"t1-same\"")
+                .setBody("""{"todos":[{"id":"r-1","title":"Keep"}]}"""))
+            val r1 = revApi.todos()
+            assertEquals(listOf("r-1"), r1.map { it.id })
+            server.takeRequest() // /todos/revision
+            server.takeRequest() // /todos?limit=200 (400)
+            server.takeRequest() // /todos (200)
+
+            server.enqueue(MockResponse()
+                .addHeader("X-Persona-Todos-Revision", "W/\"tr1-hub-2\"")
+                .setBody("""{"revision":"W/\"tr1-hub-2\""}"""))
+            server.enqueue(MockResponse().setResponseCode(304)
+                .addHeader("X-Persona-Todos-Revision", "W/\"tr1-hub-2\"")
+                .addHeader("ETag", "W/\"t1-same\""))
+            assertEquals(r1, revApi.todos())
+            val revCheck = server.takeRequest()
+            assertEquals("/api/v1/todos/revision", revCheck.path)
+            assertEquals("W/\"tr1-hub-1\"", revCheck.getHeader("If-None-Match"))
+            val etagCheck = server.takeRequest()
+            assertEquals("/api/v1/todos", etagCheck.path)
+            assertEquals("W/\"t1-same\"", etagCheck.getHeader("If-None-Match"))
+
+            // Next refresh checks /todos/revision with the refreshed revision learned from the 304 header.
+            server.enqueue(MockResponse().setResponseCode(304)
+                .addHeader("X-Persona-Todos-Revision", "W/\"tr1-hub-2\""))
+            assertEquals(r1, revApi.todos())
+            val nextRev = server.takeRequest()
+            assertEquals("/api/v1/todos/revision", nextRev.path)
+            assertEquals("W/\"tr1-hub-2\"", nextRev.getHeader("If-None-Match"))
+
+            // C. Pre-pagination hub ignoring ?limit (omitting has_more) still honors Hub ETag 304.
+            val (legacyEtagApi, _) = trackedApi(server, features = emptySet())
+            server.enqueue(MockResponse()
+                .addHeader("ETag", "W/\"t1-legacy\"")
+                .setBody("""{"todos":[{"id":"leg-1","title":"Legacy"}]}"""))
+            val leg1 = legacyEtagApi.todos()
+            assertEquals(listOf("leg-1"), leg1.map { it.id })
+            assertEquals("/api/v1/todos?limit=200", server.takeRequest().path)
+
+            server.enqueue(MockResponse().setResponseCode(304).addHeader("ETag", "W/\"t1-legacy\""))
+            assertEquals(leg1, legacyEtagApi.todos())
+            val leg2 = server.takeRequest()
+            assertEquals("/api/v1/todos?limit=200", leg2.path)
+            assertEquals("W/\"t1-legacy\"", leg2.getHeader("If-None-Match"))
+        }
+    }
+
+    @Test
     fun streams25MiBTodosPayloadInside64MiBHeapJvm() {
         val javaBin = File(System.getProperty("java.home"), "bin/java").absolutePath
         val classpath = System.getProperty("java.class.path")

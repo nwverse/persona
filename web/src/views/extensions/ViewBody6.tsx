@@ -4,7 +4,8 @@
 // multiline). The readings and the arithmetic are in lib/extension-ui-v6.ts; what a control's change does (shown at
 // once, put back when it fails) is settings/ExtensionView.tsx's.
 import { Suspense, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { rowIcon, type UIAction, type UIItem } from "../../lib/extension-ui";
+import { rowIcon } from "../../lib/extension-ui-slots";
+import type { UIAction, UIItem } from "../../lib/extension-ui";
 import {
   aspectRatio, colorOf, controlText, controlValue, hue, hueTint, imageSrc, isHubImage, multilineRows, multiText, multiValues, sliderStep, snap, sparkColor, sparkPoints,
   type UIGauge, type UIImageSource, type UIRowAction, type UIRowControl, type UISpark, type UITile,

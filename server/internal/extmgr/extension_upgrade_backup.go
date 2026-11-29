@@ -6,7 +6,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -28,6 +30,7 @@ const (
 type pendingBackup struct {
 	from, to string
 	backup   string // the archive, "" when there was no data directory
+	restore  bool   // an automatic rollback is about to commit
 }
 
 // pendingBackups are the snapshots held for a rollback, by storage key.
@@ -46,15 +49,21 @@ func (b *pendingBackups) hold(key string, p pendingBackup) {
 }
 
 // take hands back (and lets go of) the snapshot held for key's upgrade to version to.
-func (b *pendingBackups) take(key, to string) (pendingBackup, bool) {
+func (b *pendingBackups) take(key, to string, restore bool) (pendingBackup, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	p, ok := b.m[key]
-	if !ok || p.to != to {
+	if !ok || p.to != to || p.restore != restore {
 		return pendingBackup{}, false
 	}
 	delete(b.m, key)
 	return p, true
+}
+
+func (b *pendingBackups) restoring(key string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.m[key].restore
 }
 
 func (b *pendingBackups) drop(key, to string) {
@@ -74,30 +83,33 @@ func (b *pendingBackups) drop(key, to string) {
 // restartAfterUpgradeFailed when the upgrade fails after all.
 func (ps *extensions) backupBeforeUpgrade(ctx context.Context, p *extension.Extension, next *extension.Manifest, to string) error {
 	id, key, from := p.Record.ID, p.Record.StorageKey(), p.Record.Version
-	hp := ps.get(id)
+	hp := ps.runtimeAt(id)
 	if p.Manifest.UpgradePrepare() {
 		if hp == nil || hp.proc == nil {
 			return i18n.Err("hub-extension_autoupgrade.prepare_failed", i18n.Args{"why": i18n.T(i18n.From(ctx), "hub-extension_autoupgrade.not_running")})
 		}
 		cctx, cancel := context.WithTimeout(ctx, upgradePrepareWithin)
-		var out struct {
-			OK    *bool  `json:"ok"`
-			Error string `json:"error"`
-		}
-		err := hp.proc.Call(cctx, "upgrade.prepare", map[string]any{"from": from, "to": to, "data_dir": ps.reg.DataDir(id)}, &out)
+		params := extwire.UpgradePrepareParams{From: from, To: to, DataDir: ps.reg.DataDir(id)}
+		out, err := buswire.Call(cctx, hp.proc, extwire.UpgradePrepareMethod, params)
 		cancel()
-		if err == nil && out.OK != nil && !*out.OK {
-			err = errors.New(out.Error)
+		if err == nil && out.Rejected() {
+			err = errors.New(out.Detail)
 		}
 		if err != nil {
 			ps.logf("plugin %s: upgrade.prepare for %s: %v (not upgraded)", id, to, err)
 			return i18n.Err("hub-extension_autoupgrade.prepare_failed", i18n.Args{"why": err.Error()})
 		}
 	}
-	if hp != nil && hp.proc != nil {
-		hp.proc.Stop() // nothing writes its data while it is copied
+	unlock := ps.lockRuntime(id)
+	if ps.runtimeAt(id) != hp || !sameExtensionRevision(ps.reg.SnapshotExact(id), p) {
+		unlock()
+		return extension.ErrSettingsMoved
+	}
+	if hp != nil {
+		hp.stop() // nothing writes its data while it is copied
 	}
 	path, files, err := ps.reg.BackupData(id, from)
+	unlock()
 	if err != nil {
 		if p.Manifest.BackupRequired() || next.BackupRequired() {
 			ps.logf("plugin %s: backing up its data before %s: %v (not upgraded: it requires a backup)", id, to, err)
@@ -125,43 +137,51 @@ func (ps *extensions) restartAfterUpgradeFailed(id string) {
 func (ps *extensions) upgradeHealth(ctx context.Context, id string, hp *hubExtension) string {
 	cctx, cancel := context.WithTimeout(ctx, upgradeHealthWithin)
 	defer cancel()
-	var out struct {
-		OK    *bool  `json:"ok"`
-		Error string `json:"error"`
-	}
-	err := hp.proc.Call(cctx, "upgrade.health", map[string]any{}, &out)
+	out, err := buswire.Call(cctx, hp.proc, extwire.UpgradeHealthMethod, buswire.None{})
 	switch {
 	case err != nil:
 		return err.Error()
-	case out.OK != nil && !*out.OK:
-		if out.Error == "" {
+	case out.Rejected():
+		if out.Detail == "" {
 			return "upgrade.health: not ok"
 		}
-		return out.Error
+		return out.Detail
 	}
 	return ""
 }
 
-// rollBackUpgrade stops the new version of id, puts back the snapshot taken before its automatic upgrade (if one was)
-// and rolls the package back to the version before.
-func (ps *extensions) rollBackUpgrade(ctx context.Context, id string, hp *hubExtension, why string) (bool, string) {
-	key := ps.reg.StorageKeyOf(id)
-	to := ""
-	if p := ps.reg.Get(id); p != nil {
-		to = p.Record.Version
+// rollBackUpgrade commits the rollback of the watched version. Its registry callback restores data before starting
+// the previous runtime, once the package rollback has succeeded.
+func (ps *extensions) rollBackUpgrade(ctx context.Context, p *extension.Extension, hp *hubExtension, backup *pendingBackup, why string) (bool, string) {
+	id, key, to := p.Record.ID, p.Record.StorageKey(), p.Record.Version
+	ps.packageMu.Lock()
+	defer ps.packageMu.Unlock()
+	unlock := ps.lockRuntime(id)
+	if ctx.Err() != nil || ps.runtimeAt(id) != hp || !sameExtensionRevision(ps.reg.SnapshotExact(id), p) {
+		unlock()
+		return false, ""
 	}
-	if held, ok := ps.upgradeBackups.take(key, to); ok {
-		hp.proc.Stop() // the snapshot goes back while nothing writes
-		if err := ps.reg.RestoreData(id, held.backup); err != nil {
-			ps.logf("plugin %s: putting back its data from before %s: %v (its data stays as %s left it)", id, to, err, to)
-		} else {
-			ps.logf("plugin %s: its data is back as %s left it", id, held.from)
-		}
+	if backup != nil {
+		held := *backup
+		held.restore = true
+		ps.upgradeBackups.hold(key, held)
 	}
-	if _, err := ps.reg.Rollback(ctx, id, "hub"); err != nil {
+	unlock()
+	ps.logf("plugin %s: version %s did not pass its startup checks (%s): rolling back", id, to, why)
+	_, err := ps.reg.Rollback(ctx, id, "hub")
+	ps.upgradeBackups.drop(key, to)
+	if err != nil {
 		ps.logf("plugin %s: rollback: %v", id, err)
-		ps.apply(ps.storageRuntimeContext(), id) // whatever is installed runs again
+		ps.apply(ps.storageRuntimeContext(), id)
 		return false, ""
 	}
 	return true, why
+}
+
+func (ps *extensions) restoreUpgradeBackup(id string, held pendingBackup) {
+	if err := ps.reg.RestoreData(id, held.backup); err != nil {
+		ps.logf("plugin %s: putting back its data from before %s: %v (its data stays as %s left it)", id, held.to, err, held.to)
+	} else {
+		ps.logf("plugin %s: its data is back as %s left it", id, held.from)
+	}
 }

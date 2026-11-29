@@ -5,6 +5,7 @@ import SwiftUI
 struct LarkConversationRow: View {
     let conversation: LarkConversation
     let display: LarkMessageDisplay
+    var showSourceBadge: Bool = false
 
     var body: some View {
         HStack(spacing: Theme.Space.m) {
@@ -12,6 +13,13 @@ struct LarkConversationRow: View {
             VStack(alignment: .leading, spacing: Theme.Space.xs) {
                 HStack(spacing: Theme.Space.s) {
                     Text(conversation.name).font(Theme.Font.bodyStrong).foregroundStyle(.primary).lineLimit(1)
+                    if showSourceBadge, let source = conversation.sourceName, !source.isEmpty {
+                        Text(source)
+                            .font(Theme.Font.caption).foregroundStyle(.secondary).lineLimit(1)
+                            .padding(.horizontal, Theme.Space.s).padding(.vertical, Theme.Space.xxs)
+                            .background(Theme.Fill.well, in: Capsule())
+                            .layoutPriority(-1)
+                    }
                     Spacer(minLength: 0)
                     if let date = conversation.updatedAt {
                         Text(Fmt.relative(date)).font(Theme.Font.caption).foregroundStyle(.secondary).lineLimit(1)
@@ -21,7 +29,7 @@ struct LarkConversationRow: View {
                     Text(display.summary(conversation.preview)).font(Theme.Font.secondary).foregroundStyle(.secondary).lineLimit(1)
                     Spacer(minLength: 0)
                     if conversation.badge > 0 { CountBadge(count: conversation.badge) }
-                    if conversation.muted { Image(systemName: Theme.Icon.muted).font(Theme.Font.caption).foregroundStyle(.secondary) }
+                    if conversation.muted { ThemedIcon(Theme.Icon.muted).font(Theme.Font.caption).foregroundStyle(.secondary) }
                 }
             }
         }
@@ -75,6 +83,66 @@ struct LarkAgentRow: View {
                         .font(Theme.Font.secondary).foregroundStyle(.secondary).lineLimit(1)
                     Spacer(minLength: 0)
                     if session.unreadCount > 0 { CountBadge(count: session.unreadCount) }
+                }
+            }
+        }
+        .padding(.vertical, Theme.Space.s)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// An active coding Agent in the Messages list, drawn as a single contact with `CodingAgentAvatar`
+/// (model/vendor avatar + bottom-trailing hosting-engine badge + top-trailing live status dot).
+struct LarkCodingAgentRow: View {
+    let session: Session
+    var muted: Bool = false
+
+    private var status: CodingAgentAvatar.Status {
+        CodingAgentAvatar.Status(
+            state: session.state,
+            size: Theme.Size.dotXL,
+            waiting: session.waitsInBackground,
+            justFinished: session.showsJustFinished(muted: muted)
+        )
+    }
+
+    private var engineLabel: String? {
+        HostingEngine.of(session)?.displayName
+    }
+
+    private var previewText: String {
+        session.listPreview(muted: muted)
+            ?? LarkAgentFeed.codingSummary(session)
+            ?? String(localized: "lark.coding.kind", defaultValue: "Coding Agent", comment: "A coding Agent's row in the Messages list without a latest message")
+    }
+
+    var body: some View {
+        HStack(spacing: Theme.Space.m) {
+            CodingAgentAvatar(session: session, side: Theme.Size.avatarXL, ringColor: Theme.card, status: status)
+            VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                HStack(spacing: Theme.Space.s) {
+                    Text(session.displayTitle)
+                        .font((session.state == .unread || session.state == .needsYou) && !muted ? Theme.Font.bodyHeavy : Theme.Font.bodyStrong)
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    if let engineLabel {
+                        Text(engineLabel)
+                            .font(Theme.Font.caption).foregroundStyle(.secondary).lineLimit(1)
+                            .padding(.horizontal, Theme.Space.s).padding(.vertical, Theme.Space.xxs)
+                            .background(Theme.Fill.well, in: Capsule())
+                            .layoutPriority(-1)
+                    }
+                    Spacer(minLength: 0)
+                    if let date = session.updatedAt ?? session.startedAt {
+                        Text(Fmt.relative(date)).font(Theme.Font.caption).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                }
+                HStack(spacing: Theme.Space.s) {
+                    Text(previewText)
+                        .font(Theme.Font.secondary).foregroundStyle(.secondary).lineLimit(1)
+                    Spacer(minLength: 0)
+                    if session.pendingInteractions > 0 { CountBadge(count: session.pendingInteractions) }
+                    if muted { ThemedIcon(Theme.Icon.muted).font(Theme.Font.caption).foregroundStyle(.secondary) }
                 }
             }
         }

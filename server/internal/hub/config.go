@@ -66,6 +66,8 @@ type MachineConfig struct {
 	// Botmux false: the machine's node does not list botmux's sessions and never runs botmux (docs/integrations/engines.md "botmux");
 	// unset lists them, as before.
 	Botmux *bool `json:"botmux,omitempty"`
+	// PersonaStartedSessionsOnly limits Agents listings to sessions started by Persona on this computer.
+	PersonaStartedSessionsOnly bool `json:"persona_started_sessions_only,omitempty"`
 	// HerdrAutostart false: the machine's node never starts herdr's server itself when it is not running
 	// (docs/integrations/engines.md "When herdr is not running"); unset starts it when needed.
 	HerdrAutostart *bool `json:"herdr_autostart,omitempty"`
@@ -195,6 +197,8 @@ type Config struct {
 	InterceptReaders []string `json:"intercept_readers,omitempty"`
 	// Public is how the hub is reached from outside its LAN: TLS, the addresses it hands out (config_public.go).
 	Public PublicConfig `json:"public,omitempty"`
+	// Preview configures optional isolated wildcard-subdomain origins for web dev-server previews (config_preview.go).
+	Preview PreviewConfig `json:"preview,omitzero"`
 
 	Security SecurityConfig `json:"security,omitempty"`
 	// Admin is who may open the admin UI (docs/operations/admin.md).
