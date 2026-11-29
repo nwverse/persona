@@ -315,7 +315,7 @@ func TestTodosV2RuntimeLoopsPRStatusEventAndBlockedByPREndToEnd(t *testing.T) {
 	// Install PR fetcher reporting prURL2 merged, then run periodic superviseWatch fallback sweep.
 	s.setTodoBlockerPRFetcher(func(_ context.Context, targetRef string) (todoBlockerPRFact, bool) {
 		if targetRef == prURL2 {
-			return todoBlockerPRFact{URL: prURL2, State: "merged", Merged: true}, true
+			return todoBlockerPRFact{URL: prURL2, State: "merged", Merged: true, CheckedAt: time.Now()}, true
 		}
 		return todoBlockerPRFact{}, false
 	})

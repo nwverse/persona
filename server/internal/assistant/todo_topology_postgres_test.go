@@ -290,6 +290,10 @@ func TestTodoTopologyPostgresAfterEditUsesCanonicalEdges(t *testing.T) {
 		t.Fatalf("missing canonical After binding: %+v, %v", rows, err)
 	}
 	before := rows[0]
+	repeated, err := e.s.AddTodoBlocker(ctx, publish.ID, todoBlockerKindTodoDone, build.ID, "")
+	if err != nil || repeated == nil || repeated.ID != before.ID {
+		t.Fatalf("explicit and legacy inputs produced different waits: %+v, %v", repeated, err)
+	}
 	e.must(http.MethodPatch, "/api/v1/todos/"+publish.ID, `{"after":[]}`)
 	stalePlan := PlanTask{TodoID: publish.ID, After: []string{build.ID}}
 	if err := e.s.checkTodoStartReadiness(ctx, stalePlan); err != nil {

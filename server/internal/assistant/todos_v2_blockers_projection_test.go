@@ -506,12 +506,10 @@ func TestTodosV2PrerequisiteTargetsOnListAndDetail(t *testing.T) {
 	dep := e.create("Prepare release checklist")
 	dependent := e.create("Use the release checklist")
 	parked := e.create("Publish the release notes")
-	for _, kind := range []string{todoBlockerKindTodoDone} {
-		if _, err := st.UpsertTodoBlocker(t.Context(), db.TodoBlockerRow{
-			ID: "blk_" + kind, TodoID: dependent.ID, Kind: kind, TargetRef: dep.ID, State: db.TodoBlockerStateActive,
-		}); err != nil {
-			t.Fatal(err)
-		}
+	if _, err := st.UpsertTodoBlocker(t.Context(), db.TodoBlockerRow{
+		ID: "blk_checklist", TodoID: dependent.ID, Kind: todoBlockerKindTodoDone, TargetRef: dep.ID,
+	}); err != nil {
+		t.Fatal(err)
 	}
 	now := time.Now().UTC()
 	s.todos.mu.Lock()
@@ -574,8 +572,8 @@ func TestTodosV2PrerequisiteTargetsOnListAndDetail(t *testing.T) {
 		if !listParked.Wait.Until.Equal(now.Add(time.Hour)) || !listParked.Wait.Since.Equal(now) {
 			t.Fatalf("parked wait lost its timing: %+v", listParked.Wait)
 		}
-		if len(listDependent.Blockers) != 2 {
-			t.Fatalf("expected two blocker edges, got %+v", listDependent.Blockers)
+		if len(listDependent.Blockers) != 1 {
+			t.Fatalf("expected one canonical blocker, got %+v", listDependent.Blockers)
 		}
 		for _, b := range listDependent.Blockers {
 			if b["target_ref"] != dep.ID || b["target_title"] != title || b["target_status"] != status {
