@@ -268,7 +268,7 @@ How many tokens each machine runs, for the Machines page's cards and charts (the
   (`$PI_CODING_AGENT_DIR`, else `~/.pi/agent` and `~/.omp/agent`: `sessions/<cwd>/<time>_<id>.jsonl`, #9992). opencode keeps its steps in a SQLite database (`$PERSONA_OPENCODE_DB`,
   else `$XDG_DATA_HOME/opencode/opencode.db`, default `~/.local/share/opencode/opencode.db`): its adapter queries it with the system `sqlite3` (`node/usage_opencode.go`), the rows added
   since the last read and the unfinished ones again, nothing while the database has not changed; without `sqlite3` (a Linux machine often has none) opencode is not metered.
-  Cursor's CLI and Antigravity keep no token counts the node can read and check: they are not metered. A runtime with no record of its own can report per-request deltas through the runtime SDK (`docs/integrations/runtimes.md`, "Runtime token usage"). The parsers (`server/internal/tokenuse`)
+  Antigravity (`agy`) keeps step-level token counts in `$ANTIGRAVITY_CLI_CONFIG_DIR` (else `~/.gemini/antigravity-cli`, plus discovered multi-account roots): `brain/<id>/.system_generated/logs/transcript.jsonl` (falling back to `transcript_full.jsonl`). Cursor's CLI keeps no token counts the node can read and check: it is not metered. A runtime with no record of its own can report per-request deltas through the runtime SDK (`docs/integrations/runtimes.md`, "Runtime token usage"). The parsers (`server/internal/tokenuse`)
   are the same ones the usage on a chat's replies and the subagent summaries read (`docs/protocol/protocol.md`, "Token usage on items"), so a request counts the same everywhere
   and sums the replies per minute, model, **agent** (its adapter's, `proto.Session.Agent`'s names, #9984) and **launcher**: the launcher Persona started the session with (`sessionState.Launcher`, looked up by the transcript's session or thread id;
   a subagent's or workflow agent's transcript is its session's). A session typed in a terminal has no launcher (`""`, shown as "Other"). The node keeps 26 hours and reports changed minutes as `usage`
@@ -283,7 +283,8 @@ How many tokens each machine runs, for the Machines page's cards and charts (the
   as Codex itself does for its fresh input (OpenAI's models write none: 0); reasoning tokens are in its output. pi's and omp's usage is already in the four kinds (an assistant
   message's `usage` with its `model`; pi's `usage` entries, omp's `model_usage` entries and pi's compaction and branch summaries count too, a summary under the session's latest model;
   omp's `orchestration` tokens are added to their kinds); a fork copies their entries as they are, so the entry's id and time name a request. An opencode step counts once it finished
-  (`data.time.completed`; a compaction once completed or failed), its `reasoning` added to its output, which leaves it out. Reasoning is output for every agent.
+  (`data.time.completed`; a compaction once completed or failed), its `reasoning` added to its output, which leaves it out. Antigravity's terminal `PLANNER_RESPONSE` and `CHECKPOINT` steps
+  count with `input_tokens` exclusive of `cache_read_tokens` (`CHECKPOINT` inherits the session's latest model when omitted). Reasoning is output for every agent.
   Cache hit rate = cache read / (input + cache write + cache read).
 - **Storage** (`devices/usage.go`, `db/usage.go`): the manager keeps the last 26 hours in memory (the island, the cards) and writes every notification to `machine_usage` in order, from one goroutine.
   Each node reports on a 10-second tick of its own, so while another machine has written in the last 25 seconds, the notifications that come within 5 seconds of one go in one transaction with it (`db.PutUsages`, in order; if Postgres rejects one, each goes under a savepoint of its own); a single busy machine's are written at once.
@@ -593,6 +594,19 @@ Agents' and Persona's data, app-managed folders and the like are never trashed);
 rules alone, for the extension manager to ask before an offload. An extension can offer to move items elsewhere through
 the generic `disk_offload` extension point. The whole contract (the tree, the rules, the routes, the extension point
 and what the apps draw) is [machine-usage-map.md](machine-usage-map.md).
+
+## Cloud host operations
+
+Many computers are rented instances at a cloud vendor or a hosting panel. An extension that speaks for such a vendor
+contributes the generic `cloud_hosts` extension point (namespace `cloud.`); core never names a vendor. The user binds a
+computer to the instance it runs on (at most one per computer, never guessed), and the computer's page, the offline
+sheet's **Start and reconnect** and the assistant's `cloud_hosts` / `cloud_host_action` tools then read the instance's
+state and offer its actions (start, shut down, restart, force restart, power off, read the addresses back, snapshots,
+console, declared custom actions). The extension manager holds the gate: each standard action's safety level is the
+hub's table, `confirm` and `destructive` actions need the user's confirmation before the program hears of them, and
+every write that passed the gate is audited; credentials stay in the extension. The whole contract (instances, actions and safety,
+bindings, start and reconnect, routes, audit, tools and what the web draws) is
+[machine-cloud-ops.md](../design/machine-cloud-ops.md).
 
 ## Renaming a computer
 

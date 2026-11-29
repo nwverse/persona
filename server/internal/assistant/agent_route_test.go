@@ -197,7 +197,8 @@ func TestLeaderPlanWaitingIsADecision(t *testing.T) {
 		if err := e.s.ensureTodosLoaded(context.Background()); err != nil {
 			t.Fatal(err)
 		}
-		setSettings(t, e.s, func(v *Settings) { v.Main, v.Leaders = "conv_main", []string{"conv_lead_a"} })
+		setSettings(t, e.s, func(v *Settings) { v.Main = "conv_main" })
+		e.leaders("conv_lead_a")
 		return e
 	}
 	e := env()

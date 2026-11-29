@@ -32,6 +32,7 @@ internal fun sessionWithDetail(row: Session, previous: Session?, info: SessionIn
         efforts = held?.efforts.orEmpty(), ports = held?.ports, queued = held?.queued,
         background = held?.background, subagents = held?.subagents, workflows = held?.workflows,
         undelivered = row.undelivered ?: if (read != null) read.undelivered else held?.undelivered,
+        compaction = row.compaction ?: if (read != null) read.compaction else held?.compaction,
     )
 }
 
@@ -47,11 +48,12 @@ internal class SessionDetailObservations(private val key: SessionKey) {
         switch = SwitchObservation(row, (switch?.version ?: 0L) + 1L)
     }
 
-    fun pushed(row: Session) {
+    fun pushed(row: Session, trackSwitch: Boolean = true) {
         if (row.key != key || row.waiting != null) return
         // A push arriving after an HTTP read started takes precedence over that read.
         request++
-        acceptSwitch(row)
+        completeRow = row
+        if (trackSwitch) acceptSwitch(row)
     }
 
     suspend fun read(row: Session, actions: ChatActions, trackSwitch: Boolean) {

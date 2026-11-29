@@ -41,7 +41,8 @@ import androidx.compose.ui.text.style.TextOverflow
 internal fun sourceLabelIds(lines: List<ChatLine>): Set<String> = buildSet {
     var previous: MessageSource? = null
     lines.forEach { line ->
-        val source = (line as? ChatLine.Row)?.row?.item?.item?.let(::sourceOf)
+        val rowItem = (line as? ChatLine.Row)?.row?.item
+        val source = if (rowItem?.injected?.kind == "extension_event") null else rowItem?.item?.let(::sourceOf)
         if (source != null && !sameMessageSource(previous, source)) add(line.id)
         previous = source
     }
@@ -101,6 +102,7 @@ internal fun sourceTitle(source: MessageSource): String = source.title?.takeIf(S
     "followup" -> R.string.chat_source_followup
     "scheduled_task" -> R.string.chat_source_scheduled_task
     "supervision" -> R.string.chat_source_supervision
+    "extension" -> R.string.chat_source_extension
     "peer" -> R.string.chat_content_other_session
     else -> R.string.chat_source_unknown
 })

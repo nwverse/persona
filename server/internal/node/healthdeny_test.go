@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/identity"
 )
@@ -44,6 +45,65 @@ func TestHealthDenyRules(t *testing.T) {
 	}
 	if flags := n.claudeAssistantMCPAndTools("sess-123", health, true); slices.ContainsFunc(flags, func(f string) bool { return strings.HasPrefix(f, "Read(") }) {
 		t.Fatalf("a health conversation's flags deny files: %q", flags)
+	}
+}
+
+// Retained Claude roots contribute their project-specific Read and Edit denies to the actual launch flags; an
+// expired temporary root filtered by discovery contributes none. The default remains isolated as before.
+func TestHealthDenyRulesSkipExpiredTemporaryClaudeRoots(t *testing.T) {
+	n, home := testNode(t)
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	tempRoot := filepath.Join(home, "tmp")
+	if err := os.MkdirAll(filepath.Join(home, ".claude", "projects"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	usageTempRootsAre(t, tempRoot)
+	n.cdirs = newClaudeDirs()
+	n.cdirs.scan = func() map[int]procEnv { return nil }
+	n.cdirs.scanned = time.Time{}
+	expired := claudeRoot(t, filepath.Join(tempRoot, "expired"))
+	explicit := claudeRoot(t, filepath.Join(tempRoot, "explicit"))
+	nonTemporary := claudeRoot(t, filepath.Join(home, "work", "claude"))
+	n.setKnownClaudeDirsWithExplicit([]string{expired, explicit, nonTemporary}, &[]string{explicit})
+	assistant := filepath.Join(home, ".persona", "assistant")
+	health := filepath.Join(home, ".persona", "health")
+	for _, dir := range []string{assistant, health} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	project := func(root string) string {
+		return filepath.Join(root, "projects", nonAlnum.ReplaceAllString(health, "-"))
+	}
+	rules := n.healthDenyRules(assistant)
+	for _, root := range []string{explicit, nonTemporary} {
+		for _, tool := range []string{"Read", "Edit"} {
+			if want := tool + "(/" + project(root) + "/**)"; !slices.Contains(rules, want) {
+				t.Fatalf("retained root's rule %s missing from %q", want, rules)
+			}
+		}
+	}
+	if slices.ContainsFunc(rules, func(rule string) bool { return strings.Contains(rule, filepath.Base(expired)) }) {
+		t.Fatalf("expired root contributes a rule: %q", rules)
+	}
+
+	flags := n.claudeAssistantMCPAndTools("sess-123", assistant, true)
+	i := slices.Index(flags, "--disallowedTools")
+	if i < 0 {
+		t.Fatalf("no --disallowedTools in %q", flags)
+	}
+	denied := flags[i+1:]
+	for _, root := range []string{explicit, nonTemporary} {
+		for _, tool := range []string{"Read", "Edit"} {
+			if want := tool + "(/" + project(root) + "/**)"; !slices.Contains(denied, want) {
+				t.Fatalf("launch denies miss %s: %q", want, denied)
+			}
+		}
+	}
+	for _, rule := range denied {
+		if strings.Contains(rule, filepath.Base(expired)) {
+			t.Fatalf("launch denies an expired root: %q", denied)
+		}
 	}
 }
 

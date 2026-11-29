@@ -95,6 +95,7 @@ type Options struct {
 
 // Service is the assistant. It implements Handler.
 type Service struct {
+	toolVisibility   toolVisibilityBook
 	blockerReconcile todoBlockerReconciler
 	mergeTrain       mergeTrainCoordinator
 	// modules are the feature modules loaded (modules.go); nil, none.
@@ -184,7 +185,10 @@ type Service struct {
 	// listen; nil: none.
 	heard ownerHeard
 	// humanSent: the messages a person's own app sent, as the hub vouched (secret_handoff.go).
-	humanSent      humanSends
+	humanSent humanSends
+	// originDevices tracks the hub-authenticated paired device ID of the latest user turn per conversation
+	// (connector_context.go).
+	originDevices  conversationOriginDevices
 	storeApprovals storeApprovals
 	ownerWaits     ownerActionWaits
 	routineChecks  routineCheckApprovalBook
@@ -360,6 +364,8 @@ type Service struct {
 	prFeedback     prFeedbackBook         // pr_feedback.go: per-PR feedback cursors and routing serialization
 	parkReplies    parkReplyBook          // park_reply.go: bounded source reads for explicitly bound person replies
 
+	topicFollowups topicFollowupBook // topic_followup.go: activity in already linked task topics
+
 	reviewDismissals  taskReviewDismissalBook // task_review_dismissals.go
 	supervisorSettles supervisorSettleBook    // decision_supervisor_reply.go: exact choices waiting for their send (#13041)
 	repoRootsMu       sync.Mutex              // pr_number_ref.go: one write of the repository roots at a time
@@ -442,6 +448,9 @@ type Service struct {
 	// editWriteHook, when set, runs as any edit (editTodo) is about to take todos.writing, after pieceWriteHook: tests
 	// use it to change the to-do in between (a DELETE racing the edit).
 	editWriteHook func(id string)
+	// todoItemCopyHook, when set, runs in GET /api/v1/todos/{id} and GET /api/v1/todos/{id}/timeline right before copying
+	// the to-do, after todoScoped has passed (tests: a health link added in between).
+	todoItemCopyHook func(id string)
 	// acceptSweepHook, when set, runs in the acceptance sweeps' unlocked window, after a todo is read (tests).
 	acceptSweepHook func(id string)
 	// deadlineDefaultHook, when set, runs in the deadline sweep after it found no owner choice on its way for decision
@@ -539,6 +548,7 @@ func New(o Options) *Service {
 	s.directionOutsideRoutes()
 	s.dispatchPolicyRoutes() // dispatch_policy_routes.go
 	s.dispatchGuardRoutes()  // dispatch_guard.go
+	s.toolVisibilityRoutes()
 	s.startPresetRoutes()
 	s.startDefaultsRoutes()    // start_defaults_routes.go
 	s.machineResourcesRoutes() // machine_resources_routes.go
@@ -833,6 +843,11 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 		}
 	}
 	if p, ok := params.(map[string]any); ok && method == DeviceAssistantSend {
+		if id, _ := p["session_id"].(string); id != "" {
+			// Manager-initiated turns into an existing conversation (relays, scheduled runs, etc.) never originate
+			// from a user device; clear any prior human turn's origin device before dispatch.
+			s.clearConversationOriginDevice(id)
+		}
 		// The node reads a missing is_main as false, and is_main is part of what a process runs: a relay into the main
 		// conversation (deliverRelay) without it started that conversation, or restarted it when idle, on the ordinary
 		// compaction limits (#3028). Only this manager knows which conversation is main; what a sender set stands.
@@ -1091,11 +1106,16 @@ func (s *Service) pushResult(ctx context.Context, n Notification) (NotifyResult,
 func (s *Service) event(ctx context.Context, ev map[string]any) {
 	if kind, _ := ev["type"].(string); conversationContentEvent(kind) {
 		id, _ := ev["conversation"].(string)
-		if err := s.conversationIDAvailable(ctx, id); err != nil {
-			return
-		}
+		s.broadcastConversationEvent(ctx, id, ev)
+		return
 	}
 	s.broadcastEvent(ctx, ev)
+}
+
+func (s *Service) broadcastConversationEvent(ctx context.Context, conversation string, ev any) {
+	if s.conversationIDAvailable(ctx, conversation) == nil {
+		s.broadcastEvent(ctx, ev)
+	}
 }
 
 func (s *Service) broadcastEvent(ctx context.Context, ev any) {

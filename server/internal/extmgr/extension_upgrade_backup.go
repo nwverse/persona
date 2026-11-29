@@ -6,7 +6,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -80,14 +82,11 @@ func (ps *extensions) backupBeforeUpgrade(ctx context.Context, p *extension.Exte
 			return i18n.Err("hub-extension_autoupgrade.prepare_failed", i18n.Args{"why": i18n.T(i18n.From(ctx), "hub-extension_autoupgrade.not_running")})
 		}
 		cctx, cancel := context.WithTimeout(ctx, upgradePrepareWithin)
-		var out struct {
-			OK    *bool  `json:"ok"`
-			Error string `json:"error"`
-		}
-		err := hp.proc.Call(cctx, "upgrade.prepare", map[string]any{"from": from, "to": to, "data_dir": ps.reg.DataDir(id)}, &out)
+		params := extwire.UpgradePrepareParams{From: from, To: to, DataDir: ps.reg.DataDir(id)}
+		out, err := buswire.Call(cctx, hp.proc, extwire.UpgradePrepareMethod, params)
 		cancel()
-		if err == nil && out.OK != nil && !*out.OK {
-			err = errors.New(out.Error)
+		if err == nil && out.Rejected() {
+			err = errors.New(out.Detail)
 		}
 		if err != nil {
 			ps.logf("plugin %s: upgrade.prepare for %s: %v (not upgraded)", id, to, err)
@@ -125,19 +124,15 @@ func (ps *extensions) restartAfterUpgradeFailed(id string) {
 func (ps *extensions) upgradeHealth(ctx context.Context, id string, hp *hubExtension) string {
 	cctx, cancel := context.WithTimeout(ctx, upgradeHealthWithin)
 	defer cancel()
-	var out struct {
-		OK    *bool  `json:"ok"`
-		Error string `json:"error"`
-	}
-	err := hp.proc.Call(cctx, "upgrade.health", map[string]any{}, &out)
+	out, err := buswire.Call(cctx, hp.proc, extwire.UpgradeHealthMethod, buswire.None{})
 	switch {
 	case err != nil:
 		return err.Error()
-	case out.OK != nil && !*out.OK:
-		if out.Error == "" {
+	case out.Rejected():
+		if out.Detail == "" {
 			return "upgrade.health: not ok"
 		}
-		return out.Error
+		return out.Detail
 	}
 	return ""
 }

@@ -76,7 +76,7 @@ export function AgentStatusLine({ session, source, assistant, items, onCompact, 
             data-composer-source
             className={`touch-hit ${placeClass}`}
             title={placeLabel || undefined}
-            aria-label={`${t("chat-chatview.agent_status_repository")}: ${placeLabel}`}
+            aria-label={`${t("chat-agent-status.agent_status_repository")}: ${placeLabel}`}
             onClick={() => togglePanel({ kind: "git", mid: session.machine_id, sid: session.session_id, cwd: session.cwd })}
           >
             {placeContent}

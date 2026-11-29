@@ -270,6 +270,7 @@ final class AppModel {
     @ObservationIgnored private var sessionCells: [SessionKey: SessionCell] = [:]
     /// One observable retry presentation per chat that shows the composer's live-status note.
     @ObservationIgnored private var liveRetryCells: [SessionKey: SessionLiveRetryCell] = [:]
+    @ObservationIgnored private var liveCompactionCells: [SessionKey: SessionLiveCompactionCell] = [:]
     /// The same for views that show a session's last line and step (`sessionWithLine(_:)`, the task cards).
     @ObservationIgnored private var sessionLineCells: [SessionKey: SessionCell] = [:]
     /// One observable cell per workflow run a chat's card shows (`workflow(_:call:)`), by the Workflow call that
@@ -1003,14 +1004,19 @@ final class AppModel {
 
     /// Feishu conversations changed (the old API's `lark` event, or the messaging source's): the chats and lists
     /// waiting for them read again; a change of the display settings is read too.
-    private func larkChanged(_ feedIDs: [String], settingsChanged: Bool, account: Int?, isHub: Bool, group: String) {
-        if isHub { LarkSync.shared.received(feedIDs, account: account) }
-        guard settingsChanged || feedIDs.isEmpty, let source = link(group) else { return }
+    private func larkChanged(_ feedIDs: [String], settingsChanged: Bool, account: Int?, source: String? = nil, isHub: Bool, group: String) {
+        let hubLink = link(group)
+        if isHub {
+            let primarySource = hubLink?.api.messagingSource
+            LarkSync.shared.received(feedIDs, account: account, source: source,
+                                     includeUnscoped: source != nil && source == primarySource)
+        }
+        guard settingsChanged || feedIDs.isEmpty, let hubLink else { return }
         // Message display settings are the hub's own account's (LarkMessageDisplay). A messaging source applies each
-        let messaging = source.api.messagingSource != nil
+        let messaging = hubLink.api.messagingSource != nil
         guard account == nil || messaging else { return }
         Task {
-            if account == nil { await source.larkDisplay.refresh(using: source.api) }
+            if account == nil { await hubLink.larkDisplay.refresh(using: hubLink.api) }
             guard messaging else { return }
             if settingsChanged { LarkSync.shared.displayChanged() } else { LarkSync.shared.everything() }
         }
@@ -1489,11 +1495,23 @@ final class AppModel {
         return cell.value
     }
 
-    private func updateLiveRetry(_ key: SessionKey, _ live: SessionLive?, working: Bool, subscribed: Bool) {
+    /// How a main-loop compaction shows in one chat's running work line.
+    func liveCompaction(_ key: SessionKey) -> SessionLiveCompactionPresentation? {
+        if let cell = liveCompactionCells[key] { return cell.value }
+        let cell = SessionLiveCompactionCell()
+        liveCompactionCells[key] = cell
+        return cell.value
+    }
+
+    private func updateLiveStatus(_ key: SessionKey, _ live: SessionLive?, working: Bool, subscribed: Bool) {
         let next = SessionLiveRetryPresentation.of(live, working: working, subscribed: subscribed)
         let cell = liveRetryCells[key] ?? SessionLiveRetryCell()
         liveRetryCells[key] = cell
         if cell.value != next { cell.value = next }
+        let compaction = SessionLiveCompactionPresentation.of(live, subscribed: subscribed)
+        let compactionCell = liveCompactionCells[key] ?? SessionLiveCompactionCell()
+        liveCompactionCells[key] = compactionCell
+        if compactionCell.value != compaction { compactionCell.value = compaction }
     }
 
     /// One session for a view that shows what it says or does now (a task card): like `session(_:)`, and also drawn again
@@ -2594,6 +2612,7 @@ final class AppModel {
         detailAt[key] = nil
         forgetAgentLive(key)
         liveRetryCells[key] = nil
+        liveCompactionCells[key] = nil
         if openChat != key, visibleSession != key, !shown.contains(where: { $0.key == key }) {
             clearMissingSessionDetail(key)
             retainedSessionKeys.remove(key)
@@ -2609,7 +2628,7 @@ final class AppModel {
     /// chat starts each time it opens with none. The main chat's live text keeps its own rules.
     private func forgetAgentLive(_ key: SessionKey) {
         guard let store = existingChat(key) else { return }
-        updateLiveRetry(key, nil, working: false, subscribed: false)
+        updateLiveStatus(key, nil, working: false, subscribed: false)
         guard store.liveIsAgents else { return }
         deltas.drop(key)
         store.dropLive()
@@ -3074,7 +3093,7 @@ final class AppModel {
             #if os(iOS)
             if UIDevice.current.userInterfaceIdiom == .phone { pendingSpeechBacklog.insert(key) }
             #endif
-            updateLiveRetry(key, nil, working: false, subscribed: false)
+            updateLiveStatus(key, nil, working: false, subscribed: false)
             #if DEBUG
             _ = chat(key).apply(.event(.reconnected))
             #endif
@@ -3376,7 +3395,7 @@ final class AppModel {
                 }
             }
             for session in new where session.status != .working {
-                updateLiveRetry(session.key, nil, working: false, subscribed: isSubscribed(session.key))
+                updateLiveStatus(session.key, nil, working: false, subscribed: isSubscribed(session.key))
             }
             for session in new where session.assistant == true {
                 chats[session.key]?.updateQueuePhotoMarks(queued: session.queued, own: session.ownQueuedCount)
@@ -3633,12 +3652,13 @@ final class AppModel {
         case .lark(let feedIDs, let settingsChanged, let account):
             // With a messaging source the same change comes as its own event (#2138): this one is the old API's.
             guard link(group)?.api.messagingSource == nil else { break }
-            larkChanged(feedIDs, settingsChanged: settingsChanged, account: account, isHub: isHub, group: group)
+            larkChanged(feedIDs, settingsChanged: settingsChanged, account: account, source: nil, isHub: isHub, group: group)
         case .messaging(let source, let conversations, let settingsChanged, let account):
-            // An account the Feishu screens cannot name (their accounts are numbers) is no account of theirs, and not the
-            // hub's own either.
-            guard link(group)?.api.messagingSource == source, account.map({ Int($0) != nil }) ?? true else { break }
-            larkChanged(conversations, settingsChanged: settingsChanged, account: account.flatMap { Int($0) }, isHub: isHub, group: group)
+            // Accept realtime changes from any registered `contributes.messaging` source on this hub.
+            let knownSources = link(group)?.messagingSources ?? []
+            let matchesSource = link(group)?.api.messagingSource == source || knownSources.contains { $0.id == source }
+            guard matchesSource else { break }
+            larkChanged(conversations, settingsChanged: settingsChanged, account: account.flatMap { Int($0) }, source: source, isHub: isHub, group: group)
         case .agents(let ids):
             if isHub { PersonalAgentSync.shared.received(ids) }
         case .inbox:
@@ -3777,7 +3797,7 @@ final class AppModel {
             c.screenUpdatedAt = .now
         case .live(let key, let live):
             let working = session(key).map { $0.status == .working } ?? true
-            updateLiveRetry(key, live, working: working, subscribed: isSubscribed(key))
+            updateLiveStatus(key, live, working: working, subscribed: isSubscribed(key))
         case .delta(let key, let text):
             chat(key).heardStream()
             let newest = deltas.pendingText(key)
@@ -4971,7 +4991,7 @@ final class AppModel {
         }
         do {
             try await api.close(key)
-            updateLiveRetry(key, nil, working: false, subscribed: isSubscribed(key))
+            updateLiveStatus(key, nil, working: false, subscribed: isSubscribed(key))
             func ended(_ list: [Session]) -> [Session] {
                 list.map { item in
                     guard item.key == key || (session.paneID != nil && item.paneID == session.paneID) else { return item }
@@ -6026,7 +6046,10 @@ final class AppModel {
 
 enum AppTab: String, Hashable {
     case assistant, chats, mail, settings
-    case feishu
+    /// First-class Messages surface; keeps persisted raw value `"feishu"` so existing devices restore seamlessly.
+    case messages = "feishu"
+    /// Backward-compatible alias for older callers and tests.
+    static let feishu: AppTab = .messages
 }
 
 struct Toast: Identifiable, Equatable {

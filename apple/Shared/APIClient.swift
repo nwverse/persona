@@ -184,6 +184,8 @@ nonisolated struct APIClient: Sendable {
     /// The Feishu account (gateway account number) the `/api/v1/lark` requests are about, sent as `ol_account`
     /// (docs/extensions/feishu.md「Multiple accounts」). nil: the hub's own (lark.account).
     var larkAccount: Int?
+    /// Explicit `contributes.messaging` source id for `/api/v1/messaging/{source}/…` requests; nil falls back to the hub's default source.
+    var explicitMessagingSource: String?
     /// The manager every request names (`X-Persona-Manager`, docs/protocol/protocol.md "Per-manager routing"): another
     /// manager's extension or connector. nil: none named, so the hub asks the default manager, as before.
     var managerID: String?
@@ -268,6 +270,13 @@ nonisolated struct APIClient: Sendable {
     func lark(_ account: Int?) -> APIClient {
         var c = self
         c.larkAccount = account
+        return c
+    }
+
+    /// This client targeted at one `contributes.messaging` source id (`/api/v1/messaging/{source}/…`).
+    func messaging(_ source: String?) -> APIClient {
+        var c = self
+        c.explicitMessagingSource = source?.isEmpty == false ? source : nil
         return c
     }
 

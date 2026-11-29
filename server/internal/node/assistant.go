@@ -121,9 +121,12 @@ type assistantProc struct {
 	// instructions is the digest of the CLAUDE.md / AGENTS.md in cwd when it started (instructionsDigest): the agent
 	// reads them only at start, so once the hub rewrites them (new prompts, assistant.prepare) the next idle message
 	// resumes the conversation in a fresh process (instructionsStale).
-	instructions  string
-	canBypass     bool // started with --permission-mode bypassPermissions: only then can it switch there (needsRestartFor)
-	busy          bool
+	instructions string
+	canBypass    bool // started with --permission-mode bypassPermissions: only then can it switch there (needsRestartFor)
+	busy         bool
+	// finalMessage: message_delta reported end_turn. The process may still be busy until result, but a message
+	// arriving in that gap is after the answer, not an interjection.
+	finalMessage  bool
 	lastActive    time.Time
 	partial       strings.Builder // text of the assistant message being generated
 	lastDelta     time.Time
@@ -1526,6 +1529,7 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 					Text        string `json:"text"`
 					Thinking    string `json:"thinking"`
 					PartialJSON string `json:"partial_json"`
+					StopReason  string `json:"stop_reason"`
 				} `json:"delta"`
 				Message struct {
 					ID    string `json:"id"`
@@ -1675,6 +1679,7 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 				p.turnErrorKind = ""
 				resumed := !p.busy
 				p.busy = true
+				p.finalMessage = false
 				p.lastActive = time.Now()
 				first := false
 				if tokens := u.Input + u.CacheRead + u.CacheCreate; ev.ParentToolUseID == nil && (tokens == 0 || transcript.PlausibleContext(tokens, 0)) {
@@ -1714,6 +1719,13 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 				if text != "" {
 					n.emitDelta(p.id, text)
 				}
+			case "message_delta":
+				if ev.Event.Delta.StopReason != "" {
+					p.mu.Lock()
+					p.finalMessage = ev.Event.Delta.StopReason == "end_turn"
+					p.lastActive = time.Now()
+					p.mu.Unlock()
+				}
 			case "message_stop":
 				// The finished block lands in the transcript; keep showing it until the item arrives.
 				p.mu.Lock()
@@ -1750,6 +1762,7 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 			p.compacting = false
 			if !recovering {
 				p.busy = false
+				p.finalMessage = false
 				// A failed turn (is_error, or an answer that is only an auth / upstream error) is the session's turn
 				// error, as Codex's is: the apps show it failed and the push says so (#4669). The transcript may hold no
 				// line for it at all (a start refused before the model ran).

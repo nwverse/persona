@@ -6,6 +6,7 @@
   "source_patrol": "定期チェック",
   "source_followup": "フォローアップ",
   "source_supervision": "進捗チェック",
+  "source_extension": "拡張機能",
   "source_scheduled_task": "定期タスクから送信",
   "show_more": "もっと見る",
   "source_other": "送信元",

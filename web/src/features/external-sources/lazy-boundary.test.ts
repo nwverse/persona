@@ -29,7 +29,15 @@ function staticSources(entry: string): Set<string> {
 
 it("keeps the binding API and both feature panels off the startup static imports", () => {
   const startup = new Set([...staticSources("main.tsx"), ...staticSources("App.tsx")]);
-  for (const module of ["api.ts", "ExternalSourceBindingEditor.tsx", "ExternalSourceConnections.tsx", "ExternalSourceSettings.tsx", "ChannelDefaultsDialog.tsx"]) {
+  for (const module of [
+    "api.ts",
+    "ExternalSourceBindingEditor.tsx",
+    "ExternalSourceConnections.tsx",
+    "ExternalSourceSettings.tsx",
+    "ChannelDefaultsDialog.tsx",
+    "PolicySummaryRow.tsx",
+    "ConnectedWorkGroup.tsx",
+  ]) {
     expect(startup.has(source(`features/external-sources/${module}`)), module).toBe(false);
   }
 });

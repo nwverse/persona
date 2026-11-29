@@ -22,13 +22,14 @@
 import { t } from "../i18n";
 import { agentLetter, agentName, isMarked, markId, sessionAgent, type AgentSurface, type MarkedAgent } from "../lib/agent-kind";
 import { cx } from "./atoms";
-import claudeMark from "./brands/claude.svg";
-import codexMark from "./brands/codex.svg";
+import { useMarkFailed } from "./mark-file";
+import claudeMark from "./brands/claude.svg?no-inline";
+import codexMark from "./brands/codex.svg?no-inline";
 import cursorMark from "./brands/cursor.svg?no-inline";
-import geminiMark from "./brands/gemini.svg";
-import opencodeMark from "./brands/opencode.svg";
-import piMark from "./brands/pi.svg";
-import traeMark from "./brands/trae.svg";
+import geminiMark from "./brands/gemini.svg?no-inline";
+import opencodeMark from "./brands/opencode.svg?no-inline";
+import piMark from "./brands/pi.svg?no-inline";
+import traeMark from "./brands/trae.svg?no-inline";
 import grokMark from "./brands/grok.svg?no-inline";
 import agyMark from "./brands/agy.svg?no-inline";
 import dshMark from "./brands/dsh.svg?no-inline";
@@ -52,6 +53,9 @@ const MARKS: Record<MarkedAgent, { src: string; template?: boolean; fit: number 
   copilot: { src: copilotMark, template: true, fit: 1 },
 };
 
+/** The file an agent's mark is drawn from (ui/mark-file.ts watches it load). */
+export const agentMarkFile = (id: MarkedAgent): string => MARKS[id].src;
+
 /**
  * `agent` is what the node reports ("" is Claude Code); `label` the runtime's own name for an agent the app does not
  * know, whose mark is drawn when it names an agent that has one (a Paseo provider named "Cursor", markId); `surface`
@@ -61,6 +65,9 @@ const MARKS: Record<MarkedAgent, { src: string; template?: boolean; fit: number 
  */
 export function AgentMark({ agent, label, surface, size = 14, decorative, className, remote }: { agent?: string; label?: string; surface?: AgentSurface; size?: number; decorative?: boolean; className?: string; /** It runs on another computer: a signal arc at the mark's upper right (RemoteSignal). */ remote?: boolean }) {
   const id = markId(agent, label);
+  const marked = isMarked(id);
+  // a mark is a file of its own (ui/mark-file.ts): one that cannot load draws the letter, as an agent without a mark does
+  const broken = useMarkFailed(marked ? MARKS[id].src : undefined);
   const agentNamed = agentName(agent, label);
   const name = markName(id, agent, label, surface);
   const a11y = decorative ? { "aria-hidden": true as const } : { role: "img" as const, "aria-label": name };
@@ -71,7 +78,7 @@ export function AgentMark({ agent, label, surface, size = 14, decorative, classN
       {remote && <RemoteSignal size={size} />}
     </>
   );
-  if (!isMarked(id)) {
+  if (!marked || broken) {
     return (
       <span {...a11y} data-agent-mark="letter" data-agent-surface={surface} className={box} style={{ width: size, height: size }}>
         <span
@@ -127,7 +134,7 @@ function CliBadge({ size }: { size: number }) {
  * without taking room, so a mark with it lines up with one without. Drawn on a 16-unit canvas whose lower-left 12.5 units
  * are the mark's box.
  */
-function RemoteSignal({ size }: { size: number }) {
+export function RemoteSignal({ size }: { size: number }) {
   const unit = size / 12.5;
   const band = 3.5 * unit;
   return (

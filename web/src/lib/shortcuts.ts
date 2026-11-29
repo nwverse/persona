@@ -4,14 +4,13 @@
 //
 // Every chord carries Mod (⌘ on a Mac, Ctrl elsewhere): a bare key is never a shortcut, so typing and the terminal's own
 // keys are never swallowed. Pure apart from the small store of rebindings, so it is tested without a DOM.
-import { t } from "../i18n";
 import { useSyncExternalStore } from "react";
 import type { IconName } from "../ui/icons";
 import { herdrOwnsKey, inFullSurface } from "./terminal-conflicts";
 
 // ── platform ─────────────────────────────────────────────
 
-import { currentPlatform, modName, type Platform } from "./platform";
+import { currentPlatform, type Platform } from "./platform";
 export { currentPlatform, modName, platformOf, type Platform } from "./platform";
 
 // ── chords ───────────────────────────────────────────────
@@ -163,21 +162,17 @@ export function chordOfEvent(e: KeyEventLike, platform: Platform = currentPlatfo
 
 // ── the reserved chords ──────────────────────────────────
 
+export type ReservedReason = "browser" | "editing" | "terminal" | "system" | "find" | "dialog_submit";
+
 export interface Reserved {
   chord: string;
-  /** Why it is not for rebinding, shown in the settings. */
-  why: string;
+  /** Why it is not for rebinding; shortcut-catalog.ts translates this in the lazy settings UI. */
+  why: ReservedReason;
   /** Only on this platform. */
   only?: Platform;
 }
 
-const BROWSER = t("lib-shortcuts.reserved_browser");
-const EDITING = t("lib-shortcuts.reserved_editing");
-const TERMINAL = t("lib-shortcuts.reserved_terminal");
-const SYSTEM = t("lib-shortcuts.reserved_system");
-const FIND = t("lib-shortcuts.reserved_find");
-
-const mod = (keys: string[], why: string, only?: Platform): Reserved[] => keys.map((k) => ({ chord: `Mod+${k}`, why, only }));
+const mod = (keys: string[], why: ReservedReason, only?: Platform): Reserved[] => keys.map((k) => ({ chord: `Mod+${k}`, why, only }));
 
 /**
  * Chords that cannot be bound, and that no default uses: the ones the browser keeps for itself (a page cannot take them,
@@ -185,18 +180,18 @@ const mod = (keys: string[], why: string, only?: Platform): Reserved[] => keys.m
  * Windows / Linux, where Mod is the terminal's Ctrl.
  */
 export const RESERVED: readonly Reserved[] = [
-  ...mod(["T", "W", "N", "R", "L", "D", "P", "S", "O", "U", "F", "G", "H", "0", "=", "-", "[", "]", "Shift+T", "Shift+N", "Shift+W", "Shift+R", "Shift+G", "Shift+I", "Shift+J", "Shift+C", "Shift+B"], BROWSER),
-  ...mod(["Q", "M", "Alt+I"], BROWSER, "mac"),
-  ...mod(["A", "C", "V", "X", "Z", "Y", "Shift+Z", "Shift+V", "Up", "Down", "Left", "Right", "Home", "End", "Shift+Left", "Shift+Right", "Shift+Up", "Shift+Down"], EDITING),
-  ...mod(["Enter"], t("lib-shortcuts.reserved_dialog_submit")),
-  ...mod(["Space"], SYSTEM),
-  ...mod(["W", "R", "L", "U", "D", "Z"], TERMINAL, "other"),
+  ...mod(["T", "W", "N", "R", "L", "D", "P", "S", "O", "U", "F", "G", "H", "0", "=", "-", "[", "]", "Shift+T", "Shift+N", "Shift+W", "Shift+R", "Shift+G", "Shift+I", "Shift+J", "Shift+C", "Shift+B"], "browser"),
+  ...mod(["Q", "M", "Alt+I"], "browser", "mac"),
+  ...mod(["A", "C", "V", "X", "Z", "Y", "Shift+Z", "Shift+V", "Up", "Down", "Left", "Right", "Home", "End", "Shift+Left", "Shift+Right", "Shift+Up", "Shift+Down"], "editing"),
+  ...mod(["Enter"], "dialog_submit"),
+  ...mod(["Space"], "system"),
+  ...mod(["W", "R", "L", "U", "D", "Z"], "terminal", "other"),
   // the terminal's find bar takes Ctrl+Shift+F off the Mac (⌘F on a Mac is reserved above, with the browser's)
-  ...mod(["Shift+F"], FIND, "other"),
+  ...mod(["Shift+F"], "find", "other"),
 ];
 
 /** Why a chord cannot be bound on this platform; null when it can. */
-export function reservedWhy(chord: string, platform: Platform = currentPlatform()): string | null {
+export function reservedWhy(chord: string, platform: Platform = currentPlatform()): ReservedReason | null {
   const keys = new Set(expandChord(chord));
   return RESERVED.find((r) => (!r.only || r.only === platform) && keys.has(r.chord))?.why ?? null;
 }
@@ -206,12 +201,8 @@ export function reservedWhy(chord: string, platform: Platform = currentPlatform(
 /** Where a command works: everywhere, on a conversation / terminal page, or on the sidebar. */
 export type ShortcutScope = "global" | "session" | "sidebar";
 
-export const SCOPE_LABEL: Record<ShortcutScope, string> = { global: t("lib-shortcuts.scope_global"), session: t("lib-shortcuts.scope_session"), sidebar: t("lib-shortcuts.scope_sidebar") };
-
 export interface ShortcutDef {
   id: string;
-  /** What the settings, the help overlay and the command palette call it. */
-  label: string;
   /** The default chord (platform-independent, see Chord). */
   chord: string;
   scope: ShortcutScope;
@@ -222,6 +213,9 @@ export interface ShortcutDef {
   icon?: IconName;
 }
 
+/** A command with its localized name, supplied by shortcut-labels.ts to the lazy UI. */
+export type LabeledShortcutDef = ShortcutDef & { label: string };
+
 /**
  * Moshi's keymap, each mapped to the closest Persona action (docs/web/web.md "Keyboard shortcuts"):
  *   Mod+K go to · Mod+Shift+P command palette · Mod+J terminal ⇄ chat · Mod+B right panel · Mod+Alt+B sidebar · Mod+E sidebar groups ·
@@ -230,31 +224,31 @@ export interface ShortcutDef {
  * Not taken over: Moshi's Mod+Alt+1–3 (choose the right panel's tab), which Persona has no single place for.
  */
 export const SHORTCUTS: readonly ShortcutDef[] = [
-  { id: "jump", label: t("lib-shortcuts.cmd_jump"), chord: "Mod+K", scope: "global", overlay: true, icon: "search" },
-  { id: "commands", label: t("lib-shortcuts.cmd_commands"), chord: "Mod+Shift+P", scope: "global", overlay: true, icon: "run" },
-  { id: "help", label: t("lib-shortcuts.cmd_help"), chord: "Mod+/", scope: "global", overlay: true, icon: "keyboard" },
-  { id: "settings", label: t("lib-shortcuts.cmd_settings"), chord: "Mod+,", scope: "global", icon: "gear" },
+  { id: "jump", chord: "Mod+K", scope: "global", overlay: true, icon: "search" },
+  { id: "commands", chord: "Mod+Shift+P", scope: "global", overlay: true, icon: "run" },
+  { id: "help", chord: "Mod+/", scope: "global", overlay: true, icon: "keyboard" },
+  { id: "settings", chord: "Mod+,", scope: "global", icon: "gear" },
   // the sidebar's first row, Persona's main conversation (#5581); not in Moshi's keymap. Mod+Alt+P: P for Persona, free in
   // Chrome / Safari / Firefox and not a terminal's control key (Mod+Shift+P is the palette, Mod+P the browser's print)
-  { id: "persona", label: t("lib-shortcuts.cmd_persona"), chord: "Mod+Alt+P", scope: "global", icon: "chat" },
-  { id: "machine", label: t("lib-shortcuts.cmd_machine"), chord: `Mod+${DIGITS}`, scope: "global", icon: "machine" },
-  { id: "left-sidebar", label: t("lib-shortcuts.cmd_left_sidebar"), chord: "Mod+Alt+B", scope: "global", icon: "sidebar" },
-  { id: "maximize", label: t("lib-shortcuts.cmd_maximize"), chord: "Mod+Shift+Enter", scope: "global", icon: "layers" },
-  { id: "terminal-chat", label: t("lib-shortcuts.cmd_terminal_chat"), chord: "Mod+J", scope: "session", icon: "terminal" },
-  { id: "terminal-mode", label: t("terminal-full.cmd_terminal_mode"), chord: "Mod+Alt+F", scope: "session", icon: "sidebar" },
-  { id: "right-panel", label: t("lib-shortcuts.cmd_right_panel"), chord: "Mod+B", scope: "session", icon: "sidebar" },
-  { id: "focus-input", label: t("lib-shortcuts.cmd_focus_input"), chord: "Mod+I", scope: "session", icon: "keyboard" },
+  { id: "persona", chord: "Mod+Alt+P", scope: "global", icon: "chat" },
+  { id: "machine", chord: `Mod+${DIGITS}`, scope: "global", icon: "machine" },
+  { id: "left-sidebar", chord: "Mod+Alt+B", scope: "global", icon: "sidebar" },
+  { id: "maximize", chord: "Mod+Shift+Enter", scope: "global", icon: "layers" },
+  { id: "terminal-chat", chord: "Mod+J", scope: "session", icon: "terminal" },
+  { id: "terminal-mode", chord: "Mod+Alt+F", scope: "session", icon: "sidebar" },
+  { id: "right-panel", chord: "Mod+B", scope: "session", icon: "sidebar" },
+  { id: "focus-input", chord: "Mod+I", scope: "session", icon: "keyboard" },
   // Persona's own: the first waiting card answers from the keyboard while it has focus (lib/card-keys.ts). Mod+Alt+Enter
   // is free — Mod+Enter is the dialogs' (reserved above), Mod+Shift+Enter maximizes, and ⌘⌥⏎ / Ctrl+Alt+Enter is no
   // browser or system key
-  { id: "focus-card", label: t("lib-shortcuts.cmd_focus_card"), chord: "Mod+Alt+Enter", scope: "session", icon: "enter" },
-  { id: "prev-tab", label: t("lib-shortcuts.cmd_prev_tab"), chord: "Mod+Alt+Left", scope: "session", icon: "arrowLeft" },
-  { id: "next-tab", label: t("lib-shortcuts.cmd_next_tab"), chord: "Mod+Alt+Right", scope: "session", icon: "arrowRight" },
-  { id: "sidebar-grouping", label: t("lib-shortcuts.cmd_sidebar_grouping"), chord: "Mod+E", scope: "sidebar", icon: "filter" },
-  { id: "prev-row", label: t("lib-shortcuts.cmd_prev_row"), chord: "Mod+Alt+Up", scope: "sidebar", repeat: true, icon: "up" },
-  { id: "next-row", label: t("lib-shortcuts.cmd_next_row"), chord: "Mod+Alt+Down", scope: "sidebar", repeat: true, icon: "arrowDown" },
-  { id: "collapse-tree", label: t("lib-shortcuts.cmd_collapse_tree"), chord: "Mod+Alt+Shift+Up", scope: "sidebar", icon: "chevron" },
-  { id: "expand-tree", label: t("lib-shortcuts.cmd_expand_tree"), chord: "Mod+Alt+Shift+Down", scope: "sidebar", icon: "chevron" },
+  { id: "focus-card", chord: "Mod+Alt+Enter", scope: "session", icon: "enter" },
+  { id: "prev-tab", chord: "Mod+Alt+Left", scope: "session", icon: "arrowLeft" },
+  { id: "next-tab", chord: "Mod+Alt+Right", scope: "session", icon: "arrowRight" },
+  { id: "sidebar-grouping", chord: "Mod+E", scope: "sidebar", icon: "filter" },
+  { id: "prev-row", chord: "Mod+Alt+Up", scope: "sidebar", repeat: true, icon: "up" },
+  { id: "next-row", chord: "Mod+Alt+Down", scope: "sidebar", repeat: true, icon: "arrowDown" },
+  { id: "collapse-tree", chord: "Mod+Alt+Shift+Up", scope: "sidebar", icon: "chevron" },
+  { id: "expand-tree", chord: "Mod+Alt+Shift+Down", scope: "sidebar", icon: "chevron" },
 ];
 
 export const shortcutDef = (id: string) => SHORTCUTS.find((s) => s.id === id);
@@ -266,15 +260,15 @@ export const shortcutDef = (id: string) => SHORTCUTS.find((s) => s.id === id);
  */
 export interface LocalShortcut {
   id: string;
-  label: string;
   /** The chord on each platform. */
   chord: Record<Platform, string>;
-  /** What else to know, one line. */
-  note?: string;
 }
 
+/** A terminal-fixed shortcut with its localized name and note, for the lazy help and settings UI. */
+export type LabeledLocalShortcut = LocalShortcut & { label: string; note?: string };
+
 export const LOCAL_SHORTCUTS: readonly LocalShortcut[] = [
-  { id: "terminal-find", label: t("lib-shortcuts.local_terminal_find"), chord: { mac: "Mod+F", other: "Mod+Shift+F" }, note: t("lib-shortcuts.local_terminal_find_note") },
+  { id: "terminal-find", chord: { mac: "Mod+F", other: "Mod+Shift+F" } },
 ];
 
 // ── the user's bindings ──────────────────────────────────
@@ -318,27 +312,6 @@ export function conflictOf(id: string, chord: string, bindings: Bindings): Short
 
 /** On a conflict, `with` is the command that has the chord and `chord` the chord pressed (the settings offer "Replace"). */
 export type Check = { ok: true; chord: string } | { ok: false; reason: "mod" | "key" | "reserved" | "conflict" | "digits"; message: string; with?: string; chord?: string };
-
-/**
- * Whether `pressed` can be the chord of command `id`. `pressed` is what the user pressed (a Chord with `mod`); the
- * answer is the canonical chord, or why not: no Mod ("needs Ctrl"), a key chords do not use, a reserved chord, or
- * another command's ("already used by "X""). `bindings` are the chords as set (getConfigured): a command turned off keeps its chord.
- */
-export function checkBinding(id: string, pressed: (Chord & { mod: boolean }) | null, bindings: Bindings, platform: Platform = currentPlatform()): Check {
-  if (!pressed) return { ok: false, reason: "key", message: t("lib-shortcuts.check_key") };
-  if (!pressed.mod) return { ok: false, reason: "mod", message: t("lib-shortcuts.check_mod", { mod: modName(platform) }) };
-  const def = shortcutDef(id);
-  let chord = chordText(pressed);
-  if (def && parseChord(def.chord)?.key === DIGITS) {
-    if (!/^[1-9]$/.test(pressed.key)) return { ok: false, reason: "digits", message: t("lib-shortcuts.check_digits") };
-    chord = chordText({ ...pressed, key: DIGITS });
-  }
-  const why = reservedWhy(chord, platform);
-  if (why) return { ok: false, reason: "reserved", message: t("lib-shortcuts.check_reserved", { chord: formatChord(chord, platform), why }) };
-  const other = conflictOf(id, chord, bindings);
-  if (other) return { ok: false, reason: "conflict", message: t("lib-shortcuts.check_conflict", { label: other.label }), with: other.id, chord };
-  return { ok: true, chord };
-}
 
 /** What localStorage held, kept to what still makes sense: known commands, valid chords that are not reserved, or "". */
 export function sanitizeOverrides(raw: unknown, platform: Platform = currentPlatform()): Overrides {

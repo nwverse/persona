@@ -436,4 +436,63 @@ class ModelsTest {
         assertFalse(malformed.noHandBack)
         assertFalse(JsonCodec.encodeToString(malformed).contains("no_hand_back"))
     }
+
+    @Test fun sessionViewHostUnknownRoundTripsAndToleratesOlderHubs() {
+        val unknownView = JsonCodec.decodeFromString<Session>(
+            """{"machine_id":"m1","session_id":"s1","status":"idle","state":"idle","view":{"phase":"idle","reason":{"kind":"host_unknown"},"rank":41}}""",
+        )
+        assertEquals(persona.core.contracts.generated.AgentPhase.Idle, unknownView.view?.phase)
+        assertTrue(unknownView.view?.reason is persona.core.contracts.generated.ReasonHostUnknown)
+        assertEquals(41, unknownView.view?.rank)
+        val wire = JsonCodec.encodeToString(unknownView)
+        assertTrue(wire, wire.contains("\"host_unknown\""))
+        assertEquals(unknownView, JsonCodec.decodeFromString<Session>(wire))
+
+        val legacy = JsonCodec.decodeFromString<Session>("""{"machine_id":"m1","session_id":"s2","status":"idle"}""")
+        assertNull(legacy.view)
+
+        val malformed = JsonCodec.decodeFromString<Session>(
+            """{"machine_id":"m1","session_id":"s3","status":"idle","view":"broken"}""",
+        )
+        assertNull(malformed.view)
+        assertEquals("idle", malformed.status)
+    }
+
+    @Test fun sessionDecodesServiceTierAndTiersAndOmitsThemForOlderHubs() {
+        val raw = """{"machine_id":"box","session_id":"s-speed","status":"idle","agent":"codex","service_tier":"priority","service_tiers":[{"id":"default","name":"Standard"},{"id":"priority","name":"Fast","description":"Lower latency"},{"id":"ultrafast","name":"Ultrafast"}]}"""
+        val decoded = JsonCodec.decodeFromString<Session>(raw)
+        assertEquals("priority", decoded.serviceTier)
+        assertEquals(
+            listOf(
+                ServiceTier("default", "Standard"),
+                ServiceTier("priority", "Fast", "Lower latency"),
+                ServiceTier("ultrafast", "Ultrafast"),
+            ),
+            decoded.serviceTiers,
+        )
+
+        val oldHub = JsonCodec.decodeFromString<Session>("""{"machine_id":"box","session_id":"s-old","status":"idle","agent":"codex"}""")
+        assertNull(oldHub.serviceTier)
+        assertTrue(oldHub.serviceTiers.isEmpty())
+        val wire = JsonCodec.encodeToString(oldHub)
+        assertFalse(wire, wire.contains("service_tier"))
+    }
+
+    @Test fun effectiveLauncherResolvesAgyWithoutExplicitLauncher() {
+        val agyTerminal = Session(machineId = "box", sessionId = "s-agy", agent = "agy", paneId = "herdr:w1:p1")
+        assertEquals("agy", agyTerminal.effectiveLauncher)
+        assertEquals("custom-agy", agyTerminal.copy(launcher = "custom-agy").effectiveLauncher)
+        assertEquals("codex", Session(machineId = "box", sessionId = "s-cx", agent = "codex").effectiveLauncher)
+        assertEquals("codex-app", Session(machineId = "box", sessionId = "s-cx-app", agent = "codex", spaceKind = "codex_app").effectiveLauncher)
+        assertEquals("claude", Session(machineId = "box", sessionId = "s-cl", agent = "claude").effectiveLauncher)
+    }
+
+    @Test fun agentModelDecodesServiceTiersAndDefaultsEmpty() {
+        val model = JsonCodec.decodeFromString<persona.core.contracts.api.AgentModel>(
+            """{"id":"gpt-5.5","name":"GPT 5.5","service_tiers":[{"id":"default","name":"Standard"},{"id":"priority","name":"Fast"}]}""",
+        )
+        assertEquals(listOf(ServiceTier("default", "Standard"), ServiceTier("priority", "Fast")), model.serviceTiers)
+        val legacy = JsonCodec.decodeFromString<persona.core.contracts.api.AgentModel>("""{"id":"claude-opus-5-5","name":"Opus 5.5"}""")
+        assertTrue(legacy.serviceTiers.isEmpty())
+    }
 }
