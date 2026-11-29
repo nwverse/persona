@@ -129,47 +129,6 @@ func TestTodoBlockersEngineBuiltinResolvers(t *testing.T) {
 		}
 	})
 
-	t.Run("merge_train", func(t *testing.T) {
-		facts := todoBlockerFactSnapshot{
-			MergeTrains: map[string]todoBlockerMergeTrainFact{
-				"github.com/example/repo": {
-					RepoKey:       "github.com/example/repo",
-					HeadTodoID:    "t_head",
-					HeadState:     "active",
-					ActiveTodoIDs: []string{"t_head", "t_next"},
-				},
-				"github.com/example/done-repo": {
-					RepoKey:    "github.com/example/done-repo",
-					HeadTodoID: "t_old",
-					HeadState:  "merged",
-				},
-			},
-		}
-		r, _ := reg.lookup(todoBlockerKindMergeTrain)
-
-		res, err := r.Resolve(todoBlockerRecord{
-			ID: "m1", TodoID: "t_next", Kind: todoBlockerKindMergeTrain, TargetRef: "t_head",
-			ConditionJSON: `{"repo_key":"github.com/example/repo"}`, Attempts: 1,
-		}, facts)
-		if err != nil || res.Resolved || res.Escalate {
-			t.Fatalf("waiting merge train: got (%+v, %v)", res, err)
-		}
-		res, err = r.Resolve(todoBlockerRecord{
-			ID: "m2", TodoID: "t_next", Kind: todoBlockerKindMergeTrain, TargetRef: "t_head",
-			ConditionJSON: `{"repo_key":"github.com/example/repo"}`, Attempts: 2,
-		}, facts)
-		if err != nil || res.Resolved || res.Escalate {
-			t.Fatalf("legacy attempts incorrectly changed the merge train: got (%+v, %v)", res, err)
-		}
-		res, err = r.Resolve(todoBlockerRecord{
-			ID: "m3", TodoID: "t_next", Kind: todoBlockerKindMergeTrain, TargetRef: "t_old",
-			ConditionJSON: `{"repo_key":"github.com/example/done-repo"}`, Attempts: 0,
-		}, facts)
-		if err != nil || !res.Resolved {
-			t.Fatalf("cleared merge train: got (%+v, %v)", res, err)
-		}
-	})
-
 	t.Run("owner_decision", func(t *testing.T) {
 		facts := todoBlockerFactSnapshot{
 			Todos: map[string]todoBlockerTodoFact{
@@ -212,7 +171,6 @@ func TestTodoBlockersEngineCustomResolverAndReconcile(t *testing.T) {
 	}
 
 	active := []todoBlockerRecord{
-		{ID: "b_c1", TodoID: "todo_c", Kind: todoBlockerKindMergeTrain, TargetRef: "dep_open", State: todoBlockerStateActive, Attempts: 2},
 		{ID: "b_b2", TodoID: "todo_b", Kind: todoBlockerKindTodoDone, TargetRef: "dep_open", State: todoBlockerStateActive},
 		{ID: "b_a2", TodoID: "todo_a", Kind: kindCustomCI, TargetRef: "dep_done", State: todoBlockerStateActive},
 		{ID: "b_b1", TodoID: "todo_b", Kind: todoBlockerKindExternalPR, TargetRef: "https://github.com/example/repo/pull/9", State: todoBlockerStateActive},

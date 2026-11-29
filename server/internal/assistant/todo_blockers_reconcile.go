@@ -31,13 +31,10 @@ type todoBlockerStore interface {
 	EnsureTodoBlocker(ctx context.Context, r db.TodoBlockerRow) (*db.TodoBlockerRow, error)
 	ListActiveTodoBlockers(ctx context.Context) ([]db.TodoBlockerRow, error)
 	ListTodoReadinessBlockers(ctx context.Context, todoIDs []string) ([]db.TodoBlockerRow, error)
-	ListMergeTrainPRBlockers(ctx context.Context, prURL, repoKey string) ([]db.TodoBlockerRow, error)
-	UpdateActiveTodoBlockerCondition(ctx context.Context, id, condition string, at time.Time) (*db.TodoBlockerRow, error)
 	ListTodoBlockersByTodo(ctx context.Context, todoID string) ([]db.TodoBlockerRow, error)
 	ListActiveTodoBlockersByTarget(ctx context.Context, targetRef string) ([]db.TodoBlockerRow, error)
 	ResolveTodoBlocker(ctx context.Context, id string, at time.Time) (*db.TodoBlockerRow, error)
 	CancelTodoBlocker(ctx context.Context, id string, at time.Time) (*db.TodoBlockerRow, error)
-	IncrementTodoBlockerAttempts(ctx context.Context, id string, at time.Time) (*db.TodoBlockerRow, error)
 }
 
 var _ todoBlockerStore = (*db.DB)(nil)
@@ -331,20 +328,8 @@ func (s *Service) reconcileTodoBlockersForPR(ctx context.Context, status TodoPRS
 	return s.reconcilePersistedTodoBlockers(ctx, norm)
 }
 
-// incrementTodoBlockerAttempts increments the persistent attempt counter for blocker id under todos_v2.
-func (s *Service) incrementTodoBlockerAttempts(ctx context.Context, id string) (*db.TodoBlockerRow, error) {
-	if s == nil || !s.settings(ctx).todosV2On() {
-		return nil, nil
-	}
-	st := s.todoBlockerDB()
-	if st == nil {
-		return nil, nil
-	}
-	return st.IncrementTodoBlockerAttempts(ctx, id, time.Now().UTC())
-}
-
 // cancelTodoBlocker cancels blocker id under todos_v2.
-func (s *Service) cancelTodoBlocker(ctx context.Context, id string) (*db.TodoBlockerRow, error) {
+func (s *Service) cancelTodoBlocker(ctx context.Context, blocker db.TodoBlockerRow) (*db.TodoBlockerRow, error) {
 	if s == nil || !s.settings(ctx).todosV2On() {
 		return nil, nil
 	}
@@ -353,12 +338,12 @@ func (s *Service) cancelTodoBlocker(ctx context.Context, id string) (*db.TodoBlo
 		return nil, nil
 	}
 	s.blockerReconcile.mu.Lock()
-	row, err := finishTodoBlocker(ctx, st, id, nil, true, time.Now().UTC())
-	s.blockerReconcile.mu.Unlock()
-	if row != nil && row.Kind == todoBlockerKindMergeTrain {
-		s.publishMergeTrainTurns(ctx)
+	defer s.blockerReconcile.mu.Unlock()
+	now := time.Now().UTC()
+	if blocker.Kind == todoBlockerKindMergeTrain {
+		return st.CancelTodoBlocker(ctx, blocker.ID, now)
 	}
-	return row, err
+	return finishTodoBlocker(ctx, st, blocker.ID, nil, true, now)
 }
 
 // sharedActiveTodoBlockerGroups returns active blockers aggregated by shared target_ref (count >= 2)
@@ -375,6 +360,7 @@ func (s *Service) sharedActiveTodoBlockerGroups(ctx context.Context) ([]todoBloc
 	if err != nil {
 		return nil, err
 	}
+	rows = slices.DeleteFunc(rows, func(row db.TodoBlockerRow) bool { return row.Kind == todoBlockerKindMergeTrain })
 	return sharedActiveTodoBlockers(dbRowsToTodoBlockers(rows)), nil
 }
 
@@ -454,6 +440,7 @@ func (s *Service) reconcileBlockerRows(ctx context.Context, st todoBlockerStore,
 	if err != nil {
 		return todoBlockerReconcileSummary{}, nil, err
 	}
+	rows = slices.DeleteFunc(rows, func(row db.TodoBlockerRow) bool { return row.Kind == todoBlockerKindMergeTrain })
 	v2 := s.settings(ctx).todosV2On()
 	if !v2 && len(rows) > 0 {
 		if err := s.ensureTodosLoaded(ctx); err != nil {
@@ -706,6 +693,9 @@ func (s *Service) replayTodoBlockerWakes(ctx context.Context, st todoBlockerRece
 // The live After path and the blocker path use the same todo_ready key when both apply.
 func (s *Service) queueTodoBlockerWake(ctx context.Context, wake todoBlockerWake) (bool, error) {
 	last := wake.last
+	if last.Kind == todoBlockerKindMergeTrain {
+		return true, nil
+	}
 	todo, ok := s.todoNow(last.TodoID)
 	if !ok {
 		return false, nil // the row can be committed just before it enters the local to-do book
@@ -771,7 +761,7 @@ func (s *Service) blockerUnblockStillHolds(ctx context.Context, g superviseSigna
 	}
 	var latest db.TodoBlockerRow
 	for _, row := range rows {
-		if laterBlockerResolution(row, latest) {
+		if row.Kind != todoBlockerKindMergeTrain && laterBlockerResolution(row, latest) {
 			latest = row
 		}
 	}
@@ -793,9 +783,8 @@ func (s *Service) buildBlockerFactSnapshot(ctx context.Context, active []todoBlo
 
 	asks := s.todoAsks(ctx)
 	facts := todoBlockerFactSnapshot{
-		Todos:       make(map[string]todoBlockerTodoFact),
-		PRs:         make(map[string]todoBlockerPRFact),
-		MergeTrains: make(map[string]todoBlockerMergeTrainFact),
+		Todos: make(map[string]todoBlockerTodoFact),
+		PRs:   make(map[string]todoBlockerPRFact),
 	}
 	keepPR := func(fact todoBlockerPRFact) {
 		key := externalPRObservationKey(fact.URL)
@@ -830,19 +819,6 @@ func (s *Service) buildBlockerFactSnapshot(ctx context.Context, active []todoBlo
 	}
 	s.todos.mu.RUnlock()
 
-	var trainReconciliation bool
-	for _, row := range active {
-		if row.Kind == todoBlockerKindMergeTrain {
-			trainReconciliation = true
-			break
-		}
-	}
-	if trainReconciliation {
-		if err := s.collectMergeTrainFacts(ctx, facts.MergeTrains); err != nil {
-			return todoBlockerFactSnapshot{}, err
-		}
-	}
-
 	// Merge local and network observations by their source times. Merged is irreversible.
 	now := time.Now()
 	for _, b := range active {
@@ -855,29 +831,6 @@ func (s *Service) buildBlockerFactSnapshot(ctx context.Context, active []todoBlo
 	}
 
 	return facts, nil
-}
-
-func (s *Service) collectMergeTrainFacts(ctx context.Context, facts map[string]todoBlockerMergeTrainFact) error {
-	snap, _, err := s.readMergeTrain(ctx)
-	if err != nil {
-		return err
-	}
-	for _, repo := range snap.Repos {
-		mt := todoBlockerMergeTrainFact{
-			RepoKey: repo.RepoKey,
-		}
-		if repo.Head != nil {
-			mt.HeadTodoID = repo.Head.TodoID
-			mt.HeadState = string(repo.Head.State)
-			mt.ActiveTodoIDs = append(mt.ActiveTodoIDs, repo.Head.TodoID)
-		}
-		for _, q := range repo.Queue {
-			mt.ActiveTodoIDs = append(mt.ActiveTodoIDs, q.TodoID)
-		}
-		facts[repo.RepoKey] = mt
-	}
-
-	return nil
 }
 
 func (s *Service) fetchBlockerPRFact(ctx context.Context, targetRef string) (todoBlockerPRFact, bool) {

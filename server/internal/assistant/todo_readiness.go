@@ -149,6 +149,9 @@ func (s *Service) evaluateTodoReadiness(ctx context.Context, todo Todo, task Pla
 	knownPRs := make(map[string]bool, len(task.BlockedByPR))
 	var last db.TodoBlockerRow
 	for _, row := range rows {
+		if row.Kind == todoBlockerKindMergeTrain {
+			continue
+		}
 		mirror := isTodoAfterMirror(row)
 		enforced := v2 || explicitPRWait(row, task)
 		if !mirror && enforced && laterBlockerResolution(row, last) {
