@@ -933,11 +933,12 @@ the old Pass can no longer complete that round. Failed delivery is shown as fail
 The same applies to the owner's next message from the task card or directly in its Agent chat. A recorded Pass
 interrupted by a hub restart is completed by the acceptance recovery sweep, not left waiting for a second Pass.
 An accepted review without `user_check` normally completes the task immediately. For an open, owner-requested
-read-only task, the hub checks for a completed, visible assistant reply in the originating conversation after the
-latest Agent turn. A reply from an older Agent round, folded supervision and a tool receipt with no reply do not
-qualify. During a supervision turn in the originating conversation, the supervisor can put the result in `reason`
+read-only task, the hub finds the exact visible final reply to a dedicated result wake in the originating
+conversation. The wake names the task's current work by its Agent turn receipt. During a supervision turn in the
+originating conversation, the supervisor can put the result in `reason`
 or `note`. The hub promotes the turn and stores the result as an informational conversation notice in the same
-transaction as the review and closure. This lets the task finish even when the turn produces no further reply.
+transaction as the review and closure. This also works for older wakes and for supervision rounds covering
+several tasks.
 The notice has no acknowledgement button. Matter-level reporting is tracked in #14415.
 
 Group Inbox tasks still require owner review. Use `user_check: true` for personal verification and `needs_user` for

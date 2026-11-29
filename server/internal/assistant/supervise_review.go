@@ -683,8 +683,8 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 					// The supervisor took its needs_user back: no conclusion card, no push, no closed report (the owner
 					// was never asked by anyone but the supervisor, and nothing of this is theirs to read).
 					s.dropTaskReport(t.ID)
-				case closed && ownerDelivery != nil:
-					s.dropTaskReport(t.ID) // its result is already in the originating conversation
+				case closed && ownerDelivery.messageID() != "":
+					s.dropTaskReport(t.ID) // the checked reply or the committed notice carries this task's result
 				case closed && ledger && verdict == reviewAccepted:
 					// The conclusion is the one push about it: its card, not a line in the task report (#1226).
 					s.dropTaskReport(t.ID)

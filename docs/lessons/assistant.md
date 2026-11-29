@@ -1164,6 +1164,10 @@ that a silent finish is refused.
 A promoted turn can end without reply text. When an accepting review is also the result's first delivery,
 commit its visible conversation notice with the review and closure so a failed write leaves the task open.
 
+A conversation can host several investigations or return to everyday questions after an Agent finishes. Match a
+visible reply to the dedicated wake for the same task turn and conversation before withdrawing a pending report
+(#18343). Keep the explicit review notice available for older wakes and multi-task rounds.
+
 ## A wait the Agent names outranks the state the hub guessed (#14899)
 
 A supervised Agent reported `blocked` / `unblock: other` ("someone has to fill in the web form") while two of its old
