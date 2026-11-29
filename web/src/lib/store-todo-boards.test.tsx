@@ -124,6 +124,7 @@ it("fills a legacy scoped board and rejects its reply after an atomic projection
   pending = deferred<Response>();
   await act(async () => refreshTodos());
   await vi.waitFor(() => expect(reads).toHaveBeenCalledTimes(4));
+  expect(rendered.at(-1)).toEqual({ id: "assistant", rows: [a.id], entries: [a.id] });
   reply = combined("atomic", [a, b], board([a, b]), { assistant: board([a, b]) });
   await act(async () => refreshTodos());
   await act(async () => pending?.resolve(combined("legacy-scope", [a], board([a]))));

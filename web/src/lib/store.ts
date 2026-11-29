@@ -2002,7 +2002,8 @@ function applyTodos(todos: PromiseSettledResult<TodosRead>, fresh: () => boolean
     keptTodos = boards && (etag || revision) ? { owner, etag, revision } : null;
     const list = answer.todos ?? [];
     const sharedBlockers = Array.isArray(answer.shared_blockers) ? answer.shared_blockers : [];
-    const older = retainOlderClosed(list, (beforeTodoSeen ?? state).olderClosedTodos);
+    const { olderClosedTodos, scopedTodoBoard } = beforeTodoSeen ?? state;
+    const older = retainOlderClosed(list, olderClosedTodos);
     for (const t of list) {
       if (t.manager) noteItemManager(`/todos/${encodeURIComponent(t.id)}`, t.manager);
     }
@@ -2012,7 +2013,7 @@ function applyTodos(todos: PromiseSettledResult<TodosRead>, fresh: () => boolean
       sharedBlockers,
       todoBoard: boards?.todoBoard ?? null,
       boardsByManager: boards?.boardsByManager,
-      scopedTodoBoard: undefined,
+      scopedTodoBoard: boards?.todoBoard && !boards.boardsByManager ? scopedTodoBoard : undefined,
       closedCursors: mergeClosedCursors(state.closedCursors, closedCursorsOf(answer)),
       closedLoading: false,
       closedError: null,
