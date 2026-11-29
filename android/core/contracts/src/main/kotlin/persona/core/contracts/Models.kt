@@ -1206,7 +1206,20 @@ data class ModelPick(
     val launcher: String = "",
     val model: String? = null,
     val effort: String? = null,
-)
+    val runtime: String? = null,
+    val channel: String? = null,
+) {
+    override fun toString(): String = buildString {
+        append("ModelPick(launcher=").append(launcher)
+        append(", model=").append(model)
+        append(", effort=").append(effort)
+        if (runtime != null || channel != null) {
+            append(", runtime=").append(runtime)
+            append(", channel=").append(channel)
+        }
+        append(')')
+    }
+}
 
 object ModelPickSerializer : WireSerializer<ModelPick>(ModelPick.generatedSerializer())
 

@@ -208,6 +208,8 @@ class HttpAssistantManagement private constructor(
                 put("launcher", pick.launcher)
                 pick.model?.takeIf(String::isNotBlank)?.let { put("model", it) }
                 pick.effort?.takeIf(String::isNotBlank)?.let { put("effort", it) }
+                pick.runtime?.takeIf(String::isNotBlank)?.let { put("runtime", it) }
+                pick.channel?.takeIf(String::isNotBlank)?.let { put("channel", it) }
                 if (session.machineId.isNotBlank()) put("machine_id", session.machineId)
             },
             client = modelPickHttp,
@@ -221,6 +223,29 @@ class HttpAssistantManagement private constructor(
             segments = listOf("api", "v1", "assistant", "conversations", session.sessionId, "model"),
             client = modelPickHttp,
         )
+    }
+    override suspend fun lastGoodModel(session: SessionKey): LastGoodSpec? = try {
+        require(session.sessionId.isNotBlank())
+        val answer = request(
+            method = "GET",
+            segments = listOf("api", "v1", "assistant", "conversations", session.sessionId, "model", "last-good"),
+            client = modelPickHttp,
+        )
+        (answer["last_good"] as? JsonObject)?.let { JsonCodec.decodeFromJsonElement<LastGoodSpec>(it) }
+    } catch (failure: HubFailure) {
+        if (failure.status == 404) null else throw failure
+    }
+    override suspend fun restoreLastGoodModel(session: SessionKey): LastGoodRestore? = try {
+        require(session.sessionId.isNotBlank())
+        val answer = request(
+            method = "POST",
+            segments = listOf("api", "v1", "assistant", "conversations", session.sessionId, "model", "restore"),
+            body = buildJsonObject { },
+            client = modelPickHttp,
+        )
+        JsonCodec.decodeFromJsonElement<LastGoodRestore>(answer)
+    } catch (failure: HubFailure) {
+        if (failure.status == 404) null else throw failure
     }
     override suspend fun conversationSwitchState(session: SessionKey): ConversationSwitchState {
         require(session.machineId.isNotBlank() && session.sessionId.isNotBlank())

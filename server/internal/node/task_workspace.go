@@ -296,7 +296,7 @@ func (n *Node) taskWorkspace(ctx context.Context, method string, raw, start json
 	}
 	// A digest detects accidental changes; re-resolve on the target to validate
 	// paths and templates rather than trusting a caller-computed digest.
-	preview := n.resolveWorkspacePlan(req.Plan.Source)
+	preview := n.resolveRequestedWorkspacePlan(req.Plan)
 	if preview.Plan == nil || preview.Plan.Digest != req.Plan.Digest {
 		return taskworkspace.Record{Error: taskworkspace.Failure("invalid_path", "validation", req.OperationID, "", req.Plan.RootPath)}, nil
 	}
@@ -509,10 +509,21 @@ func (n *Node) taskWorkspace(ctx context.Context, method string, raw, start json
 }
 func (e *workspaceExecutor) adopt(ctx context.Context, req taskworkspace.Request) error {
 	j := &e.journal
+	if j.Cleanup != nil {
+		return errors.New("cleanup must settle first")
+	}
+	// A plan frozen before the node spelled paths the way the file system stores
+	// them names the same root with different letter case. The receipt moves to
+	// the new spelling only once nothing below can refuse the adoption.
+	respell := j.Plan.RootPath != req.Plan.RootPath && len(j.Identities) > 0
+	if respell && (!e.owned(j.Plan.RootPath) || !workspaceSamePath(j.Plan.RootPath, req.Plan.RootPath)) {
+		return errors.New("root requires explicit cleanup")
+	}
 	reused := []taskworkspace.Instance{}
-	for _, old := range j.Repositories {
+	for k := range j.Repositories {
+		old := &j.Repositories[k]
 		if old.State == "materializing" {
-			if e.checkRegistration(ctx, &old) == "" {
+			if e.checkRegistration(ctx, old) == "" {
 				old.State = "ready"
 				if id, err := workspaceFileID(old.Path); err == nil {
 					j.Identities[old.Path] = id
@@ -529,21 +540,24 @@ func (e *workspaceExecutor) adopt(ctx context.Context, req taskworkspace.Request
 		found := false
 		for i, p := range req.Plan.Repositories {
 			source := req.Plan.Source.Repositories.Repositories[i]
-			if old.RepoID == p.RepoID && old.Path == p.AbsolutePath && old.TaskBranch == p.TaskBranch && taskworkspace.Hash(old.Input) == taskworkspace.Hash(source) {
-				reused = append(reused, old)
+			if old.RepoID == p.RepoID && workspaceSamePath(old.Path, p.AbsolutePath) && old.TaskBranch == p.TaskBranch && taskworkspace.Hash(old.Input) == taskworkspace.Hash(source) {
+				reused = append(reused, *old)
 				found = true
 				break
 			}
 		}
-		if !found {
+		// A checkout nobody has touched (a failed preparation, or a plan corrected
+		// before any work) is this to-do's own leftover: replace it rather than
+		// asking for a manual cleanup. Work in it always keeps it.
+		if !found && (len(j.Uses) > 0 || e.n.agentRunsIn(old.Path) || !e.discardUnusedWorktree(ctx, old)) {
 			return errors.New("successful instance requires explicit cleanup")
 		}
 	}
-	if j.Cleanup != nil {
-		return errors.New("cleanup must settle first")
-	}
-	if j.Plan.RootPath != req.Plan.RootPath && len(j.Identities) > 0 {
-		return errors.New("root requires explicit cleanup")
+	if respell {
+		oldRoot := j.Plan.RootPath
+		j.Repositories = reused
+		e.respell(oldRoot, req.Plan.RootPath)
+		reused = j.Repositories
 	}
 	j.Tombstones = append(j.Tombstones, j.OperationID)
 	j.OperationID = req.OperationID
@@ -559,6 +573,28 @@ func (e *workspaceExecutor) adopt(ctx context.Context, req taskworkspace.Request
 	j.Cleanup = nil
 	j.Error = nil
 	return e.save()
+}
+
+// respell moves the receipt's paths under oldRoot to newRoot, a spelling of the
+// same directory that differs only in letter case.
+func (e *workspaceExecutor) respell(oldRoot, newRoot string) {
+	move := func(path string) string {
+		if path == oldRoot {
+			return newRoot
+		}
+		if rest, ok := strings.CutPrefix(path, oldRoot+string(filepath.Separator)); ok {
+			return filepath.Join(newRoot, rest)
+		}
+		return path
+	}
+	identities := make(map[string]string, len(e.journal.Identities))
+	for path, id := range e.journal.Identities {
+		identities[move(path)] = id
+	}
+	e.journal.Identities = identities
+	for i := range e.journal.Repositories {
+		e.journal.Repositories[i].Path = move(e.journal.Repositories[i].Path)
+	}
 }
 
 func (e *workspaceExecutor) privateCommonDir(repoID string) string {
