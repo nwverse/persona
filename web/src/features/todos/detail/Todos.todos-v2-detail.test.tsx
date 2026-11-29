@@ -170,6 +170,10 @@ describe("TodoDetail dual template, default-expanded sections & status summary u
   };
 
   it("keeps TodoDetail DOM 100% identical when todos_v2 is false or omitted by an older Hub", async () => {
+    // Compare both detail views after the same lazy workspace section has loaded.
+    const waitForWorkspaceNaming = () => vi.waitFor(() => {
+      expect(host.querySelector("[data-workspace-naming]")).toBeTruthy();
+    });
     await render({
       todos: dualTodos,
       sessions: activeSessions,
@@ -178,6 +182,7 @@ describe("TodoDetail dual template, default-expanded sections & status summary u
       leaders: ["dir-platform"],
       conversations: [{ machine_id: "m1", session_id: "dir-platform", title: "Platform Direction" }],
     });
+    await waitForWorkspaceNaming();
     expect(host.querySelector("[data-testid=todo-detail-ownership]")).toBeNull();
     expect(host.querySelector("[data-testid=todo-detail-status-summary]")).toBeNull();
     expect(host.querySelector("[data-testid=todo-detail-priority-subtle]")).toBeNull();
@@ -201,6 +206,7 @@ describe("TodoDetail dual template, default-expanded sections & status summary u
       leaders: ["dir-platform"],
       conversations: [{ machine_id: "m1", session_id: "dir-platform", title: "Platform Direction" }],
     });
+    await waitForWorkspaceNaming();
     expect(host.querySelector("[data-testid=todo-detail]")?.innerHTML).toBe(legacyDetailHtml);
   });
 

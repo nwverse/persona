@@ -10,12 +10,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Todo } from "../lib/todos";
 
 const phone = vi.hoisted(() => ({ query: "" }));
-const handoverChunk = vi.hoisted(() => ({ requested: false, release: () => {} }));
+const handoverChunk = vi.hoisted(() => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  return { requested: false, gate, release };
+});
 vi.mock("../features/todos/dialogs/HandoverDialog", async (load) => {
-  await new Promise<void>((resolve) => {
-    handoverChunk.release = resolve;
-    handoverChunk.requested = true;
-  });
+  handoverChunk.requested = true;
+  await handoverChunk.gate;
   return load();
 });
 
@@ -41,7 +43,7 @@ const { getState } = await import("../lib/store");
 const { afterBack, onOverlayEntry } = await import("../lib/back-close");
 const { useRoute } = await import("../lib/router");
 const { SHEET_QUERY } = await import("../ui/overlay");
-const { TodosView } = await import("./Todos");
+const { HandoverDialog, TodosView } = await import("./Todos");
 const { t } = await import("../i18n");
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -178,7 +180,7 @@ describe("a to-do's page at a phone's width", () => {
     } finally {
       await act(async () => {
         handoverChunk.release();
-        await vi.dynamicImportSettled();
+        await HandoverDialog.preload();
       });
     }
     expect(document.querySelector('[role="dialog"]')).toBeNull();
