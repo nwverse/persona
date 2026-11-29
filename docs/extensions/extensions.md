@@ -2886,16 +2886,24 @@ cards (`overview_card`, `capsule_card`) keep no `open` at all.
 
 **The hub's endpoints** (full-access devices):
 
-- `GET /api/v1/extensions/-/ui?placement=<p>[&launcher=<name>&machine=<machine>]` → `{ui: [{extension, extension_name, id, title, placement, size, icon?, icon_url?, icon_color?, opens?, badge?}]}`: what enabled, running extensions draw here;
+- `GET /api/v1/extensions/-/ui?placement=<p>[&launcher=<name>&machine=<machine>]` → `{ui: [{extension, extension_name, id, title, placement, size, icon?, nav_icon_url?, icon_color?, opens?, badge?}]}`: what enabled, running extensions draw here;
   `launcher_section` needs `launcher` and only lists those whose gateway matches; without `placement`, all slots except `launcher_section` (main navigation, overview and machine details in one go).
   Extension details also have `ui` (its `plugin_page` and `nav_page`, both full pages reachable from settings).
-  When the installed extension includes `assets/icon.png`, the hub adds `UIPlace.icon_url` with the authenticated PNG path
-  `/api/v1/extensions/{id}/-/icon?v=<installed version>`. Extensions without the asset and synthetic `-pages` places omit
-  the field. The legacy `GET /api/v1/plugins/-/ui` returns the same optional URL alongside `plugin` and `plugin_name`.
+  The hub sets `UIPlace.nav_icon_url` only for `nav_page` places backed by a valid `assets/nav-icon.png` in the installed package.
+  Synthetic `-pages` places omit it. The legacy `GET /api/v1/plugins/-/ui` returns the same optional URL alongside `plugin` and `plugin_name`.
+- `GET /api/v1/extensions/{id}/-/nav-icon?v=<installed version>` serves the monochrome template PNG from the installed extension.
+  Missing, stale or invalid artwork returns 404 with `Cache-Control: no-store`.
 - `POST /api/v1/extensions/{id}/-/ui/{ui}` `{context?: {launcher, machine, item, tz, locale, platform, size, ui_version}, state?, action?, values?}` (for the items of `context` see "UI slots", "Context"): without `action` it draws (returns `{view}`),
   with `action` a button was tapped (returns `{view?, toast?, open_url?}`; if none, it draws again). If the extension is missing or not enabled, 404; for a section without `hosts` where the extension says it is not its gateway, 404 `unsupported`;
   `machine_section` without `machine` or for a nonexistent machine returns 404 `not_found`; `inbox_item` without `item`, or with an item not in the Inbox, returns 404 `not_found`; an item not collected by its connector returns 403 `forbidden`;
   if its connector does not currently belong to this extension (not registered), 404 `unsupported`; if the extension errors or the View cannot be drawn, 502 `plugin_failed`.
+
+For a custom navigation silhouette, bundle `assets/nav-icon.png` as a regular file in the package's `assets` directory.
+The PNG must be square, 32–1024 pixels per side and at most 256 KiB. At least one pixel must be transparent or translucent,
+and at least one must have nonzero alpha. Clients that support the template tint the alpha mask with their navigation icon color.
+The semantic `icon` remains the fallback if the URL is absent or the artwork cannot be loaded. Bump the package version when the
+artwork changes so clients get a fresh URL. The full-color `assets/icon.png` is the bundled logo for Settings › Extensions,
+Integrations and catalog cards.
 
 **The hub calls the extension**: `ui.render {contribution, state, placement, size, ui_version, tz?, locale?, platform?, machine?, launcher?, item?}` → View;
 `ui.action {…same as above, action, values}` → `{view?, toast?, open_url?}` (parameters are `extension.UIParams`, see "UI slots", "Context").
