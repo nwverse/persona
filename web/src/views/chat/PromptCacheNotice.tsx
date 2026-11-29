@@ -6,10 +6,10 @@
 
 import { useState } from "react";
 import { t } from "../../i18n";
+import { formatTokens } from "../../lib/compaction";
 import { bareModel } from "../../lib/model-change";
 import { promptCacheExtraUsd } from "../../lib/prompt-cache-cost";
 import type { PromptCache } from "../../lib/prompt-cache-wire";
-import { compactTokens } from "../../lib/tokens";
 import { formatCost, usePrices } from "../../lib/turn-cost";
 import type { Session } from "../../lib/types";
 import { Button, IconButton } from "../../ui/atoms";
@@ -45,7 +45,8 @@ export function PromptCacheNotice({ session, cache, onCompact }: {
   if (dismissed === cache.expires_at || !prices.ready) return null;
 
   const extra = model ? promptCacheExtraUsd(cache, prices.price(model)) : null;
-  const tokens = compactTokens(cache.rewrite_tokens);
+  // The compaction divider's counts: "32 万" in Chinese, the language's compact form elsewhere ("320K")
+  const tokens = formatTokens(cache.rewrite_tokens);
   const detail = extra !== null
     ? t("chat-promptcache.detail_cost", { tokens, cost: formatCost(extra) })
     : t("chat-promptcache.detail_tokens", { tokens });

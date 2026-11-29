@@ -43,7 +43,7 @@ enum PromptCacheText {
     /// The whole line: the lead, then the tokens and, with `extra`, about how much more.
     static func line(_ cache: PromptCache, extra: Double?) -> String {
         let lead = lead(cache.ttl)
-        let tokens = compactTokens(Int64(cache.rewriteTokens))
+        let tokens = Compaction.tokens(cache.rewriteTokens) // the compaction divider's: 「32 万」, 320K
         if let extra {
             let cost = formatCost(extra)
             return String(localized: "\(lead) The next message rewrites about \(tokens) tokens, about \(cost) more at list prices.",

@@ -3,6 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../../i18n";
+import { formatTokens } from "../../lib/compaction";
 import { api } from "../../lib/api";
 import { apiOp } from "../../lib/ops";
 import type { PromptCache } from "../../lib/prompt-cache-wire";
@@ -60,8 +61,9 @@ const show = (s: Session, cache: PromptCache, onCompact?: () => Promise<boolean>
 describe("expired prompt cache notice", () => {
   it("says how long it idled and about how much more the next message costs", async () => {
     await show(agent, hour);
+    expect(notice()?.textContent).not.toMatch(/\d\.0\b/); // the compaction divider's counts: 30 万, 300K
     expect(notice()?.textContent).toContain(t("chat-promptcache.one_hour"));
-    expect(notice()?.textContent).toContain(t("chat-promptcache.detail_cost", { tokens: "300.0k", cost: "$2.34" }));
+    expect(notice()?.textContent).toContain(t("chat-promptcache.detail_cost", { tokens: formatTokens(300_000), cost: "$2.34" }));
   });
 
   it.each([["five_minutes", "chat-promptcache.five_minutes"], ["unreported", "chat-promptcache.unreported"], ["one_day", "chat-promptcache.unreported"]] as const)(
@@ -72,7 +74,7 @@ describe("expired prompt cache notice", () => {
 
   it("says only the tokens when the catalog has no price for the model", async () => {
     await show({ ...agent, model: "gateway/house-model" }, hour);
-    expect(notice()?.textContent).toContain(t("chat-promptcache.detail_tokens", { tokens: "300.0k" }));
+    expect(notice()?.textContent).toContain(t("chat-promptcache.detail_tokens", { tokens: formatTokens(300_000) }));
     expect(notice()?.textContent).not.toContain("$");
   });
 
