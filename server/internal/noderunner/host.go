@@ -90,7 +90,7 @@ func Run(ctx context.Context, o Options) error {
 		return err
 	}
 	defer os.RemoveAll(j.dir)
-	h := &host{meta: runnerproto.Metadata{o.conv, os.Getpid(), id.Start, runnerproto.Protocol, o.binaryVersion, socket}, journal: j, stop: make(chan struct{}), detached: time.Now()}
+	h := &host{meta: runnerproto.Metadata{Conv: o.conv, PID: os.Getpid(), StartTime: id.Start, RunnerProtocol: runnerproto.Protocol, BinaryVersion: o.binaryVersion, Socket: socket}, journal: j, stop: make(chan struct{}), detached: time.Now()}
 	h.child = exec.Command(o.command[0], o.command[1:]...)
 	h.child.SysProcAttr = osproc.GroupAttr()
 	h.stdin, err = h.child.StdinPipe()
@@ -102,10 +102,12 @@ func Run(ctx context.Context, o Options) error {
 	if err != nil {
 		return err
 	}
+	defer stdout.Close()
 	stderr, err := h.child.StderrPipe()
 	if err != nil {
 		return err
 	}
+	defer stderr.Close()
 	if err = h.child.Start(); err != nil {
 		return err
 	}

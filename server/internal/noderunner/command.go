@@ -56,6 +56,7 @@ func Command(ctx context.Context, args []string, version string) error {
 		_, _ = io.WriteString(write, err.Error()+"\n")
 	}
 	os.Stderr = old
+	log.SetOutput(oldLog)
 	restore()
 	write.Close()
 	<-drained
