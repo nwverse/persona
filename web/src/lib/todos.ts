@@ -511,8 +511,8 @@ export const TODO_STATUS_RANK: Record<TodoStatus, number> = {
   done: 8,
 };
 
-/** A status's tone. `attention` is a waiting to-do's that waits on its owner (lib/todo-wait-reason.ts todoLook, #11090):
- *  no status has it of its own. */
+/** A status's tone. `attention` is the accessible amber for items that need the owner (`needs_you` and owner waits
+ *  in lib/todo-wait-reason.ts todoLook, #11090). */
 export type TodoTone = "red" | "green" | "amber" | "idle" | "off" | "attention";
 
 /** The text color of a status's tone (TODO_STATUS_INFO, todoLook), as the Tasks page and the overview draw it. */
@@ -543,7 +543,7 @@ export function todoRank(todo: Todo, status: TodoStatus): number {
  *  are at hand, lib/todo-wait-reason.ts todoLook names what it waits on (#11090). */
 export const TODO_STATUS_INFO: Record<TodoStatus, { label: string; tone: TodoTone }> = {
   done: { label: stateName("done"), tone: "off" },
-  needs_you: { label: stateName("needs_you"), tone: "amber" },
+  needs_you: { label: stateName("needs_you"), tone: "attention" },
   interrupted: { label: stateName("interrupted"), tone: "red" },
   usage_limit: { label: t("lib-usage-limit.short"), tone: "amber" },
   unread: { label: stateName("unread"), tone: "green" },
@@ -904,19 +904,24 @@ export function sortTodos(todos: Todo[], lookup?: SessionLookup): Todo[] {
   return [...todos].sort((a, b) => {
     const rA = todoRank(a, todoStatus(a, lookup));
     const rB = todoRank(b, todoStatus(b, lookup));
-    if ((rA <= 2 || rB <= 2) && rA !== rB) return rA - rB;
-    if (!a.done_at && !b.done_at) {
-      const dA = todoDueBy(a);
-      const dB = todoDueBy(b);
-      if (dA !== undefined && dB !== undefined && dA !== dB) return dA - dB;
-      if ((dA === undefined) !== (dB === undefined)) return dA === undefined ? 1 : -1;
-    }
-    if (rA !== rB) return rA - rB;
-
-    const created = byTime(b.created_at, a.created_at);
-    if (created) return created;
-    return a.id.localeCompare(b.id);
+    return compareRankedTodos(a, b, rA, rB);
   });
+}
+
+/** The Tasks page's ordering with ranks already computed for the rows. */
+export function compareRankedTodos(a: Todo, b: Todo, rA: number, rB: number): number {
+  if ((rA <= 2 || rB <= 2) && rA !== rB) return rA - rB;
+  if (!a.done_at && !b.done_at) {
+    const dA = todoDueBy(a);
+    const dB = todoDueBy(b);
+    if (dA !== undefined && dB !== undefined && dA !== dB) return dA - dB;
+    if ((dA === undefined) !== (dB === undefined)) return dA === undefined ? 1 : -1;
+  }
+  if (rA !== rB) return rA - rB;
+
+  const created = byTime(b.created_at, a.created_at);
+  if (created) return created;
+  return a.id.localeCompare(b.id);
 }
 
 /** The local midnight starting a todo's due_date ("YYYY-MM-DD"), in ms; undefined without a readable one. */
@@ -1187,6 +1192,8 @@ export interface TodoDecisionBatchItem {
   todo_id: string;
   option?: string;
   reply?: string;
+  expected_ask_id?: string;
+  expected_asked_at?: string;
 }
 
 /** Per-item result returned by POST /api/v1/todos/decisions/batch (#15698). */

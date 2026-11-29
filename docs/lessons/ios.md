@@ -3377,3 +3377,24 @@ list still had ten entries (`appShortcuts.count == 10` passed), but `Persona.app
 held seven: Call Persona and Start Meeting had never reached the iPhone's Spotlight, Siri or Settings › Action Button.
 Put the `#if` around the whole provider (one list per platform) and check the built metadata, not the Swift list:
 `MessagePersonaIntentTests.theBuiltMetadataListsEveryAppShortcut` reads the hosting app's own `extract.actionsdata`.
+
+## A page's `.statusBarHidden` goes nowhere under an always-shown window (#18225, 2026-11-29)
+
+The image viewer hid its bars and said `.statusBarHidden(true)`, its cover's controller answered
+`prefersStatusBarHidden == true`, and the status bar stayed. The status bar belongs to the topmost shown window's
+controller: the toasts' window (`ToastWindow`, level normal + 1) is always shown, and its plain hosting controller said
+no. A cover presented over full screen also leaves the status bar to the page under it unless it captures it
+(`modalPresentationCapturesStatusBarAppearance`). The toasts' controller now decides as UIKit would in the shell's
+window alone (`ToastWindowHost`: the root, presented controllers that are full screen or capture it, their
+`childForStatusBar…`), and the page asks every window of its scene again once its cover's answer has changed: SwiftUI
+gives the cover its new answer a moment late, and windows asked before that kept the old one
+(`PagerScrollView.followStatusBar`). To see who decides, list the scene's windows with
+their level, `isHidden` and root controller's answer (the runtime CLI's `viewerStatusBar`): a hand-made UIKit cover with the
+zoom transition hid the status bar fine, which pointed away from SwiftUI.
+
+## A frame read after `ignoresSafeArea` is the safe part (#18225, 2026-11-29)
+
+`onGeometryChange` put after `.ignoresSafeArea()` on the image viewer's pager reported the frame inside the safe area
+(778 pt of an 874 pt screen), not the full screen it draws on, with the safe area in its proxy's `safeAreaInsets`;
+the bars' cover computed from it came out short by the status bar. Add the insets back (`ImageViewer.obscured`), and
+read the measured numbers through a debug probe before guessing (a named coordinate space changed nothing).

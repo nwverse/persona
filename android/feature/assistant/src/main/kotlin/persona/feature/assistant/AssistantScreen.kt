@@ -920,9 +920,9 @@ fun AssistantScreen(
                 // On Glass with lines over the composer, the dock is on the page's own backdrop (NeedsBackdrop).
                 if (shellLines.isNotEmpty()) NeedsBackdrop(NeedsFade, Modifier.matchParentSize())
                 Column {
-                    if (hasComposer && active == null && !viewingMainQueue && (sending || mainReceipts.isNotEmpty())) {
-                        StatusLine(assistantStatus(null, emptyList(),
-                            submittingId = pendingClientId.takeIf { sending }, receipts = mainReceipts))
+                    if (hasComposer) {
+                        blankPageStatusLine(active, viewingMainQueue, firstMessage, sending, pendingClientId, mainReceipts)
+                            ?.let { StatusLine(it) }
                     }
                     if (hasComposer && active == null && !viewingMainQueue) {
                         val cardModifier = (if (shellLines.isEmpty()) Modifier else Modifier.onSizeChanged { needsRoom.above = it.height })

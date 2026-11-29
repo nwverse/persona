@@ -604,6 +604,7 @@ use it only on the intranet / VPN, and put an HTTPS reverse proxy in front befor
   Several Agents in the same herdr tab collapse into one row (#2320, `homeTaskGroups` in `lib/herdr-tree.ts`; since #5180 only peers, a tab whose first pane is a shell, as a lead's workers fold into the lead's row): placed under the most urgent state among them, titled with the lead's title (or the first pane's when there is no lead),
   with the latest line of the representative Agent below it (prefixed with the Agent name if it is not the lead). The row end has a status dot per Agent and "N agents" (only dots on narrow screens); clicking opens that tab on the representative pane.
   **Tasks in progress** (#6450, the web side of the Lark bot's `/tasks`, #5432) sits above **Working**: every open to-do, manual ones too, in the Tasks page's order and with its status read the same way (cards answered on the page count at once), each with its stage bar and PR link, a delivery held short of live and then who works on it (#10904): the computer, model and effort of its working Agent, else of the one that moved last ("MacBook · Opus 5.5 · XHigh"), named as that Agent's model pill names them (the model list's name once the pill has read it, else the short form of the id; no effort reported, none said), and "+N" for its other Agents, kept when the line is cut short; until a row of its Agents is read it says how many there are, as before. A concern keeps the same neutral **Concern** tag as its To-dos row beside that status (#3582); six at most, then **See all ›** to the Tasks page; no section without open to-dos.
+  A parent card's subtask count is completed direct children out of all its direct children (#18258). While subtask work continues, **Subtasks working** takes the place of a plain Follow-up or Not started status and ranks as Working. When the last child completes, the parent's own status returns alongside the final count. The card reads the hub's child summary or rolled-up view and uses the loaded child to-dos for older hubs that send neither.
   Each **Unread** row has **Continue** (#6449, the web side of the Lark bot's "reply to the done card", #5438): it opens one line under the row and sends it to that Agent through the chat's outbox (`queueToSession`), so the chat shows the same message. The Agent is the one the row named when the line opened (in a tab of several, the placeholder names it). Sent, the row says so and moves to **Working** with the hub's next push; not sent, the line keeps the text and shows the outbox's reason, and sending it again is the outbox's Retry of that message (a changed line replaces it). Not offered on read-only sessions; an input method's Enter is not a send; Escape closes it and focus returns to the button.
   The representative is the one ranked first, by this group's ordering, among the Agents in that state: for working, the longest-running (timer and sorting follow it); for needs you / done not seen, the newest (time, preview and sorting follow it); ties go to the earlier pane.
   An Agent that already has an interaction card is counted in the cards above and no longer decides which group its tab goes into; when only cards are left, it does not say there is nothing that needs you.
@@ -2465,6 +2466,12 @@ Settings and keeps them scoped to the named assistant and hub credential. A fail
 assistant while readable sections remain usable. Older hubs or assistants that lack the announcement use the legacy
 catalog, and existing settings endpoints still handle edits.
 
+Resources opened from Settings use their owning assistant for reads, writes and links derived from the detail. A
+hub with a roster receives the assistant header even for its default assistant. A declarative workbench can ask to open
+its own settings and propose field values. The host builds the settings address from the workbench's binding and keeps
+the proposal as an unsaved draft. The same binding names the assistant in Admin links. Ordinary reads share a pending
+request for the same resource. A refresh after a write or a sign-in change starts a new read and moves pending readers to it.
+
 Built-in services, standalone channels and connectors, installed or built-in extensions, and standalone push or
 subscription sources all compose through one capability-section detail shell (`web/src/views/settings/integrations/DetailShell.tsx`),
 mounted stably by `(manager, kind, id)` across the 740 px split breakpoint so drafts and open disclosures stay intact.
@@ -2474,6 +2481,11 @@ after **Inbox & sync** to match extensions. Single-pane standalone source detail
 entry when Inbox Sources is available while preserving single-source scope. Settings host navigation metadata for the
 Integrations entry (`web/src/views/settings/integrations-registration.ts`) keeps its label, search keywords, visibility,
 route resolution, legacy 4-tab compatibility mapping, and lazy boundary self-contained for future registry adoption.
+
+Mail's projection includes external-source rules even when an account needs attention. A registered Lark Gateway
+supplies its own status and accepts the old connector address. The Mac Messages adapter can appear under its built-in
+extension, where **Hand to Persona** and deletion use the same controls as the Messages connector. An independent
+channel contribution can be paused and resumed in **Chat & delivery** while its extension and connector stay enabled.
 
 Channel and extension editors keep their configuration in tab memory under the bound hub credential, assistant, resource
 kind, and ID (#17762). The split breakpoint and legacy Extensions entry read the same drafts. Saves run in order for a
@@ -3908,8 +3920,8 @@ herdr tab name. Sessions without a named herdr tab use their session title.
 
 ### Named herdr sessions in Settings › Agents (#14898)
 
-**Named herdr sessions** (`web/src/views/settings/HerdrSessions.tsx`), directly
-below **Agent folders** in Settings › Agents, lets the user pick a computer,
+**Show or hide named sessions** (`web/src/views/settings/HerdrSessions.tsx`) opens a collapsed group
+below **Agent folders** in Settings › Agents. The user can pick a computer,
 view detected named herdr sessions (`GET /api/v1/machines/{mid}/herdr/sessions`),
 block or unblock individual sessions, or type a session name to block
 (`PUT /api/v1/machines/{mid}/herdr/sessions/blocked`). Empty by default; works

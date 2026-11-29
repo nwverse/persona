@@ -131,12 +131,14 @@ func (b *failureNoticeBook) init() {
 }
 
 // failureNoticeKey is a to-do's identity when the routine has one, so a to-do that moves between routines keeps one
-// sequence; otherwise the routine's own identity.
+// sequence; otherwise the routine's own identity. The key is a JSON object key in the saved book: a NUL separator
+// marshals to \u0000, which PostgreSQL jsonb refuses (22P05), so nothing would ever be saved. The two prefixes
+// differ, so ":" keeps them apart whatever the ID holds.
 func failureNoticeKey(t Task) string {
 	if id := strings.TrimSpace(t.TodoID); id != "" {
-		return "todo\x00" + id
+		return "todo:" + id
 	}
-	return "routine\x00" + t.ID
+	return "routine:" + t.ID
 }
 
 // failureNoticeTracked: only ordinary repeating runs join this book. One-offs, manual runs, page routines and

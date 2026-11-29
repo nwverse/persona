@@ -191,43 +191,8 @@ func (s *Service) prMergeWakeRecorded(ctx context.Context, todoID, prURL string,
 	return ok, nil
 }
 
-// concernPRMergedWakeFor reports whether the concern's current direct delivery PR set has a durable merge wake.
-func (s *Service) concernPRMergedWakeFor(ctx context.Context, concern Todo) bool {
-	if !concern.isConcern() {
-		return false
-	}
-	delivery, err := s.todoDeliveryPRs(ctx, concern)
-	if err != nil || len(delivery) == 0 {
-		return false
-	}
-	for _, u := range delivery {
-		f, ok := todoObservedPRState(concern, u)
-		if !ok || !strings.EqualFold(f.State, "merged") {
-			return false
-		}
-	}
-	generation := concernGeneration(concern)
-	for _, u := range delivery {
-		recorded, err := s.prMergeWakeRecorded(ctx, concern.ID, u, generation)
-		if err != nil {
-			return false
-		}
-		if recorded {
-			return true
-		}
-	}
-	return false
-}
-
-// prMergeWakeTold persists idempotent (todo_id, pr_url, merged) wake markers for delivered or durably queued
-// sigPRMerged signals so repeated sweeps or restarts never re-emit duplicate wakes.
-func (s *Service) prMergeWakeTold(ctx context.Context, list []superviseSignal) {
-	var merged []superviseSignal
-	for _, g := range list {
-		if g.Kind == sigPRMerged && g.Todo != "" && g.PRURL != "" {
-			merged = append(merged, g)
-		}
-	}
+// recordPRMergeWakes persists idempotent (todo_id, pr_url, merged) wake markers without cross-path recursion.
+func (s *Service) recordPRMergeWakes(ctx context.Context, merged []superviseSignal) {
 	if len(merged) == 0 {
 		return
 	}
@@ -262,23 +227,9 @@ func (s *Service) prMergeWakeTold(ctx context.Context, list []superviseSignal) {
 		changed = true
 	}
 	for _, g := range merged {
-		generation := g.GenerationKey
-		if generation == "" {
-			if t, ok := s.todoNow(g.Todo); ok {
-				generation = concernGeneration(t)
-			}
-		}
-		mark(g.Todo, g.PRURL, generation)
-		// Also mark any already-merged sibling delivery PRs covered by this same multi-PR closeout wake,
-		// so re-polling the current PR on a later sweep never emits a duplicate wake.
-		if t, ok := s.todoNow(g.Todo); ok {
-			if delivery, err := s.todoDeliveryPRs(ctx, t); err == nil {
-				for _, u := range delivery {
-					if f, ok := todoObservedPRState(t, u); ok && strings.EqualFold(f.State, "merged") {
-						mark(g.Todo, u, generation)
-					}
-				}
-			}
+		mark(g.Todo, g.PRURL, g.GenerationKey)
+		for _, u := range g.MergedPRs {
+			mark(g.Todo, u, g.GenerationKey)
 		}
 	}
 	if !changed {
@@ -291,6 +242,27 @@ func (s *Service) prMergeWakeTold(ctx context.Context, list []superviseSignal) {
 		}
 	}
 	b.prMergeWakes = next
+}
+
+// prMergeWakeTold records the PRs and child sets carried by delivered closeout signals.
+func (s *Service) prMergeWakeTold(ctx context.Context, list []superviseSignal) {
+	var merged []superviseSignal
+	var coveredParents []superviseSignal
+	for _, g := range list {
+		switch g.Kind {
+		case sigParentCloseout:
+			if len(g.MergedPRs) > 0 {
+				merged = append(merged, g)
+			}
+		case sigPRMerged:
+			merged = append(merged, g)
+			if g.ClosedChildren != nil {
+				coveredParents = append(coveredParents, superviseSignal{Todo: g.Todo, Kind: sigParentCloseout, Key: g.ClosedChildren.Key, To: g.To})
+			}
+		}
+	}
+	s.recordPRMergeWakes(ctx, merged)
+	s.recordParentCloseoutWakes(ctx, coveredParents)
 }
 
 // prunePRMergeWakes removes wake markers for closed or deleted to-dos so the stored map stays bounded by open tasks.
@@ -364,11 +336,7 @@ func (s *Service) maybeEmitUnparkedPRMerged(ctx context.Context, todoID, prURL s
 	if !ok {
 		return
 	}
-	if cur.isConcern() {
-		if s.pendingSignalKind(cur.ID, sigParentCloseout) || s.parentCloseoutWakeFor(ctx, cur) {
-			return // the children-complete path already told the same concern outcome
-		}
-	} else {
+	if !cur.isConcern() {
 		if cur.Supervision == nil || parkWaitsOnPR(cur.Supervision.parking(), prURL) || cur.Supervision.externalPRWake() != nil {
 			return
 		}
@@ -385,10 +353,18 @@ func (s *Service) maybeEmitUnparkedPRMerged(ctx context.Context, todoID, prURL s
 			return
 		}
 	}
-	if _, ready, err := s.checkUnparkedPRMerged(ctx, cur, prURL); err != nil || !ready {
+	otherMerged, ready, err := s.checkUnparkedPRMerged(ctx, cur, prURL)
+	if err != nil || !ready {
 		return
 	}
 	generation := concernGeneration(cur)
+	targetKey := normalizePRKey(prURL)
+	if cur.isConcern() && s.pendingConcernCloseout(cur.ID, func(g superviseSignal) bool {
+		return (g.Kind == sigParentCloseout || g.Kind == sigPRMerged) && g.GenerationKey == generation &&
+			slices.ContainsFunc(g.MergedPRs, func(u string) bool { return normalizePRKey(u) == targetKey })
+	}) {
+		return
+	}
 	recorded, err := s.prMergeWakeRecorded(ctx, cur.ID, prURL, generation)
 	if err != nil {
 		s.logf("pr_merged: check wake marker for %s (%s): %v", cur.ID, prURL, err)
@@ -397,20 +373,29 @@ func (s *Service) maybeEmitUnparkedPRMerged(ctx context.Context, todoID, prURL s
 	if recorded {
 		return
 	}
-	s.signal(superviseSignal{
+	g := superviseSignal{
 		Todo:          cur.ID,
 		Kind:          sigPRMerged,
 		PRURL:         prURL,
+		MergedPRs:     append([]string{}, otherMerged...),
 		Key:           prMergeSignalKeyFor(prURL, generation),
 		GenerationKey: generation,
-	})
+	}
+	if cur.isConcern() && !s.pendingConcernCloseout(cur.ID, func(g superviseSignal) bool {
+		return g.Kind == sigParentCloseout && g.GenerationKey == generation
+	}) {
+		if children, evidence, ready, err := s.checkParentCloseoutReady(ctx, cur); err == nil && ready {
+			g.ClosedChildren = &concernClosedChildren{Key: parentCloseoutKey(cur, children), Children: evidence}
+		}
+	}
+	s.signal(g)
 }
 
 // prMergedDigestEntry builds and revalidates a sigPRMerged supervision entry at delivery time, returning retry=true on
 // transient repository-store read failures.
 func (s *Service) prMergedDigestEntry(ctx context.Context, g superviseSignal, web string) (prompts.SuperviseEntry, bool, bool) {
 	t, ok := s.todoNow(g.Todo)
-	if !ok || t.DoneAt != nil || t.Supervision == nil && !t.isConcern() {
+	if !ok || t.DoneAt != nil || !t.isConcern() && (t.Supervision == nil || g.ClosedChildren != nil) {
 		return prompts.SuperviseEntry{}, false, false
 	}
 	otherMerged, ready, err := s.checkUnparkedPRMerged(ctx, t, g.PRURL)
@@ -425,17 +410,24 @@ func (s *Service) prMergedDigestEntry(ctx context.Context, g superviseSignal, we
 	if g.To == "" && t.Supervision != nil && s.isLeaderRef(t.Supervision.Supervisor) {
 		lang = "English"
 	}
+	v := t.Supervision
+	if g.MergedPRs != nil {
+		otherMerged = g.MergedPRs // legacy queued relays render as before, with receipts only for their primary PR
+	}
+	wake := prompts.PRMergedWake{Language: lang, PRURL: g.PRURL, OtherPRs: otherMerged, Parked: parkedReason(v), Concern: t.isConcern()}
+	if g.ClosedChildren != nil {
+		wake.Children = g.ClosedChildren.Children
+	}
 	e := prompts.SuperviseEntry{
 		ID:     t.ID,
 		Title:  t.Title,
 		Kind:   sigPRMerged,
-		Detail: prompts.RenderPRMergedWake(prompts.PRMergedWake{Language: lang, PRURL: g.PRURL, OtherPRs: otherMerged, Concern: t.isConcern()}),
+		Detail: prompts.RenderPRMergedWake(wake),
 		Link:   todoLink(web, t.ID),
 		Quiet:  t.Quiet,
 	}
-	if v := t.Supervision; v != nil {
+	if v != nil {
 		e.DoneWhen, e.Round = v.DoneWhen, v.Round
-		e.Detail = prompts.RenderPRMergedWake(prompts.PRMergedWake{Language: lang, PRURL: g.PRURL, OtherPRs: otherMerged, Parked: parkedReason(v)})
 		e.LastReview = s.lastReviewEntry(ctx, v)
 	}
 	s.setEntryOrigin(ctx, t, web, &e)

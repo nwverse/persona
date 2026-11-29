@@ -62,6 +62,28 @@ func TestFailureNoticesCoalesceTheSameNormalizedError(t *testing.T) {
 	}
 }
 
+// The book is saved as jsonb, which refuses \u0000 anywhere in a document (22P05): a key joined with NUL kept every
+// save failing on Postgres while an in-memory store took it (#18174).
+func TestFailureNoticeBookIsJSONBSafe(t *testing.T) {
+	s, _ := newFailureNoticeService(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	todoTask := failureNoticeTask()
+	todoTask.ID, todoTask.TodoID = "q", "todo_q"
+	setTasks(s, failureNoticeTask(), todoTask)
+	for _, task := range []Task{failureNoticeTask(), todoTask} {
+		s.settleFailureNoticeFailure(ctx, task, failureNoticeRun(now, "API Error: 503"), "API Error: 503", false)
+	}
+	sc := s.loadSchedule(ctx)
+	sc.mu.Lock()
+	raw, err := json.Marshal(sc.failureNotices)
+	keys := len(sc.failureNotices.Sequences)
+	sc.mu.Unlock()
+	if err != nil || keys != 2 || strings.Contains(string(raw), `\u0000`) {
+		t.Fatalf("the saved book must be jsonb-safe with one sequence per task (%d): %s, %v", keys, raw, err)
+	}
+}
+
 func TestFailureAndRecoveryNoticesUseTheTaskOriginSession(t *testing.T) {
 	s, _ := newQuietService(t)
 	setSettings(t, s, func(v *Settings) { v.Leaders = []string{"lead-origin"} })

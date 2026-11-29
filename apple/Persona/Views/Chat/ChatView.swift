@@ -3068,7 +3068,7 @@ struct ChatView: View {
                 if session?.isStopped != true { // a stopped Agent takes no messages: its line above says so (#4754)
                     AnyView(Composer(key: key, status: status, placeholder: style == .assistant ? String(localized: "Ask \(model.assistantShownName)…") : String(localized: "Message \(session?.agentLabel ?? "Claude") [Chat View c6f021]"),
                              covered: link != nil, assistantChrome: style == .assistant && viewing == nil,
-                             onCleared: { switchTo($0) }, onFocus: { composerTyping = $0 }, pickMode: { requestMode($0) },
+                             onCleared: { switchTo($0) }, onOpenSession: { switchTo($0) }, onFocus: { composerTyping = $0 }, pickMode: { requestMode($0) },
                              openAssistantModel: openAssistantModel)
                         // The shell's expanding field stays in the page's layout graph; so does BeautifulUI's prompt bar,
                         // whose menus hang above it: an island's hosting view takes no touches outside its bounds.
@@ -5808,6 +5808,7 @@ struct Composer: View, Equatable {
     /// conversation, and the composer (a text field, its buttons, the mode chips) used to go with it.
     nonisolated static func == (a: Self, b: Self) -> Bool {
         a.key == b.key && a.status == b.status && a.placeholder == b.placeholder && (a.onCleared == nil) == (b.onCleared == nil)
+            && (a.onOpenSession == nil) == (b.onOpenSession == nil)
             && a.covered == b.covered
             && a.assistantChrome == b.assistantChrome
             && (a.pickMode == nil) == (b.pickMode == nil)
@@ -5844,6 +5845,8 @@ struct Composer: View, Equatable {
     private var glowsWhileReplying: Bool { glowEnabled && shellChat && status == .working }
     /// After /clear the pane runs a new session: the page follows it.
     var onCleared: ((SessionKey) -> Void)? = nil
+    /// Continue in a New Chat opened another Agent (`PromptCacheNote`, #18249): the page follows it.
+    var onOpenSession: ((SessionKey) -> Void)? = nil
     /// The box got or lost the keyboard.
     var onFocus: ((Bool) -> Void)? = nil
     /// A permission mode picked in the model menu goes through the page, which asks first where it must (#3719).
@@ -6317,6 +6320,19 @@ struct Composer: View, Equatable {
             if allowAdvisory(.ultracodeLost), let s = session, showsUltracodeLost {
                 UltracodeLostNote(key: key, session: s)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+            // An idle Agent whose prompt cache has most likely expired, with a large context (#18249): what the next
+            // message costs, and the cheaper ways on. Never the assistant's conversations (their cache is kept warm).
+            if let s = session, let cache = s.promptCache, s.assistant != true, !status.isActive, s.canSend,
+               s.archived != true, s.isSubagent != true {
+                PromptCacheNote(key: key, cache: cache, modelID: s.model,
+                                compact: { model.sendNow(key, text: "/compact") },
+                                opened: { next in onOpenSession?(next) },
+                                catalog: { ids in
+                                    guard let api = model.api(key.group) else { throw CancellationError() }
+                                    return try await api.catalogPrices(ids)
+                                })
+                .transition(.move(edge: .bottom).combined(with: .opacity))
             }
             // After an upstream refusal the session runs on a fallback model (#4489): which, and the way back.
             if allowAdvisory(.modelFallback), let s = session, s.modelFallback != nil {
