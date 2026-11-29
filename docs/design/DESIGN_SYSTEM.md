@@ -1266,7 +1266,7 @@ place on the list: it is held while open only, as every opened row was before.
   (`FoldButton`'s `accessory`: a button of its own, the fold keeps the rest of the header), N the rows it lets go.
 - **When they go**: refresh, Clear Seen, choosing a quick filter again, changing the computer, hub or assistant, or
   launching again clears the held rows. Web goes back to the regular groupings when you navigate to a different page
-  (#18021). A panel or a view change within the same page keeps them, and hover still freezes activity ordering.
+  (#18021). A panel, a view change, or resolving a link to the same Agent's pane keeps the visit. Hover still freezes activity ordering.
   Going to the background keeps the visit. Mark All as Seen clears the rows it acts on, including the read rows.
   A row that resumes work, needs the user or finishes unseen goes where its state puts it.
 - **The native choice**: Settings › Appearance & Display › Agents List Layout › Seen Agents offers **Stay Until

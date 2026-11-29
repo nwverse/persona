@@ -318,12 +318,21 @@ export function withWorkView(r: Route, work: boolean): Route {
 const listeners = new Set<() => void>();
 // A replace can change a page's history state without changing its address (#12055): route readers still draw again.
 let revision = 0;
-const pagePath = () => typeof location === "undefined" ? "" : location.pathname;
-let lastVisitPage = pagePath();
+function visitPage(): string {
+  if (typeof location === "undefined") return "";
+  const path = stripBase(location.pathname);
+  if (!path.startsWith("/s/") && !path.startsWith("/t/")) return path;
+  const route = parse(path);
+  // A sidebar session opens at /s and can resolve to a pane at /t. Both show the same Agent.
+  return (route.name === "session" || route.name === "tab") && route.sid
+    ? routePath({ name: "session", mid: route.mid, sid: route.sid })
+    : path;
+}
+let lastVisitPage = visitPage();
 
 function routeChanged() {
   // Opening a panel or changing a view within a page keeps the reading order.
-  const page = pagePath();
+  const page = visitPage();
   if (page !== lastVisitPage) {
     lastVisitPage = page;
     resetSeenVisit(true);

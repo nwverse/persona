@@ -265,6 +265,26 @@ describe("Web Agents seen rows (complete list)", () => {
     expect(sectionByTitle(stateName("done"))?.textContent).not.toContain("Agent a");
   });
 
+  it("keeps a newly read row while its session link resolves to the same pane", async () => {
+    localStorage.setItem("persona.agentGrouping", "state");
+    localStorage.setItem("persona.agentFilter", "unread");
+    await mountLegacy([row("a", "unread"), row("b", "unread")]);
+    const link = agentsRoot().querySelector<HTMLAnchorElement>('a[href="/s/mac/a"]')!;
+    act(() => link.click());
+    openChat("mac", "a");
+
+    act(() => navigate({ name: "tab", mid: "mac", sid: "a", space: "workspace", slot: "tab" }, true));
+    await flush();
+    expect(sectionByTitle(stateName("done"))?.textContent).toContain("Agent a");
+    expect(clearSeenBtn()?.textContent).toBe(t("seen-rows.clear_seen", { count: 1 }));
+
+    act(() => navigate({ name: "tab", mid: "mac", sid: "b", space: "workspace", slot: "tab" }));
+    await flush();
+    expect(sectionByTitle(stateName("done"))?.textContent).not.toContain("Agent a");
+    expect(sectionByTitle(stateName("done"))?.textContent).toContain("Agent b");
+    expect(clearSeenBtn()).toBeNull();
+  });
+
   it("keeps an otherwise idle space active under By project while it holds a read row", async () => {
     localStorage.setItem("persona.agentGrouping", "space");
     await mountLegacy([
