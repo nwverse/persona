@@ -2361,10 +2361,14 @@ to the owner is recorded with its source, the kind of the six it is (0: none of 
 `push`/`pushResult`/`ask`, `deliverCard`, or `inputCardSource` for a card: an Agent's by its kind, the manager's own by
 what `ask` was told or by its tool), and its kind comes from one table, `cardCategories`, never from a model: secret and
 form cards are 6; a connector's write left to the owner (mail, a chat message, a comment) is 3; a supervisor's
-`needs_user`, its decision, an explicit `ask_escalate` and what the owner set up themself (their reminders, water
-reminders, minutes, the day recap, the briefing fallback, finished-turn pushes) are 1; everything else, an Agent's
-approvals, plans and questions, `confirmOutbound`, the main conversation's own `persona_settings` cards and an untagged
-push included, is 0, and every push of kind 0 is a bug. A test holds every source constant to having a kind. Counts are
+`needs_user`, its decision and an explicit `ask_escalate` map by `why_owner` into kinds 1–5; trusted server-produced
+owner cards (such as `persona_settings`, `ask_user`, external connector writes, cloud host actions, `extension.ui`,
+native OS elicitations and owner-only terminal dialogs) stamp `proto.DecisionClass` at their producer (stripped on
+incoming runtime and node cards so untrusted callers cannot spoof it); owner-subscribed alerts and reminders (`todo_remind`,
+`health_water`, `page_alert`, `minutes_ready`, `day_recap`, `brief_fallback`, `agent_done`) are kind 7; everything else —
+untagged pushes, untagged `persona_settings`, unclassified `ask_user`, internal Agent approvals, plans and questions, and
+`confirmOutbound` included — stays 0, and every push of kind 0 is a bug. A test holds every source constant to having a
+kind. Counts are
 kept per day of the owner's time zone in the setting `assistant.card_ledger` (eight days; in memory only without a
 database). Once a day, from the morning briefing's time (`acceptLoop`'s tick), the day before's count goes to the main
 conversation as a message kept without waking it (`keepRelayLater`, setting `assistant.card_ledger_told`): in all, each
