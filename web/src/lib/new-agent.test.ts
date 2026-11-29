@@ -440,3 +440,47 @@ describe("work-session delivery", () => {
     expect(getState().launches[id]).toMatchObject({ phase: "failed", uncertain: true, repeatOnly: true, model: work.model });
   });
 });
+
+describe("execution pool delivery", () => {
+  it("treats the default selected machine A as sticky preference and delivers to pool-routed machine B", async () => {
+    const routedSession = { machine_id: "machine-b", session_id: "sess-b-1", title: "Pool Run", cwd: "/checkout/b", status: "idle" };
+    const file = pickAttachment(new File(["report"], "report.txt", { type: "text/plain" }));
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce(response({ session: routedSession }))
+      .mockResolvedValueOnce(response({ path: "/uploads/report.txt" }))
+      .mockResolvedValueOnce(response({}));
+    vi.stubGlobal("fetch", fetcher);
+
+    const id = launchAgent({
+      machineId: "machine-a",
+      cwd: "/checkout/a",
+      launcher: "",
+      pool: "coding-pool",
+      stickyMachine: "machine-a",
+      text: "run tests",
+      attachments: [file],
+    });
+    vi.stubGlobal("location", { pathname: `/s/machine-a/${id}` });
+
+    await advanceDelivery(0);
+    await vi.waitFor(() => expect(getState().launches[id].phase).toBe("ready"));
+
+    const startBody = JSON.parse(fetcher.mock.calls[0][1].body);
+    expect(startBody).toMatchObject({
+      pool: "coding-pool",
+      sticky_machine: "machine-a",
+      machine_dirs: { "machine-a": "/checkout/a" },
+      async: true,
+      name_hint: "run tests",
+    });
+    expect(startBody.machine_id).toBeUndefined();
+    expect(startBody.cwd).toBeUndefined();
+
+    expect(fetcher.mock.calls[1][0]).toBe("/api/v1/machines/machine-b/files?name=report.txt");
+    expect(fetcher.mock.calls[2][0]).toBe("/api/v1/sessions/machine-b/sess-b-1/messages");
+    expect(navigate).toHaveBeenLastCalledWith({ name: "session", mid: "machine-b", sid: "sess-b-1" }, true);
+
+    acknowledgeLaunch("machine-b", "sess-b-1", { id: "u1", client_msg_id: getState().launches[id].messageId, text: "run tests", images: [] });
+    expect(getState().launches[id].outgoing).toBeUndefined();
+  });
+});

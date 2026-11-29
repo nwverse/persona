@@ -147,3 +147,204 @@ func TestStartSessionWithPoolParentAndLinks(t *testing.T) {
 		t.Fatalf("expected parent link first, got %+v", gotLinks.Links[0])
 	}
 }
+
+func TestStartSessionWithPoolDualMachineRoutingAndConflict(t *testing.T) {
+	h := newTestHub(t)
+	h.store = newMemStore()
+
+	machineA := newMachine(h, MachineConfig{
+		ID:        "machine-a",
+		Name:      "Machine A",
+		Launchers: []assistantwire.ConfiguredLauncher{{Name: "launcher-a", AgentType: "claude"}},
+	})
+	machineA.managed = true
+	machineA.connected = true
+	machineA.peer = &busNode{h: h, id: "machine-a", done: make(chan struct{})}
+	registerMachine(h, machineA)
+
+	machineB := newMachine(h, MachineConfig{
+		ID:        "machine-b",
+		Name:      "Machine B",
+		Launchers: []assistantwire.ConfiguredLauncher{{Name: "launcher-b", AgentType: "claude"}},
+	})
+	machineB.managed = true
+	machineB.connected = true
+	machineB.peer = &busNode{h: h, id: "machine-b", done: make(chan struct{})}
+	registerMachine(h, machineB)
+
+	h.bus.idents = &memIdents{}
+	mux := http.NewServeMux()
+	h.busRoutes(mux)
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	token, err := h.createBusToken(context.Background(), assistantwire.AssistantID, "Test manager")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var resolveCalls []assistantwire.ExecutionPoolResolveParams
+	var startedMachine string
+	var startedParams map[string]any
+
+	connectGuardManagerWith(t, srv.URL, assistantwire.AssistantID, token, func(method string, raw json.RawMessage) (any, error) {
+		switch method {
+		case assistantwire.MethodExecutionPoolResolve:
+			var p assistantwire.ExecutionPoolResolveParams
+			if err := json.Unmarshal(raw, &p); err != nil {
+				return nil, err
+			}
+			mu.Lock()
+			resolveCalls = append(resolveCalls, p)
+			mu.Unlock()
+			// Simulate a pool where only machine-b is runnable.
+			return proto.ExecutionPoolResolveResult{
+				PoolID:      "coding-pool",
+				Kind:        proto.ExecutionPoolNode,
+				Machine:     "machine-b",
+				ResolvedCwd: p.Request.MachineDirs["machine-b"],
+				Launcher:    "launcher-b",
+				Spec: proto.ExecutionSpec{
+					Runtime: "claude",
+					Channel: "gw",
+					Model:   "claude-sonnet-4-6",
+				},
+				Verdict: proto.CombinationVerdict{Level: proto.CombinationAllowed, Recommended: true},
+			}, nil
+		case assistantwire.MethodAgentStartParams:
+			var p assistantwire.AgentStartParams
+			_ = json.Unmarshal(raw, &p)
+			return map[string]any{"params": p.Params}, nil
+		case devicewire.MethodCall:
+			var call devicewire.NodeCall
+			if err := json.Unmarshal(raw, &call); err != nil {
+				return nil, err
+			}
+			if call.Method == "session.start" {
+				var params map[string]any
+				_ = json.Unmarshal(call.Params, &params)
+				mu.Lock()
+				startedMachine = call.MachineID
+				startedParams = params
+				mu.Unlock()
+				return map[string]any{
+					"session": proto.Session{
+						SessionID: "sess-b-1",
+						MachineID: call.MachineID,
+						Cwd:       params["cwd"].(string),
+						Agent:     "claude",
+						Launcher:  params["launcher"].(string),
+						Model:     "claude-sonnet-4-6",
+						State:     proto.StateWorking,
+					},
+				}, nil
+			}
+			return map[string]any{}, nil
+		default:
+			return map[string]any{}, nil
+		}
+	})
+	h.devices.mu.Lock()
+	h.devices.upOpen = map[string]bool{devicesOwner: true}
+	h.devices.mu.Unlock()
+
+	t.Run("sticky preference A routes cleanly to ready machine B with B checkout and launcher", func(t *testing.T) {
+		mu.Lock()
+		resolveCalls = nil
+		startedMachine = ""
+		startedParams = nil
+		mu.Unlock()
+
+		body := `{
+			"pool": "coding-pool",
+			"sticky_machine": "machine-a",
+			"machine_dirs": {"machine-a": "/checkout/a", "machine-b": "/checkout/b"},
+			"prompt": "run tests"
+		}`
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/sessions", strings.NewReader(body))
+		req = req.WithContext(context.WithValue(req.Context(), principalKey{}, principal{Role: roleFull}))
+		w := httptest.NewRecorder()
+		h.startSession(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d %s", w.Code, w.Body.String())
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(resolveCalls) != 1 {
+			t.Fatalf("expected 1 resolve call, got %d", len(resolveCalls))
+		}
+		if resolveCalls[0].Request.StickyMachine != "machine-a" || len(resolveCalls[0].Request.AllowedMachines) != 0 {
+			t.Fatalf("expected sticky preference machine-a without locking allowed_machines, got %+v", resolveCalls[0].Request)
+		}
+		if startedMachine != "machine-b" {
+			t.Fatalf("expected session.start on machine-b, got %q", startedMachine)
+		}
+		if startedParams["cwd"] != "/checkout/b" || startedParams["launcher"] != "launcher-b" {
+			t.Fatalf("expected machine-b checkout and launcher, got %+v", startedParams)
+		}
+	})
+
+	t.Run("explicit machine_id A conflicts with allowed_machines B before start", func(t *testing.T) {
+		mu.Lock()
+		resolveCalls = nil
+		startedMachine = ""
+		startedParams = nil
+		mu.Unlock()
+
+		body := `{
+			"pool": "coding-pool",
+			"machine_id": "machine-a",
+			"allowed_machines": ["machine-b"],
+			"machine_dirs": {"machine-a": "/checkout/a", "machine-b": "/checkout/b"},
+			"prompt": "run tests"
+		}`
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/sessions", strings.NewReader(body))
+		req = req.WithContext(context.WithValue(req.Context(), principalKey{}, principal{Role: roleFull}))
+		w := httptest.NewRecorder()
+		h.startSession(w, req)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 conflict, got %d %s", w.Code, w.Body.String())
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(resolveCalls) != 0 {
+			t.Fatalf("expected no resolve call on conflicting machine_id/allowed_machines, got %+v", resolveCalls)
+		}
+		if startedMachine != "" {
+			t.Fatalf("expected no session.start on conflict, got %q (%+v)", startedMachine, startedParams)
+		}
+	})
+
+	t.Run("explicit machine_id A rejects mismatched resolved machine B before start", func(t *testing.T) {
+		mu.Lock()
+		resolveCalls = nil
+		startedMachine = ""
+		startedParams = nil
+		mu.Unlock()
+
+		body := `{
+			"pool": "coding-pool",
+			"machine_id": "machine-a",
+			"machine_dirs": {"machine-a": "/checkout/a", "machine-b": "/checkout/b"},
+			"prompt": "run tests"
+		}`
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/sessions", strings.NewReader(body))
+		req = req.WithContext(context.WithValue(req.Context(), principalKey{}, principal{Role: roleFull}))
+		w := httptest.NewRecorder()
+		h.startSession(w, req)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 mismatch, got %d %s", w.Code, w.Body.String())
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(resolveCalls) != 1 || len(resolveCalls[0].Request.AllowedMachines) != 1 || resolveCalls[0].Request.AllowedMachines[0] != "machine-a" {
+			t.Fatalf("expected allowed_machines locked to [machine-a], got %+v", resolveCalls)
+		}
+		if startedMachine != "" {
+			t.Fatalf("expected no session.start when resolved machine mismatches machine_id, got %q", startedMachine)
+		}
+	})
+}

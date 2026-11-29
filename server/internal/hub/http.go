@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -1070,13 +1071,23 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 	}
 	// Resolve an optional Execution Pool before machine lookup so callers can omit machine_id and let Core route.
 	if poolName := strings.TrimSpace(p.Pool); poolName != "" && p.ResumeSessionID == "" {
-		allowed := p.AllowedMachines
-		if mid := strings.TrimSpace(p.MachineID); mid != "" && len(allowed) == 0 {
-			allowed = []string{mid}
+		explicitMachine := strings.TrimSpace(p.MachineID)
+		var allowed []string
+		for _, m := range p.AllowedMachines {
+			if m = strings.TrimSpace(m); m != "" {
+				allowed = append(allowed, m)
+			}
+		}
+		if explicitMachine != "" {
+			if len(allowed) > 0 && !slices.Contains(allowed, explicitMachine) {
+				writeErr(w, http.StatusBadRequest, fmt.Errorf("machine_id %q is not in allowed_machines", explicitMachine))
+				return
+			}
+			allowed = []string{explicitMachine}
 		}
 		resolved, rerr := h.resolveExecutionPool(r.Context(), h.defaultOwner(r.Context()), proto.ExecutionPoolResolveRequest{
 			Pool:            poolName,
-			StickyMachine:   cmp.Or(strings.TrimSpace(p.StickyMachine), strings.TrimSpace(p.MachineID)),
+			StickyMachine:   cmp.Or(strings.TrimSpace(p.StickyMachine), explicitMachine),
 			AllowedMachines: allowed,
 			MachineDirs:     p.MachineDirs,
 			SpecOverride: proto.ExecutionSpec{
@@ -1105,7 +1116,11 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 			writeErr(w, http.StatusBadRequest, errors.New(msg))
 			return
 		}
-		p.MachineID = cmp.Or(strings.TrimSpace(p.MachineID), resolved.Machine)
+		if explicitMachine != "" && resolved.Machine != explicitMachine {
+			writeErr(w, http.StatusBadRequest, fmt.Errorf("execution pool resolved to %q, which conflicts with machine_id %q", resolved.Machine, explicitMachine))
+			return
+		}
+		p.MachineID = resolved.Machine
 		p.Cwd = cmp.Or(strings.TrimSpace(p.Cwd), resolved.ResolvedCwd)
 		p.Launcher = cmp.Or(strings.TrimSpace(p.Launcher), resolved.Launcher)
 		p.Model = cmp.Or(strings.TrimSpace(p.Model), resolved.Spec.Model)
