@@ -2000,6 +2000,12 @@ Windows an interrupted in-flight command remains `operation_unknown` because the
 implementation cannot prove its child stopped; normal completed-command restart recovery is supported.
 No native Windows execution is claimed by a cross-build.
 
+Failed fetches reclaim temporary pack and index files and abandoned receive directories in the
+workspace's owned private bare repository. Preparation retries repeat the sweep under the same locks
+to recover after a crash. The sweep is best effort and defers while a command or tracked worktree
+user is active. It checks the directory identity and confines deletion to temporary receive paths
+without following symlinks.
+
 Cleanup uses the existing worktree rules. Running Agents and use claims prevent removal, uncommitted
 changes require force, and deleting an unmerged task branch requires force. Default cleanup retains
 the branch and its Git objects. A branch that already existed when a local worktree was prepared is

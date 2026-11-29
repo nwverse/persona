@@ -684,8 +684,8 @@ export function NavGrid({ showHubNotice, pages, more = [], activeKey, go, onNavi
             aria-current={active ? "page" : undefined}
             className={cx("relative z-10 flex min-h-12 min-w-0 flex-col items-center justify-center gap-1 rounded-[9px] py-1.5 transition-[background-color,transform] duration-150 active:scale-[0.96]", p.k !== "settings" && "px-0.5", active ? "bg-hover" : "hover:bg-hover")}
           >
-            <span className={cx("relative", active ? "text-ink" : "text-ink-3")} style={p.iconUrl ? undefined : pageIconStyle(p.color, active)}>
-              <NavPageIcon icon={p.icon} iconUrl={p.iconUrl} size={17} stroke={1.8} logoClassName="size-[18px] rounded-[4px]" fallbackStyle={p.iconUrl ? pageIconStyle(p.color, active) : undefined} />
+            <span className={cx("relative", active ? "text-ink" : "text-ink-3")} style={pageIconStyle(p.color, active)}>
+              <NavPageIcon icon={p.icon} navIconUrl={p.navIconUrl} size={17} templateSize={17} stroke={1.8} />
               {p.badge !== undefined && (
                 <span className={cx("absolute -top-1.5 left-2.5 flex h-4 min-w-4 items-center justify-center whitespace-nowrap rounded-full px-1 text-[10px] font-semibold tabular-nums", BADGE_CLASS[p.badgeTone ?? "accent"])}>{p.badge}</span>
               )}
