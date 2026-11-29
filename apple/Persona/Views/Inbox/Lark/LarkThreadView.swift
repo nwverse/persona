@@ -196,7 +196,7 @@ struct LarkThreadView: View {
             // A reply is a change in its chat: follow only in front, and catch up once after the first start (#10337).
             .tabActiveTask(id: feedID) {
                 guard let feedID else { return }
-                let changes = LarkSync.shared.changes(of: LarkConversation.key(feedID, account: account))
+                let changes = LarkSync.shared.changes(of: LarkConversation.key(feedID, account: account, sourceID: messagingSource))
                 if followed {
                     await refreshLatest()
                     guard !Task.isCancelled else { return }

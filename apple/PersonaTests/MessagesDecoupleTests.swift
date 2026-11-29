@@ -438,4 +438,56 @@ struct MessagesDecoupleTests {
         #expect(model.conversations.map(\.id) == ["c1"])
         #expect(!model.failed)
     }
+
+    @Test("LarkSync.received routes source-scoped pushes to matching open chats while isolating sources and keeping legacy compatibility")
+    @MainActor func larkSyncRoutesSourceScopedRealtimePushes() async {
+        let sync = LarkSync(persisted: false)
+        let workConv = LarkConversation(id: "conv-1", name: "Work", isGroup: false, sourceID: "work_chat", sourceName: "Work Chat")
+        let dmConv = LarkConversation(id: "conv-1", name: "DM", isGroup: false, sourceID: "community_dm", sourceName: "Community DM")
+        let legacyConv = LarkConversation(id: "conv-1", name: "Legacy", isGroup: false)
+
+        let workStream = sync.changes(of: workConv.key)
+        let dmStream = sync.changes(of: dmConv.key)
+        let legacyStream = sync.changes(of: legacyConv.key)
+        let listStream = sync.listChanges()
+
+        let dmCount = LockedValue(0)
+        let dmWatcher = Task { @MainActor in
+            for await _ in dmStream {
+                dmCount.value += 1
+            }
+        }
+        defer { dmWatcher.cancel() }
+        await Task.yield()
+
+        // Source-scoped push wakes the matching work_chat listener and preserves source in list change without waking community_dm.
+        sync.received(["conv-1"], source: "work_chat")
+        var workIter = workStream.makeAsyncIterator()
+        #expect(await workIter.next() != nil)
+        var listIter = listStream.makeAsyncIterator()
+        #expect(await listIter.next() == LarkListChange(feeds: [.init(id: "conv-1", account: nil, source: "work_chat")]))
+        await Task.yield()
+        #expect(dmCount.value == 0)
+
+        // Push for community_dm wakes community_dm's listener cleanly.
+        let dmDirectStream = sync.changes(of: dmConv.key)
+        sync.received(["conv-1"], source: "community_dm")
+        var dmIter = dmDirectStream.makeAsyncIterator()
+        #expect(await dmIter.next() != nil)
+        #expect(await listIter.next() == LarkListChange(feeds: [.init(id: "conv-1", account: nil, source: "community_dm")]))
+
+        // Primary messaging source with includeUnscoped wakes both source-scoped and unscoped listeners for the same account.
+        let scopedPrimary = sync.changes(of: LarkConversation.key("conv-2", account: 2, sourceID: "lark"))
+        let unscopedPrimary = sync.changes(of: LarkConversation.key("conv-2", account: 2))
+        sync.received(["conv-2"], account: 2, source: "lark", includeUnscoped: true)
+        var scopedIter = scopedPrimary.makeAsyncIterator()
+        var unscopedIter = unscopedPrimary.makeAsyncIterator()
+        #expect(await scopedIter.next() != nil)
+        #expect(await unscopedIter.next() != nil)
+
+        // Legacy `/api/v1/lark` push without source still wakes unscoped legacy listeners.
+        sync.received(["conv-1"])
+        var legacyIter = legacyStream.makeAsyncIterator()
+        #expect(await legacyIter.next() != nil)
+    }
 }
