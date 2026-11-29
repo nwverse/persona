@@ -3365,3 +3365,8 @@ round them to database precision so a reload still recognizes the same receipt o
 Persist an execution guard with work that can be applied after a restart, including saved judgments and a direct
 launch's creation receipt. A task may enter another run under the same ID. Reading its current epoch at replay
 time gives the old result the new run's identity.
+
+An observation can wait behind a topology transaction and arrive after an upstream reopen. Bind blocker writes
+to the edge epoch and the observed completion under ordered to-do row locks. Lock ordering prevents deadlocks
+among overlapping edits. A dependency cycle can also arise from disjoint concurrent edits, so graph changes
+serialize before checking reachability. The wake receipt and its settlement commit together.

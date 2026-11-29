@@ -1536,18 +1536,27 @@ An owner can set `{"require_accepted_after":true}` on the root to-do with `POST 
 
 An approved start is remembered across manager restarts and rechecked by the task queue (normally within a minute). After it clears prerequisites, normal capacity checks still apply. A waiting start checks the prerequisites it was approved with as well as any new links; removing a link or turning enforcement off does not waive that approval's prerequisites. To release work with revised prerequisites, cancel the old start and approve a new plan. If the manager loses confirmation of a launch, it does not send it a second time automatically: check the computer. This version does not support direct Retry or a `continues` handoff for gated starts; after a definitive failure, make a new plan on the same to-do and approve it.
 
-The manager uses the same prerequisite verdict for the to-do view, dependency wakes, the task queues, and the final
-launch check. A stored `after` mirror follows the live dependency, including reopening. Notes and the brief goal are
-display text. Early stage unlocks come from the saved plan or blocker condition. Saved contract names wait for actual
-prerequisite completion, when the supervisor has judged the contract. Plain legacy `after` links still notify the
-supervisor and gate existing workspace queues. If a blocker read fails, the task stays queued for another check.
-Turning off To-dos v2 restores the legacy view and keeps approved explicit PR and prerequisite waits in force.
+The manager uses the saved prerequisite graph for to-do views, wake delivery, queues and launch checks.
+A legacy `after` write creates or replaces `todo_done` bindings in the same transaction. The `after_ids` column
+remains the v1 read projection. Approved `blocked_by_pr` input creates `pr_merged` bindings. An upgrade imports
+existing bindings and legacy inputs once. Saved stage and contract names remain context. Plain legacy `after`
+edges stay advisory for ordinary v1 starts and remain enforced for existing workspace and request queues.
+Turning off To-dos v2 keeps approved prerequisite and PR waits in force.
 
-A new to-do and its declared PR blockers and prerequisite mirrors commit together. A repeat that matches an
-existing to-do reports a conflict when that to-do lacks a requested binding. Blocker reconciliation and dismissal
-record a wake receipt with the terminal row. The manager rechecks it after restart and hands it to the supervision
-outbox. When the same release also makes an unstarted dependent ready, the supervisor gets one ready notification
-with the upstream links. Reopening and satisfying an upstream prerequisite starts another readiness round (#18342).
+A repeat that matches an existing to-do reports a conflict when that to-do lacks a requested binding. An active
+edge is satisfied by a current fact observed at or after the edge's creation. A PR wait requires an observed merge.
+A manual wait can be confirmed with `POST /api/v1/todos/{id}/blockers/{blockerId}/satisfy`. The v1 API still accepts
+and emits `external_pr` for PR bindings and `resolved` for the satisfied state. An explicit removal cancels an active edge. When a closed upstream to-do
+reopens, a satisfied edge for a downstream to-do that has yet to start returns to active with a new epoch.
+Satisfaction commits its wake receipt with the edge. After commit or after restart, the manager rechecks the
+receipt and hands it to the supervision outbox. A stale observation or an old receipt cannot settle the new epoch.
+
+Split, merge and reorganize use the same relation command. The operation keeps unrelated bindings in place and
+specifies which edges to retarget or cancel. Split children store `split_from`. A merged source stores
+`merged_into` and closes with the same reason through the lifecycle state machine. Its original notes and review
+history remain available. To-do creation and reassignment store direction ownership in `direction_id`. Older
+rows with unset ownership retain their previous attribution. Moving a to-do in the hierarchy leaves its saved
+direction and execution dependencies in place. Critical-path ranking follows active to-do prerequisite edges.
 
 Supervisors judge the meaning of review notes and Agent closeouts. The manager checks explicit criteria, owner decisions, required delivery proof and linked deferred work using their saved records.
 
@@ -1556,8 +1565,7 @@ Under To-dos v2, a bound target with no active or merged delivery PR contributes
 An internal prerequisite in `active_blockers` carries its current `target_title` and optional `target_status` (`open`, `done` or `cancelled`). The original `target_ref` remains the edge reference. Two or more open to-dos waiting on the same prerequisite share a `shared_blockers` entry of kind `todo` with its title as `label` and its `target_todo_id` and `target_status` when available. A missing or inaccessible target has a localized label and no status or navigation link. A prerequisite-driven `wait` uses the linked to-do kind `todo_handoff` with the target title in `waiting_on`. Multiple blocker edges to the same prerequisite count as one wait (#17937).
 
 External PR observations run separately from the supervision tick and reuse recent results. Source observation time
-orders the facts. A merge is final. A closed observation can release a wait only if it covers the current wait's
-creation or reopening. A failed lookup backs off and leaves the blocker in place. The merge queue rebuilds its order
+orders the facts. The manager refreshes a merge observation that predates a new wait. A failed lookup backs off and leaves the blocker in place. The merge queue rebuilds its order
 from saved PR observations and conflict blockers. When the head merges, closes or is dismissed, the next queued task
 receives a supervision wake. The PR sweep can recover that wake after a restart. Agents decide how to resolve
 conflicts. Write-scope advisories use the current saved plan bindings for open tasks.
