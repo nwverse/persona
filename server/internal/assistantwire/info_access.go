@@ -12,6 +12,7 @@ import (
 var infoAccessRoutes = []string{
 	"GET /api/v1/assistant/extension-trust",
 	"PUT /api/v1/assistant/extension-trust/{id}",
+	"PATCH /api/v1/assistant/extension-trust/{id}",
 	"GET /api/v1/assistant/conversations/{id}/categories",
 	"PUT /api/v1/assistant/conversations/{id}/categories",
 }
@@ -61,11 +62,18 @@ type ExtensionTrust struct {
 	Revision   string   `json:"revision,omitempty"`
 }
 
-// ExtensionTrustChange replaces the saved trust and grants, optionally conditioned on the client's revision.
+// ExtensionTrustChange replaces the saved trust and grants at the client's revision. For legacy clients, a request
+// without a revision may only narrow the current permissions.
 type ExtensionTrustChange struct {
 	Trust            string   `json:"trust"`
 	Categories       []string `json:"categories"`
 	ExpectedRevision *string  `json:"expected_revision,omitempty"`
+}
+
+// ExtensionGrantChange sets one grant, with an explicit true or false, against the current saved grants.
+type ExtensionGrantChange struct {
+	Category string `json:"category"`
+	Granted  *bool  `json:"granted"`
 }
 
 // ConversationCategories is GET …/conversations/{id}/categories' answer: the categories the conversation carries,
