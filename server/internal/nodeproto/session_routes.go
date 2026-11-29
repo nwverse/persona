@@ -11,4 +11,14 @@ const SessionRoutes = "session_routes_v1"
 // multi-instance sessions view-only. Without this capability on either side, local routing rules stay unchanged.
 const SessionRouteLeases = "session_route_leases_v1"
 
-func init() { Announced = append(Announced, SessionRoutes, SessionRouteLeases) }
+// SessionRouteFencing: both the node (Announced) and the devices manager (ManagerFeatures) support process-scoped
+// route lease epoch fencing (#12604). The manager announces its process-start prefix on node.info (`route_epoch_prefix`),
+// attaches `route_epoch` to leased session writes, pushes `session.route_fence` when a lease epoch advances or ends,
+// and re-routes at most once when the node refuses a stale epoch with `stale_route` and `delivered: "none"`.
+const SessionRouteFencing = "session_route_fencing_v1"
+
+// EventRouteFence is the one-way manager-to-node notification sent when a leased session's fence epoch advances or
+// closes on a node announcing SessionRouteFencing (#12604).
+const EventRouteFence = "session.route_fence"
+
+func init() { Announced = append(Announced, SessionRoutes, SessionRouteLeases, SessionRouteFencing) }

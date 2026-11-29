@@ -20,9 +20,12 @@ type routeLeaseTestNode struct {
 	mu           sync.Mutex
 	capabilities []string
 	managerFeats []string
+	epochPrefix  string
 	sends        []map[string]any
+	events       []nodeNote
 	doctorResp   map[string]any
 	sendErr      error
+	sendHook     func(attempt int, params map[string]any) error
 }
 
 func startRouteLeaseFixture(t *testing.T, caps []string) (*Devices, *Machine, *fakeHost, *routeLeaseTestNode, *rpc.Peer, *time.Time) {
@@ -46,6 +49,7 @@ func startRouteLeaseFixture(t *testing.T, caps []string) (*Devices, *Machine, *f
 			_ = json.Unmarshal(params, &q)
 			tn.mu.Lock()
 			tn.managerFeats = slices.Clone(q.ManagerFeatures)
+			tn.epochPrefix = q.RouteEpochPrefix
 			c := slices.Clone(tn.capabilities)
 			tn.mu.Unlock()
 			return proto.NodeInfo{Hostname: "box", Version: "dev", Protocol: nodeproto.Version, Capabilities: c}, nil
@@ -54,8 +58,16 @@ func startRouteLeaseFixture(t *testing.T, caps []string) (*Devices, *Machine, *f
 			_ = json.Unmarshal(params, &p)
 			tn.mu.Lock()
 			tn.sends = append(tn.sends, p)
+			attempt := len(tn.sends)
+			hook := tn.sendHook
 			err := tn.sendErr
 			tn.mu.Unlock()
+			if hook != nil {
+				if herr := hook(attempt, p); herr != nil {
+					return nil, herr
+				}
+				return map[string]any{"ok": true}, nil
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -82,6 +94,11 @@ func startRouteLeaseFixture(t *testing.T, caps []string) (*Devices, *Machine, *f
 	m.info = proto.NodeInfo{Hostname: "box", Version: "dev", Protocol: nodeproto.Version, Capabilities: slices.Clone(fullCaps)}
 	m.mu.Unlock()
 	mgrPeer.OnEvent = m.onEvent
+	nodePeer.OnEvent = func(event string, params json.RawMessage) {
+		tn.mu.Lock()
+		tn.events = append(tn.events, nodeNote{event: event, params: slices.Clone(params)})
+		tn.mu.Unlock()
+	}
 
 	d.mu.Lock()
 	d.byID["box"] = m
@@ -457,4 +474,251 @@ func TestRouteLeaseClearedOnDisconnectNotPlannedSwitch(t *testing.T) {
 	if !ok || l3.Holder != pin || l3.Epoch == l1.Epoch {
 		t.Fatalf("after reconnect with stored pin: got=%+v want holder=%+v fresh epoch", l3, pin)
 	}
+}
+
+func TestRouteEpochFencingAndSingleReroute(t *testing.T) {
+	caps := []string{nodeproto.SessionRoutes, nodeproto.SessionRouteLeases, nodeproto.SessionRouteFencing}
+	r1 := proto.SessionRoute{Kind: proto.SessionRouteAppServer, ID: "as-1", Live: true, Loaded: true}
+	r2 := proto.SessionRoute{Kind: proto.SessionRouteAppServer, ID: "as-2", Live: true, Loaded: true}
+	staleNone := &rpc.Error{Code: proto.CodeStaleRoute, Message: "stale", Data: json.RawMessage(`{"delivered":"none"}`)}
+
+	t.Run("process-scoped epoch prefix is stable and monotonic", func(t *testing.T) {
+		var gen routeEpochGen
+		p1 := gen.prefixID()
+		p2 := gen.prefixID()
+		if p1 == "" || p1 != p2 {
+			t.Fatalf("prefixID unstable: %q vs %q", p1, p2)
+		}
+		e1 := gen.next()
+		e2 := gen.next()
+		if string(e1) != p1+":1" || string(e2) != p1+":2" {
+			t.Fatalf("epochs = (%q, %q), want (%q, %q)", e1, e2, p1+":1", p1+":2")
+		}
+	})
+
+	t.Run("Call reroutes once on stale_route with delivered none", func(t *testing.T) {
+		d, m, _, tn, _, _ := startRouteLeaseFixture(t, caps)
+		pushSessions(t, m, makeMultiAppServerRow("c0de-f1", r1, r2))
+		l1, ok := d.SessionRouteLease("box", "c0de-f1")
+		if !ok || l1.Holder != r1.Ref() {
+			t.Fatalf("initial lease = %+v, want as-1", l1)
+		}
+
+		// Simulate race: attempt 1 arrives with epoch 1 after holder switched to as-2 (epoch 2).
+		tn.mu.Lock()
+		tn.sendHook = func(attempt int, _ map[string]any) error {
+			if attempt == 1 {
+				// While write 1 was in flight, as-1 went offline so the manager moved the lease to as-2.
+				r1Dead := proto.SessionRoute{Kind: proto.SessionRouteAppServer, ID: "as-1", Live: false, Loaded: false}
+				pushSessions(t, m, makeMultiAppServerRow("c0de-f1", r1Dead, r2))
+				return staleNone
+			}
+			return nil
+		}
+		tn.mu.Unlock()
+
+		_, err := d.Call(context.Background(), devicewire.NodeCall{
+			MachineID: "box",
+			Method:    "session.send",
+			Params:    json.RawMessage(`{"session_id":"c0de-f1","text":"hi"}`),
+		})
+		if err != nil {
+			t.Fatalf("Call should succeed after single reroute, got err: %v", err)
+		}
+		l2, ok := d.SessionRouteLease("box", "c0de-f1")
+		if !ok || l2.Holder != r2.Ref() || l2.Epoch == l1.Epoch {
+			t.Fatalf("new lease = %+v, want as-2 with fresh epoch", l2)
+		}
+		tn.mu.Lock()
+		defer tn.mu.Unlock()
+		if len(tn.sends) != 2 {
+			t.Fatalf("node send attempts = %d, want 2", len(tn.sends))
+		}
+		if tn.sends[0]["route_epoch"] != string(l1.Epoch) {
+			t.Fatalf("attempt 1 route_epoch = %v, want %s", tn.sends[0]["route_epoch"], l1.Epoch)
+		}
+		if tn.sends[1]["route_epoch"] != string(l2.Epoch) {
+			t.Fatalf("attempt 2 route_epoch = %v, want %s", tn.sends[1]["route_epoch"], l2.Epoch)
+		}
+		route2, _ := tn.sends[1]["route"].(map[string]any)
+		if route2["kind"] != "app_server" || route2["id"] != "as-2" {
+			t.Fatalf("attempt 2 route = %+v, want app_server:as-2", route2)
+		}
+	})
+
+	t.Run("CallNode reroutes once and drops route when session becomes single-route", func(t *testing.T) {
+		d, m, _, tn, _, _ := startRouteLeaseFixture(t, caps)
+		pushSessions(t, m, makeMultiAppServerRow("c0de-f2", r1, r2))
+
+		tn.mu.Lock()
+		tn.sendHook = func(attempt int, _ map[string]any) error {
+			if attempt == 1 {
+				// Session collapsed to single route while write 1 was in flight.
+				pushSessions(t, m, proto.Session{SessionID: "c0de-f2", Agent: "codex", Status: proto.StatusIdle})
+				return staleNone
+			}
+			return nil
+		}
+		tn.mu.Unlock()
+
+		if _, err := d.CallNode(context.Background(), "box", "session.send", json.RawMessage(`{"session_id":"c0de-f2","text":"hi"}`)); err != nil {
+			t.Fatalf("CallNode should succeed on single reroute: %v", err)
+		}
+		tn.mu.Lock()
+		defer tn.mu.Unlock()
+		if len(tn.sends) != 2 {
+			t.Fatalf("CallNode attempts = %d, want 2", len(tn.sends))
+		}
+		if _, hasRoute := tn.sends[1]["route"]; hasRoute {
+			t.Fatalf("single-route retry must omit route: %+v", tn.sends[1])
+		}
+		if _, hasEpoch := tn.sends[1]["route_epoch"]; hasEpoch {
+			t.Fatalf("single-route retry must omit route_epoch: %+v", tn.sends[1])
+		}
+	})
+
+	t.Run("reroutes at most once even if retry is also stale", func(t *testing.T) {
+		d, m, _, tn, _, _ := startRouteLeaseFixture(t, caps)
+		pushSessions(t, m, makeMultiAppServerRow("c0de-f3", r1, r2))
+		r1Dead := proto.SessionRoute{Kind: proto.SessionRouteAppServer, ID: "as-1", Live: false, Loaded: false}
+
+		tn.mu.Lock()
+		tn.sendHook = func(attempt int, _ map[string]any) error {
+			if attempt == 1 {
+				pushSessions(t, m, makeMultiAppServerRow("c0de-f3", r1Dead, r2))
+			} else if attempt == 2 {
+				pushSessions(t, m, proto.Session{SessionID: "c0de-f3", Agent: "codex", Status: proto.StatusIdle})
+			}
+			return staleNone
+		}
+		tn.mu.Unlock()
+
+		_, err := d.Call(context.Background(), devicewire.NodeCall{
+			MachineID: "box",
+			Method:    "session.send",
+			Params:    json.RawMessage(`{"session_id":"c0de-f3","text":"hi"}`),
+		})
+		if !isStaleRouteNotDelivered(err) {
+			t.Fatalf("expected stale_route error after single reroute, got %v", err)
+		}
+		tn.mu.Lock()
+		got := len(tn.sends)
+		tn.mu.Unlock()
+		if got != 2 {
+			t.Fatalf("attempts = %d, want at most 2 (1 initial + 1 reroute)", got)
+		}
+	})
+
+	t.Run("unclear outcomes are never retried", func(t *testing.T) {
+		cases := []struct {
+			name string
+			err  error
+		}{
+			{"stale_route delivered unknown", &rpc.Error{Code: proto.CodeStaleRoute, Message: "unclear", Data: json.RawMessage(`{"delivered":"unknown"}`)}},
+			{"stale_route missing delivered", &rpc.Error{Code: proto.CodeStaleRoute, Message: "no data"}},
+			{"other rpc refusal", &rpc.Error{Code: "codex_writer_busy", Message: "busy", Data: json.RawMessage(`{"delivered":"none"}`)}},
+			{"context deadline exceeded", context.DeadlineExceeded},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				d, m, _, tn, _, _ := startRouteLeaseFixture(t, caps)
+				pushSessions(t, m, makeMultiAppServerRow("c0de-unclear", r1, r2))
+				r1Dead := proto.SessionRoute{Kind: proto.SessionRouteAppServer, ID: "as-1", Live: false, Loaded: false}
+
+				tn.mu.Lock()
+				tn.sendHook = func(_ int, _ map[string]any) error {
+					pushSessions(t, m, makeMultiAppServerRow("c0de-unclear", r1Dead, r2))
+					return tc.err
+				}
+				tn.mu.Unlock()
+
+				_, err := d.Call(context.Background(), devicewire.NodeCall{
+					MachineID: "box",
+					Method:    "session.send",
+					Params:    json.RawMessage(`{"session_id":"c0de-unclear","text":"hi"}`),
+				})
+				if err == nil {
+					t.Fatal("expected error")
+				}
+				tn.mu.Lock()
+				got := len(tn.sends)
+				tn.mu.Unlock()
+				if got != 1 {
+					t.Fatalf("%s retried %d times, want 1 (never retry unclear outcome)", tc.name, got)
+				}
+			})
+		}
+	})
+
+	t.Run("older node without session_route_fencing_v1 omits route_epoch and strips spoofed epoch", func(t *testing.T) {
+		legacy := proto.NodeInfo{Protocol: 0}
+		if nodeHas(legacy, nodeproto.SessionRouteFencing) {
+			t.Fatal("pre-handshake node must not claim session_route_fencing_v1")
+		}
+		d, m, _, tn, _, _ := startRouteLeaseFixture(t, []string{nodeproto.SessionRoutes, nodeproto.SessionRouteLeases})
+		pushSessions(t, m, makeMultiAppServerRow("c0de-old", r1, r2))
+
+		if _, err := d.Call(context.Background(), devicewire.NodeCall{
+			MachineID: "box",
+			Method:    "session.send",
+			Params:    json.RawMessage(`{"session_id":"c0de-old","text":"hi","route_epoch":"spoof:99"}`),
+		}); err != nil {
+			t.Fatalf("send failed: %v", err)
+		}
+		tn.mu.Lock()
+		defer tn.mu.Unlock()
+		if _, hasEpoch := tn.sends[0]["route_epoch"]; hasEpoch {
+			t.Fatalf("manager sent route_epoch to non-fencing node: %+v", tn.sends[0])
+		}
+		route, _ := tn.sends[0]["route"].(map[string]any)
+		if route["id"] != "as-1" {
+			t.Fatalf("route = %+v, want as-1", route)
+		}
+	})
+
+	t.Run("proactive fence event sent only on lease epoch change", func(t *testing.T) {
+		d, m, _, tn, _, _ := startRouteLeaseFixture(t, caps)
+		pushSessions(t, m, makeMultiAppServerRow("c0de-ev", r1, r2))
+
+		waitFenceEvents := func(want int) []nodeNote {
+			t.Helper()
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) {
+				tn.mu.Lock()
+				var got []nodeNote
+				for _, ev := range tn.events {
+					if ev.event == nodeproto.EventRouteFence {
+						got = append(got, ev)
+					}
+				}
+				tn.mu.Unlock()
+				if len(got) >= want {
+					return got
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			tn.mu.Lock()
+			defer tn.mu.Unlock()
+			t.Fatalf("timed out waiting for %d %s events, got %d", want, nodeproto.EventRouteFence, len(tn.events))
+			return nil
+		}
+
+		// Initial lease emits 1 fence event.
+		evs := waitFenceEvents(1)
+		l1, _ := d.SessionRouteLease("box", "c0de-ev")
+		if !strings.Contains(string(evs[0].params), string(l1.Epoch)) {
+			t.Fatalf("initial fence event = %s, want epoch %s", evs[0].params, l1.Epoch)
+		}
+
+		// Unchanged list push emits zero additional fence events.
+		pushSessions(t, m, makeMultiAppServerRow("c0de-ev", r1, r2))
+		// Failover to as-2 emits a second fence event with the new epoch.
+		r1Dead := proto.SessionRoute{Kind: proto.SessionRouteAppServer, ID: "as-1", Live: false, Loaded: false}
+		pushSessions(t, m, makeMultiAppServerRow("c0de-ev", r1Dead, r2))
+		evs = waitFenceEvents(2)
+		l2, _ := d.SessionRouteLease("box", "c0de-ev")
+		if !strings.Contains(string(evs[1].params), string(l2.Epoch)) || !strings.Contains(string(evs[1].params), `"as-2"`) {
+			t.Fatalf("failover fence event = %s, want as-2 epoch %s", evs[1].params, l2.Epoch)
+		}
+	})
 }

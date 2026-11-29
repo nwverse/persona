@@ -789,10 +789,9 @@ func (d *Devices) callNode(ctx context.Context, p devicewire.NodeCall) (json.Raw
 		snapshot = new(sessionSnapshot)
 	}
 	modeSID, modeFrom, modeTo, recordMode := m.modeSetFrom(p, params) // the record of mode changes (mode_changes.go)
-	var routeSID string
-	var leasedRoute proto.SessionRouteRef
-	params, routeSID, leasedRoute = m.attachRouteLease(p.Method, params)
-	var nodeParams any = params
+	var out json.RawMessage
+	var err error
+	var routeMeta routeWriteMeta
 	if p.Method == devicewire.MethodPortDial {
 		var dial devicewire.PortDial
 		if err := json.Unmarshal(params, &dial); err != nil {
@@ -802,15 +801,18 @@ func (d *Devices) callNode(ctx context.Context, p devicewire.NodeCall) (json.Raw
 		if p.StreamVersion == devicewire.PortStreamHalfCloseV1 {
 			dial.StreamVersion = p.StreamVersion
 		}
-		nodeParams = dial
+		err = m.callWithSnapshot(ctx, p.Method, dial, &out, snapshot)
+	} else {
+		params, routeMeta, err = m.callWithRouteFence(ctx, p.Method, params, func(callParams json.RawMessage) error {
+			out = nil
+			return m.callWithSnapshot(ctx, p.Method, callParams, &out, snapshot)
+		})
 	}
-	var out json.RawMessage
-	err := m.callWithSnapshot(ctx, p.Method, nodeParams, &out, snapshot)
 	if try, ok := ctx.Value(heldDeliveryKey{}).(*heldTry); ok {
 		try.called, try.err = true, err // a held delivery is judged on this call alone (held.go)
 	}
-	if err == nil && leasedRoute.Valid() {
-		m.recordRouteWriteSuccess(routeSID, leasedRoute)
+	if err == nil && routeMeta.route.Valid() {
+		m.recordRouteWriteSuccess(routeMeta.sessionID, routeMeta.route)
 	}
 	if recordMode && err == nil {
 		m.recordModeSet(p.Actor, modeSID, modeFrom, modeTo, out)
@@ -1147,15 +1149,16 @@ func (d *Devices) CallNode(ctx context.Context, id, method string, params json.R
 	}
 	actor := devicewire.ModeActorOf(ctx)
 	sid, from, to, record := m.modeSetFrom(devicewire.NodeCall{Method: method, Actor: actor}, params)
-	var routeSID string
-	var leasedRoute proto.SessionRouteRef
-	params, routeSID, leasedRoute = m.attachRouteLease(method, params)
 	var out json.RawMessage
-	if err := m.call(ctx, method, params, &out); err != nil {
+	_, routeMeta, err := m.callWithRouteFence(ctx, method, params, func(callParams json.RawMessage) error {
+		out = nil
+		return m.call(ctx, method, callParams, &out)
+	})
+	if err != nil {
 		return nil, err
 	}
-	if leasedRoute.Valid() {
-		m.recordRouteWriteSuccess(routeSID, leasedRoute)
+	if routeMeta.route.Valid() {
+		m.recordRouteWriteSuccess(routeMeta.sessionID, routeMeta.route)
 	}
 	if record {
 		m.recordModeSet(actor, sid, from, to, out)

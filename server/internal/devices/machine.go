@@ -997,12 +997,13 @@ func (m *Machine) forgetSeqLocked(id string) {
 func (m *Machine) setSessions(list []proto.Session) bool {
 	m.takeRows(list)
 	m.mu.Lock()
-	annotated := m.reconcileRouteLeasesLocked(list)
+	annotated, fences := m.reconcileRouteLeasesLocked(list)
 	m.sessions = list
 	m.sessionsListed = true
 	m.sessionRevision++
 	m.lastSeen = time.Now().UTC()
 	m.mu.Unlock()
+	m.sendRouteFences(fences)
 	return annotated
 }
 

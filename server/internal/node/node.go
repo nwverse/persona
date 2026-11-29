@@ -58,6 +58,7 @@ type Node struct {
 	managerToolVisibility atomic.Bool
 	managerNetTunnel      atomic.Bool
 	managerRouteLeases    atomic.Bool
+	routeFences           routeFenceState
 	netTunnels            netTunnelState
 
 	// The assistant's one memory (memory_merge.go), both under memoryMu: per project key, the other profiles' notes
@@ -653,7 +654,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 	defer n.closeFulls()           // none of the web's full herdr clients outlives this hub connection (fullclient.go)
 	defer n.closeAgyModelRunPool() // tear down any warm agy acp model.run worker before Serve exits (modelrun_agy_pool.go)
 	n.peer.OnEvent = func(event string, params json.RawMessage) {
-		if !n.onMCPWait(event, params) && !n.streams.Event(event, params) && !n.onFullEvent(event, params) {
+		if !n.onMCPWait(event, params) && !n.streams.Event(event, params) && !n.onFullEvent(event, params) && !n.onRouteFenceEvent(event, params) {
 			n.onTerminalEvent(event, params)
 		}
 	}
@@ -1133,6 +1134,12 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			return nil, fmt.Errorf("bad params: %w", err)
 		}
 	}
+	if !routeEpochChecked(ctx) {
+		if err := n.checkRouteEpochForCall(p.SessionID, params); err != nil {
+			return nil, err
+		}
+		ctx = withRouteEpochChecked(ctx)
+	}
 	if method == "session.a2a.send" {
 		// This path is called by the manager's delivery queue. The separate
 		// method prevents older nodes from ignoring the idle-only guard.
@@ -1495,15 +1502,18 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 	case "ping": // the hub checking a tailcat connection is alive (its userspace TCP has no keepalive)
 		return map[string]any{}, nil
 	case "node.info":
-		n.managerInfoOnce.Do(func() {
-			var p nodeproto.NodeInfoQuery
-			if json.Unmarshal(params, &p) == nil {
-				n.sourceSend.Store(slices.Contains(p.ManagerFeatures, nodeproto.SourcePermissions))
-				n.managerToolVisibility.Store(slices.Contains(p.ManagerFeatures, nodeproto.ToolVisibility))
-				n.managerNetTunnel.Store(slices.Contains(p.ManagerFeatures, nodeproto.NetTunnel))
-				n.managerRouteLeases.Store(slices.Contains(p.ManagerFeatures, nodeproto.SessionRouteLeases))
+		var q nodeproto.NodeInfoQuery
+		if json.Unmarshal(params, &q) == nil {
+			n.managerInfoOnce.Do(func() {
+				n.sourceSend.Store(slices.Contains(q.ManagerFeatures, nodeproto.SourcePermissions))
+				n.managerToolVisibility.Store(slices.Contains(q.ManagerFeatures, nodeproto.ToolVisibility))
+				n.managerNetTunnel.Store(slices.Contains(q.ManagerFeatures, nodeproto.NetTunnel))
+				n.managerRouteLeases.Store(slices.Contains(q.ManagerFeatures, nodeproto.SessionRouteLeases))
+			})
+			if q.RouteEpochPrefix != "" {
+				n.noteRouteEpochPrefix(q.RouteEpochPrefix)
 			}
-		})
+		}
 		return n.info(ctx), nil
 	case "herdr.server.start": // the "Start" button beside "herdr is not running" (herdrstart.go)
 		return n.startHerdrServer(ctx)

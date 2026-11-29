@@ -14,6 +14,10 @@ type SessionRouteID string
 // SessionRouteEpoch uniquely identifies one route lease generation scoped to the owning manager's process start (#12604).
 type SessionRouteEpoch string
 
+// CodeStaleRoute is returned by a node with delivered:"none" when a session write carries a route_epoch that is
+// older than the session's current fence or from a retired manager process (#12604).
+const CodeStaleRoute = "stale_route"
+
 // SessionRouteRef identifies one Persona-side route on a computer (#12604).
 type SessionRouteRef struct {
 	Kind SessionRouteKind `json:"kind"`

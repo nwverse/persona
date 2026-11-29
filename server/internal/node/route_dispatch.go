@@ -6,7 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
+	"strings"
+	"sync"
 
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -19,6 +23,7 @@ var errCodexMultipleOwners = errors.New("仅查看：多个 app-server 声称运
 const codeRouteUnavailable = "route_unavailable"
 
 type sessionRouteKey struct{}
+type routeEpochCheckedKey struct{}
 
 func withSessionRoute(ctx context.Context, route proto.SessionRouteRef) context.Context {
 	return context.WithValue(ctx, sessionRouteKey{}, route)
@@ -29,8 +34,206 @@ func sessionRouteFrom(ctx context.Context) (proto.SessionRouteRef, bool) {
 	return route, ok && route.Valid()
 }
 
+func withRouteEpochChecked(ctx context.Context) context.Context {
+	return context.WithValue(ctx, routeEpochCheckedKey{}, true)
+}
+
+func routeEpochChecked(ctx context.Context) bool {
+	checked, _ := ctx.Value(routeEpochCheckedKey{}).(bool)
+	return checked
+}
+
 func routeUnavailable(route proto.SessionRouteRef) error {
 	return refusal(codeRouteUnavailable, fmt.Sprintf("leased route %s:%s is unavailable", route.Kind, route.ID), nil)
+}
+
+func staleRoute(got, current proto.SessionRouteEpoch, route proto.SessionRouteRef) error {
+	data := map[string]any{}
+	if got != "" {
+		data["route_epoch"] = string(got)
+	}
+	if current != "" {
+		data["current_epoch"] = string(current)
+	}
+	if route.Valid() {
+		data["route"] = route
+	}
+	return refusal(proto.CodeStaleRoute, "session route lease epoch is stale", data)
+}
+
+type routeFenceEntry struct {
+	prefix string
+	seq    uint64
+	route  proto.SessionRouteRef
+	closed bool // lease ended (dropped to single-route); no write carrying <= seq may proceed
+}
+
+func (e routeFenceEntry) epoch() proto.SessionRouteEpoch {
+	if e.prefix == "" || e.seq == 0 {
+		return ""
+	}
+	return proto.SessionRouteEpoch(fmt.Sprintf("%s:%d", e.prefix, e.seq))
+}
+
+// routeFenceState tracks the active manager process prefix and per-session high-water route lease epochs on the node
+// so delayed writes carrying a stale epoch are refused with stale_route and delivered:"none" before dispatch (#12604).
+type routeFenceState struct {
+	mu            sync.Mutex
+	activePrefix  string
+	retiredPrefix map[string]struct{}
+	sessions      map[string]routeFenceEntry
+}
+
+func parseRouteEpoch(raw proto.SessionRouteEpoch) (prefix string, seq uint64, ok bool) {
+	s := string(raw)
+	i := strings.LastIndexByte(s, ':')
+	if i <= 0 || i == len(s)-1 {
+		return "", 0, false
+	}
+	prefix = s[:i]
+	v, err := strconv.ParseUint(s[i+1:], 10, 64)
+	if err != nil || v == 0 {
+		return "", 0, false
+	}
+	return prefix, v, true
+}
+
+func (n *Node) noteRouteEpochPrefix(prefix string) {
+	if prefix == "" {
+		return
+	}
+	f := &n.routeFences
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.activePrefix != "" && f.activePrefix != prefix {
+		if f.retiredPrefix == nil {
+			f.retiredPrefix = map[string]struct{}{}
+		}
+		f.retiredPrefix[f.activePrefix] = struct{}{}
+	}
+	f.activePrefix = prefix
+}
+
+func (n *Node) onRouteFenceEvent(event string, params json.RawMessage) bool {
+	if event != nodeproto.EventRouteFence {
+		return false
+	}
+	var p struct {
+		SessionID string                  `json:"session_id"`
+		Route     *proto.SessionRouteRef  `json:"route"`
+		Epoch     proto.SessionRouteEpoch `json:"route_epoch"`
+	}
+	if json.Unmarshal(params, &p) != nil || p.SessionID == "" || p.Epoch == "" {
+		return true
+	}
+	var route proto.SessionRouteRef
+	if p.Route != nil && p.Route.Valid() {
+		route = *p.Route
+	}
+	n.advanceRouteFence(p.SessionID, route, p.Epoch)
+	return true
+}
+
+func (n *Node) advanceRouteFence(sessionID string, route proto.SessionRouteRef, epoch proto.SessionRouteEpoch) {
+	prefix, seq, ok := parseRouteEpoch(epoch)
+	if !ok || sessionID == "" {
+		return
+	}
+	f := &n.routeFences
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.activePrefix != "" && prefix != f.activePrefix {
+		return
+	}
+	if _, retired := f.retiredPrefix[prefix]; retired {
+		return
+	}
+	if f.sessions == nil {
+		f.sessions = map[string]routeFenceEntry{}
+	}
+	if cur, exists := f.sessions[sessionID]; exists && cur.prefix == prefix && seq <= cur.seq {
+		return
+	} else if exists && cur.prefix != prefix {
+		if f.retiredPrefix == nil {
+			f.retiredPrefix = map[string]struct{}{}
+		}
+		f.retiredPrefix[cur.prefix] = struct{}{}
+	}
+	f.sessions[sessionID] = routeFenceEntry{
+		prefix: prefix,
+		seq:    seq,
+		route:  route,
+		closed: !route.Valid(),
+	}
+}
+
+// checkRouteEpochForCall verifies an optional manager-supplied route_epoch before any write side effects run.
+// Calls without route_epoch (single-route writes or older managers) take a zero-allocation fast path (#12604).
+func (n *Node) checkRouteEpochForCall(sessionID string, params json.RawMessage) error {
+	if !bytes.Contains(params, []byte(`"route_epoch"`)) {
+		return nil
+	}
+	var p struct {
+		Route      *proto.SessionRouteRef  `json:"route"`
+		RouteEpoch proto.SessionRouteEpoch `json:"route_epoch"`
+	}
+	if json.Unmarshal(params, &p) != nil || p.RouteEpoch == "" {
+		return nil
+	}
+	var route proto.SessionRouteRef
+	hasRoute := false
+	if p.Route != nil && p.Route.Valid() {
+		route, hasRoute = *p.Route, true
+	}
+	return n.checkRouteEpoch(sessionID, route, hasRoute, p.RouteEpoch)
+}
+
+func (n *Node) checkRouteEpoch(sessionID string, route proto.SessionRouteRef, hasRoute bool, epoch proto.SessionRouteEpoch) error {
+	prefix, seq, ok := parseRouteEpoch(epoch)
+	if !ok {
+		return staleRoute(epoch, "", route)
+	}
+	f := &n.routeFences
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	cur, exists := f.sessions[sessionID]
+	if f.activePrefix != "" && prefix != f.activePrefix {
+		return staleRoute(epoch, cur.epoch(), route)
+	}
+	if _, retired := f.retiredPrefix[prefix]; retired {
+		return staleRoute(epoch, cur.epoch(), route)
+	}
+	if sessionID == "" {
+		return nil
+	}
+	if exists {
+		if cur.prefix == prefix {
+			switch {
+			case seq < cur.seq:
+				return staleRoute(epoch, cur.epoch(), route)
+			case seq == cur.seq:
+				if cur.closed || (cur.route.Valid() && hasRoute && cur.route != route) {
+					return staleRoute(epoch, cur.epoch(), route)
+				}
+				return nil
+			}
+		} else {
+			if f.retiredPrefix == nil {
+				f.retiredPrefix = map[string]struct{}{}
+			}
+			f.retiredPrefix[cur.prefix] = struct{}{}
+		}
+	}
+	if f.sessions == nil {
+		f.sessions = map[string]routeFenceEntry{}
+	}
+	f.sessions[sessionID] = routeFenceEntry{
+		prefix: prefix,
+		seq:    seq,
+		route:  route,
+	}
+	return nil
 }
 
 func codexOwnerRefusal(err error, fallback string) error {
@@ -56,14 +259,15 @@ func parseRouteParam(params json.RawMessage) (proto.SessionRouteRef, bool) {
 	return *p.Route, true
 }
 
-// cleanRuntimeRouteParams strips the manager's `route` field before forwarding to an external runtime
-// and rewrites `session_id` when the leased runtime knows the session under targetSID.
+// cleanRuntimeRouteParams strips the manager's `route` and `route_epoch` fields before forwarding to an external
+// runtime and rewrites `session_id` when the leased runtime knows the session under targetSID.
 func cleanRuntimeRouteParams(params json.RawMessage, targetSID string) json.RawMessage {
 	var m map[string]any
 	if json.Unmarshal(params, &m) != nil {
 		return params
 	}
 	delete(m, "route")
+	delete(m, "route_epoch")
 	if targetSID != "" {
 		m["session_id"] = targetSID
 	}
