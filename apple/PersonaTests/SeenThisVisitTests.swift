@@ -289,7 +289,7 @@ import PersonaWire
             #expect(native.groups.map(\.id) == groups.compactMap { $0.text("id") }, "\(fixture.name): groups")
             for (group, want) in zip(native.groups, groups) {
                 // The same rows, in the view's rank (P5b): these shared cases still pin the six-state order inside a group
-                // (Unread before Working), which the core's fallback keeps until it moves too (P5d).
+                // (Unread before Working): the core's legacy sort sections, kept for the native replays until they move to `view`.
                 let wantRows = want["rows"]?.array?.compactMap(\.string) ?? []
                 #expect(Set(group.rows) == Set(wantRows), "\(fixture.name): \(group.id) rows")
                 let ranks = group.rows.compactMap { SessionKey(path: $0).flatMap { projection.sessionsByKey[$0] }.map(order.rank) }

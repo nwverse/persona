@@ -368,10 +368,17 @@ ahead of Unread and Awaiting reply, since done asks nothing of the owner that Ne
 
 Older hubs send no `view` (no `agent_view` in the features) and a hub's older manager may send rows without one. The
 fallback, inferring a view from `state`, `status` and the fields above, is written once, in the Rust core
-(`native/app-core`, `state.rs`) with its TypeScript output for the web, never per client (the plan's 2.4). Until the
-core has it, the Apple clients (P5b) keep theirs in one place, `apple/Shared/AgentViewFallback.swift`, whose rows come
+(`native/app-core`, `state.rs`: `legacy_views` for one manager's snapshot, `infer_view` for a session read alone) with
+its TypeScript output for the web, never per client (the plan's 2.4); every `spec/fixtures/agent-view` case replays
+through it. HarmonyOS (P5d) reaches it through the NAPI `coreProjectAgentViews`, and its Agents list asks the core's sort
+for the five-phase mode (`settings.agent_view`): By Status groups Needs you, Error, Working, Done and Idle, every list
+orders by `rank`, and Needs you, the Agents badge and the Projects search count `counted`. The sort's nine legacy
+sections stay for the native iOS and Android replays of `spec/fixtures/sort` until they move to `view`.
+
+The Apple core library (`persona-core-ffi`) does not export it yet, so the Apple clients (P5b) keep theirs in one
+place, `apple/Shared/AgentViewFallback.swift`, the same rules, whose rows come
 from the app's Needs you (`AgentsNeedsYou.fallbackRows`) and which `PersonaTests/AgentViewFallbackFixtureTests` replays
-against `spec/fixtures/agent-view`; it goes when the core's does.
+against `spec/fixtures/agent-view`; it goes once that library exports the core's.
 
 **The Apple clients (P5b).** Every Apple screen reads `Session.agentView` (the hub's `view`, else the fallback): the
 Agents list's By Status has the five phases as its sections (muted rows last in their phase, Idle folded at first),

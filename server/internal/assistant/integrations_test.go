@@ -117,23 +117,34 @@ func TestIntegrationProjectionBuiltinDetails(t *testing.T) {
 				Availability: integrationAvailable(), InboxAndSync: true, ExternalSources: true, LegacyConnectorAlias: true},
 		},
 	}}
-	var views struct {
-		Catalog assistantwire.IntegrationCatalog           `json:"catalog"`
-		Details map[string]assistantwire.IntegrationDetail `json:"details"`
+	type projectionExpectation struct {
+		Catalog json.RawMessage `json:"catalog,omitempty"`
+		Detail  json.RawMessage `json:"detail,omitempty"`
 	}
-	integrationGET(t, s, "", http.StatusOK, &views.Catalog)
-	views.Details = make(map[string]assistantwire.IntegrationDetail)
-	for _, path := range []string{"/service/mail", "/service/lark", "/extension/imessage"} {
+	type projectionCase struct {
+		Name     string                `json:"name"`
+		Expected projectionExpectation `json:"expected"`
+	}
+	catalog := integrationGET(t, s, "", http.StatusOK, nil)
+	views := struct {
+		Cases []projectionCase `json:"cases"`
+	}{
+		Cases: []projectionCase{{
+			Name:     "built-in integrations catalog",
+			Expected: projectionExpectation{Catalog: json.RawMessage(catalog)},
+		}},
+	}
+	for _, path := range []string{"/extension/imessage", "/service/lark", "/service/mail"} {
 		var detail assistantwire.IntegrationDetail
-		integrationGET(t, s, path, http.StatusOK, &detail)
-		views.Details[path] = detail
-	}
-	for _, id := range []string{"mail", "lark"} {
-		detail := views.Details["/service/"+id]
-		if !slices.ContainsFunc(detail.Sections, func(section assistantwire.IntegrationSection) bool {
+		body := integrationGET(t, s, path, http.StatusOK, &detail)
+		views.Cases = append(views.Cases, projectionCase{
+			Name:     path,
+			Expected: projectionExpectation{Detail: json.RawMessage(body)},
+		})
+		if strings.HasPrefix(path, "/service/") && !slices.ContainsFunc(detail.Sections, func(section assistantwire.IntegrationSection) bool {
 			return section.Ref == detail.Item.Ref && section.Kind == assistantwire.IntegrationSectionKindExternalSources
 		}) {
-			t.Fatalf("%s has no external-source settings: %+v", id, detail.Sections)
+			t.Fatalf("%s has no external-source settings: %+v", path, detail.Sections)
 		}
 	}
 	for alias, canonical := range map[string]string{"/connector/lark": "/service/lark", "/connector/imessage": "/extension/imessage"} {

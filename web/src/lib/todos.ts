@@ -1,5 +1,5 @@
 import { formatDate, t } from "../i18n";
-import { currentHeaders, noteItemManager } from "./manager-choice";
+import { currentHeaders, noteItemManager, stampedHeaders } from "./manager-choice";
 import { acceptanceStands, decisionDismissed, linkedParkInteraction, linkedParkOwnerAsk, parkInteractionID, reviewState, type Supervision } from "./supervision";
 import type { LineageStep, TaskBrief } from "./brief";
 import type { RuleSuggestion } from "./rule-suggestion";
@@ -146,6 +146,7 @@ export interface TodoBoardEntry {
   folded_child_ids?: string[];
   surfaced_child_ids?: string[];
   folded_count?: number;
+  child_summary?: TodoChildSummary;
 }
 
 /** One server-computed status group in `board.status_groups` (#15774). */
@@ -185,6 +186,7 @@ export interface TodoBoardSidebarNode {
   folded_count: number;
   needs_you_count: number;
   active_count: number;
+  child_summary?: TodoChildSummary;
 }
 
 /** Global section and open totals in `board.counts` (#15774). */
@@ -231,6 +233,8 @@ export interface Todo {
   /** The to-do whose request this one is a piece of, and the pieces it waits for (docs/assistant/todos.md "Requests in
    *  pieces"); unset for a to-do that is no piece and from hubs without them. */
   part_of?: string;
+  /** Server-resolved parent title, also available when the parent is outside the list window. */
+  parent_title?: string;
   /** The direction (leader conversation) this to-do is grouped under (#14704); unset for none. */
   direction_id?: string;
   /** Server-resolved effective direction ID under todos_v2 (#16939); unset when ungrouped or on older hubs. */
@@ -1397,9 +1401,10 @@ export interface TodoPatch {
   item_type?: "personal" | "task";
 }
 
-export async function updateTodo(id: string, patch: TodoPatch): Promise<Todo> {
+export async function updateTodo(id: string, patch: TodoPatch, manager?: string): Promise<Todo> {
   const r = await api<{ todo: Todo }>(`/todos/${enc(id)}`, {
     method: "PATCH",
+    ...(manager && { headers: stampedHeaders(manager) }),
     json: patch,
   });
   return r.todo;
@@ -1432,8 +1437,8 @@ export async function cancelTodoBlocker(id: string, blockerId: string): Promise<
   });
 }
 
-export async function deleteTodo(id: string): Promise<void> {
-  await api(`/todos/${enc(id)}`, { method: "DELETE" });
+export async function deleteTodo(id: string, manager?: string): Promise<void> {
+  await api(`/todos/${enc(id)}`, { method: "DELETE", ...(manager && { headers: stampedHeaders(manager) }) });
   noteItemManager(`/todos/${encodeURIComponent(id)}`, undefined);
 }
 
