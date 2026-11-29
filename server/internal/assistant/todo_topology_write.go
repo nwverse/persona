@@ -218,6 +218,11 @@ func (s *Service) insertToolTodo(ctx context.Context, row db.TodoRow, plan db.To
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return Todo{}, false, err
 	}
+	if _, transactional := s.store().(todoTransactionStore); !transactional && s.todoDB() != nil && !blockers.needed(row.After) {
+		// A single ordinary write still works with a store that has no multi-row transaction.
+		todo, err := s.insertTodo(ctx, row, bindings)
+		return todo, false, err
+	}
 	if f := s.pieceWriteHook; f != nil && row.PartOf != "" {
 		f(row.ID)
 	}
