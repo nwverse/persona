@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/extmgr/githubport"
 	"github.com/nwverse/persona/server/internal/githubwire"
+	"github.com/nwverse/persona/server/internal/imessagewire"
 	"github.com/nwverse/persona/server/internal/mailwire"
 	"github.com/nwverse/persona/server/internal/netproxy"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -199,6 +200,10 @@ func (h *Manager) connectorRoutes(api *http.ServeMux) {
 	// then what the hub kept of it goes (forgetSource, as for iMessage). Signing out is apart (/logout).
 	api.HandleFunc("DELETE /api/v1/connectors/{id}/data", func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue("id")
+		if id == imessagewire.ID {
+			h.deleteIMessage(w, r, false)
+			return
+		}
 		if h.connectors.Get(id) == nil {
 			writeErr(w, http.StatusNotFound, fmt.Errorf("no connector %q", id))
 			return
@@ -221,6 +226,10 @@ func (h *Manager) connectorRoutes(api *http.ServeMux) {
 	// and the tools are untouched.
 	api.HandleFunc("DELETE /api/v1/connectors/{id}/archive", func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue("id")
+		if id == imessagewire.ID {
+			h.deleteIMessage(w, r, true)
+			return
+		}
 		if h.connectors.Get(id) == nil {
 			writeErr(w, http.StatusNotFound, fmt.Errorf("no connector %q", id))
 			return
@@ -229,19 +238,21 @@ func (h *Manager) connectorRoutes(api *http.ServeMux) {
 			writeErr(w, http.StatusConflict, err)
 			return
 		}
-		var res sourceForgotten
-		var err error
-		res.KBForgotten, err = h.forgetArchive(r.Context(), id)
-		h.auditConnector(r.Context(), id, auditConnectorArchiveDeleted, forgotten(map[string]any{"chats": res.Chats, "people": res.People, "posts": res.Posts, "items": res.Items}, err))
-		if err != nil {
-			h.logf("connector %s: delete the archive: %v", id, err)
-			writeForgetErr(w, err)
-			return
-		}
-		h.logf("connector %s: deleted %d chat(s), %d person(s), %d post(s), %d item(s) from the knowledge base", id, res.Chats, res.People, res.Posts, res.Items)
-		writeJSON(w, res)
+		h.deleteConnectorArchive(w, r.Context(), id)
 	})
 	h.imessageRoutes(api)
+}
+
+func (h *Manager) deleteConnectorArchive(w http.ResponseWriter, ctx context.Context, id string) {
+	out, err := h.forgetArchive(ctx, id)
+	h.auditConnector(ctx, id, auditConnectorArchiveDeleted, forgotten(map[string]any{"chats": out.Chats, "people": out.People, "posts": out.Posts, "items": out.Items}, err))
+	if err != nil {
+		h.logf("connector %s: delete the archive: %v", id, err)
+		writeForgetErr(w, err)
+		return
+	}
+	h.logf("connector %s: deleted %d chat(s), %d person(s), %d post(s), %d item(s) from the knowledge base", id, out.Chats, out.People, out.Posts, out.Items)
+	writeJSON(w, sourceForgotten{KBForgotten: out})
 }
 
 // sourceForgotten is what deleting a source's data removed (DELETE /api/v1/connectors/{id}/data,

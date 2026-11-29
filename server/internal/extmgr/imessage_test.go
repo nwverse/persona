@@ -311,14 +311,19 @@ func TestIMessageDelete(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if code, out := call(t, mux, "DELETE", "/api/v1/imessage/data", h.cfg.Token, ""); code != 409 || out["code"] != "ai_on" {
-		t.Fatalf("while on: %d %v", code, out)
+	for _, path := range []string{"/api/v1/imessage/data", "/api/v1/connectors/imessage/data", "/api/v1/connectors/imessage/archive"} {
+		if code, out := call(t, mux, "DELETE", path, h.cfg.Token, ""); code != 409 || out["code"] != "ai_on" {
+			t.Errorf("%s while on: %d %v", path, code, out)
+		}
 	}
 	if n := len(a.got(assistantwire.MethodKBForget)) + len(a.got(assistantwire.MethodInboxForget)); n != 0 {
 		t.Fatal("deleted while on")
 	}
+	if !h.connectors.Enabled(imessagewire.ID) || !h.connectors.Feeds(imessagewire.ID, connector.FeedArchive) {
+		t.Fatal("a rejected delete switched off the connector or its archive")
+	}
 	call(t, mux, "PUT", "/api/v1/imessage/settings", h.cfg.Token, `{"ai":false}`)
-	code, out := call(t, mux, "DELETE", "/api/v1/imessage/data", h.cfg.Token, "")
+	code, out := call(t, mux, "DELETE", "/api/v1/connectors/imessage/data", h.cfg.Token, "")
 	if code != 200 || out["chats"] != 1.0 || out["people"] != 1.0 || out["inbox"] != 1.0 {
 		t.Fatalf("delete: %d %v", code, out)
 	}
@@ -326,6 +331,12 @@ func TestIMessageDelete(t *testing.T) {
 		if got := a.got(m); len(got) != 1 || !strings.Contains(string(got[0]), `"source":"imessage"`) {
 			t.Errorf("%s: %s", m, got)
 		}
+	}
+	if code, out := call(t, mux, "DELETE", "/api/v1/connectors/imessage/archive", h.cfg.Token, ""); code != 200 || out["inbox"] != 0.0 {
+		t.Fatalf("archive delete: %d %v", code, out)
+	}
+	if got := len(a.got(assistantwire.MethodInboxForget)); got != 1 {
+		t.Fatalf("archive delete also cleared the Inbox (%d total calls)", got)
 	}
 	// The assistant away: its part is not deleted, the app is told to try again.
 	a.on(assistantwire.MethodKBForget, func(json.RawMessage) (any, error) { return nil, errAssistantOffline })
