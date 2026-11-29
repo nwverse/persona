@@ -147,8 +147,15 @@ def clean_env(home, tmp_dir, *, for_go=False, extra=None):
     xdg_runtime = home / ".run"
     for d in (home, persona_home, xdg_config, xdg_runtime, tmp_dir):
         d.mkdir(parents=True, exist_ok=True)
+    base_path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    if for_go:
+        go_bin = shutil.which("go")
+        if go_bin:
+            go_dir = str(Path(go_bin).resolve().parent)
+            if go_dir not in base_path.split(":"):
+                base_path = f"{go_dir}:{base_path}"
     env = {
-        "PATH": os.environ.get("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"),
+        "PATH": base_path,
         "HOME": str(home),
         "PERSONA_HOME": str(persona_home),
         "XDG_CONFIG_HOME": str(xdg_config),
@@ -401,6 +408,11 @@ class DisposableHub:
     def confirm_machine(self, machine_id):
         status, body = self.api("POST", f"/api/v1/machines/{machine_id}/confirm", body={})
         check(status == 200, f"confirm {machine_id}: HTTP {status} {body[:300]}")
+
+    def disable_herdr_autostart(self, machine_id):
+        """Turn off herdr_autostart so disposable e2e nodes never spawn detached herdr daemons."""
+        status, body = self.api("PUT", f"/api/v1/machines/{machine_id}/herdr", body={"autostart": False})
+        check(status == 200, f"disable herdr autostart for {machine_id}: HTTP {status} {body[:300]}")
 
     def machines(self):
         status, body = self.api("GET", "/api/v1/machines")
@@ -835,6 +847,7 @@ def main():
             pair_url = hub.pair_link(mid, add=True, deadline=deadline)
             node.pair(pair_url, deadline)
             hub.confirm_machine(mid)
+            hub.disable_herdr_autostart(mid)
             node.start(deadline)
 
         for mid in ("alpha", "beta", "gamma"):
