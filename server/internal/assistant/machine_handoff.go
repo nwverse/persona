@@ -118,7 +118,7 @@ func (s *Service) enqueueMachineHandoff(ctx context.Context, a assistantwire.Mac
 		if row, ok := s.decoratedSession(source.ID, string(sid)); ok {
 			item.Title = row.Title
 		}
-		if todo, ok := s.taskOf(ctx, source.ID, string(sid)); ok && machineHandoffOwnsAgent(todo, source.ID, string(sid)) {
+		if todo, ok := s.openTodoOfAgent(source.ID, string(sid)); ok && machineHandoffOwnsAgent(todo, source.ID, string(sid)) {
 			item.TodoID, item.Title = wireids.TodoID(todo.ID), cmp.Or(item.Title, todo.Title)
 			if !source.Reachable {
 				item.State = assistantwire.MachineHandoffItemStateWaitingForSource

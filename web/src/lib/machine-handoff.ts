@@ -13,7 +13,7 @@ export const MACHINE_HANDOFF_LIMIT = 50;
 export function offlineHandoffAgents(source: Machine, sessions: readonly Session[], todos: readonly Todo[]): Session[] {
   const byID = new Map(sessions.filter((s) => !!s.todo).map((s) => [s.session_id, s]));
   for (const todo of todos) {
-    if (!todo.origin || todo.done_at) continue;
+    if (todo.done_at) continue;
     for (const agent of todo.agents ?? []) {
       if (agent.machine_id !== source.id || !agent.session_id || agent.released_at || agent.dismissed_at || byID.has(agent.session_id)) continue;
       byID.set(agent.session_id, {

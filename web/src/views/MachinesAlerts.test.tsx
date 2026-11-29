@@ -5,6 +5,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { MachineHandoffRequest } from "../lib/machine-handoff-wire";
+import type { Todo } from "../lib/todos";
 import type { Machine, MachineMetrics, Session } from "../lib/types";
 
 vi.hoisted(() => {
@@ -12,10 +13,10 @@ vi.hoisted(() => {
   window.matchMedia ??= ((query: string) => ({ matches: false, media: query, onchange: null, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent: () => false })) as typeof window.matchMedia;
 });
 
-const fake = vi.hoisted(() => ({ machines: [] as Machine[], sessions: [] as Session[] }));
+const fake = vi.hoisted(() => ({ machines: [] as Machine[], sessions: [] as Session[], todos: [] as Todo[] }));
 vi.mock("../lib/store", async (load) => {
   const real = await load<typeof import("../lib/store")>();
-  const state = () => ({ ...real.getState(), loaded: true, machines: fake.machines, version: "v1-202611141020", assistant: { machine_id: "hub", main: "main-chat", machine_handoffs: true, conversations: [] } });
+  const state = () => ({ ...real.getState(), loaded: true, machines: fake.machines, todos: fake.todos, version: "v1-202611141020", assistant: { machine_id: "hub", main: "main-chat", machine_handoffs: true, conversations: [] } });
   return { ...real, getState: state, refresh: () => Promise.resolve(), useStore: <T,>(select: (s: ReturnType<typeof real.getState>) => T) => select(state()) };
 });
 vi.mock("../lib/sessions", async (load) => {
@@ -84,6 +85,7 @@ beforeEach(() => {
   refuseHandoff = false;
   requests.length = 0;
   health = [];
+  fake.todos = [];
   fake.machines = [
     { id: "ok", name: "Office Mini", online: true, os: "darwin", system: { cores: 8, memory: 32 * GB } },
     { id: "box", name: "Build Box", online: true, os: "linux", system: { cores: 8, memory: 32 * GB } },
@@ -197,7 +199,12 @@ describe("alert chips on the Machines page", () => {
     expect(location.pathname).toBe("/machines");
   });
 
-  it("offers handoff from the offline alert and retries the same request after a failed acknowledgement", async () => {
+  it("offers an offline Agent from a hand-made to-do and retries the same request after a failed acknowledgement", async () => {
+    fake.sessions = fake.sessions.filter((s) => s.machine_id !== "nas");
+    fake.todos = [{
+      id: "t2", title: "Archive reports", created_at: "", updated_at: "",
+      agents: [{ machine_id: "nas", session_id: "off1", title: "Sort the archives", cwd: "/code", linked_at: "" }],
+    }];
     await act(async () => root.render(<Machines onToggleSidebar={() => {}} />));
     await flush();
     await click(card("Garage NAS")!.querySelector("[data-alert=offline]"));
@@ -211,6 +218,7 @@ describe("alert chips on the Machines page", () => {
     refuseHandoff = false;
     await click($("[data-testid=handoff-confirm]"));
     expect(handoffs).toHaveLength(2);
+    expect(handoffs[0]).toMatchObject({ source_machine_id: "nas", session_ids: ["off1"] });
     expect(handoffs[1]).toEqual(handoffs[0]);
     expect(sent).toHaveLength(0);
   });

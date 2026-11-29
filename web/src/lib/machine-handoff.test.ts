@@ -6,15 +6,24 @@ import type { Session } from "./types";
 const agent = (over: Partial<Session>): Session => ({ machine_id: "laptop", session_id: "s", title: "Agent", cwd: "/code", status: "idle", state: "idle", ...over });
 
 describe("offlineHandoffAgents", () => {
-  it("finds an open to-do's Agent without a live session and excludes released links", () => {
+  it("recovers only active links on open to-dos without live sessions", () => {
     const todo = {
       id: "todo", title: "Open work", origin: "main", created_at: "", updated_at: "",
       agents: [
         { machine_id: "laptop", session_id: "cached", title: "Cached work", linked_at: "" },
         { machine_id: "laptop", session_id: "old", linked_at: "", released_at: "yesterday" },
+        { machine_id: "laptop", session_id: "dismissed", linked_at: "", dismissed_at: "yesterday" },
       ],
     };
-    expect(offlineHandoffAgents({ id: "laptop", name: "Laptop", online: false }, [], [todo])).toMatchObject([
+    const done = {
+      id: "done", title: "Completed work", created_at: "", updated_at: "", done_at: "2026-01-02T00:00:00Z",
+      agents: [{ machine_id: "laptop", session_id: "closed", linked_at: "" }],
+    };
+    const cancelled = {
+      ...done, id: "cancelled", title: "Cancelled work", cancelled_at: done.done_at,
+      agents: [{ machine_id: "laptop", session_id: "cancelled", linked_at: "" }],
+    };
+    expect(offlineHandoffAgents({ id: "laptop", name: "Laptop", online: false }, [], [todo, done, cancelled])).toMatchObject([
       { session_id: "cached", title: "Cached work", state: "offline", todo: { id: "todo" } },
     ]);
   });

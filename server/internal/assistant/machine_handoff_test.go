@@ -20,16 +20,16 @@ func TestMachineHandoffBackgroundJob(t *testing.T) {
 	e, _, _ := setupHandoffFixture(t, store, "claude", "claude", "acceptEdits", proto.Session{
 		SessionID: "agent01", Title: "Prepare notes", Status: proto.StatusIdle, State: proto.StateIdle,
 	})
-	other, err := e.s.createTaskTodo(ctx, "Review the queue", "Finish reviewing the queue.", "m1", "", "")
+	manualTodo, err := e.s.createTodo(ctx, "Review the queue", "Finish reviewing the queue.", "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := e.s.linkTodoAgent(ctx, other.ID, "box", "agent02", other.Title, "/code/unavailable", "claude"); err != nil {
+	if err := e.s.linkTodoAgent(ctx, manualTodo.ID, "box", "agent02", manualTodo.Title, "/code/app", "claude"); err != nil {
 		t.Fatal(err)
 	}
-	e.sessions("box", proto.Session{SessionID: "agent01", Cwd: "/code/app", Title: "Prepare notes", Agent: "claude", Launcher: "claude",
+	e.sessions("box", proto.Session{SessionID: "agent01", Cwd: "/code/unavailable", Title: "Prepare notes", Agent: "claude", Launcher: "claude",
 		PermissionMode: "acceptEdits", Status: proto.StatusIdle, State: proto.StateIdle},
-		proto.Session{SessionID: "agent02", Cwd: "/code/unavailable", Title: other.Title, Agent: "claude", Launcher: "claude",
+		proto.Session{SessionID: "agent02", Cwd: "/code/app", Title: manualTodo.Title, Agent: "claude", Launcher: "claude",
 			PermissionMode: "acceptEdits", Status: proto.StatusIdle, State: proto.StateIdle})
 	e.f.devices = []Device{{ID: "box", Name: "Original computer"}, {ID: "server", Name: "Backup computer", Online: true, Reachable: true}}
 	e.f.nodes["workspace.resolve"] = func(_ string, raw json.RawMessage) (any, error) {
@@ -43,7 +43,7 @@ func TestMachineHandoffBackgroundJob(t *testing.T) {
 	}
 	in := assistantwire.MachineHandoffRequest{
 		RequestID: assistantwire.MachineHandoffRequestID(randomHex(16)), SourceMachineID: "box", TargetMachineID: "server",
-		SessionIds: []wireids.SessionID{"agent01", "agent02"},
+		SessionIds: []wireids.SessionID{"agent02", "agent01"},
 	}
 	request, err := json.Marshal(in)
 	if err != nil {
@@ -80,6 +80,9 @@ func TestMachineHandoffBackgroundJob(t *testing.T) {
 		item.Conversation != "m1" || len(job.Items) != 2 || job.State != assistantwire.MachineHandoffStatePending {
 		t.Fatalf("queued request: status=%d item=%+v job=%+v", status, item, job)
 	}
+	if job.Items[0].TodoID != wireids.TodoID(manualTodo.ID) {
+		t.Fatalf("manual to-do was not queued: %+v", job.Items[0])
+	}
 	for _, it := range job.Items {
 		if it.State != assistantwire.MachineHandoffItemStateWaitingForSource {
 			t.Fatalf("offline item: %+v", it)
@@ -110,6 +113,12 @@ func TestMachineHandoffBackgroundJob(t *testing.T) {
 		job.Items[0].State != assistantwire.MachineHandoffItemStateMoved || job.Items[0].TargetSessionID == "" ||
 		job.Items[1].Reason != assistantwire.MachineHandoffReasonWorkspaceUnavailable {
 		t.Fatalf("updated summary: status=%d item=%+v job=%+v", status, reloaded, job)
+	}
+	if moved, ok := e.s.openTodoOfAgent("server", job.Items[0].TargetSessionID.String()); !ok || moved.ID != manualTodo.ID {
+		t.Fatalf("replacement Agent is not linked to the manual to-do: %+v", moved)
+	}
+	if handoff := e.s.latestTodoContextHandoff(ctx, manualTodo.ID); handoff == nil || handoff.BriefRevision == "" {
+		t.Fatalf("manual to-do handoff has no scope revision: %+v", handoff)
 	}
 	if len(e.f.starts) != 1 || len(e.f.sends) != 0 {
 		t.Fatalf("got %d target starts and %d main sends", len(e.f.starts), len(e.f.sends))

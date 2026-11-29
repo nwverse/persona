@@ -1544,6 +1544,14 @@ func (s *Service) executeOwnerTodoHandoff(ctx context.Context, todoID string, re
 		}
 	}
 
+	// Hand-made to-dos may have no brief. Save one from the to-do before stopping its Agent so the
+	// replacement must pass the same scope revision check as any other continuation.
+	if req.expectedSource.SessionID != "" && todo.Origin == "" {
+		if _, err := s.ensureTaskBrief(ctx, todo); err != nil {
+			return nil, http.StatusServiceUnavailable, "handoff_unavailable", err
+		}
+	}
+
 	// Preserve an existing supervisor. When automatic Agent supervision is enabled, an untracked to-do
 	// gets the same owner its other Agent work has; a reporting-only origin keeps its quiet report path.
 	if s.agentTasks(ctx) {
