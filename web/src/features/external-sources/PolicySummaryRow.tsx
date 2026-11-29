@@ -1,0 +1,155 @@
+// Reusable channel default-policy summary row for integrations_v2 Data Flow and service detail views (#18077).
+// Displays the active channel default policy in plain language and refreshes immediately when saved in ChannelDefaultsDialog.
+import { useCallback, useMemo, useState } from "react";
+import { t } from "../../i18n";
+import type { IconName } from "../../ui/icons";
+import { Row } from "../../views/settings/SettingsParts";
+import {
+  isExternalSourcesUnsupported,
+  readExternalPolicy,
+  type ExternalPolicy,
+  type ExternalRef,
+} from "./api";
+import { ChannelDefaultsDialog, type ChannelChoice } from "./ChannelDefaultsDialog";
+import { FILTER_FIELDS, refKey } from "./draft";
+import { policyOptionLabel } from "./PolicyFields";
+import { externalRefLabel } from "./ReferenceFields";
+import { useExternalRead } from "./useExternalRead";
+
+/** Formats a channel-level external policy into a concise plain-language summary line. */
+export function formatPolicySummary(policy?: ExternalPolicy): string {
+  if (!policy) return t("external-sources.summary_inherit_default");
+  const parts: string[] = [];
+  if (policy.mode) {
+    if (policy.mode === "digest" && policy.digest_interval_minutes) {
+      parts.push(t("external-sources.summary_digest_interval", { minutes: policy.digest_interval_minutes }));
+    } else {
+      parts.push(policyOptionLabel(policy.mode));
+    }
+  } else if (policy.digest_interval_minutes) {
+    parts.push(t("external-sources.summary_digest_interval", { minutes: policy.digest_interval_minutes }));
+  }
+  if (policy.action_role) parts.push(policyOptionLabel(policy.action_role));
+  if (policy.new_item_policy) parts.push(policyOptionLabel(policy.new_item_policy));
+  if (policy.pre_filter !== undefined) {
+    const hasTerms = FILTER_FIELDS.some((field) => (policy.pre_filter?.[field]?.length ?? 0) > 0);
+    parts.push(hasTerms ? t("external-sources.summary_custom_filter") : t("external-sources.no_filter"));
+  }
+  return parts.length > 0 ? parts.join(" · ") : t("external-sources.summary_inherit_default");
+}
+
+export interface PolicySummaryRowProps {
+  manager: string;
+  /** Canonical channel reference to read and summarize (e.g. `{ provider: "github" }`). */
+  externalRef: ExternalRef;
+  /** Row label (defaults to `externalRefLabel(externalRef)`). */
+  label?: string;
+  /** Optional leading icon token. */
+  icon?: IconName;
+  /** Optional helper sentence shown above the active policy summary. */
+  description?: string;
+  /** Locks ChannelDefaultsDialog to this provider when opened from a single-service detail page. */
+  fixedProvider?: string;
+  /** Locks ChannelDefaultsDialog to this channel when editing a single account. */
+  fixedChannel?: string;
+  /** Choices offered in ChannelDefaultsDialog; `externalRef` is always placed first as the initial selection. */
+  channels?: readonly ChannelChoice[];
+  /** Increment to force re-reading the saved policy from the server. */
+  reloadKey?: number;
+  /** Optional anchor attribute for Settings row discovery. */
+  anchor?: string;
+  /** Called after saving in ChannelDefaultsDialog so sibling rows or containers can refresh. */
+  onSaved?: (savedRef: ExternalRef, savedPolicy: ExternalPolicy) => void;
+}
+
+export function PolicySummaryRow({
+  manager,
+  externalRef,
+  label,
+  icon,
+  description,
+  fixedProvider,
+  fixedChannel,
+  channels,
+  reloadKey = 0,
+  anchor,
+  onSaved,
+}: PolicySummaryRowProps) {
+  const [open, setOpen] = useState(false);
+  const [localRefresh, setLocalRefresh] = useState(0);
+  const targetKey = refKey(externalRef);
+  const refJSON = JSON.stringify(externalRef);
+  const scopeKey = `${manager}:${targetKey}`;
+  const [optimistic, setOptimistic] = useState<{ scope: string; policy: ExternalPolicy } | null>(null);
+
+  const read = useCallback(
+    (signal: AbortSignal) => {
+      void reloadKey;
+      void localRefresh;
+      return readExternalPolicy(manager, JSON.parse(refJSON) as ExternalRef, signal);
+    },
+    [manager, refJSON, reloadKey, localRefresh],
+  );
+  const saved = useExternalRead(read);
+
+  const rowLabel = label ?? externalRefLabel(externalRef);
+  const dialogChannels = useMemo<ChannelChoice[]>(() => {
+    const ordered = new Map<string, ChannelChoice>();
+    ordered.set(targetKey, { ref: externalRef, label: rowLabel });
+    for (const choice of channels ?? []) {
+      const key = refKey(choice.ref);
+      if (!ordered.has(key)) ordered.set(key, choice);
+    }
+    return [...ordered.values()];
+  }, [channels, externalRef, rowLabel, targetKey]);
+
+  if (isExternalSourcesUnsupported(saved.error)) return null;
+
+  const optimisticPolicy = optimistic?.scope === scopeKey ? optimistic.policy : undefined;
+  const activePolicy = saved.data ? saved.data.policy : optimisticPolicy;
+  const summaryText = activePolicy !== undefined
+    ? formatPolicySummary(activePolicy)
+    : saved.loading
+      ? t("external-sources.summary_loading")
+      : t("external-sources.summary_unavailable");
+
+  const handleSaved = (savedRef: ExternalRef, savedPolicy: ExternalPolicy) => {
+    if (refKey(savedRef) === targetKey) {
+      setOptimistic({ scope: scopeKey, policy: savedPolicy });
+      setLocalRefresh((n) => n + 1);
+    }
+    onSaved?.(savedRef, savedPolicy);
+  };
+
+  const hint = description ? (
+    <>
+      <span className="block">{description}</span>
+      <span className="mt-0.5 block text-ink-2" data-policy-summary={targetKey}>{summaryText}</span>
+    </>
+  ) : (
+    <span className="text-ink-2" data-policy-summary={targetKey}>{summaryText}</span>
+  );
+
+  return (
+    <div data-policy-summary-row={targetKey} data-policy-provider={externalRef.provider}>
+      <Row
+        anchor={anchor ?? `policy-summary-${externalRef.provider}`}
+        icon={icon}
+        label={rowLabel}
+        hint={hint}
+        wrapHint
+        onClick={() => setOpen(true)}
+      />
+      {open && (
+        <ChannelDefaultsDialog
+          manager={manager}
+          provider={fixedProvider}
+          channel={fixedChannel}
+          channels={dialogChannels}
+          onClose={() => setOpen(false)}
+          onSaved={handleSaved}
+        />
+      )}
+    </div>
+  );
+}

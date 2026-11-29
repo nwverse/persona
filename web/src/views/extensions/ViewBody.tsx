@@ -12,10 +12,8 @@ import remarkGfm from "../../ui/remark-gfm-parse";
 import { lazyPage } from "../../lib/lazy-page";
 import { openLink } from "../../lib/links";
 import { useLinkManager } from "../../lib/manager-choice";
-import {
-  blocks, initials, isHttps, numberProblem, percent, tableRows, toneOf,
-  type UIAction, type UIItem, type UIMore, type UISection, type UITone, type UIView,
-} from "../../lib/extension-ui";
+import { blocks, initials, isHttps, numberProblem, percent, tableRows, toneOf } from "../../lib/extension-ui-presentation";
+import type { UIAction, UIItem, UIMore, UISection, UITone, UIView } from "../../lib/extension-ui";
 import { presenceStyle, usePresence, type Present } from "../../ui/motion";
 import { Rolling } from "../../ui/Rolling";
 import { scrollBehavior } from "../../ui/stream/motion";

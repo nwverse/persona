@@ -35,6 +35,11 @@
   "node_network_title": "Access the network from these computers",
   "network_title": "Access the network",
   "hub_title": "Use these hub capabilities",
+  "browser_sites_title": "Open only these browser sites",
+  "browser_sites_more_title": "Open more browser sites",
+  "browser_sites_detail": "In an isolated tab of your paired computer’s browser, it can open only these exact HTTPS origins: {sites}. It cannot navigate to other origins.",
+  "browser_sites_legacy_title": "Browser access is not limited to declared sites (warning)",
+  "browser_sites_legacy_detail": "This extension does not declare permissions.browser.sites. For one compatibility release it keeps access to any site in your browser, signed in as you. It must declare exact HTTPS origins; after this release, undeclared sites are refused.",
   "contributes_title": "Provide content to other extensions",
   "channel_title": "Act as a channel for talking to Persona",
   "sends_as_user_title": "Send messages as you",
@@ -139,6 +144,8 @@
   "memory_source_detail": "Persona reads what it remembers about you, entry by entry, and decides itself which entries each conversation, task and Inbox reply may use, so sensitive ones stay in their space. What it used to add to your conversations by itself is no longer added",
   "disk_offload_title": "Offload items from your computers",
   "disk_offload_detail": "It can list what it already holds of each computer. Persona hands it files and folders only after you pick them on a computer's disk map and confirm, and it asks you again before installing anything on that computer",
+  "cloud_hosts_title": "Act on your cloud servers",
+  "cloud_hosts_detail": "It can list the servers of the accounts you set it up with and act on them. Persona asks it to start, stop, restart or snapshot one only after you confirmed",
   "assistant_data_title": "Add what it writes to what your assistant reads",
   "assistant_data_detail": "Text its program writes can go into the assistant's instructions and skills, an Agent's project background or Inbox triage and drafts, within size limits. You can switch each part off in its details"
 }

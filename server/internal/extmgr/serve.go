@@ -167,6 +167,7 @@ func (h *Manager) registerRoutes(api *http.ServeMux) {
 	api.HandleFunc("GET /api/v1/machines/{mid}/iphone", withMachine(h.getIPhone))
 	api.HandleFunc("PUT /api/v1/machines/{mid}/iphone", withMachine(h.putIPhone))
 	api.HandleFunc("POST /api/v1/machines/{mid}/iphone/{action}", withMachine(h.postIPhoneJob))
+	h.cloudMachineRoutes(api)
 	api.HandleFunc("GET /api/v1/iphone", h.getIPhoneList)
 	api.HandleFunc("PUT /api/v1/iphone/consent", h.putIPhoneConsent)
 	api.HandleFunc("POST /api/v1/iphone/try", h.postIPhoneTry)
@@ -570,6 +571,12 @@ func (h *Manager) hubCall(ctx context.Context, method string, params json.RawMes
 	case extwire.HubGitHubLogin:
 		login, known := h.githubLogin(ctx)
 		return map[string]any{"login": login, "known": known}, nil
+	case extwire.HubExtensionAuthLoopbackCallback:
+		var cb extwire.LoopbackAuthCallbackParams
+		if err := json.Unmarshal(params, &cb); err != nil {
+			return nil, &rpc.Error{Code: bus.CodeInvalidParams, Message: err.Error()}
+		}
+		return h.completeLoopbackAuthCallback(ctx, cb)
 	case extwire.HubSettingsList:
 		return map[string]any{"settings": h.settingsList()}, nil
 	case extwire.HubSettingsTool:
@@ -765,6 +772,7 @@ func (h *Manager) AgentTools(ctx context.Context, assistant bool) (agents, assis
 	if assistant {
 		assistantOnly = append(assistantOnly, h.computerTools()...)
 		assistantOnly = append(assistantOnly, h.browserTools()...)
+		assistantOnly = append(assistantOnly, h.cloudTools()...)
 		assistantOnly = append(assistantOnly, h.iphoneTools()...)
 		assistantOnly = append(assistantOnly, h.subscriptionTools()...)
 		assistantOnly = append(assistantOnly, h.orcaBotTools()...)
@@ -804,6 +812,8 @@ func (h *Manager) CallTool(ctx context.Context, machine, session, name string, a
 		return h.callComputerTool(ctx, session, name, args), true
 	case assistant && isBrowserTool(name):
 		return h.callBrowserTool(ctx, machine, session, name, args), true
+	case assistant && isCloudTool(name):
+		return h.callCloudTool(ctx, session, name, args), true
 	case assistant && isIPhoneTool(name):
 		return h.callIPhoneTool(ctx, session, name, args), true
 	case assistant && isSubscriptionTool(name):
@@ -850,6 +860,8 @@ func (h *Manager) ToolAccess(name string) (known, readOnly bool) {
 		return hp != nil, hp != nil
 	case isComputerTool(name), isBrowserTool(name), isIPhoneTool(name):
 		return true, false
+	case isCloudTool(name): // the hosts are read; an action is a write even when it only reads
+		return true, name == toolCloudHosts
 	case isSubscriptionTool(name):
 		return true, name == "subscription_list" || name == "subscription_get" ||
 			name == "subscription_sources" || name == "subscription_dry_run"

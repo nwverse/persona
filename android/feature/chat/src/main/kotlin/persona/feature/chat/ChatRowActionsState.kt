@@ -16,9 +16,11 @@ internal fun rememberChatRowActions(
     cwd: String?, onOpenPathState: ((String, Int?) -> Unit)?, onOpenImages: (List<persona.core.designsystem.ViewerImage>, Int) -> Unit,
     currentItems: () -> List<persona.core.contracts.Item>,
     menu: MessageMenuState, onRetry: () -> Unit, imageDescription: String,
+    canRetryEmpty: Boolean = false, onRetryEmpty: (String) -> Unit = {},
 ): ChatRowActions {
     val currentOpenPath by rememberUpdatedState(onOpenPathState)
-    return remember(key, repository, replyImages, localImages, photos, retryId, exhausted, onOpenPath != null, pathPresence, files, cwd) {
+    val currentRetryEmpty by rememberUpdatedState(onRetryEmpty)
+    return remember(key, repository, replyImages, localImages, photos, retryId, exhausted, onOpenPath != null, pathPresence, files, cwd, canRetryEmpty) {
         ChatRowActions(key, fullText = { item -> repository.fullText(key, item.id) },
             openPath = if (onOpenPath != null) ({ path, line -> currentOpenPath?.invoke(path, line) }) else null,
             paths = pathPresence,
@@ -29,6 +31,7 @@ internal fun rememberChatRowActions(
                 val directory = cwd.orEmpty().ifBlank { "~" }
                 ({ path -> "${key.machineId}\n$directory\n$path" to { pixels: Int -> sessionFiles.thumbnail(key.machineId, directory, path, pixels) } })
             }, viewerImage = { item, description -> chatViewerImage(key, item, repository, description) }, exhausted = exhausted,
-            replyImages = replyImages, localImages = localImages)
+            replyImages = replyImages, localImages = localImages,
+            onRetryEmpty = if (canRetryEmpty) ({ text -> currentRetryEmpty(text) }) else null)
     }
 }

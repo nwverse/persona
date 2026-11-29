@@ -34,6 +34,8 @@
     <string name="assistant_compact">コンテキストを圧縮</string>
     <string name="assistant_new_main">新しいメインチャット</string>
     <string name="assistant_clear_context">コンテキストをクリア</string>
+    <string name="assistant_clear_confirm_body">このチャットは返信中か、対応待ちのカードか未送信の添付ファイルがあります。クリアするとアーカイブされ、新しいコンテキストが始まります。アーカイブしたチャットは次の通知から開けます。</string>
+    <string name="assistant_context_cleared">コンテキストをクリアしました</string>
     <string name="assistant_clear_context_failed">コンテキストをクリアできませんでした：%1$s</string>
     <string name="assistant_archive">アーカイブ</string>
     <string name="assistant_archived">アーカイブ済み</string>
@@ -315,4 +317,10 @@
     <string name="assistant_starred_unstarred">スターを外しました</string>
     <string name="assistant_starred_undo">元に戻す</string>
     <string name="assistant_starred_action_failed">スターの更新に失敗しました</string>
+    <plurals name="assistant_undelivered_waiting">
+        <item quantity="other">%1$d 件のメッセージが未配信</item>
+    </plurals>
+    <plurals name="assistant_undelivered_expired">
+        <item quantity="other">%1$d 件のメッセージが届いていません。確認が必要です</item>
+    </plurals>
 </resources>

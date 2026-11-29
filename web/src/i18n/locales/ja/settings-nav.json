@@ -1,5 +1,6 @@
 {
   "tab_general": "一般",
+  "tab_messaging": "メッセージ",
   "tab_notifications": "通知",
   "tab_models": "モデル",
   "tab_providers": "モデルプロバイダー",
@@ -18,6 +19,7 @@
   "tab_devices": "デバイス",
   "tab_hub": "このハブ",
   "hint_general": "外観、ナビゲーション、翻訳",
+  "hint_messaging": "サイドバー表示、メッセージソース、AI アシスタント、コーディングエージェント",
   "hint_notifications": "通知と通知音のタイミング",
   "hint_shortcuts": "キーボードショートカット",
   "hint_advanced": "外観とハブの管理",

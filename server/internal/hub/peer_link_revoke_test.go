@@ -18,6 +18,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 func newPeerLinkTestHub(remoteID, credID string) *Hub {
@@ -114,7 +115,7 @@ func runPeerLinkHelloScenario(t *testing.T, dialerID, tokenID string, onHello fu
 	p.OnRequest = func(_ context.Context, method string, _ json.RawMessage) (any, error) {
 		if method == "hello" {
 			onHello(h)
-			return peerHello{HubID: remoteID, Name: "Remote", Epoch: 1}, nil
+			return peerHello{HubID: wireids.HubID(remoteID), Name: "Remote", Epoch: 1}, nil
 		}
 		return map[string]any{}, nil
 	}
@@ -268,7 +269,7 @@ func TestRunPeerLinkRejectsRevokedUnpairedAndStoppingDuringHello(t *testing.T) {
 							case entered <- struct{}{}:
 							default:
 							}
-							return peerHello{HubID: remoteID, Name: "Remote", Epoch: 1}, nil
+							return peerHello{HubID: wireids.HubID(remoteID), Name: "Remote", Epoch: 1}, nil
 						}
 						return map[string]any{}, nil
 					}

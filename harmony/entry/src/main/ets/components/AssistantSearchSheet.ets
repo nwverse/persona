@@ -15,13 +15,13 @@ import {
   AssistantSearchScope,
   AssistantSearchSessionInput,
   assistantSearchPath,
-  assistantSearchSnippetParts,
+  formatSearchSnippet,
   localAgentSearchMatches,
   localAssistantChatMatches,
   mergeAssistantSearchRows,
   parseAssistantSearchAnswer
 } from '../core/AssistantSearch';
-import { SearchTextPart } from '../core/PhoneSearchExcerpt';
+import { phoneSearchExcerpt, searchHitRanges, SearchTextPart } from '../core/PhoneSearchExcerpt';
 import { herdrTabName } from '../core/SessionNaming';
 import { ClientModel } from '../models/ClientModel';
 import { sidebarConversationTitle } from '../models/AssistantRecentChats';
@@ -214,6 +214,11 @@ export struct AssistantSearchSheet {
     this.onOpen(row, '');
   }
 
+  private hitSnippetParts(hit: AssistantSearchHit): SearchTextPart[] {
+    const formatted = formatSearchSnippet(hit.snippet, hit.ranges);
+    return phoneSearchExcerpt(formatted.text, searchHitRanges(formatted.ranges), this.env.fontScale);
+  }
+
   @Builder scopeSwitch() {
     Row({ space: Tokens.spaceXs }) {
       Button(tr('assistant_search_scope_chats'), { type: ButtonType.Capsule })
@@ -329,7 +334,7 @@ export struct AssistantSearchSheet {
           if (entry.hit && entry.hit.snippet) {
             Text() {
               ForEach(
-                assistantSearchSnippetParts(entry.hit.snippet, entry.hit.ranges, this.env.fontScale),
+                this.hitSnippetParts(entry.hit),
                 (part: SearchTextPart) => {
                   Span(part.text)
                     .fontWeight(part.matched ? FontWeight.Bold : FontWeight.Normal)

@@ -567,20 +567,21 @@ func SourceFromInjected(in *Injected) *MessageSource {
 type Injected struct {
 	// Level classifies supervision: info updates only, triage folds the turn, user is visible.
 	Level   string `json:"level,omitempty"`
-	Kind    string `json:"kind"`              // InjectedTaskNotice | InjectedFollowup | InjectedSystem
-	State   string `json:"state,omitempty"`   // task_notice: done|needs|interrupted|failed; followup: once|daily|interval|wake; system: lost_tasks|supervise|inbox|ask_answered|ask_expired|ask_closed
-	Title   string `json:"title,omitempty"`   // the task's, the scheduled task's, the inbox item's, what a woken agent waits for, or a question's answers
+	Kind    string `json:"kind"`              // InjectedTaskNotice | InjectedFollowup | InjectedSystem | InjectedExtensionEvent
+	State   string `json:"state,omitempty"`   // task_notice: done|needs|interrupted|failed; followup: once|daily|interval|wake; system: lost_tasks|supervise|inbox|ask_answered|ask_expired|ask_closed; extension_event: info|warning|critical
+	Title   string `json:"title,omitempty"`   // the task's, the scheduled task's, the inbox item's, the extension event's, what a woken agent waits for, or a question's answers
 	Machine string `json:"machine,omitempty"` // task_notice: where its agent runs (a name)
 	TodoID  string `json:"todo_id,omitempty"` // task_notice: the task, when the hub can tell
 	Line    string `json:"line"`              // the one line to show
-	Detail  string `json:"detail,omitempty"`  // followup once|daily|interval: what the task asks, as the user wrote it
+	Detail  string `json:"detail,omitempty"`  // followup once|daily|interval: what the task asks; extension_event: event body/action hint
 }
 
 // Injected kinds.
 const (
-	InjectedTaskNotice = "task_notice"
-	InjectedFollowup   = "followup"
-	InjectedSystem     = "system"
+	InjectedTaskNotice     = "task_notice"
+	InjectedFollowup       = "followup"
+	InjectedSystem         = "system"
+	InjectedExtensionEvent = "extension_event"
 )
 
 // Compact says how a compaction came about: Trigger "manual" (/compact) or "auto", and the context's size before it.

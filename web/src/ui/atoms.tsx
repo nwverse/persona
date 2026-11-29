@@ -424,6 +424,7 @@ export function Menu({
   headerAsWritten = false,
   focusScoped = false,
   container,
+  beforeBackClose,
 }: {
   items: MenuItem[];
   anchor: HTMLElement | null;
@@ -442,6 +443,8 @@ export function Menu({
   /** Where the menu is put instead of the page's body: a full-screen layer above the menus' own (the image editor),
    *  whose look (its `dark`) the menu then takes. */
   container?: Element | null;
+  /** A pending overlay's Back entry to release before this menu registers its own (lazy takeover). */
+  beforeBackClose?: () => void;
 }) {
   const id = useId();
   const [openPath, setSubs] = useState<Sub[]>([]); // one parent key per open submenu
@@ -463,7 +466,7 @@ export function Menu({
   });
   // On a narrow screen Back closes the menu first, like the drawer and the sheets, instead of leaving the page (#5132).
   // A row that opens a sheet or a panel takes the menu's entry over (back-close reuses an entry closed a tick before).
-  useCloseOnBack(true, onClose, useMedia(NARROW_QUERY));
+  useCloseOnBack(true, onClose, useMedia(NARROW_QUERY), 0, beforeBackClose);
 
   // Array children can change while open (for example, a chat review becomes available).
   // Follow the parent keys through the current inventory. Only a lazy loader owns a snapshot.
@@ -1234,7 +1237,7 @@ export function Dialog({
 
 /** A button on a toast ("Undo"): it runs, and the toast goes. */
 /** `sticky`: stays until it is closed or its button is used (a new version waiting, lib/new-version.ts). */
-export type ToastAction = { label: string; run: () => void; sticky?: boolean };
+export type ToastAction = { label: string; run: () => void; sticky?: boolean; durationMs?: number };
 /** `leaving`: timed out or closed, playing its exit before it is gone (the stack removes it when that ends). */
 type Toast = { id: number; text: string; tone: "info" | "error" | "ok"; action?: ToastAction; leaving?: boolean };
 let toasts: Toast[] = [];
@@ -1293,7 +1296,7 @@ export function toast(text: string, tone: Toast["tone"] = "info", action?: Toast
   toasts.filter((t) => !t.leaving).slice(0, -2).forEach((t) => dropToast(t.id));
   toasts = [...toasts, { id, text: shown.text, tone: shown.tone, action }];
   // One with a button stays long enough to reach it.
-  const ms = action ? 6000 : shown.tone === "error" ? 5200 : 2800;
+  const ms = action?.durationMs ?? (action ? 6000 : shown.tone === "error" ? 5200 : 2800);
   if (!action?.sticky) toastTimers.set(id, { left: ms, since: Date.now(), handle: toastsPaused ? undefined : setTimeout(() => dropToast(id), ms) });
   toastsChanged();
 }

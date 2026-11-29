@@ -857,15 +857,15 @@ export interface ModelRestore {
 
 /** Message provenance supplied by the assistant, not a group-chat member or a model role. */
 export interface MessageSource {
-  kind: "conversation" | "patrol" | "followup" | "supervision" | (string & {});
+  kind: "conversation" | "patrol" | "followup" | "supervision" | "extension" | (string & {});
   conversation_id?: string;
   title?: string;
 }
 
 /** What a message Persona wrote for the model is (docs/protocol/protocol.md "Messages injected by Persona"). */
 export interface Injected {
-  kind: "task_notice" | "followup" | "system" | (string & {});
-  /** task_notice: done | needs | interrupted | failed; followup: once | daily | interval | wake; system: lost_tasks | supervise */
+  kind: "task_notice" | "followup" | "system" | "extension_event" | (string & {});
+  /** task_notice: done | needs | interrupted | failed; followup: once | daily | interval | wake; system: lost_tasks | supervise; extension_event: info | warning | critical */
   state?: string;
   /** Supervision without a level is legacy triage; other injections remain informational. */
   level?: "info" | "triage" | "user";

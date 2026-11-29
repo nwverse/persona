@@ -298,10 +298,23 @@ type ChannelConfig struct {
 	DisplayName string `json:"display_name,omitempty"`
 	// BaseURL is the gateway's address.
 	BaseURL string `json:"base_url"`
-	// APIKey (write-only): the key or a secret reference; empty on an update keeps the one there.
+	// APIKey (write-only): the key itself; empty on an update keeps the one there. A secret reference here is
+	// refused: it goes in APIKeyReference.
 	APIKey string `json:"api_key,omitempty"`
+	// APIKeyReference (write-only): a secret reference (op://vault/item/field) the key is read from once, now, while
+	// the owner saves; the channel keeps the value sealed, and only an explicit rotation asks the reference again.
+	APIKeyReference string `json:"api_key_reference,omitempty"`
 	// HasKey says the channel has a key.
 	HasKey bool `json:"has_key,omitempty"`
+	// KeySource is where the key came from: "manual" (typed in) or "reference" (read from a secret provider); empty
+	// for no key, or one saved before the channel recorded it.
+	KeySource string `json:"key_source,omitempty"`
+	// KeyProvider is the provider extension a "reference" key was read from.
+	KeyProvider string `json:"key_provider,omitempty"`
+	// KeyFingerprintShort tells keys apart without showing one: a keyed hash of the value, cut short.
+	KeyFingerprintShort string `json:"key_fp_short,omitempty"`
+	// KeyRotatedAt is when the key was last entered or rotated.
+	KeyRotatedAt time.Time `json:"key_rotated_at,omitzero"`
 	// Headers (write-only): extra request headers, one "Name: value" a line; empty on an update keeps them.
 	Headers string `json:"headers,omitempty"`
 	// HasHeaders says the channel has headers.

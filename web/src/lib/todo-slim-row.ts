@@ -306,7 +306,7 @@ export function slimWaitCue(
       if (reason && !isRawTodoId(reason)) {
         return { tone: "muted", text: reason, testId: "todo-slim-cue" };
       }
-      return { tone: "muted", text: prereq ? t("todos.slim_wait_prereq") : t("todos.slim_wait_external"), testId: "todo-slim-cue" };
+      return { tone: "muted", text: prereq ? t("todos.slim_wait_prereq") : waitName("external"), testId: "todo-slim-cue" };
     }
     default: {
       if (dupPR) return gateFallbackCueForLine1PR(todo);

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -350,7 +351,7 @@ func (h *Hub) unpairPeer(ctx context.Context, hubID string, tell bool) (bool, er
 	if tell {
 		if l := h.peerLinkTo(hubID); l != nil {
 			cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-			_ = l.rpc.Call(cctx, "unpair", map[string]any{}, nil)
+			_, _ = buswire.Call(cctx, l.rpc, peerUnpairMethod, buswire.None{})
 			cancel()
 		}
 	}

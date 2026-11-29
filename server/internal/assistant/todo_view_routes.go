@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
-	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -26,12 +25,12 @@ import (
 // CapabilityTodoPlaces in its hello; the hub adds the counts and places of several managers up.
 
 // todosList is GET /api/v1/todos's answer: the rows, each with its view, the list's counts, optional todos_v2 shared
-// external blockers and board projection, and the cursor for closed rows beyond the bounded default window.
+// blockers and board projection, and the cursor for closed rows beyond the bounded default window.
 type todosList struct {
-	Todos          []listedTodo               `json:"todos"`
-	Counts         assistantwire.TodoCounts   `json:"counts"`
-	SharedBlockers []projection.SharedBlocker `json:"shared_blockers,omitempty"`
-	Board          *todoBoardProjection       `json:"board,omitempty"`
+	Todos          []listedTodo                      `json:"todos"`
+	Counts         assistantwire.TodoCounts          `json:"counts"`
+	SharedBlockers []assistantwire.TodoSharedBlocker `json:"shared_blockers,omitempty"`
+	Board          *todoBoardProjection              `json:"board,omitempty"`
 	// ClosedNextCursor and ClosedHasMore let a client ask the existing paginated read for closed rows older than the
 	// default window. They are absent when the whole closed list is already in Todos.
 	ClosedNextCursor string `json:"closed_next_cursor,omitempty"`
@@ -179,16 +178,17 @@ func (s *Service) viewedTodoRuns(ctx context.Context, id string, extension bool)
 		if extension {
 			// The requested row passed todoScoped. Its direction can also come from another row, so
 			// apply the extension's list visibility rules to the graph before resolving that field.
-			list, _, err = s.extensionRows(ctx, list, p)
+			visible, _, err := s.extensionRows(ctx, list, p)
 			if err != nil {
 				return listedTodo{}, nil, false, err
 			}
-			i = slices.IndexFunc(list, func(t listedTodo) bool { return t.ID == id })
-			if i == -1 {
-				return listedTodo{}, nil, false, nil
+			if vi := slices.IndexFunc(visible, func(t listedTodo) bool { return t.ID == id }); vi != -1 {
+				s.populateTodoEffectiveDirections(visible, s.todoDirectionLabels(ctx, cfg))
+				list, i = visible, vi
 			}
+		} else {
+			s.populateTodoEffectiveDirections(list, s.todoDirectionLabels(ctx, cfg))
 		}
-		s.populateTodoEffectiveDirections(list, s.todoDirectionLabels(ctx, cfg))
 	}
 	t := list[i]
 	t.Todo = s.withBrief(t.Todo)
@@ -213,6 +213,9 @@ func (s *Service) todoViewRoutes() {
 			apierr.WriteCode(w, http.StatusNotFound, "todo_not_found", i18n.Err("assistant-todos.not_found"))
 			return
 		}
+		if f := s.todoItemCopyHook; f != nil {
+			f(id)
+		}
 		ext := r.Header.Get(RoleHeader) == roleExtension
 		t, sessions, found, err := s.viewedTodoRuns(r.Context(), id, ext)
 		switch {
@@ -228,6 +231,9 @@ func (s *Service) todoViewRoutes() {
 			}
 			// Its runs' sessions as its view read them: the timeline asks no computer again.
 			item := todoItem{Todo: raw, TodoItemDetail: s.todoItemDetail(r.Context(), t.Todo, raw, sessions, ext)}
+			if ext && !s.extensionTodoAllowed(r.Context(), w, id, &t.Todo, sessionsReadMap(sessions)) {
+				return
+			}
 			if !ext {
 				item.Handoff = s.latestTodoContextHandoff(r.Context(), t.ID)
 			}

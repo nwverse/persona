@@ -269,6 +269,7 @@ type SnapshotTask struct {
 	ID, Title, State string
 	Machine, Session string // its latest agent, when it has one
 	Last             string // what that agent said last, in a line
+	PlacementWait    string // additional placement detail when another state takes precedence
 	// Doing: the step that agent is on (its latest tool call, transcript.Activity) while it works or has said nothing
 	// yet, and DoingFor how long that step has gone on ("3 minutes"), "" when unknown or not working.
 	Doing, DoingFor string

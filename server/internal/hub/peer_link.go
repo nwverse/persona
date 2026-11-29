@@ -13,9 +13,11 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/link"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/streams"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // A link between two paired hubs (docs/server/mesh.md "Mesh links"): a WebSocket on the TLS port of the hub that was dialed,
@@ -74,20 +76,12 @@ type peerOut struct {
 	params any
 }
 
-// peerHello is the first call each way on a link.
-type peerHello struct {
-	HubID   string `json:"hub_id"`
-	Name    string `json:"name"`
-	Version string `json:"version,omitempty"`
-	Epoch   int64  `json:"epoch"`
-}
-
 func (h *Hub) peerHello() peerHello {
 	ms := &h.mesh
 	ms.mu.Lock()
 	epoch := ms.epoch
 	ms.mu.Unlock()
-	return peerHello{HubID: h.hubID(), Name: h.hubName(), Version: h.version, Epoch: epoch}
+	return peerHello{HubID: wireids.HubID(h.hubID()), Name: h.hubName(), Version: h.version, Epoch: epoch}
 }
 
 func (l *peerLink) rttMS() int {
@@ -186,9 +180,12 @@ func (h *Hub) runPeerLink(parent context.Context, conn *websocket.Conn, hubID, d
 	go func() { served <- l.rpc.Serve(ctx, nc) }()
 
 	hctx, hcancel := context.WithTimeout(ctx, 10*time.Second)
-	err := l.rpc.Call(hctx, "hello", h.peerHello(), &l.info)
+	info, err := buswire.Call(hctx, l.rpc, peerHelloMethod, h.peerHello())
 	hcancel()
-	if err == nil && l.info.HubID != hubID {
+	if err == nil {
+		l.info = info
+	}
+	if err == nil && l.info.HubID != wireids.HubID(hubID) {
 		err = fmt.Errorf("the hub there is %q, not %q", l.info.HubID, hubID)
 	}
 	if err != nil {
@@ -335,7 +332,7 @@ func (h *Hub) nextLink(hubID string) *peerLink {
 
 func (h *Hub) peerRequest(ctx context.Context, l *peerLink, method string, params json.RawMessage) (any, error) {
 	switch method {
-	case "hello":
+	case peerMethodHello:
 		return h.peerHello(), nil
 	case "stream.open":
 		var p struct {
@@ -351,9 +348,9 @@ func (h *Hub) peerRequest(ctx context.Context, l *peerLink, method string, param
 			return nil, err
 		}
 		return h.meshRelay(ctx, l, req)
-	case "unpair":
+	case peerMethodUnpair:
 		go h.peerUnpaired(l.hubID)
-		return map[string]any{}, nil
+		return buswire.None{}, nil
 	}
 	return nil, fmt.Errorf("unknown method %s", method)
 }

@@ -80,9 +80,10 @@ func (c *Connector) ReplayMessages(ctx context.Context, chatID, start, end strin
 	if len(found) != len(wanted) {
 		return nil, fmt.Errorf("replay found %d of %d requested messages; narrow the time window", len(found), len(wanted))
 	}
+	ownApps := c.ownAppIDs(ctx, auth.AppID)
 	messages := make([]adapter.Message, 0, len(found))
 	for _, message := range found {
-		if isBoundAppMessage(message, auth.AppID) {
+		if strings.TrimSpace(message.Sender.ID) != auth.OpenID && isOwnAppMessage(message, ownApps) {
 			continue // Recovery must not turn our own bot's output back into work.
 		}
 		messages = append(messages, message)

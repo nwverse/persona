@@ -10,6 +10,7 @@ import { ago } from "../../lib/format";
 import { agreeLabel, canUninstall, isGitMarket, itemState, MARKET_SPEC_HINT, MARKET_SPEC_PLACEHOLDER, marketKind, marketKeys, marketLine, parseKeyList, specLabel, wantsGitHubToken, GITHUB_TOKEN_URL, isGitHubMarket, type CatalogItem, type Catalog, type Market } from "../../lib/extension-market";
 import { Button, cx, Dialog, IconButton, toast, useNow } from "../../ui/atoms";
 import { addMarket, addMarketKey, AdminError, errorText, getCatalog, getMarkets, installExtension, previewFromMarket, refreshMarket, removeMarket, removeMarketKey, setMarketToken, upgradeExtension } from "../api";
+import { useAdminExtensionAssistant } from "../extension-scope";
 import { AdminIcon } from "../icons";
 import { devDialog } from "../router";
 import type { ExtensionPreview } from "../types";
@@ -31,6 +32,7 @@ function TokenHint({ onFix }: { onFix: () => void }) {
 
 /** The markets and their catalog; `onChanged` when an extension was installed or upgraded (the list above reloads). */
 export function ExtensionMarkets({ onChanged }: { onChanged: () => void }) {
+  const assistantId = useAdminExtensionAssistant();
   const [markets, setMarkets] = useState<Market[] | null>(null);
   const [error, setError] = useState<unknown>(null);
   const [gone, setGone] = useState(false);
@@ -41,7 +43,7 @@ export function ExtensionMarkets({ onChanged }: { onChanged: () => void }) {
   const [catalogKey, setCatalogKey] = useState(0);
 
   const load = () =>
-    getMarkets().then(
+    getMarkets(assistantId).then(
       (l) => (setMarkets(l), setError(null)),
       (e) => {
         // a hub without markets (older: 404; no extension base or database: 503): no section at all
@@ -56,7 +58,7 @@ export function ExtensionMarkets({ onChanged }: { onChanged: () => void }) {
   const refresh = async (m: Market) => {
     setRefreshing(m.id);
     try {
-      put(await refreshMarket(m.id));
+      put(await refreshMarket(m.id, assistantId));
       setCatalogKey((k) => k + 1);
       toast(t("admin-pages-extensionmarket.reread", { name: m.name }), "ok");
     } catch (e) {
@@ -68,7 +70,7 @@ export function ExtensionMarkets({ onChanged }: { onChanged: () => void }) {
   };
   const remove = async (m: Market) => {
     try {
-      await removeMarket(m.id);
+      await removeMarket(m.id, assistantId);
       toast(t("admin-pages-extensionmarket.removed", { name: m.name }), "ok");
       changed();
     } catch (e) {
@@ -165,6 +167,7 @@ export function ExtensionMarkets({ onChanged }: { onChanged: () => void }) {
 }
 
 function MarketCatalog({ markets, onChanged }: { markets: Market[]; onChanged: () => void }) {
+  const assistantId = useAdminExtensionAssistant();
   const [q, setQ] = useState("");
   const [market, setMarket] = useState("");
   const [data, setData] = useState<Catalog | null>(null);
@@ -175,7 +178,7 @@ function MarketCatalog({ markets, onChanged }: { markets: Market[]; onChanged: (
   const load = (refresh = false) => {
     const n = ++seq.current;
     setLoading(true);
-    getCatalog(q, market, refresh).then(
+    getCatalog(q, market, refresh, assistantId).then(
       (c) => {
         if (n !== seq.current) return;
         setData(c);
@@ -268,6 +271,7 @@ function MarketCatalog({ markets, onChanged }: { markets: Market[]; onChanged: (
 
 /** Previews a catalog extension, then installs or upgrades exactly that preview. */
 function MarketInstallDialog({ item, onClose, onDone }: { item: CatalogItem | null; onClose: () => void; onDone: () => void }) {
+  const assistantId = useAdminExtensionAssistant();
   const [pv, setPv] = useState<ExtensionPreview | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -276,7 +280,7 @@ function MarketInstallDialog({ item, onClose, onDone }: { item: CatalogItem | nu
     setPv(null);
     setError("");
     setBusy(true);
-    previewFromMarket(item.market, item.id)
+    previewFromMarket(item.market, item.id, assistantId)
       .then(setPv, (e) => setError(errorText(e)))
       .finally(() => setBusy(false));
   };
@@ -287,7 +291,7 @@ function MarketInstallDialog({ item, onClose, onDone }: { item: CatalogItem | nu
     setBusy(true);
     setError("");
     try {
-      const p = pv.upgrade ? await upgradeExtension(item.id, pv) : await installExtension(pv);
+      const p = pv.upgrade ? await upgradeExtension(item.id, pv, assistantId) : await installExtension(pv, assistantId);
       toast(pv.upgrade ? t("admin-pages-extensionmarket.upgraded", { name: p.name, version: p.version ?? "" }) : t("admin-pages-extensionmarket.installed", { name: p.name }), "ok");
       onDone();
     } catch (e) {
@@ -330,6 +334,7 @@ function MarketInstallDialog({ item, onClose, onDone }: { item: CatalogItem | nu
 }
 
 function AddMarketDialog({ open, onClose, onAdded }: { open: boolean; onClose: () => void; onAdded: (m: Market) => void }) {
+  const assistantId = useAdminExtensionAssistant();
   const [spec, setSpec] = useState("");
   const [token, setToken] = useState("");
   const [keys, setKeys] = useState("");
@@ -344,7 +349,7 @@ function AddMarketDialog({ open, onClose, onAdded }: { open: boolean; onClose: (
     setBusy(true);
     setError("");
     try {
-      onAdded(await addMarket(spec.trim(), git ? undefined : token.trim() || undefined, parseKeyList(keys)));
+      onAdded(await addMarket(spec.trim(), git ? undefined : token.trim() || undefined, parseKeyList(keys), assistantId));
     } catch (e) {
       setError(errorText(e));
     } finally {
@@ -408,6 +413,7 @@ function AddMarketDialog({ open, onClose, onAdded }: { open: boolean; onClose: (
 }
 
 function TokenDialog({ market, onClose, onDone }: { market: Market | null; onClose: () => void; onDone: (m: Market) => void }) {
+  const assistantId = useAdminExtensionAssistant();
   const [token, setToken] = useState("");
   const [busy, setBusy] = useState<"" | "save" | "clear">("");
   const [error, setError] = useState("");
@@ -417,7 +423,7 @@ function TokenDialog({ market, onClose, onDone }: { market: Market | null; onClo
     setBusy(kind);
     setError("");
     try {
-      const m = await setMarketToken(market.id, kind === "save" ? token.trim() : "");
+      const m = await setMarketToken(market.id, kind === "save" ? token.trim() : "", assistantId);
       toast(kind === "save" ? t("admin-pages-extensionmarket.token_saved", { name: m.name }) : t("admin-pages-extensionmarket.token_cleared", { name: m.name }), "ok");
       onDone(m);
     } catch (e) {
@@ -476,6 +482,7 @@ function TokenDialog({ market, onClose, onDone }: { market: Market | null; onClo
 /** A private market's trusted public keys (docs/extensions/extensions.md "Private market keys"): listed whole (they are
  *  public), removed one at a time, added one at a time. Every change verifies the market's saved index again at once. */
 function KeysDialog({ market, onClose, onChanged }: { market: Market | null; onClose: () => void; onChanged: (m: Market) => void }) {
+  const assistantId = useAdminExtensionAssistant();
   const [key, setKey] = useState("");
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
@@ -507,7 +514,7 @@ function KeysDialog({ market, onClose, onChanged }: { market: Market | null; onC
           <Button tone="quiet" onClick={onClose}>
             {t("admin-pages-extensionmarket.done")}
           </Button>
-          <Button tone="primary" busy={busy === "add"} disabled={!key.trim() || !!busy} onClick={() => market && void run("add", () => addMarketKey(market.id, key.trim()))}>
+          <Button tone="primary" busy={busy === "add"} disabled={!key.trim() || !!busy} onClick={() => market && void run("add", () => addMarketKey(market.id, key.trim(), assistantId))}>
             {t("admin-pages-extensionmarket.add_key")}
           </Button>
         </>
@@ -530,7 +537,7 @@ function KeysDialog({ market, onClose, onChanged }: { market: Market | null; onC
                 <ConfirmButton
                   label={t("admin-pages-extensionmarket.remove_key_label", { key: k.key_id })}
                   confirm={t("admin-pages-extensionmarket.remove")}
-                  onConfirm={() => (market ? run("remove:" + k.key_id, () => removeMarketKey(market.id, k.key_id)) : undefined)}
+                  onConfirm={() => (market ? run("remove:" + k.key_id, () => removeMarketKey(market.id, k.key_id, assistantId)) : undefined)}
                 />
               </li>
             ))}

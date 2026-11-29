@@ -1,4 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
   codingAgentAvatarLabel,
@@ -8,9 +10,13 @@ import {
   resolveModelVendorMark,
   type CodingAgentAvatarSession,
 } from "../lib/coding-agent-avatar";
-import { CodingAgentAvatar, HostingEngineBadge } from "./CodingAgentAvatar";
+import { avatarParts, CodingAgentAvatar } from "./CodingAgentAvatar";
+import { HostingEngineBadge } from "./coding-agent-avatar-parts";
 import { AgentDeviceMark } from "../views/chat/ChatView";
 import type { Session } from "../lib/types";
+
+// the tables an avatar draws its mark and badge with come in a chunk of their own (#18057): in before these render
+beforeAll(() => avatarParts.load());
 
 describe("coding-agent-avatar resolvers", () => {
   it("maps model identifiers (including vendor-prefixed gateway IDs) to bundled vendor marks", () => {
@@ -28,7 +34,7 @@ describe("coding-agent-avatar resolvers", () => {
     expect(resolveModelVendorMark("")).toBeUndefined();
   });
 
-  it("maps known coding agents, Paseo provider launchers, and gateway model overrides accurately", () => {
+  it("keeps known coding agents fixed across model switches and falls back to model vendor only when agent is unknown", () => {
     expect(resolveCodingAgentAvatar({ agent: "claude", model: "claude-opus-5-5" }).mark).toBe("claude");
     expect(resolveCodingAgentAvatar({ agent: "codex", model: "gpt-5.4" }).mark).toBe("codex");
     expect(resolveCodingAgentAvatar({ agent: "agy", model: "gemini-3-pro" }).mark).toBe("agy");
@@ -40,10 +46,14 @@ describe("coding-agent-avatar resolvers", () => {
     expect(resolveCodingAgentAvatar({ agent: "paseo", launcher: "cursor", agent_label: "Cursor" }).mark).toBe("cursor");
     expect(resolveCodingAgentAvatar({ agent: "paseo", launcher: "traecli", agent_label: "TRAE CLI" }).mark).toBe("trae");
 
-    // Claude Code proxying another vendor's model reflects the model's vendor mark.
-    const proxied = resolveCodingAgentAvatar({ agent: "claude", model: "deepseek-r1" });
-    expect(proxied.mark).toBe("dsh");
-    expect(proxied.label).toBe("DeepSeek");
+    // Switching models inside Claude Code or Codex never swaps the Agent's own icon or name (Principle 5).
+    const proxiedClaude = resolveCodingAgentAvatar({ agent: "claude", model: "deepseek-r1" });
+    expect(proxiedClaude.mark).toBe("claude");
+    expect(proxiedClaude.label).toBe("Claude Code");
+
+    const proxiedCodex = resolveCodingAgentAvatar({ agent: "codex", model: "deepseek-r1" });
+    expect(proxiedCodex.mark).toBe("codex");
+    expect(proxiedCodex.label).toBe("Codex");
 
     // Unmarked custom harness running a recognized model uses the model vendor's mark.
     const customWithModel = resolveCodingAgentAvatar({ agent: "my-cli", agent_label: "My CLI", model: "kimi-k2" });
@@ -83,6 +93,11 @@ describe("coding-agent-avatar resolvers", () => {
     const blank = resolveCodingAgentAvatar({ agent: "paseo", launcher: "???" });
     expect(blank.mark).toBeNull();
     expect(blank.letter).toBe("?");
+
+    const barePaseo = resolveCodingAgentAvatar({ agent: "paseo" });
+    expect(barePaseo.mark).toBeNull();
+    expect(barePaseo.label).toBe("Agent");
+    expect(barePaseo.letter).toBe("A");
   });
 
   it("resolves hosting engines from host, space_kind, pane_id, and runtime source_instance_id", () => {
@@ -115,35 +130,39 @@ describe("coding-agent-avatar resolvers", () => {
 });
 
 describe("CodingAgentAvatar & HostingEngineBadge rendering", () => {
-  it("renders a 40px circular contact avatar with model mark and bottom-right engine badge", () => {
+  it("renders a bare colored Agent mark without circular disc and a bottom-right cutout engine badge", () => {
     const session: CodingAgentAvatarSession = { agent: "claude", model: "claude-opus-5-5", host: "orca" };
-    const html = renderToStaticMarkup(<CodingAgentAvatar session={session} size={40} />);
+    const html = renderToStaticMarkup(<CodingAgentAvatar session={session} size={28} />);
     expect(html).toContain('data-coding-agent-avatar="claude"');
     expect(html).toContain('data-hosting-engine="orca"');
     expect(html).toContain('data-agent-mark="claude"');
     expect(html).toContain('data-engine-badge="orca"');
     expect(html).toContain('aria-label="Claude Code · Orca"');
     expect(html).toContain('title="Claude Code · Orca"');
-    expect(html).toContain("width:40px;height:40px");
-    // Engine badge is positioned at bottom-right with a surface ring.
-    expect(html).toMatch(/data-engine-badge="orca"[^>]*class="[^"]*-right-0\.5 -bottom-0\.5/);
-    // Does not draw the CLI </> sub-badge inside the contact avatar so it never collides with the engine badge.
+    expect(html).toContain("width:28px;height:28px");
+    // No circular well disc around the mark.
+    expect(html).not.toContain("bg-surface text-ink shadow-hairline");
+    // Engine badge sits at bottom-right with a cutout drop-shadow halo and CSS token mask color.
+    expect(html).toMatch(/data-engine-badge="orca"[^>]*class="[^"]*-right-1 -bottom-0\.5/);
+    expect(html).toContain("var(--engine-orca)");
+    expect(html).toContain("drop-shadow");
+    // Does not draw the CLI </> sub-badge inside the avatar so it never collides with the engine badge.
     expect(html).not.toContain('data-agent-badge="cli"');
   });
 
-  it("renders distinct vector glyphs for every known hosting engine and a letter fallback for custom hosts", () => {
+  it("renders distinct vector silhouettes for every known hosting engine and a letter fallback for custom hosts", () => {
     const svgs = KNOWN_HOSTING_ENGINES.map((id) => {
       const engine = resolveHostingEngine({ host: id })!;
-      return renderToStaticMarkup(<HostingEngineBadge engine={engine} size={16} />);
+      return renderToStaticMarkup(<HostingEngineBadge engine={engine} size={14} />);
     });
     expect(new Set(svgs).size).toBe(KNOWN_HOSTING_ENGINES.length);
 
     const customHtml = renderToStaticMarkup(
-      <HostingEngineBadge engine={resolveHostingEngine({ host: "zephyr" })!} size={16} />,
+      <HostingEngineBadge engine={resolveHostingEngine({ host: "zephyr" })!} size={14} />,
     );
     expect(customHtml).toContain('data-engine-badge="zephyr"');
     expect(customHtml).toContain('data-engine-kind="custom"');
-    expect(customHtml).toContain("background-color:var(--engine-custom)");
+    expect(customHtml).toContain("color:var(--engine-custom)");
     expect(customHtml).toContain(">Z</span>");
   });
 
@@ -151,13 +170,13 @@ describe("CodingAgentAvatar & HostingEngineBadge rendering", () => {
     const html = renderToStaticMarkup(
       <CodingAgentAvatar
         session={{ agent: "codex", model: "gpt-5.4", host: "herdr" }}
-        size={40}
+        size={28}
         ring="canvas"
         status={{ state: "needs_you" }}
       />,
     );
     expect(html).toMatch(/data-avatar-status="needs_you"[^>]*class="[^"]*-top-0\.5 -right-0\.5/);
-    expect(html).toMatch(/data-engine-badge="herdr"[^>]*class="[^"]*-right-0\.5 -bottom-0\.5/);
+    expect(html).toMatch(/data-engine-badge="herdr"[^>]*class="[^"]*-right-1 -bottom-0\.5/);
     expect(html).toContain("ring-canvas");
     // The outer wrapper must NOT carry role="img", otherwise ARIA hides the nested StatusMark from screen readers.
     expect(html).toContain('<span title="Codex · herdr" data-coding-agent-avatar="codex"');
@@ -202,5 +221,21 @@ describe("CodingAgentAvatar & HostingEngineBadge rendering", () => {
     expect(html).toContain('data-engine-badge="paseo"');
     expect(html).toContain("data-agent-remote");
     expect(html).toContain("Antigravity CLI · Paseo");
+  });
+
+  it("ships compact monochrome cutout marks for Orca, Herdr, Herdr App, T3 Code, and Paseo as external mask SVGs", () => {
+    const readEngine = (name: string) => readFileSync(fileURLToPath(new URL(`./engines/${name}.svg`, import.meta.url)), "utf8");
+    const orca = readEngine("orca");
+    const herdr = readEngine("herdr");
+    const herdrCore = readEngine("herdr-core");
+    const t3 = readEngine("t3code");
+    const paseo = readEngine("paseo");
+    for (const svg of [orca, herdr, herdrCore, t3, paseo]) {
+      expect(svg).toContain("<path ");
+      expect(svg).toContain("#000");
+      expect(svg).not.toContain("<circle");
+      expect(svg.length).toBeLessThan(4096);
+    }
+    expect(herdr).not.toBe(herdrCore);
   });
 });

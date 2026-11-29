@@ -83,7 +83,7 @@ func (e *Engine) commitProject(snapshot *Project, input projectInput, d projectD
 	summary := input.Summary
 	if strings.TrimSpace(d.Summary) != "" && !taggingFieldLocked(&current.Tagging, "summary") {
 		path := s.path(KindProject, current.Slug, "summary.md")
-		next := []byte(strings.TrimSpace("# "+current.Name+"\n\n"+d.Summary) + "\n")
+		next := []byte(strings.TrimSpace("# "+current.Name+"\n\n"+stripLeadingH1(d.Summary)) + "\n")
 		old, _ := os.ReadFile(path)
 		if !bytes.Equal(old, next) {
 			if err = writeFile(path, next); err != nil {
@@ -109,4 +109,18 @@ func (e *Engine) commitProject(snapshot *Project, input projectInput, d projectD
 	}
 	metadataChanged = true
 	return nil
+}
+
+// stripLeadingH1 removes a redundant top-level "# ..." heading from a model-generated summary body
+// so commitProject does not emit duplicate H1 headers above the project's canonical title.
+func stripLeadingH1(s string) string {
+	s = strings.TrimSpace(s)
+	if !strings.HasPrefix(s, "# ") {
+		return s
+	}
+	_, rest, ok := strings.Cut(s, "\n")
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(rest)
 }

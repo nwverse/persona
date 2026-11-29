@@ -20,6 +20,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import persona.core.contracts.AgentState
+import persona.core.contracts.Interaction
 import persona.core.contracts.AssistantFeedEvent
 import persona.core.contracts.AssistantViewActionEvent
 import persona.core.contracts.AssistantViewBlockEvent
@@ -625,12 +626,18 @@ class TasksStore(
             val page = reader.read(since, cursor)
             val heldCards = result.taskCards
             val pageCards = page.taskCards
-            result = page.copy(items = result.items + page.items, plans = result.plans + page.plans,
+            result = page.copy(
+                items = result.items + page.items,
+                plans = result.plans + page.plans,
+                views = result.views + page.views,
+                viewActions = result.viewActions + page.viewActions,
+                viewBlocks = if (page.viewBlocks.isEmpty()) result.viewBlocks else (result.viewBlocks + page.viewBlocks).distinct(),
                 taskCards = when {
                     heldCards == null -> pageCards
                     pageCards == null -> heldCards
                     else -> heldCards + pageCards
-                })
+                },
+            )
             val next = page.nextCursor
             if (next.isNullOrEmpty()) return result // Missing: an older hub; empty: explicit EOF, even on a full page.
             check(seen.add(next)) { "Repeated feed cursor" }
@@ -740,22 +747,30 @@ class TasksStore(
         }
     }
 
-    fun stateOf(todo: Todo, sessions: List<Session>): TaskState =
-        stateOfAgents(todo, agentsOf(todo, sessions))
+    fun stateOf(todo: Todo, sessions: List<Session>, pending: List<Interaction> = emptyList()): TaskState =
+        stateOfAgents(todo, agentsOf(todo, sessions), pending)
 
-    fun stateOfAgents(todo: Todo, agents: List<Session>): TaskState {
+    fun stateOfAgents(todo: Todo, agents: List<Session>, pending: List<Interaction> = emptyList()): TaskState {
+        val pendingCards = indexPendingCards(pending)
+        val states = agents.map { todoAgentState(it.key, it, pendingCards) }
+        val supervisorWork = pendingCards.isNotEmpty() && agents.any { cardOwner(it.key, pendingCards) == CardOwner.Supervisor }
         val waiting = agents.size > 1 && agents.any { it.waitsWithoutBackground() && Interruption.of(it)?.invalid != true }
         val interrupted = agents.any { it.interrupted && (agents.size == 1 || Interruption.of(it)?.invalid == true || !it.waitsWithoutBackground()) }
-        return TaskState.of(todo, agents.map { it.agentState }, interrupted, waiting)
+        return TaskState.of(todo, states, interrupted, waiting, supervisorWork = supervisorWork)
     }
 
     /** The agent to open first: the one waiting for the user, then one cut off (#1516), then working, then the latest. */
-    fun lead(todo: Todo, sessions: List<Session>): Session? =
-        leadOfAgents(agentsOf(todo, sessions))
+    fun lead(todo: Todo, sessions: List<Session>, pending: List<Interaction> = emptyList()): Session? =
+        leadOfAgents(agentsOf(todo, sessions), pending)
 
-    fun leadOfAgents(agents: List<Session>): Session? =
-        agents.minWithOrNull(compareBy<Session>({ it.agentState != AgentState.NeedsYou }, { !it.interrupted },
-            { it.agentState.priority }).thenByDescending { it.updatedAt.orEmpty() })
+    fun leadOfAgents(agents: List<Session>, pending: List<Interaction> = emptyList()): Session? {
+        val pendingCards = indexPendingCards(pending)
+        return agents.minWithOrNull(compareBy<Session>(
+            { todoAgentState(it.key, it, pendingCards) != AgentState.NeedsYou },
+            { !it.interrupted },
+            { todoAgentState(it.key, it, pendingCards).priority },
+        ).thenByDescending { it.updatedAt.orEmpty() })
+    }
 
     /** [edits] is "Edit": the plan's tasks as the user changed them, by index (null: as planned). */
     fun startPlan(plan: TaskPlan, remember: Boolean, onError: (Throwable) -> Unit, edits: List<PlanTask>? = null, manager: String? = null) = act(plan.id, onError) {

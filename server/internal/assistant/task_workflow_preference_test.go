@@ -263,6 +263,13 @@ func TestTaskPlanSharedBranchMultiRepoInfersContainerWorkspace(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	h.f.nodes["fs.stat"] = func(_ string, raw json.RawMessage) (any, error) {
+		return directoryStats(statRequestPath(t, raw), "missing"), nil
+	}
+	if err := h.s.checkPlanDirectory(t.Context(), PlanTask{Machine: "box", Cwd: "/obsolete", ReuseTodo: todo.ID}); err != nil {
+		t.Fatalf("missing source cwd must not prevent a prepared container: %v", err)
+	}
+
 	// Plan without workspace and without cwd: shared_branch infers workspace.container for the multi-repo to-do.
 	raw, _ := json.Marshal(map[string]any{
 		"tasks": []any{

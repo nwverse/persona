@@ -1,5 +1,48 @@
 # Lessons: web UI and interactions
 
+## Inline marks and click-only modules on the first screen: measure each move (#18057)
+
+The first screen went 4,270 B over `FIRST_SCREEN_BUDGET` in ja from four features. Moving their code behind
+`lib/on-demand.ts` gave back very different amounts, measured with the build's own count on one base: the approval rules
+of a "Needs you" row −1,360 B (with `lib/command-prompt.ts`, so the chat's cards ask `isCommandPrompt` without the rest of
+`lib/command-ask.ts`), an avatar's vendor and engine tables −521 B, a single Agent menu's layout −63 B. NavPageIcon gave
+nothing: it already loads its artwork on demand, and what is left is the sidebar passing the icon's address. The shared
+helper cost 80 B on its own, so it pays only once several loaders use it. The largest win was not code: six Agent marks and
+two connector marks that Vite inlined as data URIs (under `assetsInlineLimit`) were about 3.6 KB of every first screen;
+as `?no-inline` files they load beside it. Such a mark keeps its final box from the first frame, so nothing moves when the
+file lands, and falls back to its letter or generic icon on a failed load (`ui/mark-file.ts`); a mask cannot report a
+failure, so a probe `Image` asks for the file once a page. Tests that open a menu or read an avatar right after rendering
+load the module first (`agentMenuLayout.load()`, `avatarParts.load()`, `approvalRules.load()`), and one test per loader
+checks what shows before it is in. React 19's `renderToStaticMarkup` puts an image preload `<link>` before an `<img>` of a
+file, which a test reading the first tag has to skip.
+
+Moving a module off the first screen can push the idle tier over `IDLE_TIER_BUDGET` instead (#18099): an idle
+`lazyPage` (the palette) that imports it now counts its chunk. #18087's `lib/shortcut-catalog.ts` added 640 B there.
+Give the idle page a module with only what it reads (`lib/shortcut-labels.ts`): files under 1 KB count raw bytes, not
+gzip, so every name it does not need costs. Read the idle line of the build after any first-screen move.
+
+## Split a click-only overlay without moving its owner state
+
+A lazy overlay saves useful first-screen code only when its items and rendering move too. Keep the button or chip,
+row state, draft and dialog hosts eager; move the portal, positioning and item builders to `lazyOverlay`, with small
+shared definitions in an eager module instead of a dynamic-import cycle. Leave entangled menus alone when their dialogs
+must survive closing. Install dismissal listeners in the trigger handler: a suspended child may not commit the parent's
+effect in time, and a popover must not appear after an outside-click or Escape already cancelled it. Keep the eager
+component's Tab, narrow-screen Back, IME and focus rules too (`openOverlay`, `composing`); do not replace them with a
+simplified Escape handler. Let the lazy child release the pending Back entry before it registers its own
+(`beforeBackClose`), follow width changes with the lazy page's `ready()` state rather than arming only at the trigger,
+and check both mount and close depths so a loaded menu never leaves a dead second entry. Test the deferred cases, and
+make synchronous unit suites preload the new boundary; the browser check still opens the real chunk.
+New files need the named text tokens, not hard-coded pixel sizes with a zero font-ratchet baseline.
+
+## Narrow startup locale entries against the built cold chunks
+
+A source import walk is not enough: Rollup can retain a different set of exports. Check the built cold application
+chunks (not the generated catalog chunks) with the same key-literal scan as `startupGaps`, and keep every dynamic prefix
+they name. Startup entries are prefixes, so `sidepanel.back` also keeps `background`, and `lib-workflows.agent` keeps
+`agents_progress` and `agent_failed`. Pin the exact eager set in a test, then let the production build prove no cold
+chunk needs a deferred key.
+
 ## Idle app ownership still needs takeover confirmation (#17419)
 
 A Codex takeover plan's `running` and `app_owned` flags describe different things. An idle app-owned session still
@@ -23,6 +66,12 @@ A channel read updates the current configuration document under one resource key
 different component tree at the split-pane breakpoint discards unsaved input. A committed PUT acknowledges the edit even
 when a GET overlaps it. Read again after the PUT to reconcile the displayed state and ignore the overlapping reply once
 that follow-up starts.
+
+## Extension view parsing belongs with the response readers (#18029)
+
+The sidebar needs slot metadata, and idle extension renderers need presentation helpers. Keep both independent of the
+declarative view decoder so opening the shell and preloading the renderer can skip parsing code. Check both the
+language-specific first-screen budgets and the idle budget in the same production build.
 
 ## Configuration editors share the resource's write order (#17762)
 
@@ -1452,6 +1501,12 @@ invalidation in that opener module; import resolution and child-request assembly
 from the lazy menu (#3223).
 Check the real production bundle against the fixed main baseline and retain the
 same owner, manager, host and workspace safety checks.
+
+The same boundary applies to keyboard shortcuts and node menus: the eager dispatcher and tree need only structural
+ids, chords and node shapes, while localized names and action builders belong to the lazy palette/settings/menu. The
+startup guard scans every locale-looking literal, not only `t(...)` calls, so merely renaming a label to a key in cold
+data saves nothing. Controlled menu variants should use the same lazy view with injected actions/dependencies rather
+than importing the action builder back into the opener; this also keeps default hub dependencies untouched in tests.
 
 ## Preserve workspace controls when adopting shared fold motion
 

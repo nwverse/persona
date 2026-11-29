@@ -1,0 +1,21 @@
+{
+  "summary_reads_one": "Read {count} file",
+  "summary_reads_other": "Read {count} files",
+  "summary_edits_one": "{count} edit",
+  "summary_edits_other": "{count} edits",
+  "summary_cmds_one": "Ran {count} command",
+  "summary_cmds_other": "Ran {count} commands",
+  "summary_searches_one": "{count} search",
+  "summary_searches_other": "{count} searches",
+  "summary_agents_one": "{count} subagent",
+  "summary_agents_other": "{count} subagents",
+  "summary_other_one": "{count} action",
+  "summary_other_other": "{count} actions",
+  "summary_sep": ", ",
+  "cluster_read_one": "Read {count} file in a row",
+  "cluster_read_other": "Read {count} files in a row",
+  "cluster_search_one": "{count} consecutive search",
+  "cluster_search_other": "{count} consecutive searches",
+  "cluster_command_one": "Ran {count} command in a row",
+  "cluster_command_other": "Ran {count} commands in a row"
+}
