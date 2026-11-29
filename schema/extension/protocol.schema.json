@@ -27,7 +27,7 @@
     },
     "ErrorCode": {
       "type": "string",
-      "enum": ["not_initialized", "unknown_method", "wrong_protocol", "no_capability", "no_contribution", "permission_denied", "timeout", "unsupported"]
+      "enum": ["not_initialized", "unknown_method", "wrong_protocol", "no_capability", "no_contribution", "permission_denied", "browser_site_denied", "browser_site_guard_unavailable", "timeout", "unsupported"]
     },
     "Method": {
       "description": "Methods of the base; every other method is <namespace>.<method>, the namespace an extension point's.",
