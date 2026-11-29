@@ -40,12 +40,18 @@ const FOLDERS: Record<string, unknown> = {
   "/srv/work/beta": { path: "/srv/work/beta", parent: "/srv/work", entries: [entry("/srv/work/beta", "src")] },
   "/srv": { path: "/srv", parent: "/", entries: [entry("/srv", "work")] },
   "/": { path: "/", parent: "/", entries: [entry("", "srv")] },
+  "C:\\Users\\me": { path: "C:\\Users\\me", parent: "C:\\Users", entries: [{ name: "code", path: "C:/Users/me/code" }] },
+  "C:\\Users": { path: "C:\\Users", parent: "C:\\", entries: [{ name: "me", path: "C:\\Users\\me" }] },
+  "C:\\": { path: "C:\\", parent: "", entries: [{ name: "Users", path: "C:\\Users" }] },
+  "C:\\Users\\me\\code": { path: "C:\\Users\\me\\code", parent: "C:\\Users\\me", entries: [] },
+  "D:\\": { path: "D:\\", parent: "", entries: [{ name: "Projects", path: "D:\\Projects" }] },
 };
 let asked: string[];
 let host: HTMLDivElement;
 let root: Root;
 const tick = (ms = 0) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
-const field = () => [...host.querySelectorAll<HTMLInputElement>("input")].find((i) => i.placeholder === t("newagent.folder_placeholder"))!;
+const field = () => [...host.querySelectorAll<HTMLInputElement>("input")].find((i) =>
+  i.placeholder === t("newagent.folder_placeholder") || i.placeholder === t("newagent.folder_placeholder_windows"))!;
 async function typeFolder(value: string) {
   await act(async () => {
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(field(), value);
@@ -79,6 +85,17 @@ beforeEach(async () => {
   vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
     const url = new URL(String(input), "http://hub.invalid");
+    if (url.pathname.endsWith("/files/roots")) {
+      return json({
+        home: "C:\\Users\\me",
+        os: "windows",
+        roots: [
+          { id: "home", label: "$HOME", path: "C:\\Users\\me", kind: "home", exists: true },
+          { id: "drive:c", label: "C:", path: "C:\\", kind: "drive", exists: true },
+          { id: "drive:d", label: "D:", path: "D:/", kind: "drive", exists: true },
+        ],
+      });
+    }
     if (!url.pathname.endsWith("/dirs")) return json({});
     const path = url.searchParams.get("path") ?? "";
     asked.push(path);
@@ -101,6 +118,8 @@ afterEach(async () => {
 
 describe("NewAgent breadcrumb path picker and Browse/Recent views (#14595)", () => {
   it("opens in Browse view with clickable breadcrumbs and immediate subfolders, keeping Recent secondary", async () => {
+    expect(field().placeholder).toBe(t("newagent.folder_placeholder"));
+    expect(host.querySelector(`select[aria-label="${t("newagent.drive_selector")}"]`)).toBeNull();
     expect(breadcrumbLabels()).toEqual(["~"]);
     expect(rows()).toEqual(["notes", "code"]);
     expect(tab(t("newagent.browse"))?.getAttribute("aria-selected")).toBe("true");
@@ -242,5 +261,35 @@ describe("NewAgent folder list follows the folder field (#9452)", () => {
     expect(asked.slice(-2)).toEqual(["/srv/work/gone", ""]);
     expect(breadcrumbLabels()).toEqual(["~"]);
     expect(rows()).toEqual(["notes", "code"]);
+  });
+
+  it("uses Windows breadcrumbs, drive selection, drive-root Up, and normalized selection paths", async () => {
+    state.machines = [{ id: "computer", name: "Windows", online: true, os: "windows" }];
+    localStorage.setItem("new.cwd.computer", "C:\\Users\\me");
+    recentList = [];
+    await reopen();
+
+    expect(field().placeholder).toBe(t("newagent.folder_placeholder_windows"));
+    expect(breadcrumbLabels()).toEqual([t("newagent.this_pc"), "C:\\", "Users", "me"]);
+    const driveSelect = host.querySelector<HTMLSelectElement>(`select[aria-label="${t("newagent.drive_selector")}"]`)!;
+    expect([...driveSelect.options].map((option) => option.value)).toEqual(["", "C:\\", "D:\\"]);
+
+    const code = folderRows().find((row) => row.title === "C:/Users/me/code")!;
+    await act(async () => code.click());
+    await tick();
+    expect(field().value).toBe("C:\\Users\\me\\code");
+    expect(asked.at(-1)).toBe("C:\\Users\\me\\code");
+
+    await act(async () => breadcrumbButtons().find((b) => b.dataset.breadcrumbPath === "C:\\")!.click());
+    await tick();
+    await act(async () => upButton()!.click());
+    expect(host.querySelector('[data-testid="new-agent-drives"]')).not.toBeNull();
+    expect(rows()).toEqual(["C:", "D:"]);
+
+    const dDrive = folderRows().find((row) => row.title === "D:\\")!;
+    await act(async () => dDrive.click());
+    await tick();
+    expect(field().value).toBe("D:\\");
+    expect(asked.at(-1)).toBe("D:\\");
   });
 });

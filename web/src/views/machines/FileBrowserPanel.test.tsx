@@ -36,7 +36,17 @@ let calls: Array<{ url: string; method: string; body?: string }>;
 let tailCalls = 0;
 let writeMode: "ok" | "conflict" | "plain-409" = "ok";
 let listDirPath = "/home/dev";
+let listParent = "/home";
+let windowsMode = false;
 let createRequire412Once = false;
+
+const WINDOWS_FOLDERS: Record<string, { parent: string; entries: Array<{ name: string; path: string }> }> = {
+  "C:\\Users\\dev": { parent: "C:\\Users", entries: [{ name: "project", path: "C:\\Users\\dev\\project" }] },
+  "C:\\Users": { parent: "C:\\", entries: [{ name: "dev", path: "C:\\Users\\dev" }] },
+  "C:\\": { parent: "", entries: [{ name: "Users", path: "C:\\Users" }] },
+  "D:\\": { parent: "", entries: [{ name: "Projects", path: "D:\\Projects" }] },
+  "D:\\Projects": { parent: "D:\\", entries: [] },
+};
 
 const flush = async () => {
   for (let i = 0; i < 6; i++) {
@@ -60,6 +70,17 @@ function stubHub(input: RequestInfo | URL, init?: RequestInit): Promise<Response
   calls.push({ url, method, body });
 
   if (url.includes("/files/roots")) {
+    if (windowsMode) {
+      return Promise.resolve(json({
+        home: "C:\\Users\\dev",
+        os: "windows",
+        roots: [
+          { id: "home", label: "$HOME", path: "C:\\Users\\dev", kind: "home", exists: true },
+          { id: "drive:c", label: "C:", path: "C:\\", kind: "drive", exists: true },
+          { id: "drive:d", label: "D:", path: "D:\\", kind: "drive", exists: true },
+        ],
+      }));
+    }
     return Promise.resolve(json({
       home: "/home/dev",
       os: "linux",
@@ -72,11 +93,24 @@ function stubHub(input: RequestInfo | URL, init?: RequestInit): Promise<Response
   }
   if (url.includes("/files/list")) {
     const reqPath = new URL(url, "http://localhost").searchParams.get("path") ?? "";
-    const curPath = reqPath.endsWith("/logs") || reqPath.endsWith("/logs-archived") ? reqPath : listDirPath;
+    const curPath = windowsMode ? reqPath : reqPath.endsWith("/logs") || reqPath.endsWith("/logs-archived") ? reqPath : listDirPath;
+    if (windowsMode) {
+      const folder = WINDOWS_FOLDERS[curPath];
+      if (!folder) return Promise.resolve(json({ error: "not found" }, 404));
+      return Promise.resolve(json({
+        path: curPath,
+        canonical_path: curPath,
+        parent: folder.parent,
+        total: folder.entries.length,
+        entries: folder.entries.map((entry) => ({
+          ...entry, kind: "dir", size: 4096, mode: "drwxr-xr-x", perm: 0o755, mtime: "2026-11-20T00:00:00Z",
+        })),
+      }));
+    }
     return Promise.resolve(json({
       path: curPath,
       canonical_path: curPath,
-      parent: "/home",
+      parent: listParent,
       total: 6,
       entries: [
         { name: "logs", path: `${curPath}/logs`, kind: "dir", size: 4096, mode: "drwxr-xr-x", perm: 0o755, mtime: "2026-11-20T00:00:00Z" },
@@ -271,6 +305,8 @@ beforeEach(() => {
   tailCalls = 0;
   writeMode = "ok";
   listDirPath = "/home/dev";
+  listParent = "/home";
+  windowsMode = false;
   createRequire412Once = false;
   FakeXHR.last = null;
   setToken("tok-test");
@@ -345,6 +381,8 @@ describe("FileBrowserPanel", () => {
     expect(host.textContent).toContain("$HOME");
     expect(host.textContent).toContain("persona");
     expect(host.textContent).toContain(".config");
+    expect(host.querySelector('[data-testid^="machine-drive-"]')).toBeNull();
+    expect(host.textContent).not.toContain(t("machines-files.this_pc"));
 
     const envRow = host.querySelector<HTMLButtonElement>('[data-testid="file-entry-.env"]');
     expect(envRow).not.toBeNull();
@@ -377,6 +415,34 @@ describe("FileBrowserPanel", () => {
     expect(btn, `button matching ${pattern}`).toBeTruthy();
     return btn as HTMLButtonElement;
   };
+
+  it("shows Windows drive roots and breadcrumbs, and makes Up at a drive root open the drive list", async () => {
+    windowsMode = true;
+    const windowsMachine: Machine = { id: "m1", name: "Windows", online: true, os: "windows" };
+    act(() => root.render(<FileBrowserPanel machines={[windowsMachine]} path={"C:\\Users\\dev"} />));
+    await flush();
+
+    const pathInput = host.querySelector<HTMLInputElement>(`input[aria-label="${t("machines-files.path_label")}"]`)!;
+    expect(pathInput.value).toBe("C:\\Users\\dev");
+    expect(host.querySelector('[data-testid="machine-drive-C:"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="machine-drive-D:"]')).not.toBeNull();
+    expect([...host.querySelectorAll("[data-machine-crumb]")].map((node) => node.textContent)).toEqual([
+      t("machines-files.this_pc"), "C:\\", "Users", "dev",
+    ]);
+
+    const driveRootCrumb = [...host.querySelectorAll<HTMLButtonElement>("[data-machine-crumb]")].find((node) => node.textContent === "C:\\")!;
+    await act(async () => driveRootCrumb.click());
+    await flush();
+    expect(pathInput.value).toBe("C:\\");
+
+    await act(async () => findButton(new RegExp(`^${t("machines-files.up")}$`)).click());
+    expect(host.querySelector('[data-testid="machine-drives"]')).not.toBeNull();
+    const driveRow = [...host.querySelectorAll<HTMLButtonElement>('[data-testid="machine-drives"] button')].find((node) => node.textContent?.includes("D:") && node.textContent?.includes("D:\\"))!;
+    await act(async () => driveRow.click());
+    await flush();
+    expect(pathInput.value).toBe("D:\\");
+    expect(calls.some((call) => call.url.includes("/files/list?path=D%3A%5C"))).toBe(true);
+  });
 
   it("edits text with pre-save diff confirmation, sensitive warning gate, CAS tokens, and conflict handling", async () => {
     act(() => root.render(<FileBrowserPanel machines={onlineMachines} />));
