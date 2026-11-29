@@ -5048,6 +5048,9 @@ own model). The everyday answer is the first page; each later page is one step m
   Connections with the provider list first, exactly as before the pages, and shows no Pools page.
 - **Nothing moves out of reach**: no setting was removed or changed meaning, and every address from before the pages
   opens the page that holds what it names (`docs/web/web.md`, "Settings › Models is four pages").
+- **Looking at another page loses nothing**: a page that was opened stays as it was left (a draft, an open editor)
+  while the tab is open. Pages that replace one long page must keep this, since on the long page nothing was lost by
+  scrolling away.
 - **When a Settings tab becomes pages**: when it holds several ideas a person must tell apart to change one thing,
   and the in-page outline only helps them jump between those ideas. A tab that is long but about one idea keeps the
   outline (`SettingsChapter`).

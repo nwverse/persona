@@ -609,15 +609,11 @@ describe("SettingsToc integration with real Settings pages", () => {
     ]);
     expect(host.querySelector('[data-settings-toc="rail"]')).not.toBeNull();
 
-    // Models is pages, not one long scroll (#18378, ModelsSettings.test.tsx): each has under three chapters, so its
-    // page control stands in for the outline. A hub that has not announced pools opens on the providers, and their
-    // #settings-* anchors stay.
+    // Models is pages, not one long scroll (#18378, ModelsSettings.test.tsx): its page control is its outline, so it
+    // has no chapters. A hub that has not announced pools opens on the providers, and their #settings-* anchors stay.
     await mountTab("models", 1200);
     expect(host.querySelector("[data-models-page]")?.getAttribute("data-models-page")).toBe("connections");
-    expect([...host.querySelectorAll<HTMLElement>("[data-settings-chapter]")].map((el) => el.dataset.settingsChapter)).toEqual([
-      "providers",
-      "execution-channels",
-    ]);
+    expect(host.querySelectorAll("[data-settings-chapter]")).toHaveLength(0);
     for (const id of ["settings-providers", "settings-execution-channels"]) {
       expect(document.getElementById(id), `missing #${id}`).not.toBeNull();
     }

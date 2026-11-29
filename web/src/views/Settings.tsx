@@ -1145,6 +1145,7 @@ function dropLinkParams() {
   if (!q.has("add") && !q.has("launcher")) return;
   q.delete("add");
   q.delete("launcher");
+  q.set(MODELS_VIEW_PARAM, "connections"); // the providers' page, which those two opened (settings/models-pages.ts)
   history.replaceState(history.state, "", `${location.pathname}?${q.toString()}`);
 }
 

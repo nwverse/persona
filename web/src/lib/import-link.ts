@@ -30,6 +30,7 @@ export function takeImportLink(href: string): { text: string; rest: string } | n
   const q = new URLSearchParams(u.search);
   q.set("tab", "models");
   q.set("view", "connections");
+  q.delete("purpose"); // an open use is on another page
   return { text: href, rest: `${u.pathname}?${q.toString()}${left}` };
 }
 

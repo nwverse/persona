@@ -3263,7 +3263,9 @@ runtime, channel, model, effort). A hub without the routes (404) keeps the launc
 - **Settings › Models is four pages** (`views/settings/ModelsSettings.tsx`, `views/settings/models-pages.ts`, #18378), one
   per layer of execution, chosen with one segmented control under the tab's title, each with a line saying what it is for:
   **Pools** (the defaults, then the pools), **Connections** (model providers, channels), **Computers** (engines, computer
-  groups) and **By use** (model profiles, model configuration). Only the page shown is drawn and read from the hub.
+  groups) and **By use** (model profiles, model configuration). A page is drawn, and read from the hub, when it is
+  first opened; it is then kept, hidden, while the tab is open, so a pool or a group being edited and the provider
+  wizard are as they were left when the person comes back, as on the one long page. Another assistant's pages start over.
   - Which pages a hub has: Pools once it announces `execution_pools` (and its manager answers the pools route), Computers
     once it has the execution catalog. Until a hub says it has pools the tab opens on Connections, the provider list first,
     as before the pages; with pools it opens on Pools. With one page there is no control.
@@ -3271,14 +3273,15 @@ runtime, channel, model, effort). A hub without the routes (404) keeps the launc
     Every link from before the pages opens the page that holds what it names: a section's fragment (`#settings-providers`,
     `#settings-execution-channels`, `#settings-runtimes`, `#settings-model-config`, and the new
     `#settings-execution-pools`, `#settings-execution-zones`), an open use (`?purpose=<id>`), a provider to add or open
-    (`?add=1`, `?launcher=<name>`), and a provider import link, which `lib/import-link.ts` now leaves at
-    `view=connections`. A fragment wins over a page named beside it; an open use wins over both. A use that closes
+    (`?add=1`, `?launcher=<name>`; once its dialog closes the address is left at `view=connections`), and a provider
+    import link, which `lib/import-link.ts` now leaves at `view=connections`, without any `purpose`. A fragment wins
+    over a page named beside it; an open use wins over both. A use that closes
     stays on By use. A Settings search result under Models opens its page first (`modelsPageOfAnchor`; the test
     checks every Models entry of the index has one). Each page keeps its own scroll position. A link from elsewhere
     in the app names the section it means, never the plain tab, whose first page differs by hub: `lib/readiness.ts`
     keeps `PROVIDERS_PATH` and `MODEL_CONFIG_PATH` for "edit a provider" and "the main chat's model".
-  - A page has under three chapters, so the in-page outline (`SettingsToc.tsx`) never shows on this tab: the page
-    control is its outline.
+  - The tab has no chapters (`SettingsChapter`), so the in-page outline never shows on it: the page control is its
+    outline, and a kept page's chapters would list what is not on screen.
 - **Settings › Models › Pools** (`views/settings/ExecutionPoolsCard.tsx`, anchor `#settings-execution-pools`,
   chapter `execution-pools`; [execution-pools.md](../assistant/execution-pools.md)): two groups. **Defaults**: the three
   default slots as rows, each with a line saying what it decides and its select; a select sends only its own slot.

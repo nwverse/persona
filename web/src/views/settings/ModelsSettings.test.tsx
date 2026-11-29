@@ -48,7 +48,9 @@ async function mount(requested: ModelsPage | null, purpose: string | null = null
 const shown = () => host.querySelector("[data-models-page]")?.getAttribute("data-models-page");
 const segments = () => [...host.querySelectorAll<HTMLButtonElement>('[role="radiogroup"] [role="radio"]')];
 const labels = () => segments().map((b) => b.textContent);
-const cards = () => [...host.querySelectorAll<HTMLElement>("[data-card]")].map((el) => el.dataset.card);
+/** The mocked cards on the page shown; one of a page opened before is kept, hidden. */
+const cards = () => [...host.querySelectorAll<HTMLElement>("[data-card]")].filter((el) => !el.closest("[hidden]")).map((el) => el.dataset.card);
+const panels = () => [...host.querySelectorAll<HTMLElement>("[data-models-panel]")].map((el) => `${el.dataset.modelsPanel}${el.hidden ? " (hidden)" : ""}`);
 
 beforeEach(async () => {
   await initI18n("en");
@@ -95,8 +97,8 @@ describe("the pages a hub has", () => {
     expect(document.getElementById("settings-execution-pools")).not.toBeNull();
     expect(host.querySelector('[data-settings-group="execution-pool-defaults"]')).not.toBeNull();
     expect(host.querySelector('[data-settings-group="execution-pools"]')).not.toBeNull();
-    // one page at a time: nothing of the others is drawn, or asked of the hub
-    expect(cards()).toEqual([]);
+    // a page is drawn when it is first opened: nothing of the others yet, nor asked of the hub
+    expect(panels()).toEqual(["pools"]);
     expect(requests.some((u) => u.endsWith("/execution/topology"))).toBe(false);
   });
 
@@ -145,7 +147,36 @@ describe("each page", () => {
     await mount("uses", "kb");
     expect(shown()).toBe("uses");
     expect(document.getElementById("settings-model-config")?.querySelector('[data-card="model-config"]')?.getAttribute("data-open")).toBe("kb");
-    expect(document.getElementById("settings-providers")).toBeNull();
+    expect(cards()).toEqual(["model-config"]);
+    expect(panels()).toEqual(["connections (hidden)", "computers (hidden)", "uses"]);
+  });
+
+  it("keeps what was typed on a page while another is looked at", async () => {
+    await mount("pools");
+    const name = () => host.querySelector<HTMLInputElement>('input[placeholder="Coding Pool"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(name(), "Night shift");
+      name().dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await mount("connections");
+    expect(shown()).toBe("connections");
+    expect(cards()).toEqual(["providers", "channels"]);
+    await mount("pools");
+    expect(name().value).toBe("Night shift");
+    expect(panels()).toEqual(["pools", "connections (hidden)"]);
+    // the pools were read once: coming back asks the hub nothing
+    expect(requests.filter((u) => u.endsWith("/execution/pools"))).toHaveLength(1);
+  });
+
+  it("starts another assistant's pages over", async () => {
+    await mount("connections");
+    await mount("pools");
+    expect(panels()).toEqual(["pools", "connections (hidden)"]);
+    await act(async () => {
+      root.render(<ModelsSettings requested="pools" manager="m-other" onPage={onPage} providers={<div data-card="providers" />} purpose={null} onPurpose={onPurpose} onProviders={() => {}} />);
+    });
+    await flush();
+    expect(panels()).toEqual(["pools"]);
   });
 
   it("says in one line what it is for", async () => {
