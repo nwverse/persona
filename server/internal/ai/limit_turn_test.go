@@ -233,7 +233,7 @@ func TestTheLineTellsTheLongestStillOut(t *testing.T) {
 	clk := fakeClock(t) // 19:43:00
 	gone, cancel := context.WithCancel(context.Background())
 	cancel() // a request that would have to wait is put off at once instead
-	g := &gate{host: "upstream", wake: make(chan struct{})}
+	g := &gate{host: "upstream"}
 	var out []turn
 	for range 4 { // one a minute, from 19:43:00
 		next, err := g.admit(gone)
@@ -307,7 +307,7 @@ func TestTheGateCountsRightInAnyOrder(t *testing.T) {
 	}
 	for seed := int64(1); seed <= 3000; seed++ {
 		rnd := rand.New(rand.NewSource(seed))
-		g := &gate{host: "walk", wake: make(chan struct{})}
+		g := &gate{host: "walk"}
 		var out []*request
 		var trace []string
 		check := func() {
