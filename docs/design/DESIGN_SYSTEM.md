@@ -3056,7 +3056,8 @@ Full glossary: `docs/protocol/i18n.md`. Languages: en, zh-Hans, ja. Apple string
 - An unavailable agent service needs a plain notice on Agents that names the computer and offers Restart if the app can
   do it. If the computer's agent app must be opened there, the notice gives that step. Details from a failed restart
   are available through Copy Details. Desktop's connection card keeps command names, ports and certificate diagnostics
-  under Technical Details (#18015).
+  under Technical Details. In Agents settings, the bot owner and named session controls open from plain, collapsed
+  labels (#18015).
 - Settings › Assistant › Memory uses a title, a category tag and plain text. In its editor the title, category and
   content are separate fields, and the detail page offers a visible, confirmed Delete. The index and storage syntax
   stay behind the form (#18015, the Memory portion of HIG-060).
