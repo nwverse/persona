@@ -303,6 +303,13 @@ Link/release semantics:
 | POST | `/api/v1/sessions` | Create session, optional `todo_id`: after successful creation, automatically link within the same request; missing to-do 404, completed 409, read-only role 403 |
 | POST | `/api/v1/sessions/{mid}/{sid}/messages` | Send message, optional `todo_id`: automatically link after success; missing to-do 404, completed 409, read-only role 403 |
 
+For `todos_v2` reads, the manager uses one settings snapshot for rows, counts, the board, and the list revision.
+The optional `child_summary` counts direct children across the full history using the same views as the list.
+`parent_title` names the direct parent when the manager can resolve it. Both fields can appear on rows and on
+their entries in `board.status_groups` and `board.sidebar_tree`, even when `closed_limit` omits the related to-dos.
+When the hub merges several managers' lists, `boards_by_manager` maps the IDs of managers that supplied a board to
+their complete board objects. A request scoped to one manager can use its existing `board` field.
+
 ### Session decoration fields
 In session lists (`GET /api/v1/sessions` and WebSocket `sessions` pushes), hub injects to-do fields using the assistant snapshot's report (`todos.links`):
 ```jsonc
@@ -933,11 +940,12 @@ the old Pass can no longer complete that round. Failed delivery is shown as fail
 The same applies to the owner's next message from the task card or directly in its Agent chat. A recorded Pass
 interrupted by a hub restart is completed by the acceptance recovery sweep, not left waiting for a second Pass.
 An accepted review without `user_check` normally completes the task immediately. For an open, owner-requested
-read-only task, the hub checks for a completed, visible assistant reply in the originating conversation after the
-latest Agent turn. A reply from an older Agent round, folded supervision and a tool receipt with no reply do not
-qualify. During a supervision turn in the originating conversation, the supervisor can put the result in `reason`
+read-only task, the hub finds the exact visible final reply to a dedicated result wake in the originating
+conversation. The wake names the task's current work by its Agent turn receipt. During a supervision turn in the
+originating conversation, the supervisor can put the result in `reason`
 or `note`. The hub promotes the turn and stores the result as an informational conversation notice in the same
-transaction as the review and closure. This lets the task finish even when the turn produces no further reply.
+transaction as the review and closure. This also works for older wakes and for supervision rounds covering
+several tasks.
 The notice has no acknowledgement button. Matter-level reporting is tracked in #14415.
 
 Group Inbox tasks still require owner review. Use `user_check: true` for personal verification and `needs_user` for
@@ -973,6 +981,11 @@ group Inbox source can close on supervisor review.
 When recovery needs the owner’s terminal Resume, give that instruction in the decision reason. Offer choices the supervisor can carry out. When the hub refuses a supervisor’s resume, that supervisor’s next interactive decision on the task can link the affected Agent’s terminal. Automated inbox forwarding, PR updates and scheduled checks do not supply or claim that link. The web card opens it for the owner to resume the session. Mentioning a terminal in the reason does not create a link.
 
 (#3804, `assistant/decision.go`.) A supervised task reviewed `needs_user` used to reach the owner as a title and "waiting for your decision", often for a task they had not started themselves. Now only a decision reaches them, it stands on its own, and it never rots.
+
+The Web Decision Queue groups open, answerable decisions with options. `POST /api/v1/todos/decisions/batch` accepts
+`expected_asked_at` from the displayed ask and `expected_ask_id` from its to-do view. Each is optional. An expectation
+from an earlier question yields a 409 for that item and the other items are processed. Older clients that omit both
+continue to answer the question waiting at submission.
 
 - **Ask in main chat** ([#14880](https://github.com/nwverse/persona/issues/14880), Web) lets the owner ask about a pending task review decision from Needs you, the linked Agent page, or a direction's tray. It opens the owning assistant's main chat and attaches a removable quote to the existing composer. Direction cards also go to main, where the owner can discuss decisions escalated from different directions. The quote carries the task title and to-do ID, the question, each option and its consequences, the recommendation, and context asking Persona to leave the decision open. The owner can keep typing in the same draft. Sending uses the chat outbox and leaves the round and its deadline in place. **Other…** still routes a free-text answer to the task.
 

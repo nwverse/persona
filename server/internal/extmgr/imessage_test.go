@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync"
@@ -396,6 +398,61 @@ func TestIMessageGenericDeleteWaitsForAdmittedArchive(t *testing.T) {
 		}
 		if code := <-deleted; code != 200 {
 			t.Fatalf("after the archive drained: %d", code)
+		}
+	})
+}
+
+func TestIMessageDedicatedDeleteCanRetryAfterCancellation(t *testing.T) {
+	needsIMessageModule(t)
+	synctest.Test(t, func(t *testing.T) {
+		h := newTestManager(t)
+		h.store = newMemStore()
+		h.connectors = connector.NewRegistry(nil)
+		a := forgettingAssistant(h)
+		if err := h.addIMessage(imessagewire.Config{Machine: "mac"}); err != nil {
+			t.Fatal(err)
+		}
+		ctx := t.Context()
+		gen, err := h.imessageArchive.snapshot(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		token := randomHex(16)
+		if err := h.imessageArchive.begin(ctx, gen, token); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = h.imessageArchive.end(context.Background(), token) })
+		// An interrupted off request can leave an admitted write draining after saving the preference.
+		if err := h.store.PutSetting(ctx, imessageAIKey, false); err != nil {
+			t.Fatal(err)
+		}
+		const path = "/api/v1/imessage/data"
+		requestCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		req := httptest.NewRequestWithContext(requestCtx, http.MethodDelete, path, nil)
+		req.Header.Set("Authorization", "Bearer "+h.cfg.Token)
+		w := httptest.NewRecorder()
+		mux := h.routes()
+		finished := make(chan struct{})
+		go func() {
+			mux.ServeHTTP(w, req)
+			close(finished)
+		}()
+		synctest.Wait()
+		if !h.imessageArchive.revoked.Load() {
+			t.Fatal("delete did not reach the archive fence")
+		}
+		cancel()
+		<-finished
+		if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "imessage_archive_pending") ||
+			len(a.got(assistantwire.MethodKBForget)) != 0 {
+			t.Fatalf("canceled delete reached cleanup or lost the retry response: %d %s", w.Code, w.Body)
+		}
+		if err := h.imessageArchive.end(ctx, token); err != nil {
+			t.Fatal(err)
+		}
+		if code, out := call(t, mux, http.MethodDelete, path, h.cfg.Token, ""); code != http.StatusOK {
+			t.Fatalf("retry after the archive drained: %d %v", code, out)
 		}
 	})
 }
