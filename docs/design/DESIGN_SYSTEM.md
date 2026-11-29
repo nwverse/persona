@@ -2589,10 +2589,11 @@ selected or typed answer is resolved only after delivery and its outcome are con
 returns the existing delivery error and informs the supervising conversation. It must not silently replace the card
 or automatically resend an uncertain answer. This reuses the pending-card and send-error patterns (#18151).
 
-Task decisions on the web reuse the task-routing chip for **Answer in chat** (#5929). It identifies the task and
-states visibly that the next message is saved as the answer; its existing cancel action switches back to ordinary
-discussion. The original decision round travels with the answer. Only a delivered and recorded answer removes the
-pending card; neither navigation, an unrelated chat message, nor an answer to a different Agent question does.
+Web task decisions open **Other…** inside the card on To-dos and Needs you (#18012). The field gets focus and the card
+keeps the question visible. **Cancel** returns focus to **Other…**, and **Send answer** shows **Sending answer…** before
+the hub replies. A refusal leaves the draft in place. The decision's round travels with the answer, and the hub's
+receipt distinguishes an answer it recorded from one it could not deliver. **Ask in main chat** is still available
+for discussing the question.
 
 Expired assistant questions (#9731) keep one home on their question to-do. The shared `ask` payload puts them in **Needs you**, not **In progress**, without inventing an Agent or supervisor. On the web, the existing question card displays the original choices and descriptions inside that row: a single choice sends on one tap, while several questions or multiple selections keep the existing complete-form submission. Its answer goes through the to-do's late-answer route, not the expired interaction. **Later** defers only this browser's current question round; opening the to-do preserves its existing explicit close/drop controls. A failed answer keeps the original form usable. This adds no style, typography token or pending-request list.
 
@@ -4371,8 +4372,11 @@ the flat Key points / Decisions lists made them read every line (principle 2).
   too, so a screen reader keeps the facts apart), the partial note,
   then **Core conclusions** on `bg-ai-tint` (`rounded-card`, the `light` icon in `--ai`, an h4; these are the AI's own
   words), then the groups. The topic area is that one child, so no divider runs between topic cards. Action items (the
-  page's `ActionItems`, Add to to-dos / Added / Add all unchanged) and Open questions (`PointList`) follow as h4
+  page's `ActionItems`) and Open questions (`PointList`) follow as h4
   sections, then the AI note (`sparkles` in `--ai`, `text-label` `--ink-3`). Key points and Decisions are not shown again.
+- **Action items** use labelled checkboxes and the existing `Button` on both minutes layouts. Before **Add all to
+  to-dos**, uncheck any suggestions to leave out. An action already added shows **Added**. The meeting's hand-off
+  dialog uses `SearchField` above its Agent rows to filter by title, computer or workspace.
 - **Groups.** A titled group is a `section` labelled by its h4 (`text-label` semibold `--ink-2`, a dot in its tint),
   its topics h5. The single untitled group has no heading: a plain grid, each topic an h4. Each topic is an `article`
   labelled by its title.
