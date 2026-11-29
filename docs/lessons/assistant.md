@@ -1064,6 +1064,10 @@ The node's `gh` lookup covers GitHub PRs. A manual review can proceed when anoth
 supplies no verified artifact. Any already recorded GitHub PR still goes through the delivery
 gate. Reuse the stored canonical URL after a verified import. Apply GitLab's legacy MR
 alias only on its known host so unclaimed review URLs keep their own meaning.
+Check the role on the same PR link in the claim query (#18165). A reference in the
+same repository as another delivery still cannot claim its PR. Recheck the saved
+role after a forge read so a stage mirror cannot act on a PR switched to reference
+while the poll was in flight.
 
 ## Manual compaction is not a main-only policy (#10064)
 
