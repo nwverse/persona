@@ -243,3 +243,22 @@ func TestEntityLinksHideSessionsExtensionsAreNotShown(t *testing.T) {
 		t.Fatalf("an extension searching for a hidden session's resource found %q", got)
 	}
 }
+
+// A resource's status is one of a closed set: another value is refused, and nothing is written.
+func TestEntityResourceStatusIsAClosedSet(t *testing.T) {
+	s := newTestService(t, newFakeHub())
+	for body, want := range map[string]int{
+		`{"kind":"pr","title":"A PR","status":"merged"}`:  http.StatusOK,
+		`{"kind":"pr","title":"A PR","status":" open "}`:  http.StatusOK,
+		`{"kind":"doc","title":"A doc"}`:                  http.StatusOK,
+		`{"kind":"pr","title":"A PR","status":"shipped"}`: http.StatusBadRequest,
+	} {
+		if w := request(s, http.MethodPut, "/api/v1/entities/resources/res-1", body); w.Code != want {
+			t.Errorf("PUT %s = %d %s, want %d", body, w.Code, w.Body.String(), want)
+		}
+	}
+	w := request(s, http.MethodGet, "/api/v1/entities/resources", "")
+	if strings.Contains(w.Body.String(), "shipped") {
+		t.Fatalf("a refused status was kept: %s", w.Body.String())
+	}
+}

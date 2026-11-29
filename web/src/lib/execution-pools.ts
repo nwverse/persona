@@ -130,6 +130,8 @@ export interface ExecutionTopologyView {
 }
 
 export type ResourceEntityKind = "pr" | "issue" | "doc" | "branch" | "commit" | "link" | "note";
+/** Where the resource stands in its own system; the hub refuses any other value (proto.ResourceEntityStatus). */
+export type ResourceEntityStatus = "open" | "draft" | "merged" | "closed" | "done";
 export type EntityLinkRelation = "parent" | "produced" | "references" | "fixes" | "continues" | "relates";
 
 export interface ResourceEntity {
@@ -137,7 +139,7 @@ export interface ResourceEntity {
   kind: ResourceEntityKind;
   uri?: string;
   title: string;
-  status?: string;
+  status?: ResourceEntityStatus;
   summary?: string;
   updated?: string;
 }

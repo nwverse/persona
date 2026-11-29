@@ -160,7 +160,10 @@ func (s *Service) upsertEntityResource(ctx context.Context, in proto.ResourceEnt
 	in.Kind = kind
 	in.URI = strings.TrimSpace(in.URI)
 	in.Title = title
-	in.Status = strings.TrimSpace(in.Status)
+	in.Status = proto.ResourceEntityStatus(strings.TrimSpace(string(in.Status)))
+	if !in.Status.Valid() {
+		return proto.ResourceEntity{}, 0, fmt.Errorf("unsupported resource status %q: use open, draft, merged, closed or done", in.Status)
+	}
 	in.Summary = strings.TrimSpace(in.Summary)
 	in.Updated = time.Now().UTC()
 

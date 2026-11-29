@@ -37,6 +37,27 @@ const (
 	ResourceEntityNote   ResourceEntityKind = "note"
 )
 
+// ResourceEntityStatus is where a peer ResourceEntity stands in its own system (a PR's, an issue's, a doc's); empty
+// when it has none or nobody said. The set is closed: a write with another value is refused.
+type ResourceEntityStatus string
+
+const (
+	ResourceEntityOpen   ResourceEntityStatus = "open"
+	ResourceEntityDraft  ResourceEntityStatus = "draft"
+	ResourceEntityMerged ResourceEntityStatus = "merged"
+	ResourceEntityClosed ResourceEntityStatus = "closed"
+	ResourceEntityDone   ResourceEntityStatus = "done"
+)
+
+// Valid: s is empty or one of the statuses above.
+func (s ResourceEntityStatus) Valid() bool {
+	switch s {
+	case "", ResourceEntityOpen, ResourceEntityDraft, ResourceEntityMerged, ResourceEntityClosed, ResourceEntityDone:
+		return true
+	}
+	return false
+}
+
 // EntityLinkRelation classifies a directed/peer relationship From -> To.
 type EntityLinkRelation string
 
@@ -103,13 +124,13 @@ func ValidateEntityRef(raw EntityRef) (EntityRef, error) {
 
 // ResourceEntity is a peer external or produced resource node (PR/MR, issue, doc, branch, commit, link, note).
 type ResourceEntity struct {
-	ID      ResourceEntityID   `json:"id"`
-	Kind    ResourceEntityKind `json:"kind"`
-	URI     string             `json:"uri,omitempty"`
-	Title   string             `json:"title"`
-	Status  string             `json:"status,omitempty"`
-	Summary string             `json:"summary,omitempty"`
-	Updated time.Time          `json:"updated,omitempty"`
+	ID      ResourceEntityID     `json:"id"`
+	Kind    ResourceEntityKind   `json:"kind"`
+	URI     string               `json:"uri,omitempty"`
+	Title   string               `json:"title"`
+	Status  ResourceEntityStatus `json:"status,omitempty"`
+	Summary string               `json:"summary,omitempty"`
+	Updated time.Time            `json:"updated,omitempty"`
 }
 
 // EntityLink connects any two peer EntityRefs (From --[Relation]--> To).

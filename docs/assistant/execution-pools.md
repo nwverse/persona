@@ -133,6 +133,6 @@ then back) to apply the pool's new first candidate.
 | `GET /api/v1/execution/topology` | Read network topology zones and legacy project routes |
 | `PUT /api/v1/execution/topology` | Update network topology zones (full role, 409 on stale revision) |
 | `GET /api/v1/entities/resources` | List peer resource entities (`?kind=`, `?uri=`, `?q=`) |
-| `PUT / DELETE /api/v1/entities/resources/{id}` | Upsert or delete a peer resource entity (deleting removes dangling links) |
+| `PUT / DELETE /api/v1/entities/resources/{id}` | Upsert or delete a peer resource entity (deleting removes dangling links); `status` is empty or one of `open`, `draft`, `merged`, `closed`, `done`, anything else is a 400 |
 | `GET /api/v1/entities/links` | Query peer entity links (`?node=`, `?from=`, `?to=`, `?relation=`) with referenced resources inline |
 | `PUT / DELETE /api/v1/entities/links/{id}` | Create, update, or delete a typed link between any two peer entities (`parent` enforces acyclicity) |
