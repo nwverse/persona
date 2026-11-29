@@ -119,7 +119,7 @@ const mountLegacy = async (sessions: Session[], machines: Machine[] = [mac]) => 
 };
 
 describe("Web Agents seen rows (complete list)", () => {
-  it("keeps read rows in Unread drawn as Seen, drops counts, offers Clear seen (N),", async () => {
+  it("keeps read rows in Unread drawn as Seen, drops counts, and offers Clear seen (N)", async () => {
     localStorage.setItem("persona.agentGrouping", "state");
     await mountLegacy([
       row("a", "unread", { updated_at: "2026-01-01T00:05:00Z" }),
@@ -232,6 +232,7 @@ describe("Web Agents seen rows (complete list)", () => {
   });
 
   it("retains a read row until navigation, even in the Unread quick filter", async () => {
+    localStorage.setItem("agents.seenRows", "leave");
     localStorage.setItem("persona.agentGrouping", "state");
     localStorage.setItem("persona.agentFilter", "unread");
     await mountLegacy([row("a", "unread"), row("b", "unread")]);

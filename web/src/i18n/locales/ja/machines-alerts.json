@@ -171,7 +171,7 @@
   "handoff_unknown": "状態を取得できません",
   "handoff_agent_changed": "この Agent は、未完了の To-do に関連付けられた唯一の Agent ではなくなりました。",
   "handoff_agent_needs_attention": "元の Agent を開いて、対応が必要な内容を確認してください。",
-  "handoff_source_unavailable": "元の Agent が停止したことを確認できませんでした。",
+  "handoff_source_unavailable": "Persona は元の Agent が停止したことを確認できませんでした。",
   "handoff_target_unavailable": "このコンピュータで新しい Agent を起動できませんでした。別のコンピュータをお試しください。",
   "handoff_workspace_unavailable": "移行先から同じ作業フォルダにアクセスできる必要があります。",
   "handoff_start_failed": "新しい Agent を起動できませんでした。To-do を開いて作業の状態を確認してください。",
