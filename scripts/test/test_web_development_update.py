@@ -464,6 +464,16 @@ pathlib.Path({str(resumed)!r}).touch()
                 keys.add(entry.purpose_key)
                 paths.add(entry.path)
 
+    def test_runtime_layout_covers_registry_paths_and_choices(self):
+        layout = (ROOT / "docs/operations/runtime-layout.md").read_text()
+        rows = [line.split(" | ") for line in layout.splitlines() if line.startswith("| `")]
+        documented = {row[0].removeprefix("| "): (row[2], row[3]) for row in rows}
+        for entry in webdev.RUNTIME_PATH_SPECS:
+            with self.subTest(path=entry.path):
+                self.assertEqual(documented.get(f"`{entry.path}`"), (
+                    "Yes" if entry.hub_version_coupled else "No", "Yes" if entry.backup else "No",
+                ))
+
     def test_archive_programs_after_external_resume(self):
         request = self.history_fixture()
         events = self.root / "events"
