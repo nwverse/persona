@@ -238,12 +238,20 @@ only the prompt and the answer travel.
     only read-only auth/runtime assets (`antigravity-oauth-token`, `installation_id`, `bin`, `builtin`, plus macOS
     `Library/Keychains` when present; read-only copy fallback on Windows) so global `~/.gemini/config/` hooks/MCP are never
     loaded and zero session files or SQLite rows are written to the user's real `~/.gemini/antigravity-cli/`.
-    When the installed `agy` advertises native per-session `systemPrompt.append` over `agy acp`, the node reuses at most
-    one on-demand isolated warm `agy acp` worker (`--include-default-customizations=false --disable-telemetry`, `mcpServers: []`,
+    When the installed `agy` advertises native per-session `systemPrompt.append` over `agy acp`, the node reuses
+    on-demand isolated warm `agy acp` workers (`--include-default-customizations=false --disable-telemetry`, `mcpServers: []`,
     per-session `session/new._meta.antigravity.systemPrompt.append`, immediate per-session cleanup after `session/close`,
-    120s idle eviction, and 50-request rotation; its reuse key includes the stat of `antigravity-oauth-token` and, on macOS,
-    the dates of the login-keychain sign-in item, so a new sign-in starts a new worker, #17860), transparently falling back to cold `agy -p` on slash-command prompts,
-    conflicting model/effort arguments, concurrent second requests, missing capabilities, or transient startup failures;
+    120s idle eviction, and 50-request rotation), one per process key: the launcher and, for a managed launcher, a SHA-256
+    fingerprint of its channel (provider, base URL, key, headers, proxy, environment). Up to three workers of different
+    keys live side by side, so launchers used in turn do not restart each other; a new key evicts the least recently used
+    idle worker, and goes cold when every worker is busy. The model and effort are set per session (`session/set_model`,
+    `session/set_config_option`) and are not part of the key. A managed agy launcher (one without extra arguments) is
+    pooled too: its provider (`gemini` when it carries a Gemini key or base URL) goes into the worker's own isolated
+    `settings.json` and its key and address into that process's environment only; agy's machine-wide `settings.json`
+    `modelProvider` is never read or written, and the agy settings editor no longer offers it. For agy's own sign-in the
+    worker is replaced when the stat of `antigravity-oauth-token` or, on macOS, the dates of the login-keychain sign-in
+    item change (#17860). Requests transparently fall back to cold `agy -p` on slash-command prompts,
+    conflicting model/effort arguments, a busy worker, missing capabilities, or transient startup failures;
     unexpected permission, elicitation, or tool requests fail closed and destroy the worker (any error or abnormal
     `stopReason` such as `cancelled` or unknown also destroys the worker, while normal terminal stops—omitted/empty,
     `end_turn`, `max_tokens`, `max_turn_requests`, or `refusal`—preserve the answer and warm worker, except that an answer which
