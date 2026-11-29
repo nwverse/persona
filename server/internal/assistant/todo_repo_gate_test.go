@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
 func TestRepoGateInputsUseExplicitDeliveryLinks(t *testing.T) {
@@ -403,6 +404,12 @@ func TestTodosV2MergedPrerequisiteUsesTargetDeliveryBindings(t *testing.T) {
 	}
 	st.setRepo(pre.ID, repository.TaskSet{Repositories: bound})
 	s.setTaskStage(ctx, pre.ID, "review", api)
+	if _, err := s.updateTaskRuntime(ctx, pre.ID, func(_ Todo, stage *todoStage) (bool, error) {
+		stage.Phase = assistantwire.TaskPhaseReviewing
+		return true, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	observe := func(url, state string) {
 		t.Helper()
 		if err := s.applyPRStatus(ctx, todoNow(s, pre.ID), TodoPRStatus{
@@ -429,8 +436,8 @@ func TestTodosV2MergedPrerequisiteUsesTargetDeliveryBindings(t *testing.T) {
 	}
 	observe(api, "merged")
 	assert(repoGateMissingPR, false)
-	if current := todoNow(s, pre.ID); current.Stage != "review" {
-		t.Fatalf("single PR advanced the delivery stage to %q", current.Stage)
+	if current := todoNow(s, pre.ID); current.Stage != "review" || current.Delivery == nil || current.Delivery.State != deliveryPR {
+		t.Fatalf("single PR advanced partial delivery: stage=%q, delivery=%+v", current.Stage, current.Delivery)
 	}
 
 	// Old progress markers and an approved green PR still cannot establish a merge.

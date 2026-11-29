@@ -287,8 +287,12 @@ func prNeedsWork(p TodoPRStatus) bool {
 
 // Structured waits for other people, dates and dependencies live independently
 // of delivery. Only evidence about the exact observed dependency can clear it.
-func (st *todoStage) refreshRuntimeFromProviders(at time.Time, checksReason string, mode assistantwire.CompletionMode) {
-	st.refreshRuntimeDelivery(at, mode)
+func (st *todoStage) refreshRuntimeFromProviders(at time.Time, checksReason string, mode assistantwire.CompletionMode, deliveryPending bool) {
+	if !deliveryPending {
+		st.refreshRuntimeDelivery(at, mode)
+	} else if st.Delivery == nil || st.Delivery.State != deliveryPR {
+		st.Delivery = &TodoDelivery{State: deliveryPR, At: at.UTC()}
+	}
 	if !st.Phase.Valid() || at.Before(st.RuntimeAt) {
 		return
 	}

@@ -120,18 +120,22 @@ func (s *Service) todoPrerequisiteMergedPRs(ctx context.Context, t Todo, v2 bool
 	if err != nil {
 		return nil, err
 	}
+	return prerequisiteMergedPRs(t, bound, v2), nil
+}
+
+func prerequisiteMergedPRs(t Todo, bound []repository.TaskRepository, v2 bool) []string {
 	if v2 && len(bound) > 0 {
 		_, merged := assessRepoDelivery(buildRepoGateInputs(t, bound))
-		return merged, nil
+		return merged
 	}
 	delivery := deliveryPRURLs(t, bound)
 	for _, u := range delivery {
 		f, ok := todoObservedPRState(t, u)
 		if !ok || !strings.EqualFold(f.State, "merged") {
-			return nil, nil
+			return nil
 		}
 	}
-	return delivery, nil
+	return delivery
 }
 
 // todoObservedPRState finds the latest observed PR status for url on to-do t, matching exact or normalized URLs.
