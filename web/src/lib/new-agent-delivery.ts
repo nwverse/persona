@@ -49,10 +49,12 @@ export async function deliverLaunch(id: string, clearDraft?: string) {
     const pool = launch.pool || undefined;
     const stickyMachine = launch.stickyMachine || (pool ? launch.machineId || undefined : undefined);
     const machineDirs = pool && launch.cwd && stickyMachine ? { [stickyMachine]: launch.cwd } : undefined;
+    const allowedMachines = pool && stickyMachine && (launch.cwd || launch.workspaceId || launch.desktopProjectId) ? [stickyMachine] : undefined;
     const target = {
       machine_id: pool ? undefined : launch.machineId,
       cwd: pool ? undefined : launch.cwd,
       machine_dirs: machineDirs,
+      allowed_machines: allowedMachines,
       workspace_id: launch.workspaceId || undefined,
       desktop_project_id: launch.desktopProjectId || undefined,
       launcher: launch.launcher || undefined, agent_type: launch.agentType, work_session: launch.workSession,

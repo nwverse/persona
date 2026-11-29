@@ -132,5 +132,7 @@
   "pool_topology_saved": "トポロジゾーンを保存しました",
   "pool_topology_empty": "ネットワークゾーンはまだありません。",
   "pool_new_agent_label": "実行プール",
-  "pool_new_agent_manual": "コンピュータとモデルを手動選択"
+  "pool_new_agent_manual": "コンピュータとモデルを手動選択",
+  "pool_remove": "削除",
+  "pool_id_taken": "ID「{id}」のプールはすでにあります。別の ID にしてください。"
 }

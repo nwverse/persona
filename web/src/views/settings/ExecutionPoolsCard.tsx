@@ -33,12 +33,14 @@ import { useExecutionCatalog } from "../execution/hooks";
 import { Group, SettingsHint } from "./SettingsParts";
 
 const POOL_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+const RESERVED_POOL_IDS = new Set(["slots", "rollback", "resolve"]);
 const inputCls =
   "h-9 w-full rounded-control bg-field px-3 text-meta text-ink shadow-inset-field outline-none placeholder:text-ink-3 focus:shadow-[inset_0_0_0_1px_var(--accent)] disabled:opacity-60";
 
 type AccessMode = "local" | "gateway" | "api";
 
 interface RouteRow {
+  original?: ExecutionPoolCandidate;
   mode: AccessMode;
   runtime: string;
   channel: string;
@@ -75,12 +77,23 @@ function slugify(text: string, fallback: string): string {
   return s || fallback;
 }
 
+function unusedId(text: string, fallback: string, taken: ReadonlySet<string>, reserved?: ReadonlySet<string>): string {
+  const base = slugify(text, fallback);
+  for (let n = 1; ; n++) {
+    const suffix = n === 1 ? "" : `-${n}`;
+    const stem = base.slice(0, 32 - suffix.length).replace(/-+$/, "");
+    const id = `${stem}${suffix}`;
+    if (!taken.has(id) && !reserved?.has(id)) return id;
+  }
+}
+
 function routeFromCandidate(c: ExecutionPoolCandidate, kind: ExecutionPoolKind): RouteRow {
   const ch = c.spec?.channel || "";
   const isNative = ch.startsWith("native:");
   const mode: AccessMode = kind === "api" ? "api" : isNative ? "local" : "gateway";
   const runtime = c.spec?.runtime || (isNative ? ch.slice("native:".length) : "");
   return {
+    original: c,
     mode,
     runtime,
     channel: isNative ? ch : ch,
@@ -93,16 +106,20 @@ function routeFromCandidate(c: ExecutionPoolCandidate, kind: ExecutionPoolKind):
 }
 
 function candidateFromRoute(r: RouteRow, kind: ExecutionPoolKind): ExecutionPoolCandidate {
+  const original = r.original;
   const speed = r.speed.trim() || undefined;
   const permission_mode = r.permissionMode.trim() || undefined;
+  const launcher = r.launcher.trim() || undefined;
   if (kind === "api" || r.mode === "api") {
     return {
+      ...original,
       spec: {
+        ...original?.spec,
         channel: r.channel.trim() || undefined,
         model: r.model.trim() || undefined,
         effort: r.effort.trim() || undefined,
       },
-      launcher: r.launcher.trim() || undefined,
+      launcher,
       speed,
       permission_mode,
     };
@@ -110,24 +127,29 @@ function candidateFromRoute(r: RouteRow, kind: ExecutionPoolKind): ExecutionPool
   if (r.mode === "local") {
     const rt = r.runtime.trim() || "claude";
     return {
+      ...original,
       spec: {
+        ...original?.spec,
         runtime: rt,
         channel: `native:${rt}`,
         model: r.model.trim() || undefined,
         effort: r.effort.trim() || undefined,
       },
+      launcher,
       speed,
       permission_mode,
     };
   }
   return {
+    ...original,
     spec: {
+      ...original?.spec,
       runtime: r.runtime.trim() || undefined,
       channel: r.channel.trim() || undefined,
       model: r.model.trim() || undefined,
       effort: r.effort.trim() || undefined,
     },
-    launcher: r.launcher.trim() || undefined,
+    launcher,
     speed,
     permission_mode,
   };
@@ -279,7 +301,7 @@ export function ExecutionPoolsCard() {
 
   const updateSlot = async (key: keyof ExecutionPoolDefaultSlots, value: string) => {
     if (!view) return;
-    const next: ExecutionPoolDefaultSlots = { ...(view.default_slots ?? {}), [key]: value || undefined };
+    const next: ExecutionPoolDefaultSlots = { [key]: value };
     setBusy(true);
     try {
       await saveExecutionPoolSlots(next);
@@ -294,9 +316,15 @@ export function ExecutionPoolsCard() {
 
   const handleSave = async () => {
     if (!draft || !view) return;
-    const id = (draft.isNew ? draft.id.trim() || slugify(draft.name, "pool") : draft.id).toLowerCase();
-    if (!POOL_ID_RE.test(id)) {
+    const id = (draft.isNew
+      ? draft.id.trim() || unusedId(draft.name, "pool", new Set(view.pools.map((p) => p.id)), RESERVED_POOL_IDS)
+      : draft.id).toLowerCase();
+    if (!POOL_ID_RE.test(id) || (draft.isNew && RESERVED_POOL_IDS.has(id))) {
       toast(t("execution.err_name"));
+      return;
+    }
+    if (draft.isNew && view.pools.some((p) => p.id === id)) {
+      toast(t("execution.pool_id_taken", { id }));
       return;
     }
     const candidates = draft.routes.map((r) => candidateFromRoute(r, draft.kind));
@@ -383,17 +411,17 @@ export function ExecutionPoolsCard() {
   };
 
   const handleAddZone = async () => {
-    if (!zoneDraft || !zoneDraft.name.trim()) return;
-    const id = slugify(zoneDraft.name, "zone");
+    if (!zoneDraft || !zoneDraft.name.trim() || !topo) return;
+    const id = unusedId(zoneDraft.name, "zone", new Set(topo.zones.map((z) => z.id)));
     const nextZones: TopologyZone[] = [
-      ...(topo?.zones ?? []).filter((z) => z.id !== id),
+      ...topo.zones,
       { id, name: zoneDraft.name.trim(), machines: zoneDraft.machines },
     ];
     setBusy(true);
     try {
       const saved = await saveExecutionTopology(
-        { zones: nextZones, project_routes: topo?.project_routes ?? [] },
-        topo?.revision,
+        { zones: nextZones, project_routes: topo.project_routes },
+        topo.revision,
       );
       setTopo({ revision: saved.revision, zones: saved.zones ?? [], project_routes: saved.project_routes ?? [] });
       setZoneDraft(null);
@@ -587,7 +615,7 @@ export function ExecutionPoolsCard() {
                                   onClick={() => {
                                     const next = [...draft.routes];
                                     const rt = row.runtime || "claude";
-                                    next[idx] = { ...row, mode: "local", runtime: rt, channel: `native:${rt}` };
+                                    next[idx] = { ...row, mode: "local", runtime: rt, channel: `native:${rt}`, launcher: "" };
                                     setDraft({ ...draft, routes: next });
                                     setDirty(true);
                                   }}
@@ -603,6 +631,7 @@ export function ExecutionPoolsCard() {
                                       ...row,
                                       mode: "gateway",
                                       channel: gatewayChannels[0]?.name || "",
+                                      launcher: "",
                                     };
                                     setDraft({ ...draft, routes: next });
                                     setDirty(true);
@@ -622,7 +651,7 @@ export function ExecutionPoolsCard() {
                                 setDirty(true);
                               }}
                             >
-                              {t("execution.binding_remove")}
+                              {t("execution.pool_remove")}
                             </Button>
                           )}
                         </div>
@@ -639,6 +668,7 @@ export function ExecutionPoolsCard() {
                                   ...row,
                                   runtime: rt,
                                   channel: row.mode === "local" ? `native:${rt || "claude"}` : row.channel,
+                                  launcher: "", // the alias of the old runtime: the hub names the new pair's on save
                                 };
                                 setDraft({ ...draft, routes: next });
                                 setDirty(true);
@@ -660,7 +690,7 @@ export function ExecutionPoolsCard() {
                               value={row.channel}
                               onChange={(e) => {
                                 const next = [...draft.routes];
-                                next[idx] = { ...row, channel: e.target.value };
+                                next[idx] = { ...row, channel: e.target.value, launcher: "" };
                                 setDraft({ ...draft, routes: next });
                                 setDirty(true);
                               }}
@@ -843,6 +873,7 @@ export function ExecutionPoolsCard() {
               <Button
                 size="sm"
                 tone="quiet"
+                disabled={!topo}
                 onClick={() => {
                   setShowTopology(true);
                   setZoneDraft({ name: "", machines: [] });
@@ -901,7 +932,7 @@ export function ExecutionPoolsCard() {
                         {t("execution.channel_save")}
                       </Button>
                       <Button size="sm" tone="quiet" onClick={() => setZoneDraft(null)}>
-                        {t("execution.binding_remove")}
+                        {t("execution.pool_remove")}
                       </Button>
                     </div>
                   </div>

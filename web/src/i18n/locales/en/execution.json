@@ -134,5 +134,7 @@
   "pool_topology_saved": "Topology zones saved",
   "pool_topology_empty": "No network zones defined yet.",
   "pool_new_agent_label": "Execution pool",
-  "pool_new_agent_manual": "Manual computer & model"
+  "pool_new_agent_manual": "Manual computer & model",
+  "pool_remove": "Remove",
+  "pool_id_taken": "A pool with the ID “{id}” already exists. Choose another ID."
 }
