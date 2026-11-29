@@ -184,7 +184,8 @@ func (s *Service) advanceTaskReplyAt(ctx context.Context, t Todo, machine, sessi
 		t.PRURL, t.PRs = cur.PRURL, cur.PRs
 		t.Phase, t.WaitState = cur.Phase, cur.WaitState
 	}
-	structured := t.hasTaskRuntime()
+	brief, _ := s.committedBriefOfTodo(t.ID)
+	structured := t.hasStructuredDelivery(brief)
 	urls := taskRepositoryReportLinks(text)
 	references := referenceReportLinks(text, urls)
 	block := deliveryCloseout(text)
@@ -287,7 +288,7 @@ func taskReplyAcceptedPR(pr string, accepted []acceptedReportLink) acceptedRepor
 func (s *Service) applyTaskReplyStage(ctx context.Context, t Todo, machine, session, text, stage string, link acceptedReportLink,
 	hasOwnedPR, legacy bool) bool {
 	pr := link.canonical
-	if t.hasTaskRuntime() {
+	if stage == "" || t.hasTaskRuntime() {
 		if pr != "" && stage == "" {
 			s.writeTaskStage(ctx, t.ID, "", pr, "", false, "", false, false)
 		}

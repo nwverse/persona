@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -185,5 +186,27 @@ func TestDeliveryReplyAndRecordedStateDoNotAdvanceStage(t *testing.T) {
 				t.Errorf("recording a delivery wrote stage context: delivery=%+v stage=%q", after.Delivery, after.Stage)
 			}
 		})
+	}
+}
+
+func TestDeliveryReplyDoesNotAdvanceExplicitCompletionMode(t *testing.T) {
+	s, _, task := newSupervisedService(t)
+	ctx := t.Context()
+	if _, err := s.applyScope(ctx, task, scopeChange{
+		Change:       "Complete after verification",
+		taskContract: taskContract{CompletionMode: assistantwire.CompletionModeVerified},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	const pr = "https://github.com/example/app/pull/12"
+	s.setTaskStage(ctx, task.ID, "review", pr)
+	before := todoNow(s, task.ID)
+	if before.hasTaskRuntime() || before.Stage != "review" {
+		t.Fatalf("expected a task with a PR and no runtime report: phase=%q stage=%q", before.Phase, before.Stage)
+	}
+	s.advanceTaskReply(ctx, before, "box", "s1", "Deployed and verified.")
+	after := todoNow(s, task.ID)
+	if after.Stage != before.Stage || after.Delivery != nil || after.PRURL != pr {
+		t.Fatalf("reply changed delivery facts: stage=%q delivery=%+v pr=%q", after.Stage, after.Delivery, after.PRURL)
 	}
 }
