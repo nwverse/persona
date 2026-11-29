@@ -504,7 +504,7 @@ func outwardURLTopic(raw string) string {
 		return ""
 	}
 	if u.Host == "github.com" {
-		refs := inboxTaskRefs(raw)
+		refs := inboxRefs(raw, false)
 		if len(refs) == 1 {
 			return "github/" + refs[0]
 		}
