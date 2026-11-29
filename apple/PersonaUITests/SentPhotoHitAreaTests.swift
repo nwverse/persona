@@ -93,24 +93,37 @@ final class SentPhotoHitAreaTests: XCTestCase {
 
     /// The three photos' buttons as the element tree has them, and the squares drawn for them, in the order they were
     /// sent (top to bottom). A thumbnail is centred on its square whatever it reaches, so the square is `side` around
-    /// the button's middle. Scrolls the chat down a little when the tall photo's square is under the top bar.
+    /// the button's middle. Drags the chat down while the tall photo is not laid out yet or its square is under the top
+    /// bar, up while the square photo's is under the composer.
     @MainActor private func photoTiles(_ app: XCUIApplication) throws -> (frames: [CGRect], tiles: [CGRect]) {
         let buttons = app.buttons.matching(identifier: "sent-photo-0")
-        XCTAssertTrue(waitUntil(30) { buttons.count >= 3 }, "the three sent photos are not in the chat:\n\(app.debugDescription)")
+        XCTAssertTrue(waitUntil(30) { buttons.count >= 1 }, "no sent photo in the chat:\n\(app.debugDescription)")
         let window = app.windows.firstMatch.frame
         let top = window.minY + 140, bottom = window.maxY - 160 // clear of the top bar and the composer
         var frames: [CGRect] = []
-        for _ in 0..<3 {
+        for _ in 0..<5 {
             frames = Array(buttons.allElementsBoundByIndex.map(\.frame).sorted { $0.midY < $1.midY }.suffix(3))
-            guard frames.count == 3 else { break }
-            let first = frames[0].midY - Self.side / 2, last = frames[2].midY + Self.side / 2
-            if first >= top, last <= bottom { break }
-            // Down when the first is too high, up when the last is too low.
-            let by = first < top ? min(top - first + 20, bottom - last) : max(bottom - last - 20, top - first)
+            let by: CGFloat
+            if frames.count < 3 {
+                by = 200 // the oldest ones are above, not laid out yet
+            } else {
+                let first = frames[0].midY - Self.side / 2, last = frames[2].midY + Self.side / 2
+                if first >= top, last <= bottom { break }
+                by = first < top ? min(top - first + 20, bottom - last) : max(bottom - last - 20, top - first)
+            }
             let from = app.coordinate(withNormalizedOffset: CGVector(dx: 0.2, dy: 0.5))
             from.press(forDuration: 0.05, thenDragTo: from.withOffset(CGVector(dx: 0, dy: by)), withVelocity: .slow, thenHoldForDuration: 0.5)
+            _ = waitUntil(3) { buttons.count >= 3 }
         }
         guard frames.count == 3 else { throw Missing(found: frames.count, tree: app.debugDescription) }
+        // A tap while the list still glides lands somewhere else: wait until the photos stop moving.
+        var last = frames
+        _ = waitUntil(5) {
+            let now = Array(buttons.allElementsBoundByIndex.map(\.frame).sorted { $0.midY < $1.midY }.suffix(3))
+            defer { last = now }
+            return now == last
+        }
+        frames = last
         let tiles = frames.map { CGRect(x: $0.midX - Self.side / 2, y: $0.midY - Self.side / 2, width: Self.side, height: Self.side) }
         XCTAssertTrue(tiles.allSatisfy { $0.minY >= top && $0.maxY <= bottom && $0.minX >= 0 && $0.maxX <= window.maxX },
                       "the photos' squares are not all on screen: \(tiles)")
@@ -127,36 +140,39 @@ final class SentPhotoHitAreaTests: XCTestCase {
             return nil
         }
         var seen: String?
+        var middle: [Int] = []
         // The zoom transition first, then the picture decoded: its middle at the middle of the screen.
-        _ = waitUntil(8) {
-            seen = self.pictureAtMiddle(app)
+        _ = waitUntil(15) {
+            (seen, middle) = self.pictureAtMiddle(app)
             return seen != nil
         }
         if let name { shot(app, name) }
+        if seen == nil { shot(app, "viewer-unrecognized-\(Int(point.x))-\(Int(point.y))") }
         close.tap()
         _ = close.waitForNonExistence(timeout: 8)
-        return seen ?? "a viewer with none of the three pictures"
+        return seen ?? "a viewer with none of the three pictures (\(middle) at its middle)"
     }
 
-    /// Which of the photos the middle of the screen shows: the one whose color is close to the pixels there, if any.
-    @MainActor private func pictureAtMiddle(_ app: XCUIApplication) -> String? {
+    /// Which of the photos the middle of the screen shows: the one whose color is close to the pixels there, if any, and
+    /// the color there.
+    @MainActor private func pictureAtMiddle(_ app: XCUIApplication) -> (String?, [Int]) {
         let image = app.screenshot().image
-        guard let cg = image.cgImage else { return nil }
+        guard let cg = image.cgImage else { return (nil, []) }
         let window = app.windows.firstMatch.frame
         let scale = CGFloat(cg.width) / window.width
         let n = 8 // a small square of pixels, averaged
         var px = [UInt8](repeating: 0, count: n * n * 4)
         guard let ctx = CGContext(data: &px, width: n, height: n, bitsPerComponent: 8, bytesPerRow: n * 4,
                                   space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
-        else { return nil }
+        else { return (nil, []) }
         let x = window.midX * scale - CGFloat(n) / 2, y = window.midY * scale - CGFloat(n) / 2
         ctx.draw(cg, in: CGRect(x: -x, y: -(CGFloat(cg.height) - y - CGFloat(n)), width: CGFloat(cg.width), height: CGFloat(cg.height)))
         var mean = [0, 0, 0]
         for i in stride(from: 0, to: px.count, by: 4) { for c in 0..<3 { mean[c] += Int(px[i + c]) } }
         mean = mean.map { $0 / (n * n) }
         let nearest = Self.photos.min { distance($0.rgb, mean) < distance($1.rgb, mean) }
-        guard let nearest, distance(nearest.rgb, mean) < 90 else { return nil }
-        return nearest.name
+        guard let nearest, distance(nearest.rgb, mean) < 90 else { return (nil, mean) }
+        return (nearest.name, mean)
     }
 
     private struct Missing: Error {
