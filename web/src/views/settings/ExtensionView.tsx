@@ -8,6 +8,7 @@
 // refresh_after is drawn again while it is on screen. Logic in lib/extension-ui.ts.
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { ApiError, credentialOwner, errorText, getToken, onCredentialChange } from "../../lib/api";
+import type { ScopedAssistantClient } from "../../lib/scoped-assistant-api";
 import { extIdOf } from "../../lib/extension-api";
 import { openLink } from "../../lib/links";
 import { openTargetOf } from "../../ui/AssistantCard";
@@ -238,7 +239,7 @@ export function ExtensionUI({ remember, ...props }: Parameters<typeof LegacyExte
   return (
     <PageBoundary page={`extension:${props.extension}/${props.ui}`}>
       <Suspense fallback={placeholder ?? <Loading />}>
-        <NativeExtensionUI key={JSON.stringify([owner, group, props.extension, props.ui, props.state ?? ""])} {...props} {...keeps} onLegacyFallback={onLegacyFallback} legacy={(page) => <LegacyExtensionUI {...page} />} />
+        <NativeExtensionUI key={mountKey} {...props} {...keeps} onLegacyFallback={onLegacyFallback} legacy={(page) => <LegacyExtensionUI {...page} />} />
       </Suspense>
     </PageBoundary>
   );
@@ -326,12 +327,13 @@ function KeptView({ view, native, compact, bare, title, onWide, onTitle }: { vie
   );
 }
 export function LegacyExtensionUI({
-  extension, ui, context, embedded, compact, bare, title, onUnsupported, onMissing, onFailed, revision, onOpenSource, pages, history: withHistory, state: firstState, onWide, onDepth, navigation, active = true, manager,
+  extension, ui, context, embedded, compact, bare, title, onUnsupported, onMissing, onFailed, revision, onOpenSource, pages, history: withHistory, state: firstState, onWide, onDepth, navigation, active = true, manager, client,
   placeholder, onView, onTitle, openPage, onClose, setupOwner,
 }: {
   extension: string; ui: string; context?: UIContext; embedded?: boolean; compact?: boolean; bare?: boolean; title?: string;
   /** Whose extension it is (another manager's inbox item or computer, docs/assistant/managers.md "Clients"); none: the default's. */
   manager?: string;
+  client?: ScopedAssistantClient;
   /** A direct page can recover from its first 404 by opening the owning installation's settings. */
   setupOwner?: string; // empty until the direct page's default manager is known
   onUnsupported?: () => void; onMissing?: () => void; onFailed?: (e: unknown) => void; revision?: string; onOpenSource?: () => void;
@@ -505,7 +507,7 @@ export function LegacyExtensionUI({
     const expectedTarget = targetKey;
     inFlightRef.current = true;
     setLoading(true);
-    renderUI(extension, top.ui, context, stateRef.current, manager)
+    renderUI(extension, top.ui, context, stateRef.current, manager, client)
       .then((v) => mine === asked.current && isCurrentPage(expectedKey, expectedId, expectedVisit, expectedTarget)
         && show(v, keep === true, expectedKey, expectedId, expectedVisit, expectedTarget))
       .catch((e) => {
@@ -526,7 +528,7 @@ export function LegacyExtensionUI({
         }
       });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [extension, pageKey, ctxKey, manager]);
+  }, [extension, pageKey, ctxKey, manager, client]);
   // a new page (pushed, popped, another one): its own state, a fresh view
   useEffect(() => {
     visitRef.current += 1;
@@ -695,7 +697,7 @@ export function LegacyExtensionUI({
     const expectedVisit = visitRef.current;
     const expectedTarget = targetKey;
     try {
-      const r = outcome(await actUI(extension, top.ui, action.id, { context, state: stateRef.current, values: sent, manager }), context?.item, extension);
+      const r = outcome(await actUI(extension, top.ui, action.id, { context, state: stateRef.current, values: sent, manager, client }), context?.item, extension);
       // Do not apply view updates or trigger navigation/open/pop/reload side effects after unmount or page switch.
       const sameEntry = isCurrentPage(expectedKey, expectedId, expectedVisit, expectedTarget);
       if (!sameEntry) return false;
@@ -710,7 +712,7 @@ export function LegacyExtensionUI({
       // an extension's own settings (persona://settings/extensions/<id>) open in the app
       if (r.settings) navigate(r.settings);
       // the subscription pages' Set Up with … (persona://ask): the text to the assistant's main conversation, which opens
-      if (r.ask) askAssistant(r.ask);
+      if (r.ask) askAssistant(r.ask, client?.managerId ?? manager ?? defaultManager());
       // an extension's own quick prompt (persona://compose?prompt=<id>&text=<text>): into the main composer, not sent
       if (r.compose) composeAssistant(r.compose);
       if (r.push) push(r.push);
@@ -739,7 +741,7 @@ export function LegacyExtensionUI({
       const expectedVisit = visitRef.current;
       const expectedTarget = targetKey;
       try {
-        const r = await actUI(extension, top.ui, action.id, { context, state: stateRef.current, values: { ...extra, ...action.values }, manager });
+        const r = await actUI(extension, top.ui, action.id, { context, state: stateRef.current, values: { ...extra, ...action.values }, manager, client });
         if (!isCurrentPage(expectedKey, expectedId, expectedVisit, expectedTarget)) return null;
         if (r.items?.length) setView((v) => (v ? patchView(v, r.items) : v));
         if (r.view && at === asked.current) show(r.view, true, expectedKey, expectedId, expectedVisit, expectedTarget);
@@ -751,7 +753,7 @@ export function LegacyExtensionUI({
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [extension, pageKey, ctxKey, manager],
+    [extension, pageKey, ctxKey, manager, client],
   );
   // UI version 6: a control changed (docs/extensions/extensions.md "UI version 6" "Controls"). The new value shows at once; one
   // request per control is on its way at a time, a change made meanwhile goes after it (the latest only). The answer's
@@ -772,7 +774,7 @@ export function LegacyExtensionUI({
     let r: ReturnType<typeof outcome> | null = null;
     let failed: unknown = null;
     try {
-      r = outcome(await actUI(extension, top.ui, c.action.id, { context, state: stateRef.current, values: { ...c.action.values, [c.name]: value }, manager }), context?.item, extension);
+      r = outcome(await actUI(extension, top.ui, c.action.id, { context, state: stateRef.current, values: { ...c.action.values, [c.name]: value }, manager, client }), context?.item, extension);
     } catch (e) {
       failed = e;
     }
@@ -1141,9 +1143,9 @@ function LauncherSection({ place, launcher, machine }: { place: UIPlace; launche
 
 /** Sends the subscription pages' Set Up with … text to the assistant's main conversation (Ask Persona), loading the
  *  outbox only then; a conversation that can't start says so. Inbox Sources' relationship view sends the same. */
-export function askAssistant(text: string) {
+export function askAssistant(text: string, assistantId: string) {
   void import("../../lib/outbox")
-    .then((m) => m.askPersona(text))
+    .then((m) => m.askPersonaOf(assistantId, text))
     .catch((e: unknown) => toast(t("settings-extensionview.action_failed", { error: errorText(e) }), "error"));
 }
 

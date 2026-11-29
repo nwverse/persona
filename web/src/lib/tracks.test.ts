@@ -14,7 +14,7 @@ vi.mock("./api", async (orig) => ({
 
 import { api, ApiError } from "./api";
 import type { ScopedAssistantClient } from "./scoped-assistant-api";
-import { listScopedExtensionTrust, setScopedExtensionTrust } from "./scoped-extension-trust";
+import { readScopedExtensionTrust, setScopedExtensionTrust } from "./scoped-extension-trust";
 import { MODULES } from "../modules";
 import { sidebarActiveKey } from "./persona-nav";
 import { href, parse } from "./router";
@@ -169,8 +169,8 @@ describe("the client", () => {
 
   it("reads an extension's trust, a third party's with no grant without a row", async () => {
     const client: ScopedAssistantClient = { managerId: "assistant", key: "notes", request: api, subscribe: () => () => {} };
-    const items = (await listScopedExtensionTrust(client))!;
-    expect(await listExtensionTrust()).toEqual(items);
+    expect(await readScopedExtensionTrust(client, "notes")).toEqual({ trust: "owner", categories: [] });
+    const items = (await listExtensionTrust())!;
     expect(trustOf(items, "notes")).toEqual({ trust: "owner", categories: [] });
     expect(trustOf(items, "weather")).toEqual({ trust: "third_party", categories: [] });
     await setScopedExtensionTrust(client, "notes", { trust: "third_party", categories: ["finance"] });

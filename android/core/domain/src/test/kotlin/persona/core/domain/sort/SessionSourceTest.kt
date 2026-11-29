@@ -257,4 +257,54 @@ class SessionSourceTest {
         assertFalse(claude.canContinueCodex)
         assertFalse(claude.canTakeover)
     }
+
+    @Test fun backgroundOnlySessionsHideInterruptAndForegroundWorking() {
+        val bgWorking = session(
+            """{"session_id":"bg1","status":"working","state":"working","background_working":true,""" +
+                """ "source_kind":"runtime","capabilities":{"read":true,"send":true,"interrupt":true}}""",
+        )
+        assertTrue(bgWorking.isBackgroundOnly())
+        assertFalse(bgWorking.canInterrupt)
+        assertFalse(bgWorking.isForegroundWorking)
+
+        val bgWaiting = session(
+            """{"session_id":"bg2","status":"working","state":"working","background_waiting":true}""",
+        )
+        assertTrue(bgWaiting.isBackgroundOnly())
+        assertFalse(bgWaiting.canInterrupt)
+        assertFalse(bgWaiting.isForegroundWorking)
+
+        val bgViewReason = session(
+            """{"session_id":"bg3","status":"working","state":"working",""" +
+                """ "view":{"phase":"working","reason":{"kind":"background"},"rank":20},""" +
+                """ "source_kind":"runtime","capabilities":{"read":true,"send":true,"interrupt":true}}""",
+        )
+        assertTrue(bgViewReason.isBackgroundOnly())
+        assertFalse(bgViewReason.canInterrupt)
+        assertFalse(bgViewReason.isForegroundWorking)
+
+        // Foreground turn + concurrent background tasks/subagents/workflows keeps Stop and foreground working.
+        val mixed = session(
+            """{"session_id":"mix","status":"working","state":"working","background_working":false,""" +
+                """ "background_waiting":false,"view":{"phase":"working","reason":{"kind":"turn"},"rank":10},""" +
+                """ "background":[{"id":"t1","description":"build"}],""" +
+                """ "subagents":[{"id":"sa1","running":true,"background":true}],""" +
+                """ "workflows":[{"id":"wf1","running":true}],""" +
+                """ "source_kind":"runtime","capabilities":{"read":true,"send":true,"interrupt":true}}""",
+        )
+        assertFalse(mixed.isBackgroundOnly())
+        assertTrue(mixed.canInterrupt)
+        assertTrue(mixed.isForegroundWorking)
+
+        // After background ends (done/idle) or a new foreground turn starts, canInterrupt recovers.
+        val done = bgWorking.copy(status = "done", state = "unread", backgroundWorking = false)
+        assertFalse(done.isBackgroundOnly())
+        assertTrue(done.canInterrupt)
+        assertFalse(done.isForegroundWorking)
+
+        val resumed = bgViewReason.copy(view = null)
+        assertFalse(resumed.isBackgroundOnly())
+        assertTrue(resumed.canInterrupt)
+        assertTrue(resumed.isForegroundWorking)
+    }
 }

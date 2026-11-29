@@ -11,10 +11,14 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.CoroutineScope
 import persona.core.contracts.Item
 import persona.core.contracts.Session
+import persona.core.contracts.AgentState
 import persona.core.contracts.SessionKey
+import persona.core.contracts.generated.AgentPhase
 import persona.core.contracts.api.ChatRepository
 import persona.core.domain.lines.ChatLine
 import persona.core.domain.lines.ChatSnapshot
+import persona.core.domain.lines.EmptyResponseGuards
+import persona.core.domain.sort.isStoppedAgent
 
 /** Row actions prepared outside the large page composable, with the same state owners and remember keys. */
 internal class ChatRowActionPreparation(
@@ -40,6 +44,9 @@ internal fun rememberChatRowActionPreparation(
     pending: Boolean,
     currentItems: () -> List<Item>,
     menu: MessageMenuState,
+    emptyGuards: EmptyResponseGuards = EmptyResponseGuards(),
+    snapshotEnded: Boolean = false,
+    snapshotReplaced: Boolean = false,
     onRetry: (String) -> Unit,
 ): ChatRowActionPreparation {
     val viewer = remember { mutableStateOf<ViewerRequest?>(null) }
@@ -75,10 +82,24 @@ internal fun rememberChatRowActionPreparation(
     val replyImages = remember(key, repository) { (repository as? ChatLocalStorage)?.replyImages(key) }
         ?.collectAsStateWithLifecycle(initialValue = null)?.value
     val currentViewer by rememberUpdatedState(viewer)
+    val retryBusy = pending ||
+        projection.liveTurnId != null ||
+        session?.agentState == AgentState.Working ||
+        session?.view?.phase == AgentPhase.Working
+    val canRetryEmpty = canRetryEmptyResponse(
+        readOnly = readOnly,
+        canSend = canSend,
+        pending = retryBusy,
+        guards = emptyGuards,
+        stoppedAgent = session?.isStoppedAgent == true,
+        ended = snapshotEnded,
+        replaced = snapshotReplaced,
+    )
     val currentSend by rememberUpdatedState(onRetry)
     val actions = rememberChatRowActions(key, repository, replyImages, localImages, photos, retryId, exhausted,
         chrome.onOpenPath, pathPresence, chrome.files, session?.cwd, chrome.onOpenPath,
         { images, index -> currentViewer.value = ViewerRequest(images, index) }, currentItems, menu,
-        { currentSend(continueText) }, imageDescription)
+        { currentSend(continueText) }, imageDescription,
+        canRetryEmpty = canRetryEmpty, onRetryEmpty = { currentSend(it) })
     return ChatRowActionPreparation(menu, viewer, actions, retryId, exhausted, turnFix)
 }

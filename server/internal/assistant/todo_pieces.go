@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"slices"
 	"strings"
 
@@ -49,6 +50,8 @@ func (p pieceEdit) set() bool {
 // pieceError is a change to part_of or after the manager refuses (checkPieces): the caller's to fix, not the store's.
 type pieceError struct{ error }
 
+var errPieceTargetUntold = errors.New("piece target verdict untold")
+
 // checkPieces checks edit p of to-do id (id "" for a to-do not made yet, which nothing can name yet) against the to-dos
 // as they are, and returns the change to write: trimmed, without repeats, nil fields left as they are. The error, a
 // *pieceError, says what is wrong in words a model and a person can act on.
@@ -56,7 +59,7 @@ func (s *Service) checkPieces(id string, p pieceEdit) (db.TodoEdit, error) {
 	if p.empty() {
 		return db.TodoEdit{}, nil
 	}
-	out, err := s.checkPiecesNow(id, p)
+	out, err := s.checkPiecesNow(id, p, nil)
 	if errors.Is(err, db.ErrTodoNotFound) {
 		return out, err // deleted since the caller read it: not a refusal of the links
 	}
@@ -66,7 +69,77 @@ func (s *Service) checkPieces(id string, p pieceEdit) (db.TodoEdit, error) {
 	return out, nil
 }
 
-func (s *Service) checkPiecesNow(id string, p pieceEdit) (db.TodoEdit, error) {
+// checkPiecesForExtension is checkPieces for an extension's PATCH /api/v1/todos/{id} (#12216 item 6): a target to-do
+// the extension is not shown is treated as unknown ("no to-do …"), indistinguishable from one that does not exist, and
+// errors never name a hidden parent, child or waiter. When a named target's verdict cannot be told yet (todoUntold), it
+// writes 503 (todo_not_told_yet with Retry-After, or store error) to w and returns handled=true.
+func (s *Service) checkPiecesForExtension(ctx context.Context, w http.ResponseWriter, id string, p pieceEdit) (links db.TodoEdit, err error, handled bool) {
+	if p.empty() {
+		return db.TodoEdit{}, nil, false
+	}
+	var refs []string
+	addRef := func(ref string) {
+		if ref != "" && ref != id && !slices.Contains(refs, ref) {
+			refs = append(refs, ref)
+		}
+	}
+	s.todos.mu.RLock()
+	book := s.todos.todos
+	var cur Todo
+	if id != "" {
+		if t, ok := book[id]; ok {
+			cur = *t
+		}
+	}
+	partOf := cur.PartOf
+	if p.PartOf != nil {
+		partOf = strings.TrimSpace(*p.PartOf)
+	}
+	if p.PartOf != nil && partOf != "" {
+		addRef(partOf)
+		if root, ok := book[partOf]; ok && root.PartOf != "" {
+			addRef(root.PartOf)
+		}
+		if id != "" {
+			for _, t := range book {
+				if t.PartOf == id {
+					addRef(t.ID)
+				}
+			}
+		}
+	}
+	if id != "" && partOf != cur.PartOf {
+		for _, waiter := range waitingFor(book, id, partOf) {
+			addRef(waiter)
+		}
+	}
+	if p.After != nil {
+		for _, a := range cleanIDs(*p.After) {
+			addRef(a)
+		}
+	}
+	s.todos.mu.RUnlock()
+
+	var verdicts map[string]todoVerdict
+	var storeErr error
+	if len(refs) > 0 {
+		verdicts, storeErr = s.todoVerdictsReadFor(ctx, refs, nil, nil, func(tp TrackPolicy) bool { return tp.HideFromExtensions })
+	}
+	out, err := s.checkPiecesNow(id, p, verdicts)
+	if errors.Is(err, errPieceTargetUntold) {
+		writeTodoScopeRefusal(w, todoUntold, true, storeErr)
+		return db.TodoEdit{}, nil, true
+	}
+	if errors.Is(err, db.ErrTodoNotFound) {
+		return out, err, false
+	}
+	if err != nil {
+		return out, &pieceError{err}, false
+	}
+	return out, nil, false
+}
+
+func (s *Service) checkPiecesNow(id string, p pieceEdit, extVerdicts map[string]todoVerdict) (db.TodoEdit, error) {
 	var out db.TodoEdit
 	s.todos.mu.RLock()
 	defer s.todos.mu.RUnlock()
@@ -90,31 +163,67 @@ func (s *Service) checkPiecesNow(id string, p pieceEdit) (db.TodoEdit, error) {
 		after, afterGiven = []string{}, true
 	}
 
+	extHidden := func(ref string) bool {
+		if extVerdicts == nil {
+			return false
+		}
+		v, ok := extVerdicts[ref]
+		return !ok || v != todoShown
+	}
+	extUntold := func(ref string) bool {
+		return extVerdicts != nil && extVerdicts[ref] == todoUntold
+	}
+
 	if p.PartOf != nil && partOf != "" {
 		root, ok := book[partOf]
+		if partOf != id && extUntold(partOf) {
+			return out, errPieceTargetUntold
+		}
+		if partOf != id && extHidden(partOf) {
+			ok = false
+		}
 		switch {
 		case partOf == id:
 			return out, errors.New("part_of can't name the to-do itself")
 		case !ok:
 			return out, fmt.Errorf("part_of: no to-do %q (todo_list has their ids)", partOf)
 		case root.PartOf != "":
+			if extHidden(root.PartOf) {
+				return out, fmt.Errorf("part_of: %q is itself a piece", partOf)
+			}
 			return out, fmt.Errorf("part_of: %q is itself a piece of %q; name the request's own to-do, %q", partOf, root.PartOf, root.PartOf)
 		}
 		if id != "" {
+			hasChild := false
 			for _, t := range book {
 				if t.PartOf == id {
-					return out, fmt.Errorf("part_of: this to-do is a request with pieces (%q among them), so it can't be a piece itself", t.ID)
+					if !extHidden(t.ID) {
+						return out, fmt.Errorf("part_of: this to-do is a request with pieces (%q among them), so it can't be a piece itself", t.ID)
+					}
+					hasChild = true
 				}
+			}
+			if hasChild {
+				return out, errors.New("part_of: this to-do is a request with pieces, so it can't be a piece itself")
 			}
 		}
 	}
 	if id != "" && partOf != cur.PartOf {
-		if waiting := waitingFor(book, id, partOf); len(waiting) == 1 {
-			return out, fmt.Errorf("part_of: %q waits for this to-do (its after names it), so this to-do can't leave the request; "+
-				"first take it out of %q's after, then change part_of", waiting[0], waiting[0])
-		} else if len(waiting) > 1 {
-			return out, fmt.Errorf("part_of: %s wait for this to-do (their after names it), so this to-do can't leave the request; "+
-				"first take it out of their after, then change part_of", quotedIDs(waiting))
+		if waiting := waitingFor(book, id, partOf); len(waiting) > 0 {
+			visible := waiting
+			if extVerdicts != nil {
+				visible = slices.DeleteFunc(slices.Clone(waiting), extHidden)
+			}
+			switch len(visible) {
+			case 0:
+				return out, errors.New("part_of: another to-do waits for this to-do, so this to-do can't leave the request")
+			case 1:
+				return out, fmt.Errorf("part_of: %q waits for this to-do (its after names it), so this to-do can't leave the request; "+
+					"first take it out of %q's after, then change part_of", visible[0], visible[0])
+			default:
+				return out, fmt.Errorf("part_of: %s wait for this to-do (their after names it), so this to-do can't leave the request; "+
+					"first take it out of their after, then change part_of", quotedIDs(visible))
+			}
 		}
 	}
 	if afterGiven && len(after) > 0 {
@@ -123,6 +232,12 @@ func (s *Service) checkPiecesNow(id string, p pieceEdit) (db.TodoEdit, error) {
 		}
 		for _, a := range after {
 			t, ok := book[a]
+			if a != id && extUntold(a) {
+				return out, errPieceTargetUntold
+			}
+			if a != id && extHidden(a) {
+				ok = false
+			}
 			switch {
 			case a == id:
 				return out, errors.New("after can't name the to-do itself")

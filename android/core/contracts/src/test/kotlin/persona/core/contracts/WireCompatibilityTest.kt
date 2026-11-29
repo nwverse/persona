@@ -104,9 +104,16 @@ class WireCompatibilityTest {
         assertEquals(false, error.retryable)
         assertEquals("保留", (error.draft).zhAny())
         assertEquals("保留", (error.clearable).zhAny())
+        val dialogError = JsonCodec.decodeFromString<ErrorBody>("""{"error":"a dialog is open","code":"dialog_open","delivered":"none","dialog":"Choose a workspace"}""")
+        assertEquals("dialog_open", dialogError.code)
+        assertEquals("Choose a workspace", dialogError.dialog)
+        val malformedDialog = JsonCodec.decodeFromString<ErrorBody>("""{"error":"a dialog is open","code":"dialog_open","delivered":"none","dialog":42}""")
+        assertEquals("dialog_open", malformedDialog.code)
+        assertNull(malformedDialog.dialog)
         val legacyError = JsonCodec.decodeFromString<ErrorBody>("""{"error":"示例"}""")
         assertNull(legacyError.delivered)
         assertNull(legacyError.retryable)
+        assertNull(legacyError.dialog)
         assertThrows(SerializationException::class.java) { val _ = JsonCodec.decodeFromString<Session>("""{"session_id":false}""") }
     }
 

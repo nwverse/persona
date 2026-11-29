@@ -25,6 +25,7 @@
   "new_version": "有新版本 {version}",
   "saved_restart": "已保存，扩展将重新启动。",
   "not_saved": "保存失败：{error}",
+  "config_conflict_review": "这些设置已在别处更改。请查看当前设置后重新保存。你编辑的内容已保留。",
   "auto_upgrade_on": "已开启自动升级",
   "auto_upgrade_off": "已关闭自动升级",
   "auto_upgrade_on_failed": "未能开启自动升级：{error}",

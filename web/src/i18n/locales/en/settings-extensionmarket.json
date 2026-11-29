@@ -26,6 +26,7 @@
   "updating": "Updating results…",
   "reading": "Loading…",
   "uninstall": "Uninstall",
+  "open_settings": "Open settings",
   "upgrade_to": "Update to {version}",
   "install": "Install",
   "can_title": "It can",

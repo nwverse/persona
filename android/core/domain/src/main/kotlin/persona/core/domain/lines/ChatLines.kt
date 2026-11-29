@@ -1,5 +1,21 @@
 package persona.core.domain.lines
 
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import persona.core.contracts.AgentState
+import persona.core.contracts.Interaction
+import persona.core.contracts.Item
+import persona.core.contracts.JsonCodec
+import persona.core.contracts.Session
+import persona.core.contracts.SessionKey
+import persona.core.contracts.canonicalMcpToolName
+import persona.core.contracts.generated.AgentPhase
+import persona.core.contracts.generated.ReasonHostUnknown
+import persona.core.contracts.stripToolResultTimestampHeaders
+import persona.core.domain.injectedOf
+import persona.core.domain.isOwnMessage
+import persona.core.domain.isPersonaTool
 import java.time.Instant
 
 /** Pure transcript folding, in reading order. Live state is supplied by the session owner. */
@@ -7,7 +23,8 @@ fun chatLines(items: List<LineItem>, options: LineOptions = LineOptions()): Chat
     val source = lineSource(items, options)
     val blocks = lineBlocks(source)
     val live = liveTurnId(blocks, options)
-    val builder = LineBuilder(live, options)
+    val waiting = waitingTurnId(blocks, options)
+    val builder = LineBuilder(live, waiting, options)
     return chatSnapshot(source, blocks, blocks.flatMap(builder::lines), live, options)
 }
 
@@ -33,7 +50,7 @@ internal fun chatSnapshot(
         blockLines + ChatLine.Work(LiveWorkId, emptyList(), true, null, null, workOpen(LiveWorkId, options))
     else blockLines
     // As iOS does: API errors become cards and recaps in a row one line, before open work lines unfold.
-    return ChatSnapshot(LineBuilder(live, options).unfold(foldRecaps(foldApiErrors(lines))), blocks.turns(),
+    return ChatSnapshot(LineBuilder(live, waitingTurnId(blocks, options), options).unfold(foldRecaps(foldApiErrors(lines))), blocks.turns(),
         TaskIndex.build(source), options.pendingInteractionIds?.let(::ChatFooter), live)
 }
 
@@ -71,6 +88,59 @@ fun workOpen(id: String, options: LineOptions): Boolean = id in options.openWork
 /** A session status in which the last turn is still running: working, or blocked on you (iOS `isActive`). */
 fun isLiveStatus(status: String?): Boolean = status == "working" || status == "blocked"
 
+/**
+ * Whether [Session]'s live runtime state is unknown (web `activityOf(session) === "unknown"`, #17708):
+ * - when [Session.view] is present: an unrecognized [AgentPhase.Unknown], or [ReasonHostUnknown] (when not actively
+ *   [AgentPhase.Working] or [AgentPhase.NeedsYou]);
+ * - otherwise (older hub without `view`): [Session.agentState] == [AgentState.Unknown] (covers `state == "unknown"`
+ *   and legacy `status == "unknown"` when `state` is omitted).
+ */
+fun Session.isStatusUnknown(): Boolean {
+    val v = view
+    if (v != null) {
+        if (v.phase is AgentPhase.Unknown) return true
+        if (v.phase == AgentPhase.Working || v.phase == AgentPhase.NeedsYou) return false
+        return v.reason is ReasonHostUnknown
+    }
+    return agentState == AgentState.Unknown
+}
+
+/**
+ * Whether a chat's session state is unknown for empty-response suppression (web `stateUnknown`, #17708):
+ * a null session (metadata not yet loaded) counts as unknown; an explicit turn, host, or start failure settles the turn.
+ */
+fun isChatStatusUnknown(session: Session?): Boolean {
+    if (session == null) return true
+    val hasTurnFailure = !session.turnError.isNullOrBlank() ||
+        !session.failureReason.isNullOrBlank() ||
+        !session.startError.isNullOrBlank()
+    return !hasTurnFailure && session.isStatusUnknown()
+}
+
+/**
+ * Pure derivation of [EmptyResponseGuards] from session metadata, transcript readiness, and pending interactions for
+ * [sessionKey] (web #16304, #16368, #17298, #17708).
+ */
+fun emptyResponseGuards(
+    session: Session?,
+    sessionKey: SessionKey,
+    pendingInteractions: List<Interaction>,
+    verified: Boolean,
+    loading: Boolean,
+    hasError: Boolean,
+    streaming: Boolean = false,
+): EmptyResponseGuards = EmptyResponseGuards(
+    stale = !verified || loading || hasError,
+    needsYou = session?.status == "blocked" ||
+        session?.agentState == AgentState.NeedsYou ||
+        session?.view?.phase == AgentPhase.NeedsYou ||
+        (session?.pendingInteractions ?: 0) > 0 ||
+        pendingInteractions.any { it.sessionKey == sessionKey },
+    statusUnknown = isChatStatusUnknown(session),
+    compacting = session?.compaction?.running == true,
+    streaming = streaming,
+)
+
 /** The id of the work line drawn while the agent works and no turn of its own is in the transcript yet. */
 const val LiveWorkId = "w-live"
 
@@ -85,6 +155,21 @@ internal fun liveTurnId(blocks: List<Block>, options: LineOptions): String? = wh
     options.liveTurnId != null -> options.liveTurnId
     options.live -> (blocks.lastOrNull() as? Block.Turn)?.turn?.id
     else -> null
+}
+
+/**
+ * The latest turn when it is waiting on the user, in unknown runtime state, compacting, or streaming: suppresses
+ * [ChatLine.EmptyResponse] on the latest turn only while keeping `live = false` and leaving earlier turns untouched.
+ */
+internal fun waitingTurnId(blocks: List<Block>, options: LineOptions): String? =
+    if (options.needsYou || options.statusUnknown || options.compacting || options.streaming)
+        (blocks.lastOrNull() as? Block.Turn)?.turn?.id
+    else null
+
+/** Canonical transcript interrupt notice markers in en/zh/ja (web `isInterruptNotice`). */
+internal fun isInterruptNoticeText(text: String?): Boolean {
+    val value = text.orEmpty()
+    return value == "Interrupted" || value.contains("中断") // i18n-ignore: canonical transcript interrupt markers
 }
 
 internal fun buildLineRows(items: List<LineItem>): List<ChatRow> {
@@ -229,7 +314,7 @@ internal fun buildBlocks(rows: List<ChatRow>): List<Block> {
                     wake(row)
                 } else if (current == null) {
                     current = RawTurn(row.id).also { it.process += row; it.ordered += row }
-                } else if (item.task == null && item.text.orEmpty().contains("中断")) { // i18n-ignore: the hub's interrupt notice
+                } else if (item.task == null && isInterruptNoticeText(item.text)) {
                     current!!.trailing += row
                 } else {
                     current!!.process += row
@@ -281,7 +366,88 @@ private fun workItems(rows: List<ChatRow>): List<WorkItem> = rows.flatMap {
     }
 }
 
-internal class LineBuilder(val liveId: String?, val options: LineOptions) {
+private val compactCommandRe = Regex("^/compact(?:\\s|$)")
+private val slashCommandRe = Regex("^/[a-zA-Z][\\w:-]*(?:\\s|$)")
+private val loopCommandRe = Regex("^/loop(?:\\s|$)")
+
+private fun isLoopTick(item: Item): Boolean = loopCommandRe.containsMatchIn(item.text.orEmpty().trim())
+
+/**
+ * Local slash commands (`/compact` with or without args, or another slash command answered only by non-error local
+ * notices) never produce an assistant reply and must not be marked empty or offered for Retry (web #16368).
+ */
+private fun isLocalCommandTurn(item: Item, photos: List<LineItem>, steps: List<WorkItem>): Boolean {
+    val text = item.text.orEmpty().trim()
+    if (compactCommandRe.containsMatchIn(text)) return true
+    return photos.isEmpty() && slashCommandRe.containsMatchIn(text) && steps.isNotEmpty() &&
+        steps.all { step ->
+            step is WorkItem.Thought && step.item.kind == "notice" &&
+                step.item.task == null && step.item.item.wake != true &&
+                ApiErrorInfo.parse(step.item.text) == null
+        }
+}
+
+private fun supervisionToolName(rawName: String?): String? {
+    val name = rawName?.let(::canonicalMcpToolName) ?: return null
+    val bare = if (name.startsWith("mcp__") && isPersonaTool(name)) name.substringAfterLast("__") else name
+    return bare.takeIf { it in setOf("notify_user", "ask_user", "supervision_finish", "task_review") }
+}
+
+private fun jsonStringField(obj: JsonObject?, key: String): String? =
+    (obj?.get(key) as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+
+/** True when the turn completed via a non-error `supervision_finish` with `visibility == "silent"` and no user promotion. */
+private fun isCompletedSilentSupervision(ordered: List<ChatRow>, steps: List<WorkItem>): Boolean {
+    val promoted = ordered.any { row ->
+        val item = row.item?.item ?: return@any false
+        item.supervisionUser == true || item.fold?.supervisionUser == true ||
+            (injectedOf(item)?.let { it.state == "supervise" && it.level == "user" } == true)
+    }
+    if (promoted) return false
+    var silent = false
+    for (step in steps) {
+        if (step !is WorkItem.Tool) continue
+        val name = supervisionToolName(step.call.use.item.toolName) ?: continue
+        val result = step.call.result?.item ?: continue
+        if (result.isError == true) continue
+        when (name) {
+            "notify_user", "ask_user" -> return false
+            "task_review" -> {
+                val inputObj = step.call.use.item.toolInput as? JsonObject
+                val verdict = jsonStringField(inputObj, "verdict")
+                val userCheck = (inputObj?.get("user_check") as? JsonPrimitive)?.contentOrNull == "true"
+                val internalAccepted = verdict == "accepted" && !userCheck && runCatching {
+                    val obj = JsonCodec.parseToJsonElement(stripToolResultTimestampHeaders(result.text.orEmpty())) as? JsonObject
+                    (obj?.get("background") as? JsonPrimitive)?.contentOrNull == "true"
+                }.getOrDefault(false)
+                if ((verdict == "accepted" || verdict == "needs_user") && !internalAccepted) return false
+            }
+            "supervision_finish" -> {
+                val visibility = runCatching {
+                    val obj = JsonCodec.parseToJsonElement(stripToolResultTimestampHeaders(result.text.orEmpty())) as? JsonObject
+                    jsonStringField(obj, "visibility")
+                }.getOrNull()
+                if (visibility == "user") return false
+                if (visibility == "silent") silent = true
+            }
+        }
+    }
+    return silent
+}
+
+private fun hasNonTextAssistantOutput(segRows: List<ChatRow>, steps: List<WorkItem>, turnOrdered: List<ChatRow>): Boolean {
+    if (segRows.any { (it.type == "image" && it.item?.item?.role == "assistant") || it.type == "visualization" || it.item?.kind == "visualization" }) {
+        return true
+    }
+    val hasPendingSilentFinish = steps.any { step ->
+        step is WorkItem.Tool && step.call.result == null &&
+            supervisionToolName(step.call.use.item.toolName) == "supervision_finish" &&
+            jsonStringField(step.call.use.item.toolInput as? JsonObject, "visibility") == "silent"
+    }
+    return hasPendingSilentFinish || isCompletedSilentSupervision(turnOrdered, steps)
+}
+
+internal class LineBuilder(val liveId: String?, val waitingId: String? = null, val options: LineOptions) {
     fun unfold(lines: List<ChatLine>): List<ChatLine> = lines.flatMap { line ->
         if (line is ChatLine.Work && line.open && line.steps.isNotEmpty()) {
             listOf(line) + line.steps.mapIndexed { i, step -> ChatLine.Step(line.id, step, i == 0) } +
@@ -316,7 +482,9 @@ internal class LineBuilder(val liveId: String?, val options: LineOptions) {
         for ((k, seg) in segments.withIndex()) {
             // The work a wake opened is known by the wake: its line keeps its id from before its first step.
             val opening = if (k == 0 && seg.user == null) woke?.id else null
-            val live = turn.id == liveId && k == segments.lastIndex
+            val isLastSegment = k == segments.lastIndex
+            val live = turn.id == liveId && isLastSegment
+            val waiting = turn.id == waitingId && isLastSegment
             val photos = photos(seg.rows)
             if (photos.isNotEmpty()) add(ChatLine.UserImages(photos))
             seg.user?.let { add(ChatLine.Row(it)) }
@@ -340,7 +508,25 @@ internal class LineBuilder(val liveId: String?, val options: LineOptions) {
             // Only the latest text stays outside the summary, in one stable slot throughout the turn.
             seg.rows.getOrNull(last)?.let { add(ChatLine.Row(it, contentKey = "$id/latest-text")) }
             // Then what it sent to Lark (a BotMux session), after the turn's last words (web SegmentView).
-            botmuxReplies(steps).takeIf { it.isNotEmpty() }?.let { add(ChatLine.BotmuxReplies("bm-" + id.removePrefix("w-"), it)) }
+            val botmux = botmuxReplies(steps)
+            if (botmux.isNotEmpty()) add(ChatLine.BotmuxReplies("bm-" + id.removePrefix("w-"), botmux))
+            val userItem = seg.user?.item
+            if (isLastSegment &&
+                userItem != null &&
+                !live &&
+                !waiting &&
+                !options.stale &&
+                last < 0 &&
+                turn.trailing.isEmpty() &&
+                isOwnMessage(userItem.item) &&
+                userItem.item.queued != true &&
+                !isLoopTick(userItem.item) &&
+                !isLocalCommandTurn(userItem.item, photos, steps) &&
+                botmux.isEmpty() &&
+                !hasNonTextAssistantOutput(seg.rows, steps, turn.ordered)
+            ) {
+                add(ChatLine.EmptyResponse("empty-" + userItem.id, userItem))
+            }
             addAll(after.sorted().map { ChatLine.Row(seg.rows[it]) })
         }
         addAll(turn.trailing.map { ChatLine.Row(it) })

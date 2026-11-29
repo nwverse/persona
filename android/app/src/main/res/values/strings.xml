@@ -128,6 +128,7 @@
     <string name="app_assist_screen_disabled_by_settings">Screen capture off</string>
     <string name="app_assist_screen_open_settings">Enable</string>
     <string name="app_assist_screen_only_prompt">Please look at this screenshot.</string>
+    <string name="app_assist_event_view_details">View event details</string>
     <string name="app_assist_replying">Persona is replying…</string>
     <string name="app_assist_connecting">Connecting…</string>
     <string name="app_assist_hub_unpaired_title">Connect Persona first</string>

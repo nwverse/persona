@@ -48,6 +48,29 @@ as launchers (`persistedLaunchers`), and the launcher routes refuse to edit or d
 A save may fold existing launchers into the channel (`replace_launchers`): each must be a launcher of its own with a
 binding of the same name. Its key, headers, scope and proxy seed the channel's when the save gives none.
 
+### Channel credentials
+
+A managed channel's key belongs to the channel (`execution_channel_credentials.go`). It is sealed with the manager's
+`secret.key` in the channel's `key_sealed`, as the value itself, and its `credential` records where it came from
+(`source`: `manual` or `reference`, the provider extension of a reference), a fingerprint (`fp`: an HMAC-SHA256 of
+the value under a key derived from `secret.key`, cut to 16 hex digits; it tells keys apart and changes when
+`secret.key` is rotated) and when it was entered (`rotated_at`). Settings shows these as `key_source`,
+`key_provider`, `key_fp_short` and `key_rotated_at`, never the key or the reference.
+
+- `api_key` takes the key itself. A secret reference there (`op://…`, any scheme a provider could claim, or a value
+  already marked as a stored reference) is refused with `err_channel_key_is_reference`: sealed as given, it would
+  reach the computers as though it were the key.
+- `api_key_reference` takes a reference. It is read **once**, from the provider that claims its scheme, while the owner
+  saves (so the provider may ask them); the value goes into `key_sealed` and the reference, sealed, into
+  `key_reference_sealed`. Pulls, the manager's own calls and saves that leave the key alone never ask the provider
+  again. A key and a reference in one save are refused.
+- A save that gives neither keeps the key there and its record. A launcher folded in brings its Hub-held key as it
+  is, recorded as `manual`. A channel saved before the record existed says where its key came from by opening it.
+
+Both sealed fields are listed in `db.SealedSettings` (for the catalog and the ledger), so the key rotation re-seals
+them; the `credential` object holds nothing secret. None of this is a database migration: `execution.channels` is a
+JSON setting.
+
 ### Changes never stop a running session
 
 Saving, deleting or rolling back a channel only updates the records and their revision and tells the computers, as a
@@ -126,7 +149,7 @@ on it.
 | Route | Body / answer |
 |---|---|
 | `GET /api/v1/execution/channels` | `ChannelCatalogView {revision, channels: [ChannelConfig], rollbacks: [ChannelRevision]}`, never a key or headers (`has_key`, `has_headers`) |
-| `PUT /api/v1/execution/channels/{name}` | `ChannelConfig` plus optional `revision` (409 when the catalog moved on); `{ok, channel, revision}`. Full role. |
+| `PUT /api/v1/execution/channels/{name}` | `ChannelConfig` plus optional `revision` (409 when the catalog moved on); `{ok, channel, revision}`. `api_key` is the key itself, `api_key_reference` a reference read once ("Channel credentials"). Full role. |
 | `DELETE /api/v1/execution/channels/{name}?revision=` | `{ok, revision}`; 404 for an unknown channel. Full role. |
 | `POST /api/v1/execution/channels/rollback` | `{revision?}`; `{ok, revision}`; 404 with no such point. Full role. |
 | `GET /api/v1/execution/catalog?machine=` | `ExecutionCatalog {runtimes, channels, machines, aliases, combinations?}`; with `machine`, every alias's verdict there |

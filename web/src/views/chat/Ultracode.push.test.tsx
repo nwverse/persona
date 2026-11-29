@@ -14,7 +14,7 @@ vi.hoisted(() => {
   g.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
 });
 
-const { UltracodeSwitchRow } = await import("./Ultracode");
+const { UltracodeSwitchRow } = await import("./UltracodeControls");
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 

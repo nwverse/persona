@@ -19,6 +19,7 @@ function readable(section: IntegrationSection) {
 }
 
 export function editableSection(section: IntegrationSection): boolean {
+  // credentials_read_only is carried on the section for credential fields. Service controls follow edit.
   return readable(section) && section.edit === "settings" && section.availability.state !== "read_only";
 }
 
