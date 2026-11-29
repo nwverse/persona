@@ -523,7 +523,11 @@ final class AppModel {
     }
     /// A short message: the result of something just done, floating over the page for a moment (`ToastOverlay`; in the
     /// iPhone's shell in a window of its own, `ToastWindow`, docs/apple/shell.md「Connection status and toasts」).
-    var toast: Toast?
+    var toast: Toast? {
+        didSet {
+            if oldValue?.id != toast?.id { oldValue?.onDismiss?() }
+        }
+    }
     /// The extension page opened from a notification, widget or shortcut; not written to UserDefaults.
     var extensionOpen: ExtensionSystemOpen?
     /// What a chat's model last did on each Mac (`ComputerActivity`), kept by the open chat: the live screen shows it
@@ -6065,13 +6069,17 @@ struct Toast: Identifiable, Equatable {
     let secondary: Action?
     /// An explicit display window for flows whose Undo timing is shared across clients.
     let duration: Duration?
+    /// Completes a deferred operation when this toast leaves. The Undo action runs before dismissal.
+    let onDismiss: (@MainActor () -> Void)?
 
-    init(_ message: String, style: Style = .info, action: Action? = nil, secondary: Action? = nil, duration: Duration? = nil) {
+    init(_ message: String, style: Style = .info, action: Action? = nil, secondary: Action? = nil,
+         duration: Duration? = nil, onDismiss: (@MainActor () -> Void)? = nil) {
         self.message = message
         self.style = style
         self.action = action
         self.secondary = secondary
         self.duration = duration
+        self.onDismiss = onDismiss
     }
 
     static func == (a: Toast, b: Toast) -> Bool { a.id == b.id }

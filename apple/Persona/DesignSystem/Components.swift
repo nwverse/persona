@@ -771,13 +771,13 @@ struct DeleteSessionConfirmation: ViewModifier {
     @Environment(AppModel.self) private var model
     @Binding var session: Session?
     var onDeleted: (SessionKey) -> Void = { _ in }
-    /// What is shown for `session`: the alert, or the sheet with its worktree; nil while its computer is asked.
+    /// What is shown for `session`: the confirmation, or the sheet with its worktree; nil while its computer is asked.
     @State private var alerting: Session?
     @State private var withWorktree: DeleteAgentSheet.Request?
 
     func body(content: Content) -> some View {
-        content.alert("Delete This Chat?", isPresented: Binding(get: { alerting != nil }, set: { if !$0 { alerting = nil; session = nil } }),
-                      presenting: alerting) { s in
+        content.accessibleConfirmationDialog("Delete This Chat?", isPresented: Binding(get: { alerting != nil }, set: { if !$0 { alerting = nil; session = nil } }),
+                                             titleVisibility: .visible, hasCancel: true, presenting: alerting) { s in
             Button("Delete", role: .destructive) {
                 Task { if await model.deleteSession(s.key) { onDeleted(s.key) } }
             }

@@ -83780,6 +83780,28 @@
       },
       "extractionState": "manual"
     },
+    "Forgot “%@”": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Forgot “%@”"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「%@」を削除しました"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "忘记了“%@”"
+          }
+        }
+      }
+    },
     "Fork": {
       "localizations": {
         "en": {
@@ -127940,6 +127962,28 @@
       },
       "extractionState": "manual"
     },
+    "Not your computer?": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Not your computer?"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このコンピュータは自分のものではありませんか？"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "不是你的电脑？"
+          }
+        }
+      }
+    },
     "Note [Recording Kind]": {
       "extractionState": "manual",
       "localizations": {
@@ -156873,6 +156917,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "移除这个机器人？"
+          }
+        }
+      }
+    },
+    "Remove this computer?": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remove this computer?"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このコンピュータを削除しますか？"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "移除这台电脑？"
           }
         }
       }
@@ -199848,6 +199914,28 @@
       },
       "extractionState": "manual"
     },
+    "The task is removed from this chat.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The task is removed from this chat."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "タスクはこのチャットから削除されます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "任务将从这个对话中移除。"
+          }
+        }
+      }
+    },
     "The task is removed from this chat. Its agent and chat history stay on the Agents tab.": {
       "localizations": {
         "en": {
@@ -211505,6 +211593,28 @@
         }
       },
       "extractionState": "manual"
+    },
+    "To-do reopened": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "To-do reopened"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ToDoを再開しました"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已重新打开待办"
+          }
+        }
+      }
     },
     "To-do title": {
       "localizations": {
@@ -243425,6 +243535,28 @@
         }
       },
       "extractionState": "manual"
+    },
+    "“%@” is removed from your computers and can't connect until it is added again.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "“%@” is removed from your computers and can't connect until it is added again."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「%@」はコンピュータ一覧から削除され、再度追加するまで接続できません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "“%@”将从你的电脑列表中移除，重新添加后才能连接。"
+          }
+        }
+      }
     },
     "“%@” is still installed. Members already uninstalled stay uninstalled, and nothing was put back. You can try again.": {
       "extractionState": "manual",
