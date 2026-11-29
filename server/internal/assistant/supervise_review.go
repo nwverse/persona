@@ -304,8 +304,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			return "", err
 		}
 	}
-	// A bare accept still needs to settle any outstanding owner instruction or request. A declared contract with
-	// checked criteria supplies the scope of a bare review; owner verification still checks the review evidence.
+	// A bare accept still needs to settle any outstanding owner instruction or request.
 	// An outcome of cannot and an explicit needs_user withdrawal have their own closure rules.
 	if verdict == reviewAccepted && t.DoneAt == nil && !a.UserCheck {
 		if _, why := s.ownerInstructionBlock(ctx, t); why != "" {
@@ -313,20 +312,8 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 				"done_when with task_scope and re-review, or use accepted with user_check so the owner explicitly confirms the result")
 		}
 	}
-	if verdict == reviewAccepted && a.Outcome != outcomeCannot && !withdraw {
-		reason := strings.TrimSpace(a.Reason)
-		guard := s.bareAcceptGuardError
-		if a.UserCheck {
-			guard = s.acceptEvidenceGuardError
-		}
-		if err := guard(ctx, t, note, reason, checks, a.AlsoDone); err != nil {
-			return "", err
-		}
-		scope := ""
-		if a.FollowUpTodoID != "" {
-			scope = a.DeferredScope // the linked to-do is checked inside the write boundary below
-		}
-		if err := s.closeoutFollowUpError(ctx, t, scope); err != nil {
+	if verdict == reviewAccepted && a.Outcome != outcomeCannot && !withdraw && !a.UserCheck {
+		if err := s.acceptOpenDecisionError(t); err != nil {
 			return "", err
 		}
 	}
