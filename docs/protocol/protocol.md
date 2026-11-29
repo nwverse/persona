@@ -2505,7 +2505,8 @@ clients' fallbacks are in [counts.md](counts.md); the hub's part is its "The hub
 | POST | `/api/v1/agents/sessions/{id}/read` | Mark this session as read → `{"ok":true}` |
 | GET | `/api/v1/agents/sessions/{id}/avatar` | The session's avatar image as is, with `ETag`; a matching `If-None-Match` returns 304; cached for a day |
 | GET | `/api/v1/agents/outbox?session_id=&limit=` | The personal Agents' outbox `{"outbox":[{clientId, sessionId, preview, length, origin?, status, error?, attempts, createdAt, updatedAt}]}`; `status` is `sending` / `sent` / `failed` / `deleted` (resending a `failed` one with the same `clientId` is safe) |
-| GET / PUT | `/api/v1/channels/{id}` | Installed IM and mention extension channels expose `thread_mode` (`channel_default`, `per_group_and_topic`, `per_topic`). With no saved choice, Settings suggests `per_topic` for a thread-capable extension while the trial is enabled and `channel_default` otherwise. A thread-capable channel with no saved mode keeps its opaque thread routes. Optional integer `thread_idle_hours` accepts 0–87600 hours inclusive. Zero or absent means 30 days. PUT edits only supplied fields. The built-in Feishu bot rejects these two fields. Turning off the trial restores legacy `thread` routing and the 30-day timeout. The optional read-only detail field `target_override.mode` is `topics`, `groups_and_topics`, or `threads` when that routing overrides the default destination. See [channel API](../extensions/channels.md#6-api). |
+| GET | `/api/v1/channels` | Returns `{"channels":[…]}` with a read-only `revision` on each channel. See [channel settings revisions](#channel-settings-revisions). |
+| GET / PUT | `/api/v1/channels/{id}` | Returns the channel detail with its `revision`. PUT edits only supplied settings and accepts optional `expected_revision`. An expired or empty revision, including explicit `null`, returns 409 `settings_moved`. See [channel settings revisions](#channel-settings-revisions) and the [channel API](../extensions/channels.md#6-api). |
 | POST | `/api/v1/channels/{id}/test` | Send a test message to the owner bound to the channel → `{"ok":true}`, or for a `reply_only` channel check connectivity without calling `channel.send` → `{"ok":true,"reply_only":true,"note":"…"}`; not connected 409 `not_connected`, channel refused proactive send 409 `cannot_send`, couldn't send 502; no such channel 404 `not_found`, read-only ones or ones from a market not installed yet 409 `read_only`, read-only device 403 ([channels.md](../extensions/channels.md) "6. API") |
 | DELETE | `/api/v1/channels/{id}/binding` | Unbind: for a plugin channel the connector signs out, for the Lark bot it unpairs; returns the channel details after unbinding; unbind failed 502, other errors as in the row above |
 | POST | `/api/v1/phone/runtime-cli` | `{cmd, args, timeout}`: have the DEBUG build on the phone run one Runtime CLI command (`docs/operations/runtime-cli.md` ("Connecting to a real device via the hub")), returns the App's response as is `{"ok": …}`. Full device credentials only (read-only device 403); no App online that registered `phone_runtime_cli` 503 `phone_offline` (doesn't wake it); no answer within `timeout` seconds (at most 120) 504; the App says the call failed 502. The hub logs one line per call (command, caller device id, status, duration), without arguments or responses |
@@ -2527,6 +2528,32 @@ event carries `answer_delivery: "codex_answer_gone"`.
 - Links are followed at most 40 levels deep (a loop stops it). This is basic protection, not a sandbox: a device token can already have an Agent read these files.
 
 For mail, see "Mail API" below. For the HTTP error format and optional fields, see "Error body" above.
+
+### Channel settings revisions
+
+Each entry in `GET /api/v1/channels` and each detail returned by `GET` or `PUT /api/v1/channels/{id}` carries an opaque,
+read-only `revision`. The revision covers the channel's saved routing choices and switches, including `enabled`,
+`target`, `thread_mode`, `thread_idle_hours`, and feature values. Changes to display text, recent conversations,
+or effective override hints are independent of the revision. Use the revision for the same channel and assistant.
+
+Send the revision read by the editor as `expected_revision` on a partial PUT. The assistant compares it with the
+current revision under the channel settings commit lock. If the field is omitted, the assistant uses the snapshot
+it read for that request and performs the same comparison. Explicit `null`, an empty string, and any other mismatch
+return HTTP 409 with `{"code":"settings_moved","error":"…"}` before any settings are written. Fetch the detail again
+before retrying. A number, boolean, array, or object returns HTTP 400 `bad_request`. Every accepted PUT advances
+the revision, including a save with the same values.
+
+`target` is the default destination for messages outside an effective override. Installed IM and mention extensions
+support `thread_mode` values `channel_default`, `per_group_and_topic`, and `per_topic`. With no saved mode, the
+response suggests `per_topic` for a thread-capable extension while the trial is enabled and `channel_default`
+otherwise. An unset mode keeps the extension's existing thread routes. `thread_idle_hours` accepts 0–87600 hours
+inclusive. Zero or absent uses 30 days. The built-in Feishu bot rejects both thread fields on PUT.
+
+The optional detail field `target_override.mode` describes current routing precedence for matching messages. With
+the trial on, an explicit split mode reports `groups_and_topics` or `topics`, and an explicit `channel_default`
+clears the override. With the trial off, the saved settings stay visible and the channel uses legacy thread routing
+and the 30-day timeout. Legacy routing reports the transport's current hint, such as `threads` or `topics`, when
+active. The Feishu bot's topic override follows its configured topic chats independently of the trial.
 
 ### Computer trust (feature `machine_trust`, #3347)
 
