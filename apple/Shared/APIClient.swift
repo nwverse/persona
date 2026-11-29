@@ -1524,6 +1524,13 @@ nonisolated struct APIClient: Sendable {
     /// Closes a headless Persona conversation so its next start uses the configured model (#4489, docs/protocol/protocol.md
     /// 「Going back to the configured model」). Claims nothing: the session's `model_restore` says it is pending.
     func restoreModel(_ k: SessionKey) async throws { try await post(sp(k) + "/restore-model") }
+    /// Continue in a New Chat (docs/protocol/protocol.md, `POST …/continue-in-new-chat`): a fresh Agent in the same
+    /// computer, folder and launcher that carries this one's latest compact summary or its recent messages. `opID` makes a
+    /// retry of a lost answer the same start (a repeat still running throws `OpReceipt.pendingCode`).
+    func continueInNewChat(_ k: SessionKey, opID: UUID) async throws -> Session {
+        let data = try await request("POST", sp(k) + "/continue-in-new-chat", body: [String: String](), timeout: 150, opID: opID)
+        return stamp(try JSON.decoder.decode(SessionResponse.self, from: data).session)
+    }
     private struct ForkBody: Encodable { var at_item_id: String }
     private struct Forked: Decodable { var session_id: String }
     /// Branch to New Chat (#2137): a new session with the conversation up to the end of item's turn; its id.

@@ -6318,6 +6318,19 @@ struct Composer: View, Equatable {
                 UltracodeLostNote(key: key, session: s)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
+            // An idle Agent whose prompt cache has most likely expired, with a large context (#18249): what the next
+            // message costs, and the cheaper ways on. Never the assistant's conversations (their cache is kept warm).
+            if let s = session, let cache = s.promptCache, s.assistant != true, !status.isActive, s.canSend,
+               s.archived != true, s.isSubagent != true {
+                PromptCacheNote(key: key, cache: cache, modelID: s.model,
+                                compact: { model.sendNow(key, text: "/compact") },
+                                opened: { next in switchTo(next) },
+                                catalog: { ids in
+                                    guard let api = model.api(key.group) else { throw CancellationError() }
+                                    return try await api.catalogPrices(ids)
+                                })
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
             // After an upstream refusal the session runs on a fallback model (#4489): which, and the way back.
             if allowAdvisory(.modelFallback), let s = session, s.modelFallback != nil {
                 ModelFallbackCard(key: key, session: s, working: status.isActive)
