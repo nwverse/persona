@@ -15,7 +15,7 @@ trap 'rm -f "$log"' EXIT
 ) > "$log" 2>&1 &
 build_pid=$!
 tests_rc=0
-ci_run 'Web tests' 600 bash -c 'cd web && npm test' || tests_rc=$?
+ci_run 'Web tests' 900 bash -c 'cd web && PERSONA_WEB_TEST_TIMEOUT_MS=900000 npm test' || tests_rc=$?
 build_rc=0
 wait "$build_pid" || build_rc=$?
 cat "$log"

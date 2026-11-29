@@ -374,7 +374,7 @@ describe("useChannelController", () => {
   });
 
   it("keeps the typed routing draft when a lost response cannot be confirmed", async () => {
-    const plugin = makeDetail("alpha", { source: "plugin", thread_mode: "channel_default", thread_idle_hours: 24 });
+    const plugin = makeDetail("alpha", { source: "plugin", thread_mode: "per_topic", thread_idle_hours: 24 });
     await act(async () => root.render(<Harness channelId="alpha" manager="m-1" />));
     await act(async () => hub.asked.shift()!.answer(plugin));
     const routing = latest.routing!;

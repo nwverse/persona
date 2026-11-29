@@ -6,7 +6,7 @@ import { setSeenRowsNoticed } from "../../lib/seen-rows";
 import { NARROW, useMedia } from "../../lib/viewport";
 import { Button } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
-import { settingsHref } from "../settings/href";
+import { settingsHref } from "../../lib/settings-href";
 
 /** A By status section's Clear seen (N) action: lets the rows read during this visit go. */
 export function ClearSeenButton({ count, onClear }: { count: number; onClear: () => void }) {
