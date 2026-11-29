@@ -54,6 +54,7 @@ type Manifest struct {
 	// clients draw declared entry lists after opting in; other clients receive compatibility projections.
 	Configuration json.RawMessage `json:"configuration,omitempty"`
 	Secrets       []SecretSpec    `json:"secrets,omitempty"`
+	SetupGuide    *SetupGuideSpec `json:"setup_guide,omitempty"`
 	// The program checks a change of its settings or secrets before the hub saves it (settings.check).
 	SettingsCheck bool         `json:"settings_check,omitempty"`
 	Permissions   *Permissions `json:"permissions,omitempty"`
@@ -259,9 +260,27 @@ type SecretSpec struct {
 	Name        string `json:"name"`
 	Title       string `json:"title"`
 	Description string `json:"description,omitempty"`
-	Required    bool   `json:"required,omitempty"`
+	// Optional settings section, using the same vocabulary as configuration fields. An empty string is equivalent to
+	// omission.
+	Section  string `json:"section,omitempty"`
+	Required bool   `json:"required,omitempty"`
 	// last4: once set, the settings show its last four characters.
 	Hint json.RawMessage `json:"hint,omitempty"`
+}
+
+// SetupGuideSpec: plain-text instructions for setting up the extension, in the order its author declares.
+type SetupGuideSpec struct {
+	Title   string           `json:"title"`
+	Summary string           `json:"summary,omitempty"`
+	Steps   []SetupGuideStep `json:"steps"`
+}
+
+type SetupGuideStep struct {
+	Title       string `json:"title"`
+	Description string `json:"description,omitempty"`
+	// An absolute HTTPS link with a host and no credentials, whitespace, or backslashes.
+	URL       string `json:"url,omitempty"`
+	LinkLabel string `json:"link_label,omitempty"`
 }
 
 // Permissions: A closed vocabulary: a permission the hub does not know fails the install.
@@ -9084,6 +9103,8 @@ var newDef = map[string]func() any{
 	"NodeRuntime":                   func() any { return new(NodeRuntime) },
 	"NodePermissions":               func() any { return new(NodePermissions) },
 	"SecretSpec":                    func() any { return new(SecretSpec) },
+	"SetupGuideSpec":                func() any { return new(SetupGuideSpec) },
+	"SetupGuideStep":                func() any { return new(SetupGuideStep) },
 	"Permissions":                   func() any { return new(Permissions) },
 	"BrowserPermission":             func() any { return new(BrowserPermission) },
 	"StoragePermission":             func() any { return new(StoragePermission) },
