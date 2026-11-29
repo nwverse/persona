@@ -18,6 +18,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/todo/stagegate"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/prompts"
 )
 
 const (
@@ -42,6 +43,14 @@ type todoBlockerStore interface {
 }
 
 var _ todoBlockerStore = (*db.DB)(nil)
+
+type todoBlockerReceiptStore interface {
+	FinishTodoBlockerWithWake(context.Context, string, *time.Time, bool, time.Time) (*db.TodoBlockerRow, error)
+	PendingTodoBlockerWakes(context.Context) ([]db.TodoBlockerRow, error)
+	AckTodoBlockerWake(context.Context, db.TodoBlockerRow) error
+}
+
+var _ todoBlockerReceiptStore = (*db.DB)(nil)
 
 func (s *Service) todoBlockerDB() todoBlockerStore {
 	if s == nil {
@@ -442,7 +451,7 @@ func (s *Service) cancelTodoBlocker(ctx context.Context, id string) (*db.TodoBlo
 	}
 	s.blockerReconcile.mu.Lock()
 	defer s.blockerReconcile.mu.Unlock()
-	row, err := st.CancelTodoBlocker(ctx, id, time.Now().UTC())
+	row, err := finishTodoBlocker(ctx, st, id, nil, true, time.Now().UTC())
 	if row != nil && row.Kind == todoBlockerKindMergeTrain {
 		s.clearMergeTrainBlocker(row.TodoID, row.TargetRef, row.ConditionJSON)
 	}
@@ -503,14 +512,33 @@ func (s *Service) reconcilePersistedTodoBlockers(ctx context.Context, targetRef 
 	s.blockerReconcile.mu.Lock()
 	summary, wakes, err := s.reconcileBlockerRows(ctx, st, normalizeTodoBlockerPRRef(targetRef))
 	s.blockerReconcile.mu.Unlock()
-	if len(summary.ResolvedIDs) > 0 || summary.cancelledMirrors > 0 {
+	changed := len(summary.ResolvedIDs) > 0 || summary.cancelledMirrors > 0
+	if changed {
 		s.todosChanged(ctx)
+	}
+	if receipts, ok := st.(todoBlockerReceiptStore); ok {
+		if changed || targetRef == "" {
+			err = errors.Join(err, s.replayTodoBlockerWakes(ctx, receipts))
+		}
+	} else {
 		for _, wake := range wakes {
 			s.emitTodoBlockerWake(ctx, wake)
 		}
+	}
+	if changed {
 		s.sweepAdmissionQueue(ctx)
 	}
 	return summary, err
+}
+
+func finishTodoBlocker(ctx context.Context, st todoBlockerStore, id string, observedAt *time.Time, cancelled bool, at time.Time) (*db.TodoBlockerRow, error) {
+	if receipts, ok := st.(todoBlockerReceiptStore); ok {
+		return receipts.FinishTodoBlockerWithWake(ctx, id, observedAt, cancelled, at)
+	}
+	if cancelled {
+		return st.CancelTodoBlocker(ctx, id, at)
+	}
+	return st.ResolveTodoBlocker(ctx, id, at)
 }
 
 type todoBlockerWake struct {
@@ -569,13 +597,7 @@ func (s *Service) reconcileBlockerRows(ctx context.Context, st todoBlockerStore,
 			remaining = append(remaining, b)
 			continue
 		}
-		var row *db.TodoBlockerRow
-		var err error
-		if verdict.removed {
-			row, err = st.CancelTodoBlocker(ctx, b.ID, now)
-		} else {
-			row, err = st.ResolveTodoBlocker(ctx, b.ID, now)
-		}
+		row, err := finishTodoBlocker(ctx, st, b.ID, &b.waitSince, verdict.removed, now)
 		if err != nil {
 			writeErr = errors.Join(writeErr, err)
 			remaining = append(remaining, b)
@@ -719,7 +741,7 @@ func (s *Service) collectUpstreamPRURLs(ctx context.Context, todoID string, extr
 			addDep(depID)
 		}
 	}
-	if len(resolvedBlockers) == 0 && s.settings(ctx).todosV2On() {
+	if len(resolvedBlockers) == 0 {
 		if st := s.todoBlockerDB(); st != nil {
 			if rows, err := st.ListTodoBlockersByTodo(ctx, todoID); err == nil {
 				for _, r := range rows {
@@ -752,28 +774,85 @@ func blockerResolutionKey(row db.TodoBlockerRow) string {
 }
 
 func (s *Service) emitTodoBlockerWake(ctx context.Context, wake todoBlockerWake) {
-	todoID, last := wake.last.TodoID, wake.last
-	if !s.settings(ctx).todosV2On() {
-		return // the persisted approved queue is still woken by the ordinary admission sweep
+	if _, err := s.queueTodoBlockerWake(ctx, wake); err != nil {
+		s.logf("todo %s: queue blocker wake: %v", wake.last.TodoID, err)
 	}
-	if t, ok := s.todoNow(todoID); ok && t.DoneAt == nil && !t.Cancelled() && last.ResolvedAt != nil {
-		s.signal(superviseSignal{
-			Todo:       todoID,
+}
+
+func (s *Service) replayTodoBlockerWakes(ctx context.Context, st todoBlockerReceiptStore) error {
+	s.blockerReconcile.wakeMu.Lock()
+	defer s.blockerReconcile.wakeMu.Unlock()
+	pending, err := st.PendingTodoBlockerWakes(ctx)
+	if err != nil || len(pending) == 0 {
+		return err
+	}
+	if err := s.ensureTodosLoaded(ctx); err != nil {
+		return err
+	}
+	for _, row := range pending {
+		settled, writeErr := s.queueTodoBlockerWake(ctx, todoBlockerWake{last: row})
+		if settled {
+			writeErr = st.AckTodoBlockerWake(ctx, row)
+		}
+		err = errors.Join(err, writeErr)
+	}
+	return err
+}
+
+// queueTodoBlockerWake hands off a valid receipt to the durable supervision outbox.
+// The live After path and the blocker path use the same todo_ready key when both apply.
+func (s *Service) queueTodoBlockerWake(ctx context.Context, wake todoBlockerWake) (bool, error) {
+	last := wake.last
+	todo, ok := s.todoNow(last.TodoID)
+	if !ok {
+		return false, nil // the row can be committed just before it enters the local to-do book
+	}
+	if todo.DoneAt != nil || todo.Cancelled() {
+		return true, nil
+	}
+	unblocked := superviseSignal{Todo: todo.ID, Kind: sigBlockersUnblocked, Key: blockerResolutionKey(last)}
+	ready, err := s.blockerUnblockStillHolds(ctx, unblocked)
+	if !ready || err != nil {
+		return err == nil, err // an obsolete or intermediate transition owes no wake
+	}
+	g, recorded, err := s.todoReadySignal(ctx, todo)
+	if err != nil {
+		return false, err
+	}
+	if recorded {
+		return true, nil
+	}
+	if g.Kind == "" {
+		g = superviseSignal{
+			Todo:       todo.ID,
 			Kind:       sigBlockersUnblocked,
-			Key:        blockerResolutionKey(last),
-			To:         s.todoReadySupervisor(ctx, s.settings(ctx), t),
-			BlockerPRs: s.collectUpstreamPRURLs(ctx, todoID, nil, wake.resolved, nil),
-		})
-		s.maybeEmitTodoReady(ctx, t)
+			Key:        unblocked.Key,
+			To:         s.todoReadySupervisor(ctx, s.settings(ctx), todo),
+			BlockerPRs: s.collectUpstreamPRURLs(ctx, todo.ID, nil, wake.resolved, nil),
+		}
+	}
+	if !s.supervisionAllowed(ctx, g) || s.reporterStopped(ctx, todo.Origin) {
+		return true, nil
+	}
+	if !s.signalReplacing(nil, g) && !s.supervisePendingDurably([]superviseSignal{g}) {
+		// A crash or a failed receipt ACK can leave a signal which the digest already told.
+		var history map[string]superviseFingerprint
+		if _, err := s.store().Setting(ctx, superviseDedupKey, &history); err != nil {
+			return false, err
+		}
+		slot, hash := digestFingerprint(prompts.SuperviseEntry{}, g)
+		seen := history[slot]
+		return seen.Hash == hash && seen.Key == "", nil
 	}
 	if h := s.todoBlockerHooks(false); h != nil {
 		h.mu.RLock()
 		fn := h.onUnblocked
 		h.mu.RUnlock()
 		if fn != nil {
-			fn(ctx, todoID)
+			fn(ctx, todo.ID)
 		}
 	}
+	return true, nil
 }
 
 // blockerUnblockStillHolds checks both the current wait and the persisted resolution that ended this round.

@@ -20,10 +20,10 @@ const (
 )
 
 type todoBlockerReconciler struct {
-	mu sync.Mutex // serializes storage reconciliation in this Service
-
-	sweep atomic.Bool
-	prs   externalPRObservations
+	mu     sync.Mutex // serializes storage reconciliation in this Service
+	wakeMu sync.Mutex // serializes receipt replay and its handoff to supervision
+	sweep  atomic.Bool
+	prs    externalPRObservations
 }
 
 type externalPRObservations struct {

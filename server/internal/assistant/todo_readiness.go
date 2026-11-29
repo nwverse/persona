@@ -16,6 +16,7 @@ type todoReadiness struct {
 	after         []string
 	active        []db.TodoBlockerRow
 	missingPRs    []string
+	blockerRound  string
 }
 
 type todoStartBlocked struct {
@@ -147,9 +148,13 @@ func (s *Service) evaluateTodoReadiness(ctx context.Context, todo Todo, task Pla
 		return todoReadiness{}, err
 	}
 	knownPRs := make(map[string]bool, len(task.BlockedByPR))
+	var last db.TodoBlockerRow
 	for _, row := range rows {
 		mirror := isTodoAfterMirror(row)
 		enforced := v2 || explicitPRWait(row, task)
+		if !mirror && enforced && laterBlockerResolution(row, last) {
+			last = row
+		}
 		if row.Kind == todoBlockerKindExternalPR {
 			knownPRs[strings.ToLower(normalizeTodoBlockerPRRef(row.TargetRef))] = true
 		}
@@ -168,6 +173,7 @@ func (s *Service) evaluateTodoReadiness(ctx context.Context, todo Todo, task Pla
 			result.missingPRs = append(result.missingPRs, ref)
 		}
 	}
+	result.blockerRound = blockerResolutionKey(last)
 	return result, nil
 }
 

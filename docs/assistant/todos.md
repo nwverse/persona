@@ -1519,13 +1519,23 @@ An owner can set `{"require_accepted_after":true}` on the root to-do with `POST 
 
 An approved start is remembered across manager restarts and rechecked by the task queue (normally within a minute). After it clears prerequisites, normal capacity checks still apply. A waiting start checks the prerequisites it was approved with as well as any new links; removing a link or turning enforcement off does not waive that approval's prerequisites. To release work with revised prerequisites, cancel the old start and approve a new plan. If the manager loses confirmation of a launch, it does not send it a second time automatically: check the computer. This version does not support direct Retry or a `continues` handoff for gated starts; after a definitive failure, make a new plan on the same to-do and approve it.
 
-The manager uses the same prerequisite verdict for the to-do view, dependency wakes, the task queues, and the final launch check. A stored `after` mirror follows the live dependency, including reopening. Plain legacy `after` links still notify the supervisor and gate existing workspace queues. If a blocker read fails, the task stays queued for another check. Turning off To-dos v2 keeps an already approved PR wait in force until the existing blocker clears.
+The manager uses the same prerequisite verdict for the to-do view, dependency wakes, the task queues, and the final launch check. A stored `after` mirror follows the live dependency, including reopening. Plain legacy `after` links still notify the supervisor and gate existing workspace queues. If a blocker read fails, the task stays queued for another check. Turning off To-dos v2 restores the legacy view and keeps approved explicit PR and prerequisite waits in force.
+
+A new to-do and its declared PR blockers and prerequisite mirrors commit together. A repeat that matches an
+existing to-do reports a conflict when that to-do lacks a requested binding. Blocker reconciliation and dismissal
+record a wake receipt with the terminal row. The manager rechecks it after restart and hands it to the supervision
+outbox. When the same release also makes an unstarted dependent ready, the supervisor gets one ready notification
+with the upstream links. Reopening and satisfying an upstream prerequisite starts another readiness round (#18342).
 
 Under To-dos v2, a bound target with no active or merged delivery PR contributes to `target_count` and keeps its `missing_pr` state when it holds the gate. The gate then omits `blocking_repo` and `blocking_pr`, and the binding alone leaves the task in its original list section. Gates held by an active delivery PR report the review, CI or merge state with the responsible repository and PR. Reference repositories contribute only to `reference_count` (#17937).
 
 An internal prerequisite in `active_blockers` carries its current `target_title` and optional `target_status` (`open`, `done` or `cancelled`). The original `target_ref` remains the edge reference. Two or more open to-dos waiting on the same prerequisite share a `shared_blockers` entry of kind `todo` with its title as `label` and its `target_todo_id` and `target_status` when available. A missing or inaccessible target has a localized label and no status or navigation link. A prerequisite-driven `wait` uses the linked to-do kind `todo_handoff` with the target title in `waiting_on`. Multiple blocker edges to the same prerequisite count as one wait (#17937).
 
-External PR observations run separately from the supervision tick and reuse recent results. A failed lookup backs off and leaves the blocker in place. The merge train tracks each PR by its canonical URL within its repository's queue. An observed conflict records a wait and can notify the supervisor. The rebase failure count tracks explicit attempt results.
+External PR observations run separately from the supervision tick and reuse recent results. Source observation time
+orders the facts. A merge is final. A closed observation can release a wait only if it covers the current wait's
+creation or reopening. A failed lookup backs off and leaves the blocker in place. The merge train tracks each PR
+by its canonical URL within its repository's queue. An observed conflict records a wait and can notify the
+supervisor. The rebase failure count tracks explicit attempt results.
 
 ## The assistant's todo tools
 

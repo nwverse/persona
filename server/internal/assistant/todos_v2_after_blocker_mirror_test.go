@@ -3,7 +3,6 @@ package assistant
 import (
 	"context"
 	"encoding/json"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -220,7 +219,7 @@ func TestTodosV2AfterBlockerMirrorStageGateStructuredAndLegacyNotes(t *testing.T
 		t.Fatal("expected structured stage gate child to be ready once dep reaches pr_open + contracts")
 	}
 
-	// Reconciling blockers resolves both stage gates and emits an unblock with the upstream PR URL.
+	// Reconciling blockers resolves both stage gates and delivers the upstream PR with the ready wake.
 	sumAfter, err := s.ReconcileTodoBlockers(ctx, dep.ID)
 	if err != nil {
 		t.Fatalf("ReconcileTodoBlockers after ready: %v", err)
@@ -230,13 +229,13 @@ func TestTodosV2AfterBlockerMirrorStageGateStructuredAndLegacyNotes(t *testing.T
 	}
 
 	s.supervise.mu.Lock()
-	sig, ok := s.supervise.pending[child.ID+"|"+sigBlockersUnblocked]
+	sig, ok := s.supervise.pending[child.ID+"|"+sigTodoReady]
 	s.supervise.mu.Unlock()
 	if !ok {
-		t.Fatalf("expected blockers_unblocked pending for %s", child.ID)
+		t.Fatalf("expected todo_ready pending for %s", child.ID)
 	}
-	if !slices.Contains(sig.BlockerPRs, prURL) {
-		t.Fatalf("expected blockers_unblocked to carry upstream PR URL %q, got %q", prURL, sig.BlockerPRs)
+	if !strings.Contains(sig.Detail, prURL) {
+		t.Fatalf("expected todo_ready to carry upstream PR URL %q, got %q", prURL, sig.Detail)
 	}
 }
 
