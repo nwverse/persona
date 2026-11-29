@@ -56,6 +56,8 @@ type Node struct {
 	managerInfoOnce       sync.Once
 	sourceSend            atomic.Bool
 	managerToolVisibility atomic.Bool
+	managerNetTunnel      atomic.Bool
+	netTunnels            netTunnelState
 
 	// The assistant's one memory (memory_merge.go), both under memoryMu: per project key, the other profiles' notes
 	// already merged, and when a merge that failed is tried again.
@@ -215,6 +217,7 @@ type Node struct {
 	idAlias             map[string]paneAlias              // fallback row id -> the session the pane turned out to run (pifamily.go)
 	layouts             map[string]layout                 // host kind -> space / slot names from its last snapshot
 	procs               map[string]*assistantProc         // headless assistant conversations (assistant.go)
+	exitErrors          map[string]assistantExitError     // unexpected mid-turn assistant exits (assistant_turn_failure.go)
 	assistantCategories map[string]sessionCategoriesState // session id -> last manager-attested categories (categories_env.go)
 	titles              map[string]string                 // session id -> title given before its transcript existed (rename.go retitle)
 	spare               *assistantProc                    // warm process waiting for the next new conversation
@@ -263,6 +266,7 @@ type Node struct {
 	usageWin      usageWindowsState // subscription rate-limit windows (usagewindows.go, #2432)
 	machineID     string
 	sends         sentLog           // recent client_msg_ids (sendsafe.go)
+	channelStarts channelStartBook  // receipts for plugin-channel first turns
 	echoes        echoLog           // sends tied to their transcript lines (echo.go)
 	typing        typingLocks       // one send at a time per session (sendsafe_turns.go)
 	recovery      typingLocks       // guarded resumes and user closures; first-message delivery takes typing independently
@@ -635,6 +639,8 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 	n.peer.Cancels = map[string]bool{"mcp.call": true, "state.load": true}
 	n.peer.OnRequest = n.handle
 	n.streams = streams.New(n.peer.Notify)
+	n.netTunnels.reset()
+	defer n.netTunnels.reset()
 	defer n.streams.CloseAll()
 	defer n.mfUps.abortAll()
 	defer n.closeFulls()           // none of the web's full herdr clients outlives this hub connection (fullclient.go)
@@ -879,7 +885,7 @@ func (n *Node) hubSupportsPersonaContracts() bool { return n.hubPersonaContracts
 
 func (n *Node) handle(ctx context.Context, method string, params json.RawMessage) (result any, resultErr error) {
 	if n.reload != nil {
-		if method == "assistant.send" || method == "assistant.warm" {
+		if method == "assistant.send" || method == "assistant.warm" || method == assistantwire.DeviceChannelStart {
 			if err := n.reload.enterHeadless(); err != nil {
 				return nil, err
 			}
@@ -1456,6 +1462,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			if json.Unmarshal(params, &p) == nil {
 				n.sourceSend.Store(slices.Contains(p.ManagerFeatures, nodeproto.SourcePermissions))
 				n.managerToolVisibility.Store(slices.Contains(p.ManagerFeatures, nodeproto.ToolVisibility))
+				n.managerNetTunnel.Store(slices.Contains(p.ManagerFeatures, nodeproto.NetTunnel))
 			}
 		})
 		return n.info(ctx), nil

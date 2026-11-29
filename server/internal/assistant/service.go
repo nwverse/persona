@@ -937,6 +937,22 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 		return beforeNodeWrite(method, err)
 	}
 	p := DeviceCall{Device: device, Method: nodeMethod(method, params), Params: raw}
+	if a, ok := ctx.Value(channelStartKey{}).(channelStartAttempt); ok && method == DeviceAssistantSend {
+		if device != a.machine {
+			return beforeNodeWrite(method, errors.New("the channel start's computer changed"))
+		}
+		if a.epoch != "" {
+			var payload assistantwire.ChannelStartPayload
+			if err := json.Unmarshal(raw, &payload); err != nil {
+				return beforeNodeWrite(method, err)
+			}
+			p.Method = assistantwire.DeviceChannelStart
+			p.Params, err = json.Marshal(assistantwire.ChannelStartRequest{Epoch: a.epoch, ID: a.id, Params: &payload})
+			if err != nil {
+				return beforeNodeWrite(method, err)
+			}
+		}
+	}
 	cctx, cancel, bounded := toolNodeContext(ctx, method) // a model's tool waits for a silent node only so long (tool_node_wait.go)
 	res, err := s.callDevice(cctx, p)
 	if bounded && err != nil && ctx.Err() == nil && errors.Is(context.Cause(cctx), errNodeSilent) {

@@ -48,6 +48,7 @@ import {
   enableFooter, Information as ExtensionInformationGroup, lifecycleReason,
   Updates as ExtensionUpdatesGroup,
 } from "./ExtensionSettingsPage";
+import { ExtensionSetupGuideDialog, hasSetupGuideSteps, SetupGuideButton } from "./ExtensionSetupGuideDialog";
 import { Group, Row, SettingsHint, Switch } from "./SettingsParts";
 import { useExtensionBinding, useExtensionConfiguration, type ExtensionBinding } from "./integrations/extensionDrafts";
 import { useDetailConnectors } from "./integrations/useDetailConnectors";
@@ -70,14 +71,13 @@ import { FeishuBotDetail } from "./integrations/FeishuBotSection";
 import {
   fieldsHaveError, integrationResourceKey, isIntegrationsV2Active, partitionExtensionFields,
   partitionExtensionSecrets, resolveBuiltinChannelId, resolveBuiltinConnectorId, resolveIntegrationResource,
-  tierGeneralExtensionFields,
   type BuiltinIntegrationId, type IntegrationSectionId, type IntegrationTarget,
 } from "./integrations/model";
 import { DangerZone, DisclosureRow } from "./integrations/primitives";
 import { editableSection, projectedSections, type ProjectedDetail } from "./integrations/projectedDetail";
 
 export type { BuiltinIntegrationId, IntegrationSectionId, IntegrationTarget };
-export { isIntegrationsV2Active, partitionExtensionFields, partitionExtensionSecrets, tierGeneralExtensionFields };
+export { isIntegrationsV2Active, partitionExtensionFields, partitionExtensionSecrets };
 
 export interface IntegrationDetailProps {
   target: IntegrationTarget & { manager: string };
@@ -149,7 +149,7 @@ function projectedChannelController(ctl: ReturnType<typeof useChannelController>
   return section && editableSection(section) ? ctl : { ...ctl, detail: { ...ctl.detail, read_only: true } };
 }
 
-/** Renders a slice of extension config fields (flat fields + object groups) sharing the unified draft. */
+/** Renders a slice of extension config fields (flat fields + object groups) in manifest order sharing the unified draft. */
 function SectionFieldGroups({
   fields,
   title,
@@ -164,43 +164,62 @@ function SectionFieldGroups({
   fieldProps: Omit<FieldProps, "field" | "path">;
 }) {
   if (!fields.length) return null;
-  const flat = fields.filter((f) => f.type !== "object");
-  const groups = fields.filter((f) => f.type === "object");
   if (embedded) {
     return (
       <div className="divide-y divide-line">
-        {flat.map((f) => (
-          <FieldRow key={f.name} {...fieldProps} field={f} path={[f.name]} />
-        ))}
-        {groups.map((g) => (
-          <div key={g.name} className="divide-y divide-line">
-            <div className="px-4 pt-2.5 pb-1 text-label font-medium text-ink-3">{fieldLabel(g)}</div>
-            {(g.fields ?? []).map((f) => (
-              <FieldRow key={f.name} {...fieldProps} field={f} path={[g.name, f.name]} />
-            ))}
-            {g.description && <SettingsHint>{g.description}</SettingsHint>}
-          </div>
-        ))}
+        {fields.map((f) =>
+          f.type === "object" ? (
+            <div key={f.name} className="divide-y divide-line">
+              <div className="px-4 pt-2.5 pb-1 text-label font-medium text-ink-3">{fieldLabel(f)}</div>
+              {(f.fields ?? []).map((child) => (
+                <FieldRow key={child.name} {...fieldProps} field={child} path={[f.name, child.name]} />
+              ))}
+              {f.description && <SettingsHint>{f.description}</SettingsHint>}
+            </div>
+          ) : (
+            <FieldRow key={f.name} {...fieldProps} field={f} path={[f.name]} />
+          ),
+        )}
         {footer && <SettingsHint>{footer}</SettingsHint>}
       </div>
     );
   }
+  const runs: Array<{ kind: "flat"; fields: ExtensionField[] } | { kind: "object"; field: ExtensionField }> = [];
+  for (const f of fields) {
+    if (f.type === "object") {
+      runs.push({ kind: "object", field: f });
+    } else {
+      const last = runs[runs.length - 1];
+      if (last && last.kind === "flat") last.fields.push(f);
+      else runs.push({ kind: "flat", fields: [f] });
+    }
+  }
+  const firstFlatIndex = runs.findIndex((run) => run.kind === "flat");
+  let lastFlatIndex = -1;
+  for (let i = 0; i < runs.length; i += 1) {
+    if (runs[i].kind === "flat") lastFlatIndex = i;
+  }
   return (
     <>
-      {flat.length > 0 && (
-        <Group title={title} footer={footer}>
-          {flat.map((f) => (
-            <FieldRow key={f.name} {...fieldProps} field={f} path={[f.name]} />
-          ))}
-        </Group>
+      {runs.map((run, index) =>
+        run.kind === "object" ? (
+          <Group key={run.field.name} title={fieldLabel(run.field)} footer={run.field.description}>
+            {(run.field.fields ?? []).map((child) => (
+              <FieldRow key={child.name} {...fieldProps} field={child} path={[run.field.name, child.name]} />
+            ))}
+          </Group>
+        ) : (
+          <Group
+            key={run.fields[0].name}
+            title={index === firstFlatIndex ? title : undefined}
+            footer={index === lastFlatIndex ? footer : undefined}
+          >
+            {run.fields.map((f) => (
+              <FieldRow key={f.name} {...fieldProps} field={f} path={[f.name]} />
+            ))}
+          </Group>
+        ),
       )}
-      {groups.map((g) => (
-        <Group key={g.name} title={fieldLabel(g)} footer={g.description}>
-          {(g.fields ?? []).map((f) => (
-            <FieldRow key={f.name} {...fieldProps} field={f} path={[g.name, f.name]} />
-          ))}
-        </Group>
-      ))}
     </>
   );
 }
@@ -850,6 +869,7 @@ function ExtensionCapabilityResource({
   const [dependents, setDependents] = useState<Dependent[] | null>(null);
   const [packOff, setPackOff] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [setupGuideOpen, setSetupGuideOpen] = useState(false);
   const [heroSignInOpen, setHeroSignInOpen] = useState(false);
   const [detectedUpgrade, setDetectedUpgrade] = useState<ExtensionUpgrade | null>(null);
   const [dangerAction, setDangerAction] = useState<
@@ -914,15 +934,6 @@ function ExtensionCapabilityResource({
     return parts;
   }, [allFields, projectedDetail, editableGroups]);
 
-  const generalTiers = useMemo(
-    () => tierGeneralExtensionFields(sections.general, detail?.node_machines ? [detail.node_machines] : undefined),
-    [sections.general, detail?.node_machines],
-  );
-  const moreAndAdvancedFields = useMemo(
-    () => [...generalTiers.overflow, ...sections.advanced],
-    [generalTiers.overflow, sections.advanced],
-  );
-
   const v2SaveBarLabel = Object.keys(problems).length
     ? t("settings-extensions.not_a_number")
     : pendingCount > 0
@@ -940,8 +951,8 @@ function ExtensionCapabilityResource({
     if (bounds.bottom > footer.top && bounds.top < footer.bottom) field.scrollIntoView({ block: "center" });
   }, [showSaveBar]);
 
-  // Auto-open the More & Advanced disclosure when a validation error targets a field inside it.
-  const advancedError = fieldsHaveError(moreAndAdvancedFields, fieldErrors, problems);
+  // Auto-open the Advanced disclosure when a validation error targets a field inside it.
+  const advancedError = fieldsHaveError(sections.advanced, fieldErrors, problems);
   useEffect(() => {
     if (advancedError) setAdvancedOpen(true);
   }, [advancedError, fieldErrors, problems]);
@@ -959,11 +970,6 @@ function ExtensionCapabilityResource({
       setHeroSignInOpen(true);
     }
   }, [startSignIn, p, showAuth]);
-
-  const secretTiers = useMemo(
-    () => partitionExtensionSecrets(canConfigureSecrets ? p?.secrets : undefined),
-    [canConfigureSecrets, p?.secrets],
-  );
 
   const toggle = async (on: boolean, cascade = false) => {
     try {
@@ -1031,8 +1037,6 @@ function ExtensionCapabilityResource({
 
   const showHeroAuthAction = Boolean(p && p.enabled !== false && showAuth && p.auth && needsSignIn(p.auth));
   const showInlineAuth = Boolean(showAuth && p?.auth && !showHeroAuthAction);
-  const hasRequiredSecrets = secretTiers.required.length > 0;
-  const hasOptionalSecrets = secretTiers.optional.length > 0;
   const hasVisibleConnectorConn = connectors.some((c) => {
     const connReadOnly = !!projection && !projectedConnections.some((section) => section.ref.id === c.id && editableSection(section));
     if (!showAuth) return true;
@@ -1044,16 +1048,6 @@ function ExtensionCapabilityResource({
     return false;
   });
 
-  const hasConnectionSection =
-    !!p && (
-      showInlineAuth ||
-      hasVisibleConnectorConn ||
-      !!connectorError ||
-      hasBinding(channelCtl.detail) ||
-      isGitHub ||
-      hasRequiredSecrets ||
-      (editable && sections.connection.length > 0)
-    );
   const hasChannelSection = !!p && (!!channelId || !!independentChannel || (editable && sections.channel.length > 0));
   const inboxConnectors = connectors.filter((connector) => connectorHasInbox(connector) && (!projection ||
     projectedInbox.some((section) => section.ref.kind === "connector" && section.ref.id === connector.id && editableSection(section))));
@@ -1078,8 +1072,37 @@ function ExtensionCapabilityResource({
       showSubscriptions ||
       (editable && sections.inbox.length > 0)
     );
+
+  const secretSections = useMemo(
+    () => partitionExtensionSecrets(canConfigureSecrets ? p?.secrets : undefined, {
+      hasChannelSection,
+      hasInboxSection,
+    }),
+    [canConfigureSecrets, p?.secrets, hasChannelSection, hasInboxSection],
+  );
+  const hasConnectionSecrets = secretSections.connection.length > 0;
+  const hasChannelSecrets = secretSections.channel.length > 0;
+  const hasInboxSecrets = secretSections.inbox.length > 0;
+  const hasGeneralSecrets = secretSections.general.length > 0;
+  const hasAdvancedSecrets = secretSections.advanced.length > 0;
+  const allConnectionSecretsRequired = hasConnectionSecrets && secretSections.connection.every((s) => s.required === true);
+  const connectionSecretsTitle = allConnectionSecretsRequired
+    ? t("settings-integrations.required_secrets_title")
+    : t("settings-integrations.connection_secrets_title");
+
+  const hasConnectionSection =
+    !!p && (
+      showInlineAuth ||
+      hasVisibleConnectorConn ||
+      !!connectorError ||
+      hasBinding(channelCtl.detail) ||
+      isGitHub ||
+      hasConnectionSecrets ||
+      (editable && sections.connection.length > 0)
+    );
   const hasAnyConfigElsewhere =
     sections.connection.length > 0 || sections.channel.length > 0 || sections.inbox.length > 0 ||
+    hasConnectionSecrets || hasChannelSecrets || hasInboxSecrets ||
     !!p?.auth || connectors.length > 0 || !!channelId;
   const noConfiguration =
     !!p && editable && !configurationUnavailable && !allFields?.length && !topSecrets.length && !uiPages.length && !hasAnyConfigElsewhere;
@@ -1163,11 +1186,17 @@ function ExtensionCapabilityResource({
     />
   ) : undefined;
 
-  const hasHeroBody = Boolean(p?.description || (p && runNote(p)));
+  const setupGuide = hasSetupGuideSteps(p?.setup_guide) ? p.setup_guide : null;
+  const hasHeroBody = Boolean(p?.description || (p && runNote(p)) || setupGuide);
   const headerBody = hasHeroBody ? (
     <>
       {p?.description && <p className="text-meta leading-relaxed text-ink-2">{p.description}</p>}
       {p && runNote(p) && <p className="text-submeta text-ink-3">{runNote(p)}</p>}
+      {setupGuide && (
+        <div className="mt-1 flex flex-wrap items-center gap-2">
+          <SetupGuideButton onClick={() => setSetupGuideOpen(true)} />
+        </div>
+      )}
     </>
   ) : undefined;
 
@@ -1265,24 +1294,29 @@ function ExtensionCapabilityResource({
     (showInlineAuth ? 1 : 0) +
     (hasVisibleConnectorConn ? connectors.length : 0) +
     (channelId && hasBinding(channelCtl.detail) ? 1 : 0) +
-    (hasRequiredSecrets ? 1 : 0) +
     (editable && sections.connection.length > 0 ? 1 : 0) +
+    (hasConnectionSecrets ? 1 : 0) +
     (isGitHub ? 1 : 0);
-  const channelBlockCount = (channelId || independentChannel ? 1 : 0) + (editable && sections.channel.length > 0 ? 1 : 0);
+  const channelBlockCount =
+    (channelId || independentChannel ? 1 : 0) +
+    (editable && sections.channel.length > 0 ? 1 : 0) +
+    (hasChannelSecrets ? 1 : 0);
   const inboxBlockCount =
     inboxConnectors.length +
     (showSubscriptions ? 1 : 0) +
     (externalProviders.length > 0 ? 1 : 0) +
     (editable && sections.inbox.length > 0 ? 1 : 0) +
+    (hasInboxSecrets ? 1 : 0) +
     (showKnowledgeScope ? 1 : 0);
 
-  const hasMoreAndAdvanced = Boolean((editable && moreAndAdvancedFields.length > 0) || hasOptionalSecrets);
-  const moreAndAdvancedCount = moreAndAdvancedFields.length + secretTiers.optional.length;
+  const hasAdvanced = Boolean((editable && sections.advanced.length > 0) || hasAdvancedSecrets);
+  const advancedCount = (editable ? sections.advanced.length : 0) + secretSections.advanced.length;
   const hasExtensionSettings = Boolean(
     p && (
       (uiPages.length > 0 && onPage) ||
-      (editable && generalTiers.core.length > 0) ||
-      hasMoreAndAdvanced
+      (editable && sections.general.length > 0) ||
+      hasGeneralSecrets ||
+      hasAdvanced
     ),
   );
 
@@ -1455,15 +1489,6 @@ function ExtensionCapabilityResource({
           />
         ))}
         {channelId && <ChannelBindingBlock key={channelCtl.resourceKey} ctl={channelCtl} hideUnbind hideHeader={connectionBlockCount === 1} />}
-        {hasRequiredSecrets && (
-          <Group
-            anchor="extension-required-secrets"
-            title={connectionBlockCount > 1 ? t("settings-integrations.required_secrets_title") : undefined}
-            footer={t("settings-extensions.secrets_footer")}
-          >
-            {secretTiers.required.map(renderSecretRow)}
-          </Group>
-        )}
         {editable && sections.connection.length > 0 && (
           <SectionFieldGroups
             fields={sections.connection}
@@ -1471,6 +1496,15 @@ function ExtensionCapabilityResource({
             footer={saveFooter(sections.connection)}
             fieldProps={sharedFieldProps}
           />
+        )}
+        {hasConnectionSecrets && (
+          <Group
+            anchor="extension-connection-secrets"
+            title={connectionBlockCount > 1 ? connectionSecretsTitle : undefined}
+            footer={t("settings-extensions.secrets_footer")}
+          >
+            {secretSections.connection.map(renderSecretRow)}
+          </Group>
         )}
         {isGitHub && <SavedRepositoriesShortcut manager={manager} onSettings={onSettings} />}
       </>
@@ -1498,6 +1532,15 @@ function ExtensionCapabilityResource({
             footer={saveFooter(sections.channel)}
             fieldProps={sharedFieldProps}
           />
+        )}
+        {hasChannelSecrets && (
+          <Group
+            anchor="extension-channel-secrets"
+            title={channelBlockCount > 1 ? t("settings-extensions.secrets_title") : undefined}
+            footer={t("settings-extensions.secrets_footer")}
+          >
+            {secretSections.channel.map(renderSecretRow)}
+          </Group>
         )}
       </>
     ) : undefined,
@@ -1547,6 +1590,15 @@ function ExtensionCapabilityResource({
             fieldProps={sharedFieldProps}
           />
         )}
+        {hasInboxSecrets && (
+          <Group
+            anchor="extension-inbox-secrets"
+            title={inboxBlockCount > 1 ? t("settings-extensions.secrets_title") : undefined}
+            footer={t("settings-extensions.secrets_footer")}
+          >
+            {secretSections.inbox.map(renderSecretRow)}
+          </Group>
+        )}
         {showKnowledgeScope && <KnowledgeScopeShortcut manager={manager} onSettings={onSettings} />}
       </>
     ) : undefined,
@@ -1591,44 +1643,52 @@ function ExtensionCapabilityResource({
             ))}
           </Group>
         )}
-        {editable && generalTiers.core.length > 0 && (
+        {editable && sections.general.length > 0 && (
           <SectionFieldGroups
-            fields={generalTiers.core}
+            fields={sections.general}
             title={uiPages.length > 0 ? t("settings-integrations.core_settings_title") : undefined}
-            footer={saveFooter(generalTiers.core)}
+            footer={saveFooter(sections.general)}
             fieldProps={sharedFieldProps}
           />
         )}
-        {hasMoreAndAdvanced && (
+        {hasGeneralSecrets && (
+          <Group
+            anchor="extension-general-secrets"
+            title={t("settings-extensions.secrets_title")}
+            footer={t("settings-extensions.secrets_footer")}
+          >
+            {secretSections.general.map(renderSecretRow)}
+          </Group>
+        )}
+        {hasAdvanced && (
           <div data-integration-advanced>
             <Group>
               <DisclosureRow
                 icon="sliders"
                 anchor="advanced"
-                title={generalTiers.overflow.length > 0 || hasOptionalSecrets
-                  ? t("settings-integrations.more_and_advanced_title")
-                  : t("settings-integrations.advanced_title")}
-                summary={t("settings-integrations.advanced_count", { count: moreAndAdvancedCount })}
+                title={t("settings-integrations.advanced_title")}
+                summary={t("settings-integrations.advanced_count", { count: advancedCount })}
                 open={advancedOpen}
                 onToggle={setAdvancedOpen}
                 tone={advancedError ? "danger" : "default"}
                 lazy
               >
                 <div className="divide-y divide-line">
-                  {editable && moreAndAdvancedFields.length > 0 && (
+                  {editable && sections.advanced.length > 0 && (
                     <SectionFieldGroups
-                      fields={moreAndAdvancedFields}
-                      footer={saveFooter(moreAndAdvancedFields)}
+                      fields={sections.advanced}
+                      footer={saveFooter(sections.advanced)}
                       embedded
                       fieldProps={sharedFieldProps}
                     />
                   )}
-                  {hasOptionalSecrets && (
-                    <div className="divide-y divide-line" data-extension-optional-secrets>
+                  {hasAdvancedSecrets && (
+                    <div className="divide-y divide-line" data-extension-advanced-secrets>
                       <div className="px-4 pt-2.5 pb-1 text-label font-medium text-ink-3">
-                        {t("settings-integrations.optional_secrets_title")}
+                        {t("settings-extensions.secrets_title")}
                       </div>
-                      {secretTiers.optional.map(renderSecretRow)}
+                      {secretSections.advanced.map(renderSecretRow)}
+                      <SettingsHint>{t("settings-extensions.secrets_footer")}</SettingsHint>
                     </div>
                   )}
                 </div>
@@ -2003,6 +2063,13 @@ function ExtensionCapabilityResource({
           secret={secret.list && secret.entry_title ? { ...secret, title: `${secret.entry_title} · ${secret.title}` } : secret}
           onClose={() => setSecret(null)}
           mutate={mutate}
+        />
+      )}
+      {setupGuide && (
+        <ExtensionSetupGuideDialog
+          open={setupGuideOpen}
+          guide={setupGuide}
+          onClose={() => setSetupGuideOpen(false)}
         />
       )}
     </>
