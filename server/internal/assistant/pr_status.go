@@ -472,6 +472,13 @@ func polledPRs(t Todo) []string {
 	return polledPRsExcept(t, nil)
 }
 
+func todoParking(t Todo) *TaskReview {
+	if t.Supervision == nil {
+		return nil
+	}
+	return t.Supervision.parking()
+}
+
 func polledPRsExcept(t Todo, excluded map[string]bool) []string {
 	var out []string
 	if !excluded[normalizePRKey(t.PRURL)] {
@@ -488,11 +495,16 @@ func polledPRsExcept(t Todo, excluded map[string]bool) []string {
 			continue
 		}
 		if f, ok := known[u]; ok && (f.State == "merged" || f.State == "closed") {
-			continue
+			// A reopened concern gets one fresh look at the terminal delivery PRs that made its previous
+			// generation ready. Once that look records a newer observation, the usual terminal skip resumes.
+			reopened := t.isConcern() && t.ReopenedAt != nil && f.CheckedAt.Before(*t.ReopenedAt)
+			if !reopened {
+				continue
+			}
 		}
 		out = append(out, u)
 	}
-	if r := t.Supervision.parking(); r != nil && r.Evidence != nil {
+	if r := todoParking(t); r != nil && r.Evidence != nil {
 		for i := len(t.PRs) - 1; i >= 0; i-- {
 			u := t.PRs[i]
 			if excluded[normalizePRKey(u)] || slices.Contains(out, u) || !parkWaitsOnPR(r, u) {
@@ -541,7 +553,7 @@ func (s *Service) sweepPRStatuses(ctx context.Context, now time.Time) {
 	s.todos.mu.RLock()
 	var tasks []Todo
 	for _, t := range s.todos.todos {
-		if t.DoneAt == nil && (t.PRURL != "" || len(t.PRs) > 0 || externalParkPRURL(t.Supervision.parking()) != "") && !isAskTodo(t.ID) {
+		if t.DoneAt == nil && (t.PRURL != "" || len(t.PRs) > 0 || externalParkPRURL(todoParking(*t)) != "") && !isAskTodo(t.ID) {
 			tasks = append(tasks, copyTodoLocked(t))
 		}
 	}
@@ -555,7 +567,7 @@ func (s *Service) sweepPRStatuses(ctx context.Context, now time.Time) {
 			s.logf("task %s: read repository links for PR status: %v", t.ID, err)
 			continue
 		}
-		held := t.Supervision.parking()
+		held := todoParking(t)
 		source := externalParkPRURL(held)
 		for _, url := range polledPRsExcept(t, excluded) {
 			m := ciPRURL.FindStringSubmatch(url)
@@ -668,7 +680,7 @@ func (s *Service) applyExternalParkOnlyPRStatus(ctx context.Context, t, current 
 
 func (s *Service) applyPRStatus(ctx context.Context, t Todo, status TodoPRStatus) error {
 	// The wait belongs to the snapshot taken before the forge request, not a park created while it was in flight.
-	held := t.Supervision.parking()
+	held := todoParking(t)
 	status.Title = repository.ObservedLinkTitle(status.Title)
 	externalSource := externalParkPRURL(held)
 	isExternalParkPR := externalSource != "" && externalSource == triageNormalizePRURL(status.URL)
@@ -806,7 +818,7 @@ func (s *Service) applyPRStatus(ctx context.Context, t Todo, status TodoPRStatus
 			s.signal(superviseSignal{Todo: t.ID, Kind: sigDraftPR, PRURL: status.URL, Key: status.URL + "@" + status.HeadOID})
 		}
 		conflictRouted, reviewRouted := false, false
-		if s.prEventsRouteToAgentOn(ctx) {
+		if t.Supervision != nil && s.prEventsRouteToAgentOn(ctx) {
 			conflictRouted, reviewRouted = s.routePREvents(ctx, t, cur, held, status)
 		}
 		externalParkWoke := false
