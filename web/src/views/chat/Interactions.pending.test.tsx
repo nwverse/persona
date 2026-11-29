@@ -89,7 +89,7 @@ describe("an answer on its way", () => {
 
   it("keeps a queued terminal answer visible and locked until the hub closes the card", async () => {
     const question = {
-      id: "cxq_queue", machine_id: "m", session_id: "s", kind: "question", tool_name: "request_user_input_async",
+      id: "cxq_queue", machine_id: "m", session_id: "s", kind: "question", tool_name: "request_user_input_async", can_queue_answer: true,
       created_at: "2026-01-01T00:00:00Z",
       questions: [{ question: "Color?", multi_select: false, options: [{ label: "Green" }, { label: "Blue" }] }],
     } as Interaction;

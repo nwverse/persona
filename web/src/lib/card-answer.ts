@@ -183,8 +183,9 @@ async function send(ix: Interaction, body: Resolution, headers?: Record<string, 
   try {
     // one op id for this answer: sent again through a gap (a hub restart), it is taken once
     const occurrence = ix.created_at ? { "X-Persona-Interaction-Created-At": ix.created_at } : undefined;
+    const delivery = ix.can_queue_answer ? { Prefer: "respond-async" } : undefined;
     const res = await apiOp<ResolveResult>(`/interactions/${enc(ix.id)}/resolve`, { method: "POST", json: body,
-      headers: { Prefer: "respond-async", ...occurrence, ...headers } });
+      headers: delivery || occurrence || headers ? { ...delivery, ...occurrence, ...headers } : undefined });
     if (res?.status === "queued") {
       markCardAnswerQueued(ix);
       return { ok: true, already: false };
