@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/nodeproto"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -158,6 +159,6 @@ func (d *Devices) putPersonaSessionFilter(w http.ResponseWriter, r *http.Request
 			go m.applyPersonaSessionFilter(ctx)
 		}
 	}
-	d.broadcast(map[string]any{"type": "persona_session_filter"}) // proto.AgentPreferenceEvent, PersonaSessionFilterEventType
+	d.broadcast(proto.AgentPreferenceEvent{Type: "persona_session_filter"}) // proto.PersonaSessionFilterEventType
 	writeJSON(w, personaSessionFilterState{On: *in.On, Configured: true})
 }
