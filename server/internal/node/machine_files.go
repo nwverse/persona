@@ -41,7 +41,8 @@ type machinePathResolution struct {
 	SensitiveReason string
 }
 
-// handleMachineFiles dispatches machine file browser RPCs (Phase 6A reads + Phase 6B writes/uploads).
+// handleMachineFiles dispatches machine file browser RPCs (Phase 6A reads + Phase 6B writes/uploads). A read of a path
+// that is not there answers not_found (readMissing); the writes say so themselves (errNotFound).
 func (n *Node) handleMachineFiles(ctx context.Context, method string, params json.RawMessage) (any, error) {
 	switch method {
 	case proto.MethodMachineFilesRoots:
@@ -53,25 +54,29 @@ func (n *Node) handleMachineFiles(ctx context.Context, method string, params jso
 				return nil, fmt.Errorf("bad params: %w", err)
 			}
 		}
-		return n.machineFileList(req)
+		res, err := n.machineFileList(req)
+		return res, readMissing(err)
 	case proto.MethodMachineFilesPreview:
 		var req proto.MachineFilePreviewRequest
 		if err := json.Unmarshal(params, &req); err != nil {
 			return nil, fmt.Errorf("bad params: %w", err)
 		}
-		return n.machineFilePreview(req)
+		res, err := n.machineFilePreview(req)
+		return res, readMissing(err)
 	case proto.MethodMachineFilesTail:
 		var req proto.MachineFileTailRequest
 		if err := json.Unmarshal(params, &req); err != nil {
 			return nil, fmt.Errorf("bad params: %w", err)
 		}
-		return n.machineFileTail(req)
+		res, err := n.machineFileTail(req)
+		return res, readMissing(err)
 	case proto.MethodMachineFilesChunk:
 		var req proto.MachineFileChunkRequest
 		if err := json.Unmarshal(params, &req); err != nil {
 			return nil, fmt.Errorf("bad params: %w", err)
 		}
-		return n.machineFileChunk(req)
+		res, err := n.machineFileChunk(req)
+		return res, readMissing(err)
 	case proto.MethodMachineFilesWrite:
 		var req proto.MachineFileWriteRequest
 		if err := json.Unmarshal(params, &req); err != nil {

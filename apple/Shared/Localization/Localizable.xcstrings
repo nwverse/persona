@@ -204890,6 +204890,30 @@
         }
       }
     },
+    "This file isn’t there anymore. It may have been deleted or moved.": {
+      "comment": "The file page, when the file a conversation linked is no longer on the computer; the computer and the path follow on the next line",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This file isn’t there anymore. It may have been deleted or moved."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このファイルはもうありません。削除または移動された可能性があります。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这个文件已经不在了，可能被删掉或移走了。"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "This folder already has a file with that name. Replace overwrites it; Keep Both saves the new file as “name 2”.": {
       "localizations": {
         "en": {
