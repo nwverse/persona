@@ -347,7 +347,7 @@ func TestTodosV2AttentionDecisionGroups(t *testing.T) {
 	now := time.Now().UTC()
 	doneAt := now.Add(-time.Minute)
 
-	seedNeedsUser := func(id, title, prURL, partOf, dirID, reason string, done bool) {
+	seedTodo := func(id, title, prURL, partOf, dirID, reason string, done bool, ask *acceptAsk) {
 		td := &Todo{
 			ID:          id,
 			Title:       title,
@@ -370,6 +370,21 @@ func TestTodosV2AttentionDecisionGroups(t *testing.T) {
 		s.todos.loaded = true
 		s.todos.todos[id] = td
 		s.todos.mu.Unlock()
+		if ask != nil {
+			ask.AskedAt, ask.Reason = now, reason
+			s.accept.mu.Lock()
+			defer s.accept.mu.Unlock()
+			if !s.loadAcceptLocked(ctx) {
+				t.Fatal("could not load the acceptance book")
+			}
+			s.accept.asks[id] = ask
+		}
+	}
+	seedNeedsUser := func(id, title, prURL, partOf, dirID, reason string, done bool) {
+		seedTodo(id, title, prURL, partOf, dirID, reason, done, &acceptAsk{
+			Conclusion: true, Outcome: outcomeDecide, Recommend: "Proceed",
+			Options: []DecisionOption{{Label: "Proceed"}, {Label: "Wait"}},
+		})
 	}
 
 	// Parent goal (no pending decision itself, provides label for shared_parent group).
@@ -416,6 +431,10 @@ func TestTodosV2AttentionDecisionGroups(t *testing.T) {
 
 	// Completed item must be excluded.
 	seedNeedsUser("t_done", "Completed decision", sharedPR, "", "dir1", "Old question", true)
+	seedTodo("t_verify", "Verify deployment", sharedPR, "", "dir1", "Check the result", false, &acceptAsk{})
+	seedTodo("t_cannot", "Unavailable", sharedPR, "", "dir1", "Cannot be done", false, &acceptAsk{Conclusion: true, Outcome: outcomeCannot})
+	seedTodo("t_legacy", "Old decision", sharedPR, "", "dir1", "Old question", false, &acceptAsk{Conclusion: true, Outcome: outcomeDecide, Recommend: "Proceed"})
+	seedTodo("t_review", "Review without an ask", sharedPR, "", "dir1", "Which option?", false, nil)
 
 	w := getGroups()
 	if w.Code != http.StatusOK {

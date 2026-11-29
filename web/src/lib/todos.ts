@@ -1192,6 +1192,8 @@ export interface TodoDecisionBatchItem {
   todo_id: string;
   option?: string;
   reply?: string;
+  expected_ask_id?: string;
+  expected_asked_at?: string;
 }
 
 /** Per-item result returned by POST /api/v1/todos/decisions/batch (#15698). */
