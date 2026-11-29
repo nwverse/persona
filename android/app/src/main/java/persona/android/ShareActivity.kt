@@ -54,7 +54,7 @@ import persona.core.contracts.api.SessionsRepository
 import persona.feature.agents.AgentsPreferences
 import persona.feature.agents.AgentsPreferencesSnapshot
 import persona.core.domain.sort.AgentSession
-import persona.core.domain.sort.agentRank
+import persona.core.contracts.seenHere
 import java.util.UUID
 import javax.inject.Inject
 import kotlinx.coroutines.CancellationException
@@ -118,10 +118,10 @@ class ShareActivity : ComponentActivity() {
                             .map { session ->
                                 val version = "${session.updatedAt.orEmpty()}|${session.rev ?: ""}"
                                 val visible = if (session.agentState == persona.core.contracts.AgentState.Unread &&
-                                    sorting.seen[session.key.path] == version) session.copy(state = "idle") else session
+                                    sorting.seen[session.key.path] == version) session.copy(state = "idle").seenHere() else session
                                 AgentSession(visible, session.stateSince, session.subagents.orEmpty().any { it.running == true })
                             }
-                            .sortedWith(compareBy<AgentSession> { agentRank(it, sorting.mutes) }
+                            .sortedWith(compareBy<AgentSession> { it.view.rank }
                                 .thenByDescending { it.sortDate }.thenBy { it.session.sessionId }.thenBy { it.id })
                         // Until the user picks, the sheet is on the last target if it was used within a day and is listed.
                         val selected = model.selected(rows.mapTo(HashSet()) { it.session.key })

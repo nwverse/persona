@@ -1,5 +1,7 @@
 package persona.feature.agents
 
+import persona.core.contracts.agentView
+import persona.core.contracts.seenHere
 import persona.core.designsystem.resolve
 import android.content.res.Resources
 import persona.core.designsystem.PendingStatus
@@ -271,9 +273,10 @@ internal val Session.readVersion: String get() = "${updatedAt.orEmpty()}|${rev ?
  * Unread nor Just finished (#9786, the web's `seenCopy`).
  */
 fun Session.listSession(preferences: AgentsPreferencesSnapshot): AgentSession {
-    val unseen = agentState == AgentState.Unread || work?.justFinished == true
+    val unseen = agentState == AgentState.Unread || work?.justFinished == true ||
+        agentView.reason is persona.core.contracts.generated.ReasonJustFinished
     val visible = if (unseen && preferences.seen[key.path] == readVersion)
-        copy(state = if (agentState == AgentState.Unread) "idle" else state, work = work?.copy(justFinished = false))
+        copy(state = if (agentState == AgentState.Unread) "idle" else state, work = work?.copy(justFinished = false)).seenHere()
     else this
     return AgentSession(visible, stateSince, (runningSubagents ?: subagents.orEmpty().count { it.running == true }) > 0)
 }
