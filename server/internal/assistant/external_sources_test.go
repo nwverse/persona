@@ -1,11 +1,13 @@
 package assistant
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -15,6 +17,81 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 )
+
+type externalPolicyReadStore struct {
+	memStore
+	externalSourceStore
+	calls [][]assistantwire.ExternalRef
+	rows  []assistantwire.ExternalScopedPolicy
+}
+
+func (s *externalPolicyReadStore) ExternalSourcePolicies(_ context.Context, refs []assistantwire.ExternalRef, binding assistantwire.ExternalBindingID) ([]assistantwire.ExternalScopedPolicy, *assistantwire.ExternalBinding, error) {
+	if binding != "" {
+		panic("a policy batch must not select a binding")
+	}
+	s.calls = append(s.calls, slices.Clone(refs))
+	return s.rows, nil, nil
+}
+
+func TestExternalSourcePolicyBatchReadsExactScopesOnce(t *testing.T) {
+	group := assistantwire.ExternalRef{Provider: "lark", Container: assistantwire.ExternalRefNode{Kind: "chat", ID: "group"}}
+	channel := assistantwire.ExternalRef{Provider: "lark"}
+	missing := assistantwire.ExternalRef{Provider: "lark", Channel: "other"}
+	store := &externalPolicyReadStore{rows: []assistantwire.ExternalScopedPolicy{
+		{ExternalRef: channel, Policy: assistantwire.ExternalPolicy{Mode: new(assistantwire.ExternalForwardMode("digest"))}},
+		{ExternalRef: group, Policy: assistantwire.ExternalPolicy{ActionRole: new(assistantwire.ExternalActionRole("owner"))}},
+	}}
+	s := New(Options{Store: func() Store { return store }})
+	const path = assistantwire.ExternalPoliciesPath + "/batch"
+	const body = `{"external_refs":[
+		{"provider":"Feishu","container":{"kind":"CHAT","id":"group"}},
+		{"provider":"lark","channel":"other"},
+		{"provider":"lark","container":{"kind":"chat","id":"group"}},
+		{"provider":"lark"}
+	]}`
+	var got assistantwire.ExternalPolicyBatchReadResponse
+	w := placeDo(s, "", http.MethodPost, path, body)
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &got) != nil {
+		t.Fatalf("batch policy read: %d %s", w.Code, w.Body)
+	}
+	if w.Header().Get("Cache-Control") != "private, no-store" {
+		t.Fatal("batch policy response can be cached")
+	}
+	if want := []assistantwire.ExternalRef{group, missing, channel}; len(store.calls) != 1 || !slices.Equal(store.calls[0], want) {
+		t.Fatalf("store batch: %+v, want one call with %v", store.calls, want)
+	}
+	if want := []assistantwire.ExternalScopedPolicy{store.rows[1], {ExternalRef: missing}, store.rows[0]}; !reflect.DeepEqual(got.Policies, want) {
+		t.Fatalf("batch policies: %+v, want %+v", got.Policies, want)
+	}
+}
+
+func TestExternalSourcePolicyBatchRejectsInvalidAndRestrictedRequests(t *testing.T) {
+	store := &externalPolicyReadStore{}
+	s := New(Options{Store: func() Store { return store }})
+	const path = assistantwire.ExternalPoliciesPath + "/batch"
+	const body = `{"external_refs":[{"provider":"lark"}]}`
+	for _, role := range []string{"extension", "read", "answer"} {
+		if w := placeDo(s, role, http.MethodPost, path, body); w.Code != http.StatusForbidden {
+			t.Errorf("%s credential reached policy batch: %d %s", role, w.Code, w.Body)
+		}
+	}
+	for _, body := range []string{
+		`null`, `{}`, `{"external_refs":[]}`, `{"external_refs":[null]}`,
+		`{"external_refs":[{"provider":"lark"},{"provider":"lark","item":{}}]}`,
+		`{"external_refs":[{"provider":"lark","unknown":1}]}`,
+		`{"external_refs":[` + strings.Repeat(`{"provider":"lark"},`, 100) + `{"provider":"lark"}]}`,
+	} {
+		if w := placeDo(s, "", http.MethodPost, path, body); w.Code != http.StatusBadRequest {
+			t.Errorf("invalid batch: %d %s", w.Code, w.Body)
+		}
+	}
+	if w := placeDo(s, "", http.MethodPost, path, strings.Repeat(" ", 64<<10)+body); w.Code != http.StatusRequestEntityTooLarge {
+		t.Errorf("oversize batch: %d %s", w.Code, w.Body)
+	}
+	if len(store.calls) != 0 {
+		t.Fatalf("invalid requests read policies: %+v", store.calls)
+	}
+}
 
 func externalSourceHTTPFixture(t *testing.T) (*Service, *repositorystore.Store) {
 	t.Helper()
@@ -72,6 +149,14 @@ func TestExternalSourceHTTPBindingsAndPolicies(t *testing.T) {
 	call(http.MethodGet, policies+channelQuery, "", http.StatusOK, &stored)
 	if stored.ExternalRef.Provider != "lark" || *stored.Policy.DigestIntervalMinutes != 15 || stored.Policy.ActionRole != nil {
 		t.Fatalf("scope read returns sparse policy: %+v", stored)
+	}
+	var batch assistantwire.ExternalPolicyBatchReadResponse
+	call(http.MethodPost, policies+"/batch", `{"external_refs":[`+topic+`,`+channel+`,{"provider":"github"}]}`, http.StatusOK, &batch)
+	if len(batch.Policies) != 3 || batch.Policies[0].ExternalRef.Item.ID != "topic" || batch.Policies[0].Policy.Mode != nil ||
+		batch.Policies[0].Policy.NewItemPolicy == nil || *batch.Policies[0].Policy.NewItemPolicy != "auto_todo" ||
+		!reflect.DeepEqual(batch.Policies[1], stored) ||
+		batch.Policies[2] != (assistantwire.ExternalScopedPolicy{ExternalRef: assistantwire.ExternalRef{Provider: "github"}}) {
+		t.Fatalf("batch returned the wrong exact overrides: %+v", batch)
 	}
 
 	const createTodo = `{"external_ref":{"provider":"Feishu","container":{"kind":"CHAT","id":"group"}},"target_kind":"todo","target_id":"todo_source"}`

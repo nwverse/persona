@@ -54,6 +54,7 @@ func (x externalSourceRoutes) Register(k seam.Kernel) {
 	route(assistantwire.ExternalBindingsLookupRoute, x.lookup)
 	route(assistantwire.ExternalBindingsSummaryRoute, x.summary)
 	route(assistantwire.ExternalPoliciesReadRoute, x.readPolicy)
+	route(assistantwire.ExternalPoliciesBatchReadRoute, x.batchReadPolicies)
 	route(assistantwire.ExternalPoliciesWriteRoute, x.writePolicy)
 	route(assistantwire.ExternalPolicyEffectiveRoute, x.resolve)
 }
@@ -268,6 +269,47 @@ func (x externalSourceRoutes) readPolicy(w http.ResponseWriter, r *http.Request,
 		saved = policies[0]
 	}
 	apierr.WriteJSON(w, saved)
+}
+
+const externalPolicyBatchMaxRefs = 100
+
+func (x externalSourceRoutes) batchReadPolicies(w http.ResponseWriter, r *http.Request, store externalSourceStore) {
+	w.Header().Set("Cache-Control", "private, no-store")
+	in, err := readExternalBody[assistantwire.ExternalPolicyBatchReadRequest](w, r)
+	if err != nil {
+		return
+	}
+	if len(in.ExternalRefs) == 0 || len(in.ExternalRefs) > externalPolicyBatchMaxRefs {
+		writeExternalSourceError(w, http.StatusBadRequest, "invalid_external_refs")
+		return
+	}
+	refs := make([]assistantwire.ExternalRef, 0, len(in.ExternalRefs))
+	byRef := make(map[assistantwire.ExternalRef]assistantwire.ExternalPolicy, len(in.ExternalRefs))
+	for _, raw := range in.ExternalRefs {
+		path, err := externalbindingadapt.Path(raw)
+		if err != nil {
+			writeExternalSourceError(w, http.StatusBadRequest, "invalid_external_ref")
+			return
+		}
+		ref := path[0]
+		if _, seen := byRef[ref]; !seen {
+			refs = append(refs, ref)
+			byRef[ref] = assistantwire.ExternalPolicy{}
+		}
+	}
+	saved, _, err := store.ExternalSourcePolicies(r.Context(), refs, "")
+	if err != nil {
+		x.storeError(w, err)
+		return
+	}
+	for _, row := range saved {
+		byRef[row.ExternalRef] = row.Policy
+	}
+	out := assistantwire.ExternalPolicyBatchReadResponse{Policies: make([]assistantwire.ExternalScopedPolicy, 0, len(refs))}
+	for _, ref := range refs {
+		out.Policies = append(out.Policies, assistantwire.ExternalScopedPolicy{ExternalRef: ref, Policy: byRef[ref]})
+	}
+	apierr.WriteJSON(w, out)
 }
 
 func (x externalSourceRoutes) writePolicy(w http.ResponseWriter, r *http.Request, store externalSourceStore) {

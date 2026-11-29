@@ -10,22 +10,23 @@ const (
 	ExternalBindingsPath = "/api/v1/assistant/external-source-bindings"
 	ExternalPoliciesPath = "/api/v1/assistant/external-source-policies"
 
-	ExternalBindingsListRoute    = "GET " + ExternalBindingsPath
-	ExternalBindingsCreateRoute  = "POST " + ExternalBindingsPath
-	ExternalBindingsUpdateRoute  = "PUT " + ExternalBindingsPath + "/{id}"
-	ExternalBindingsDeleteRoute  = "DELETE " + ExternalBindingsPath + "/{id}"
-	ExternalBindingsLookupRoute  = "GET " + ExternalBindingsPath + "/lookup"
-	ExternalBindingsSummaryRoute = "GET " + ExternalBindingsPath + "/summary"
-	ExternalPoliciesReadRoute    = "GET " + ExternalPoliciesPath
-	ExternalPoliciesWriteRoute   = "PUT " + ExternalPoliciesPath
-	ExternalPolicyEffectiveRoute = "GET " + ExternalPoliciesPath + "/effective"
+	ExternalBindingsListRoute      = "GET " + ExternalBindingsPath
+	ExternalBindingsCreateRoute    = "POST " + ExternalBindingsPath
+	ExternalBindingsUpdateRoute    = "PUT " + ExternalBindingsPath + "/{id}"
+	ExternalBindingsDeleteRoute    = "DELETE " + ExternalBindingsPath + "/{id}"
+	ExternalBindingsLookupRoute    = "GET " + ExternalBindingsPath + "/lookup"
+	ExternalBindingsSummaryRoute   = "GET " + ExternalBindingsPath + "/summary"
+	ExternalPoliciesReadRoute      = "GET " + ExternalPoliciesPath
+	ExternalPoliciesBatchReadRoute = "POST " + ExternalPoliciesPath + "/batch"
+	ExternalPoliciesWriteRoute     = "PUT " + ExternalPoliciesPath
+	ExternalPolicyEffectiveRoute   = "GET " + ExternalPoliciesPath + "/effective"
 )
 
 func init() {
 	Routes = append(Routes,
 		ExternalBindingsListRoute, ExternalBindingsCreateRoute, ExternalBindingsUpdateRoute, ExternalBindingsDeleteRoute,
 		ExternalBindingsLookupRoute, ExternalBindingsSummaryRoute,
-		ExternalPoliciesReadRoute, ExternalPoliciesWriteRoute, ExternalPolicyEffectiveRoute)
+		ExternalPoliciesReadRoute, ExternalPoliciesBatchReadRoute, ExternalPoliciesWriteRoute, ExternalPolicyEffectiveRoute)
 }
 
 // ExternalRef identifies a node in an external source. A channel is the provider's
@@ -100,6 +101,16 @@ type ExternalPreFilter struct {
 type ExternalScopedPolicy struct {
 	ExternalRef ExternalRef    `json:"external_ref"`
 	Policy      ExternalPolicy `json:"policy"`
+}
+
+type ExternalPolicyBatchReadRequest struct {
+	ExternalRefs []ExternalRef `json:"external_refs"`
+}
+
+// ExternalPolicyBatchReadResponse gives the sparse policy for each distinct canonical ref in first-requested order.
+// Refs without a saved override have an empty policy.
+type ExternalPolicyBatchReadResponse struct {
+	Policies []ExternalScopedPolicy `json:"policies"`
 }
 
 type ExternalPolicySource string
