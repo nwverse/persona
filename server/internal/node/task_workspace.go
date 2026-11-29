@@ -158,14 +158,14 @@ func (e *workspaceExecutor) gitWithTimeout(ctx context.Context, timeout time.Dur
 	stderr := keptOutput{tailMost: workspaceGitStderrTail}
 	cmd.Stdout = &out
 	cmd.Stderr = &stderr
-	err := cmd.Run()
+	err, inFlight := runWorkspaceGit(cmd, len(args) != 0 && args[0] == "fetch")
 	if err != nil && ctx.Err() != nil {
 		err = ctx.Err()
 	}
 	if err != nil {
 		e.journal.LastGitStderrSummary = workspaceGitStderrSummary(stderr.String())
 	}
-	e.journal.InFlight = false
+	e.journal.InFlight = inFlight
 	if saveErr := e.save(); saveErr != nil {
 		return "", saveErr
 	}
@@ -176,6 +176,34 @@ func (e *workspaceExecutor) gitWithTimeout(ctx context.Context, timeout time.Dur
 		return "", err
 	}
 	return strings.TrimSpace(out.String()), err
+}
+
+func runWorkspaceGit(cmd *exec.Cmd, fetch bool) (err error, inFlight bool) {
+	if !fetch || !workspaceLockSurvivesCommand {
+		return cmd.Run(), false
+	}
+	// Wait reaps Git itself. A failed fetch can leave a child holding the
+	// inherited locks even after its stdout and stderr pipes have closed.
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		err = cmd.Run()
+		return err, err != nil
+	}
+	defer reader.Close()
+	cmd.ExtraFiles = append(cmd.ExtraFiles, writer)
+	err = cmd.Run()
+	writer.Close()
+	if err == nil {
+		return nil, false
+	}
+	// EOF proves the last inherited writer closed. On an ambiguous exit,
+	// keep the receipt in flight and let a later lock acquisition reconcile it.
+	if reader.SetReadDeadline(time.Now().Add(time.Second)) != nil {
+		return err, true
+	}
+	var b [1]byte
+	_, readErr := reader.Read(b[:])
+	return err, readErr != io.EOF
 }
 
 func stopGitTransportOnCancel(cmd *exec.Cmd, args []string) {
@@ -541,6 +569,11 @@ func (e *workspaceExecutor) prepare(ctx context.Context) taskworkspace.Record {
 	j := &e.journal
 	j.State = "preparing"
 	j.LastGitStderrSummary = ""
+	for _, input := range j.Plan.Source.Repositories.Repositories {
+		if input.Local == nil {
+			e.reapPrivateGitTemps(input.RepoID)
+		}
+	}
 	if !e.owned(j.Plan.RootPath) {
 		if len(j.Plan.Repositories) == 0 && j.Identities[j.Plan.RootPath] != "" {
 			return e.fail("identity_mismatch", "reserve", "", j.Plan.RootPath)

@@ -497,6 +497,9 @@ func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
 	if in.HookEventName == "SessionStart" {
 		n.resumeOnSessionStart(req.Pane, in.SessionID) // herdr's restore follows it to the new session (herdrresume.go)
 	}
+	if !req.ReportOnly && in.PermissionMode != "" {
+		n.followClaudeResumeMode(in.SessionID, in.PermissionMode, false) // herdr's restore resumes it in this mode (#18250)
+	}
 	n.rememberTranscript(in)
 	if !req.Resume { // the event was reported on the first attempt
 		n.notifyHookEvent(ctx, req, in, stopSig)

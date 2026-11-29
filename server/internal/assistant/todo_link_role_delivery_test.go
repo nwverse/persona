@@ -177,10 +177,20 @@ func TestBoundDeliveryEqualToStagePR(t *testing.T) {
 	}
 }
 
+// stageMirrorLink saves the default-role link a stage PR carried before #18206: setTaskStage no longer writes it,
+// but rows saved earlier and a verified report of the same PR still do.
+func stageMirrorLink(t *testing.T, s *Service, todoID, pr string) {
+	t.Helper()
+	if err := s.importTodoRepositoryLinks(t.Context(), todoID, []string{pr}, repositorystore.VerifiedReportSource); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestDeliveryBindingAfterStageMirror(t *testing.T) {
 	s, todo, _ := linkRoleTask(t)
 	ctx := t.Context()
 	s.setTaskStage(ctx, todo.ID, "review", ownDeliveryPR)
+	stageMirrorLink(t, s, todo.ID, ownDeliveryPR)
 	args := fmt.Appendf(nil, `{"id":%q,"urls":[%q]}`, todo.ID, ownDeliveryPR)
 	if _, err := s.toolTodoRepositoryLinksAdd(ctx, "", "", "todo_repository_links_add", args); err != nil {
 		t.Fatal(err)
@@ -202,6 +212,7 @@ func TestStageMirrorDeliveryFallback(t *testing.T) {
 			s, todo, _ := linkRoleTask(t)
 			ctx := t.Context()
 			s.setTaskStage(ctx, todo.ID, "review", ownDeliveryPR)
+			stageMirrorLink(t, s, todo.ID, ownDeliveryPR)
 			st := s.store().(*repositorystore.Store)
 			if name == "historical link" {
 				var revision int64

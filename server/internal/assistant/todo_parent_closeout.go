@@ -246,24 +246,8 @@ func (s *Service) parentCloseoutWakeRecorded(ctx context.Context, todoID, key st
 	return ok && m.Key == key, nil
 }
 
-// parentCloseoutWakeFor reports whether the concern's current complete child generation already has a durable wake.
-func (s *Service) parentCloseoutWakeFor(ctx context.Context, parent Todo) bool {
-	children, _, ready, err := s.checkParentCloseoutReady(ctx, parent)
-	if err != nil || !ready {
-		return false
-	}
-	recorded, err := s.parentCloseoutWakeRecorded(ctx, parent.ID, parentCloseoutKey(parent, children))
-	return err == nil && recorded
-}
-
-// parentCloseoutTold persists idempotent wake markers for delivered or durably queued sigParentCloseout signals.
-func (s *Service) parentCloseoutTold(ctx context.Context, list []superviseSignal) {
-	var wakes []superviseSignal
-	for _, g := range list {
-		if g.Kind == sigParentCloseout && g.Todo != "" && g.Key != "" {
-			wakes = append(wakes, g)
-		}
-	}
+// recordParentCloseoutWakes persists parent closeout wake markers without cross-path recursion.
+func (s *Service) recordParentCloseoutWakes(ctx context.Context, wakes []superviseSignal) {
 	if len(wakes) == 0 {
 		return
 	}
@@ -297,6 +281,49 @@ func (s *Service) parentCloseoutTold(ctx context.Context, list []superviseSignal
 		}
 	}
 	b.parentCloseoutWakes = next
+}
+
+// parentCloseoutTold persists idempotent wake markers for delivered or durably queued sigParentCloseout signals.
+// For concerns, any directly bound delivery PRs already observed as merged at delivery time are also recorded so
+// pr_merge_wake does not emit a duplicate wake for the same state, while PRs that merge later still wake cleanly.
+func (s *Service) parentCloseoutTold(ctx context.Context, list []superviseSignal) {
+	var wakes []superviseSignal
+	for _, g := range list {
+		if g.Kind == sigParentCloseout && g.Todo != "" && g.Key != "" {
+			wakes = append(wakes, g)
+		}
+	}
+	if len(wakes) == 0 {
+		return
+	}
+	s.recordParentCloseoutWakes(ctx, wakes)
+
+	var coveredPRs []superviseSignal
+	for _, g := range wakes {
+		t, ok := s.todoNow(g.Todo)
+		if !ok || !t.isConcern() {
+			continue
+		}
+		delivery, err := s.todoDeliveryPRs(ctx, t)
+		if err != nil {
+			continue
+		}
+		generation := concernGeneration(t)
+		for _, u := range delivery {
+			if f, ok := todoObservedPRState(t, u); ok && strings.EqualFold(f.State, "merged") {
+				coveredPRs = append(coveredPRs, superviseSignal{
+					Todo:          t.ID,
+					Kind:          sigPRMerged,
+					PRURL:         u,
+					Key:           prMergeSignalKeyFor(u, generation),
+					GenerationKey: generation,
+				})
+			}
+		}
+	}
+	if len(coveredPRs) > 0 {
+		s.recordPRMergeWakes(ctx, coveredPRs)
+	}
 }
 
 // pruneParentCloseoutWakes removes wake markers for closed or deleted parents.
@@ -401,8 +428,8 @@ func (s *Service) maybeEmitParentCloseout(ctx context.Context, parent Todo) {
 	if recorded {
 		return
 	}
-	if parent.isConcern() && (s.pendingSignalKind(parent.ID, sigPRMerged) || s.concernPRMergedWakeFor(ctx, parent)) {
-		return // the direct delivery PR path already told this concern's completed outcome
+	if parent.isConcern() && s.pendingSignalKind(parent.ID, sigPRMerged) {
+		return // a direct delivery PR merge wake is already queued and will cover this child set on delivery
 	}
 	cfg := s.settings(ctx)
 	to := s.parentCloseoutSupervisor(ctx, cfg, parent, children)

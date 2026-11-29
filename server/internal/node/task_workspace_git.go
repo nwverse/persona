@@ -32,6 +32,15 @@ func (e *workspaceExecutor) sourceGit(ctx context.Context, transport string, tim
 	})
 }
 
+func (e *workspaceExecutor) fetchPrivateSource(ctx context.Context, r *taskworkspace.Instance, transport string, created bool, args ...string) error {
+	timeout := e.sourceFetchTimeout(transport, created)
+	_, err := e.sourceGit(ctx, transport, timeout, r.CommonDir, append([]string{"fetch", "--no-recurse-submodules"}, args...)...)
+	if err != nil && !created && r.Input.Local == nil && r.CommonDir == e.privateCommonDir(r.RepoID) {
+		e.reapPrivateGitTemps(r.RepoID)
+	}
+	return err
+}
+
 func workspaceFetchErrorCode(err error, fallback string) string {
 	var timeout interface{ Timeout() bool }
 	if errors.Is(err, context.DeadlineExceeded) || errors.As(err, &timeout) && timeout.Timeout() {
@@ -69,7 +78,7 @@ func (e *workspaceExecutor) initPrivateSource(ctx context.Context, r *taskworksp
 // The caller holds the workspace locks and created this directory on this
 // attempt. The receipt and any registered worktrees keep their own lifetimes.
 func (e *workspaceExecutor) removeIncompleteCommonDir(r *taskworkspace.Instance) {
-	if r.State != "pending" || r.ResolvedCommit != "" || r.Input.Local != nil || r.CommonDir != e.privateCommonDir(r.RepoID) {
+	if e.journal.InFlight || r.State != "pending" || r.ResolvedCommit != "" || r.Input.Local != nil || r.CommonDir != e.privateCommonDir(r.RepoID) {
 		return
 	}
 	info, err := os.Lstat(r.CommonDir)
@@ -173,8 +182,7 @@ func (e *workspaceExecutor) source(ctx context.Context, r *taskworkspace.Instanc
 	}
 	// Fetch the selected ref explicitly; FETCH_HEAD then identifies its actual
 	// remote object even if other refs in this store are stale.
-	timeout := e.sourceFetchTimeout(transport, createdCommonDir)
-	if _, err = e.sourceGit(ctx, transport, timeout, r.CommonDir, "fetch", "--no-recurse-submodules", "--tags", "origin", resolvedRef, "+refs/heads/*:refs/remotes/origin/*"); err != nil {
+	if err = e.fetchPrivateSource(ctx, r, transport, createdCommonDir, "--tags", "origin", resolvedRef, "+refs/heads/*:refs/remotes/origin/*"); err != nil {
 		if ref.Kind == "commit" {
 			return workspaceFetchErrorCode(err, "ref_not_found")
 		}
@@ -255,12 +263,12 @@ func (e *workspaceExecutor) sourceFromMirror(ctx context.Context, r *taskworkspa
 	}
 	var commit string
 	if ref.Kind == "commit" {
-		if _, err := e.git(ctx, r.CommonDir, "fetch", "--no-recurse-submodules", "--tags", info.Path, "+refs/heads/*:refs/remotes/origin/*"); err != nil {
+		if err := e.fetchPrivateSource(ctx, r, info.Path, createdCommonDir, "--tags", info.Path, "+refs/heads/*:refs/remotes/origin/*"); err != nil {
 			return true, workspaceFetchErrorCode(err, "source_fetch_failed")
 		}
 		commit, err = workspaceReadGit(ctx, r.CommonDir, "rev-parse", "--verify", advertised+"^{commit}")
 		if err != nil {
-			if _, fetchErr := e.git(ctx, r.CommonDir, "fetch", "--no-recurse-submodules", info.Path, advertised); fetchErr != nil {
+			if fetchErr := e.fetchPrivateSource(ctx, r, info.Path, createdCommonDir, info.Path, advertised); fetchErr != nil {
 				return true, workspaceFetchErrorCode(fetchErr, "ref_not_found")
 			}
 			commit, err = workspaceReadGit(ctx, r.CommonDir, "rev-parse", "--verify", advertised+"^{commit}")
@@ -269,7 +277,7 @@ func (e *workspaceExecutor) sourceFromMirror(ctx context.Context, r *taskworkspa
 			}
 		}
 	} else {
-		if _, err := e.git(ctx, r.CommonDir, "fetch", "--no-recurse-submodules", "--tags", info.Path, resolvedRef, "+refs/heads/*:refs/remotes/origin/*"); err != nil {
+		if err := e.fetchPrivateSource(ctx, r, info.Path, createdCommonDir, "--tags", info.Path, resolvedRef, "+refs/heads/*:refs/remotes/origin/*"); err != nil {
 			return true, workspaceFetchErrorCode(err, "source_fetch_failed")
 		}
 		commit, err = workspaceReadGit(ctx, r.CommonDir, "rev-parse", "--verify", "FETCH_HEAD^{commit}")

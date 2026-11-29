@@ -151,8 +151,8 @@ func (s *Service) foldedCredential(sealed string, now time.Time) *channelCredent
 
 // channelConfigView is c as Settings shows it, with where its key came from. A channel saved before that was recorded says
 // it from the key itself: a reference (with its provider), or a key typed in, fingerprinted.
-func (s *Service) channelConfigView(c storedChannel) proto.ChannelConfig {
-	v := c.view()
+func (s *Service) channelConfigView(c storedChannel, caps map[string]proto.RuntimeCapability) proto.ChannelConfig {
+	v := c.view(caps)
 	cred := c.Credential
 	if cred == nil && c.KeySealed != "" {
 		if raw, err := s.openKey(c.KeySealed); err == nil {
