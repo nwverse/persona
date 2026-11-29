@@ -1211,8 +1211,7 @@ private fun TrayOutcomeRow(entry: NeedsYouEntry.Task, host: AssistantTaskHost, e
                 JButton(stringResource(R.string.chat_tasks_retry), { host.tasks.retryTask(todo, host.onError) },
                     kind = if (instead == null) JButtonKind.Primary else JButtonKind.Secondary,
                     size = JButtonSize.Small, enabled = enabled, loading = retrying, modifier = Modifier.testTag("assistant-tray-retry"))
-                JButton(stringResource(R.string.chat_tasks_remove), { host.tasks.removeTask(todo, host.onError) },
-                    kind = JButtonKind.Destructive, size = JButtonSize.Small, enabled = enabled,
+                TaskRemoveButton(todo, host, enabled = enabled,
                     modifier = Modifier.testTag("assistant-tray-remove"))
             } else if (cut?.canContinue != false) {
                 JButton(stringResource(R.string.chat_tasks_continue), { host.tasks.retryTask(todo, host.onError) },
