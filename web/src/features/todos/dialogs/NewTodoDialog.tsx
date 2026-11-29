@@ -14,12 +14,12 @@ import {
   type RepositoryCatalog,
 } from "../../../lib/task-repositories";
 import { dayKey, parseDayKey } from "../../../lib/todo-calendar";
-import { type ReorganizeDirectionOption } from "../../../lib/todo-reorganize";
+import type { ReorganizeDirectionOption } from "../../../lib/todo-reorganize";
 import { createTodo } from "../../../lib/todos";
 import { Button, Dialog, Spinner, toast } from "../../../ui/atoms";
 import { AttachmentTray } from "../../../ui/AttachmentTray";
 import { NewTodoRepositoryBindings, useRepositoryRequestContext } from "../../../ui/TaskRepositoryBindingsEditor";
-import { type CalendarSlot } from "../../../views/TodoCalendar";
+import type { CalendarSlot } from "../../../views/TodoCalendar";
 
 import { localParts } from "../date-fields";
 import { TODO_IMAGE_LIMIT } from "../image-limits";

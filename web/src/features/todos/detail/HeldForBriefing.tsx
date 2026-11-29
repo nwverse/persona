@@ -1,5 +1,5 @@
 import { t } from "../../../i18n";
-import { type Todo } from "../../../lib/todos";
+import type { Todo } from "../../../lib/todos";
 import { Icon } from "../../../ui/icons";
 
 /** A to-do whose decision is held for the briefing (#4930, #5803, docs/assistant/todos.md "Decisions that can wait"):

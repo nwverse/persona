@@ -1,4 +1,4 @@
-import { type ReactNode } from "react";
+import type { ReactNode } from "react";
 import { t } from "../../../i18n";
 import { openFromPage } from "../../../lib/handoff";
 import { resolveWorkGoalActions } from "../../../lib/todo-detail-template";

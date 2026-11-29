@@ -17,7 +17,7 @@ import { reviewState } from "../../../lib/supervision";
 import { timeMs } from "../../../lib/times";
 import { classifyTodoDetailTemplate, resolveWorkGoalActions } from "../../../lib/todo-detail-template";
 import { cancellationReason, formatAgentSource } from "../../../lib/todo-details";
-import { type EffectiveDirection } from "../../../lib/todo-effective-direction";
+import type { EffectiveDirection } from "../../../lib/todo-effective-direction";
 import { eligibleParentTargets, type ReorganizeDirectionOption, type TodoReorganizeRequest } from "../../../lib/todo-reorganize";
 import { repoCountOf } from "../../../lib/todo-slim-row";
 import { stepsWords } from "../../../lib/todo-steps";

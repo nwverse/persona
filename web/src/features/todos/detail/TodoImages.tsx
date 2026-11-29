@@ -3,7 +3,7 @@ import { t } from "../../../i18n";
 import { apiBlob, credentialOwner, getToken } from "../../../lib/api";
 import { lazyPage } from "../../../lib/lazy-page";
 import { defaultManager, MANAGER_HEADER } from "../../../lib/manager-choice";
-import { type Todo, type TodoImage } from "../../../lib/todos";
+import type { Todo, TodoImage } from "../../../lib/todos";
 import { Button } from "../../../ui/atoms";
 import { AttachmentTray } from "../../../ui/AttachmentTray";
 

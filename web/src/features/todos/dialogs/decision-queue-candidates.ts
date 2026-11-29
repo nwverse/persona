@@ -1,7 +1,5 @@
-import { openAsk, type Todo } from "../../../lib/todos";
-
 import { decisionDismissed } from "../../../lib/supervision";
-import type { TodoAsk } from "../../../lib/todos";
+import { openAsk, type Todo, type TodoAsk } from "../../../lib/todos";
 
 export function decisionOptions(ask?: TodoAsk) {
   if (!Array.isArray(ask?.options)) return [];

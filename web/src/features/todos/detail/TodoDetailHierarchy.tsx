@@ -3,7 +3,7 @@ import { t } from "../../../i18n";
 import { credentialOwner, errorText } from "../../../lib/api";
 import { composing } from "../../../lib/send-history";
 import { putTodo, refreshTodos } from "../../../lib/store";
-import { type EffectiveDirection } from "../../../lib/todo-effective-direction";
+import type { EffectiveDirection } from "../../../lib/todo-effective-direction";
 import { todoLook, waitOf } from "../../../lib/todo-wait-reason";
 import {
   createTodo,
