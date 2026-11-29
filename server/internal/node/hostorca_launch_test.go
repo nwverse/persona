@@ -900,6 +900,7 @@ func TestOrcaRegisterableSeesThroughLinks(t *testing.T) {
 	for _, p := range []string{
 		filepath.Join(realPath(tempReal), "repo"), // what orcaLaunchPath hands over
 		filepath.Join(tempLink, "repo"),
+		mkdir(t, filepath.Join(tempReal, "..cache", "repo")), // a folder whose name starts with two dots is still inside
 		realPath(homeReal),
 		homeLink,
 		"/",

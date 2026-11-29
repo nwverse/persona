@@ -279,7 +279,8 @@ func orcaRegisterable(path, home string, temps ...string) bool {
 		}
 		for _, temp := range temps {
 			for _, t := range spellings(temp) {
-				if isInsideOrEqual(p, t) {
+				if rel, err := filepath.Rel(t, p); err == nil && rel != ".." && !filepath.IsAbs(rel) &&
+					!strings.HasPrefix(rel, ".."+string(filepath.Separator)) { // in t, or t itself ("..cache" is in t)
 					return false
 				}
 			}
