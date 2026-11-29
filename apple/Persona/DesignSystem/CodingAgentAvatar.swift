@@ -309,14 +309,26 @@ struct CodingAgentAvatar: View {
         self.decorative = decorative
     }
 
-    private var badgeSide: CGFloat {
+    static func markSide(for side: CGFloat) -> CGFloat {
+        let ratio = side >= Theme.Size.avatar ? EngineBadgeTokens.largeMarkRatio : EngineBadgeTokens.markRatio
+        return side * ratio
+    }
+
+    static func badgeSide(for side: CGFloat) -> CGFloat {
         min(EngineBadgeTokens.badgeMaxSide, max(EngineBadgeTokens.badgeMinSide, side * EngineBadgeTokens.badgeRatio))
     }
 
+    static func badgeOffset(for side: CGFloat) -> CGFloat {
+        side <= Theme.Size.iconXS ? EngineBadgeTokens.compactCornerOffset : EngineBadgeTokens.cornerOffset
+    }
+
     var body: some View {
+        let markSide = Self.markSide(for: side)
+        let tileSide = markSide * 0.92
+        let badgeOffset = Self.badgeOffset(for: side)
         ZStack {
             if let brand = model.identity.brand {
-                BrandMark(brand, side: side * EngineBadgeTokens.markRatio)
+                BrandMark(brand, side: markSide)
                     .foregroundStyle(.primary)
             } else {
                 Text(model.identity.letter)
@@ -325,7 +337,7 @@ struct CodingAgentAvatar: View {
                     .lineLimit(1)
                     .foregroundStyle(.secondary)
                     .dynamicTypeSize(...DynamicTypeSize.xLarge)
-                    .scaledFrame(width: side * 0.92, height: side * 0.92)
+                    .scaledFrame(width: tileSide, height: tileSide)
                     .background(Theme.Fill.chip, in: RoundedRectangle(cornerRadius: Theme.Radius.thumbnail, style: .continuous))
             }
         }
@@ -345,8 +357,8 @@ struct CodingAgentAvatar: View {
         }
         .overlay(alignment: .bottomTrailing) {
             if let engine = model.engine {
-                HostingEngineBadge(engine: engine, side: badgeSide, ringColor: ringColor)
-                    .offset(x: EngineBadgeTokens.cornerOffset, y: EngineBadgeTokens.cornerOffset)
+                HostingEngineBadge(engine: engine, side: Self.badgeSide(for: side), ringColor: ringColor)
+                    .offset(x: badgeOffset, y: badgeOffset)
             }
         }
     }

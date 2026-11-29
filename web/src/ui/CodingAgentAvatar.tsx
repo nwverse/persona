@@ -60,10 +60,11 @@ export function CodingAgentAvatar({
   const label = parts ? parts.codingAgentAvatarLabel(avatar, engine) : avatar.label;
   // a mark whose file cannot load draws the avatar's letter, as before the tables are in (ui/mark-file.ts)
   const mark = useMarkFailed(avatar.mark ? agentMarkFile(avatar.mark) : undefined) ? null : avatar.mark;
-  const inner = markSize ?? size;
-  const badge = Math.max(9, Math.min(18, Math.round(size * 0.48)));
+  const inner = markSize ?? Math.round(size * 0.84);
+  const badge = Math.max(8, Math.min(16, Math.round(size * 0.48)));
   const tile = Math.round(inner * 0.92);
   const stBox = size >= 36 ? 14 : 12;
+  const badgePos = size <= 20 ? "-right-0.5 -bottom-0.5" : "-right-1 -bottom-0.5";
   const [ringCls, bgCls] = AVATAR_RING[ring];
   const a11y = decorative ? { "aria-hidden": true as const } : { role: "img" as const, "aria-label": label };
 
@@ -107,7 +108,7 @@ export function CodingAgentAvatar({
 
       {remote && !status && <RemoteSignal size={size} />}
 
-      {parts && engine && <parts.HostingEngineBadge engine={engine} size={badge} ring={ring} decorative className="absolute -right-1 -bottom-0.5 z-10" />}
+      {parts && engine && <parts.HostingEngineBadge engine={engine} size={badge} ring={ring} decorative className={cx("absolute", badgePos, "z-10")} />}
     </span>
   );
 }
