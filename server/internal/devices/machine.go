@@ -182,6 +182,10 @@ type Machine struct {
 	resumes resumeCounts
 	// opened is what the hub has open on the node through the bus connection of the moment (hubopen.go).
 	opened hubOpened
+	// netExposed is the last loopback port list reported by the node for tunnels (net_policy.go), ascending;
+	// netExposedRev guards against a stale initial net.exposed reply overwriting a newer event. Under mu.
+	netExposed    []int
+	netExposedRev uint64
 	// claudeDirsMu serializes the read-modify-writes of the remembered and blocked Claude config dirs (claudedirs.go).
 	claudeDirsMu sync.Mutex
 	// hiddenDirs is the machine's hidden Agent folders, cached (agentdirs.go).
@@ -1060,11 +1064,20 @@ func (m *Machine) decodeSessions(params json.RawMessage) ([]proto.Session, bool)
 
 // onEvent takes what is the manager's of a node's event, and passes every event on to the hub as it came.
 func (m *Machine) onEvent(event string, params json.RawMessage) {
+	if m.onNetStreamEvent(event, params) {
+		return // tunnel stream events (net-*) stay in the manager bridge (net_bridge.go)
+	}
 	if event == "hook.event" && m.spooled.repeat(params) {
 		return // replayed twice by a resident node (spooldedupe.go)
 	}
 	m.noteClosed(event, params)
 	switch event {
+	case nodeproto.MethodNetExposed:
+		var p nodeproto.NetExposed
+		if json.Unmarshal(params, &p) == nil {
+			m.setNetExposed(nil, 0, p.Ports, true)
+		}
+		return
 	case nodeproto.EventUpdateDraining:
 		m.nodeUpdateDraining(params)
 		return
@@ -1165,6 +1178,9 @@ func (m *Machine) onEvent(event string, params json.RawMessage) {
 		}
 		return
 	}
+	if strings.HasPrefix(event, "net.") {
+		return // net.* events belong solely to the manager
+	}
 	if f := m.d.opts.OnEvent; f != nil && f(m.cfg.ID, event, params) {
 		return
 	}
@@ -1206,6 +1222,12 @@ func (m *Machine) stopped() bool {
 // onRequest answers what is the manager's of a node's requests and passes the rest on to the hub.
 func (m *Machine) onRequest(ctx context.Context, method string, params json.RawMessage) (any, error) {
 	switch method {
+	case nodeproto.MethodNetDial:
+		return m.onNetDial(ctx, params)
+	case nodeproto.MethodNetList:
+		return m.onNetList(ctx, params)
+	case nodeproto.MethodNetAudit:
+		return m.onNetAudit(ctx, params)
 	case "state.load":
 		m.awaitQueuedStates(ctx) // read what the node put before it (machine_state_writer.go, #17974)
 		out := map[string]db.NodeSession{}
@@ -1239,6 +1261,9 @@ func (m *Machine) onRequest(ctx context.Context, method string, params json.RawM
 		sctx, cancel := m.storeCtx()
 		defer cancel()
 		return m.d.putUsageBackfill(sctx, m.cfg.ID, params, time.Now())
+	}
+	if strings.HasPrefix(method, "net.") {
+		return nil, &rpc.Error{Code: string(nodeproto.NetCodeBadRequest), Message: fmt.Sprintf("unknown net method %q", method)}
 	}
 	if method == "notify" {
 		if id := spoolID(params); id != "" { // replayed by a resident node (spooldedupe.go)

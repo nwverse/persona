@@ -2004,7 +2004,7 @@ The iOS in-place selection view (`LiftSelection.swift`) draws the quote card und
 
 ### 3.12 Chat edges under floating chrome
 
-Where a conversation scrolls under the chrome that floats over it, the content fades out under a fog; no line ever cuts a message, and the chrome's controls float over the fog (#2909, #3696). iPhone and iPad; the frozen Mac keeps its edges.
+Where a conversation scrolls under the chrome that floats over it, the content fades out under a fog; no line ever cuts a message, and the chrome's controls float over the fog (#2909, #3696). iPhone and iPad; the frozen Mac keeps its edges. The Sidebar layout's column keeps its list's edges the same way (#18438).
 
 | Edge | Fog | Rules | Source |
 | --- | --- | --- | --- |
@@ -2012,6 +2012,7 @@ Where a conversation scrolls under the chrome that floats over it, the content f
 | Page footer actions (a page that isn't a chat) | material washed halfway back to the page's color (`Theme.groupedPage` behind a grouped list), whole from the bar's lower part through the bottom safe area, out along `EasedFade` to nothing a little above the bar's top | the page runs on behind the bar in a `safeAreaInset` and its last row clears it; the bar has no fill of its own, its pills (3.7) float over the blur. The material alone lit a black page's foot gray in dark. Not `safeAreaBar`: beside the iPad's floating sidebar it took 12 pt off a list's leading margin (its cards 8 pt from the sidebar, 20 from the other side), and on the to-do page its automatic edge was the hard one, a lighter band with a line along its top | `floatingFooter` (`apple/Persona/DesignSystem/FloatingPill.swift`) |
 | The open Duo's tab bar along the foot (upright, Separate layout, #4231) | none of its own: the bar floats over the page's foot as the system's tab bar | each tab's controller keeps the bar's room at its foot (`additionalSafeAreaInsets.bottom`, as the system's tab bar), so the page runs on behind the bar, its last row and its composer clear it; none while the keyboard is up, when the bar is away | `TabSwitchLayout.bottomRoom` (`apple/Persona/DesignSystem/TabSwitchDock.swift`) |
 | Footer (capsules, cards, composer) | page color only, clear `ChatView.newestGap` above the footer's top, solid from the capsules' bottom (`ChatView.underDockSolid`) to the list's bottom edge | in Persona's chats the list runs on behind the capsule row (`ChatView.underDock`) with the same extra room at its newest end, so messages rest where they would and the chat dims behind the capsules, gone by the composer; where the composer is the footer's top (Agents chats) it is gone by the composer's edge. The jump-to-latest arrow, the edge navigator and the footer are drawn over it | `FooterFog` (`apple/Persona/DesignSystem/FooterFog.swift`), `ChatView.underFooter` |
+| The Sidebar layout's column (its list, under the main conversation held at its top with a line under it, and down to its foot) | the column's own color (`UnifiedSidebar.columnColor`), solid at the list's edge and out along `EasedFade` over `ListEdgeFog.height` (`Theme.Space.l`) | a row scrolled up under the main conversation fades out above its line instead of being cut by it, and the list fades into the foot (the Needs You jump, the usage, New Chat), so the jump reads as the band of its own that it is (#18438). At rest at the top the fog lies over the Pages heading's own room above its name, so nothing there changes; at the foot it is under the Agents list's floating notice, and the list keeps the fog's height of room at its end, so its last row scrolls clear of it. The top wherever the column holds the main conversation (Merged, the Separate Persona tab's part), the foot in every part of the one column, the Separate Agents tab's too | `ListEdgeFog` (`apple/Persona/DesignSystem/FooterFog.swift`), `UnifiedSidebarColumn` (`apple/Persona/Views/Shell/UnifiedSidebar.swift`) |
 
 - Both fogs follow one eased curve (`EasedFade`: smoothstep in eight stops), so neither the start nor the end of a fade reads as an edge.
 - At rest the newest message is clear of the footer's fog: the fog above the footer is exactly the room the list keeps at its newest end.
@@ -5044,6 +5045,27 @@ VoiceOver drop hint on Apple).
   actor so GIF, APNG and animated WebP keep all their frames). Dropping on a picker card only opens the upload or edit
   dialog with the file ready to crop; nothing is saved until Upload / Save, and **Keep current** / **Keep Current
   Picture** / Cancel reverts it (principle 3).
+
+## Settings › Models as pages (web, #18378)
+
+Someone who only wants to say what their assistant runs on, and someone who connects gateways for several
+computers, no longer read the same long page. The tab is one page per layer of execution: **Pools** (what runs by
+default), **Connections** (where models come from), **Computers** (what each one can run) and **By use** (one use's
+own model). The everyday answer is the first page; each later page is one step more specialist (principle 2).
+
+- **One control, existing component**: the `Segmented` control Integrations uses for its view switch, under the tab's
+  title, with one line under it saying what the page is for. Segments never clip or wrap their text; at the narrowest
+  phone width the row itself may take a second line.
+- **Defaults first**: the tab opens on the first page the hub has. A hub that has not announced pools opens on
+  Connections with the provider list first, exactly as before the pages, and shows no Pools page.
+- **Nothing moves out of reach**: no setting was removed or changed meaning, and every address from before the pages
+  opens the page that holds what it names (`docs/web/web.md`, "Settings › Models is four pages").
+- **Looking at another page loses nothing**: a page that was opened stays as it was left (a draft, an open editor)
+  while the tab is open. Pages that replace one long page must keep this, since on the long page nothing was lost by
+  scrolling away.
+- **When a Settings tab becomes pages**: when it holds several ideas a person must tell apart to change one thing,
+  and the in-page outline only helps them jump between those ideas. A tab that is long but about one idea keeps the
+  outline (`SettingsChapter`).
 
 ## Integrations & Extensions in web Settings
 

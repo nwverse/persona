@@ -192,8 +192,24 @@ missing a scope marks only that binding, and the others and the chat bot carry o
 ### The daily run
 
 Each enabled binding runs once a day, at `schedule_hour` local time (default 3) plus a minute of its own, or at once with
-**Sync now** (`POST /api/v1/bots/feishu/sync/bindings/{key}/run`). The first run reads the last 30 days; later runs read what
-changed since the cursors, with a few minutes of overlap. A run has a 20-minute budget; what is left is read next time.
+**Sync now** (`POST /api/v1/bots/feishu/sync/bindings/{key}/run`). The first run reads the last 30 days of chats; later runs read what
+changed since the cursors, with a few minutes of overlap. Drive and every wiki space are read in full, however old: until
+a walk with no time floor has completed once (`drive:full`, `wiki:<space_id>:full` in `lark_sync_cursors`), each run
+walks the whole tree, and only a complete walk moves the cursor and sets the mark, so a binding whose first run read only
+30 days (hubs before #18432) catches up on its next runs. Documents the dedup index already holds at their revision cost
+only the index's answer, and the per-walk cap (2000) counts documents read, not documents listed.
+
+Drive lists only the owner's own space, so **document search** (`POST /open-apis/search/v2/doc_wiki/search`, an empty
+query with filters, `search:docs:read`) finds everything the owner can read, documents shared with them included:
+the first pass searches each kind on its own (docx, doc, sheet, base, mind note, slides, file, folder, wiki) through to
+the end across runs (its progress is the `docs_search` cursor), and later passes read the newest edits until they reach
+what the last pass saw. Wiki hits resolve to their `obj_token`; folder hits are walked. Each hit records `doc_search` in
+`sources[]`, and one already in the knowledge base (through a message link, Drive or the wiki) at the same revision only
+gains that source. **Minutes** are listed too (`POST /open-apis/minutes/v1/minutes/search`,
+`minutes:minutes.search:read`): the ones the owner owns and the ones they took part in, all of them on the first pass,
+then those made since the last pass began less a day (`minutes_search` cursor, source `minute_search`). A minute that
+cannot be read (no permission on it, a transcript that cannot be exported) is kept as its link or title and the reason
+in `Note` at revision 0, tried again when it is seen next, and named in the hub's log; it is never skipped silently. A run has a 20-minute budget; what is left is read next time.
 For bindings that include chat history (`full_with_im`), a lightweight incremental chat sync also runs every 15 minutes
 (5-minute budget) after the first full run: it reads only new messages since each chat's cursor, discovers newly started
 single chats (`chat_type: "p2p_chat"`), and follows any newly linked cloud documents and meeting minutes without walking
@@ -237,6 +253,8 @@ export restrictions and the tenant's contact visibility still apply after scopes
 | [Wiki link resolution](https://open.feishu.cn/document/server-docs/docs/wiki-v2/space-node/get_node) | `wiki:wiki:readonly` | Both |
 | [Minutes metadata](https://open.feishu.cn/document/server-docs/minutes-v1/minute/get) | `minutes:minutes:readonly` | Both |
 | [Minutes transcript](https://open.feishu.cn/document/minutes-v1/minute-transcript/get) | `minutes:minutes.transcript:export` | Both |
+| [Document search (shared documents)](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/search-v2/doc_wiki/search) | `search:docs:read` | Both |
+| [Minutes search](https://open.feishu.cn/document/minutes-v1/minute/search) | `minutes:minutes.search:read` | Both |
 | [Message search and p2p discovery](https://open.feishu.cn/document/server-docs/search-v2/suite-search/create) | `search:message` | Full |
 | [Chat listing](https://open.feishu.cn/document/server-docs/group/chat/list) | `im:chat:read` or `im:chat:readonly` | Full |
 | [Chat name fallback](https://open.feishu.cn/document/server-docs/group/chat/get) | `im:chat:readonly` | Full |
@@ -306,8 +324,11 @@ Requests are rate-limited per binding and per API family, and a 429, `99991400`,
 asks before trying again. **A read that fails leaves its cursor where it was**: the cursors, the dedup index and what the
 knowledge base will collect are committed together after a run, so nothing is skipped and nothing half-read is kept. A failed
 run tries again 15 minutes later; from the third failure in a row it backs off 1, 6 and then 24 hours. A run that ran out of
-budget or into the rate limit goes on an hour later. An authorization lasts at most 365 days; 14, 7 and 1 day before the end
-the owner gets a reminder to authorize again, and the page shows it.
+budget or into the rate limit goes on an hour later. An authorization lasts at most 365 days from when the owner gave it;
+14, 7 and 1 day before that end the owner gets a reminder to authorize again, and the page shows it. The refresh token's
+own expiry (`refresh_expires_at`, about a week) rolls forward at every refresh, so it is not counted as the end: it only
+bounds how long the hub can stay down before the authorization is lost. Reminders are counted against the end they were
+sent for (`reminded_for`), so a new end starts them over.
 
 ### One copy of everything
 

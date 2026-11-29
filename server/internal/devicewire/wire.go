@@ -586,6 +586,8 @@ var TransferRoutes = []string{
 	"DELETE /api/v1/files/transfer/{id}",
 	// The audit of the Agents' file_transfer calls (internal/devices agent_transfer.go), full devices only.
 	"GET /api/v1/files/transfer-audit",
+	// The audit of tunnels between computers (#18406, internal/devices net_audit.go), full devices only.
+	"GET /api/v1/net/audit",
 }
 
 // MetricsRoutes are the machines' monitoring's routes (internal/devices metrics.go), relayed the same way: every

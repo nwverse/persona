@@ -763,6 +763,24 @@ page and the newest message stays over the composer. A fade drawn by the footer 
 - **Whatever is drawn after the fade covers what is drawn before it.** The footer's gradient also dimmed Jump to Latest, which is
   an overlay of the list. The fog is now the list's first overlay; the navigator and the arrow come after it.
 
+## One piece too wide widens the whole stack (2026-11-29, #18438)
+
+- **A stack lays every flexible child out at its widest child's width.** `VStack` sizes itself to its widest child, then places
+  each child with that width, so the children that fill what they are offered take it too (the trick behind equal-width
+  buttons). The chat's pane is the transcript over the footer in one `VStack` (`ChatView.chatPane`): one footer piece wider than
+  the page made the transcript, the composer and, over the page, the top bar all that wide, and the page centred it.
+- **Where the page sits beside a column it then runs under the column.** On the open iPhone Duo on its side the In Progress
+  tray's waiting row, its whole wait line in its fixed-size status words, laid the conversation out about 700 pt wide in the
+  about 546 pt between the 320 pt sidebar column and the side bars: about 77 pt of it lay under the opaque column and as much
+  under the side bars, and nothing was dimmed, so it read as the column covering the page. On an iPhone the same fault ran the
+  page off both edges (#5702, the action bar's chips at the accessibility sizes; #13656, that status line).
+- **Fix the piece, then bound the container.** Shorten or truncate the piece (#13680 caps the status words). A container whose
+  width must never follow its content takes both bounds, `frame(minWidth: .zero, maxWidth: .infinity)`: it is then exactly as
+  wide as it is offered, and a piece too wide overflows only itself. `frame(maxWidth: .infinity)` alone still grows with a
+  wider child.
+- **Read the geometry off the screenshot.** An over-wide page is centred on its room: both edges overflow by the same amount and
+  the page is not dimmed. A column laid over the page instead leaves the page in place and dims it (`Theme.Split.overDim`).
+
 ## A blurred footer over a list beside the iPad's sidebar (2026-11-16, #9008)
 
 - `safeAreaBar(edge: .bottom)` gives a bar the system's scroll-edge blur, but beside the iPad's floating sidebar it took
