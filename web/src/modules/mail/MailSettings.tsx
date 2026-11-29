@@ -1,4 +1,5 @@
-import type { ModuleMailboxInboxSwitchProps, ModuleMailboxSettingsProps } from "../../core/module-host";
+import type { ModuleMailboxInboxSwitchProps } from "../../core/module-host";
+import type { MailSettingsProps } from "../../lib/mail";
 import { useEffect, useId, useRef, useState } from "react";
 import { currentAssistant, ownedAssistant, type ScopedAssistantClient } from "../../lib/scoped-assistant-api";
 import { useScopedAssistant } from "../../views/settings/integrations/useScopedAssistant";
@@ -12,18 +13,36 @@ import { Button, copyText, cx, Dialog, IconButton, Loading, Spinner, toast } fro
 import { Icon } from "../../ui/icons";
 import { Group, Pill, RowConfirm, Switch } from "../../views/settings/SettingsParts";
 
-export function Mail(props: ModuleMailboxSettingsProps = {}) {
+export function Mail(props: MailSettingsProps = {}) {
   const { manager } = props;
   const { client } = useScopedAssistant(manager ? ownedAssistant(manager) : currentAssistant, "service", "mail");
   return <MailAccounts key={client.key} {...props} client={client} />;
 }
 
-function MailAccounts({ hideInboxSwitch = false, manager, reloadKey, onHasAccounts, client }: ModuleMailboxSettingsProps & { client: ScopedAssistantClient }) {
+function MailAccounts({
+  hideInboxSwitch = false,
+  hideExternalSources = false,
+  hideAddInHeader = false,
+  groupTitle,
+  addOpen,
+  onAddOpenChange,
+  onAccountsChange,
+  manager,
+  reloadKey,
+  onHasAccounts,
+  client,
+}: MailSettingsProps & { client: ScopedAssistantClient }) {
   const [accounts, setAccounts] = useState<MailAccount[] | null>(null);
   const [error, setError] = useState("");
-  const [adding, setAdding] = useState(false);
+  const [uncontrolledAdding, setUncontrolledAdding] = useState(false);
   const [confirm, setConfirm] = useState<string | null>(null);
   const [deleting, setDeleting] = useState<string | null>(null);
+
+  const adding = addOpen !== undefined ? addOpen : uncontrolledAdding;
+  const setAdding = (next: boolean) => {
+    if (addOpen === undefined) setUncontrolledAdding(next);
+    onAddOpenChange?.(next);
+  };
 
   const read = useRef(0);
   const load = async () => {
@@ -43,6 +62,7 @@ function MailAccounts({ hideInboxSwitch = false, manager, reloadKey, onHasAccoun
     return () => { read.current++; };
   }, [client, reloadKey]);
   useEffect(() => onHasAccounts?.(!!accounts?.length), [accounts, onHasAccounts]);
+  useEffect(() => onAccountsChange?.({ accounts, error }), [accounts, error, onAccountsChange]);
 
   const remove = async (a: MailAccount) => {
     setDeleting(a.id);
@@ -58,21 +78,25 @@ function MailAccounts({ hideInboxSwitch = false, manager, reloadKey, onHasAccoun
     }
   };
 
+  const resolvedTitle = groupTitle !== undefined
+    ? (groupTitle || undefined)
+    : (
+      <span className="flex items-center gap-2">
+        {t("settings-connectors.mail")}
+        {accounts && <span className="font-normal">{mailSummary(accounts)}</span>}
+      </span>
+    );
+
   return (
     <>
       <Group
         anchor="mail"
-        title={
-          <span className="flex items-center gap-2">
-            {t("settings-connectors.mail")}
-            {accounts && <span className="font-normal">{mailSummary(accounts)}</span>}
-          </span>
-        }
-        right={
+        title={resolvedTitle}
+        right={hideAddInHeader ? undefined : (
           <Button tone="quiet" icon="plus" onClick={() => setAdding(true)} className="-mb-1 h-7">
             {t("settings-connectors.add_mail")}
           </Button>
-        }
+        )}
         footer={t("settings-connectors.mail_footer")}
       >
         {!accounts && !error && (
@@ -109,7 +133,7 @@ function MailAccounts({ hideInboxSwitch = false, manager, reloadKey, onHasAccoun
         ))}
         {!hideInboxSwitch && accounts && accounts.length > 0 && <MailInboxSwitch manager={manager} />}
       </Group>
-      {!!accounts?.length && <ExternalSourceSettingsEntry provider="mail" manager={manager}
+      {!hideExternalSources && !!accounts?.length && <ExternalSourceSettingsEntry provider="mail" manager={manager}
         accounts={accounts.map((account) => ({ channel: account.id, name: account.email }))} />}
       <AddMail
         client={client}

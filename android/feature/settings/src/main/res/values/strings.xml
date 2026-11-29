@@ -11,4 +11,6 @@
     <string name="settings_sidebar">Sidebar</string>
     <string name="settings_sidebar_separate">Separate</string>
     <string name="settings_sidebar_merged">Merged</string>
+    <string name="settings_needs_you_auto_open">Auto-open \"Needs you\" on entering main chat</string>
+    <string name="settings_needs_you_auto_open_hint">Open the tray when entering Main chat with waiting items. The count capsule always stays available for manual opening.</string>
 </resources>

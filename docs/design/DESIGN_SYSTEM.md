@@ -1642,7 +1642,10 @@ Where a message goes in Persona's conversations (iOS `RouteChip` and `TaskMentio
 `TaskRouteChip`; #4339 C15): while the next message goes straight to a task, one accent-tinted chip sits right above the
 composer, under the action or tray bar: the send mark, "Message “task”", and a × of its own read "Hand to Persona" that
 gives the message back to Persona. The route never shows only inside a tray. It is behaviour, so every style shows it,
-each with its own chip (Android `JChip(accent, onRemove)`). @ lists the conversation's open tasks (not done or failed,
+each with its own chip (Android `JChip(accent, onRemove)`). The × keeps a finger-sized target: 44 pt or more on iOS and
+48 dp on Android. An attachment while the chip is active never falls through to Persona (#18013): the route endpoint is
+text-only, so an in-app dialog offers **Send to Persona** or **Open task chat** and sends nothing until one is picked.
+@ lists the conversation's open tasks (not done or failed,
 newest first) with their state's dot and where they run, and a pick takes the @word out and sets the same route a task's
 Message sets. iOS draws them as a panel of their own above the action bar ("Message a Task", or "No tasks in this chat
 yet"); Android puts them first in the composer's one @ list under "Message a task", the files and sessions after them
@@ -2268,6 +2271,11 @@ the turn works shows its state and local photo previews in its queue row as soon
 update confirms that row in place. The full wire and reconnect rules
 are in `docs/protocol/protocol.md` ("Message feedback (#5258)"). Apply the same definition in Assistant and Agent chats.
 
+Web quietly checks uncertain sends after the connection recovers or the tab comes back into view (#18011).
+The existing message status stays visible while the browser reads the original receipt and refreshes the open
+transcript. A definite refusal restores Retry. An inconclusive read makes Check available for another lookup.
+Automatic reconciliation reads status only and never resends a message.
+
 | Message state | en | zh-Hans | ja |
 | --- | --- | --- | --- |
 | Local input pending | Sending | 发送中 | 送信中 |
@@ -2336,7 +2344,7 @@ The web Agent close action uses `capabilities.close`, with terminal-only closing
 
 An Agent has one close action in the web's menus, **Close…** (#7125), where **Close agent…** and **Archive and close…** used to sit side by side. It is rung 2: not busy, it archives and closes, the button says **Archive and close**, and the toast offers Undo. A busy Agent's Close… is not greyed out: the confirmation starts with one line in `--red` naming what closing interrupts (an answer it waits for, its work, a loop, a server), and the destructive button reads **Close anyway**. **Archive** stays separate and waits while the Agent is busy, saying why, because it only hides the Agent. A pane with an Agent closes through the same confirmation, so no second path closes a working Agent without the warning; Close pane sits with the pane's own actions (New pane, Git), not in a danger group of its own.
 
-Clearing the main chat's context (**Clear context** in its ⋯ menu and `/clear`, #5095; the web, Android, and iOS — on iOS the avatar menu, the sidebar main-chat long press, and `/clear`, #5100) is on the reversible rung without an Undo toast, a user-requested alignment with Cindy's `/clear`: it runs at once from the menu or the command, and its only feedback is the chat emptying in place (the same top bar, an empty middle, the composer still at the bottom; no jump to the centered new-chat page). Nothing is deleted: the old chat is archived as "Old main chat · until <date>" and comes back when it is sent to. Failure is a toast with the reason, and the `/clear` goes back into the box. **New main chat…** keeps its sheet, since it has a choice to make (carry a summary).
+Clearing the main chat's context (**Clear context** in its ⋯ menu and `/clear`, #5095; the web, Android, and iOS — on iOS the avatar menu, the sidebar main-chat long press, and `/clear`, #5100) keeps the archive-and-new behavior: the same top bar, an empty middle, and the composer at the bottom; nothing is deleted, and the old chat is archived as "Old main chat · until <date>". When a reply is running, cards are waiting, or attachments are staged, it first asks in the app's own dialog (#18013). The `+` menus do not offer it; the `/` list and top-bar menu do. Success shows an eight-second toast whose action opens the just-archived conversation. Failure is a toast with the reason, and the `/clear` goes back into the box. **New main chat…** keeps its sheet, since it has a choice to make (carry a summary).
 
 Deleting a Persona chat (#6172, web first) serves everyday people and reuses Menu, Dialog and Button without new tokens. **Delete…** appears in sidebar and History menus. The destructive one-object dialog has **Delete chat** and Cancel, with copy stating that Persona history is removed, task and Agent references and previously saved knowledge remain, and the computer transcript is retained. No physical-file checkbox is offered. It appears for ordinary and archived former main chats when the hub supports it. The main chat uses the existing Clear context action before its archived predecessor can be deleted. Cancel and repeat submission are disabled while the request is pending. Busy or waiting work is refused inline without removing the row; success removes it, while an already open reference shows **Conversation deleted** without a composer.
 
@@ -2576,10 +2584,16 @@ implementation and checks are in [User-input rail](../web/web.md#user-input-rail
 
 ### 4.8 Pending requests
 
-Task decisions on the web reuse the task-routing chip for **Answer in chat** (#5929). It identifies the task and
-states visibly that the next message is saved as the answer; its existing cancel action switches back to ordinary
-discussion. The original decision round travels with the answer. Only a delivered and recorded answer removes the
-pending card; neither navigation, an unrelated chat message, nor an answer to a different Agent question does.
+Manager-created Agent question cards keep their identity and the current form when answer delivery fails. A
+selected or typed answer is resolved only after delivery and its outcome are confirmed; a held or uncertain send
+returns the existing delivery error and informs the supervising conversation. It must not silently replace the card
+or automatically resend an uncertain answer. This reuses the pending-card and send-error patterns (#18151).
+
+Web task decisions open **Other…** inside the card on To-dos and Needs you (#18012). The field gets focus and the card
+keeps the question visible. **Cancel** returns focus to **Other…**, and **Send answer** shows **Sending answer…** before
+the hub replies. A refusal leaves the draft in place. The decision's round travels with the answer, and the hub's
+receipt distinguishes an answer it recorded from one it could not deliver. **Ask in main chat** is still available
+for discussing the question.
 
 Expired assistant questions (#9731) keep one home on their question to-do. The shared `ask` payload puts them in **Needs you**, not **In progress**, without inventing an Agent or supervisor. On the web, the existing question card displays the original choices and descriptions inside that row: a single choice sends on one tap, while several questions or multiple selections keep the existing complete-form submission. Its answer goes through the to-do's late-answer route, not the expired interaction. **Later** defers only this browser's current question round; opening the to-do preserves its existing explicit close/drop controls. A failed answer keeps the original form usable. This adds no style, typography token or pending-request list.
 
@@ -3369,7 +3383,7 @@ done, not applicable, or deviated (with the reason). It is short on purpose. The
 
 **Rules**
 
-- [ ] Web sidebar page arrangement: Settings remains the fixed recovery entry; when More is explicitly hidden, its pages keep their arrangement and stay in quick search, but their badges are not promoted into the shell (principles 2, 3 and 7; `docs/web/web.md` "The sidebar's pages", #13798).
+- [ ] Web sidebar page arrangement: Settings remains the fixed recovery entry. More appears only while it has pages and hides automatically when empty. A legacy `more:false` record is ignored, so its pages keep their placement, quick-search presence and badges; there is no hidden-More state (principles 2, 3 and 7; `docs/web/web.md` "The sidebar's pages", #18009).
 - [ ] Only tokens and design-system components: no literal sizes, colors, fonts, SF Symbol names, `glassEffect` or lookalike components. The token ratchets did not go up (sections 1.2, 1.3).
 - [ ] Existing styles and theme colors look pixel-identical, except for a change that brings a screen in line with this document (section 1.2).
 - [ ] Hit areas at least 44 x 44 pt (Android 48 dp); every control has a spoken label; gesture-only actions also have a visible control or an accessibility action (section 6.3).
@@ -3432,10 +3446,10 @@ It follows Settings when pages are reordered and folds away with Pages. In the p
 below the row of icons containing Settings. Status text wraps and inline actions keep their single-line labels.
 Opening the status takes the user to Settings › Hub.
 
-The Labs reminder (#15802) helps people who want to try a feature find it in Settings. The main sidebar's Settings
-entry and the Settings category list put a still accent dot beside their existing labels when an experiment is available,
-off and unseen. The labels include the reminder for screen readers. The dots clear on opening the Labs category. Each new
-card keeps a small `Pill` beside the experiment's title for that visit, using the existing description.
+The Labs reminder (#15802) helps people who want to try a feature find it in Settings. The Settings category list puts
+a still accent dot beside Labs when an experiment is available, off and unseen. The label includes the reminder for
+screen readers. The dot clears on opening the Labs category. Each new card keeps a small `Pill` beside the experiment's
+title for that visit, using the existing description.
 
 Admit a temporary trial of a real feature or a choice between the stable and new implementations of one capability.
 Keep the stable default and a lossless rollback, with a linked tracking issue for graduation or removal. Put shipped
@@ -3468,6 +3482,11 @@ Work uses settings groups for explicit connections and the existing repository g
 Disconnect asks for confirmation because the association and its overrides are removed together. Settings reuses
 the policy fields at channel scope and lists destinations as links. A rejected save leaves the draft in place.
 See [External sources in the web app](../web/web.md#external-sources-15518).
+
+Web Inbox shows a compact caution row at the top of its list when an active source needs attention (#18011).
+The row uses the caution fill, a status message and the shared Reconnect and close controls. Reconnect opens the
+source's owning settings in one step and lets the person choose the repair. Dismissal lasts for the current visit
+and for the current outages. A recovered source clears its warning, and a later outage can surface again.
 
 ## Extension entry lists
 
@@ -4353,8 +4372,11 @@ the flat Key points / Decisions lists made them read every line (principle 2).
   too, so a screen reader keeps the facts apart), the partial note,
   then **Core conclusions** on `bg-ai-tint` (`rounded-card`, the `light` icon in `--ai`, an h4; these are the AI's own
   words), then the groups. The topic area is that one child, so no divider runs between topic cards. Action items (the
-  page's `ActionItems`, Add to to-dos / Added / Add all unchanged) and Open questions (`PointList`) follow as h4
+  page's `ActionItems`) and Open questions (`PointList`) follow as h4
   sections, then the AI note (`sparkles` in `--ai`, `text-label` `--ink-3`). Key points and Decisions are not shown again.
+- **Action items** use labelled checkboxes and the existing `Button` on both minutes layouts. Before **Add all to
+  to-dos**, uncheck any suggestions to leave out. An action already added shows **Added**. The meeting's hand-off
+  dialog uses `SearchField` above its Agent rows to filter by title, computer or workspace.
 - **Groups.** A titled group is a `section` labelled by its h4 (`text-label` semibold `--ink-2`, a dot in its tint),
   its topics h5. The single untitled group has no heading: a plain grid, each topic an h4. Each topic is an `article`
   labelled by its title.
@@ -4689,8 +4711,8 @@ unchanged. New here, each with why the existing pattern did not fit:
 - **By hierarchy | By tag**: the map header's segmented control (on a phone over the map's corner, where the header has
   no room). By tag draws a project under each of its tags with where it sits in the tree under its name; no drag there.
 - **The panel is the project's home**: where it sits, sub-projects (Move out), milestones (edit in place: title,
-  target date, acceptance), its own yesterday notes (never its parent's), and a **Report** tab that says reports come
-  later. On a phone it rises as a sheet over the map.
+  target date, acceptance), and its own yesterday notes (never its parent's). On a phone it rises as a sheet over the
+  map.
 
 ## Repository link preview
 

@@ -47303,6 +47303,75 @@
       },
       "extractionState": "manual"
     },
+    "Attachments can't be sent straight to a task yet.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Attachments can't be sent straight to a task yet."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "添付ファイルはまだタスクへ直接送れません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂时还不能把附件直接发给任务。"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Send through Persona to forward, or open the task chat and attach them there.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Send through Persona to forward, or open the task chat and attach them there."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona 経由で転送するか、タスクのチャットを開いてそこで添付してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可以发给 Persona 转发，或打开任务对话后在那里添加附件。"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "The current main chat will be archived with any running reply, waiting card, or unsent attachment. You can open it from the next notice.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The current main chat will be archived with any running reply, waiting card, or unsent attachment. You can open it from the next notice."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "現在のメインチャットは、返信中の内容、対応待ちのカード、未送信の添付ファイルとともにアーカイブされます。次の通知から開けます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前主对话会和仍在进行的回复、等待处理的卡片及未发送的附件一起归档。稍后可从提示里打开。"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Clear Context…": {
       "localizations": {
         "en": {

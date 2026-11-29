@@ -65,6 +65,7 @@ import persona.core.contracts.api.ChatRepository
 import persona.core.designsystem.*
 import persona.core.designsystem.WorkStep as TimelineStep
 import persona.core.designsystem.dense
+import persona.core.designsystem.icons.PersonaIcons
 import persona.core.designsystem.icons.PhIcons
 import persona.core.designsystem.row
 import persona.core.domain.lines.*
@@ -549,6 +550,7 @@ internal fun ChatLineContent(
         is ChatLine.End -> TimelineMark(pluralStringResource(R.plurals.chat_content_collapse_steps, line.count, line.count),
             Modifier.heightIn(min = 44.dp.row).clickable(role = Role.Button) { onToggle(line.groupId) })
         is ChatLine.Wakes -> ChatSystemLine(pluralStringResource(R.plurals.chat_content_wakes, line.turn.wakes.size, line.turn.wakes.size))
+        is ChatLine.EmptyResponse -> EmptyResponseRow(line)
     } }
     val blocks = LocalViewBlocks.current
     val views = remember(line, showToolViews) { if (showToolViews) line.toolViews() else emptyList() }
@@ -607,6 +609,19 @@ internal fun AssistantFoldLine(label: String, open: Boolean, modifier: Modifier 
 }
 
 @Composable
+private fun FoldLoadErrorRow(message: String, onRetry: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = Tokens.Space.m, vertical = Tokens.Space.xs),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s),
+    ) {
+        JIcon(PersonaIcons.error, null, size = Tokens.Space.m, tint = PersonaTheme.palette.cautionText, decorative = true)
+        Text(message, style = PersonaTheme.type.caption, color = PersonaTheme.palette.cautionText, modifier = Modifier.weight(1f))
+        JTextButton(stringResource(R.string.chat_failure_retry), onClick = onRetry)
+    }
+}
+
+@Composable
 private fun WorkStep(step: WorkItem, session: SessionKey, loader: ImageLoader, onFold: (Item) -> Unit,
     folding: Set<String>, errors: Map<String, String>, onFullText: (Item) -> Unit,
     style: ChatRenderStyle, textUpdates: Map<String, ChatTextUpdate>, liveText: Map<String, StateFlow<String>>,
@@ -615,13 +630,19 @@ private fun WorkStep(step: WorkItem, session: SessionKey, loader: ImageLoader, o
         is WorkItem.Folded -> {
             val item = step.item.item
             val loading = item.id in folding
-            WorkGroup(
-                summary = if (loading) pluralStringResource(R.plurals.chat_content_loading_steps, step.stepCount(), step.stepCount())
-                    else if (item.id in errors) stringResource(R.string.chat_content_load_failed)
-                    else pluralStringResource(R.plurals.chat_work_done_steps, step.stepCount(), step.stepCount()),
-                expanded = false, onToggle = { if (!loading) onFold(item) }, running = loading,
-            ) {}
-
+            val error = errors[item.id]
+            if (!loading && error != null) {
+                FoldLoadErrorRow(
+                    message = error.ifBlank { stringResource(R.string.chat_content_load_failed) },
+                    onRetry = { onFold(item) },
+                )
+            } else {
+                WorkGroup(
+                    summary = if (loading) pluralStringResource(R.plurals.chat_content_loading_steps, step.stepCount(), step.stepCount())
+                        else pluralStringResource(R.plurals.chat_work_done_steps, step.stepCount(), step.stepCount()),
+                    expanded = false, onToggle = { if (!loading) onFold(item) }, running = loading,
+                ) {}
+            }
         }
         is WorkItem.Tool -> {
             val call = step.call

@@ -3,6 +3,8 @@ package persona.feature.assistant.settings
 import persona.core.contracts.Machine
 import persona.core.contracts.api.AssistantConfig
 import persona.core.contracts.api.AssistantConfigUpdate
+import persona.core.contracts.api.AutoSupervisionMode
+import persona.core.contracts.api.StandingMemoryBytes
 import persona.core.contracts.api.AgentSkill
 import persona.core.contracts.api.AssistantRefused
 import persona.core.contracts.api.AssistantSkills
@@ -73,6 +75,13 @@ class AssistantSettingsStateTest {
                 persistentOwnerActionCards = update.persistentOwnerActionCards ?: config.persistentOwnerActionCards,
                 ownerReplyApprovalPhrases = update.ownerReplyApprovalPhrases ?: config.ownerReplyApprovalPhrases,
                 dashboards = update.dashboards ?: config.dashboards,
+                autoSupervisionMode = update.autoSupervisionMode ?: config.autoSupervisionMode,
+                autoSupervisionMessages = when {
+                    update.autoSupervisionMode != null -> update.autoSupervisionMode != AutoSupervisionMode.Off
+                    update.autoSupervisionMessages != null -> update.autoSupervisionMessages
+                    else -> config.autoSupervisionMessages
+                },
+                memoryExtensionStandingBytes = update.memoryExtensionStandingBytes ?: config.memoryExtensionStandingBytes,
             )
             return updateAnswer?.invoke(update) ?: config
         }
@@ -718,5 +727,104 @@ class AssistantSettingsStateTest {
         api.updateAnswer = null
         state.setOwnerApprovalPhrases(listOf("发", "Agree"))
         assertEquals(listOf("发", "Agree"), state.state.value.config?.ownerReplyApprovalPhrases)
+    }
+
+    @Test fun autoSupervisionModeWritesOnlyModeAndRejectsUnconfirmedEcho() = runTest {
+        val api = FakeApi().apply {
+            config = config.copy(
+                manager = "assistant",
+                autoSupervisionMode = AutoSupervisionMode.All,
+                autoSupervisionMessages = true,
+            )
+        }
+        val state = AssistantSettingsState(api, Zone())
+        state.load()
+        assertEquals(AutoSupervisionMode.All, state.state.value.config?.effectiveSupervisionMode)
+
+        state.setAutoSupervisionMode(AutoSupervisionMode.Outcomes)
+        assertEquals(listOf(AssistantConfigUpdate(autoSupervisionMode = AutoSupervisionMode.Outcomes)), api.updates)
+        assertEquals(AutoSupervisionMode.Outcomes, state.state.value.config?.effectiveSupervisionMode)
+        assertNull(state.state.value.notice)
+
+        // Unconfirmed echo keeps the confirmed value and reports the unconfirmed notice.
+        api.updateAnswer = { api.config.copy(autoSupervisionMode = AutoSupervisionMode.Outcomes) }
+        state.setAutoSupervisionMode(AutoSupervisionMode.Off)
+        assertEquals(AutoSupervisionMode.Outcomes, state.state.value.config?.effectiveSupervisionMode)
+        assertTrue(state.state.value.notice?.error == true)
+        assertEquals(res.getString(persona.feature.assistant.R.string.assistant_settings_auto_supervision_mode_unconfirmed),
+            state.state.value.notice?.shown)
+
+        // Manager mismatch also fails confirmation without mutating the confirmed value.
+        api.updateAnswer = { api.config.copy(manager = "other", autoSupervisionMode = AutoSupervisionMode.Off) }
+        state.setAutoSupervisionMode(AutoSupervisionMode.Off)
+        assertEquals(AutoSupervisionMode.Outcomes, state.state.value.config?.effectiveSupervisionMode)
+        assertTrue(state.state.value.notice?.error == true)
+
+        // Hub refusal keeps the confirmed value and surfaces the error.
+        api.updateAnswer = null
+        api.fail = true
+        state.setAutoSupervisionMode(AutoSupervisionMode.Off)
+        assertEquals(AutoSupervisionMode.Outcomes, state.state.value.config?.effectiveSupervisionMode)
+        assertTrue(state.state.value.notice?.error == true)
+    }
+
+    @Test fun autoSupervisionModeFallsBackToLegacyBooleanOnOlderHubAndIsNoOpWhenAbsent() = runTest {
+        val absentApi = FakeApi()
+        val absentState = AssistantSettingsState(absentApi, Zone())
+        absentState.load()
+        absentState.setAutoSupervisionMode(AutoSupervisionMode.Off)
+        assertTrue(absentApi.updates.isEmpty())
+
+        val legacyApi = FakeApi().apply {
+            config = config.copy(autoSupervisionMessages = true)
+        }
+        val legacyState = AssistantSettingsState(legacyApi, Zone())
+        legacyState.load()
+        // Outcomes is not supported by a legacy boolean-only hub.
+        legacyState.setAutoSupervisionMode(AutoSupervisionMode.Outcomes)
+        assertTrue(legacyApi.updates.isEmpty())
+
+        legacyState.setAutoSupervisionMode(AutoSupervisionMode.Off)
+        assertEquals(listOf(AssistantConfigUpdate(autoSupervisionMessages = false)), legacyApi.updates)
+        assertEquals(AutoSupervisionMode.Off, legacyState.state.value.config?.effectiveSupervisionMode)
+    }
+
+    @Test fun standingMemoryBytesWritesBytesConfirmsEchoAndRejectsUnconfirmedOrAbsent() = runTest {
+        val absentApi = FakeApi()
+        val absentState = AssistantSettingsState(absentApi, Zone())
+        absentState.load()
+        absentState.setStandingMemoryBytes(StandingMemoryBytes.Kb8)
+        assertTrue(absentApi.updates.isEmpty())
+
+        val api = FakeApi().apply {
+            config = config.copy(manager = "assistant", memoryExtensionStandingBytes = StandingMemoryBytes.Kb4)
+        }
+        val state = AssistantSettingsState(api, Zone())
+        state.load()
+        assertEquals(StandingMemoryBytes.Kb4, state.state.value.config?.memoryExtensionStandingBytes)
+
+        // Unknown choice is refused client-side before hitting the hub.
+        state.setStandingMemoryBytes(StandingMemoryBytes.Unknown(32768))
+        assertTrue(api.updates.isEmpty())
+
+        state.setStandingMemoryBytes(StandingMemoryBytes.Kb8)
+        assertEquals(listOf(AssistantConfigUpdate(memoryExtensionStandingBytes = StandingMemoryBytes.Kb8)), api.updates)
+        assertEquals(StandingMemoryBytes.Kb8, state.state.value.config?.memoryExtensionStandingBytes)
+        assertNull(state.state.value.notice)
+
+        // Unconfirmed echo keeps 8 KB and sets error notice.
+        api.updateAnswer = { api.config.copy(memoryExtensionStandingBytes = StandingMemoryBytes.Kb8) }
+        state.setStandingMemoryBytes(StandingMemoryBytes.Kb16)
+        assertEquals(StandingMemoryBytes.Kb8, state.state.value.config?.memoryExtensionStandingBytes)
+        assertTrue(state.state.value.notice?.error == true)
+        assertEquals(res.getString(persona.feature.assistant.R.string.assistant_settings_standing_memory_unconfirmed),
+            state.state.value.notice?.shown)
+
+        // Refusal leaves 8 KB unchanged.
+        api.updateAnswer = null
+        api.fail = true
+        state.setStandingMemoryBytes(StandingMemoryBytes.Kb16)
+        assertEquals(StandingMemoryBytes.Kb8, state.state.value.config?.memoryExtensionStandingBytes)
+        assertTrue(state.state.value.notice?.error == true)
     }
 }

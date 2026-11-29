@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strconv"
 	"testing"
+	"time"
 )
 
 func retainedClaudeDirs(t testing.TB) (*Node, []string) {
@@ -158,5 +159,165 @@ func TestClaudeDiscoveryMissingDefaultWithParent(t *testing.T) {
 	}
 	if got, byPID := liveSessionID(t, n, pid), readClaudeSessionID(n.claudeSessionFile(pid)); got != "" || byPID != "" {
 		t.Fatalf("missing default: live list returned %q and PID lookup returned %q", got, byPID)
+	}
+}
+
+func temporaryClaudeDiscoveryNode(t *testing.T) (*Node, string, string) {
+	t.Helper()
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	home := t.TempDir()
+	tempRoot := filepath.Join(home, "tmp")
+	for _, dir := range []string{tempRoot, filepath.Join(home, ".claude", "projects")} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	usageTempRootsAre(t, tempRoot)
+	n := &Node{home: home, dir: filepath.Join(home, "node"), cdirs: newClaudeDirs(),
+		state: &stateFile{Sessions: map[string]sessionState{}}}
+	return n, home, tempRoot
+}
+
+func claudeRoot(t *testing.T, dir string) string {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(dir, "projects"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func completeEmptyClaudeScan(n *Node) {
+	n.cdirs.scan = func() map[int]procEnv { return nil }
+	n.cdirs.scanChecked = nil
+	n.cdirs.scanned = time.Time{}
+}
+
+func incompleteClaudeScan(n *Node) {
+	n.cdirs.scan = nil
+	n.cdirs.scanChecked = func() (map[int]procEnv, bool) { return nil, false }
+	n.cdirs.scanned = time.Time{}
+}
+
+// A complete scan with no live claude expires automatic and remembered roots under temporary storage. Explicit and
+// non-temporary roots stay, and discovery still resolves real paths only once.
+func TestClaudeDiscoveryOmitsExpiredTemporaryRoots(t *testing.T) {
+	n, home, tempRoot := temporaryClaudeDiscoveryNode(t)
+	auto := claudeRoot(t, filepath.Join(tempRoot, "auto"))
+	historical := claudeRoot(t, filepath.Join(tempRoot, "historical"))
+	explicit := claudeRoot(t, filepath.Join(tempRoot, "explicit"))
+	nonTemporary := claudeRoot(t, filepath.Join(home, "work", "claude"))
+	n.cdirs.mu.Lock()
+	n.cdirs.found = []string{auto}
+	n.cdirs.mu.Unlock()
+	n.setKnownClaudeDirsWithExplicit([]string{historical, explicit, nonTemporary}, &[]string{explicit})
+	completeEmptyClaudeScan(n)
+
+	got := n.discoverClaudeDirs(filepath.EvalSymlinks)
+	for _, gone := range []string{auto, historical} {
+		if slices.Contains(got, gone) {
+			t.Fatalf("expired temporary root %s retained in %v", gone, got)
+		}
+	}
+	for _, kept := range []string{explicit, nonTemporary} {
+		if !slices.Contains(got, kept) {
+			t.Fatalf("root %s omitted from %v", kept, got)
+		}
+	}
+}
+
+// A live claude naming the root through a symlink keeps it, as does an explicit configuration that uses the alias.
+func TestClaudeDiscoveryKeepsLiveAndExplicitTemporaryAliases(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		explicit bool
+	}{
+		{"live", false},
+		{"explicit", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n, _, tempRoot := temporaryClaudeDiscoveryNode(t)
+			root := claudeRoot(t, filepath.Join(tempRoot, "root"))
+			alias := filepath.Join(n.home, "alias")
+			if err := os.Symlink(root, alias); err != nil {
+				t.Skipf("symlinks unavailable: %v", err)
+			}
+			var explicit []string
+			if tc.explicit {
+				explicit = []string{alias}
+				completeEmptyClaudeScan(n)
+			} else {
+				n.cdirs.scan = func() map[int]procEnv {
+					return map[int]procEnv{4242: {ConfigDir: alias}}
+				}
+				n.cdirs.scanChecked = nil
+				n.cdirs.scanned = time.Time{}
+			}
+			n.setKnownClaudeDirsWithExplicit([]string{root}, &explicit)
+			got := n.discoverClaudeDirs(filepath.EvalSymlinks)
+			if !slices.Contains(got, root) && !slices.Contains(got, alias) {
+				t.Fatalf("temporary root through %s omitted: %v", alias, got)
+			}
+		})
+	}
+}
+
+// Another discovery source makes the root ambiguous, and an older hub's mixed list cannot say which roots the user
+// configured: both stay.
+func TestClaudeDiscoveryKeepsAmbiguousTemporaryRoots(t *testing.T) {
+	t.Run("another source", func(t *testing.T) {
+		n, _, tempRoot := temporaryClaudeDiscoveryNode(t)
+		root := claudeRoot(t, filepath.Join(tempRoot, "session"))
+		n.state.Sessions["s"] = sessionState{ConfigDir: root}
+		completeEmptyClaudeScan(n)
+		if got := n.discoverClaudeDirs(filepath.EvalSymlinks); !slices.Contains(got, root) {
+			t.Fatalf("session temporary root omitted: %v", got)
+		}
+	})
+	t.Run("older hub", func(t *testing.T) {
+		n, _, tempRoot := temporaryClaudeDiscoveryNode(t)
+		root := claudeRoot(t, filepath.Join(tempRoot, "remembered"))
+		n.setKnownClaudeDirs([]string{root})
+		completeEmptyClaudeScan(n)
+		if got := n.discoverClaudeDirs(filepath.EvalSymlinks); !slices.Contains(got, root) {
+			t.Fatalf("older hub's temporary root omitted: %v", got)
+		}
+	})
+}
+
+func TestClaudeDiscoveryKeepsTemporaryRootWhenScanIncomplete(t *testing.T) {
+	n, _, tempRoot := temporaryClaudeDiscoveryNode(t)
+	root := claudeRoot(t, filepath.Join(tempRoot, "unknown"))
+	n.setKnownClaudeDirsWithExplicit([]string{root}, &[]string{})
+	incompleteClaudeScan(n)
+	if got := n.discoverClaudeDirs(filepath.EvalSymlinks); !slices.Contains(got, root) {
+		t.Fatalf("root omitted on an incomplete scan: %v", got)
+	}
+}
+
+// node.configure carries the new explicit subset additively: an explicit temporary root stays, while the same mixed
+// list with an empty explicit subset is filtered after a complete scan.
+func TestNodeConfigureCarriesExplicitClaudeDirs(t *testing.T) {
+	n, _, tempRoot := temporaryClaudeDiscoveryNode(t)
+	root := claudeRoot(t, filepath.Join(tempRoot, "configured"))
+	completeEmptyClaudeScan(n)
+	if _, err := request(t, n, "node.configure", map[string]any{
+		"machine_id":         "m1",
+		"claude_dirs":        []string{root},
+		"claude_config_dirs": []string{root},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := n.discoverClaudeDirs(filepath.EvalSymlinks); !slices.Contains(got, root) {
+		t.Fatalf("explicit temporary root omitted: %v", got)
+	}
+	if _, err := request(t, n, "node.configure", map[string]any{
+		"machine_id":         "m1",
+		"claude_dirs":        []string{root},
+		"claude_config_dirs": []string{},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := n.discoverClaudeDirs(filepath.EvalSymlinks); slices.Contains(got, root) {
+		t.Fatalf("automatic temporary root retained: %v", got)
 	}
 }
