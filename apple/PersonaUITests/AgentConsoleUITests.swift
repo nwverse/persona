@@ -59,10 +59,18 @@ import XCTest
         }
     }
 
+    /// The console is turned on as a person does it, by applying a template, which saves the setting. A launch argument
+    /// lives only in that launch's argument domain and saves nothing, so turning it on that way left the relaunch to
+    /// whatever an earlier test had saved (#18259).
     func testAppliedConsoleSurvivesTerminationAndRelaunch() {
         let app = XCUIApplication()
-        app.launchArguments = ["-demo.on", "YES", "-persona.ios.console.enabled", "YES", "-tab", "assistant"]
+        app.launchArguments = ["-demo.on", "YES", "-persona.ios.console.enabled", "NO", "-tab", "assistant"]
         app.launchPinned()
+        let json = #"{"persona_template":1,"id":"example-console","name":"Agent console","browser":{"main_chat":"plain","agents_view":"active","settings_view":"short"}}"#
+        app.open(URL(string: "persona://template?template=" + json.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed)!)!)
+        let apply = app.buttons["template-apply"].firstMatch
+        XCTAssertTrue(apply.waitForExistence(timeout: 15), app.debugDescription)
+        apply.tap()
         XCTAssertTrue(app.tabBars.buttons.element(boundBy: 0).waitForExistence(timeout: 15), app.debugDescription)
         app.tabBars.buttons.element(boundBy: 1).tap()
         XCTAssertTrue(app.segmentedControls.firstMatch.waitForExistence(timeout: 15), app.debugDescription)

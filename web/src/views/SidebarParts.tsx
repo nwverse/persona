@@ -92,8 +92,8 @@ export function useGo(onNavigate?: () => void): GoFn {
 /** One entry of the pages under Persona ("Overview", "Inbox" … "Settings", and the extensions' pages). `badgeLabel`:
  *  what a screen reader hears for the badge in place of its digits, when the number alone does not say what it counts.
  *  `color`: its icon's, only with Settings › Appearance › Sidebar icons on Colored (#10822, lib/sidebar-icons.ts).
- *  `iconUrl`: optional versioned brand icon URL for an extension nav_page (#17983). */
-export type NavPage = { k: string; to: Route; icon: IconName; iconUrl?: string; label: string; short?: string; badge?: number | string; badgeTone?: keyof typeof BADGE_CLASS; badgeLabel?: string; hint?: string; title?: string; group?: { id: string; title: string }; color?: UIColor };
+ *  `navIconUrl`: optional versioned monochrome template icon URL for an extension nav_page (#18267). */
+export type NavPage = { k: string; to: Route; icon: IconName; navIconUrl?: string; label: string; short?: string; badge?: number | string; badgeTone?: keyof typeof BADGE_CLASS; badgeLabel?: string; hint?: string; title?: string; group?: { id: string; title: string }; color?: UIColor };
 
 /** A page's icon in its color (#10822), unless it is the open page, whose icon keeps the open row's ink; none without a
  *  color, so Monochrome draws what it always drew. */
@@ -163,7 +163,7 @@ export function useNavPages() {
     ...(k === "settings"
       ? extensionPages.map((u) => {
           const key = extensionNavKey(u.extension, u.id);
-          return tint({ k: key, to: pageRoute(u.extension, u.id), icon: navIcon(u.icon), ...(u.icon_url ? { iconUrl: u.icon_url } : {}), label: u.title, badge: u.badge?.text || undefined, badgeTone: BADGE_TONE[toneOf(u.badge?.tone)], title: u.extension_name ? `${u.title} · ${u.extension_name}` : u.title, group: u.group }, colorOf(u.icon_color));
+          return tint({ k: key, to: pageRoute(u.extension, u.id), icon: navIcon(u.icon), ...(u.nav_icon_url ? { navIconUrl: u.nav_icon_url } : {}), label: u.title, badge: u.badge?.text || undefined, badgeTone: BADGE_TONE[toneOf(u.badge?.tone)], title: u.extension_name ? `${u.title} · ${u.extension_name}` : u.title, group: u.group }, colorOf(u.icon_color));
         })
       : []),
     ...(page[k] ? [tint(page[k], k === "terminal" || k === "starred" ? undefined : BUILTIN_PAGE_COLORS[k])] : []),
@@ -192,17 +192,12 @@ export function morePagesMenu(more: NavPage[], activeKey: string, onNavigate?: (
     ...more.map((p): MenuItem => ({
       key: p.k,
       label: p.label,
-      ...(p.iconUrl
+      ...(p.navIconUrl
         ? {
             lead: (
-              <NavPageIcon
-                icon={p.icon}
-                iconUrl={p.iconUrl}
-                size={14}
-                logoClassName="size-4 rounded-[4px]"
-                fallbackClassName="text-ink-3"
-                fallbackStyle={pageIconStyle(p.color, p.k === activeKey)}
-              />
+              <span className={p.k === activeKey ? "text-ink" : "text-ink-3"} style={pageIconStyle(p.color, p.k === activeKey)}>
+                <NavPageIcon icon={p.icon} navIconUrl={p.navIconUrl} size={14} templateSize={15} />
+              </span>
             ),
           }
         : { icon: p.icon }),
