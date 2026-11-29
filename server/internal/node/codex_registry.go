@@ -1071,6 +1071,25 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *codexListPass) []prot
 			n.codexRewindRow(id, &s)
 		} else if err != errCodexNoOwner {
 			ownerAmbiguous = true
+			if err == errCodexMultipleOwners {
+				if summary, ok := n.codexLoadedSummary(id); ok {
+					if summary.status != "" && summary.status != proto.StatusOffline {
+						s.Status = summary.status
+					}
+					if summary.title != "" {
+						s.Title = summary.title
+					}
+					if summary.cwd != "" {
+						s.Cwd = summary.cwd
+					}
+					if summary.model != "" {
+						s.Model = summary.model
+					}
+					if summary.parent != "" && s.ParentThreadID == "" {
+						s.ParentThreadID = summary.parent
+					}
+				}
+			}
 			s.ReadOnlyReason = err.Error()
 		} else if codexDesktopChatIn(src, pass) {
 			// Retain App identity and grouping when an update removes its bus, including database-only chats.

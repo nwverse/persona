@@ -27,6 +27,7 @@ func (m *Machine) setInitialSessions(peer *rpc.Peer, revision uint64, list []pro
 		return false
 	}
 	m.takeRows(list)
+	m.reconcileRouteLeasesLocked(list)
 	m.sessions = list
 	m.sessionsListed = true
 	m.lastSeen = time.Now().UTC()
