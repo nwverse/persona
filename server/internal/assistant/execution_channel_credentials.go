@@ -5,6 +5,8 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
+	"slices"
 	"strings"
 	"time"
 
@@ -170,4 +172,117 @@ func (s *Service) channelConfigView(c storedChannel) proto.ChannelConfig {
 		v.KeySource, v.KeyProvider, v.KeyFingerprintShort, v.KeyRotatedAt = cred.Source, cred.Provider, cred.Fingerprint, cred.RotatedAt
 	}
 	return v
+}
+
+// ---- folding a launcher whose key is a reference ----
+
+// foldedKey is the value of a launcher's key that is a reference, read for a fold: was is the launcher's sealed key it
+// was read for (the fold takes it only while the launcher still has that key).
+type foldedKey struct {
+	was, value, provider string
+}
+
+// readFoldedKeys reads, before models.mu is taken, the values of the references the launchers in.ReplaceLaunchers
+// hold as their keys: what is kept of each for that launcher on the manager, else its provider now (the owner is
+// saving). The channel then keeps the value, so its computers never ask the provider. One that cannot be read now is
+// left out: the channel keeps the reference, as a channel folded in before did, until rotate-key reads it.
+func (s *Service) readFoldedKeys(ctx context.Context, in proto.ChannelConfig) map[string]foldedKey {
+	if len(in.ReplaceLaunchers) == 0 || s.refs == nil {
+		return nil
+	}
+	list, err := s.readStoredLaunchers(ctx)
+	if err != nil {
+		return nil
+	}
+	out := map[string]foldedKey{}
+	for _, name := range in.ReplaceLaunchers {
+		i := slices.IndexFunc(list, func(l storedLauncher) bool { return l.Name == name && l.channelAlias == "" })
+		if i < 0 {
+			continue
+		}
+		ref, ok := s.keyReference(list[i].KeySealed)
+		if !ok {
+			continue
+		}
+		v, err := s.refs.LauncherSecret(ctx, ref, name, "")
+		if v = strings.TrimSpace(v); err != nil || v == "" || looksLikeReference(v) {
+			s.logf("execution: fold %s into %s: its key's reference is kept as it is until rotate-key: %v", name, in.Name, err)
+			continue
+		}
+		p, _ := s.refs.SecretProviderOf(ref)
+		out[name] = foldedKey{was: list[i].KeySealed, value: v, provider: p.Extension}
+	}
+	return out
+}
+
+// ---- rotation ----
+
+// errChannelKeyManual refuses to rotate a key typed in: there is no source to read again.
+var errChannelKeyManual = errors.New("channel key has no reference to rotate from")
+
+// channelKeyReference is the reference channel c's key was read from, or still is (a channel folded in before its
+// value was read); false for a key typed in, or none.
+func (s *Service) channelKeyReference(c storedChannel) (string, bool) {
+	if ref, ok := s.keyReference(c.KeyReferenceSealed); ok {
+		return ref, true
+	}
+	return s.keyReference(c.KeySealed)
+}
+
+// rotateChannelKey is POST /api/v1/execution/channels/{name}/rotate-key: the only use of a channel's key that asks its
+// provider after the save that entered it. The reference is read again now (the owner asked for it, so the provider
+// may ask them) and, read, replaces the value the channel keeps, its fingerprint and rotated_at; differs says the value
+// is another one, and only then do the computers pull again (the channel's revision moves on). A failure changes
+// nothing: the value kept goes on working. Errors: errChannelNotFound, errChannelKeyManual, errChannelRevision (the
+// channel's key changed meanwhile, or revision is not the catalog's), the provider's (*extmgr.SecretError) or words.
+func (s *Service) rotateChannelKey(ctx context.Context, name string, revision *int64) (differs bool, err error) {
+	catalog, err := s.readChannelCatalog(ctx)
+	if err != nil {
+		return false, err
+	}
+	i := slices.IndexFunc(catalog, func(c storedChannel) bool { return c.Name == name })
+	if i < 0 {
+		return false, errChannelNotFound
+	}
+	ref, ok := s.channelKeyReference(catalog[i])
+	if !ok {
+		return false, errChannelKeyManual
+	}
+	value, provider, err := s.readChannelReference(ctx, ref, name)
+	if err != nil {
+		return false, err
+	}
+	now := time.Now().UTC()
+	key, err := s.sealChannelKey(value, ref, channelCredential{Source: channelKeyReference, Provider: provider}, now)
+	if err != nil {
+		return false, err
+	}
+	s.models.mu.Lock()
+	defer s.models.mu.Unlock()
+	r, err := s.readChannelRecords(ctx)
+	if err != nil {
+		return false, err
+	}
+	if revision != nil && *revision != r.state.Revision {
+		return false, errChannelRevision
+	}
+	j := slices.IndexFunc(r.catalog, func(c storedChannel) bool { return c.Name == name })
+	if j < 0 {
+		return false, errChannelNotFound
+	}
+	if got, ok := s.channelKeyReference(r.catalog[j]); !ok || got != ref {
+		return false, errChannelRevision
+	}
+	c := r.catalog[j]
+	old, oerr := s.openKey(c.KeySealed)
+	differs = oerr != nil || old != value
+	cred := key.credential
+	c.KeySealed, c.KeyReferenceSealed, c.Credential = key.keySealed, key.referenceSealed, &cred
+	if differs {
+		c.Updated = now // the computers drop what they pulled and pull the new value
+	}
+	r.point(now, "rotate", name, nil, nil)
+	r.catalog = slices.Clone(r.catalog)
+	r.catalog[j] = c
+	return differs, s.storeChannelRecords(ctx, r)
 }
