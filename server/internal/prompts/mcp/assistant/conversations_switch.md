@@ -1,4 +1,4 @@
-Switch Assistant chats to another runtime/channel (or launcher)/model; preview first unless confirmed. Busy chats queue at turn end without interruption. Execution saves originals and returns a batch ID; `restore_batch_id` restores completed items; `batch_id` reads status.{{template "shared/mcp_language" .}}
+Switch Assistant chats' runtime/channel/model (or launcher); preview unless confirmed. Busy chats switch at turn end. Returns a batch ID: `restore_batch_id` restores it, `batch_id` reads status.{{template "shared/mcp_language" .}}
 
 ```json
 {
