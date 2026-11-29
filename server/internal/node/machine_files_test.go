@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -136,6 +137,18 @@ func TestMachineFilesPathAndSymlinkBoundarySafety(t *testing.T) {
 	assertBoundary("missing leaf through escaping symlink dir", err)
 	_, err = n.resolveMachinePath("~/.persona/hub.json", "", machinePathOptions{AllowMissingLeaf: true})
 	assertBoundary("missing leaf targeting hub.json", err)
+}
+
+func TestMachineDriveRootsFromWindowsList(t *testing.T) {
+	raw := []uint16{'c', ':', '\\', 0, 'D', ':', '/', 0, 'C', ':', 0, 0}
+	got := machineDriveRootsFromUTF16(raw)
+	want := []string{`C:\`, `D:\`}
+	if !slices.Equal(got, want) {
+		t.Fatalf("drive roots = %v, want %v", got, want)
+	}
+	if got := machineDriveRootsFromUTF16([]uint16{0}); got != nil {
+		t.Fatalf("empty list = %v", got)
+	}
 }
 
 func TestMachineFilesSingleLevelReadDirAndLabels(t *testing.T) {

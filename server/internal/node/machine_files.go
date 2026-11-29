@@ -524,6 +524,10 @@ func (n *Node) machineFileRoots(ctx context.Context) proto.MachineFileRootsRespo
 	if n.home != "" {
 		add("home", "$HOME", n.home, "home")
 	}
+	for _, drive := range logicalDriveRoots() {
+		label := strings.TrimSuffix(drive, `\`)
+		add("drive:"+strings.ToLower(label), label, drive, "drive")
+	}
 
 	// Active workspaces from terminal/runtime hosts (if available).
 	if n.hosts != nil {
