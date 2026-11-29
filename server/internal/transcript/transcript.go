@@ -99,6 +99,7 @@ type entry struct {
 	// system/scheduled_task_fire: the /loop prompt that is about to run.
 	Prompt     string `json:"prompt"`
 	LoopTaskID string `json:"taskId"`
+	Cron       string `json:"cron"`
 	// ContextBreakdown is an optional native context category split when an engine writes one into the transcript.
 	ContextBreakdown *proto.ContextBreakdown `json:"context_breakdown"`
 }
@@ -192,9 +193,14 @@ type Meta struct {
 	Workflows []proto.Workflow
 	// WorkflowScripts: a workflow run's script file (run id → path), where its name and phases are.
 	WorkflowScripts map[string]string
-	// Loop is the /loop this session runs, if any (see trackBackground).
-	Loop        *proto.LoopInfo
-	loopPending map[string]proto.LoopInfo
+	// Loop is the /loop this session runs, if any (see trackBackground). loopCronID is the current native cron job,
+	// never sent on the wire; loopCronCall is the recurring create whose result may supply that id, and loopCall is
+	// the latest schedule create whose result may still replace Loop.
+	Loop         *proto.LoopInfo
+	loopPending  map[string]proto.LoopInfo
+	loopCronID   string
+	loopCronCall string
+	loopCall     string
 	// Goal is the goal the agent works toward (Claude Code's /goal, a Codex thread goal), nil when none is set (goal.go).
 	Goal *proto.GoalInfo
 	// Plan is the agent's latest task list, counted (TodoWrite, TaskCreate / TaskUpdate; plan.go), nil when it keeps none.
@@ -841,6 +847,7 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 			return userText(mk, rawString(e.Content), meta)
 		case "scheduled_task_fire":
 			// A /loop or cron job firing: the turn that follows was started by the schedule, not by a message.
+			meta.cronFired(e.LoopTaskID, e.Cron)
 			text = "/loop 到点，开始新一轮"
 			if p := snippetLine(e.Prompt, 80); p != "" {
 				text += "：" + p
@@ -966,7 +973,7 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 				}
 				text, imgs := toolResultContent(b.Content)
 				meta.ContextStats.ToolOutputBytes += estimateWeightedBytes(text) + int64(len(imgs))*imageTokenBytesEstimate
-				meta.backgroundStarted(b.ToolUseID, text, b.IsError, e.Timestamp)
+				meta.backgroundStarted(b.ToolUseID, text, b.IsError, e.Timestamp, record)
 				it := mk(i, "user", proto.KindToolResult)
 				it.ToolUseID = b.ToolUseID
 				it.IsError = b.IsError
