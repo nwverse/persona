@@ -185,6 +185,45 @@ it("reports a secondary assistant's 503 in catalog and detail and waits for succ
   expect(calls.every((assistant) => assistant === work.id)).toBe(true);
 });
 
+it("confirms both catalog and detail after a write while the earlier projection reads are still outstanding", async () => {
+  const firstCatalog = deferred<Response>();
+  const firstDetail = deferred<Response>();
+  const confirmedCatalog = deferred<Response>();
+  const confirmedDetail = deferred<Response>();
+  const pendingCatalog = [firstCatalog, confirmedCatalog];
+  const pendingDetail = [firstDetail, confirmedDetail];
+  const fetcher = vi.fn(async (path: string, init?: RequestInit) => {
+    if (path.endsWith("/managers")) return Response.json(workRoster);
+    if (init?.method === "PUT") return Response.json({ enabled: false });
+    return (path.endsWith("/integrations") ? pendingCatalog : pendingDetail).shift()!.promise;
+  });
+  vi.stubGlobal("fetch", fetcher);
+  const scopedCalls = () => fetcher.mock.calls.filter(([path]) => !path.endsWith("/managers"));
+  await render(<ProjectionProbe />);
+  expect(scopedCalls()).toHaveLength(2);
+  const writer = bindScopedAssistant(ownedAssistant(work.id), { kind: "extension", id });
+  await act(async () => {
+    await writer.request(`/extensions/${id}/-/enabled`, { method: "PUT", json: { enabled: false } });
+    host.querySelectorAll("button")[1].click();
+  });
+  expect(scopedCalls()).toHaveLength(5);
+  expect(scopedCalls().map(([, init]) => new Headers(init?.headers).get(MANAGER_HEADER))).toEqual(Array(5).fill(work.id));
+
+  const updated = { ...item, name: "Updated extension", availability: { state: "disabled" } };
+  await act(async () => {
+    firstCatalog.resolve(Response.json(catalog));
+    firstDetail.resolve(Response.json({ item, sections: [], availability: [] }));
+  });
+  expect(shown("catalog")).toBe("loading");
+  expect(shown("detail")).toBe("loading");
+  await act(async () => {
+    confirmedCatalog.resolve(Response.json({ ...catalog, items: [updated] }));
+    confirmedDetail.resolve(Response.json({ item: updated, sections: [], availability: [] }));
+  });
+  expect(shown("catalog")).toBe("Updated extension");
+  expect(shown("detail")).toBe("Updated extension");
+});
+
 it("negotiates legacy fallback only after confirming the Hub has no roster", async () => {
   resetRoster();
   const roster = deferred<Response>();

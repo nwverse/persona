@@ -25,6 +25,7 @@ import {
 import { loadLaunchers } from "../../lib/launcher-list";
 import { hubHasExt } from "../../lib/extension-api";
 import { ExtensionOwnerScope } from "../../lib/extension-owner";
+import { assistantAdminUrl } from "../../lib/scoped-assistant-api";
 import { Button, cx, Dialog, EASE, IconButton, Loading, Spinner, toast } from "../../ui/atoms";
 import { SEARCHABLE_SELECT_THRESHOLD, SearchableSelect } from "../../ui/SearchableSelect";
 import { TriageRuleField } from "../../ui/TriageRuleField";
@@ -755,8 +756,8 @@ export function Permissions({ permissions }: { permissions: ExtensionPermission[
 
 /** Where the admin page shows an extension's network and isolation (its row opened at that block, #5696). */
 export function adminNetworkURL(id: string, assistantId?: string): string {
-  const target = assistantId === undefined ? "" : `&assistant=${encodeURIComponent(assistantId)}`;
-  return `/admin/extensions?extension=${encodeURIComponent(id)}${target}#network`;
+  const path = `extensions?extension=${encodeURIComponent(id)}#network`;
+  return assistantId === undefined ? `/admin/${path}` : assistantAdminUrl(assistantId, path);
 }
 
 // ── the form ────────────────────────────────────────────
