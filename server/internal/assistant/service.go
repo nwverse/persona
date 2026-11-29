@@ -20,7 +20,9 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/kernel/seam"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/saved"
+	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/healthhost"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -696,6 +698,9 @@ func (s *Service) storeAccessor() func() Store {
 func (s *Service) setStore(fn func() Store) {
 	if fn == nil {
 		fn = func() Store { return nil }
+	}
+	if database, ok := fn().(interface{ UseTodoState(db.TodoStateMachine) }); ok {
+		database.UseTodoState(statestore.Machine{})
 	}
 	s.storeFn.Store(&fn)
 }
