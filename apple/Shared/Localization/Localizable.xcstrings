@@ -131988,6 +131988,30 @@
         }
       }
     },
+    "On [Herdr Notice 56410f]": {
+      "comment": "Extension state: on",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "On"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "オン"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "启动"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "On [Session Panes 39eae6]": {
       "comment": "Long-line wrapping: on",
       "localizations": {
