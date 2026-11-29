@@ -631,7 +631,7 @@ describe("To-dos v2 board direction, hierarchy, and grouping (#16939)", () => {
     // Clicking parent breadcrumb opens parent detail, NOT child detail.
     await act(async () => parentBtn!.click());
     await flush();
-    expect(host.querySelector<HTMLInputElement>("[data-testid=todo-detail] input[type=text]")?.value).toBe("Ship Q4 platform release");
+    expect(host.querySelector<HTMLTextAreaElement>("[data-testid=todo-detail-title]")?.value).toBe("Ship Q4 platform release");
   });
 
   it("renders server child_summary progress badges and falls back to direct children when child_summary is absent", async () => {
