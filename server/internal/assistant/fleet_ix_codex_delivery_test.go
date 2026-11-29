@@ -38,17 +38,7 @@ func TestTerminalCodexAnswerQueue(t *testing.T) {
 					t.Fatalf("submit %s = %d %s, want queued", answer, code, body)
 				}
 			}
-			wait := func(check func() bool) {
-				t.Helper()
-				deadline := time.Now().Add(4 * time.Second)
-				for !check() {
-					if time.Now().After(deadline) {
-						t.Fatal("timed out waiting for answer delivery")
-					}
-					time.Sleep(10 * time.Millisecond)
-				}
-			}
-			wait(func() bool {
+			waitForCondition(t, 4*time.Second, "the busy answer attempt", func() bool {
 				node.mu.Lock()
 				defer node.mu.Unlock()
 				return len(node.answers) >= 1
@@ -70,7 +60,7 @@ func TestTerminalCodexAnswerQueue(t *testing.T) {
 				node.err = &rpc.Error{Code: proto.AnswerUnconfirmed}
 			}
 			node.mu.Unlock()
-			wait(func() bool {
+			waitForCondition(t, 4*time.Second, "the queued answer delivery result", func() bool {
 				current, ok := s.pendingIx(ix.ID)
 				if finish == "unconfirmed" {
 					return ok && current.AnswerDelivery == proto.AnswerUnconfirmed
