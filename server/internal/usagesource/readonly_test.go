@@ -12,7 +12,7 @@ import (
 const summaryAccounts = `{"accounts":[
  {"id":"c1","name":"work codex","provider":"codex","status":"active","schedulable":true,
   "quota_summary":[{"kind":"five_hour","used_ratio":0.29,"resets_at":"2026-11-05T12:00:00Z"},
-                   {"kind":"weekly","used_ratio":0.5,"resets_at":"2026-11-09T00:00:00Z"},
+                   {"kind":"codex_weekly","used_ratio":0.5,"resets_at":"2026-11-09T00:00:00Z"},
                    {"kind":"credits","used_ratio":0.1}]},
  {"id":"a1","name":"claude seat","provider":"claude","status":"cooldown","schedulable":true,
   "quota_summary":[{"kind":"weekly","used_ratio":0.4,"resets_at":"2026-11-08T00:00:00Z"},
@@ -48,7 +48,7 @@ func TestRelayUsageForbiddenFallsBackToSummary(t *testing.T) {
 	if w := c1.Windows[0]; w.Label != "5h" || w.UsedPercent != 29 || w.ResetsAt == nil || !w.ResetsAt.Equal(time.Date(2026, 11, 5, 12, 0, 0, 0, time.UTC)) {
 		t.Errorf("5h %+v", w)
 	}
-	if w := c1.Windows[1]; w.Label != "7d" || w.UsedPercent != 50 {
+	if w := c1.Windows[1]; w.Label != "7d" || w.UsedPercent != 50 || w.Model != "" { // the provider's name is not a model
 		t.Errorf("7d %+v", w)
 	}
 	var a1 []string
@@ -81,7 +81,8 @@ func TestRelayUsageForbiddenFallsBackToSummary(t *testing.T) {
 
 func TestRelayUsageForbiddenAfterFirstBatch(t *testing.T) {
 	// More accounts than one usage call names; the gateway refuses the second call. The first batch keeps its usage
-	// reading (with its plan), the rest come from their summaries.
+	// reading (with its plan), the rest come from their summaries. x000 is left out of the first (successful) answer:
+	// as on the usual path, it is not drawn from its summary.
 	accounts := `{"accounts":[`
 	for i := 0; i < relayBatch+2; i++ {
 		if i > 0 {
@@ -98,7 +99,10 @@ func TestRelayUsageForbiddenAfterFirstBatch(t *testing.T) {
 		}
 		out := `{"accounts":[`
 		for i, id := range ids {
-			if i > 0 {
+			if id == "x000" {
+				continue
+			}
+			if i > 1 {
 				out += ","
 			}
 			out += fmt.Sprintf(`{"account_id":%q,"plan_display_name":"Pro","windows":[{"kind":"five_hour","used_ratio":0.6,"checked_at":"2026-11-05T08:30:00Z"}]}`, id)
@@ -109,15 +113,30 @@ func TestRelayUsageForbiddenAfterFirstBatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(res.Accounts) != relayBatch+2 {
-		t.Fatalf("%d samples", len(res.Accounts))
+	if len(res.Accounts) != relayBatch+1 || res.Accounts[0].Ref != "x001" {
+		t.Fatalf("%d samples, first %q", len(res.Accounts), res.Accounts[0].Ref)
 	}
-	first, last := res.Accounts[0], res.Accounts[relayBatch+1]
+	first, last := res.Accounts[0], res.Accounts[relayBatch]
 	if first.Plan != "Pro" || first.Windows[0].UsedPercent != 60 || !first.SampledAt.Equal(time.Date(2026, 11, 5, 8, 30, 0, 0, time.UTC)) {
 		t.Errorf("read account %+v", first)
 	}
 	if last.Plan != "" || last.Windows[0].UsedPercent != 10 || !last.SampledAt.Equal(now) {
 		t.Errorf("summary account %+v", last)
+	}
+	if len(res.Inventory) != relayBatch+2 {
+		t.Fatalf("inventory %d", len(res.Inventory))
+	}
+	inv := map[string]int{}
+	for i, a := range res.Inventory {
+		inv[a.AccountID] = i
+	}
+	if a := res.Inventory[inv["x001"]]; a.PlanDisplayName != "Pro" || a.Stale || a.CheckedAt == nil {
+		t.Errorf("read account in the inventory %+v", a)
+	}
+	for _, id := range []string{"x000", fmt.Sprintf("x%03d", relayBatch+1)} {
+		if a := res.Inventory[inv[id]]; a.PlanDisplayName != "" || !a.Stale || a.CheckedAt != nil || len(a.Windows) != 1 {
+			t.Errorf("summary account %s in the inventory %+v", id, a)
+		}
 	}
 }
 

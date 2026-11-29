@@ -125,7 +125,7 @@ func fetchRelay(ctx context.Context, c *client, now time.Time) (Result, error) {
 			res.Seen.Providers[acct.Provider]++
 		}
 	}
-	listOnly := false
+	refused := -1 // the index in ids of the first account whose usage call was refused (403)
 	for start := 0; start < len(ids); start += relayBatch {
 		batch := ids[start:min(start+relayBatch, len(ids))]
 		body, _ := json.Marshal(map[string]any{"ids": batch, "refresh": false})
@@ -137,7 +137,7 @@ func fetchRelay(ctx context.Context, c *client, now time.Time) (Result, error) {
 			// while that key reads the list. The list's quota_summary still carries each account's stored windows, so
 			// the round goes on with those rather than failing. Any other error (401, 404, a timeout…) fails it as before.
 			if CodeOf(err) == CodeForbidden {
-				listOnly = true
+				refused = start
 				break
 			}
 			return Result{}, err
@@ -154,11 +154,12 @@ func fetchRelay(ctx context.Context, c *client, now time.Time) (Result, error) {
 			sample(a, e)
 		}
 	}
-	if listOnly {
-		// Every account the usage call did not answer for (all of them when the first call was refused) is drawn from
-		// its summary. entries stays as it is: the inventory gives these accounts their summary, marked stale, the way
-		// it already does for an account the usage call did not read.
-		for _, id := range ids {
+	if refused >= 0 {
+		// The accounts of the refused call and every call after it (all of them when the first was refused) are drawn
+		// from their summaries. An account an earlier call answered for, or left out of a successful answer, is treated
+		// as on the usual path. entries stays as it is: the inventory gives these accounts their summary, marked stale,
+		// the way it already does for an account the usage call did not read.
+		for _, id := range ids[refused:] {
 			if _, read := entries[id]; !read {
 				sample(byID[id], summaryEntry(byID[id]))
 			}
@@ -179,14 +180,18 @@ func fetchRelay(ctx context.Context, c *client, now time.Time) (Result, error) {
 // stamps the sample with now, the time this round read the list: the summary is what the gateway had stored when it
 // answered, and that is the newest moment the numbers are known to hold. They can be older (the gateway updates them
 // from upstream's headers, and may cache the list), which the sample time cannot show; docs/server/usage-windows.md
-// "What is read and how it maps" says so. Windows past their reset are dropped by the merge as any other. A summary
-// kind with words beside its length and no scoped_model ("weekly_fable") is taken as that model's window, as the usage
-// call's scope would say, so it does not stand in for the account's own window of the same length.
+// "What is read and how it maps" says so. This bends proto.UsageAccount.SampledAt ("when the source wrote the
+// numbers"): the alternative, marking every such sample stale, would fade a read-only key's whole strip all the time,
+// while a gateway that stops answering still ages the last samples as usual. Windows past their reset are dropped by
+// the merge as any other. A summary kind with words beside its length and no scoped_model ("weekly_fable") is taken
+// as that model's window, as the usage call's scope would say, so it does not stand in for the account's own window of
+// the same length; a word that is only the account's provider ("codex_weekly") does not make it a model's.
 func summaryEntry(a relayAccount) relayEntry {
 	e := relayEntry{AccountID: a.ID, Windows: make([]relayWindow, 0, len(a.QuotaSummary))}
+	provider := strings.ToLower(strings.TrimSpace(a.Provider))
 	for _, w := range a.QuotaSummary {
 		scope := "account"
-		if _, rest, _ := splitKind(w.Kind); strings.TrimSpace(w.ScopedModel) != "" || rest != "" {
+		if _, rest, _ := splitKind(w.Kind); strings.TrimSpace(w.ScopedModel) != "" || (rest != "" && rest != provider) {
 			scope = "model"
 		}
 		e.Windows = append(e.Windows, relayWindow{Kind: w.Kind, Scope: scope, ScopedModel: w.ScopedModel, UsedRatio: w.UsedRatio, ResetsAt: w.ResetsAt})
