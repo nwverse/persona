@@ -1189,14 +1189,14 @@ func (s *Service) afterReviewClose(ctx context.Context, before Todo, row db.Todo
 			s.evaluateTodoAfterDependents(ctx, id)
 			s.evaluateParentCloseoutForChild(ctx, id)
 		}
-		if s.settings(ctx).todosV2On() {
+		if s.supervisedTaskRecoveryEnabled(ctx) {
 			if recErr := s.ResetSupervisedTaskRecovery(ctx, id); recErr != nil {
-				s.logf("task %s: reset todos_v2 restart recovery: %v", id, recErr)
+				s.logf("task %s: reset restart recovery: %v", id, recErr)
 			}
-			if accepted && row.DoneAt != nil {
-				if _, blkErr := s.ReconcileTodoBlockers(ctx, id); blkErr != nil {
-					s.logf("task %s: reconcile todos_v2 blockers: %v", id, blkErr)
-				}
+		}
+		if s.settings(ctx).todosV2On() && accepted && row.DoneAt != nil {
+			if _, blkErr := s.ReconcileTodoBlockers(ctx, id); blkErr != nil {
+				s.logf("task %s: reconcile todos_v2 blockers: %v", id, blkErr)
 			}
 		}
 		if t, ok := s.todoNow(id); ok {

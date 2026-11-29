@@ -3847,13 +3847,14 @@ export function AgentDeviceMark({ session, machineName }: { session: Session; ma
   const where = t(offline ? "chat-chatview.agent_device_offline" : "chat-chatview.agent_device", { device: machineName });
   // the engine's name comes with the avatar's tables (ui/CodingAgentAvatar.tsx avatarParts); until then the Agent's own
   const parts = avatarParts.useModule();
-  const engine = parts?.resolveHostingEngine(session);
-  const agent = parts && engine ? parts.codingAgentAvatarLabel(parts.resolveCodingAgentAvatar(session), engine) : sessionMarkName(session);
+  const engine = parts?.resolveHostingEngine(session) ?? null;
+  const avatar = parts ? parts.resolveCodingAgentAvatar(session) : null;
+  const agent = parts && avatar ? (engine ? parts.codingAgentAvatarLabel(avatar, engine) : avatar.label) : sessionMarkName(session);
   const title = engine ? `${agent} · ${where}` : where;
   // the hover is cindy's sentence (with model/engine prefix when a host is present); the spoken name names all three
   return (
     <span role="img" aria-label={t("chat-chatview.agent_device_label", { agent, where })} title={title} data-agent-device={offline ? "offline" : "online"} className={cx("mr-2 inline-flex shrink-0", offline && "opacity-75")}>
-      <CodingAgentAvatar session={session} size={28} ring="page" remote decorative />
+      <CodingAgentAvatar session={session} size={22} markSize={20} ring="page" remote decorative />
     </span>
   );
 }

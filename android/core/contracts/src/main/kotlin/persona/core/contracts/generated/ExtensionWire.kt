@@ -4621,6 +4621,9 @@ data class ExtensionCardPart(
  * What a source supports (docs "3. Capabilities"). The apps show only what is supported; an unknown one is ignored.
  */
 object ExtensionMessagingCapability {
+    const val SEND = "send"
+    const val READ = "read"
+    const val READ_ONLY = "read_only"
     const val ACCOUNTS = "accounts"
     const val PINNED = "pinned"
     const val MENTIONS = "mentions"
@@ -4638,7 +4641,7 @@ object ExtensionMessagingCapability {
     const val POSTS = "posts"
     const val EDIT_HISTORY = "edit_history"
     const val TRANSLATION = "translation"
-    val ALL = listOf("accounts", "pinned", "mentions", "attachments", "attachment_replies", "threads", "topics", "reactions", "read_receipts", "chat_pins", "profiles", "url_previews", "documents", "doc_comments", "posts", "edit_history", "translation")
+    val ALL = listOf("send", "read", "read_only", "accounts", "pinned", "mentions", "attachments", "attachment_replies", "threads", "topics", "reactions", "read_receipts", "chat_pins", "profiles", "url_previews", "documents", "doc_comments", "posts", "edit_history", "translation")
 }
 
 /**

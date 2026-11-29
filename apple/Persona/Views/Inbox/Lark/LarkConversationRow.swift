@@ -5,6 +5,7 @@ import SwiftUI
 struct LarkConversationRow: View {
     let conversation: LarkConversation
     let display: LarkMessageDisplay
+    var showSourceBadge: Bool = false
 
     var body: some View {
         HStack(spacing: Theme.Space.m) {
@@ -12,6 +13,13 @@ struct LarkConversationRow: View {
             VStack(alignment: .leading, spacing: Theme.Space.xs) {
                 HStack(spacing: Theme.Space.s) {
                     Text(conversation.name).font(Theme.Font.bodyStrong).foregroundStyle(.primary).lineLimit(1)
+                    if showSourceBadge, let source = conversation.sourceName, !source.isEmpty {
+                        Text(source)
+                            .font(Theme.Font.caption).foregroundStyle(.secondary).lineLimit(1)
+                            .padding(.horizontal, Theme.Space.s).padding(.vertical, Theme.Space.xxs)
+                            .background(Theme.Fill.well, in: Capsule())
+                            .layoutPriority(-1)
+                    }
                     Spacer(minLength: 0)
                     if let date = conversation.updatedAt {
                         Text(Fmt.relative(date)).font(Theme.Font.caption).foregroundStyle(.secondary).lineLimit(1)

@@ -4050,7 +4050,7 @@ struct ChatView: View {
         let devSession = style == .dev ? session.flatMap { $0.assistant ? nil : $0 } : nil
         return HStack(spacing: Theme.Space.s) {
             if let s = devSession {
-                CodingAgentAvatar(session: s, side: Theme.Size.well, ringColor: Theme.pageBackground, decorative: true)
+                CodingAgentAvatar(session: s, side: Theme.Size.iconS, ringColor: Theme.pageBackground, decorative: true)
             }
             VStack(alignment: devSession != nil ? .leading : .center, spacing: Theme.Space.xxs) {
                 HStack(spacing: Theme.Space.xs) {

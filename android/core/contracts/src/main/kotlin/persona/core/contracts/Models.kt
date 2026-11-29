@@ -1481,6 +1481,8 @@ data class Interaction(
         }
     /** Only questions are delegated; a direct answer while this is true still wins. */
     val isDelegating: Boolean get() = kind == "question" && delegating
+    /** A non-question card held by a task's supervisor (`delegating: true`): not the owner's until escalated (#17453). */
+    val isSupervisorHeld: Boolean get() = delegating && kind != "question"
     /** A supported following mode; absent, plan and unknown values keep the legacy approval choices (#3784). */
     val recordedPlanThen: String?
         get() = when (planThen) {

@@ -35,6 +35,7 @@ var Routes = []string{
 	"/api/v1/agents/",
 	// The concrete Agents patterns also let scoped devices authorize against the hub's real relay mux.
 	"GET /api/v1/agents",
+	"GET /api/v1/agents/accounts/{source}/{accountId}/avatar",
 	"GET /api/v1/agents/sessions",
 	"GET /api/v1/agents/sessions/{id}",
 	"GET /api/v1/agents/sessions/{id}/messages",

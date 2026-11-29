@@ -3103,6 +3103,9 @@ type CardPart struct {
 // MessagingCapability: what a source supports (docs "3. Capabilities"). The apps show only what is supported; an
 // unknown one is ignored.
 const (
+	MessagingCapabilitySend              = "send"
+	MessagingCapabilityRead              = "read"
+	MessagingCapabilityReadOnly          = "read_only"
 	MessagingCapabilityAccounts          = "accounts"
 	MessagingCapabilityPinned            = "pinned"
 	MessagingCapabilityMentions          = "mentions"
@@ -3123,7 +3126,7 @@ const (
 )
 
 // MessagingCapabilities are the values of MessagingCapability, in order.
-var MessagingCapabilities = []string{"accounts", "pinned", "mentions", "attachments", "attachment_replies", "threads", "topics", "reactions", "read_receipts", "chat_pins", "profiles", "url_previews", "documents", "doc_comments", "posts", "edit_history", "translation"}
+var MessagingCapabilities = []string{"send", "read", "read_only", "accounts", "pinned", "mentions", "attachments", "attachment_replies", "threads", "topics", "reactions", "read_receipts", "chat_pins", "profiles", "url_previews", "documents", "doc_comments", "posts", "edit_history", "translation"}
 
 // MessagingComposerMode: A message box mode besides plain (docs "7. Composer modes"): what is sent is handled by the
 // extension (encoded, sealed).

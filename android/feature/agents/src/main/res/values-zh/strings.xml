@@ -409,6 +409,7 @@
     <string name="agents_todo_state_needs_you">等你</string>
     <string name="agents_todo_state_unread">待查看</string>
     <string name="agents_todo_state_working">进行中</string>
+    <string name="agents_todo_state_supervisor_handling">督办处理中</string>
     <string name="agents_todo_state_follow_up">待跟进</string>
     <string name="agents_todo_state_not_started">未开始</string>
     <string name="agents_todo_state_pr_conflicts">存在合并冲突</string>

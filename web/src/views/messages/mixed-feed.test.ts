@@ -3,7 +3,7 @@
 import { describe, expect, it } from "vitest";
 import type { AgentSession } from "../../lib/agents";
 import type { Session } from "../../lib/types";
-import type { LarkConversation } from "./lark-chats";
+import type { LarkConversation } from "./legacy-lark-chats";
 import {
   agentKey, agentPreview, arrangeFeed, codingKey, eligibleCodingSessions, interleave, messagesTarget, pageBoundary, targetKey,
   type FeedInput,

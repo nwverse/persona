@@ -89,7 +89,7 @@ struct AgentListDisplayChoice {
     var binding: Binding<AgentListDisplay> { Binding(get: { display }, set: { display = $0 }) }
 }
 
-/// Style A's avatar: contact-style model/vendor circular avatar (`CodingAgentAvatar`), its hosting engine badge on the
+/// Style A's leading mark: bare colored Agent mark (`CodingAgentAvatar`), its hosting engine cutout badge on the
 /// bottom-trailing corner and its live state (`StatusDot`, breathing for Needs You) on the top-trailing corner so
 /// neither overlaps. VoiceOver reads both.
 struct AgentAvatar: View {
@@ -100,14 +100,15 @@ struct AgentAvatar: View {
     var muted = false
 
     var body: some View {
-        let side = dense ? Theme.Size.well : Theme.Size.avatar
+        let side = dense ? Theme.Size.icon : Theme.Size.wellXS
         let status = dot ? CodingAgentAvatar.Status(
             state: session.state,
             size: dense ? Theme.Size.dot : Theme.Size.dotXL,
             waiting: session.waitsInBackground,
             justFinished: session.showsJustFinished(muted: muted)
         ) : nil
-        CodingAgentAvatar(session: session, side: side, ringColor: Theme.card, status: status)
+        let rowRing = StyleSpec.current.usesGlass ? Theme.groupedCard : Theme.card
+        CodingAgentAvatar(session: session, side: side, ringColor: rowRing, status: status)
     }
 }
 

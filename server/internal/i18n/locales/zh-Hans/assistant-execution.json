@@ -27,5 +27,6 @@
   "err_alias_taken": "启动器名「{launcher}」已被「{channel}」占用，请换一个别名。",
   "err_replace": "「{launcher}」不能并入渠道「{channel}」：它要是一个自建启动器，且渠道里有同名的绑定。",
   "err_runtime_unmanaged": "「{runtime}」不能由托管启动器运行，不能绑定到渠道。",
-  "err_no_last_good": "这个对话还没有成功运行过的记录。"
+  "err_no_last_good": "这个对话还没有成功运行过的记录。",
+  "err_channel_key_is_reference": "渠道「{channel}」：密钥栏只能填密钥本身，不能填密钥引用。请把引用填到引用栏，保存时会读取一次。"
 }

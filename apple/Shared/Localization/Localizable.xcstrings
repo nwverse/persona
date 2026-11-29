@@ -115006,6 +115006,29 @@
         }
       }
     },
+    "Needs Your Answer": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Needs Your Answer"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "回答が必要です"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "需要你的回复"
+          }
+        }
+      }
+    },
     "Needs a tap from you": {
       "localizations": {
         "en": {
@@ -172138,6 +172161,29 @@
       },
       "extractionState": "manual"
     },
+    "Share with others": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Share with others"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "他の人と共有"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "与他人共享"
+          }
+        }
+      }
+    },
     "Share as Image…": {
       "localizations": {
         "en": {
@@ -206862,6 +206908,29 @@
         }
       }
     },
+    "This is a plan approval. Send it back to stop it from going ahead.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This is a plan approval. Send it back to stop it from going ahead."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "これは計画の承認です。実行しない場合は計画を差し戻してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这是计划审批。若要停止执行，请退回计划。"
+          }
+        }
+      }
+    },
     "This is a plan approval and can't be skipped. To not go ahead, send it back.": {
       "extractionState": "manual",
       "localizations": {
@@ -208202,6 +208271,52 @@
           "stringUnit": {
             "state": "translated",
             "value": "这个仓库没有 GitHub 远端"
+          }
+        }
+      }
+    },
+    "This request can't be skipped here. Choose Reply in Chat to answer it.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This request can't be skipped here. Choose Reply in Chat to answer it."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このリクエストはスキップできません。「チャットで返信」から回答してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此请求无法跳过，请在「对话」中回复。"
+          }
+        }
+      }
+    },
+    "This request can't be skipped. Choose Deny to stop it.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This request can't be skipped. Choose Deny to stop it."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このリクエストはスキップできません。実行を止めるには「拒否」を選んでください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此请求无法跳过。若要阻止运行，请选择「拒绝」。"
           }
         }
       }
@@ -246687,6 +246802,466 @@
           "stringUnit": {
             "state": "translated",
             "value": "コンピュータ経由で表示できません：%@ の Persona をアップデートしてください"
+          }
+        }
+      }
+    },
+    "Messages [Settings Entry]": {
+      "comment": "Settings › Messages entry and page title",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Messages"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メッセージ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "消息"
+          }
+        }
+      }
+    },
+    "messages.chat.readOnlyEmpty": {
+      "comment": "Empty state detail in a read-only messaging conversation",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Messages from this source will show up here."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このメッセージソースのメッセージがここに表示されます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "来自该消息源的消息会显示在这里。"
+          }
+        }
+      }
+    },
+    "messages.chat.readOnlyNotice": {
+      "comment": "Footer notice in a conversation from a read-only messaging source",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This messaging source is read-only. You can browse conversations and history here."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このメッセージソースは読み取り専用です。会話と履歴を閲覧できます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "该消息源为只读模式，可在此浏览会话和历史消息。"
+          }
+        }
+      }
+    },
+    "messages.empty.loadFailedDetail": {
+      "comment": "Empty state detail when multi-source messaging refresh fails",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Check your messaging sources in Messages Settings and try again."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「メッセージ設定」でメッセージソースを確認してもう一度お試しください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请在「消息设置」中检查消息源后重试。"
+          }
+        }
+      }
+    },
+    "messages.empty.noSourcesDetail": {
+      "comment": "Empty state detail in Messages when all messaging sources and agents are off",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Turn on a messaging source, AI assistants, or coding Agents in Messages Settings."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「メッセージ設定」でメッセージソース、AI アシスタント、またはコーディング Agent をオンにしてください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请在「消息设置」中开启至少一个消息源、AI 助手或编码 Agent。"
+          }
+        }
+      }
+    },
+    "messages.empty.noSourcesTitle": {
+      "comment": "Empty state heading in Messages when all messaging sources and agents are off",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No sources enabled"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "有効なソースがありません"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "尚未启用任何消息源"
+          }
+        }
+      }
+    },
+    "messages.settings.agentsFooter": {
+      "comment": "Footer explaining Agent mixing toggles in Settings › Messages",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mix personal AI assistants and active coding Agents into the same Messages list, ordered by latest activity."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "パーソナル AI アシスタントとアクティブなコーディング Agent を最新のアクティビティ順でメッセージ一覧に混在表示します。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "将个人 AI 助手和活跃的编码 Agent 混排在同一消息列表中，按最近活跃时间排序。"
+          }
+        }
+      }
+    },
+    "messages.settings.agentsHeader": {
+      "comment": "Section heading for AI assistants and coding Agents in Messages",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agents in Messages"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メッセージ内の Agent"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "消息中的 Agent"
+          }
+        }
+      }
+    },
+    "messages.settings.button": {
+      "comment": "Button opening Settings › Messages",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Messages Settings"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メッセージ設定"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "消息设置"
+          }
+        }
+      }
+    },
+    "messages.settings.movedFooter": {
+      "comment": "Footer explaining Messages settings moved to Settings › Messages",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose whether Messages appears on Home and which messaging sources or Agents show up in it from Settings › Messages."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ホームへのメッセージ表示や表示するメッセージソース・Agent は「設定 › メッセージ」から管理できます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可在「设置 › 消息」中管理首页消息入口以及要显示的消息源与 Agent。"
+          }
+        }
+      }
+    },
+    "messages.settings.noSources": {
+      "comment": "Empty state in Settings › Messages when no messaging extensions are installed",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No messaging sources installed"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メッセージソースがインストールされていません"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "尚未安装消息源扩展"
+          }
+        }
+      }
+    },
+    "messages.settings.noSourcesHint": {
+      "comment": "Hint under empty messaging sources list",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Install a messaging extension to show its conversations here, or use Messages with your AI assistants and coding Agents."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メッセージ拡張をインストールすると会話が表示されます。AI アシスタントやコーディング Agent のみでも利用できます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "安装提供消息能力的扩展后会话会显示在此处，也可仅搭配 AI 助手或编码 Agent 使用消息页。"
+          }
+        }
+      }
+    },
+    "messages.settings.shortcut": {
+      "comment": "Link from a connector page to independent Settings › Messages",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Messages Settings"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メッセージ設定"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "消息设置"
+          }
+        }
+      }
+    },
+    "messages.settings.showOnHome": {
+      "comment": "Settings › Messages toggle: show the Messages entry on Home",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Show Messages on Home"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ホームにメッセージを表示"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在首页显示「消息」"
+          }
+        }
+      }
+    },
+    "messages.settings.showOnHomeFooter": {
+      "comment": "Footer explaining the independent Messages home toggle",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Adds a Messages entry on Home for any installed messaging source, personal AI assistants, or coding Agents. Stored on this device only."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ホームにメッセージの入口を追加し、インストール済みのメッセージソース、パーソナル AI アシスタント、コーディング Agent を表示します。このデバイスにのみ保存されます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在首页添加「消息」入口，支持任意已安装的消息源、个人 AI 助手或编码 Agent。仅保存在本设备。"
+          }
+        }
+      }
+    },
+    "messages.settings.sourceInteractive": {
+      "comment": "Capability badge for a messaging source that supports sending",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Read & send"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "読み取り・送信"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可读写"
+          }
+        }
+      }
+    },
+    "messages.settings.sourceReadOnly": {
+      "comment": "Capability badge for a read-only messaging source",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Read-only"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "読み取り専用"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "只读"
+          }
+        }
+      }
+    },
+    "messages.settings.sourcesFooter": {
+      "comment": "Footer explaining per-source switches in Settings › Messages",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Installed extensions that contribute messaging sources appear here automatically. Turning a source off hides its chats from Messages without disconnecting it."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メッセージソースを提供する拡張は自動的にここに表示されます。オフにすると接続を切らずにメッセージ一覧から非表示にします。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已安装且声明消息源能力的扩展会自动列在此处。关闭开关仅在消息页中隐藏其会话，不会断开连接。"
+          }
+        }
+      }
+    },
+    "messages.settings.sourcesHeader": {
+      "comment": "Section heading for discovered messaging extension sources",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Messaging Sources"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メッセージソース"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "消息源"
+          }
+        }
+      }
+    },
+    "settings.search.messages": {
+      "comment": "Search keywords for Settings › Messages",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Messages Tab Sources AI Assistants Coding Agents"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メッセージ タブ ソース AI アシスタント コーディング Agent"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "消息 首页 消息源 AI 助手 编码 Agent"
           }
         }
       }

@@ -242,10 +242,12 @@ func (ps *extensions) extensionBrowserCall(ctx context.Context, id, method strin
 		if ext := ps.reg.Get(id); ext != nil && ext.Full != nil && ext.Full.Permissions.Browser != nil {
 			policy = BrowserSitePolicy{Sites: slices.Clone(ext.Full.Permissions.Browser.Sites)}
 		}
-		if !policy.Legacy && backendName != DefaultBrowserBackend {
-			return nil, &rpc.Error{
-				Code:    extension.CodeBrowserSiteGuardUnavailable,
-				Message: "browser.run: backend " + backendName + " cannot enforce permissions.browser.sites",
+		if !policy.Legacy {
+			if _, guarded := b.(*egoBrowserBackend); !guarded {
+				return nil, &rpc.Error{
+					Code:    extension.CodeBrowserSiteGuardUnavailable,
+					Message: "browser.run: backend " + backendName + " cannot enforce permissions.browser.sites",
+				}
 			}
 		}
 		return b.Run(ctx, id, p, policy)

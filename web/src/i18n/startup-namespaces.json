@@ -283,6 +283,7 @@
   "extensions-extensionslots",
   "hidden-agent-dirs.inspect",
   "home",
+  "hubs.group_title",
   "hubs.switch",
   "lib-add-computer",
   "lib-agent-actions",

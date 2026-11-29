@@ -58,8 +58,8 @@ export function filterConversations(list: readonly LarkConversation[], query: st
 export function conversationPreview(c: Pick<LarkConversation, "preview" | "preview_sender" | "is_mine" | "is_group">): string {
   const text = c.preview?.trim() ?? "";
   if (!text) return "";
-  if (c.is_mine) return t("lark-chats.preview_mine", { text });
-  if (c.is_group && c.preview_sender) return t("lark-chats.preview_sender", { sender: c.preview_sender, text });
+  if (c.is_mine) return t("messages-chats.preview_mine", { text });
+  if (c.is_group && c.preview_sender) return t("messages-chats.preview_sender", { sender: c.preview_sender, text });
   return text;
 }
 
@@ -82,10 +82,10 @@ export type LarkListProblem = { kind: "not_logged_in" | "not_configured" | "othe
 
 export function listProblem(e: unknown): LarkListProblem {
   if (e instanceof ApiError) {
-    if (e.code === "lark_not_logged_in") return { kind: "not_logged_in", text: t("lark-chats.not_logged_in") };
-    if (e.status === 404 && !e.code) return { kind: "not_configured", text: t("lark-chats.not_configured") };
+    if (e.code === "lark_not_logged_in") return { kind: "not_logged_in", text: t("messages-chats.not_logged_in") };
+    if (e.status === 404 && !e.code) return { kind: "not_configured", text: t("messages-chats.not_configured") };
   }
-  return { kind: "other", text: t("lark-chats.load_failed", { error: errorText(e) }) };
+  return { kind: "other", text: t("messages-chats.load_failed", { error: errorText(e) }) };
 }
 
 // ── the store ────────────────────────────────────────────
@@ -179,7 +179,7 @@ export class LarkChatsStore {
         let read = 0;
         do {
           const p = await this.deps.page(cursor, account);
-          if (account && p.account_id && p.account_id !== account) throw new ApiError(409, t("lark-chats.account_changed"), { code: "lark_account_changed" });
+          if (account && p.account_id && p.account_id !== account) throw new ApiError(409, t("messages-chats.account_changed"), { code: "lark_account_changed" });
           account = p.account_id || account;
           rows = mergeConversations(rows, p.conversations ?? []);
           read += 1;
@@ -253,7 +253,7 @@ export class LarkChatsStore {
         this.set({ loadingMore: false });
         return;
       }
-      if (account && p.account_id && p.account_id !== account) throw new ApiError(409, t("lark-chats.account_changed"), { code: "lark_account_changed" });
+      if (account && p.account_id && p.account_id !== account) throw new ApiError(409, t("messages-chats.account_changed"), { code: "lark_account_changed" });
       const next = p.next_cursor && p.next_cursor !== cursor ? p.next_cursor : undefined;
       this.set({ rows: mergeConversations(this.s.rows, p.conversations ?? []), cursor: next, pages: this.s.pages + 1, loadingMore: false });
     } catch (e) {

@@ -86,18 +86,27 @@ func (n *Node) sockGone() string {
 
 func (n *Node) listenOnce(ctx context.Context) (net.Listener, error) {
 	path := nodeclient.SocketPath()
-	_ = os.Remove(path)
-	ln, err := osproc.Listen("unix", path)
-	if err != nil {
-		return nil, err
+	// A resident node keeps one socket at the path for all its owners and through an exec (sockkeep.go): take a view
+	// of it while the file there is still it.
+	ln, fi, ok := keptView(path)
+	if !ok {
+		_ = os.Remove(path)
+		raw, err := osproc.Listen("unix", path)
+		if err != nil {
+			return nil, err
+		}
+		// Never unlink on close: by then the path may belong to a newer node.
+		raw.(*osproc.UnixListener).SetUnlinkOnClose(false)
+		_ = os.Chmod(path, 0o600)
+		fi, _ = os.Stat(path)
+		ln = keepListener(path, raw, fi)
 	}
-	// Never unlink on close: by then the path may belong to a newer node.
-	ln.(*osproc.UnixListener).SetUnlinkOnClose(false)
-	_ = os.Chmod(path, 0o600)
+	// A restart that left a mark (restartmark.go) is over: this node serves the socket.
+	clearRestartMark()
 	if _, err := ensureLaunchKey(nodeclient.LaunchKeyPath()); err != nil { // before any personad launch reads it
 		n.logf("launch key: %v", err)
 	}
-	if fi, err := os.Stat(path); err == nil {
+	if fi != nil {
 		n.sockMu.Lock()
 		n.sock = fi
 		n.sockMu.Unlock()

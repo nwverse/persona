@@ -177,6 +177,12 @@ Session rows may carry `title_source` (`manual`, `auto`, `prompt` or `runtime`),
 provenance never proves that a title was not manually chosen. The manager uses them for guarded naming,
 then publishes the resulting name in the existing `title` field; no client-side renaming algorithm is needed.
 
+Session rows may also carry `current_summary` while their `state` is `working`. It is one trimmed line derived from
+`activity` when that has visible text, otherwise from `last_text`: whitespace runs become one space, and the value is at
+most 80 Unicode code points, with a trailing ellipsis when the source is longer. It is omitted for every other state and
+when neither source has visible text. All list shapes and exact session rows expose the same derived value; clients may
+ignore it, and it adds no stored field or read to the server.
+
 ### Naming an Agent on request
 
 `POST /api/v1/sessions/{mid}/{sid}/autoname` (#7432; hello / health feature `agent_autoname`, manager capability
@@ -4955,6 +4961,9 @@ The manager ↔ node protocol (the `node.*`, `sessions.*`, `session.*`… RPC ov
   their existing bounded budget. A failed control exchange closes its physical peer, so a late announcement cannot leave a live manager suspended; an already
   published reply wins over a later connection closure. `node-update-check` adds optional `resident_handover: true`; resident uploads and ordinary reloads
   require it before installing or draining a replacement. Startup rollback to a legacy image releases, rather than inherits, the listener/run lock.
+  It may also add `socket_handover: true`: such an image also takes `node.sock`'s and `runtime.sock`'s listeners through the exec, so hooks,
+  MCP calls and runtimes see no gap; an image without it is handed only the listener and run lock and binds both paths itself
+  ([node-update.md](../operations/node-update.md) "Socket handover").
   This resident reload path retains the existing five-second reconnect grace; it is separate from slot blue-green promotion.
 - **Node update preflight failures (#10919).** The optional node-to-manager `node.update.preflight_failed` event
   carries `{id, error}` after a committed upload fails the installed executable's resident reload check. The manager

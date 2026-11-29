@@ -9153,6 +9153,9 @@ public nonisolated struct ExtensionCardPart: Codable, Hashable, Sendable {
 
 /// What a source supports (docs "3. Capabilities"). The apps show only what is supported; an unknown one is ignored.
 public nonisolated enum ExtensionMessagingCapability {
+    public static let send = "send"
+    public static let read = "read"
+    public static let readOnly = "read_only"
     public static let accounts = "accounts"
     public static let pinned = "pinned"
     public static let mentions = "mentions"
@@ -9170,7 +9173,7 @@ public nonisolated enum ExtensionMessagingCapability {
     public static let posts = "posts"
     public static let editHistory = "edit_history"
     public static let translation = "translation"
-    public static let all = ["accounts", "pinned", "mentions", "attachments", "attachment_replies", "threads", "topics", "reactions", "read_receipts", "chat_pins", "profiles", "url_previews", "documents", "doc_comments", "posts", "edit_history", "translation"]
+    public static let all = ["send", "read", "read_only", "accounts", "pinned", "mentions", "attachments", "attachment_replies", "threads", "topics", "reactions", "read_receipts", "chat_pins", "profiles", "url_previews", "documents", "doc_comments", "posts", "edit_history", "translation"]
 }
 
 /// A message box mode besides plain (docs "7. Composer modes"): what is sent is handled by the extension (encoded,

@@ -828,6 +828,26 @@ A done to-do, one with no Agent or queued start, and one intentionally waiting f
 
 The assistant's snapshot says it on the task's line, and a supervised task's supervisor gets the `orphaned` signal once (`docs/assistant/unified-entry.md`, "Supervision": the supervisor loop's signals). Clients that do not know the field show the to-do as before; showing it on the task card and row is each client's own work: the web (`docs/web/web.md`), Android (`docs/android/android.md`, "Closeout, decisions and tasks nobody works on") and the iOS app (`OrphanedLine`, `docs/apple/ios.md` "Closeout, orphaned tasks and answerable decisions (#3612, #3618, #3804)") do.
 
+## Restart auto-resume
+
+`assistant.restart_auto_resume` (also `GET/PUT /api/v1/assistant` `{"restart_auto_resume": true}`) is off by default.
+When on, `server/internal/assistant/restart_auto_resume.go` turns a durable supervised-run checkpoint into one bounded
+resume after a manager boot change or a node restart. The checkpoint records the acting boot epoch and whether the last
+recovery attempt succeeded; it is written only while a supervised Agent is working.
+
+A manager restart is evidence when the checkpoint names another boot epoch. A node restart is evidence only when the
+session is `interrupted`, or is `idle` / `done` with `stop_cause: "restart"`, and its update is newer than the last
+recovery attempt. Both paths fail closed for an offline computer, a closed task, an unmarked, manual, missing or inactive
+Agent, any review / needs-user / parked state, an owner wait, or a concluded task. A working, blocked, needs-you, user
+stopped or otherwise unproven session is not resumed.
+
+The attempt is recorded durably before the resume is sent, so a crash cannot produce a second automatic send for the
+same restart. Attempts are capped at two, with a one-hour cooldown per task. Past the cap, the task's supervisor gets
+the normal `recovered` signal for review instead of another resume. Every resumed, escalated or failed attempt emits a
+structured audit log line with the task, computer, session, attempt and reason; no message content is logged. The resume
+instruction tells the Agent to verify the workspace and delivery state, avoid repeating completed work or uncertain
+external actions, and report blocked rather than guess.
+
 ## Decision records
 
 A recorded owner decision that could not reach any Agent is handed to the assigned supervisor immediately through the
