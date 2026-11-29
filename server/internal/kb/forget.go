@@ -193,10 +193,8 @@ func (e *Engine) ForgetSourceWithIndex(source string, archiveSources []string, u
 			kind string
 			ids  []string
 		}{{KindChat, out.Chats}, {KindPerson, out.People}} {
-			if len(entry.ids) > 0 {
-				if err := unindex(entry.kind, entry.ids); err != nil {
-					return out, err
-				}
+			if err := unindex(entry.kind, entry.ids); err != nil {
+				return out, err
 			}
 		}
 		for kind, ids := range out.Items {
