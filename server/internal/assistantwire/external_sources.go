@@ -210,6 +210,12 @@ type ExternalSummaryPage struct {
 	HasMore bool `json:"has_more"`
 }
 
+// ExternalSummaryWindow selects a page from the ordered summary.
+type ExternalSummaryWindow struct {
+	Limit  int
+	Offset int
+}
+
 // ExternalSummaryFilter selects the rows returned by a summary request.
 type ExternalSummaryFilter uint8
 

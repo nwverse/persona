@@ -25,6 +25,7 @@ type externalSourceStore interface {
 	DeleteExternalBinding(context.Context, assistantwire.ExternalBindingID) error
 	LookupExternalBindings(context.Context, []assistantwire.ExternalRef) (assistantwire.ExternalBindingLookup, error)
 	ExternalSourceSummary(context.Context, assistantwire.ExternalProvider, *assistantwire.ExternalChannelID, assistantwire.ExternalSummaryFilter) (assistantwire.ExternalSourceSummary, error)
+	ExternalSourceSummaryPage(context.Context, assistantwire.ExternalProvider, *assistantwire.ExternalChannelID, assistantwire.ExternalSummaryFilter, assistantwire.ExternalSummaryWindow) (assistantwire.ExternalSourceSummary, error)
 	ExternalSourcePolicies(context.Context, []assistantwire.ExternalRef, assistantwire.ExternalBindingID) ([]assistantwire.ExternalScopedPolicy, *assistantwire.ExternalBinding, error)
 	PutExternalSourcePolicy(context.Context, assistantwire.ExternalScopedPolicy) error
 }
@@ -204,7 +205,7 @@ func (x externalSourceRoutes) summary(w http.ResponseWriter, r *http.Request, st
 		writeExternalSourceError(w, http.StatusBadRequest, "invalid_done_only")
 		return
 	}
-	page, valid := externalSummaryPage(q)
+	window, valid := externalSummaryWindow(q)
 	if !valid {
 		writeExternalSourceError(w, http.StatusBadRequest, "invalid_summary_pagination")
 		return
@@ -236,19 +237,15 @@ func (x externalSourceRoutes) summary(w http.ResponseWriter, r *http.Request, st
 		}
 		channel = &path[0].Channel
 	}
-	summary, err := store.ExternalSourceSummary(r.Context(), provider, channel, filter)
+	var summary assistantwire.ExternalSourceSummary
+	if window == nil {
+		summary, err = store.ExternalSourceSummary(r.Context(), provider, channel, filter)
+	} else {
+		summary, err = store.ExternalSourceSummaryPage(r.Context(), provider, channel, filter, *window)
+	}
 	if err != nil {
 		x.storeError(w, err)
 		return
-	}
-	if page != nil {
-		page.Total = len(summary.Bindings)
-		start := min(page.Offset, page.Total)
-		end := min(start+page.Limit, page.Total)
-		page.HasMore = end < page.Total
-		summary.Bindings = summary.Bindings[start:end]
-		summary.TotalCount = len(summary.Bindings)
-		summary.Page = page
 	}
 	apierr.WriteJSON(w, summary)
 }
@@ -259,7 +256,7 @@ const (
 	externalSummaryMaxOffset    = 1_000_000
 )
 
-func externalSummaryPage(q url.Values) (*assistantwire.ExternalSummaryPage, bool) {
+func externalSummaryWindow(q url.Values) (*assistantwire.ExternalSummaryWindow, bool) {
 	if !q.Has("limit") && !q.Has("offset") {
 		return nil, true
 	}
@@ -271,7 +268,7 @@ func externalSummaryPage(q url.Values) (*assistantwire.ExternalSummaryPage, bool
 	if !valid {
 		return nil, false
 	}
-	return &assistantwire.ExternalSummaryPage{Limit: limit, Offset: offset}, true
+	return &assistantwire.ExternalSummaryWindow{Limit: limit, Offset: offset}, true
 }
 
 func externalSummaryNumber(q url.Values, key string, defaultValue, maxValue int) (int, bool) {
