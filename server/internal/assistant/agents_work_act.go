@@ -66,6 +66,12 @@ func (s *Service) actOn(ctx context.Context, v *workView, machine string, c prot
 				cfg.AccountExhaustionMaxRetries, e.Retries)
 			return
 		}
+		if !desyncRetryAllowed(c, e.Retries) {
+			e.WakeAt, w.WakeAt, e.Retries = nil, nil, 0
+			w.Line = desyncStoppedLine(l, w.Wait)
+			s.logf("work %s/%s: not continued: the runtime cancelled its own tool steps again", machine, short(c.SessionID))
+			return
+		}
 		after := modelretry.Delay(time.Duration(min(cmp0(cfg.RetryBaseSeconds, 15), 1800))*time.Second, e.Retries, rateLimitError(c.TurnError))
 		at := now.Add(after).UTC()
 		e.WakeAt, w.WakeAt, w.Attempts, w.Max = &at, &at, e.Retries, 0
