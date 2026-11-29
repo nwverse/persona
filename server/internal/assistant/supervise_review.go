@@ -284,6 +284,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	conclusion := conclusionInput{Outcome: cmp.Or(a.Outcome, outcomeDone), Reason: a.Reason, Link: a.Link, Note: note, Checks: checks}
 	var ownerDelivery *ownerResultDelivery
 	deliveryNote := ""
+	var repoRevision *int64
 	if verdict == reviewAccepted { // delivery_gate: owner wait & criteria first, then PR/issue/deploy gate (supervise_review_delivery.go)
 		ctx = withFollowupWatchHints(ctx)
 		if t.DoneAt == nil && t.Supervision != nil && t.Supervision.Waits != nil && !withdraw {
@@ -300,7 +301,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 				return "", err
 			}
 		}
-		if deliveryNote, err = s.acceptedDeliveryError(ctx, t, strings.TrimSpace(a.Link), a.Outcome); err != nil {
+		if deliveryNote, repoRevision, err = s.acceptedDeliveryError(ctx, t, strings.TrimSpace(a.Link), a.Outcome); err != nil {
 			return "", err
 		}
 	}
@@ -382,7 +383,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		if verdict == reviewCancelled {
 			reason = "取消：" + cmp.Or(clip(oneLine(note), 80), "不做了")
 		}
-		closing = &taskReviewClose{reason: reason, accepted: verdict == reviewAccepted, exempt: exempt, ownerDelivery: ownerDelivery}
+		closing = &taskReviewClose{reason: reason, accepted: verdict == reviewAccepted, exempt: exempt, ownerDelivery: ownerDelivery, repoRevision: repoRevision}
 	}
 	var findingErr error
 	var parkTargetErr error
@@ -1092,7 +1093,7 @@ func (s *Service) reviewDoneTodoLocked(ctx context.Context, id string, close *ta
 			r := ledger.row(id)
 			review = &r
 		}
-		r, ok, err := st.ReviewTodo(ctx, id, close.reason, close.accepted, now, review, notice, guard)
+		r, ok, err := st.ReviewTodo(ctx, id, close.reason, close.accepted, now, review, notice, close.repoRevision, guard)
 		if err != nil || !ok {
 			return nil, nil, err
 		}

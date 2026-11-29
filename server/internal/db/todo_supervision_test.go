@@ -58,7 +58,7 @@ func TestReviewTodoCommitsLedgerAndClosureTogether(t *testing.T) {
 					notice = &FeedRow{ID: "result", Conversation: before.Origin, At: at.Add(time.Second), Kind: "notice", Ref: before.ID,
 						Body: json.RawMessage(`{"text":"The two samples match."}`)}
 				}
-				row, closed, err := d.ReviewTodo(ctx, before.ID, "Reviewed", accepted, at.Add(time.Second), next, notice, func() error {
+				row, closed, err := d.ReviewTodo(ctx, before.ID, "Reviewed", accepted, at.Add(time.Second), next, notice, nil, func() error {
 					checked = true
 					return refused
 				})
@@ -78,7 +78,7 @@ func TestReviewTodoCommitsLedgerAndClosureTogether(t *testing.T) {
 						t.Fatalf("result notice escaped rollback: %+v, %v", result, err)
 					}
 				}
-				row, closed, err = d.ReviewTodo(ctx, before.ID, "Reviewed", accepted, at.Add(2*time.Second), next, notice, func() error { return nil })
+				row, closed, err = d.ReviewTodo(ctx, before.ID, "Reviewed", accepted, at.Add(2*time.Second), next, notice, nil, func() error { return nil })
 				want := DoneByCancelled
 				if accepted {
 					want = DoneByReview

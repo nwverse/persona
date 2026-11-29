@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
@@ -53,6 +54,52 @@ func setTestTodoLinkRole(t *testing.T, s *Service, todoID, u, role string) {
 	t.Helper()
 	if _, err := s.store().(*repositorystore.Store).SetTodoRepositoryLinkRole(t.Context(), todoID, u, role); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestAcceptanceRejectsRepositoryLinksChangedDuringVerification(t *testing.T) {
+	for _, edit := range []string{"add delivery", "promote reference"} {
+		t.Run(edit, func(t *testing.T) {
+			s, todo, forge := linkRoleTask(t)
+			st := s.store().(*repositorystore.Store)
+			links := []repository.LinkInput{{URL: ownDeliveryPR, Role: repository.LinkRoleDelivery}}
+			if edit == "promote reference" {
+				links = append(links, repository.LinkInput{URL: foreignPR, Role: repository.LinkRoleReference})
+			}
+			if _, _, err := st.ImportTodoRepositoryLinkDetails(t.Context(), todo.ID, links, "explicit"); err != nil {
+				t.Fatal(err)
+			}
+			forge.merged = true
+			var changed bool
+			s.deploy.forge = scopeChangeForge{forge, func() {
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
+				var err error
+				if edit == "add delivery" {
+					_, _, err = st.ImportTodoRepositoryLinkDetails(ctx, todo.ID,
+						[]repository.LinkInput{{URL: foreignPR, Role: repository.LinkRoleDelivery}}, "explicit")
+				} else {
+					_, err = st.SetTodoRepositoryLinkRole(ctx, todo.ID, foreignPR, repository.LinkRoleDelivery)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				changed = true
+			}}
+			_, err := acceptReview(s, todo.ID, nil)
+			if !changed || err == nil || !strings.Contains(err.Error(), "retry the review") {
+				t.Fatalf("acceptance used stale proof: edited=%v, err=%v", changed, err)
+			}
+			row, err := st.GetTodo(t.Context(), todo.ID)
+			if err != nil || row.DoneAt != nil || todoNow(s, todo.ID).Supervision.State == reviewAccepted {
+				t.Fatalf("stale proof committed acceptance: row=%+v, err=%v", row, err)
+			}
+
+			s.deploy.forge = forge
+			if _, err := acceptReview(s, todo.ID, nil); err != nil {
+				t.Fatalf("acceptance with fresh verification: %v", err)
+			}
+		})
 	}
 }
 

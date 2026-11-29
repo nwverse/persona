@@ -9,6 +9,9 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+// ErrTodoRepositoryRevision means delivery must be checked against the current repository links.
+var ErrTodoRepositoryRevision = errors.New("todo repository links changed during delivery verification; retry the review")
+
 // TodoSupervisionRow is a supervised task's ledger (#3124): its supervisor (the conversation that handed it out),
 // what done means, how long it should take, and its review: State "" while it goes on, then pending_review, accepted,
 // rework (Round counts them), needs_user or cancelled. Reviews is the assistant's reviews, oldest first, as it wrote
@@ -174,14 +177,26 @@ func ReviewDoneTodoTx(ctx context.Context, tx pgx.Tx, id, reason string, accepte
 	return reviewDoneTodo(ctx, tx, id, reason, accepted, at)
 }
 
-// ReviewTodo commits the ledger, closure and any result notice together. The final guard runs after
-// the tentative writes, so a refusal also rolls back the notice.
-func (d *DB) ReviewTodo(ctx context.Context, id, reason string, accepted bool, at time.Time, ledger *TodoSupervisionRow, notice *FeedRow, guard func() error) (*TodoRow, bool, error) {
+// ReviewTodo checks the repository revision used to verify delivery, then commits the ledger, closure and result
+// notice together. The final guard runs after the tentative writes, so a refusal also rolls back the notice.
+func (d *DB) ReviewTodo(ctx context.Context, id, reason string, accepted bool, at time.Time, ledger *TodoSupervisionRow, notice *FeedRow, repoRevision *int64, guard func() error) (*TodoRow, bool, error) {
 	tx, err := d.pool.Begin(ctx)
 	if err != nil {
 		return nil, false, err
 	}
 	defer tx.Rollback(context.WithoutCancel(ctx))
+	if repoRevision != nil {
+		if _, err := LockTodoTx(ctx, tx, id); err != nil {
+			return nil, false, err
+		}
+		current, err := todoRepositoryRevision(ctx, tx, id)
+		if err != nil {
+			return nil, false, err
+		}
+		if current != *repoRevision {
+			return nil, false, ErrTodoRepositoryRevision
+		}
+	}
 	row, closed, err := reviewDoneTodo(ctx, tx, id, reason, accepted, at)
 	if err != nil {
 		return nil, false, err

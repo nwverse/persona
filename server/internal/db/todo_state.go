@@ -183,9 +183,7 @@ func lockTodoState(ctx context.Context, tx pgx.Tx, prior TodoStateRow) error {
 		return ErrTodoStateConflict
 	}
 
-	var repoRevision int64
-	err = tx.QueryRow(ctx, `SELECT COALESCE((SELECT revision FROM todo_repository_sets WHERE todo_id = $1), 0)`, prior.id).
-		Scan(&repoRevision)
+	repoRevision, err := todoRepositoryRevision(ctx, tx, prior.id)
 	if err != nil {
 		return err
 	}
@@ -193,4 +191,12 @@ func lockTodoState(ctx context.Context, tx pgx.Tx, prior TodoStateRow) error {
 		return ErrTodoStateConflict
 	}
 	return nil
+}
+
+// todoRepositoryRevision is stable for the duration of a transaction holding the todo row lock.
+func todoRepositoryRevision(ctx context.Context, q queryRower, id string) (int64, error) {
+	var revision int64
+	err := q.QueryRow(ctx, `SELECT COALESCE((SELECT revision FROM todo_repository_sets WHERE todo_id = $1), 0)`, id).
+		Scan(&revision)
+	return revision, err
 }
