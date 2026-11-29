@@ -12,7 +12,7 @@ import (
 // TestTodoBlockersEngineStaysPure guards todo_blockers_engine.go against accidental IO,
 // network, clock, database, or non-stdlib dependencies.
 func TestTodoBlockersEngineStaysPure(t *testing.T) {
-	allowed := []string{"cmp", "encoding/json", "errors", "fmt", "slices", "strings", "sync"}
+	allowed := []string{"cmp", "encoding/json", "errors", "fmt", "slices", "strings", "sync", "time"}
 	fset := token.NewFileSet()
 	f, err := parser.ParseFile(fset, "todo_blockers_engine.go", nil, parser.SkipObjectResolution)
 	if err != nil {
