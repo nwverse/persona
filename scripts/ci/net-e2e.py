@@ -456,7 +456,8 @@ class DisposableHub:
     def pair_link(self, machine_id, add=True, deadline=None):
         cmd = [str(self.bindir / "personad"), "hub", "pair", "--machine", machine_id]
         if add:
-            cmd.append("--add")
+            # Give a display name distinct from id so hub nameAfterSystem never overwrites it with the host's OS hostname.
+            cmd += ["--add", "--name", machine_id.capitalize()]
         limit = deadline.remaining(30) if deadline else 30
         r = run(cmd, limit, cwd=self.work, env=self.env())
         if r.returncode != 0:
@@ -477,7 +478,7 @@ class DisposableHub:
         status, body = self.api(
             "POST",
             "/api/v1/auth/pair-codes",
-            body={"add": {"id": machine_id, "name": machine_id}},
+            body={"add": {"id": machine_id, "name": machine_id.capitalize()}},
             token=device_token,
         )
         check(status == 200, f"pending pair-code for {machine_id}: HTTP {status} {body[:300]}")
@@ -1277,7 +1278,8 @@ def run_phase_b_checks(rep, hub, pg, nodes, services, bindir, work, tmp_dir, res
     check(len(socks_done) >= 1, f"expected >=1 done socks row with bytes & times, got {socks_done}")
 
     expected_refusals = [
-        ("net_not_exposed", dict(from_machine="alpha", to_machine="beta", port=unexposed_port, state="refused", code="net_not_exposed")),
+        ("net_not_exposed ssh-proxy", dict(from_machine="alpha", to_machine="beta", port=unexposed_port, via="ssh-proxy", state="refused", code="net_not_exposed")),
+        ("net_not_exposed socks", dict(from_machine="alpha", to_machine="beta", port=unexposed_port, via="socks", state="refused", code="net_not_exposed")),
         ("net_work gamma->beta", dict(from_machine="gamma", to_machine="beta", port=http_port, state="refused", code="net_work")),
         ("net_work alpha->gamma", dict(from_machine="alpha", to_machine="gamma", port=http_port, state="refused", code="net_work")),
         ("net_pending delta->beta", dict(from_machine="delta", to_machine="beta", port=http_port, state="refused", code="net_pending")),
@@ -1291,8 +1293,13 @@ def run_phase_b_checks(rep, hub, pg, nodes, services, bindir, work, tmp_dir, res
           f"missing cut/net_work audit row {tun_work_id} with bytes & times")
     check(bool(has_row(id=tun_rev_id, state="cut", code="net_credential_revoked", need_bytes=True)),
           f"missing cut/net_credential_revoked audit row {tun_rev_id} with bytes & times")
-    rep.record("audit GET /api/v1/net/audit", True,
-               f"{len(rows)} rows total: done(ssh={len(ssh_done)},fwd={len(fwd_done)},socks={len(socks_done)}), 6 refusals, 2 cuts")
+    refused_count = sum(1 for r in rows if r.get("state") == "refused")
+    cut_count = sum(1 for r in rows if r.get("state") == "cut")
+    rep.record(
+        "audit GET /api/v1/net/audit",
+        True,
+        f"{len(rows)} rows total: done(ssh={len(ssh_done)},fwd={len(fwd_done)},socks={len(socks_done)}), {refused_count} refused, {cut_count} cut",
+    )
 
     # `persona-node net audit` on alpha shows only alpha's own rows.
     r_aud = alpha.run_net(["audit", "--limit", "100"], deadline)
