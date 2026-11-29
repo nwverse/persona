@@ -4695,7 +4695,7 @@ nonisolated struct SlotRow: View, Equatable {
                         VStack(alignment: .trailing, spacing: Theme.Space.xs) {
                             AgentTimeText(time: time, fallback: session.updatedAt, font: Theme.Font.label)
                             sourceLabel
-                            if session.state == .needsYou && !muted && !hideState && !pendingCount { BUIPill(session.state.label, tone: .custom(ink: StatusPalette.needsYou.text, fill: StatusPalette.needsYou.tint)) }
+                            if session.agentView.phase == .needsYou && !muted && !hideState && !pendingCount { BUIPill(AgentViewWords.needsYou, tone: .custom(ink: StatusPalette.needsYou.text, fill: StatusPalette.needsYou.tint)) }
                             if showsReviewWord {
                                 let tone = session.stateTone(muted: muted)
                                 BUIPill(session.stateLabel(muted: muted), tone: .custom(ink: tone.text, fill: tone.tint))
@@ -4744,7 +4744,7 @@ nonisolated struct SlotRow: View, Equatable {
                         VStack(alignment: .leading, spacing: Theme.Space.xs) {
                             // Ultracode's mark right after the title's last word while it is on (#1307).
                             UltracodeMark.after(rowTitle, on: ultracodeMark)
-                                .font(session.state == .unread ? Theme.Font.bodyHeavy : Theme.Font.bodyStrong)
+                                .font(session.agentView.isUnseen ? Theme.Font.bodyHeavy : Theme.Font.bodyStrong)
                                 .lineLimit(2)
                                 .fixedSize(horizontal: false, vertical: true)
                                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -4817,8 +4817,8 @@ nonisolated struct SlotRow: View, Equatable {
 
     @MainActor private var metaText: Text {
         var parts: [Text] = []
-        if session.state == .needsYou && !muted && !hideState && !pendingCount {
-            parts.append(Text(session.state.label).fontWeight(.semibold).foregroundStyle(session.state.tone.text))
+        if session.agentView.phase == .needsYou && !muted && !hideState && !pendingCount {
+            parts.append(Text(AgentViewWords.needsYou).fontWeight(.semibold).foregroundStyle(StatusPalette.needsYou.text))
         }
         if showsReviewWord {
             parts.append(Text(session.stateLabel(muted: muted)).fontWeight(.semibold).foregroundStyle(session.stateTone(muted: muted).text))
@@ -5025,7 +5025,7 @@ nonisolated struct CompactSlotRow: View, Equatable {
             .scaledFrame(width: CompactList.mark)
             HStack(alignment: .firstTextBaseline, spacing: CompactList.gap) {
                 Text(rowTitle)
-                    .font(session.state == .unread ? CompactList.titleUnread : CompactList.title)
+                    .font(session.agentView.isUnseen ? CompactList.titleUnread : CompactList.title)
                     .lineLimit(1)
                     .layoutPriority(1)
                 // Claude Code's ultracode on (#1307): its mark right after the title, never cut.

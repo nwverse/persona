@@ -14,8 +14,6 @@ import Observation
     /// Incremented whenever `counts` is replaced by a hub answer or cleared, so views can key local adjustments
     /// to the exact counts snapshot (#13524).
     private(set) var countsGeneration: UInt64 = 0
-    /// IDs whose unread count was already deducted from the current `counts` by `keepSeen` (#13524).
-    private(set) var seenAdjustedUnreadIDs: Set<String> = []
     /// IDs whose rows arrived in the same answer as `counts`; nil means a separate, authoritative counts read.
     @ObservationIgnored private var countRowIDs: Set<String>?
     private(set) var total = 0
@@ -424,7 +422,6 @@ import Observation
     private func setHubCounts(_ value: SessionListCounts?) {
         counts = value
         countsGeneration &+= 1
-        seenAdjustedUnreadIDs = []
     }
 
     private func unique(_ rows: [Row]) -> [Row] {
@@ -433,8 +430,3 @@ import Observation
     }
 }
 
-extension SessionListModel where Row == Session {
-    /// Pending local receipts change nothing in this window: its rows and counts stay as the hub sent them until its
-    /// next answer says they are seen (an optimistic update never invents a state, docs/plans/plan-typed-core.md 2.4).
-    func keepSeen(where marked: (Session) -> Bool) {}
-}

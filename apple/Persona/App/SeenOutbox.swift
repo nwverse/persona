@@ -87,14 +87,8 @@ nonisolated struct SeenOutbox {
         Array(marks.filter { key, m in key.group == group && m.recordedAt == nil && !m.answered && !expired(m, now) }.keys)
     }
 
-    /// Whether this row still carries the pre-open `seen_at` and its mark has not expired.
-    func holds(_ session: Session, at now: Date) -> Bool {
-        guard let mark = marks[session.key], !expired(mark, now) else { return false }
-        return session.seenAt == mark.seenBefore
-    }
-
     /// Lists from the hub landing: new activity ends a mark; the first proof of recording starts its settling window;
-    /// rows with the pre-open `seen_at` stay seen. Lists of other machines leave their marks alone. `dropMissing` is
+    /// rows keep the hub's state. Lists of other machines leave their marks alone. `dropMissing` is
     /// false for partial/paged landings (e.g. `roots=1` or child fetches) so marks on folded side sessions are not
     /// wiped by a root page (#13524).
     mutating func land(_ lists: [MachineRef: [Session]], at now: Date, dropMissing: Bool = true) -> [MachineRef: [Session]] {
@@ -113,7 +107,7 @@ nonisolated struct SeenOutbox {
                 let s = list[i]
                 let recorded = (s.seenAt ?? .distantPast) > (mark.seenBefore ?? .distantPast)
                 let newTurn = (s.updatedAt ?? .distantPast) > (mark.updatedBefore ?? .distantPast).addingTimeInterval(Self.sameTurn)
-                if newTurn || s.state == .working || s.state == .needsYou {
+                if newTurn || s.agentView.phase == .working || s.agentView.phase == .needsYou {
                     marks[key] = nil
                 } else if recorded {
                     if marks[key]?.recordedAt == nil { marks[key]?.recordedAt = now }

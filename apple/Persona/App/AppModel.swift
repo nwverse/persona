@@ -4527,7 +4527,6 @@ final class AppModel {
         sendSeen(key)
         // The rows keep the state the hub gave them until its next list says they are seen: an optimistic update never
         // invents a state (docs/plans/plan-typed-core.md 2.4). Only the place a row was shown in is held here.
-        var machineChanged = false
         if let list = sessionsByMachine[key.machineRef], let i = list.firstIndex(where: { $0.sessionID == key.sessionID }),
            list[i].needsSeen() {
             let unseen = list[i].agentView.isUnseen
@@ -4545,11 +4544,7 @@ final class AppModel {
                     if seenThisVisit[key] != place { seenThisVisit[key] = place }
                 }
             }
-            machineChanged = true
-        }
-        if machineChanged {
             seenRevision &+= 1
-            sessionLists.markSeen([key], model: self)
         }
     }
 
@@ -4599,12 +4594,6 @@ final class AppModel {
     func releaseAllSeen(keeping shown: [SessionKey: AgentListOrder.Held] = [:]) {
         shownThisVisit = seenRows == .stay ? shown : [:]
         if !seenThisVisit.isEmpty { seenThisVisit = [:] }
-    }
-
-    func keepSeen(in list: SessionListModel<Session>) {
-        guard !seenOutbox.marks.isEmpty else { return }
-        let now = Date()
-        list.keepSeen { seenOutbox.holds($0, at: now) }
     }
 
     /// Retire marks and their held row when their pairing is forgotten. Reconnecting keeps both.
@@ -4665,7 +4654,6 @@ final class AppModel {
         guard !unread.isEmpty else { return }
         for key in unread { sendSeen(key) }
         seenRevision &+= 1
-        sessionLists.markSeen(unread, model: self)
         Haptics.success()
     }
 
