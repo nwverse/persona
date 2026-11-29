@@ -64,7 +64,13 @@ import { initI18n, t } from "../../../i18n";
 import { resetManagerChoice, setRosterDefault } from "../../../lib/manager-choice";
 import { loadRoster, resetRoster } from "../../../lib/managers";
 import { filterSourcesGraph, type SourcesGraph } from "../../../lib/sources-graph";
-import type { BindingMatch, ExternalPolicy, ExternalRef } from "../../../features/external-sources/api";
+import {
+  readExternalPoliciesBatch,
+  resetExternalPolicyBatchSupport,
+  type BindingMatch,
+  type ExternalPolicy,
+  type ExternalRef,
+} from "../../../features/external-sources/api";
 import { refKey } from "../../../features/external-sources/draft";
 import { formatPolicySummary, PolicySummaryGroup, PolicySummaryRow } from "../../../features/external-sources/PolicySummaryRow";
 import { SourcesUI } from "../../subscriptions/SourcesUI";
@@ -146,6 +152,7 @@ beforeEach(async () => {
   await initI18n("en");
   resetManagerChoice();
   resetRoster();
+  resetExternalPolicyBatchSupport();
   setRosterDefault("assistant");
   state.features = ["connectors", "lark", "module.mail", "source_subscriptions", "inbox_sources", "inbox_sources_graph"];
   state.askCalls = [];
@@ -172,6 +179,7 @@ afterEach(async () => {
   vi.unstubAllGlobals();
   resetManagerChoice();
   resetRoster();
+  resetExternalPolicyBatchSupport();
   await initI18n("zh-Hans");
 });
 
@@ -596,5 +604,149 @@ describe("IntegrationsFlow secondary tabs, graph filters, explicit assistant sco
     );
     await wait(() => expect(host.querySelector('[data-sources-graph-legend]')).not.toBeNull());
     expect(host.querySelector('[data-graph-filter="idle"]')).toBeNull();
+  });
+});
+
+describe("batched external-source policy reads and old-hub fallback", () => {
+  it("chunks >100 refs into 100-item POST /assistant/external-source-policies/batch calls with explicit manager header", async () => {
+    const batchChunks: { manager: string | null; count: number }[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (address: string, options: RequestInit = {}) => {
+      const url = new URL(address, "https://app.example.test");
+      const path = url.pathname.replace(/^\/api\/v1/, "");
+      const manager = new Headers(options.headers).get("X-Persona-Manager");
+      if (path === "/managers") {
+        return ok({
+          default: "assistant",
+          managers: [
+            { id: "assistant", name: "Home", online: true },
+            { id: "work-assistant", name: "Work", online: true },
+          ],
+        });
+      }
+      if (path === "/assistant/external-source-policies/batch" && options.method === "POST") {
+        const body = JSON.parse(String(options.body ?? "{}")) as { external_refs: ExternalRef[] };
+        batchChunks.push({ manager, count: body.external_refs.length });
+        return ok({
+          policies: body.external_refs.map((ref) => ({
+            external_ref: ref,
+            policy: ref.channel === "acct-0" ? { mode: "realtime" } : {},
+          })),
+        });
+      }
+      return ok({});
+    }));
+
+    await loadRoster();
+    const refs: ExternalRef[] = [
+      ...Array.from({ length: 105 }, (_, i) => ({ provider: "mail", channel: `acct-${i}` })),
+      { provider: "mail", channel: "acct-0" }, // duplicate should be deduplicated
+    ];
+    const result = await readExternalPoliciesBatch("work-assistant", refs);
+
+    expect(batchChunks).toEqual([
+      { manager: "work-assistant", count: 100 },
+      { manager: "work-assistant", count: 5 },
+    ]);
+    expect(result.policies).toHaveLength(105);
+    expect(result.policies[0]?.policy).toEqual({ mode: "realtime" });
+  });
+
+  it.each([404, 405, 501])("silently falls back to per-ref GET on HTTP %i and remembers degradation for the session", async (status) => {
+    let batchCalls = 0;
+    let singleCalls = 0;
+    vi.stubGlobal("fetch", vi.fn(async (address: string) => {
+      const url = new URL(address, "https://app.example.test");
+      const path = url.pathname.replace(/^\/api\/v1/, "");
+      if (path === "/managers") {
+        return ok({ default: "assistant", managers: [{ id: "assistant", name: "Home", online: true }] });
+      }
+      if (path === "/assistant/external-source-policies/batch") {
+        batchCalls += 1;
+        return new Response(status === 404 ? "404 page not found" : "", { status });
+      }
+      if (path === "/assistant/external-source-policies") {
+        singleCalls += 1;
+        const ref = JSON.parse(url.searchParams.get("external_ref") ?? "null") as ExternalRef;
+        return ok({ external_ref: ref, policy: ref.provider === "github" ? { mode: "realtime" } : {} });
+      }
+      return ok({});
+    }));
+
+    await loadRoster();
+    const refs: ExternalRef[] = [{ provider: "github" }, { provider: "lark" }];
+    const first = await readExternalPoliciesBatch("assistant", refs);
+    expect(batchCalls).toBe(1);
+    expect(singleCalls).toBe(2);
+    expect(first.policies.map((p) => p.policy.mode)).toEqual(["realtime", undefined]);
+
+    // Second call skips /batch completely because degradation is remembered for this session.
+    const second = await readExternalPoliciesBatch("assistant", refs);
+    expect(batchCalls).toBe(1);
+    expect(singleCalls).toBe(4);
+    expect(second.policies).toHaveLength(2);
+  });
+
+  it("eliminates N+1 policy GET requests in IntegrationsFlow Rules tab via a single batch POST", async () => {
+    let batchCalls = 0;
+    let singleGetCalls = 0;
+    const batchManagers: (string | null)[] = [];
+    const policies = new Map<string, ExternalPolicy>([
+      [refKey({ provider: "github" }), { mode: "realtime", action_role: "owner" }],
+      [refKey({ provider: "lark" }), { mode: "digest", digest_interval_minutes: 30 }],
+      [refKey({ provider: "subscription" }), {}],
+    ]);
+
+    vi.stubGlobal("fetch", vi.fn(async (address: string, options: RequestInit = {}) => {
+      const url = new URL(address, "https://app.example.test");
+      const path = url.pathname.replace(/^\/api\/v1/, "");
+      const manager = new Headers(options.headers).get("X-Persona-Manager");
+      if (path === "/managers") {
+        return ok({
+          default: "assistant",
+          managers: [
+            { id: "assistant", name: "Home", online: true },
+            { id: "work-assistant", name: "Work", online: true },
+          ],
+        });
+      }
+      if (path === "/mail/accounts") return ok({ accounts: [] });
+      if (path === "/assistant") return ok({ inbox_todo_forward: false });
+      if (path === "/assistant/external-source-bindings/summary") {
+        return ok({ bindings: [], total_count: 0, omitted_done_count: 0, done_only_supported: true });
+      }
+      if (path === "/assistant/external-source-policies/batch" && options.method === "POST") {
+        batchCalls += 1;
+        batchManagers.push(manager);
+        const body = JSON.parse(String(options.body ?? "{}")) as { external_refs: ExternalRef[] };
+        return ok({
+          policies: body.external_refs.map((ref) => ({
+            external_ref: ref,
+            policy: policies.get(refKey(ref)) ?? {},
+          })),
+        });
+      }
+      if (path === "/assistant/external-source-policies" && (options.method ?? "GET") === "GET") {
+        singleGetCalls += 1;
+        const ref = JSON.parse(url.searchParams.get("external_ref") ?? "null") as ExternalRef;
+        return ok({ external_ref: ref, policy: policies.get(refKey(ref)) ?? {} });
+      }
+      return ok({});
+    }));
+
+    await loadRoster();
+    await render(<IntegrationsFlow manager="work-assistant" reloadKey={0} tab="rules" />);
+
+    await wait(() => {
+      expect(host.querySelector(`[data-policy-summary='${refKey({ provider: "github" })}']`)?.textContent)
+        .toBe("Send immediately · Handle updates");
+      expect(host.querySelector(`[data-policy-summary='${refKey({ provider: "lark" })}']`)?.textContent)
+        .toBe("Send a digest (every 30 min)");
+      expect(host.querySelector(`[data-policy-summary='${refKey({ provider: "subscription" })}']`)?.textContent)
+        .toBe("Follows Persona default");
+    });
+
+    expect(batchCalls).toBe(1);
+    expect(singleGetCalls).toBe(0);
+    expect(batchManagers).toEqual(["work-assistant"]);
   });
 });

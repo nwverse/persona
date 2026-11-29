@@ -1,7 +1,8 @@
 // Wire types for the external source bindings and policies endpoints.
-import { ApiError, enc } from "../../lib/api";
+import { ApiError, credentialOwner, enc, onCredentialChange } from "../../lib/api";
 import type { LeaderInfo } from "../../lib/direction-names";
 import { bindScopedAssistant, ownedAssistant } from "../../lib/scoped-assistant-api";
+import { onHubEvent } from "../../lib/store";
 
 export interface ExternalNode {
   kind: string;
@@ -88,15 +89,45 @@ export interface EffectivePolicy extends PolicyBaseline {
   external_ref: ExternalRef;
 }
 
-interface ScopedPolicy {
+export interface ExternalScopedPolicy {
   external_ref: ExternalRef;
   policy: ExternalPolicy;
 }
 
+export interface ExternalPolicyBatchReadResponse {
+  policies: ExternalScopedPolicy[];
+}
+
+export const EXTERNAL_POLICY_BATCH_MAX = 100;
+
 const BINDINGS = "/assistant/external-source-bindings";
 const POLICIES = "/assistant/external-source-policies";
 
-function externalClient(manager: string, family: "bindings" | "policies" | "directions") {
+const batchPolicyUnsupportedSessions = new Set<string>();
+onCredentialChange(() => batchPolicyUnsupportedSessions.clear());
+onHubEvent("hello", () => batchPolicyUnsupportedSessions.clear());
+
+/** Resets remembered batch-policy fallback state (primarily for tests). */
+export function resetExternalPolicyBatchSupport() {
+  batchPolicyUnsupportedSessions.clear();
+}
+
+function batchPolicySessionKey(manager: string): string {
+  return `${globalThis.location?.origin ?? ""}|${credentialOwner()}|${manager}`;
+}
+
+function externalRefCanonicalKey(ref: ExternalRef): string {
+  return JSON.stringify([
+    ref.provider,
+    ref.channel ?? "",
+    ref.container?.kind ?? "",
+    ref.container?.id ?? "",
+    ref.item?.kind ?? "",
+    ref.item?.id ?? "",
+  ]);
+}
+
+function externalClient(manager: string, family: "bindings" | "policies" | "policies-batch" | "directions") {
   return bindScopedAssistant(ownedAssistant(manager), { kind: "external-sources", id: family });
 }
 
@@ -111,6 +142,15 @@ function withQuery(path: string, params: Record<string, string | undefined>) {
 export function isExternalSourcesUnsupported(error: unknown): boolean {
   return error instanceof ApiError && error.status === 404 &&
     (!error.isJson || !error.code || error.code === "not_found");
+}
+
+/** Whether a hub does not implement POST /assistant/external-source-policies/batch yet. */
+export function isBatchPolicyUnsupported(error: unknown): boolean {
+  return error instanceof ApiError && (
+    error.status === 405 ||
+    error.status === 501 ||
+    (error.status === 404 && (!error.isJson || !error.code || error.code === "not_found"))
+  );
 }
 
 export function listExternalBindings(
@@ -254,12 +294,82 @@ export async function externalFinishedBindingSummary(
 
 export function readExternalPolicy(manager: string, ref: ExternalRef, signal?: AbortSignal) {
   const client = externalClient(manager, "policies");
-  return client.read<ScopedPolicy>(withQuery(POLICIES, { external_ref: JSON.stringify(ref) }), { signal });
+  return client.read<ExternalScopedPolicy>(withQuery(POLICIES, { external_ref: JSON.stringify(ref) }), { signal });
+}
+
+async function readExternalPoliciesFallback(
+  manager: string,
+  refs: readonly ExternalRef[],
+  signal?: AbortSignal,
+): Promise<ExternalPolicyBatchReadResponse> {
+  const settled = await Promise.allSettled(refs.map((ref) => readExternalPolicy(manager, ref, signal)));
+  signal?.throwIfAborted();
+  const policies: ExternalScopedPolicy[] = [];
+  let firstError: unknown;
+  for (const result of settled) {
+    if (result.status === "fulfilled") policies.push(result.value);
+    else if (firstError === undefined) firstError = result.reason;
+  }
+  if (policies.length === 0 && firstError !== undefined) throw firstError;
+  return { policies };
+}
+
+/**
+ * Reads sparse external-source policies for multiple refs using POST /assistant/external-source-policies/batch
+ * (chunked to 100 refs per request). Silently falls back to per-ref GET requests when talking to an older hub
+ * (HTTP 404/405/501) and remembers the fallback for the current hub session.
+ */
+export async function readExternalPoliciesBatch(
+  manager: string,
+  refs: readonly ExternalRef[],
+  signal?: AbortSignal,
+): Promise<ExternalPolicyBatchReadResponse> {
+  const uniqueRefs: ExternalRef[] = [];
+  const seen = new Set<string>();
+  for (const ref of refs) {
+    const key = externalRefCanonicalKey(ref);
+    if (!seen.has(key)) {
+      seen.add(key);
+      uniqueRefs.push(ref);
+    }
+  }
+  if (uniqueRefs.length === 0) return { policies: [] };
+  signal?.throwIfAborted();
+
+  const sessionKey = batchPolicySessionKey(manager);
+  if (batchPolicyUnsupportedSessions.has(sessionKey)) {
+    return readExternalPoliciesFallback(manager, uniqueRefs, signal);
+  }
+
+  const client = externalClient(manager, "policies-batch");
+  const policies: ExternalScopedPolicy[] = [];
+  for (let offset = 0; offset < uniqueRefs.length; offset += EXTERNAL_POLICY_BATCH_MAX) {
+    signal?.throwIfAborted();
+    const chunk = uniqueRefs.slice(offset, offset + EXTERNAL_POLICY_BATCH_MAX);
+    try {
+      const response = await client.request<ExternalPolicyBatchReadResponse>(`${POLICIES}/batch`, {
+        method: "POST",
+        json: { external_refs: chunk },
+        signal,
+      });
+      if (!response || !Array.isArray(response.policies)) {
+        return readExternalPoliciesFallback(manager, uniqueRefs, signal);
+      }
+      policies.push(...response.policies);
+    } catch (error) {
+      if (isBatchPolicyUnsupported(error)) {
+        batchPolicyUnsupportedSessions.add(sessionKey);
+        return readExternalPoliciesFallback(manager, uniqueRefs, signal);
+      }
+      throw error;
+    }
+  }
+  return { policies };
 }
 
 export function saveExternalPolicy(manager: string, ref: ExternalRef, policy: ExternalPolicy) {
   const client = externalClient(manager, "policies");
-  return client.request<ScopedPolicy>(withQuery(POLICIES, { external_ref: JSON.stringify(ref) }), {
+  return client.request<ExternalScopedPolicy>(withQuery(POLICIES, { external_ref: JSON.stringify(ref) }), {
     method: "PUT", json: policy,
   });
 }
