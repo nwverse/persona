@@ -2,6 +2,7 @@ package assistant
 
 import (
 	"context"
+	"encoding/json"
 	"slices"
 	"strings"
 	"testing"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 // #10089: an agent that only sleeps and checks a status keeps its session moving, so `stalled` never comes; the
@@ -142,6 +144,125 @@ func TestNoProgressNotRaisedOnRealProgress(t *testing.T) {
 	if _, ok := (&Service{}).noProgressSignal(task, stopped, base.Add(time.Hour)); ok {
 		t.Fatal("a stopped agent raised no_progress")
 	}
+}
+
+// After a delivery PR exists, alternating sleep and read-only PR status checks are polling, not progress, and use the
+// short post-PR window. act_pr_create alone starts that window too.
+func TestNoProgressPostPRPollingUsesShortWindow(t *testing.T) {
+	base := time.Date(2026, 11, 17, 10, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name string
+		task Todo
+		at0  string
+	}{
+		{
+			name: "recorded open PR",
+			task: Todo{ID: "t", PRURL: "https://github.com/o/r/pull/123",
+				PRStatus:    &TodoPRStatus{URL: "https://github.com/o/r/pull/123", State: "open"},
+				Supervision: &Supervision{Supervisor: "main", ExpectMinutes: 10}},
+		},
+		{
+			name: "act_pr_create",
+			task: Todo{ID: "t", Supervision: &Supervision{Supervisor: "main", ExpectMinutes: 10}},
+			at0:  transcript.Activity("Bash", json.RawMessage(`{"command":"gh pr create --title x"}`)),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &Service{}
+			for i := 0; i <= 10; i++ {
+				activity := pollActivity(i)
+				if i == 0 && tc.at0 != "" {
+					activity = tc.at0
+				}
+				c := spinning(base, i, activity)
+				now := base.Add(time.Duration(i) * time.Minute)
+				g, ok := s.noProgressSignal(tc.task, c, now)
+				switch {
+				case i < 10 && ok:
+					t.Fatalf("minute %d: post-PR polling raised early: %+v", i, g)
+				case i == 10 && !ok:
+					t.Fatalf("minute %d: post-PR polling did not raise", i)
+				}
+			}
+		})
+	}
+}
+
+// Test/build work remains real progress even after a PR exists: the short post-PR window restarts at the build/test and
+// must not kill a legitimate active task.
+func TestNoProgressPostPRDoesNotPenalizeActiveWork(t *testing.T) {
+	base := time.Date(2026, 11, 17, 10, 0, 0, 0, time.UTC)
+	task := Todo{ID: "t", PRURL: "https://github.com/o/r/pull/123",
+		Supervision: &Supervision{Supervisor: "main", ExpectMinutes: 10}}
+	for _, active := range []string{"在跑测试", "在编译"} { // i18n-ignore: node activity
+		t.Run(active, func(t *testing.T) {
+			s := &Service{}
+			for i := 0; i <= 20; i++ {
+				activity := pollActivity(i)
+				if i == 10 {
+					activity = active
+				}
+				c := spinning(base, i, activity)
+				g, ok := s.noProgressSignal(task, c, base.Add(time.Duration(i)*time.Minute))
+				switch {
+				case i < 20 && ok:
+					t.Fatalf("minute %d: active work did not reset the post-PR window: %+v", i, g)
+				case i == 20 && !ok:
+					t.Fatal("polling after the active work did not raise")
+				}
+			}
+		})
+	}
+}
+
+// A closed or merged delivery PR is not a post-PR wait: the ordinary no-progress window still applies.
+func TestNoProgressPostPRWindowRequiresOpenPR(t *testing.T) {
+	base := time.Date(2026, 11, 17, 10, 0, 0, 0, time.UTC)
+	task := Todo{ID: "t", PRURL: "https://github.com/o/r/pull/123",
+		PRStatus:    &TodoPRStatus{URL: "https://github.com/o/r/pull/123", State: "merged"},
+		Supervision: &Supervision{Supervisor: "main", ExpectMinutes: 10}}
+	s := &Service{}
+	var c proto.Session
+	for i := 0; i <= 10; i++ {
+		c = spinning(base, i, pollActivity(i))
+		if g, ok := s.noProgressSignal(task, c, base.Add(time.Duration(i)*time.Minute)); ok {
+			t.Fatalf("minute %d: terminal PR used the post-PR window: %+v", i, g)
+		}
+	}
+	if g, ok := s.noProgressSignal(task, c, base.Add(30*time.Minute)); !ok {
+		t.Fatal("terminal PR polling did not use the ordinary 30-minute window")
+	} else if g.Minutes != 30 {
+		t.Fatalf("terminal PR signal = %+v", g)
+	}
+}
+
+// A reused Agent session starts a new task without inheriting the previous task's post-PR window.
+func TestNoProgressPostPRWindowDoesNotLeakAcrossTasks(t *testing.T) {
+	base := time.Date(2026, 11, 17, 10, 0, 0, 0, time.UTC)
+	first := Todo{ID: "first", PRURL: "https://github.com/o/r/pull/1",
+		Supervision: &Supervision{Supervisor: "main", ExpectMinutes: 10}}
+	second := Todo{ID: "second", Supervision: &Supervision{Supervisor: "main", ExpectMinutes: 10}}
+	s := &Service{}
+	for i := 0; i <= 10; i++ {
+		c := spinning(base, i, pollActivity(i))
+		if _, ok := s.noProgressSignal(first, c, base.Add(time.Duration(i)*time.Minute)); i == 10 && !ok {
+			t.Fatal("the first task's post-PR polling did not raise")
+		}
+	}
+	s.progressMade("box", "s1", base.Add(10*time.Minute))
+	for i := 11; i <= 20; i++ {
+		c := spinning(base, i, pollActivity(i))
+		if g, ok := s.noProgressSignal(second, c, base.Add(time.Duration(i)*time.Minute)); ok {
+			t.Fatalf("minute %d: the next task inherited the prior task's post-PR window: %+v", i, g)
+		}
+	}
+}
+
+func pollActivity(i int) string {
+	if i%2 == 0 {
+		return transcript.Activity("sleep", json.RawMessage(`{"duration":"1s"}`))
+	}
+	return transcript.Activity("Bash", json.RawMessage(`{"command":"gh pr view 123"}`))
 }
 
 // Through the hub's supervision loop: a supervised task's agent that only sleeps and polls reaches its supervisor as

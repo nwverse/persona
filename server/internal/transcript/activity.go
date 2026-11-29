@@ -130,6 +130,7 @@ type commandRule struct {
 // go build && go test), releases before builds (release.sh archives).
 var commandRules = []commandRule{
 	{lazyre.New(`\bgh\s+(pr\s+checks|run\s+(watch|view|list))\b|statuscheckrollup|\bgh\s+pr\s+view\b.*\bchecks\b`), "在等 CI"},
+	{lazyre.New(`\bgh\s+(pr\s+(view|status|list)|issue\s+(view|list))\b`), "在等待"},
 	{lazyre.New(`\bgh\s+pr\s+create\b`), "在提 PR"},
 	{lazyre.New(`\bgh\s+pr\s+merge\b`), "在合并 PR"},
 	{lazyre.New(`\b(release|publish)\.(sh|py)\b|\b(npm|cargo)\s+publish\b|\basc_testflight\.py\b`), "在发版"},

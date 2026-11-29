@@ -19,12 +19,12 @@ import (
 // Progress starts a new stretch: a report_to_supervisor with evidence or a later step (reportNow), a done_when
 // criterion whose state or evidence changed (recordCriterionReports), the agent's own plan with more steps done or
 // another current step, a tool call that changes something (an edit, a write, a commit, a push, a PR opened or merged,
-// a release, a deploy), and a message from the user or the supervisor. Transcript writes, reports without evidence and
-// reading, searching, building or testing are not progress by themselves.
+// a release, a deploy), a real build or test, and a message from the user or the supervisor. Transcript writes, reports
+// without evidence and reading or searching are not progress by themselves.
 //
 // Each tool call the hub sees (a new ActivityAt, from the session lists and the supervision pass) counts once; it is a
-// wait when its activity is waiting (sleep, until, while, wait, ScheduleWakeup, Monitor, background output) or checking
-// CI, or when it says the same as an earlier call of the stretch. The signal comes for a working agent once the
+// wait when its activity is waiting (sleep, until, while, wait, ScheduleWakeup, Monitor, background output), checking CI
+// or PR/issue state, or when it says the same as an earlier call of the stretch. The signal comes for a working agent once the
 // stretch is spinAfter old, the hub saw at least superviseSpinCalls calls in it, at least four in five were waits, and
 // the latest one is recent (an agent that went silent is `stalled`'s).
 //
@@ -36,6 +36,8 @@ var (
 	superviseSpinMin = 30 * time.Minute
 	// superviseSpinCalls is the least number of tool calls the hub must have seen in the stretch.
 	superviseSpinCalls = 4
+	// supervisePostPRSpin is the shorter no-progress window once an open delivery PR is in hand or was created.
+	supervisePostPRSpin = 10 * time.Minute
 	// superviseSpinIdle is how long an agent's watch is kept after it was last seen in a list.
 	superviseSpinIdle = 6 * time.Hour
 )
@@ -60,7 +62,9 @@ type spinWatch struct {
 	plan       bool // a plan was seen: planDone and planCur hold
 	planDone   int
 	planCur    string
-	bgSeen     bool // background work was observed at least once
+	postPR     bool   // an open delivery PR was created or is associated with the task
+	postPRTask string // the task whose open PR postPR describes; empty until a task binds it
+	bgSeen     bool   // background work was observed at least once
 	bg         bgProgressSnap
 	step       int // the latest step its reports named
 }
@@ -259,17 +263,22 @@ const (
 
 var (
 	waitActivities     = []string{"act_waiting", "act_waiting_task", "act_ci"}
-	progressActivities = []string{"act_edit", "act_write", "act_commit", "act_push", "act_pr_create", "act_pr_merge", "act_release", "act_deploy"}
+	progressActivities = []string{"act_edit", "act_write", "act_commit", "act_push", "act_pr_create", "act_pr_merge", "act_release", "act_deploy", "act_test", "act_build"}
 )
 
-// activityCall is what kind of call an activity line (transcript.Activity) says: its fixed line, or its verb.
-func activityCall(line string) int {
+func activityKey(line string) string {
 	key, _ := transcript.ActivityKey(line)
 	if key == "" {
 		if verb, _, ok := strings.Cut(line, " "); ok {
 			key, _ = transcript.ActivityKey(verb)
 		}
 	}
+	return key
+}
+
+// activityCall is what kind of call an activity line (transcript.Activity) says: its fixed line, or its verb.
+func activityCall(line string) int {
+	key := activityKey(line)
 	switch {
 	case slices.Contains(waitActivities, key):
 		return callWait
@@ -305,6 +314,10 @@ func (s *Service) observeProgress(c proto.Session, now time.Time) {
 	}
 	w.lastCall = *c.ActivityAt
 	line := strings.TrimSpace(c.Activity)
+	if activityKey(line) == "act_pr_create" {
+		w.postPR = true
+		w.postPRTask = ""
+	}
 	switch kind := activityCall(line); {
 	case kind == callProgress:
 		w.restart(now)
@@ -401,14 +414,47 @@ func (s *Service) noProgressSignal(t Todo, c proto.Session, now time.Time) (supe
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	w := b.m[[2]string{c.MachineID, c.SessionID}]
+	if w == nil {
+		return superviseSignal{}, false
+	}
+	if w.postPRTask != "" && w.postPRTask != t.ID {
+		w.postPR, w.postPRTask = false, ""
+	}
+	switch {
+	case openDeliveryPR(t):
+		w.postPR, w.postPRTask = true, t.ID
+	case t.PRURL != "":
+		w.postPR, w.postPRTask = false, ""
+	case w.postPR && w.postPRTask == "":
+		w.postPRTask = t.ID
+	}
 	expect := t.Supervision.ExpectMinutes
-	if w == nil || w.calls < superviseSpinCalls || w.waits*5 < w.calls*4 || now.Sub(w.since) < spinAfter(expect) ||
+	after := spinAfter(expect)
+	if w.postPR {
+		after = supervisePostPRSpin
+	}
+	if w.calls < superviseSpinCalls || w.waits*5 < w.calls*4 || now.Sub(w.since) < after ||
 		now.Sub(w.lastCall) > stallAfter(expect) {
 		return superviseSignal{}, false
 	}
 	g := superviseSignal{Todo: t.ID, Kind: sigNoProgress, Key: noProgressKey(c.SessionID, w.since), Machine: c.MachineID,
 		Session: c.SessionID, Minutes: int(now.Sub(w.since).Minutes()), Calls: w.calls, Waits: w.waits, Detail: w.topLines(3)}
 	return g, true
+}
+
+// openDeliveryPR reports whether t has a delivery PR whose current state is open or not yet known.
+func openDeliveryPR(t Todo) bool {
+	if t.PRURL == "" {
+		return false
+	}
+	p := t.PRStatus
+	if p == nil {
+		return true
+	}
+	if p.URL != "" && !sameReplyPR(p.URL, t.PRURL) {
+		return false
+	}
+	return p.State == "" || p.State == "open"
 }
 
 // noProgressHolds: g's stretch is still the one its agent is in (no progress came while it waited to go out).
