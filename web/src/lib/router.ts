@@ -7,6 +7,7 @@ import { BASE, stripBase } from "./base";
 import { decodeURIComponentSafe } from "./uri";
 import { moduleExtensionAt, moduleKBKindAt, modulePath, moduleRouteAt } from "../core/module-host";
 import { healthReadOnlyRoute } from "./health-archive";
+import { resetSeenVisit } from "./seen-rows";
 
 // Persona's main conversation is the front door (like the app, which opens on the assistant): `/` and `/persona` open it, `/persona/<id>` is
 // one conversation, `/persona/new` starts a one-off one, and "Overview" lives at `/overview`. `/extension/<id>/<ui>` is an extension's page
@@ -317,14 +318,27 @@ export function withWorkView(r: Route, work: boolean): Route {
 const listeners = new Set<() => void>();
 // A replace can change a page's history state without changing its address (#12055): route readers still draw again.
 let revision = 0;
+const pagePath = () => typeof location === "undefined" ? "" : location.pathname;
+let lastVisitPage = pagePath();
+
+function routeChanged() {
+  // Opening a panel or changing a view within a page keeps the reading order.
+  const page = pagePath();
+  if (page !== lastVisitPage) {
+    lastVisitPage = page;
+    resetSeenVisit(true);
+  }
+  revision++;
+  listeners.forEach((l) => l());
+}
+
 // The address Back / Forward last landed on, until a page takes it (takeReturn) or the app navigates on: a page that
 // remembers where it was scrolled puts it back only on a return, and a fresh visit starts at the top (#5133).
 let returnedTo = "";
 if (typeof addEventListener !== "undefined") {
   addEventListener("popstate", () => {
     returnedTo = location.pathname + location.search;
-    revision++;
-    listeners.forEach((l) => l());
+    routeChanged();
   });
 }
 
@@ -356,8 +370,7 @@ export function navigate(r: Route | string, replace = false, state: Record<strin
   if (replace) history.replaceState(state ?? history.state, "", to);
   else if (takeOverlayEntry()) history.replaceState(state, "", to);
   else history.pushState(state, "", to);
-  revision++;
-  listeners.forEach((l) => l());
+  routeChanged();
 }
 
 /** The route shows this agent's chat: its own address (/s/…) or its tab's (/t/…/<sid>). */
