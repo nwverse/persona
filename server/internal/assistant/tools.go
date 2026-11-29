@@ -248,7 +248,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		return s.toolConcernReport(ctx, machine, self, args) // concerns.go
 	case knowledgeSearchTool, knowledgeReadTool:
 		_, guest, err := s.guestOf(ctx, machine, self)
-		if err != nil || guest || s.isWorkMachine(machine) || isOutwardReader(ctx) {
+		if err != nil || guest || isOutwardReader(ctx) {
 			return "", errors.New("remote knowledge folders are only available in private sessions")
 		}
 		return s.toolKnowledgeFolder(ctx, name, args)
@@ -1091,9 +1091,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if !startTakesEffort(fit.agent) {
 			delete(params, "effort")
 		}
-		if !s.isWorkMachine(am.ID) {
-			params["prompt"] = params["prompt"].(string) + "\n\n" + s.taskHandoff(sctx, am.ID, fit)
-		}
+		params["prompt"] = params["prompt"].(string) + "\n\n" + s.taskHandoff(sctx, am.ID, fit)
 		if note != "" {
 			note = " Note: " + note + "."
 		}

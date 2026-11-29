@@ -281,11 +281,11 @@ func (s *Service) beginLogicalSwitch(ctx context.Context, machine, id string, p 
 	row, known := s.session(ctx, machine, id)
 	offlineSource := p.AllowOfflineSource && s.machinePhysicallyOffline(ctx, machine)
 	if !known {
-		if !offlineSource || !s.isFailoverEligibleOffline(ctx, machine, id) || s.isWorkMachine(p.MachineID) {
+		if !offlineSource || !s.isFailoverEligibleOffline(ctx, machine, id) {
 			return nil, logicalRefusal(ctx, "unavailable")
 		}
 	} else {
-		if !row.Assistant || row.PaneID != "" || s.isWorkMachine(p.MachineID) {
+		if !row.Assistant || row.PaneID != "" {
 			return nil, logicalRefusal(ctx, "unavailable")
 		}
 		if !offlineSource && s.conversationSwitchBusy(machine, id, row) {
@@ -927,7 +927,7 @@ func (s *Service) beginZeroTurnRecoverySwitch(ctx context.Context, st logicalCon
 	if launcher == "" {
 		launcher = proto.AssistantEngineKind(active.Engine)
 	}
-	if active.MachineID == "" || launcher == "" || s.isWorkMachine(active.MachineID) {
+	if active.MachineID == "" || launcher == "" {
 		return nil, logicalRefusal(ctx, "unavailable")
 	}
 	target, err := s.logicalTarget(ctx, active.MachineID, launcher)

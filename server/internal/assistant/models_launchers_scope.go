@@ -130,17 +130,13 @@ func (s *Service) inScopeList(ids []string, machine string) bool {
 // Trust (a computer waiting to be confirmed) is the caller's.
 func (s *Service) scopeReason(l storedLauncher, machine string) string {
 	switch l.Share {
-	case "": // from before scopes: every confirmed computer, work ones too, as then
+	case "", shareAll:
 		return ""
 	case shareNone:
 		return "err_scope_none"
 	case shareSelected:
 		if !s.inScopeList(l.ScopeMachines, machine) {
 			return "err_scope_machine"
-		}
-	default:
-		if s.isWorkMachine(machine) && !s.inScopeList(l.ScopeMachines, machine) {
-			return "err_scope_work"
 		}
 	}
 	return ""
