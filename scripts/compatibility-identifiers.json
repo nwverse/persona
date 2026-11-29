@@ -646,6 +646,14 @@
       "path_tokens": [],
       "external_refs": []
     },
+    "integrations/antigravity/test/step-desync.test.js": {
+      "reason": "Exact regression fixture for absent daemon candidates and isolated model state.",
+      "tokens": [
+        "jarvisdBin"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
     "integrations/antigravity/test/stale-models.test.js": {
       "reason": "Exact regression fixture for absent daemon candidates and isolated model state.",
       "tokens": [
