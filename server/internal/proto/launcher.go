@@ -108,6 +108,18 @@ type LauncherCheck struct {
 	AssistantTurn bool `json:"assistant_turn,omitempty"`
 }
 
+// FailOnCLIError turns a passing check whose whole answer is the CLI's error line (CLIErrorKind: a used-up quota, a
+// signed-out account, the service's own error) into the failure it is: the line becomes Error, and nothing answered
+// (#18444). The test used to say such a launcher works while every request on it failed.
+func (c *LauncherCheck) FailOnCLIError() {
+	if !c.OK {
+		return
+	}
+	if kind, _ := CLIErrorKind(c.Answer); kind != "" {
+		c.OK, c.Error, c.Answer = false, strings.TrimSpace(c.Answer), ""
+	}
+}
+
 // ClaudeAuthStatus is what a node's claude.auth_status found: `claude auth status --json` run as the launcher runs
 // claude (docs/assistant/onboarding.md 4.3). It spends no tokens. Only these fields leave the machine: never the account's
 // email or organization, never a key (KeySource names where a key came from, e.g. ANTHROPIC_API_KEY).

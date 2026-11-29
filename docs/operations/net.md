@@ -1,6 +1,6 @@
 # Tunnels between computers (`persona-node net`)
 
-Who this serves: people who work with Agents and terminals across several personal computers (Agents / advanced users).
+Who this serves: people who work with Agents and terminals across several of their own computers (Agents / advanced users).
 Tunnels between computers are a command-line feature of `persona-node` (and `personad` runs the same commands through
 `server/internal/nodecmd/net.go`); phase 1 adds no app UI.
 
@@ -8,7 +8,7 @@ Tunnels between computers are a command-line feature of `persona-node` (and `per
 
 When your computers are on different networks (home, a cloud host, a laptop on the road), every computer already has a
 connection to its manager through Persona Link (`docs/operations/link.md`) or SSH. `persona-node net` carries TCP
-connections from one personal computer to a loopback port on another over those existing connections.
+connections from one of your computers to a loopback port on another over those existing connections.
 
 The manager bridges the two nodes' streams in memory using the same `streams.Mux` mechanism as port forwarding
 (`docs/operations/ports.md`), rewriting stream IDs between the two ends. Nothing requires root privileges, a kernel TUN
@@ -29,13 +29,15 @@ the target node before it dials:
   `~/.persona/net-expose.json` (mode `0600`, at most 64 ports; managed by `server/internal/node/net_expose.go` and
   `persona-node net expose`). Without a file, or if the file cannot be read, nothing is exposed. The target node reports
   its list to the manager (`net.exposed`) and checks the file again before accepting each tunnel.
-- **Work, pending, and offline computers are cut off both ways.** A computer marked `trust: "work"` on any of its paths,
-  a computer waiting to be confirmed (`pending`, or while the hub has not reported the pending list), or an offline
-  computer can neither initiate nor receive tunnels. There are no exceptions in phase 1.
+- **Pending and offline computers are cut off both ways.** A computer waiting to be confirmed (`pending`, or while the
+  hub has not reported the pending list) or an offline computer can neither initiate nor receive tunnels.
+- **Trust labels are not a tunnel gate.** Tunnels only reach ports the target explicitly exposes on loopback, so a
+  computer's trust label (personal or work) is not used to refuse or cut them (#18462).
 - **Live tunnels end immediately on policy or link changes.** Active tunnels are cut at once when either computer
-  becomes `work` or `pending`, is removed from the hub configuration (`net_removed`), goes offline, or has the
-  credential of its live link revoked (`net_credential_revoked`). Removing a port from a computer's exposed list also
-  ends live tunnels to that port on that computer.
+  becomes `pending`, is removed from the hub configuration (`net_removed`), goes offline, or has the credential of its
+  live link revoked (`net_credential_revoked`). Removing a port from a computer's exposed list also ends live tunnels to
+  that port on that computer. When a computer's configuration entry changes, the manager may connect to it again; its
+  live tunnels then end with that connection (`net_offline`) and can be opened again at once.
 - **Dedicated limits.** At most 16 concurrent tunnels per computer (counting both initiated and accepted ends) and 64
   per manager (`nodeproto.NetMaxTunnelsPerComputer`, `nodeproto.NetMaxTunnels`). Tunnels are counted separately from
   the hub's 64 forwarded-port streams per computer, so they never starve app previews or remote screens.
@@ -52,7 +54,7 @@ the target node before it dials:
 
 ## Managing exposed ports (`net expose`)
 
-On the computer you want to reach, declare the loopback ports other personal computers may connect to:
+On the computer you want to reach, declare the loopback ports your other computers may connect to:
 
 ```sh
 # Show currently exposed ports (empty by default)
@@ -75,7 +77,7 @@ prints a notice on stderr that the file was saved and will be read when the node
 
 ## Listing reachable computers (`net ls`)
 
-List the other confirmed personal computers on your manager, whether they are online, and the loopback ports each
+List the other confirmed computers on your manager, whether they are online, and the loopback ports each
 exposes:
 
 ```sh
@@ -90,8 +92,7 @@ box  Build Box  yes     22,8080
 lab  Lab Host   no      -
 ```
 
-Work computers and computers waiting to be confirmed are omitted. Running `net ls` from a work or pending computer is
-refused with `net_work` or `net_pending`.
+Computers waiting to be confirmed are omitted. Running `net ls` from a pending computer is refused with `net_pending`.
 
 ## Using the three tunnel commands
 
@@ -167,7 +168,7 @@ ID, start and end timestamps, source and target machine IDs, target port, comman
 
 Where to inspect the audit:
 
-- **From any personal computer (its own rows, newest first)**:
+- **From any of your computers (its own rows, newest first)**:
 
   ```sh
   persona-node net audit
@@ -195,7 +196,7 @@ exit `2`). The message is the manager's sentence unchanged. In `net socks`, refu
 | Code | SOCKS5 reply | Meaning | What to do |
 | --- | --- | --- | --- |
 | `net_not_exposed` | `0x02` | Target port is not in the target's `net-expose.json`. | Run `persona-node net expose <port>` on the target computer. |
-| `net_work` | `0x02` | Either the initiating or target computer is marked `trust: "work"`. | Tunnels are disallowed on work computers in phase 1; use a personal computer. |
+| `net_work` | `0x02` | No longer produced (#18462); only an older manager sends it, for a computer marked `trust: "work"`. | Update the manager. |
 | `net_pending` | `0x02` | Either computer is waiting to be confirmed, or the hub has not reported pending status yet. | Confirm the computer in Persona and retry once connected. |
 | `net_same_computer` | `0x02` | Initiator and target are the same computer. | Connect directly to `127.0.0.1:<port>` locally instead of tunneling. |
 | `net_limit` | `0x02` | Limit reached (16 tunnels per computer or 64 per manager). | Close idle tunnels or wait for existing ones to finish. |
@@ -215,8 +216,7 @@ exit `2`). The message is the manager's sentence unchanged. In `net socks`, refu
   which adds framing overhead for bulk transfers; a binary data path is deferred to a later phase.
 - **No app UI**: tunnels and the audit table are command-line and HTTP API only in phase 1.
 - **No direct peer-to-peer connections**: all phase 1 traffic bridges through the manager; optional direct P2P /
-  userspace WireGuard paths between personal computers are out of scope.
-- **No work-computer exceptions or LAN pivoting**: work computers stay cut off both ways, and targets dial loopback
-  only.
+  userspace WireGuard paths between computers are out of scope.
+- **No LAN pivoting**: targets dial loopback only.
 - **No `net forward` / `net socks` on platforms without same-user socket verification**: Windows and other non-Linux /
   non-macOS systems refuse to start local listeners; use `net ssh-proxy` there.

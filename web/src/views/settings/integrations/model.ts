@@ -118,54 +118,64 @@ export function partitionExtensionFields(fields: readonly ExtensionField[] | und
   return out;
 }
 
-/** Auto-tiers top-level extension secrets (zero schema change, §2.3):
- *  - Required or unset secrets float up to L2 Connection ("Credentials & required keys")
- *  - Already-set optional secrets stay in L3 ("More configuration & advanced settings"). */
-export function partitionExtensionSecrets(secrets: readonly ExtensionSecret[] | undefined): {
-  required: ExtensionSecret[];
-  optional: ExtensionSecret[];
-} {
-  const required: ExtensionSecret[] = [];
-  const optional: ExtensionSecret[] = [];
-  if (!secrets?.length) return { required, optional };
+export interface PartitionedExtensionSecrets {
+  connection: ExtensionSecret[];
+  channel: ExtensionSecret[];
+  inbox: ExtensionSecret[];
+  /** Unsectioned optional secrets, plus channel/inbox secrets when the extension has no matching section. */
+  general: ExtensionSecret[];
+  advanced: ExtensionSecret[];
+}
+
+export interface PartitionExtensionSecretsOptions {
+  hasChannelSection?: boolean;
+  hasInboxSection?: boolean;
+}
+
+/**
+ * Deterministically partitions top-level (non-list) extension secrets purely from static
+ * declarations (`section` and `required`), never from runtime `set` state:
+ * - `section === "connection"`, or omitted/empty `section` with `required === true` → `connection`
+ * - `section === "advanced"` → `advanced`
+ * - `section === "channel"` / `"inbox"` → matching section when present, otherwise safely falls back to `general`
+ * - All remaining optional/unsectioned secrets → `general` (spatially stable before and after saving)
+ */
+export function partitionExtensionSecrets(
+  secrets: readonly ExtensionSecret[] | undefined,
+  options?: PartitionExtensionSecretsOptions,
+): PartitionedExtensionSecrets {
+  const out: PartitionedExtensionSecrets = {
+    connection: [],
+    channel: [],
+    inbox: [],
+    general: [],
+    advanced: [],
+  };
+  if (!secrets?.length) return out;
+  const allowChannel = options?.hasChannelSection ?? true;
+  const allowInbox = options?.hasInboxSection ?? true;
   for (const s of secrets) {
     if (s.list) continue;
-    if (s.required === false) optional.push(s);
-    else if (s.required || !s.set) required.push(s);
-    else optional.push(s);
-  }
-  return { required, optional };
-}
-
-function fieldHasRequired(f: ExtensionField): boolean {
-  if (f.required) return true;
-  if (f.type === "object" && f.fields?.length) return f.fields.some(fieldHasRequired);
-  return false;
-}
-
-/** Auto-tiers unsectioned legacy extension config fields (zero schema change, §2.3):
- *  - `<= 6` fields remain in L2 Core settings
- *  - `> 6` fields keep required fields, boolean toggles, priority fields (e.g. `node_machines`),
- *    and the first object group in L2 Core settings; all other optional fields/groups fold into L3. */
-export function tierGeneralExtensionFields(
-  fields: readonly ExtensionField[],
-  priorityNames?: readonly string[],
-): { core: ExtensionField[]; overflow: ExtensionField[] } {
-  if (fields.length <= 6) return { core: [...fields], overflow: [] };
-  const priority = new Set(priorityNames ?? []);
-  const core: ExtensionField[] = [];
-  const overflow: ExtensionField[] = [];
-  let keptFirstObject = false;
-  for (const f of fields) {
-    const isFirstObject = f.type === "object" && !keptFirstObject;
-    if (isFirstObject) keptFirstObject = true;
-    if (fieldHasRequired(f) || f.type === "boolean" || priority.has(f.name) || isFirstObject) {
-      core.push(f);
-    } else {
-      overflow.push(f);
+    switch (s.section) {
+      case "connection":
+        out.connection.push(s);
+        break;
+      case "channel":
+        (allowChannel ? out.channel : out.general).push(s);
+        break;
+      case "inbox":
+        (allowInbox ? out.inbox : out.general).push(s);
+        break;
+      case "advanced":
+        out.advanced.push(s);
+        break;
+      default:
+        if (s.required === true) out.connection.push(s);
+        else out.general.push(s);
+        break;
     }
   }
-  return { core, overflow };
+  return out;
 }
 
 /** Whether any field (or nested object field) in `fields` currently carries a validation error. */
