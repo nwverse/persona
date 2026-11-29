@@ -27,7 +27,7 @@ import { DataGroup, FeedsGroup, IMessageGroups } from "../HubConnector";
 import { IntegrationDetail } from "../IntegrationDetail";
 import { LarkSyncSection } from "../LarkSyncSection";
 import { FEISHU_CORE_FEATURE_KEYS } from "./FeishuBotSection";
-import { partitionExtensionSecrets, tierGeneralExtensionFields } from "./model";
+import { partitionExtensionFields, partitionExtensionSecrets } from "./model";
 import { toast } from "../../../ui/atoms";
 
 vi.mock("../../../ui/atoms", async (original) => ({
@@ -293,7 +293,7 @@ beforeEach(() => {
           { name: "workspace_id", type: "string", title: "Workspace ID", required: true },
           { name: "auto_reply", type: "boolean", title: "Auto Reply" },
           { name: "filters", type: "object", title: "Filter Rules", fields: [{ name: "keyword", type: "string", title: "Keyword" }] },
-          { name: "rate_limit", type: "integer", title: "Rate Limit", minimum: 1, maximum: 100 },
+          { name: "rate_limit", type: "integer", title: "Rate Limit", minimum: 1, maximum: 100, section: "advanced" },
           { name: "custom_prefix", type: "string", title: "Custom Prefix" },
           { name: "retry_count", type: "integer", title: "Retry Count" },
           { name: "proxy_url", type: "string", format: "uri", title: "Proxy URL" },
@@ -695,27 +695,37 @@ describe("Phase 3 PR 5 — 2. Auth + Data-stream Extension (Steam, §3.8)", () =
   });
 });
 
-describe("Phase 3 PR 5 — 3. Channel + Multi-config Extension & Zero-Schema Auto-Tiering (§3.9 & §2.3)", () => {
-  it("partitions secrets correctly: required/unset float to L2, optional (required: false) stay in L3", () => {
+describe("Phase 3 PR 5 — 3. Channel + Multi-config Extension & Deterministic Sectioning (§3.9)", () => {
+  it("partitions secrets purely from static declarations (section and required), never runtime set state", () => {
     const secrets: ExtensionSecret[] = [
       { name: "req_set", title: "Req Set", required: true, set: true },
       { name: "req_unset", title: "Req Unset", required: true, set: false },
+      { name: "conn_opt_unset", title: "Conn Opt Unset", section: "connection", required: false, set: false },
+      { name: "conn_opt_set", title: "Conn Opt Set", section: "connection", required: false, set: true },
       { name: "implicit_unset", title: "Implicit Unset", set: false },
       { name: "implicit_set", title: "Implicit Set", set: true },
       { name: "opt_unset", title: "Opt Unset", required: false, set: false },
       { name: "opt_set", title: "Opt Set", required: false, set: true },
+      { name: "chan_secret", title: "Chan Secret", section: "channel", set: false },
+      { name: "inbox_secret", title: "Inbox Secret", section: "inbox", set: true },
+      { name: "adv_secret", title: "Adv Secret", section: "advanced", set: false },
       { name: "list_secret", title: "List Secret", list: "items", required: true, set: false },
     ];
     const res = partitionExtensionSecrets(secrets);
-    expect(res.required.map((s) => s.name)).toEqual(["req_set", "req_unset", "implicit_unset"]);
-    expect(res.optional.map((s) => s.name)).toEqual(["implicit_set", "opt_unset", "opt_set"]);
+    expect(res.connection.map((s) => s.name)).toEqual(["req_set", "req_unset", "conn_opt_unset", "conn_opt_set"]);
+    expect(res.channel.map((s) => s.name)).toEqual(["chan_secret"]);
+    expect(res.inbox.map((s) => s.name)).toEqual(["inbox_secret"]);
+    expect(res.general.map((s) => s.name)).toEqual(["implicit_unset", "implicit_set", "opt_unset", "opt_set"]);
+    expect(res.advanced.map((s) => s.name)).toEqual(["adv_secret"]);
+
+    const fallback = partitionExtensionSecrets(secrets, { hasChannelSection: false, hasInboxSection: false });
+    expect(fallback.channel).toEqual([]);
+    expect(fallback.inbox).toEqual([]);
+    expect(fallback.general.map((s) => s.name)).toEqual(["implicit_unset", "implicit_set", "opt_unset", "opt_set", "chan_secret", "inbox_secret"]);
   });
 
-  it("tiers unsectioned config fields: <=6 stay in L2; >6 keep required, booleans, priority fields, and first object group in L2", () => {
-    const shortFields: ExtensionField[] = Array.from({ length: 6 }, (_, i) => ({ name: `f${i}`, type: "string", title: `F${i}` }));
-    expect(tierGeneralExtensionFields(shortFields).overflow).toHaveLength(0);
-
-    const longFields: ExtensionField[] = [
+  it("keeps all unsectioned config fields in general in manifest order without >6 auto-folding", () => {
+    const fields: ExtensionField[] = [
       { name: "api_key", type: "string", title: "API Key", required: true },
       { name: "enabled_flag", type: "boolean", title: "Enabled Flag" },
       { name: "node_machines", type: "array", title: "Devices" },
@@ -723,10 +733,11 @@ describe("Phase 3 PR 5 — 3. Channel + Multi-config Extension & Zero-Schema Aut
       { name: "opt_1", type: "string", title: "Opt 1" },
       { name: "opt_2", type: "integer", title: "Opt 2" },
       { name: "second_obj", type: "object", title: "Second Obj", fields: [{ name: "b", type: "string" }] },
+      { name: "adv_only", type: "integer", title: "Adv Only", section: "advanced" },
     ];
-    const tiered = tierGeneralExtensionFields(longFields, ["node_machines"]);
-    expect(tiered.core.map((f) => f.name)).toEqual(["api_key", "enabled_flag", "node_machines", "first_obj"]);
-    expect(tiered.overflow.map((f) => f.name)).toEqual(["opt_1", "opt_2", "second_obj"]);
+    const parts = partitionExtensionFields(fields);
+    expect(parts.general.map((f) => f.name)).toEqual(["api_key", "enabled_flag", "node_machines", "first_obj", "opt_1", "opt_2", "second_obj"]);
+    expect(parts.advanced.map((f) => f.name)).toEqual(["adv_only"]);
   });
 
   it("merges channel delivery, routing and features with an independent switch and opens folded validation errors", async () => {
@@ -739,7 +750,7 @@ describe("Phase 3 PR 5 — 3. Channel + Multi-config Extension & Zero-Schema Aut
     const hero = host.querySelector("[data-integration-hero]")!;
     expect([...hero.querySelectorAll("button")].some((b) => b.textContent?.includes(t("settings-channels.send_test")))).toBe(true);
 
-    // L2 Connection has floated required App Secret, NOT optional Webhook Signing Key.
+    // L2 Connection has required App Secret, NOT unsectioned optional Webhook Signing Key.
     const connSec = section("connection")!;
     expect(connSec.textContent).toContain("App Secret");
     expect(connSec.textContent).not.toContain("Webhook Signing Key");
@@ -776,19 +787,22 @@ describe("Phase 3 PR 5 — 3. Channel + Multi-config Extension & Zero-Schema Aut
     await flush();
     expect(host.textContent).toContain("Sprint planning");
 
-    // >6 unsectioned fields: core fields visible in L2 extension-settings; overflow fields + optional secret folded in L3 DisclosureRow.
+    // >6 unsectioned fields + optional unsectioned secret stay visible in L2 extension-settings; only explicit section="advanced" folds into DisclosureRow.
     const extSec = section("extension-settings")!;
     expect(extSec.textContent).toContain("Workspace ID");
     expect(extSec.textContent).toContain("Auto Reply");
     expect(extSec.textContent).toContain("Filter Rules");
+    expect(extSec.textContent).toContain("Custom Prefix");
+    expect(extSec.textContent).toContain("Proxy URL");
+    expect(extSec.textContent).toContain("Extra Tuning");
+    expect(extSec.textContent).toContain("Webhook Signing Key");
     const moreToggle = extSec.querySelector<HTMLButtonElement>('[data-disclosure-row="advanced"] > button')!;
     expect(moreToggle.getAttribute("aria-expanded")).toBe("false");
-    expect(extSec.textContent).not.toContain("Webhook Signing Key");
+    expect(extSec.querySelector('[data-field="rate_limit"]')).toBeNull();
 
-    // Open folded L3 config, enter invalid value (rate_limit = 999 > max 100) and verify exact unsaved count + auto-open on validation error.
+    // Open folded explicit section="advanced" disclosure, enter invalid value (rate_limit = 999 > max 100) and verify exact unsaved count + auto-open on validation error.
     act(() => moreToggle.click());
     await flush();
-    expect(extSec.textContent).toContain("Webhook Signing Key");
     const rateInput = extSec.querySelector<HTMLInputElement>('[data-field="rate_limit"] input')!;
     act(() => setInputValue(rateInput, "999"));
     await flush();
