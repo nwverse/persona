@@ -27,6 +27,8 @@ import (
 //
 // refresh is always false here: the gateway answers from its database and never calls an upstream (a refresh would
 // spend the pool's probe budget, and every probe leaves from the gateway's one address). No other route is used.
+// Some gateways count the usage call as a write (refresh=true would probe upstream) and answer a read-only key 403;
+// then the round goes on with the list's quota_summary alone (summaryEntry).
 // A scoped key (an "onboarder" or "operator" group key, gateway/docs/admin-access.md) lists and reads only its group's accounts,
 // so a dedicated group key is the recommended one.
 const (
@@ -115,6 +117,15 @@ func fetchRelay(ctx context.Context, c *client, now time.Time) (Result, error) {
 		ids = append(ids, a.ID)
 	}
 	entries := map[string]relayEntry{}
+	sample := func(a relayAccount, e relayEntry) {
+		if acct, windows, ok := mapRelay(a, e, now); ok {
+			res.Accounts = append(res.Accounts, acct)
+			res.Seen.Accounts++
+			res.Seen.Windows += windows
+			res.Seen.Providers[acct.Provider]++
+		}
+	}
+	listOnly := false
 	for start := 0; start < len(ids); start += relayBatch {
 		batch := ids[start:min(start+relayBatch, len(ids))]
 		body, _ := json.Marshal(map[string]any{"ids": batch, "refresh": false})
@@ -122,6 +133,13 @@ func fetchRelay(ctx context.Context, c *client, now time.Time) (Result, error) {
 			Accounts []relayEntry `json:"accounts"`
 		}
 		if err := c.do(ctx, "POST", relayUsagePath, bytes.NewReader(body), &out); err != nil {
+			// A gateway that counts the usage call as a write (it can refresh) turns a read-only key away with 403
+			// while that key reads the list. The list's quota_summary still carries each account's stored windows, so
+			// the round goes on with those rather than failing. Any other error (401, 404, a timeout…) fails it as before.
+			if CodeOf(err) == CodeForbidden {
+				listOnly = true
+				break
+			}
 			return Result{}, err
 		}
 		for _, e := range out.Accounts {
@@ -133,11 +151,16 @@ func fetchRelay(ctx context.Context, c *client, now time.Time) (Result, error) {
 				continue
 			}
 			entries[e.AccountID] = e
-			if acct, windows, ok := mapRelay(a, e, now); ok {
-				res.Accounts = append(res.Accounts, acct)
-				res.Seen.Accounts++
-				res.Seen.Windows += windows
-				res.Seen.Providers[acct.Provider]++
+			sample(a, e)
+		}
+	}
+	if listOnly {
+		// Every account the usage call did not answer for (all of them when the first call was refused) is drawn from
+		// its summary. entries stays as it is: the inventory gives these accounts their summary, marked stale, the way
+		// it already does for an account the usage call did not read.
+		for _, id := range ids {
+			if _, read := entries[id]; !read {
+				sample(byID[id], summaryEntry(byID[id]))
 			}
 		}
 	}
@@ -149,6 +172,26 @@ func fetchRelay(ctx context.Context, c *client, now time.Time) (Result, error) {
 		res.Inventory = append(res.Inventory, inventoryAccount(byID[id], e, read))
 	}
 	return res, nil
+}
+
+// summaryEntry is an account's compact-list quota_summary in the usage call's shape, for mapRelay when the usage call
+// was refused (fetchRelay). The summary has no plan and no check time. Its windows carry no checked_at, so mapRelay
+// stamps the sample with now, the time this round read the list: the summary is what the gateway had stored when it
+// answered, and that is the newest moment the numbers are known to hold. They can be older (the gateway updates them
+// from upstream's headers, and may cache the list), which the sample time cannot show; docs/server/usage-windows.md
+// "What is read and how it maps" says so. Windows past their reset are dropped by the merge as any other. A summary
+// kind with words beside its length and no scoped_model ("weekly_fable") is taken as that model's window, as the usage
+// call's scope would say, so it does not stand in for the account's own window of the same length.
+func summaryEntry(a relayAccount) relayEntry {
+	e := relayEntry{AccountID: a.ID, Windows: make([]relayWindow, 0, len(a.QuotaSummary))}
+	for _, w := range a.QuotaSummary {
+		scope := "account"
+		if _, rest, _ := splitKind(w.Kind); strings.TrimSpace(w.ScopedModel) != "" || rest != "" {
+			scope = "model"
+		}
+		e.Windows = append(e.Windows, relayWindow{Kind: w.Kind, Scope: scope, ScopedModel: w.ScopedModel, UsedRatio: w.UsedRatio, ResetsAt: w.ResetsAt})
+	}
+	return e
 }
 
 // relayList reads the account list, page by page: {"accounts": [...], "next_after_id", "next_after_priority"}
