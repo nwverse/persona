@@ -788,7 +788,9 @@
         },
         "body": {
           "type": "object",
-          "additionalProperties": true,
+          "additionalProperties": {
+            "$ref": "#/$defs/AssistantGateRuleBodyValue"
+          },
           "description": "Optional top-level JSON request-body fields that must match."
         },
         "action": {
@@ -800,6 +802,10 @@
         "path",
         "action"
       ]
+    },
+    "AssistantGateRuleBodyValue": {
+      "description": "One arbitrary JSON value in a dynamic gate rule's top-level request-body matcher.",
+      "x-opaque": "A gate body matcher may compare any JSON scalar, array, or object."
     },
     "AssistantGateRuleAction": {
       "type": "string",

@@ -7245,9 +7245,15 @@ export interface AssistantGateRule {
   /** A slash-separated path pattern: * matches one segment and ** matches the remainder. */
   path: string;
   /** Optional top-level JSON request-body fields that must match. */
-  body?: Record<string, unknown>;
+  body?: Record<string, AssistantGateRuleBodyValue>;
   action: AssistantGateRuleAction;
 }
+
+/**
+ * One arbitrary JSON value in a dynamic gate rule's top-level request-body matcher. Opaque JSON: A gate body matcher
+ * may compare any JSON scalar, array, or object.
+ */
+export type AssistantGateRuleBodyValue = unknown;
 
 export type AssistantGateRuleAction = "allow" | "confirm" | "deny" | (string & {});
 export const ASSISTANT_GATE_RULE_ACTIONS = ["allow", "confirm", "deny"] as const;

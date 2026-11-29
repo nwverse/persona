@@ -6695,8 +6695,22 @@ type AssistantGateRule struct {
 	// A slash-separated path pattern: * matches one segment and ** matches the remainder.
 	Path string `json:"path"`
 	// Optional top-level JSON request-body fields that must match.
-	Body   map[string]json.RawMessage `json:"body,omitempty"`
-	Action string                     `json:"action"`
+	Body   map[string]AssistantGateRuleBodyValue `json:"body,omitempty"`
+	Action string                                `json:"action"`
+}
+
+// AssistantGateRuleBodyValue: one arbitrary JSON value in a dynamic gate rule's top-level request-body matcher.
+// It stays opaque: A gate body matcher may compare any JSON scalar, array, or object.
+type AssistantGateRuleBodyValue json.RawMessage
+
+// MarshalJSON writes the JSON as it is (null when empty).
+func (v AssistantGateRuleBodyValue) MarshalJSON() ([]byte, error) {
+	return json.RawMessage(v).MarshalJSON()
+}
+
+// UnmarshalJSON keeps a copy of the JSON as it is.
+func (v *AssistantGateRuleBodyValue) UnmarshalJSON(data []byte) error {
+	return (*json.RawMessage)(v).UnmarshalJSON(data)
 }
 
 // Values of AssistantGateRuleAction.
