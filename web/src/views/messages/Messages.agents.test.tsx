@@ -46,7 +46,6 @@ const load = async () => {
   (await import("../../lib/messages-home")).setMessagesHome(true);
   return {
     ...(await import("./Messages")),
-    ...(await import("../../modules/lark/LarkHomeSwitch")),
     ...(await import("../../lib/messages-prefs")),
     ...(await import("../../views/settings/MessagesSettings")),
     ...(await import("../../lib/agents")),
@@ -273,7 +272,7 @@ describe("coding Agents on the Messages page (opt-in)", () => {
 
     const row = host.querySelector<HTMLAnchorElement>('[data-chat="coding:m1/s6"]')!;
     expect(row.getAttribute("href")).toBe("/messages/coding/m1/s6");
-    expect(row.querySelector('[data-coding-agent-avatar="claude"]')).not.toBeNull();
+    await vi.waitFor(() => expect(row.querySelector('[data-coding-agent-avatar="claude"]')).not.toBeNull());
     expect(row.querySelector('[data-hosting-engine="orca"]')).not.toBeNull();
     expect(row.querySelector('[data-avatar-status="needs_you"]')).not.toBeNull();
     expect(row.textContent).toContain("Orca");

@@ -51,6 +51,7 @@ export interface Manifest {
    */
   configuration?: unknown;
   secrets?: SecretSpec[];
+  setup_guide?: SetupGuideSpec;
   /** The program checks a change of its settings or secrets before the hub saves it (settings.check). */
   settings_check?: boolean;
   permissions?: Permissions;
@@ -127,6 +128,28 @@ export interface ToolNPM {
 }
 
 /**
+ * A sign-in flow the extension supports: steps (fields, device_code, qr) or loopback_oauth (client-owned localhost
+ * HTTP callback).
+ */
+export type AuthMode = "steps" | "loopback_oauth";
+export const AUTH_MODES: readonly AuthMode[] = ["steps", "loopback_oauth"];
+
+/** A AuthMode this app does not know, kept as it came. */
+export interface UnknownAuthMode {
+  unknown: string;
+}
+
+/** A raw AuthMode: one this app knows, or UnknownAuthMode with the raw value. */
+export function parseAuthMode(raw: string): AuthMode | UnknownAuthMode {
+  const known = AUTH_MODES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownAuthMode = { unknown: raw };
+  return unknown;
+}
+
+/**
  * The extension signs in: its program answers auth.status, auth.step and auth.logout (docs "Sign-in (auth)").
  */
 export interface AuthSpec {
@@ -137,6 +160,8 @@ export interface AuthSpec {
    * do leave it out of its pages.
    */
   page?: string;
+  /** Sign-in flows the extension supports; absent means ["steps"]. */
+  flows?: AuthMode[];
 }
 
 /**
@@ -273,9 +298,31 @@ export interface SecretSpec {
   name: string;
   title: string;
   description?: string;
+  /**
+   * Optional settings section, using the same vocabulary as configuration fields. An empty string is equivalent to
+   * omission.
+   */
+  section?: string;
   required?: boolean;
   /** last4: once set, the settings show its last four characters. */
   hint?: unknown;
+}
+
+/**
+ * Plain-text instructions for setting up the extension, in the order its author declares.
+ */
+export interface SetupGuideSpec {
+  title: string;
+  summary?: string;
+  steps: SetupGuideStep[];
+}
+
+export interface SetupGuideStep {
+  title: string;
+  description?: string;
+  /** An absolute HTTPS link with a host and no credentials, whitespace, or backslashes. */
+  url?: string;
+  link_label?: string;
 }
 
 /**
@@ -1138,11 +1185,44 @@ export interface AuthStatus {
 }
 
 /**
- * auth.step: step "" starts over; values are the fields of the step before.
+ * What an auth.step prompt shows: device_code, qr, or loopback_oauth. Absent (or empty in Go) means fields to fill.
+ */
+export type AuthPromptKind = "device_code" | "qr" | "loopback_oauth";
+export const AUTH_PROMPT_KINDS: readonly AuthPromptKind[] = ["device_code", "qr", "loopback_oauth"];
+
+/** A AuthPromptKind this app does not know, kept as it came. */
+export interface UnknownAuthPromptKind {
+  unknown: string;
+}
+
+/** A raw AuthPromptKind: one this app knows, or UnknownAuthPromptKind with the raw value. */
+export function parseAuthPromptKind(raw: string): AuthPromptKind | UnknownAuthPromptKind {
+  const known = AUTH_PROMPT_KINDS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownAuthPromptKind = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * Opaque CSRF state returned on a loopback_oauth prompt and echoed back on the loopback callback. Free text, not a
+ * closed set.
+ */
+export type AuthPromptState = string;
+
+/**
+ * auth.step: step "" starts over; values are the fields of the step before; callback_url is an optional loopback HTTP
+ * callback URL offered by a client that supports loopback_oauth.
  */
 export interface AuthStepParams {
   step: string;
   values?: Record<string, string>;
+  /**
+   * Optional loopback HTTP callback URL (http://127.0.0.1:<port>/..., http://localhost:<port>/..., or
+   * http://[::1]:<port>/...) for loopback_oauth.
+   */
+  callback_url?: string;
 }
 
 export interface AuthField {
@@ -1153,16 +1233,21 @@ export interface AuthField {
 }
 
 /**
- * auth.step's answer, the connectors' Prompt: fields to fill, a device code (url to open, user_code to enter) or a QR
- * code (url, scanned with another app), or done. For device_code and qr the app asks the same step again (no values)
- * every interval seconds.
+ * auth.step's answer, the connectors' Prompt: fields to fill, a device code (url to open, user_code to enter), a QR
+ * code (url, scanned with another app), loopback_oauth (url to open in the browser and opaque state checked on
+ * callback), or done. For device_code and qr the app asks the same step again (no values) every interval seconds.
  */
 export interface AuthPrompt {
   step?: string;
   fields?: AuthField[];
-  /** Empty: fields to fill; device_code; qr. */
-  kind?: string;
+  /** Absent or empty: fields to fill; device_code; qr; loopback_oauth. */
+  kind?: AuthPromptKind;
   url?: string;
+  /**
+   * Opaque state for loopback_oauth, echoed on the loopback callback and verified before submitting the authorization
+   * code.
+   */
+  state?: AuthPromptState;
   user_code?: string;
   interval?: number;
   hint?: string;

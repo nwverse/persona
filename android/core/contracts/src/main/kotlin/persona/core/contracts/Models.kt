@@ -680,6 +680,8 @@ data class Session(
      */
     @SerialName("bypass_pending") val bypassPending: Boolean = false,
     @SerialName("assistant") val assistant: Boolean = false,
+    /** The hub says the session matches an Agent directory hide rule. Older hubs leave this out. */
+    @SerialName("hidden_by_directory") val hiddenByDirectory: Boolean = false,
     /** An assistant conversation put away (POST /api/v1/assistant/conversations/{id}/archive): kept, not listed. */
     @SerialName("archived") val archived: Boolean = false,
     /** User-defined labels; null on an older hub and where the hub omits an empty set. */
@@ -908,7 +910,11 @@ data class Session(
     val isHealth: Boolean get() = space == persona.core.contracts.api.AssistantSpace.HEALTH
     /** A chat of any space ([space]: health or a domain space, #13500), which the assistant's own lists leave out. */
     val isSpace: Boolean get() = !space.isNullOrEmpty()
-    val agentState: AgentState get() = AgentState.of(state, status)
+    /**
+     * The host vocabulary read receipts, notifications, terminal controls and the composer use: an older manager's
+     * `state` / `status`, else what the manager's [view] says (agentView, #15397). Lists, counts and badges read the view.
+     */
+    val agentState: AgentState get() = activityFromView()
     /**
      * The list state of this session and its folded children; its own wire state stays intact. A side session's result
      * not looked at yet makes it unread (`sides_unread`, #7944: sides only; Codex children and workers do not), unless it
@@ -1202,7 +1208,20 @@ data class ModelPick(
     val launcher: String = "",
     val model: String? = null,
     val effort: String? = null,
-)
+    val runtime: String? = null,
+    val channel: String? = null,
+) {
+    override fun toString(): String = buildString {
+        append("ModelPick(launcher=").append(launcher)
+        append(", model=").append(model)
+        append(", effort=").append(effort)
+        if (runtime != null || channel != null) {
+            append(", runtime=").append(runtime)
+            append(", channel=").append(channel)
+        }
+        append(')')
+    }
+}
 
 object ModelPickSerializer : WireSerializer<ModelPick>(ModelPick.generatedSerializer())
 

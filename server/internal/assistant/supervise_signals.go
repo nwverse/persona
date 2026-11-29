@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -48,7 +49,7 @@ const (
 	// sigTodoReady: an open, unstarted dependent to-do has all of its after prerequisites satisfied (todo_after_ready.go, #12606).
 	sigTodoReady         = "todo_ready"
 	sigBlockersUnblocked = "blockers_unblocked" // the last persistent blocker on an open to-do cleared
-	sigMergeTrainTurn    = "mergetrain_turn"    // a PR advanced to the head of its repository's merge train
+	sigMergeTrainTurn    = "mergetrain_turn"    // retired, decoded to discard previously queued promotions
 	sigWriteConflict     = "write_conflict"     // two dispatched tasks declared overlapping write scopes
 	// sigPRMerged: an unparked open supervised task's delivery PR merged with no other delivery PR open (pr_merge_wake.go, #13100).
 	sigPRMerged = "pr_merged"
@@ -89,6 +90,14 @@ var (
 	superviseHoldMax = 2 * time.Hour
 )
 
+// mergeTrainTurnWake retains the serialized identity of a retired promotion in saved digests.
+type mergeTrainTurnWake struct {
+	RepoKey       string    `json:"repo_key"`
+	PreviousPRURL string    `json:"previous_pr_url"`
+	PreviousState string    `json:"previous_state"`
+	QueuedAt      time.Time `json:"queued_at,omitzero"`
+}
+
 // superviseSignal is one thing about one task the supervisor should know. Key names the stretch of state it is about:
 // the same signal with the same key is told once.
 type superviseSignal struct {
@@ -100,11 +109,17 @@ type superviseSignal struct {
 	// PendingPredecessors: keys of earlier stretches of this id replaced before their delivery or queue acknowledgment.
 	// An ACK removes exactly its own Key; a still-present predecessor's dedup reservation is not delivery proof.
 	PendingPredecessors []string
-	PRURL               string              // the followed PR, revalidated before delivery
-	PREventID           string              `json:"pr_event_id,omitempty"` // names a review or comment, including during owner decisions
-	BlockerPRs          []string            `json:"blocker_prs,omitempty"`
-	MergeTrainTurn      *mergeTrainTurnWake `json:"merge_train_turn,omitempty"`
-	WriteConflict       *writeConflictWake  `json:"write_conflict,omitempty"`
+	PRURL               string // the followed PR, revalidated before delivery
+	// GenerationKey distinguishes a concern's post-reopen PR-merge wake from the one before it.
+	GenerationKey string `json:"generation_key,omitempty"`
+	// Closeout evidence is captured with the signal so retries render and acknowledge the same facts.
+	MergedPRs      []string               `json:"merged_prs,omitzero"`
+	ClosedChildren *concernClosedChildren `json:"closed_children,omitempty"`
+	PREventID      string                 `json:"pr_event_id,omitempty"` // names a review or comment, including during owner decisions
+	Deliveries     []todoruntime.Key      `json:"todo_deliveries,omitempty"`
+	BlockerPRs     []string               `json:"blocker_prs,omitempty"`
+	MergeTrainTurn *mergeTrainTurnWake    `json:"merge_train_turn,omitempty"`
+	WriteConflict  *writeConflictWake     `json:"write_conflict,omitempty"`
 	// Unreachable: this decision exists because its assigned task leader Agent or Assistant supervisor could not be
 	// reached, not because the worker waits for the user. It stays a decision even when the worker is not needs_user.
 	// Recipient distinguishes an unreachable Assistant supervisor from the existing task-leader-Agent escalation.
@@ -253,7 +268,11 @@ func (g superviseSignal) id() string {
 		return g.Todo + "|" + g.Kind + "@" + g.PRURL
 	}
 	if g.Kind == sigPRMerged {
-		return g.Todo + "|" + g.Kind + "@" + normalizePRKey(g.PRURL)
+		id := g.Todo + "|" + g.Kind + "@" + normalizePRKey(g.PRURL)
+		if g.GenerationKey != "" {
+			id += "@" + g.GenerationKey
+		}
+		return id
 	}
 	if g.Kind == sigPREvent {
 		id := g.Todo + "|" + g.Kind + "@" + g.PRURL + ":" + g.Report
@@ -457,7 +476,7 @@ func (s *Service) restoreSupervisePending(ctx context.Context) {
 		if len(r.st.SupervisePending) == 0 {
 			r.st.SupervisePending = nil
 		}
-		s.saveRelayLocked()
+		s.saveRelayBestEffortLocked()
 	}
 	persisted := make(map[string]superviseSignal, len(r.st.SupervisePending))
 	for id, g := range r.st.SupervisePending {
@@ -922,7 +941,7 @@ func (s *Service) forgetSupervisePending(keys ...string) {
 	if len(r.st.SupervisePending) == 0 {
 		r.st.SupervisePending = nil
 	}
-	s.saveRelayLocked()
+	s.saveRelayBestEffortLocked()
 }
 
 // forgetSupervisePendingPrefix removes any durable outbox entries whose signal id begins with prefix.
@@ -946,7 +965,7 @@ func (s *Service) forgetSupervisePendingPrefix(prefix string) {
 	if len(r.st.SupervisePending) == 0 {
 		r.st.SupervisePending = nil
 	}
-	s.saveRelayLocked()
+	s.saveRelayBestEffortLocked()
 }
 
 // superviseTimings are how supervision messages gather and space out (Service.superviseTimes; a zero field: the
@@ -1139,6 +1158,9 @@ func (s *Service) queueSignalReplacing(old *superviseSignal, g superviseSignal) 
 		}
 		if g.Detail == "" && cur.Key == g.Key {
 			g.Detail = cur.Detail // the watch's sight of what an event told already
+		}
+		if len(g.Deliveries) == 0 && cur.Key == g.Key {
+			g.Deliveries = cur.Deliveries
 		}
 		if g.Recipient == "" && cur.Recipient != "" && cur.Key == g.Key &&
 			(g.To == "" || g.To == cur.Recipient) &&
@@ -1445,6 +1467,12 @@ func (s *Service) superviseWatch(ctx context.Context, now time.Time) {
 	s.prunePRMergeWakes(ctx)
 	s.sweepTodoAfterReady(ctx)
 	s.sweepParentCloseout(ctx)
+	if err := s.replayPRStatusClaims(ctx); err != nil {
+		s.logf("PR status: replay observations: %v", err)
+	}
+	if err := s.replayTodoOutbox(ctx); err != nil {
+		s.logf("to-do Outbox: replay: %v", err)
+	}
 	lists := machineSessions{}     // each machine listed once for all the supervised tasks (#3029)
 	history := s.planHistoryOnce() // and the plans read once, when a task's start needs them (start_remedy.go)
 	s.backfillBriefs(ctx, tasks)   // tasks from before briefs get one from what they still have (task_brief.go)
@@ -1497,7 +1525,7 @@ func (s *Service) superviseWatch(ctx context.Context, now time.Time) {
 		agents := s.taskAgentsIn(ctx, t, lists)
 		for _, c := range agents {
 			if c.State == proto.StateWorking {
-				s.observeProgress(c, now)
+				s.observeProgressForTask(t, c, now)
 			}
 			if recoveryOn && (c.State == proto.StateWorking || strings.EqualFold(strings.TrimSpace(c.Status), proto.StatusWorking)) {
 				if err := s.RecordSupervisedTaskActive(ctx, t.ID, c.MachineID, c.SessionID, s.runtimeBootEpoch()); err != nil {

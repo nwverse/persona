@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -325,10 +326,10 @@ func (s *Service) splitTodo(ctx context.Context, sourceID string, in todoSplitRe
 		}
 		for _, i := range order {
 			row := rows[i]
-			if err := w.create(ctx, row); err != nil {
+			if err := w.create(ctx, row, nil); err != nil {
 				return err
 			}
-			if err := writeAfterBlockers(ctx, blockers, Todo{ID: row.ID, Notes: row.Notes}, row.After, "", nil, w.at); err != nil {
+			if err := writeAfterBlockers(ctx, blockers, row.ID, row.After, w.at); err != nil {
 				return err
 			}
 			if children[i].CopyRepoLinks {
@@ -548,7 +549,7 @@ func (s *Service) mergeTodos(ctx context.Context, targetID string, in todoMergeR
 			}
 			if edit.After != nil {
 				cur.Notes = row.Notes
-				if err := writeAfterBlockers(ctx, blockers, cur, row.After, "", nil, w.at); err != nil {
+				if err := writeAfterBlockers(ctx, blockers, row.ID, row.After, w.at); err != nil {
 					return err
 				}
 			}
@@ -560,7 +561,7 @@ func (s *Service) mergeTodos(ctx context.Context, targetID string, in todoMergeR
 
 		// The source remains open unless all the target's changes and the close guard pass.
 		if w.tx != nil {
-			row, closedNow, err := db.ReviewDoneTodoTx(ctx, w.tx, sourceID, reason, false, w.at)
+			row, closedNow, err := db.ReviewDoneTodoTx(ctx, w.tx, sourceID, reason, false, w.at, statestore.Machine{})
 			if err != nil {
 				return err
 			}

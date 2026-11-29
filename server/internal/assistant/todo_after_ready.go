@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
-	"github.com/nwverse/persona/server/internal/assistant/todo/stagegate"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
@@ -49,12 +48,43 @@ func normalizePRKey(u string) string {
 	return strings.ToLower(strings.TrimRight(u, "/"))
 }
 
-// todoDeliveryPRs returns the deduplicated set of bound delivery PR URLs for to-do t using local state only (no
-// network calls). Saved repository links with role "reference" are excluded even if they also appeared in t.PRURL or
-// t.PRs. Any repository read error other than genuine not-found (including store_unavailable) is returned so callers
-// fail closed rather than falsely satisfying a merge prerequisite.
+func nonDeliveryPRKeys(rows []repository.TaskRepository) map[string]bool {
+	keys := map[string]bool{}
+	for _, row := range rows {
+		for _, link := range row.Links {
+			if role, _ := repository.NormalizeLinkRole(link.Role); link.Kind == "pull_request" && role != repository.LinkRoleDelivery {
+				keys[normalizePRKey(link.CanonicalURL)] = true
+			}
+		}
+	}
+	return keys
+}
+
+// todoRepositoryBindings treats absent bindings as legacy data. Other errors must not become delivery evidence.
+func (s *Service) todoRepositoryBindings(ctx context.Context, todoID string) ([]repository.TaskRepository, error) {
+	st, ok := s.store().(todoRepositoryStore)
+	if !ok {
+		return nil, nil
+	}
+	set, err := st.TodoRepositories(ctx, todoID)
+	var problem repository.Problem
+	if errors.Is(err, db.ErrTodoNotFound) || errors.As(err, &problem) && problem == "not_found" {
+		return nil, nil
+	}
+	return set.Repositories, err
+}
+
+// todoDeliveryPRs returns the deduplicated set of bound and legacy delivery PR URLs using local state only.
 func (s *Service) todoDeliveryPRs(ctx context.Context, t Todo) ([]string, error) {
-	refPRs := map[string]bool{}
+	bound, err := s.todoRepositoryBindings(ctx, t.ID)
+	if err != nil {
+		return nil, err
+	}
+	return deliveryPRURLs(t, bound), nil
+}
+
+func deliveryPRURLs(t Todo, bound []repository.TaskRepository) []string {
+	refPRs := nonDeliveryPRKeys(bound)
 	seen := map[string]bool{}
 	var out []string
 	add := func(u string) {
@@ -66,47 +96,45 @@ func (s *Service) todoDeliveryPRs(ctx context.Context, t Todo) ([]string, error)
 		seen[key] = true
 		out = append(out, u)
 	}
-
-	if _, hasRepoStore := s.store().(todoRepositoryStore); hasRepoStore {
-		set, err := s.savedTodoRepositories(ctx, t.ID)
-		if err != nil {
-			var problem repository.Problem
-			if !errors.Is(err, db.ErrTodoNotFound) && (!errors.As(err, &problem) || problem != "not_found") {
-				s.logf("todo_ready: read repositories for prerequisite %s: %v", t.ID, err)
-				return nil, err
-			}
-		} else {
-			for _, row := range set.Repositories {
-				for _, l := range row.Links {
-					if l.Kind != "pull_request" {
-						continue
-					}
-					u := strings.TrimSpace(l.CanonicalURL)
-					if u == "" {
-						continue
-					}
-					role := l.Role
-					if role == "" {
-						role = repository.LinkRoleDelivery
-					}
-					if role == repository.LinkRoleReference {
-						refPRs[normalizePRKey(u)] = true
-						continue
-					}
-					add(u)
-				}
+	for _, row := range bound {
+		for _, link := range row.Links {
+			if link.Kind == "pull_request" {
+				add(link.CanonicalURL)
 			}
 		}
 	}
-
 	for _, u := range append([]string{t.PRURL}, t.PRs...) {
 		u = strings.TrimSpace(u)
-		if u == "" || !ciPRURL.MatchString(u) && !otherReviewLink(u) {
-			continue
+		if ciPRURL.MatchString(u) || otherReviewLink(u) {
+			add(u)
 		}
-		add(u)
 	}
-	return out, nil
+	return out
+}
+
+// todoPrerequisiteMergedPRs uses the same repository membership and PR observations as repo_gate.
+// Tasks predating repository bindings fall back to their legacy delivery PRs.
+func (s *Service) todoPrerequisiteMergedPRs(ctx context.Context, t Todo, v2 bool) ([]string, error) {
+	bound, err := s.todoRepositoryBindings(ctx, t.ID)
+	if err != nil {
+		return nil, err
+	}
+	return prerequisiteMergedPRs(t, bound, v2), nil
+}
+
+func prerequisiteMergedPRs(t Todo, bound []repository.TaskRepository, v2 bool) []string {
+	if v2 && len(bound) > 0 {
+		_, merged := assessRepoDelivery(buildRepoGateInputs(t, bound))
+		return merged
+	}
+	delivery := deliveryPRURLs(t, bound)
+	for _, u := range delivery {
+		f, ok := todoObservedPRState(t, u)
+		if !ok || !strings.EqualFold(f.State, "merged") {
+			return nil
+		}
+	}
+	return delivery
 }
 
 // todoObservedPRState finds the latest observed PR status for url on to-do t, matching exact or normalized URLs.
@@ -129,8 +157,7 @@ func todoObservedPRState(t Todo, url string) (TodoPRStatus, bool) {
 	return TodoPRStatus{}, false
 }
 
-// todoObservedMergedPRs returns the merged PR URLs known for prerequisite t, preserving delivery order and never
-// fabricating merged status for an open or unmerged-closed PR.
+// todoObservedMergedPRs collects historical evidence for display after a prerequisite is otherwise satisfied.
 func todoObservedMergedPRs(t Todo, delivery []string) []string {
 	seen := map[string]bool{}
 	var out []string
@@ -142,6 +169,7 @@ func todoObservedMergedPRs(t Todo, delivery []string) []string {
 		seen[key] = true
 		out = append(out, u)
 	}
+
 	for _, u := range delivery {
 		if f, ok := todoObservedPRState(t, u); ok && strings.EqualFold(f.State, "merged") {
 			add(u)
@@ -155,444 +183,56 @@ func todoObservedMergedPRs(t Todo, delivery []string) []string {
 			add(f.URL)
 		}
 	}
-	if t.DoneAt != nil && t.PRURL != "" && t.PRStatus == nil &&
-		t.Delivery != nil && (t.Delivery.State == deliveryMerged || t.Delivery.State == deliveryLive) {
-		add(t.PRURL)
-	}
 	return out
 }
 
-// prerequisiteSatisfied reports whether prerequisite dep counts as satisfied under exact-delivery rules:
-//   - Cancelled or failed-start to-dos never satisfy a dependency.
-//   - Under a RequireAcceptedAfter root, dep must be accepted and closed via task_review accepted.
-//   - Otherwise, dep is satisfied when it is done, or when it has at least one bound delivery PR and every bound
-//     delivery PR is observed as MERGED (merely opening or closing without merging never satisfies).
-//
-// A non-nil error indicates a transient store read failure while verifying an open prerequisite's delivery PRs.
-func (s *Service) prerequisiteSatisfied(ctx context.Context, dep Todo, requireAccepted bool) (prompts.SupervisePrerequisite, bool, error) {
-	if dep.Cancelled() || dep.StartError != "" {
+// prerequisiteSatisfied checks completion or genuine delivery for legacy after edges and acceptance-gated requests.
+func (s *Service) prerequisiteSatisfied(ctx context.Context, dep Todo, requireAccepted, v2 bool) (prompts.SupervisePrerequisite, bool, error) {
+	if dep.Cancelled() || dep.StartError != "" || requireAccepted && !todoPrerequisiteAccepted(dep) {
 		return prompts.SupervisePrerequisite{}, false, nil
 	}
-	delivery, deliveryErr := s.todoDeliveryPRs(ctx, dep)
-	if requireAccepted {
-		if dep.DoneAt == nil || dep.DoneBy != db.DoneByReview || dep.Supervision == nil || dep.Supervision.state(dep) != reviewAccepted {
-			return prompts.SupervisePrerequisite{}, false, nil
-		}
-		return prompts.SupervisePrerequisite{
-			ID:        dep.ID,
-			Title:     dep.Title,
-			Reason:    "done",
-			MergedPRs: todoObservedMergedPRs(dep, delivery),
-		}, true, nil
-	}
+	p := prompts.SupervisePrerequisite{ID: dep.ID, Title: dep.Title}
 	if dep.DoneAt != nil {
-		return prompts.SupervisePrerequisite{
-			ID:        dep.ID,
-			Title:     dep.Title,
-			Reason:    "done",
-			MergedPRs: todoObservedMergedPRs(dep, delivery),
-		}, true, nil
+		p.Reason = "done"
+		p.MergedPRs = todoObservedMergedPRs(dep, nil)
+		return p, true, nil
 	}
-	if deliveryErr != nil {
-		return prompts.SupervisePrerequisite{}, false, deliveryErr
+	merged, err := s.todoPrerequisiteMergedPRs(ctx, dep, v2)
+	if err != nil || len(merged) == 0 {
+		return prompts.SupervisePrerequisite{}, false, err
 	}
-	if len(delivery) == 0 {
-		return prompts.SupervisePrerequisite{}, false, nil
-	}
-	for _, u := range delivery {
-		f, ok := todoObservedPRState(dep, u)
-		if !ok || !strings.EqualFold(f.State, "merged") {
-			return prompts.SupervisePrerequisite{}, false, nil
-		}
-	}
-	return prompts.SupervisePrerequisite{
-		ID:        dep.ID,
-		Title:     dep.Title,
-		Reason:    "pr_merged",
-		MergedPRs: delivery,
-	}, true, nil
+	p.Reason, p.MergedPRs = "pr_merged", merged
+	return p, true, nil
 }
 
-// todoStageUnlockRule holds explicit stage/contract early-unlock criteria declared on a dependent to-do.
-type todoStageUnlockRule struct {
-	Stage     stagegate.Stage
-	Contracts []string
-}
-
-// todoMetadataSources returns the structured text fields inspected for stage/contract declarations.
-func todoMetadataSources(t Todo) []string {
-	var out []string
-	if s := strings.TrimSpace(t.Notes); s != "" {
-		out = append(out, s)
-	}
-	if t.Brief != nil {
-		if g := strings.TrimSpace(t.Brief.Goal); g != "" {
-			out = append(out, g)
-		}
-	}
-	return out
-}
-
-// splitStageGateValues splits comma-, semicolon-, or whitespace-separated tag lists.
-func splitStageGateValues(raw string) []string {
-	return strings.FieldsFunc(raw, func(r rune) bool {
-		return r == ',' || r == ';' || r == ' ' || r == '\t' || r == '\r' || r == '\n'
-	})
-}
-
-// parseStageGateKV parses a single "key: value" or "key=value" declaration into a lowercased key and trimmed value.
-func parseStageGateKV(raw string) (string, string, bool) {
-	s := strings.TrimSpace(raw)
-	s = strings.TrimLeft(s, "-*• \t")
-	if s == "" {
-		return "", "", false
-	}
-	sep := strings.IndexAny(s, ":=")
-	if sep <= 0 {
-		return "", "", false
-	}
-	key := strings.ToLower(strings.TrimSpace(s[:sep]))
-	val := strings.TrimSpace(s[sep+1:])
-	if key == "" || val == "" {
-		return "", "", false
-	}
-	return key, val, true
-}
-
-// scanStageGateDecls extracts both bracketed inline tags (e.g. [stage:contract_ready], [unlock_stage: pr_open]) and
-// line-level key/value declarations (e.g. unlock_stage: pr_open) from text.
-func scanStageGateDecls(text string, visit func(key, val string)) {
-	rest := text
-	for {
-		open := strings.IndexByte(rest, '[')
-		if open < 0 {
-			break
-		}
-		rest = rest[open+1:]
-		close := strings.IndexByte(rest, ']')
-		if close < 0 {
-			break
-		}
-		if k, v, ok := parseStageGateKV(rest[:close]); ok {
-			visit(k, v)
-		}
-		rest = rest[close+1:]
-	}
-	for _, line := range strings.Split(text, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || strings.HasPrefix(trimmed, "[") {
-			continue
-		}
-		if k, v, ok := parseStageGateKV(trimmed); ok {
-			visit(k, v)
-		}
-	}
-}
-
-// maxStageGateStage returns whichever built-in stage has the higher monotonic rank.
-func maxStageGateStage(a, b stagegate.Stage) stagegate.Stage {
-	ra, oka := stagegate.StageRank(a)
-	rb, okb := stagegate.StageRank(b)
-	switch {
-	case !oka && !okb:
-		return ""
-	case !oka:
-		return b
-	case !okb:
-		return a
-	case rb > ra:
-		return b
-	default:
-		return a
-	}
-}
-
-// parseTodoStageUnlockRule extracts explicit stage/contract unlock criteria from a dependent to-do's notes or brief.
-// When no valid unlock_stage or unlock_contracts declaration is present, it returns (zero, false) so callers fall back
-// strictly to stagegate.CompletionEdges.
-func parseTodoStageUnlockRule(t Todo) (todoStageUnlockRule, bool) {
-	var rule todoStageUnlockRule
-	var rawContracts []string
-	for _, src := range todoMetadataSources(t) {
-		scanStageGateDecls(src, func(key, val string) {
-			switch key {
-			case "unlock_stage":
-				if norm, ok := stagegate.NormalizeStage(val); ok {
-					rule.Stage = norm
-				}
-			case "unlock_contract", "unlock_contracts":
-				rawContracts = append(rawContracts, splitStageGateValues(val)...)
-			}
-		})
-	}
-	rule.Contracts = stagegate.NormalizeContracts(rawContracts)
-	if rule.Stage == "" && len(rule.Contracts) == 0 {
-		return todoStageUnlockRule{}, false
-	}
-	return rule, true
-}
-
-// parseTodoStageAndContracts extracts explicit stage and contract readiness tags declared on a prerequisite to-do
-// (for example [contract:ready], [stage:contract_ready], or contracts: api_contract).
-func parseTodoStageAndContracts(t Todo) (stagegate.Stage, []string) {
-	var stage stagegate.Stage
-	var rawContracts []string
-	for _, src := range todoMetadataSources(t) {
-		scanStageGateDecls(src, func(key, val string) {
-			switch key {
-			case "stage":
-				if norm, ok := stagegate.NormalizeStage(val); ok {
-					stage = maxStageGateStage(stage, norm)
-				}
-			case "contract", "contracts":
-				tags := stagegate.NormalizeContracts(splitStageGateValues(val))
-				if len(tags) > 0 {
-					rawContracts = append(rawContracts, tags...)
-					stage = maxStageGateStage(stage, stagegate.StageContractReady)
-				}
-			}
-		})
-	}
-	return stage, stagegate.NormalizeContracts(rawContracts)
-}
-
-// todoAllDeliveryPRsMerged reports whether t has at least one bound delivery PR and every one is observed as merged.
-func todoAllDeliveryPRsMerged(t Todo, delivery []string) bool {
-	if len(delivery) == 0 {
-		return false
-	}
-	for _, u := range delivery {
-		f, ok := todoObservedPRState(t, u)
-		if !ok || !strings.EqualFold(f.State, "merged") {
-			return false
-		}
-	}
-	return true
-}
-
-// todoHasOpenPR reports whether any observed PR on t is currently open.
-func todoHasOpenPR(t Todo, delivery []string) bool {
-	if t.PRStatus != nil && strings.EqualFold(t.PRStatus.State, "open") {
-		return true
-	}
-	for _, f := range t.OtherPRs {
-		if strings.EqualFold(f.State, "open") {
-			return true
-		}
-	}
-	for _, u := range delivery {
-		if f, ok := todoObservedPRState(t, u); ok && strings.EqualFold(f.State, "open") {
-			return true
-		}
-	}
-	return false
-}
-
-// todoStageGateNode projects a live Todo into a pure stagegate.Node for todos_v2 dependency evaluation.
-// Cancelled and failed-start to-dos never report Done, Accepted, Stage, or Contracts so evaluation always fails closed.
-func todoStageGateNode(t Todo, requireAccepted bool, delivery []string) stagegate.Node {
-	return todoStageGateNodeWithRule(t, requireAccepted, delivery, nil)
-}
-
-func todoStageGateNodeWithRule(t Todo, requireAccepted bool, delivery []string, overrideRule *todoStageUnlockRule) stagegate.Node {
-	afterIDs := cleanIDs(t.After)
-	effectiveRequireAccepted := requireAccepted || t.RequireAcceptedAfter
-	var edges []stagegate.Edge
-	if len(afterIDs) > 0 {
-		rule, hasRule := parseTodoStageUnlockRule(t)
-		if !hasRule && overrideRule != nil && (overrideRule.Stage != "" || len(overrideRule.Contracts) > 0) {
-			rule = *overrideRule
-			hasRule = true
-		}
-		if hasRule {
-			sortedIDs := slices.Clone(afterIDs)
-			slices.Sort(sortedIDs)
-			edges = make([]stagegate.Edge, 0, len(sortedIDs))
-			for _, id := range sortedIDs {
-				edges = append(edges, stagegate.Edge{
-					PrereqID:          id,
-					Mode:              stagegate.UnlockOnStage,
-					RequiredStage:     rule.Stage,
-					RequiredContracts: rule.Contracts,
-					RequireAccepted:   effectiveRequireAccepted,
-				})
-			}
-		} else {
-			edges = stagegate.CompletionEdges(afterIDs, effectiveRequireAccepted)
-		}
-	}
-
-	cancelled := t.Cancelled() || t.DoneBy == db.DoneByCancelled
-	failedStart := t.StartError != ""
-	if cancelled || failedStart {
-		return stagegate.Node{
-			TodoID:    t.ID,
-			Cancelled: cancelled,
-			After:     edges,
-		}
-	}
-
-	allMerged := todoAllDeliveryPRsMerged(t, delivery)
-	hasOpenPR := todoHasOpenPR(t, delivery)
-	done := t.DoneAt != nil || allMerged
-	accepted := t.DoneAt != nil && t.DoneBy == db.DoneByReview && t.Supervision != nil && t.Supervision.state(t) == reviewAccepted
-
-	stage, contracts := parseTodoStageAndContracts(t)
-	if norm, ok := stagegate.NormalizeStage(t.Stage); ok {
-		stage = maxStageGateStage(stage, norm)
-	} else {
-		switch strings.ToLower(strings.TrimSpace(t.Stage)) {
-		case "review":
-			if hasOpenPR || (t.PRURL != "" && (t.PRStatus == nil || !strings.EqualFold(t.PRStatus.State, "closed"))) {
-				stage = maxStageGateStage(stage, stagegate.StagePROpen)
-			}
-		case "merge", "deploy", "verify":
-			stage = maxStageGateStage(stage, stagegate.StageMerged)
-		}
-	}
-	switch {
-	case t.DoneAt != nil:
-		stage = maxStageGateStage(stage, stagegate.StageDone)
-	case allMerged || (t.Delivery != nil && (t.Delivery.State == deliveryMerged || t.Delivery.State == deliveryLive)):
-		stage = maxStageGateStage(stage, stagegate.StageMerged)
-	case hasOpenPR:
-		stage = maxStageGateStage(stage, stagegate.StagePROpen)
-	case todoHasActiveAgent(t) || len(t.Agents) > 0:
-		stage = maxStageGateStage(stage, stagegate.StageDevelop)
-	}
-
-	return stagegate.Node{
-		TodoID:    t.ID,
-		Stage:     stage,
-		Contracts: contracts,
-		Done:      done,
-		Accepted:  accepted,
-		Cancelled: false,
-		After:     edges,
-	}
-}
-
-// todoStageGateSatisfiedReason summarizes why a prerequisite satisfied a stagegate evaluation.
-func todoStageGateSatisfiedReason(dep Todo, delivery []string, node stagegate.Node) string {
-	if dep.DoneAt != nil {
-		return "done"
-	}
-	if todoAllDeliveryPRsMerged(dep, delivery) {
-		return "pr_merged"
-	}
-	if node.Stage != "" {
-		return "stage:" + string(node.Stage)
-	}
-	return "stage_ready"
-}
-
-// evaluateTodoAfterStageGate evaluates candidate's after prerequisites using the pure stagegate package when
-// todos_v2=true. It captures the transitive after subgraph for cycle detection and fails closed on missing
-// prerequisites, cancelled prerequisites, dependency cycles, or transient repository-store read errors.
-func (s *Service) evaluateTodoAfterStageGate(ctx context.Context, candidate Todo, rule *todoStageUnlockRule) (todoReadiness, error) {
-	afterIDs := candidate.After
-	reachable := map[string]Todo{candidate.ID: candidate}
-	reqAcceptedByID := map[string]bool{}
-
-	s.todos.mu.RLock()
-	reqAcceptedByID[candidate.ID] = candidate.PartOf != "" && s.hasRequestGateLocked(candidate.PartOf)
-	queue := append([]string(nil), afterIDs...)
-	for len(queue) > 0 {
-		id := queue[0]
-		queue = queue[1:]
-		if _, seen := reachable[id]; seen {
-			continue
-		}
-		t, ok := s.todos.todos[id]
-		if !ok {
-			continue
-		}
-		cp := copyTodoLocked(t)
-		reachable[id] = cp
-		reqAcceptedByID[id] = cp.PartOf != "" && s.hasRequestGateLocked(cp.PartOf)
-		for _, nextID := range cleanIDs(cp.After) {
-			if _, seen := reachable[nextID]; !seen {
-				queue = append(queue, nextID)
-			}
-		}
-	}
-	s.todos.mu.RUnlock()
-
-	deliveryByID := make(map[string][]string, len(afterIDs))
-	for _, id := range afterIDs {
-		dep, ok := reachable[id]
-		if !ok {
-			continue
-		}
-		delivery, deliveryErr := s.todoDeliveryPRs(ctx, dep)
-		if deliveryErr != nil && dep.DoneAt == nil && !dep.Cancelled() && dep.StartError == "" {
-			return todoReadiness{}, deliveryErr
-		}
-		deliveryByID[id] = delivery
-	}
-
-	ids := make([]string, 0, len(reachable))
-	for id := range reachable {
-		ids = append(ids, id)
-	}
-	slices.Sort(ids)
-
-	nodes := make([]stagegate.Node, 0, len(ids))
-	nodeByID := make(map[string]stagegate.Node, len(ids))
-	for _, id := range ids {
-		var ruleOverride *todoStageUnlockRule
-		if id == candidate.ID {
-			ruleOverride = rule
-		}
-		n := todoStageGateNodeWithRule(reachable[id], reqAcceptedByID[id], deliveryByID[id], ruleOverride)
-		nodes = append(nodes, n)
-		nodeByID[id] = n
-	}
-
-	ev := stagegate.Evaluate(nodes, candidate.ID, true)
-	if ev.Status == stagegate.StatusCycleDetected {
-		return todoReadiness{after: afterIDs}, nil
-	}
-
-	var result todoReadiness
-	for _, dep := range ev.Unsatisfied {
-		result.after = append(result.after, dep.PrereqID)
-	}
-	for _, id := range afterIDs {
-		if slices.Contains(result.after, id) {
-			continue
-		}
-		dep := reachable[id]
-		delivery := deliveryByID[id]
-		result.prerequisites = append(result.prerequisites, prompts.SupervisePrerequisite{
-			ID:        dep.ID,
-			Title:     dep.Title,
-			Reason:    todoStageGateSatisfiedReason(dep, delivery, nodeByID[id]),
-			MergedPRs: todoObservedMergedPRs(dep, delivery),
-		})
-	}
-	return result, nil
+func todoPrerequisiteAccepted(t Todo) bool {
+	return t.DoneAt != nil && t.DoneBy == db.DoneByReview && t.Supervision != nil && t.Supervision.state(t) == reviewAccepted
 }
 
 // checkTodoAfterReady checks whether candidate is an open, unstarted dependent to-do whose after prerequisites are
 // all satisfied, distinguishing a transient store read failure (err != nil) from a genuinely unready/ineligible to-do.
 func (s *Service) checkTodoAfterReady(ctx context.Context, candidate Todo) ([]prompts.SupervisePrerequisite, bool, error) {
+	prereqs, key, err := s.checkTodoAfterReadyRound(ctx, candidate)
+	return prereqs, key != "", err
+}
+
+func (s *Service) checkTodoAfterReadyRound(ctx context.Context, candidate Todo) ([]prompts.SupervisePrerequisite, string, error) {
 	if candidate.DoneAt != nil || candidate.Cancelled() || candidate.StartError != "" ||
 		candidate.isConcern() || isAskTodo(candidate.ID) {
-		return nil, false, nil
+		return nil, "", nil
 	}
 	if todoHasActiveAgent(candidate) || len(cleanIDs(candidate.After)) == 0 {
-		return nil, false, nil
+		return nil, "", nil
 	}
 	task, err := s.readinessPlan(ctx, candidate)
 	if err != nil || task.Queue != nil && (task.RequestGate != "" || task.Queue.Workspace != nil) {
-		return nil, false, err
+		return nil, "", err
 	}
 	result, err := s.readTodoReadiness(ctx, candidate, task, false)
 	if err != nil || !result.ready() {
-		return nil, false, err
+		return nil, "", err
 	}
-	return result.prerequisites, true, nil
+	return result.prerequisites, s.todoReadyRound(candidate, result.blockerRound), nil
 }
 
 // todoAfterReadyState is checkTodoAfterReady when callers only need a boolean readiness verdict.
@@ -661,6 +301,25 @@ func todoReadyKey(candidate Todo) string {
 	key := "after:" + strings.Join(ids, ",")
 	if candidate.ReopenedAt != nil && !candidate.ReopenedAt.IsZero() {
 		key += "@reopen:" + candidate.ReopenedAt.UTC().Truncate(time.Microsecond).Format(time.RFC3339Nano)
+	}
+	return key
+}
+
+// Mirrors and the live After graph describe the same dependency. Only an upstream
+// reopen or a distinct non-mirror blocker resolution starts a new readiness round.
+func (s *Service) todoReadyRound(candidate Todo, blockerRound string) string {
+	key := todoReadyKey(candidate)
+	ids := cleanIDs(candidate.After)
+	slices.Sort(ids)
+	s.todos.mu.RLock()
+	for _, id := range ids {
+		if dep := s.todos.todos[id]; dep != nil && dep.ReopenedAt != nil {
+			key += "@" + id + ":" + dep.ReopenedAt.UTC().Truncate(time.Microsecond).Format(time.RFC3339Nano)
+		}
+	}
+	s.todos.mu.RUnlock()
+	if blockerRound != "" {
+		key += "@blocker:" + blockerRound
 	}
 	return key
 }
@@ -781,6 +440,7 @@ func (s *Service) todoReadyWakeRecorded(ctx context.Context, todoID, key string)
 // todoReadyTold persists idempotent wake markers for every sigTodoReady signal that was delivered or durably queued,
 // so restarts and repeated sweeps never re-emit duplicate wakes.
 func (s *Service) todoReadyTold(ctx context.Context, list []superviseSignal) {
+	list = legacyTodoSignals(list)
 	var ready []superviseSignal
 	for _, g := range list {
 		if g.Kind == sigTodoReady && g.Todo != "" && g.Key != "" {
@@ -864,47 +524,55 @@ func (s *Service) pruneTodoReadyWakes(ctx context.Context) {
 // maybeEmitTodoReady evaluates candidate and, if ready and not already woken for its current after set, queues a
 // todo_ready supervision signal for its owning supervisor conversation.
 func (s *Service) maybeEmitTodoReady(ctx context.Context, candidate Todo) {
-	prereqs, ready := s.todoAfterReadyState(ctx, candidate)
-	if !ready {
-		return
-	}
-	key := todoReadyKey(candidate)
-	recorded, err := s.todoReadyWakeRecorded(ctx, candidate.ID, key)
+	g, recorded, err := s.todoReadySignal(ctx, candidate)
 	if err != nil {
-		s.logf("todo_ready: check wake marker for %s: %v", candidate.ID, err)
+		s.logf("todo_ready: check wake for %s: %v", candidate.ID, err)
 		return
 	}
-	if recorded {
-		return
+	if g.Kind != "" && !recorded {
+		if err := s.enqueueTodoWake(ctx, g); err != nil {
+			s.logf("todo_ready: queue wake for %s: %v", candidate.ID, err)
+		}
 	}
-	cfg := s.settings(ctx)
-	to := s.todoReadySupervisor(ctx, cfg, candidate)
+}
+
+func (s *Service) todoReadySignal(ctx context.Context, candidate Todo) (superviseSignal, bool, error) {
+	prereqs, key, err := s.checkTodoAfterReadyRound(ctx, candidate)
+	if err != nil || key == "" {
+		return superviseSignal{}, false, err
+	}
+	if recorded, err := s.todoReadyWakeRecorded(ctx, candidate.ID, key); recorded || err != nil {
+		return superviseSignal{}, recorded, err
+	}
 	// The sweep takes a snapshot before reading the plans and prerequisites. A workspace waiter can
 	// finish its automatic dispatch in the meantime. Its cleared queue is no longer a request to start it.
 	if s.isWorkspaceDispatching(candidate.ID) {
-		return
+		return superviseSignal{}, false, nil
 	}
 	current, ok := s.todoNow(candidate.ID)
 	if !ok || current.DoneAt != nil || current.Cancelled() || current.StartError != "" || todoHasActiveAgent(current) ||
 		current.PlanID != candidate.PlanID || current.Origin != candidate.Origin || current.PartOf != candidate.PartOf ||
-		todoReadyKey(current) != key {
-		return
+		todoReadyKey(current) != todoReadyKey(candidate) {
+		return superviseSignal{}, false, nil
 	}
-	var extraPRs []string
-	for _, p := range prereqs {
-		extraPRs = append(extraPRs, p.MergedPRs...)
-	}
-	detail := ""
-	if prURLs := s.collectUpstreamPRURLs(ctx, candidate.ID, current.After, nil, extraPRs); len(prURLs) > 0 {
-		detail = "upstream PRs: " + strings.Join(prURLs, ", ")
-	}
-	s.signal(superviseSignal{
+	return superviseSignal{
 		Todo:   candidate.ID,
 		Kind:   sigTodoReady,
 		Key:    key,
-		To:     to,
-		Detail: detail,
-	})
+		To:     s.todoReadySupervisor(ctx, s.settings(ctx), candidate),
+		Detail: s.todoReadyDetail(ctx, current, prereqs),
+	}, false, nil
+}
+
+func (s *Service) todoReadyDetail(ctx context.Context, candidate Todo, prereqs []prompts.SupervisePrerequisite) string {
+	var merged []string
+	for _, p := range prereqs {
+		merged = append(merged, p.MergedPRs...)
+	}
+	if prs := s.collectUpstreamPRURLs(ctx, candidate.ID, candidate.After, nil, merged); len(prs) > 0 {
+		return "upstream PRs: " + strings.Join(prs, ", ")
+	}
+	return ""
 }
 
 // evaluateTodoAfterDependents deterministically checks every open dependent to-do whose after list names prereqID.
@@ -936,7 +604,7 @@ func (s *Service) evaluateTodoAfterDependents(ctx context.Context, prereqID stri
 			s.todos.mu.RLock()
 			requireAccepted := c.PartOf != "" && s.hasRequestGateLocked(c.PartOf)
 			s.todos.mu.RUnlock()
-			if p, ok, err := s.prerequisiteSatisfied(ctx, prereq, requireAccepted); err == nil && ok {
+			if p, ok, err := s.prerequisiteSatisfied(ctx, prereq, requireAccepted, s.settings(ctx).todosV2On()); err == nil && ok {
 				summary := "Prerequisite " + p.Title + " (" + p.ID + ") is now " + p.Reason
 				if len(p.MergedPRs) > 0 {
 					summary += " (" + strings.Join(p.MergedPRs, ", ") + ")"

@@ -171,9 +171,6 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		if err != nil {
 			return "", err
 		}
-		if err := verifyParkTarget(strings.TrimSpace(a.TodoID), p.Evidence); err != nil {
-			return "", err
-		}
 		park = p
 	} else if strings.TrimSpace(a.Until) != "" || strings.TrimSpace(a.WaitingOn) != "" || a.Evidence != nil {
 		return "", fmt.Errorf("until, waiting_on and evidence apply to parked only")
@@ -205,6 +202,10 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	s.reviewDismissals.actions.acquire(t.ID)
 	defer s.reviewDismissals.actions.release(t.ID)
 	t, _ = s.todoNow(t.ID)
+	run, err := s.readTodoRun(ctx, t.ID)
+	if err != nil {
+		return "", err
+	}
 	// Exactly one conversation can review a task at a time: the task's current supervisor (main, direction lead, or
 	// side conversation), a task leader's parent conversation, or the legacy background with durable evidence.
 	isMain := s.isMain(ctx, self)
@@ -265,13 +266,15 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		return "", fmt.Errorf("user_check applies to accepted only")
 	}
 	closesTask := verdict == reviewCancelled || verdict == reviewAccepted && !a.UserCheck
-	var untouched SessionRef
+	var exempt taskCloseExempt
 	if closesTask {
-		if activityErr := s.taskCloseActivityError(ctx, t, time.Now()); activityErr != nil {
+		// A cancellation by the supervising conversation is not held by an open page alone (taskCloseExempt.viewers).
+		exempt.viewers = verdict == reviewCancelled && !background
+		if activityErr := s.taskCloseActivityErrorExcept(ctx, t, time.Now(), exempt); activityErr != nil {
 			if verdict == reviewCancelled && !background {
-				untouched = s.untouchedDispatch(ctx, t)
+				exempt.untouched = s.untouchedDispatch(ctx, t)
 			}
-			if untouched.SessionID == "" || s.taskCloseSnapshotErrorExcept(t, time.Now(), untouched) != nil {
+			if exempt.untouched.SessionID == "" || s.taskCloseSnapshotErrorExcept(t, time.Now(), exempt) != nil {
 				return "", s.taskCloseToolError(ctx, s.deferTaskReview(ctx, t.ID, activityErr))
 			}
 		}
@@ -285,6 +288,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	conclusion := conclusionInput{Outcome: cmp.Or(a.Outcome, outcomeDone), Reason: a.Reason, Link: a.Link, Note: note, Checks: checks}
 	var ownerDelivery *ownerResultDelivery
 	deliveryNote := ""
+	var delivery *reviewDelivery
 	if verdict == reviewAccepted { // delivery_gate: owner wait & criteria first, then PR/issue/deploy gate (supervise_review_delivery.go)
 		ctx = withFollowupWatchHints(ctx)
 		if t.DoneAt == nil && t.Supervision != nil && t.Supervision.Waits != nil && !withdraw {
@@ -304,33 +308,12 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 				return "", err
 			}
 		}
-		if deliveryNote, err = s.acceptedDeliveryError(ctx, t, strings.TrimSpace(a.Link), a.Outcome); err != nil {
+		if deliveryNote, delivery, err = s.acceptedDeliveryError(ctx, t, strings.TrimSpace(a.Link), a.Outcome); err != nil {
 			return "", err
 		}
 	}
-	// A bare accept still needs to settle any outstanding owner instruction or request. A declared contract with
-	// checked criteria supplies the scope of a bare review; owner verification still checks the review evidence.
-	// An outcome of cannot and an explicit needs_user withdrawal have their own closure rules.
-	if verdict == reviewAccepted && t.DoneAt == nil && !a.UserCheck {
-		if _, why := s.ownerInstructionBlock(ctx, t); why != "" {
-			return "", errors.New("bare accepted refused: " + why + ". Ask the Agent to address it and report, revise " +
-				"done_when with task_scope and re-review, or use accepted with user_check so the owner explicitly confirms the result")
-		}
-	}
-	if verdict == reviewAccepted && a.Outcome != outcomeCannot && !withdraw {
-		reason := strings.TrimSpace(a.Reason)
-		guard := s.bareAcceptGuardError
-		if a.UserCheck {
-			guard = s.acceptEvidenceGuardError
-		}
-		if err := guard(ctx, t, note, reason, checks, a.AlsoDone); err != nil {
-			return "", err
-		}
-		scope := ""
-		if a.FollowUpTodoID != "" {
-			scope = a.DeferredScope // the linked to-do is checked inside the write boundary below
-		}
-		if err := s.closeoutFollowUpError(ctx, t, scope); err != nil {
+	if verdict == reviewAccepted && a.Outcome != outcomeCannot && !withdraw && !a.UserCheck {
+		if err := s.acceptOpenDecisionError(t); err != nil {
 			return "", err
 		}
 	}
@@ -341,6 +324,10 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			}
 		}
 		if err := s.reopenTodo(ctx, t.ID); err != nil {
+			return "", err
+		}
+		run, err = s.readTodoRun(ctx, t.ID)
+		if err != nil {
 			return "", err
 		}
 	}
@@ -360,8 +347,13 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		// Its supervisor is a task leader's agent, whose supervision messages do not know parked_due (task_leader.go).
 		return "", fmt.Errorf("task %s is supervised by a task leader agent: parking applies to tasks a conversation supervises", t.ID)
 	}
+	var target parkTarget
 	if verdict == reviewParked {
 		if err := s.verifyParkInteraction(t, park.Evidence); err != nil {
+			return "", err
+		}
+		target, err = s.resolveParkTarget(ctx, t, park.Evidence)
+		if err != nil {
 			return "", err
 		}
 	}
@@ -370,6 +362,19 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	mayRaiseDecision := verdict == reviewNeedsUser || verdict == reviewRework && decided && reworkOverPre
 	if mayRaiseDecision && scheduledCheckOf(ctx) == "" {
 		priorReply = s.priorDecisionReply(ctx, t, cmp.Or(strings.TrimSpace(a.QuestionQuote), decision.Reason))
+	}
+	decisionDeadline := deadline
+	reversible := false
+	switch {
+	case !deadline.IsZero():
+		reversible = *a.Reversible
+	case !neverDefault(decision.WhyOwner):
+		decisionDeadline = time.Now().Add(decisionDefaultAfter).UTC()
+		reversible = a.Reversible == nil || *a.Reversible
+	}
+	held, notHeld := false, ""
+	if a.CanWait && mayRaiseDecision {
+		held, notHeld = s.decisionWaits(ctx, decision.WhyOwner, decisionDeadline, reversible, time.Now())
 	}
 	if priorReply != nil {
 		cur, ok := s.todoNow(t.ID)
@@ -394,9 +399,10 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		if verdict == reviewCancelled {
 			reason = "取消：" + cmp.Or(clip(oneLine(note), 80), "不做了")
 		}
-		closing = &taskReviewClose{reason: reason, accepted: verdict == reviewAccepted, untouched: untouched, ownerDelivery: ownerDelivery}
+		closing = &taskReviewClose{reason: reason, accepted: verdict == reviewAccepted, exempt: exempt, ownerDelivery: ownerDelivery, expected: delivery.guard(db.TodoReviewGuard{Run: run})}
 	}
 	var findingErr error
+	var parkTargetErr error
 	var reviewedAt time.Time
 	withdrawGone := false // withdraw_needs_user, but the task stopped waiting for the user meanwhile: nothing is written
 	var cancelCheckedAgents []TodoAgent
@@ -431,6 +437,12 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 				if !s.canReviewLedger(ctx, self, cur, cur.Supervision) {
 					unauthorized = true
 					return false
+				}
+				if verdict == reviewParked {
+					parkTargetErr = verifyParkTarget(cur, target)
+					if parkTargetErr != nil {
+						return false
+					}
 				}
 				if cur.DoneAt != nil {
 					return true
@@ -501,14 +513,18 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			}
 			r := TaskReview{At: time.Now().UTC(), Verdict: verdict, Checks: checks, Note: note, UserCheck: a.UserCheck,
 				DeferredScope: a.DeferredScope, FollowUpTodoID: a.FollowUpTodoID, WithdrewNeedsUser: withdraw}
+			if verdict == reviewAccepted && t.DoneAt == nil {
+				r.UnconfirmedOwnerInstructions = v.unconfirmedOwnerInstructions(t.Agents)
+			}
 			if r.UserCheck {
 				r.Reason, r.Link = strings.TrimSpace(a.Reason), validWebURL(a.Link)
+				r.VerifiedDelivery = delivery
 			}
 			reviewedAt = r.At
 			v.applyChecks(checks, r.At, "supervisor:"+self)
 			if verdict == reviewNeedsUser {
 				r.WhyOwner, r.Reason, r.Recommend = decision.WhyOwner, decision.Reason, decision.Recommend
-				r.Options, r.CostOfWaiting = decision.Options, decision.CostOfWaiting
+				r.Options, r.CostOfWaiting, r.CanWait = decision.Options, decision.CostOfWaiting, held
 				if !deadline.IsZero() {
 					at := deadline.UTC()
 					r.Deadline = &at
@@ -544,7 +560,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 				v.Reviews = v.Reviews[len(v.Reviews)-20:]
 			}
 			return true
-		}, closing)
+		}, closing, db.TodoSupervisionGuard{Run: run})
 		if followUpInvalid {
 			return "", deferredScopeError(a.FollowUpTodoID)
 		}
@@ -552,7 +568,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			return "", errOwnerResultNeedsReview
 		}
 	} else if closing != nil {
-		closing.row, err = s.commitReviewedTodo(ctx, t.ID, closing.reason, closing.accepted, nil, false)
+		closing.row, err = s.commitReviewedTodo(ctx, t.ID, closing, nil, false)
 		closing.closed = closing.row != nil
 	}
 	if err != nil {
@@ -560,6 +576,9 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	}
 	if findingErr != nil {
 		return "", findingErr
+	}
+	if parkTargetErr != nil {
+		return "", parkTargetErr
 	}
 	if unauthorized {
 		return "", fmt.Errorf("task %s was not handed out from this conversation", t.ID)
@@ -581,7 +600,8 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	}
 	if restartUserCheck {
 		open := false
-		if _, err := s.editTodo(ctx, t.ID, db.TodoEdit{Done: &open, RestartWork: true}); err != nil {
+		// The review also identifies the new decision ask. Reopen at that instant so the ask belongs to this round.
+		if _, err := s.editTodo(ctx, t.ID, db.TodoEdit{Done: &open, RestartWorkAt: &reviewedAt}); err != nil {
 			return "", err
 		}
 		t, _ = s.todoNow(t.ID)
@@ -672,8 +692,8 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 					// The supervisor took its needs_user back: no conclusion card, no push, no closed report (the owner
 					// was never asked by anyone but the supervisor, and nothing of this is theirs to read).
 					s.dropTaskReport(t.ID)
-				case closed && ownerDelivery != nil:
-					s.dropTaskReport(t.ID) // its result is already in the originating conversation
+				case closed && ownerDelivery.messageID() != "":
+					s.dropTaskReport(t.ID) // the checked reply or the committed notice carries this task's result
 				case closed && ledger && verdict == reviewAccepted:
 					// The conclusion is the one push about it: its card, not a line in the task report (#1226).
 					s.dropTaskReport(t.ID)
@@ -744,33 +764,18 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			return "The owner already replied in the Agent conversation. The reply was handed to you for review and no card was sent. Verify the result or clarify the question.", nil
 		}
 		conclusion.Outcome, conclusion.Reason, conclusion.Recommend, conclusion.Decision = outcomeDecide, decision.Reason, decision.Recommend, decision
-		conclusion.Reviewer = self
+		conclusion.AskedAt, conclusion.Reviewer = reviewedAt, self
 		conclusion.Check = scheduledCheckOf(ctx) // raised by a recurring check (escalateScheduledTodo), never by a model's call
-		reversible := false
-		switch {
-		case !deadline.IsZero():
-			reversible = *a.Reversible
-		case !neverDefault(decision.WhyOwner):
-			// A default and a date (#3804): one that can be undone takes its recommendation after a day unless the review
-			// set its own deadline. An explicit reversible=false keeps the date as a reminder only.
-			deadline = time.Now().Add(decisionDefaultAfter).UTC()
-			reversible = a.Reversible == nil || *a.Reversible
-		}
-		if !deadline.IsZero() {
-			conclusion.Deadline, conclusion.Reversible = deadline, reversible
-		}
+		deadline = decisionDeadline
+		conclusion.Deadline, conclusion.Reversible = deadline, reversible
 		if over { // the note is the rework asked for, written to the agent: not the owner's question
 			conclusion.Note = ""
 		}
 		// One that can wait is held for the next briefing: no card and no push now (#4930, decision_wait.go).
-		held, notHeld := false, ""
 		escalates := !isMain && (background || s.isLeader(ctx, v.Supervisor) || s.sideSupervisor(ctx, s.settings(ctx), v.Supervisor)) // the main conversation hears of it too
-		if a.CanWait {
-			held, notHeld = s.decisionWaits(ctx, decision.WhyOwner, deadline, reversible, time.Now())
-			conclusion.ForBriefing = held
-			if held && escalates {
-				conclusion.RaisedBy = self // told when it is pushed, whoever the task's ledger names by then
-			}
+		conclusion.ForBriefing = held
+		if held && escalates {
+			conclusion.RaisedBy = self // told when it is pushed, whoever the task's ledger names by then
 		}
 		carded := s.askConclusion(ctx, t, conclusion)
 		if held && !s.waitsForBriefing(t.ID) { // the ask was not kept as held: nothing would push it later
@@ -1019,12 +1024,12 @@ func (s *Service) reviewDoneTodo(ctx context.Context, id, reason string, accepte
 }
 
 func (s *Service) reviewDoneTodoWithSupervision(ctx context.Context, id, reason string, accepted bool, ledger *Supervision, ownerPass bool) (bool, error) {
-	row, err := s.commitReviewedTodo(ctx, id, reason, accepted, ledger, ownerPass)
+	row, err := s.commitReviewedTodo(ctx, id, &taskReviewClose{reason: reason, accepted: accepted}, ledger, ownerPass)
 	return row != nil, err
 }
 
-func (s *Service) commitReviewedTodo(ctx context.Context, id, reason string, accepted bool, ledger *Supervision, ownerPass bool) (*db.TodoRow, error) {
-	if accepted {
+func (s *Service) commitReviewedTodo(ctx context.Context, id string, close *taskReviewClose, ledger *Supervision, ownerPass bool) (*db.TodoRow, error) {
+	if close.accepted {
 		if err := s.outboundCompletionError(ctx, id); err != nil {
 			return nil, err
 		}
@@ -1035,12 +1040,12 @@ func (s *Service) commitReviewedTodo(ctx context.Context, id, reason string, acc
 	}
 	s.todos.writing.Lock()
 	if current, ok := s.todoNow(id); ok && current.DoneAt == nil {
-		if err := s.reviewInvestigationCloseError(ctx, current, ledger == nil && !accepted); err != nil {
+		if err := s.reviewInvestigationCloseError(ctx, current, ledger == nil && !close.accepted); err != nil {
 			s.todos.writing.Unlock()
 			return nil, err
 		}
 	}
-	row, after, err := s.reviewDoneTodoLocked(ctx, id, &taskReviewClose{reason: reason, accepted: accepted}, ledger, ownerPass)
+	row, after, err := s.reviewDoneTodoLocked(ctx, id, close, ledger, ownerPass)
 	s.todos.writing.Unlock()
 	if after != nil {
 		after()
@@ -1066,7 +1071,7 @@ func (s *Service) reviewDoneTodoLocked(ctx context.Context, id string, close *ta
 				if !close.ownerDelivery.current(s, t) {
 					return errOwnerResultNeedsReview
 				}
-				return s.taskCloseSnapshotErrorExcept(t, time.Now(), close.untouched)
+				return s.taskCloseSnapshotErrorExcept(t, time.Now(), close.exempt)
 			}
 			if work := s.unconfirmedTaskClose(ctx, t); work != nil {
 				return &taskCloseHoldError{todo: t.ID, work: work}
@@ -1099,7 +1104,7 @@ func (s *Service) reviewDoneTodoLocked(ctx context.Context, id string, close *ta
 			r := ledger.row(id)
 			review = &r
 		}
-		r, ok, err := st.ReviewTodo(ctx, id, close.reason, close.accepted, now, review, notice, guard)
+		r, ok, err := st.ReviewTodo(ctx, id, close.reason, close.accepted, now, review, notice, close.expected, guard)
 		if err != nil || !ok {
 			return nil, nil, err
 		}
@@ -1122,7 +1127,7 @@ func (s *Service) reviewDoneTodoLocked(ctx context.Context, id string, close *ta
 				activityErr = errOwnerResultNeedsReview
 				return false
 			}
-			if activityErr = s.taskCloseSnapshotErrorExcept(*t, time.Now(), close.untouched); activityErr != nil {
+			if activityErr = s.taskCloseSnapshotErrorExcept(*t, time.Now(), close.exempt); activityErr != nil {
 				return false
 			}
 		}

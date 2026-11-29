@@ -9,7 +9,7 @@
 //   - L4 App credentials & danger zone: folded custom Feishu credentials & lark-cli profile switcher + unified DangerZone with Dialog confirmations.
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { ConnectedWorkGroup, useExternalBindingSummary } from "../../../features/external-sources/ConnectedWorkGroup";
-import { PolicySummaryRow } from "../../../features/external-sources/PolicySummaryRow";
+import { PolicySummaryGroup } from "../../../features/external-sources/PolicySummaryRow";
 import { isExternalSourcesUnsupported } from "../../../features/external-sources/api";
 import { t } from "../../../i18n";
 import { errorText } from "../../../lib/api";
@@ -26,13 +26,13 @@ import {
   type BotCredentials, type BotFeatures, type FeishuBotStatus,
 } from "../../../lib/feishu-bot";
 import { ago, safeWebURL } from "../../../lib/format";
-import { useShownManager } from "../../../lib/manager-choice";
-import { currentAssistant, ownedAssistant, type ScopedAssistantClient } from "../../../lib/scoped-assistant-api";
+import { ownedAssistant, type ScopedAssistantClient } from "../../../lib/scoped-assistant-api";
 import { useStore } from "../../../lib/store";
 import { countsOf, useSubscriptionSummary } from "../../../lib/subscriptions";
 import { documentPage, visiblePoll } from "../../../lib/visible-poll";
 import { Button, copyText, cx, Dialog, Spinner, toast } from "../../../ui/atoms";
 import { Icon } from "../../../ui/icons";
+import { scrollBehavior } from "../../../ui/stream/motion";
 import { BindSteps, ChannelTargetControls } from "../Channels";
 import { FEATURES, SOURCE_REPORT_DELAYS, STEPS, TopicGroups, useBot } from "../FeishuBot";
 import { LarkCLIDocuments, LarkCLITriage, SignInSteps, useActions } from "../HubConnector";
@@ -207,7 +207,9 @@ export function useFeishuBotController(
       if (done) toast(done, "ok");
       return true;
     } catch (e) {
-      setError(t("settings-feishubot.error_with", { what, error: errorText(e) }));
+      const msg = t("settings-feishubot.error_with", { what, error: errorText(e) });
+      setError(msg);
+      toast(msg, "error");
       return false;
     } finally {
       setSaving(false);
@@ -221,7 +223,9 @@ export function useFeishuBotController(
       toast(t("settings-feishubot.test_sent"), "ok");
       setError("");
     } catch (e) {
-      setError(t("settings-feishubot.test_failed", { error: errorText(e) }));
+      const msg = t("settings-feishubot.test_failed", { error: errorText(e) });
+      setError(msg);
+      toast(msg, "error");
     } finally {
       setSaving(false);
     }
@@ -446,17 +450,15 @@ export function FeishuBotDetail({
   resourceKey: string;
   target: Extract<IntegrationTarget, { kind: "builtin" }>;
   projection?: ProjectedDetail;
-  manager?: string;
+  manager: string;
   onBack?: () => void;
   onSwitchAssistant?: () => void;
   onSettings?: (url: string, manager?: string) => void;
   onOpenSources?: (state?: string, manager?: string) => void;
 }) {
-  const shown = useShownManager();
-  const effectiveManager = manager ?? shown;
   const channelId = projection ? target.channelId ?? null : resolveBuiltinChannelId(target) ?? "feishu";
   const connectorId = projection ? target.connectorId ?? null : "larkcli";
-  const { client } = useScopedAssistant(manager ? ownedAssistant(manager) : currentAssistant, "service", target.id);
+  const { client } = useScopedAssistant(ownedAssistant(manager), "service", target.id);
 
   const channelCtl = projectedChannel(useChannelController(channelId, manager), projection);
   const { connectors: [larkcli], load: loadLarkcli, loading: connectorLoading, error: connectorError, onSaved } =
@@ -464,7 +466,6 @@ export function FeishuBotDetail({
 
   const serviceConnection = projectedSections(projection, "connection", "service")[0];
   const botEditable = !projection || (!!serviceConnection && editableSection(serviceConnection));
-  const credentialsReadOnly = Boolean(serviceConnection?.credentials_read_only);
   const channelSection = projectedSections(projection, "conversation_and_push", "channel")[0];
   const canDeliver = !projection || (!!channelSection && editableSection(channelSection));
   const editInbox = !projection || projectedSections(projection, "inbox_and_sync", "connector").some(editableSection);
@@ -472,9 +473,10 @@ export function FeishuBotDetail({
 
   const feishuCtl = useFeishuBotController(client, botEditable || canDeliver, loadLarkcli, channelCtl.load);
   const { status, loading, saving, error, form, changed, created, now, reloadAll, edit, run, sendTest } = feishuCtl;
+  const credentialsReadOnly = serviceConnection?.credentials_read_only === true || status?.from_config === true;
 
   const subscriptions = countsOf(useSubscriptionSummary(manager), (l) => l.connector === connectorId);
-  const bindingSummary = useExternalBindingSummary(effectiveManager, "lark");
+  const bindingSummary = useExternalBindingSummary(manager, "lark");
   const machines = useStore((s) => s.machines);
   const fullReplyDetail = useId();
   const larkcliActions = useActions("larkcli", () => loadLarkcli({ fresh: true }), client);
@@ -482,6 +484,7 @@ export function FeishuBotDetail({
   const [scanStarted, setScanStarted] = useState(false);
   const [hasLarkSync, setHasLarkSync] = useState(false);
   const [profileSaving, setProfileSaving] = useState(false);
+  const [credError, setCredError] = useState("");
   const [confirmAction, setConfirmAction] = useState<"" | "unpair" | "deleteData" | "deleteArchive">("");
   const [deletedNotice, setDeletedNotice] = useState("");
 
@@ -497,7 +500,7 @@ export function FeishuBotDetail({
   const title = target.name ?? status?.bot_name ?? t("settings-feishubot.title");
   const description = target.description ?? t("settings-integrations.feishu_bot_description");
   const pairing = livePairing(status, now);
-  const noApp = Boolean(botEditable && status && !status.has_secret && !status.from_config && !credentialsReadOnly);
+  const noApp = Boolean(botEditable && status && !status.has_secret && !credentialsReadOnly);
   const serviceReadOnly = Boolean(serviceConnection && !botEditable);
 
   // Determine channel settings link (avoid self-link back to feishu-bot).
@@ -568,7 +571,7 @@ export function FeishuBotDetail({
 
   const scrollToReadCard = () => {
     const el = document.querySelector<HTMLElement>("[data-feishu-read-card]");
-    el?.scrollIntoView({ behavior: "smooth", block: "center" });
+    el?.scrollIntoView({ behavior: scrollBehavior(), block: "center" });
     el?.querySelector<HTMLButtonElement>("button:not([role='switch'])")?.focus({ preventScroll: true });
   };
 
@@ -828,9 +831,10 @@ export function FeishuBotDetail({
     </>
   ) : undefined;
 
-  // L2-B: Message reading & daily sync (Card 4 lark-cli + Card 5 LarkSync + Card 6 PolicySummaryRow & Subscriptions).
+  // L2-B: Message reading & daily sync (Card 4 lark-cli + Card 5 LarkSync + Card 6 PolicySummaryGroup & Subscriptions).
   const showInboxSlot = !projection || projectedSections(projection, "inbox_and_sync").length > 0 || showExternalSources;
-  const showPolicySubsCard = Boolean(showExternalSources || (subscriptions && larkcli) || !hasLarkSync);
+  const hasPolicySubsOtherRows = Boolean((subscriptions && larkcli) || !hasLarkSync);
+  const showPolicySubsCard = Boolean(showExternalSources || hasPolicySubsOtherRows);
 
   const inboxSlot = showInboxSlot ? (
     <>
@@ -857,25 +861,30 @@ export function FeishuBotDetail({
       )}
 
       {showPolicySubsCard && (
-        <Group anchor="feishu-policy-subs" title={t("settings-integrations.feishu_card_policy_subs")}>
-          {showExternalSources && (
-            <PolicySummaryRow
-              manager={effectiveManager}
-              externalRef={{ provider: "lark" }}
-              fixedProvider="lark"
-              label={t("external-sources.channel_defaults")}
-              icon="sliders"
-            />
+        <PolicySummaryGroup
+          manager={manager}
+          anchor="feishu-policy-subs"
+          title={t("settings-integrations.feishu_card_policy_subs")}
+          hasOtherRows={hasPolicySubsOtherRows}
+          items={showExternalSources ? [{
+            externalRef: { provider: "lark" },
+            fixedProvider: "lark",
+            label: t("external-sources.channel_defaults"),
+            icon: "sliders",
+          }] : []}
+          extraRows={(
+            <>
+              {subscriptions && larkcli && (
+                <IntegrationSubscriptionsRow
+                  counts={subscriptions}
+                  scope={{ c: larkcli.id }}
+                  onOpen={onOpenSources ? (st) => onOpenSources(st, manager) : undefined}
+                />
+              )}
+              {!hasLarkSync && <KnowledgeScopeRow manager={manager} onSettings={onSettings} />}
+            </>
           )}
-          {subscriptions && larkcli && (
-            <IntegrationSubscriptionsRow
-              counts={subscriptions}
-              scope={{ c: larkcli.id }}
-              onOpen={onOpenSources ? (st) => onOpenSources(st, manager) : undefined}
-            />
-          )}
-          {!hasLarkSync && <KnowledgeScopeRow manager={manager} onSettings={onSettings} />}
-        </Group>
+        />
       )}
     </>
   ) : undefined;
@@ -897,7 +906,7 @@ export function FeishuBotDetail({
       <SectionHeading title={t("settings-integrations.feishu_section_related")} />
       {showExternalSources && !isExternalSourcesUnsupported(bindingSummary.error) && (
         <ConnectedWorkGroup
-          manager={effectiveManager}
+          manager={manager}
           provider="lark"
           summary={bindingSummary}
           hideEmpty
@@ -999,12 +1008,28 @@ export function FeishuBotDetail({
             {form.domain !== "feishu" && form.domain !== "lark" && <option value={form.domain}>{form.domain}</option>}
           </select>
         </Row>
+        {credError && <SettingsHint alert>{credError}</SettingsHint>}
         <div className="flex justify-end px-4 py-2.5">
           <Button
             tone="accent"
             busy={saving && changed}
             disabled={credentialsReadOnly || !changed || !form.appID.trim() || saving}
-            onClick={() => void run(t("settings-feishubot.save_failed"), () => updateBot(credentialsUpdate(form), client), t("settings-feishubot.credentials_saved"), true)}
+            onClick={() => {
+              setCredError("");
+              void run(
+                t("settings-feishubot.save_failed"),
+                async () => {
+                  try {
+                    return await updateBot(credentialsUpdate(form), client);
+                  } catch (e) {
+                    setCredError(t("settings-feishubot.error_with", { what: t("settings-feishubot.save_failed"), error: errorText(e) }));
+                    throw e;
+                  }
+                },
+                t("settings-feishubot.credentials_saved"),
+                true,
+              );
+            }}
           >
             {t("settings-feishubot.verify_save")}
           </Button>
@@ -1012,9 +1037,7 @@ export function FeishuBotDetail({
         <p className="px-4 py-2 text-submeta leading-relaxed text-ink-3">
           {t(credentialsReadOnly
             ? "settings-feishubot.credentials_managed"
-            : status?.from_config
-              ? "settings-feishubot.credentials_from_config"
-              : "settings-feishubot.credentials_secret_note")}
+            : "settings-feishubot.credentials_secret_note")}
           {larkcli && (
             <>
               <br />

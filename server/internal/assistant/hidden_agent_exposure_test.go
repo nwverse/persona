@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -170,6 +171,7 @@ func TestHiddenDirectoryColdSupervision(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(database.Close)
+	database.UseTodoState(statestore.Machine{})
 	seedTodos(t, database, db.TodoRow{ID: "visibility-task", Title: "Check change"})
 	if err := database.PutTodoSupervision(ctx, db.TodoSupervisionRow{TodoID: "visibility-task", Supervisor: "main", UpdatedAt: time.Now()}); err != nil {
 		t.Fatal(err)

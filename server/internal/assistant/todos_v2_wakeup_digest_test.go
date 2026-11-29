@@ -16,6 +16,22 @@ func sendV2WakeupDigest(t *testing.T, s *Service) {
 	setSuperviseTimingsForTest(s, shortSuperviseTimings)
 	s.sendDigest(t.Context())
 	setSuperviseTimingsForTest(s, heldSuperviseTimings())
+	waitForTodoRelayDrain(t, s)
+}
+
+func waitForTodoRelayDrain(t testing.TB, s *Service) {
+	t.Helper()
+	waitFor(t, "in-flight to-do relay", func() bool {
+		r := &s.relays
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		for to := range r.draining {
+			if q := r.st.Queue[to]; len(q) > 0 && q[0].TodoDeliveryID != "" {
+				return false
+			}
+		}
+		return true
+	})
 }
 
 func wakeupDigests(f *fakeHub, to, todoID, kind string) []string {
@@ -70,7 +86,7 @@ func TestTodosV2WakeupUnblockedDigest(t *testing.T) {
 	})
 }
 
-func TestTodosV2WakeupAcceptancePreservesAfterDigest(t *testing.T) {
+func TestTodosV2WakeupAcceptanceCoalescesAfterDigest(t *testing.T) {
 	store := newMemBlockerStore()
 	s, f := newQuietServiceTimed(t, store, heldSuperviseTimings())
 	setBlockersTodosV2Flag(t, s, true, false)
@@ -93,61 +109,54 @@ func TestTodosV2WakeupAcceptancePreservesAfterDigest(t *testing.T) {
 		defer s.supervise.mu.Unlock()
 		after := s.supervise.pending[dep.ID+"|"+sigTodoReady]
 		unblocked := s.supervise.pending[dep.ID+"|"+sigBlockersUnblocked]
-		checkedAtUnblock = strings.HasPrefix(after.Key, "after:") && unblocked.Key != ""
+		checkedAtUnblock = strings.HasPrefix(after.Key, "after:") && unblocked.Key == ""
 	})
 	if closed, err := s.reviewDoneTodo(ctx, pre.ID, "accepted", true); err != nil || !closed {
 		t.Fatalf("accept prerequisite: closed=%v, err=%v", closed, err)
 	}
 	if !checkedAtUnblock {
-		t.Fatal("the blocker wake must preserve the after wake already pending during acceptance")
+		t.Fatal("the blocker resolution must share the ready wake pending during acceptance")
 	}
 	sendV2WakeupDigest(t, s)
 	ready := wakeupDigests(f, "conv1", dep.ID, "todo_ready")
 	unblocked := wakeupDigests(f, "conv1", dep.ID, "blockers_unblocked")
-	if len(ready) != 1 || len(unblocked) != 1 || ready[0] != unblocked[0] || !strings.Contains(ready[0], "Publish the verified build") {
-		t.Fatalf("acceptance must deliver both wakes for %s in the same digest, got %q", dep.ID, sendsToConversation(f, "conv1"))
+	if len(ready) != 1 || len(unblocked) != 0 || !strings.Contains(ready[0], "Publish the verified build") {
+		t.Fatalf("acceptance must deliver one ready wake for %s, got %q", dep.ID, sendsToConversation(f, "conv1"))
+	}
+
+	open, done := false, true
+	if _, err := s.editTodo(ctx, pre.ID, db.TodoEdit{Done: &open}); err != nil {
+		t.Fatal(err)
+	}
+	s.sweepTodoAfterReady(ctx)
+	sendV2WakeupDigest(t, s)
+	if got := wakeupDigests(f, "conv1", dep.ID, "todo_ready"); len(got) != 1 {
+		t.Fatalf("reopening the upstream woke a still-blocked dependent, got %q", got)
+	}
+	if _, err := s.editTodo(ctx, pre.ID, db.TodoEdit{Done: &done}); err != nil {
+		t.Fatal(err)
+	}
+	s.sweepTodoAfterReady(ctx)
+	sendV2WakeupDigest(t, s)
+	if got := wakeupDigests(f, "conv1", dep.ID, "todo_ready"); len(got) != 2 {
+		t.Fatalf("upstream re-completion must wake the dependent once again, got %q", got)
 	}
 }
 
-func TestTodosV2WakeupMergeTrainDigestWithActiveAgent(t *testing.T) {
-	s, f := newQuietServiceTimed(t, newMemBlockerStore(), heldSuperviseTimings())
-	setMergeTrainTodosV2Flag(t, s, true, false)
-	ctx := t.Context()
-	head := newMergeTrainTask(t, s, "Head of merge train", "https://github.com/example/app/pull/471")
-	next := newMergeTrainTask(t, s, "Next PR on merge train", "https://github.com/example/app/pull/472")
-	if err := s.linkTodoAgent(ctx, next.ID, "box", "worker-472", "Next PR", "/code/app", "claude"); err != nil {
-		t.Fatal(err)
-	}
-	if !todoHasActiveAgent(todoNow(s, next.ID)) {
-		t.Fatal("the promoted to-do must already have an agent")
-	}
-	for _, task := range []Todo{head, next} {
-		if err := s.applyPRStatus(ctx, task, TodoPRStatus{URL: task.PRURL, State: "open", Review: "required", CheckedAt: time.Now().UTC()}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := s.applyPRStatus(ctx, head, TodoPRStatus{URL: head.PRURL, State: "closed", CheckedAt: time.Now().UTC()}); err != nil {
-		t.Fatal(err)
-	}
-	sendV2WakeupDigest(t, s)
-	got := wakeupDigests(f, "conv1", next.ID, "mergetrain_turn")
-	if len(got) != 1 || !strings.Contains(got[0], head.PRURL) || !strings.Contains(got[0], next.PRURL) {
-		t.Fatalf("promoted to-do with an active agent must receive a merge-train digest, got %q", sendsToConversation(f, "conv1"))
-	}
-
-	// The following task takes a turn and then leaves the train before the digest can go out.
-	follower := newMergeTrainTask(t, s, "PR leaving the train", "https://github.com/example/app/pull/473")
-	if err := s.applyPRStatus(ctx, follower, TodoPRStatus{URL: follower.PRURL, State: "open", CheckedAt: time.Now().UTC()}); err != nil {
-		t.Fatal(err)
-	}
-	for _, task := range []Todo{next, follower} {
-		if err := s.applyPRStatus(ctx, task, TodoPRStatus{URL: task.PRURL, State: "closed", CheckedAt: time.Now().UTC()}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	sendV2WakeupDigest(t, s)
-	if got := wakeupDigests(f, "conv1", follower.ID, "mergetrain_turn"); len(got) != 0 {
-		t.Fatalf("a former merge-train head no longer has a turn, got %q", got)
+func TestTodosV2WakeupDiscardsPersistedMergeTrainPromotion(t *testing.T) {
+	st := newMemBlockerStore()
+	s, _ := newQuietServiceTimed(t, st, heldSuperviseTimings())
+	setTodosV2Enabled(t, s, true)
+	first := newMergeTrainTask(t, s, "First PR", "https://github.com/example/app/pull/471")
+	next := newMergeTrainTask(t, s, "Next PR", "https://github.com/example/app/pull/472")
+	observeMergeTrainPR(t, s, first, TodoPRStatus{State: "merged"})
+	observeMergeTrainPR(t, s, next, TodoPRStatus{State: "open"})
+	g := superviseSignal{Todo: next.ID, Kind: sigMergeTrainTurn, Key: "old-turn", PRURL: next.PRURL, To: "conv1",
+		MergeTrainTurn: &mergeTrainTurnWake{RepoKey: "github.com/example/app", PreviousPRURL: first.PRURL, PreviousState: "merged"}}
+	// Model an already-queued digest saved by an older manager.
+	msg := relayMsg{Tool: superviseTool, Signals: encodeDigestSignals([]superviseSignal{g}), Text: "Previous PR merged"}
+	if _, stale, keep, _ := s.recheckQueuedDigestDetailed(t.Context(), "conv1", msg); !stale || keep {
+		t.Fatalf("retired promotion: stale=%v keep=%v", stale, keep)
 	}
 }
 

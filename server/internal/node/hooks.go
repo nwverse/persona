@@ -86,18 +86,27 @@ func (n *Node) sockGone() string {
 
 func (n *Node) listenOnce(ctx context.Context) (net.Listener, error) {
 	path := nodeclient.SocketPath()
-	_ = os.Remove(path)
-	ln, err := osproc.Listen("unix", path)
-	if err != nil {
-		return nil, err
+	// A resident node keeps one socket at the path for all its owners and through an exec (sockkeep.go): take a view
+	// of it while the file there is still it.
+	ln, fi, ok := keptView(path)
+	if !ok {
+		_ = os.Remove(path)
+		raw, err := osproc.Listen("unix", path)
+		if err != nil {
+			return nil, err
+		}
+		// Never unlink on close: by then the path may belong to a newer node.
+		raw.(*osproc.UnixListener).SetUnlinkOnClose(false)
+		_ = os.Chmod(path, 0o600)
+		fi, _ = os.Stat(path)
+		ln = keepListener(path, raw, fi)
 	}
-	// Never unlink on close: by then the path may belong to a newer node.
-	ln.(*osproc.UnixListener).SetUnlinkOnClose(false)
-	_ = os.Chmod(path, 0o600)
+	// A restart that left a mark (restartmark.go) is over: this node serves the socket.
+	clearRestartMark()
 	if _, err := ensureLaunchKey(nodeclient.LaunchKeyPath()); err != nil { // before any personad launch reads it
 		n.logf("launch key: %v", err)
 	}
-	if fi, err := os.Stat(path); err == nil {
+	if fi != nil {
 		n.sockMu.Lock()
 		n.sock = fi
 		n.sockMu.Unlock()
@@ -126,6 +135,10 @@ func (n *Node) serveSock(ctx context.Context, c net.Conn) {
 	}
 	var req sockRequest
 	if json.Unmarshal(line, &req) != nil {
+		return
+	}
+	if strings.HasPrefix(req.Kind, "net.") {
+		n.serveNetSock(ctx, c, r, line)
 		return
 	}
 	if req.Kind == "hook.display" {
@@ -212,6 +225,8 @@ func (n *Node) serveSock(ctx context.Context, c net.Conn) {
 		}
 	case "preflight": // personad node doctor's path-access check, read with this node's permissions (preflight.go)
 		resp = n.preflightIn(ctx, i18n.Resolve(req.Locale).Or(i18n.Default))
+	case "session_routes": // personad node doctor's multi-route session check (session_routes.go, #12604)
+		resp = map[string]any{"sessions": n.doctorSessionRoutesList()}
 	case "ask": // personad ask (scriptcli.go)
 		resp = n.handleAsk(ctx, req)
 	case "notify": // personad notify (scriptcli.go)
@@ -487,6 +502,9 @@ func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
 	}
 	if in.HookEventName == "SessionStart" {
 		n.resumeOnSessionStart(req.Pane, in.SessionID) // herdr's restore follows it to the new session (herdrresume.go)
+	}
+	if !req.ReportOnly && in.PermissionMode != "" {
+		n.followClaudeResumeMode(in.SessionID, in.PermissionMode, false) // herdr's restore resumes it in this mode (#18250)
 	}
 	n.rememberTranscript(in)
 	if !req.Resume { // the event was reported on the first attempt

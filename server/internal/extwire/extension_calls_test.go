@@ -40,6 +40,9 @@ func TestExtensionCallsWire(t *testing.T) {
 		`{"entries":[],"tagged":true,"has_more":true,"after":"next-page","standing_bytes":4096}`)
 	checkMethodWire[buswire.None, wire.AuthStatus](t, extwire.AuthStatusMethod, "auth.status",
 		`{}`, `{"state":"signed_in","account":"me@example.com","message":"Signed in","expires_at":"2030-01-02T03:04:05Z"}`)
+	checkMethodWire[wire.AuthStepParams, wire.AuthPrompt](t, extwire.AuthStepMethod, "auth.step",
+		`{"step":"","callback_url":"http://127.0.0.1:43210/callback"}`,
+		`{"step":"oauth","kind":"loopback_oauth","url":"https://accounts.example.com/authorize","state":"csrf-state"}`)
 	checkMethodWire[buswire.None, wire.AuthStatus](t, extwire.AuthLogoutMethod, "auth.logout",
 		`{}`, `{"state":"signed_out"}`)
 	checkMethodWire[extwire.UIPageSessionParams, buswire.None](t, extwire.UIPageDisposeMethod, "ui.page.dispose",
@@ -65,6 +68,11 @@ func TestAssistantCallsOmitEmptyContribution(t *testing.T) {
 		`{}`, `{"env":{}}`)
 	checkMethodWire[extwire.AssistantSummaryParams, extwire.AssistantSummaryResult](t, extwire.AssistantSummaryMethod, "assistant.summary",
 		`{"summary":""}`, `{"summary":""}`)
+}
+
+func TestAssistantGateRulesWire(t *testing.T) {
+	checkMethodWire[wire.AssistantGateRulesParams, wire.AssistantGateRulesResult](t, extwire.AssistantGateRulesMethod, "assistant.gate_rules",
+		`{"contribution":"provider"}`, `{"rules":[{"method":"POST","path":"/documents/*","body":{"kind":"safe"},"action":"allow"}]}`)
 }
 
 func TestProviderModelsOmitsEmptyContribution(t *testing.T) {

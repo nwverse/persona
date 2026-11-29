@@ -2346,6 +2346,13 @@ struct ChatView: View {
             // the region alone did not do it. Not the classic composer's island, which takes what it is offered until it
             // has measured itself.
             ChatRegion(name: "ChatFooter.body") { VStack(spacing: 0) { pickOrFooter } }
+                // Never wider than the page offers, whatever it holds (#18438). This stack takes its widest child's width
+                // and lays the transcript out at it, the top bar over the page with it: a footer piece wider than the page
+                // (the action bar's chips at the accessibility sizes, #5702; a tray row's wait line, #13656) made the
+                // whole conversation wider and centred it, and beside the open Duo's sidebar column it ran under the
+                // column and under the side bars. With both bounds the region takes the offered width; what fits is
+                // centred in it as before, and a piece too wide only overflows itself.
+                .frame(minWidth: .zero, maxWidth: .infinity)
                 .layoutPriority(usesShellComposer ? 1 : 0)
                 // What the footer takes of the page: the pending cards grow into the rest while the keyboard is up.
                 // Exact, like the cards' own height inside it (`PendingCards.shown`): the cards take one from the other for
@@ -3068,7 +3075,7 @@ struct ChatView: View {
                 if session?.isStopped != true { // a stopped Agent takes no messages: its line above says so (#4754)
                     AnyView(Composer(key: key, status: status, placeholder: style == .assistant ? String(localized: "Ask \(model.assistantShownName)…") : String(localized: "Message \(session?.agentLabel ?? "Claude") [Chat View c6f021]"),
                              covered: link != nil, assistantChrome: style == .assistant && viewing == nil,
-                             onCleared: { switchTo($0) }, onFocus: { composerTyping = $0 }, pickMode: { requestMode($0) },
+                             onCleared: { switchTo($0) }, onOpenSession: { switchTo($0) }, onFocus: { composerTyping = $0 }, pickMode: { requestMode($0) },
                              openAssistantModel: openAssistantModel)
                         // The shell's expanding field stays in the page's layout graph; so does BeautifulUI's prompt bar,
                         // whose menus hang above it: an island's hosting view takes no touches outside its bounds.
@@ -4050,7 +4057,7 @@ struct ChatView: View {
         let devSession = style == .dev ? session.flatMap { $0.assistant ? nil : $0 } : nil
         return HStack(spacing: Theme.Space.s) {
             if let s = devSession {
-                CodingAgentAvatar(session: s, side: Theme.Size.well, ringColor: Theme.pageBackground, decorative: true)
+                CodingAgentAvatar(session: s, side: Theme.Size.iconS, ringColor: Theme.pageBackground, decorative: true)
             }
             VStack(alignment: devSession != nil ? .leading : .center, spacing: Theme.Space.xxs) {
                 HStack(spacing: Theme.Space.xs) {
@@ -5808,6 +5815,7 @@ struct Composer: View, Equatable {
     /// conversation, and the composer (a text field, its buttons, the mode chips) used to go with it.
     nonisolated static func == (a: Self, b: Self) -> Bool {
         a.key == b.key && a.status == b.status && a.placeholder == b.placeholder && (a.onCleared == nil) == (b.onCleared == nil)
+            && (a.onOpenSession == nil) == (b.onOpenSession == nil)
             && a.covered == b.covered
             && a.assistantChrome == b.assistantChrome
             && (a.pickMode == nil) == (b.pickMode == nil)
@@ -5844,6 +5852,8 @@ struct Composer: View, Equatable {
     private var glowsWhileReplying: Bool { glowEnabled && shellChat && status == .working }
     /// After /clear the pane runs a new session: the page follows it.
     var onCleared: ((SessionKey) -> Void)? = nil
+    /// Continue in a New Chat opened another Agent (`PromptCacheNote`, #18249): the page follows it.
+    var onOpenSession: ((SessionKey) -> Void)? = nil
     /// The box got or lost the keyboard.
     var onFocus: ((Bool) -> Void)? = nil
     /// A permission mode picked in the model menu goes through the page, which asks first where it must (#3719).
@@ -6317,6 +6327,19 @@ struct Composer: View, Equatable {
             if allowAdvisory(.ultracodeLost), let s = session, showsUltracodeLost {
                 UltracodeLostNote(key: key, session: s)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+            // An idle Agent whose prompt cache has most likely expired, with a large context (#18249): what the next
+            // message costs, and the cheaper ways on. Never the assistant's conversations (their cache is kept warm).
+            if let s = session, let cache = s.promptCache, s.assistant != true, !status.isActive, s.canSend,
+               s.archived != true, s.isSubagent != true {
+                PromptCacheNote(key: key, cache: cache, modelID: s.model,
+                                compact: { model.sendNow(key, text: "/compact") },
+                                opened: { next in onOpenSession?(next) },
+                                catalog: { ids in
+                                    guard let api = model.api(key.group) else { throw CancellationError() }
+                                    return try await api.catalogPrices(ids)
+                                })
+                .transition(.move(edge: .bottom).combined(with: .opacity))
             }
             // After an upstream refusal the session runs on a fallback model (#4489): which, and the way back.
             if allowAdvisory(.modelFallback), let s = session, s.modelFallback != nil {

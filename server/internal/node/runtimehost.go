@@ -457,13 +457,19 @@ func (rh *RuntimeHost) mcpConfig() string {
 }
 
 func (rh *RuntimeHost) listenOnce(ctx context.Context) (net.Listener, error) {
-	_ = os.Remove(rh.path)
-	ln, err := osproc.Listen("unix", rh.path)
-	if err != nil {
-		return nil, err
+	// A resident node keeps the socket through an exec (sockkeep.go): a runtime's call that arrives meanwhile waits.
+	ln, _, ok := keptView(rh.path)
+	if !ok {
+		_ = os.Remove(rh.path)
+		raw, err := osproc.Listen("unix", rh.path)
+		if err != nil {
+			return nil, err
+		}
+		raw.(*osproc.UnixListener).SetUnlinkOnClose(false) // by then the path may belong to a newer node
+		_ = os.Chmod(rh.path, 0o600)
+		fi, _ := os.Stat(rh.path)
+		ln = keepListener(rh.path, raw, fi)
 	}
-	ln.(*osproc.UnixListener).SetUnlinkOnClose(false) // by then the path may belong to a newer node
-	_ = os.Chmod(rh.path, 0o600)
 	go func() {
 		<-ctx.Done()
 		ln.Close()

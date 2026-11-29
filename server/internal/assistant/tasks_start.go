@@ -36,6 +36,13 @@ type planInvalid struct{ error }
 // itself from now on (scheduleGranting, #8045), each task's kind is added to that schedule's grant; never in the
 // health space.
 func (s *Service) startPlan(ctx context.Context, id string, edits []PlanTask, remember bool) (*TaskPlan, error) {
+	return s.startPlanWithRelease(ctx, id, edits, remember, nil)
+}
+
+func (s *Service) startPlanWithRelease(ctx context.Context, id string, edits []PlanTask, remember bool, release *TaskPlan) (*TaskPlan, error) {
+	// An automatic start and a delayed tap must share one admission and its saved result.
+	s.tasks.planStarts.acquire(id)
+	defer s.tasks.planStarts.release(id)
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return nil, err
 	}
@@ -43,8 +50,17 @@ func (s *Service) startPlan(ctx context.Context, id string, edits []PlanTask, re
 	if err != nil {
 		return nil, err
 	}
+	if ownerStarts(ctx) && p.State == planStarted {
+		return p, nil
+	}
 	if p.State != planOpen {
 		return nil, errPlanNotOpen
+	}
+	if release != nil {
+		if !p.UpdatedAt.Equal(release.UpdatedAt) {
+			return nil, errPlanNotOpen
+		}
+		p.Tasks = release.Tasks
 	}
 	supervisors := make([]string, len(p.Tasks))
 	for i := range p.Tasks {
@@ -102,10 +118,6 @@ func (s *Service) startPlan(ctx context.Context, id string, edits []PlanTask, re
 		}
 		p.Tasks[i].Permission = strings.TrimSpace(p.Tasks[i].Permission)
 		if p.Tasks[i].Machine != "" {
-			if m, ok := s.machineByName(ctx, p.Tasks[i].Machine); ok && p.Tasks[i].Role == roleLeader && s.isWorkMachine(m.ID) {
-				return nil, planInvalid{fmt.Errorf("task %d: role \"leader\" cannot run on %s: a work-trust computer gives its agents only "+
-					"the reporting tools, so it could not supervise workers. Put the task leader on a computer you own", i+1, m.Name)}
-			}
 			if !s.placeTask(ctx, &p.Tasks[i]) {
 				return nil, i18n.Err("assistant-tasks.task_no_machine", i18n.Args{"task": p.Tasks[i].Title, "machine": strconv.Quote(p.Tasks[i].Machine)})
 			}
@@ -200,6 +212,15 @@ func (s *Service) startPlan(ctx context.Context, id string, edits []PlanTask, re
 		return nil, err
 	}
 	if !ok {
+		if ownerStarts(ctx) {
+			current, err := s.loadPlan(ctx, id)
+			if err != nil {
+				return nil, err
+			}
+			if current.State == planStarted {
+				return current, nil
+			}
+		}
 		return nil, errPlanNotOpen
 	}
 	planOwners := map[string]Todo{}
@@ -224,6 +245,7 @@ func (s *Service) startPlan(ctx context.Context, id string, edits []PlanTask, re
 			continue
 		}
 		var todo Todo
+		createdWithBlockers := false
 		if t.ReuseTodo != "" {
 			var pred todoPredecessorInfo
 			var hasPred bool
@@ -277,10 +299,16 @@ func (s *Service) startPlan(ctx context.Context, id string, edits []PlanTask, re
 				s.tasks.reusing[t.ReservedTodoID] = true
 				s.tasks.mu.Unlock()
 			}
+			row := s.newTaskTodoRow(ctx, t.ReservedTodoID, title, t.Prompt, p.Conversation, p.ID, t.Project, t.InboxItem, t.Audience, t.DirectionID)
+			blockers := s.approvedTaskBlockerBindings(ctx, *t)
+			createdWithBlockers = blockers.needed(t.After)
+			if createdWithBlockers {
+				row.PartOf, row.After = t.PartOf, t.After
+			}
 			if t.containerWorkspace() && len(t.Workspace.Container.SelectedRepoIDs) > 0 {
-				todo, err = s.createTaskTodoWithRepositoriesAndAudience(ctx, t.ReservedTodoID, title, t.Prompt, p.Conversation, p.ID, t.Project, t.InboxItem, t.Audience, t.DirectionID, t.Workspace.Container.SelectedRepoIDs)
+				todo, err = s.insertTaskTodoWithRepositories(ctx, row, t.Workspace.Container.SelectedRepoIDs, blockers)
 			} else {
-				todo, err = s.createTaskTodoAs(ctx, t.ReservedTodoID, title, t.Prompt, p.Conversation, p.ID, t.Project, t.InboxItem, t.Audience, t.DirectionID)
+				todo, err = s.insertTaskTodo(ctx, row, nil, blockers)
 			}
 			if err != nil {
 				if t.InboxItem != "" {
@@ -310,20 +338,15 @@ func (s *Service) startPlan(ctx context.Context, id string, edits []PlanTask, re
 			}
 			continue
 		}
-		todo, err = s.startPieces(ctx, *t, todo)
-		if err != nil {
-			t.Error = err.Error()
-			s.releaseTakenTodo(t.ReuseTodo)
-			continue
-		}
-		t.TodoID = todo.ID
-		s.saveApprovedPRBlockers(ctx, todo.ID, t.BlockedByPR, true)
-		if s.settings(ctx).todosV2On() {
-			afterIDs := cleanIDs(slices.Concat(t.After, todo.After))
-			if len(afterIDs) > 0 {
-				s.syncAfterBlockers(ctx, todo.ID, afterIDs, t.UnlockStage, t.UnlockContracts)
+		if !createdWithBlockers {
+			todo, err = s.startPieces(ctx, *t, todo)
+			if err != nil {
+				t.Error = err.Error()
+				s.releaseTakenTodo(t.ReuseTodo)
+				continue
 			}
 		}
+		t.TodoID = todo.ID
 		if t.RequestGate != "" {
 			// Persist the approved edges, including edges inherited from a reused to-do.
 			t.After = cleanIDs(slices.Concat(t.After, todo.After))
@@ -378,6 +401,11 @@ func (s *Service) startPlan(ctx context.Context, id string, edits []PlanTask, re
 				continue
 			}
 		}
+		if err := s.queuePlanTodo(ctx, t); err != nil {
+			t.Error = err.Error()
+			s.releaseTakenTodo(firstNonEmpty(t.ReuseTodo, t.TodoID))
+			continue
+		}
 		if t.Parent != "" { // a task leader's worker: supervised by its leader's agent, with no conversation to show a card in
 			continue
 		}
@@ -400,9 +428,9 @@ func (s *Service) startPlan(ctx context.Context, id string, edits []PlanTask, re
 			return nil, err
 		}
 	} else {
-		s.rememberPlannedWriteScopes(ctx, p)
+		s.signalPlannedWriteConflicts(ctx, p)
 	}
-	s.event(ctx, map[string]any{"type": "task_plan", "plan": s.planWithSpace(ctx, p)})
+	s.broadcastEvent(ctx, assistantwire.TaskPlanEvent[*TaskPlan]{Type: assistantwire.TaskPlanChanged, Plan: s.planWithSpace(ctx, p)})
 	// Pre-claim workspaces that have a later queued sibling in this same plan so deterministic FIFO order holds
 	// before goroutines reach admitTaskWorkspace.
 	for i := range p.Tasks {
@@ -886,7 +914,7 @@ func (s *Service) takeTodoForTask(ctx context.Context, planID, conversation stri
 		// A failed start taken up through todo_id is open again, its error cleared, as a Retry reopens it: the new
 		// agent works on it, and it is not counted closed meanwhile (#10365). Another assistant sharing the store
 		// that reopened it first is starting it again itself: not a second agent.
-		_, reopened, err := s.reopenFailedTodo(ctx, id)
+		_, _, reopened, err := s.reopenFailedTodo(ctx, id)
 		if err == nil && !reopened {
 			err = notReusable(id, errStartingAgain)
 		}
@@ -1254,6 +1282,40 @@ func (s *Service) deferBlockedTaskStart(ctx context.Context, t PlanTask, blocked
 	s.replaceTaskQueue(ctx, t, q, policy)
 }
 
+type todoRunStore interface {
+	ReadTodoRun(context.Context, string) (db.TodoRun, error)
+	QueueTodoRun(context.Context, string, bool, *db.TodoRun) (db.TodoRun, error)
+}
+
+func (s *Service) readTodoRun(ctx context.Context, id string) (*db.TodoRun, error) {
+	st, ok := s.store().(todoRunStore)
+	if !ok {
+		return nil, nil
+	}
+	run, err := st.ReadTodoRun(ctx, id)
+	return &run, err
+}
+
+func (s *Service) queuePlanTodo(ctx context.Context, t *PlanTask) error {
+	run, err := s.queueTodoRun(ctx, t.TodoID, t.ReuseTodo != "" && t.run == nil, t.run)
+	if err == nil {
+		t.run = run
+	}
+	return err
+}
+
+func (s *Service) queueTodoRun(ctx context.Context, id string, restart bool, expected *db.TodoRun) (*db.TodoRun, error) {
+	st, ok := s.store().(todoRunStore)
+	if !ok {
+		return nil, nil
+	}
+	run, err := st.QueueTodoRun(ctx, id, restart, expected)
+	if err != nil {
+		return nil, err
+	}
+	return &run, nil
+}
+
 // runPlanTaskStart is the shared start body; its caller owns the idle reservation through every return path.
 func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTask, retry bool) {
 	t.planID, t.planIndex = planID, i
@@ -1271,6 +1333,13 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 		}
 	} else if s.planRequestGate(t) != "" {
 		s.logf("task %s: prerequisites changed before dispatch; make a new plan", t.TodoID)
+		return
+	}
+	if err := s.queuePlanTodo(ctx, &t); err != nil {
+		if t.Queue != nil && errors.Is(err, db.ErrTodoRunChanged) {
+			s.replaceTaskQueue(ctx, t, nil, queueCAS)
+		}
+		s.logf("task %s: dispatch round: %v", t.TodoID, err)
 		return
 	}
 	defer s.releaseTaskWorkspace(t.TodoID)
@@ -1526,6 +1595,10 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 	if !t.usesPreparedWorkspace() && t.RequestGate == "" && s.beginRemedy(ctx, planID, i, t, err, code, args, reason) {
 		return
 	}
+	if ferr := s.failTodo(ctx, t.TodoID, reason, t.run); ferr != nil {
+		s.logf("task %s: fail: %v", t.TodoID, ferr)
+		return
+	}
 	// A retry the assistant asked for that failed so its tab is gone: the start fails for good, and the supervisor and
 	// the user hear of it as of a first failure.
 	remedied := t.Start != nil && t.Start.State == remedying
@@ -1551,9 +1624,6 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 		}
 	}); perr != nil {
 		s.logf("plan %s: task %d's start error: %v", planID, i, perr)
-	}
-	if ferr := s.failTodo(ctx, t.TodoID, reason); ferr != nil {
-		s.logf("task %s: fail: %v", t.TodoID, ferr)
 	}
 	if t.HandoffID != "" {
 		_, _ = s.recordTodoHandoffDelivery(ctx, t.HandoffID, t.Machine, "", "", handoffDeliveryRejected, err.Error())
@@ -1807,7 +1877,7 @@ func (s *Service) retryTaskStart(ctx context.Context, todoID string, with retryW
 			t.LauncherDefaultModel = with.model == ""
 			t.RetryWith = nil
 		}
-		reopened, ok, err := s.reopenFailedTodo(ctx, todoID)
+		reopened, run, ok, err := s.reopenFailedTodo(ctx, todoID, *cur.DoneAt)
 		if err != nil {
 			return nil, false, err
 		}
@@ -1818,6 +1888,7 @@ func (s *Service) retryTaskStart(ctx context.Context, todoID string, with retryW
 		if !ok {
 			return view, false, nil
 		}
+		t.run = run
 		q := s.pendingPlacementQueueEntry(ctx, p.ID, 1, 0, s.placementNow())
 		q.Retry = true
 		var savedPlacement *placement
@@ -1831,7 +1902,7 @@ func (s *Service) retryTaskStart(ctx context.Context, todoID string, with retryW
 			pt.Error, pt.ErrorCode, pt.ErrorArgs, pt.RetryWith = "", "", nil, nil
 		}); err != nil {
 			s.logf("task %s: retry placement requeue failed (plan %s): %v", todoID, p.ID, err)
-			if ferr := s.failTodo(ctx, todoID, err.Error()); ferr != nil {
+			if ferr := s.failTodo(ctx, todoID, err.Error(), t.run); ferr != nil {
 				s.logf("task %s: retry placement rollback fail: %v", todoID, ferr)
 			}
 			return nil, false, err
@@ -1852,9 +1923,6 @@ func (s *Service) retryTaskStart(ctx context.Context, todoID string, with retryW
 	if !ok {
 		return nil, false, i18n.Err("assistant-tasks.no_machine", i18n.Args{"machine": strconv.Quote(t.Machine)})
 	}
-	if err := s.leaderOnWorkMachine(&t, m); err != nil { // a retry of a leader plan saved on a computer that is work-trust now
-		return nil, false, fmt.Errorf("%w; nothing was started", err)
-	}
 	if !m.Reachable {
 		return nil, false, machineOffline(m.Name)
 	}
@@ -1873,7 +1941,7 @@ func (s *Service) retryTaskStart(ctx context.Context, todoID string, with retryW
 			return nil, false, err
 		}
 	}
-	reopened, ok, err := s.reopenFailedTodo(ctx, todoID)
+	reopened, run, ok, err := s.reopenFailedTodo(ctx, todoID, *cur.DoneAt)
 	if err != nil {
 		return nil, false, err
 	}
@@ -1884,6 +1952,7 @@ func (s *Service) retryTaskStart(ctx context.Context, todoID string, with retryW
 	if !ok { // another assistant sharing the store reopened it first
 		return view, false, nil
 	}
+	t.run = run
 	// Task i is kept as this retry starts it (t), its error cleared. The plan is read again under its lock, so what its
 	// other tasks recorded since p was read stays.
 	if err := s.patchPlanTask(ctx, p.ID, i, func(pt *PlanTask) {
@@ -2143,6 +2212,6 @@ func (s *Service) dismissPlan(ctx context.Context, id string) (*TaskPlan, error)
 	if !ok {
 		return nil, errPlanNotOpen
 	}
-	s.event(ctx, map[string]any{"type": "task_plan", "plan": s.planWithSpace(ctx, p)})
+	s.broadcastEvent(ctx, assistantwire.TaskPlanEvent[*TaskPlan]{Type: assistantwire.TaskPlanChanged, Plan: s.planWithSpace(ctx, p)})
 	return p, nil
 }

@@ -54,6 +54,7 @@ type Manifest struct {
 	// clients draw declared entry lists after opting in; other clients receive compatibility projections.
 	Configuration json.RawMessage `json:"configuration,omitempty"`
 	Secrets       []SecretSpec    `json:"secrets,omitempty"`
+	SetupGuide    *SetupGuideSpec `json:"setup_guide,omitempty"`
 	// The program checks a change of its settings or secrets before the hub saves it (settings.check).
 	SettingsCheck bool         `json:"settings_check,omitempty"`
 	Permissions   *Permissions `json:"permissions,omitempty"`
@@ -116,6 +117,28 @@ type ToolNPM struct {
 	Bin string `json:"bin,omitempty"`
 }
 
+// AuthMode: A sign-in flow the extension supports: steps (fields, device_code, qr) or loopback_oauth (client-owned
+// localhost HTTP callback).
+// A value this side does not know keeps its raw string and is not Valid.
+type AuthMode string
+
+const (
+	AuthModeSteps         AuthMode = "steps"
+	AuthModeLoopbackOauth AuthMode = "loopback_oauth"
+)
+
+// AuthModes are the values of AuthMode, in order.
+var AuthModes = []AuthMode{AuthModeSteps, AuthModeLoopbackOauth}
+
+// Valid reports whether v is one of AuthModes.
+func (v AuthMode) Valid() bool {
+	switch v {
+	case AuthModeSteps, AuthModeLoopbackOauth:
+		return true
+	}
+	return false
+}
+
 // AuthSpec: the extension signs in: its program answers auth.status, auth.step and auth.logout (docs "Sign-in
 // (auth)").
 type AuthSpec struct {
@@ -124,6 +147,8 @@ type AuthSpec struct {
 	// An extension_page (plugin_page) ui contribution: its own sign-in page for apps that do not know auth; apps that do
 	// leave it out of its pages.
 	Page string `json:"page,omitempty"`
+	// Sign-in flows the extension supports; absent means ["steps"].
+	Flows []AuthMode `json:"flows,omitempty"`
 }
 
 // UpgradeSpec: what the extension asks of the hub around an automatic upgrade (docs "Backup before an upgrade"). The
@@ -235,9 +260,27 @@ type SecretSpec struct {
 	Name        string `json:"name"`
 	Title       string `json:"title"`
 	Description string `json:"description,omitempty"`
-	Required    bool   `json:"required,omitempty"`
+	// Optional settings section, using the same vocabulary as configuration fields. An empty string is equivalent to
+	// omission.
+	Section  string `json:"section,omitempty"`
+	Required bool   `json:"required,omitempty"`
 	// last4: once set, the settings show its last four characters.
 	Hint json.RawMessage `json:"hint,omitempty"`
+}
+
+// SetupGuideSpec: plain-text instructions for setting up the extension, in the order its author declares.
+type SetupGuideSpec struct {
+	Title   string           `json:"title"`
+	Summary string           `json:"summary,omitempty"`
+	Steps   []SetupGuideStep `json:"steps"`
+}
+
+type SetupGuideStep struct {
+	Title       string `json:"title"`
+	Description string `json:"description,omitempty"`
+	// An absolute HTTPS link with a host and no credentials, whitespace, or backslashes.
+	URL       string `json:"url,omitempty"`
+	LinkLabel string `json:"link_label,omitempty"`
 }
 
 // Permissions: A closed vocabulary: a permission the hub does not know fails the install.
@@ -1120,10 +1163,41 @@ type AuthStatus struct {
 	ExpiresAt time.Time `json:"expires_at,omitzero"`
 }
 
-// AuthStepParams: auth.step: step "" starts over; values are the fields of the step before.
+// AuthPromptKind: what an auth.step prompt shows: device_code, qr, or loopback_oauth. Absent (or empty in Go) means
+// fields to fill.
+// A value this side does not know keeps its raw string and is not Valid.
+type AuthPromptKind string
+
+const (
+	AuthPromptKindDeviceCode    AuthPromptKind = "device_code"
+	AuthPromptKindQr            AuthPromptKind = "qr"
+	AuthPromptKindLoopbackOauth AuthPromptKind = "loopback_oauth"
+)
+
+// AuthPromptKinds are the values of AuthPromptKind, in order.
+var AuthPromptKinds = []AuthPromptKind{AuthPromptKindDeviceCode, AuthPromptKindQr, AuthPromptKindLoopbackOauth}
+
+// Valid reports whether v is one of AuthPromptKinds.
+func (v AuthPromptKind) Valid() bool {
+	switch v {
+	case AuthPromptKindDeviceCode, AuthPromptKindQr, AuthPromptKindLoopbackOauth:
+		return true
+	}
+	return false
+}
+
+// AuthPromptState: opaque CSRF state returned on a loopback_oauth prompt and echoed back on the loopback callback.
+// It is free text, not a closed set of values.
+type AuthPromptState string
+
+// AuthStepParams: auth.step: step "" starts over; values are the fields of the step before; callback_url is an
+// optional loopback HTTP callback URL offered by a client that supports loopback_oauth.
 type AuthStepParams struct {
 	Step   string            `json:"step"`
 	Values map[string]string `json:"values,omitempty"`
+	// Optional loopback HTTP callback URL (http://127.0.0.1:<port>/..., http://localhost:<port>/..., or
+	// http://[::1]:<port>/...) for loopback_oauth.
+	CallbackURL string `json:"callback_url,omitempty"`
 }
 
 type AuthField struct {
@@ -1134,21 +1208,25 @@ type AuthField struct {
 }
 
 // AuthPrompt: auth.step's answer, the connectors' Prompt: fields to fill, a device code (url to open, user_code to
-// enter) or a QR code (url, scanned with another app), or done. For device_code and qr the app asks the same step
-// again (no values) every interval seconds.
+// enter), a QR code (url, scanned with another app), loopback_oauth (url to open in the browser and opaque state
+// checked on callback), or done. For device_code and qr the app asks the same step again (no values) every interval
+// seconds.
 type AuthPrompt struct {
 	Step   string      `json:"step,omitempty"`
 	Fields []AuthField `json:"fields,omitempty"`
-	// Empty: fields to fill; device_code; qr.
-	Kind      string    `json:"kind,omitempty"`
-	URL       string    `json:"url,omitempty"`
-	UserCode  string    `json:"user_code,omitempty"`
-	Interval  int       `json:"interval,omitempty"`
-	Hint      string    `json:"hint,omitempty"`
-	Error     string    `json:"error,omitempty"`
-	Done      bool      `json:"done,omitempty"`
-	Account   string    `json:"account,omitempty"`
-	ExpiresAt time.Time `json:"expires_at,omitzero"`
+	// Absent or empty: fields to fill; device_code; qr; loopback_oauth.
+	Kind AuthPromptKind `json:"kind,omitempty"`
+	URL  string         `json:"url,omitempty"`
+	// Opaque state for loopback_oauth, echoed on the loopback callback and verified before submitting the authorization
+	// code.
+	State     AuthPromptState `json:"state,omitempty"`
+	UserCode  string          `json:"user_code,omitempty"`
+	Interval  int             `json:"interval,omitempty"`
+	Hint      string          `json:"hint,omitempty"`
+	Error     string          `json:"error,omitempty"`
+	Done      bool            `json:"done,omitempty"`
+	Account   string          `json:"account,omitempty"`
+	ExpiresAt time.Time       `json:"expires_at,omitzero"`
 }
 
 // SettingsCheckParams: settings.check (manifest settings_check): the configuration and secrets as a change would
@@ -3917,10 +3995,12 @@ const (
 // ConnectorCapabilities are the values of ConnectorCapability, in order.
 var ConnectorCapabilities = []string{"status", "tools", "actions", "events", "inbox", "settle", "archive", "chats", "items", "login", "options", "threads", "snapshot", "group", "meta", "fallback", "machines", "recall", "history", "history_anchors", "catalog", "inbox_visibility"}
 
-// ConnectorState: connectorStatus.state. disabled is the hub's own (the user switched it off); a program never
-// answers it.
+// ConnectorState: connectorStatus.state. starting means the connector is starting up or preparing its runtime
+// environment (not ready yet, not broken; error may carry a short neutral progress sentence). disabled is the hub's
+// own (the user switched it off); a program never answers it.
 const (
 	ConnectorStateOk            = "ok"
+	ConnectorStateStarting      = "starting"
 	ConnectorStateNotConfigured = "not_configured"
 	ConnectorStateNotSignedIn   = "not_signed_in"
 	ConnectorStateNoPermission  = "no_permission"
@@ -3930,7 +4010,7 @@ const (
 )
 
 // ConnectorStates are the values of ConnectorState, in order.
-var ConnectorStates = []string{"ok", "not_configured", "not_signed_in", "no_permission", "rate_limited", "error", "disabled"}
+var ConnectorStates = []string{"ok", "starting", "not_configured", "not_signed_in", "no_permission", "rate_limited", "error", "disabled"}
 
 // ConnectorScope: what changed (ConnectorChangedEvent.scope): the knowledge base's chats or items, or the inbox.
 // Another scope is dropped and logged.
@@ -4072,7 +4152,8 @@ type ConnectorStatus struct {
 	Account string `json:"account,omitempty"`
 	// Where the sign-in comes from.
 	Via string `json:"via,omitempty"`
-	// One sentence for people when state is not ok; never a secret.
+	// One sentence for people when state is not ok (a neutral progress or wait sentence for starting or rate_limited,
+	// rather than an error); never a secret.
 	Error string `json:"error,omitempty"`
 	// How to fix it, a step a sentence.
 	Guide []string `json:"guide,omitempty"`
@@ -6600,6 +6681,55 @@ type AssistantEventResult struct {
 	Delivery string `json:"delivery"`
 }
 
+// AssistantGateRulesParams: assistant.gate_rules asks the extension for dynamic rules of one assistant command-gate
+// contribution. The call is optional: older extensions answer unknown_method and use only their static gate file.
+type AssistantGateRulesParams struct {
+	Contribution string `json:"contribution"`
+}
+
+// AssistantGateRule: one dynamic command-gate rule, with exactly the static gate file's method/path/body/action shape
+// and first-match semantics.
+type AssistantGateRule struct {
+	// An HTTP method or * for every method.
+	Method string `json:"method"`
+	// A slash-separated path pattern: * matches one segment and ** matches the remainder.
+	Path string `json:"path"`
+	// Optional top-level JSON request-body fields that must match.
+	Body   map[string]AssistantGateRuleBodyValue `json:"body,omitempty"`
+	Action string                                `json:"action"`
+}
+
+// AssistantGateRuleBodyValue: one arbitrary JSON value in a dynamic gate rule's top-level request-body matcher.
+// It stays opaque: A gate body matcher may compare any JSON scalar, array, or object.
+type AssistantGateRuleBodyValue json.RawMessage
+
+// MarshalJSON writes the JSON as it is (null when empty).
+func (v AssistantGateRuleBodyValue) MarshalJSON() ([]byte, error) {
+	return json.RawMessage(v).MarshalJSON()
+}
+
+// UnmarshalJSON keeps a copy of the JSON as it is.
+func (v *AssistantGateRuleBodyValue) UnmarshalJSON(data []byte) error {
+	return (*json.RawMessage)(v).UnmarshalJSON(data)
+}
+
+// Values of AssistantGateRuleAction.
+const (
+	AssistantGateRuleActionAllow   = "allow"
+	AssistantGateRuleActionConfirm = "confirm"
+	AssistantGateRuleActionDeny    = "deny"
+)
+
+// AssistantGateRuleActions are the values of AssistantGateRuleAction, in order.
+var AssistantGateRuleActions = []string{"allow", "confirm", "deny"}
+
+// AssistantGateRulesResult: dynamic rules to prepend to the static gate file's rules, after manager and per-chat user
+// rules. An empty array is valid. Any malformed or invalid response is rejected as a whole in favor of the static
+// rules.
+type AssistantGateRulesResult struct {
+	Rules []AssistantGateRule `json:"rules"`
+}
+
 // AssistantDataStatusParams: assistant.data_status takes no parameters.
 type AssistantDataStatusParams struct {
 }
@@ -9025,6 +9155,8 @@ var newDef = map[string]func() any{
 	"NodeRuntime":                   func() any { return new(NodeRuntime) },
 	"NodePermissions":               func() any { return new(NodePermissions) },
 	"SecretSpec":                    func() any { return new(SecretSpec) },
+	"SetupGuideSpec":                func() any { return new(SetupGuideSpec) },
+	"SetupGuideStep":                func() any { return new(SetupGuideStep) },
 	"Permissions":                   func() any { return new(Permissions) },
 	"BrowserPermission":             func() any { return new(BrowserPermission) },
 	"StoragePermission":             func() any { return new(StoragePermission) },
@@ -9473,6 +9605,9 @@ var newDef = map[string]func() any{
 	"AssistantEntriesChangedEvent":  func() any { return new(AssistantEntriesChangedEvent) },
 	"AssistantEventParams":          func() any { return new(AssistantEventParams) },
 	"AssistantEventResult":          func() any { return new(AssistantEventResult) },
+	"AssistantGateRulesParams":      func() any { return new(AssistantGateRulesParams) },
+	"AssistantGateRule":             func() any { return new(AssistantGateRule) },
+	"AssistantGateRulesResult":      func() any { return new(AssistantGateRulesResult) },
 	"AssistantDataStatusParams":     func() any { return new(AssistantDataStatusParams) },
 	"AssistantDataItem":             func() any { return new(AssistantDataItem) },
 	"AssistantDataStatusResult":     func() any { return new(AssistantDataStatusResult) },
@@ -9680,6 +9815,7 @@ var Calls = map[string]Call{
 	"assistant.memory":                {Name: "assistant.memory", From: "program", Params: "AssistantMemoryParams", Result: "AssistantMemoryResult"},
 	"assistant.entries.list":          {Name: "assistant.entries.list", From: "program", Params: "AssistantEntriesParams", Result: "AssistantEntriesResult"},
 	"assistant.event":                 {Name: "assistant.event", From: "program", Params: "AssistantEventParams", Result: "AssistantEventResult"},
+	"assistant.gate_rules":            {Name: "assistant.gate_rules", From: "hub", Params: "AssistantGateRulesParams", Result: "AssistantGateRulesResult"},
 	"event.assistant.entries.changed": {Name: "event.assistant.entries.changed", From: "hub", Params: "AssistantEntriesChangedEvent", Result: "", Event: true},
 	"assistant.data_status":           {Name: "assistant.data_status", From: "program", Params: "AssistantDataStatusParams", Result: "AssistantDataStatusResult"},
 	"machines.pair_link":              {Name: "machines.pair_link", From: "program", Params: "MachinesPairLinkParams", Result: "MachinesPairLinkResult"},

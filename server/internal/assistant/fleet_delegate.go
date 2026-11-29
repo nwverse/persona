@@ -12,9 +12,11 @@ import (
 	"unicode"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // An agent's question goes to the assistant before the user (manager.json agents.delegate, off by default;
@@ -269,7 +271,7 @@ func (s *Service) delegateNow(ix proto.Interaction, forget func(), since time.Ti
 		} else if err == nil {
 			forget() // no longer pending: no answer from the assistant
 		}
-		if ok || err == nil {
+		if ok || err == nil || errors.Is(err, errCodexAnswerQueued) {
 			s.delegateMark(ix, "delegate_end")
 			return // answered, or no longer pending (the user answered it meanwhile)
 		}
@@ -476,7 +478,7 @@ func (s *Service) reanswer(ctx context.Context, id string, answers map[string]st
 	s.fleet.reanswered[key] = true
 	s.fleet.mu.Unlock()
 	res := proto.Resolution{Answers: kept}
-	s.event(ctx, map[string]any{"type": "interaction_reanswered", "id": id, "resolution": res})
+	s.broadcastEvent(ctx, assistantwire.InteractionReansweredEvent{ID: wireids.InteractionID(id), Resolution: res, Type: assistantwire.InteractionReanswered})
 	s.interactionResolvedSoon(context.WithoutCancel(ctx), InteractionResolved{Interaction: ix, Resolution: res, Status: "resolved"})
 	return 0, nil
 }

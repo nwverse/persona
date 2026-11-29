@@ -614,6 +614,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 	if n.peer != nil {
 		n.noteCheckpointEnds(out)
 	}
+	n.attachSessionRoutes(out, agents)
 	sortNewestFirst(out)
 	return out
 }
@@ -655,12 +656,17 @@ func (n *Node) decorateIn(s *proto.Session, pass *codexListPass) {
 	if s.PaneID != "" && s.Host == "" {
 		s.Host = host.ParsePane(s.PaneID).Kind // the host it runs in (#2576)
 	}
-	if st, ok := n.decorateState(s, true); ok {
+	st, hasState := n.decorateState(s, true)
+	if hasState {
 		s.Compaction = st.Compaction
 		s.PendingSwitch = st.PendingSwitch   // launcher_switch.go
 		s.SetEngineHistory(st.EngineHistory) // engine_switch.go
 	}
 	n.decorateModelRecovery(s) // node-owned recovery marker, and the shipped fallback-card projection (#7824)
+	n.decorateAssistantExitError(s)
+	if hasState && st.TaskExecution {
+		classifyTaskTurnFailure(s)
+	}
 	if s.PendingSwitch == nil {
 		s.PendingSwitch = n.unrecordedSwitch(s.SessionID)
 	}
@@ -683,10 +689,7 @@ func (n *Node) decorateIn(s *proto.Session, pass *codexListPass) {
 
 // decorateState restores metadata recorded when Persona started the session.
 func (n *Node) decorateState(s *proto.Session, managesModel bool) (sessionState, bool) {
-	st, ok := n.state.get(s.SessionID)
-	if ok && isCodexWaitID(s.SessionID) && st.Launcher == "" {
-		return sessionState{}, false // a manually discovered waiting row's pane binding is not an app start
-	}
+	st, ok := n.state.personaStart(s.SessionID)
 	if ok {
 		s.StartedByPersona = true
 		s.Launcher = st.Launcher
@@ -856,12 +859,13 @@ func (n *Node) publishGen(list []proto.Session, gen uint64) map[string]int64 {
 }
 
 func (n *Node) publishChecked(list []proto.Session, checkGen bool, gen uint64) map[string]int64 {
-	if n.botmuxPending() {
+	if n.botmuxPending() || !n.canPublishSessionList() {
 		return nil
 	}
 	if checkGen && n.outsideListGen.Load() != gen {
 		return nil
 	}
+	list = n.visibleSessions(list)
 	n.mu.Lock()
 	size := len(n.lastList)
 	n.mu.Unlock()
@@ -884,6 +888,42 @@ func (n *Node) publishChecked(list []proto.Session, checkGen bool, gen uint64) m
 		n.sendRevs(revs)
 	}
 	return revs
+}
+
+func (n *Node) canPublishSessionList() bool {
+	return !n.sessionListingPending.Load() && (!n.personaStartedSessionsOnly.Load() || !n.state.isLoading())
+}
+
+func (n *Node) sessionConfigReceived() {
+	if n.sessionListingPending.Swap(false) && n.sessionConfigReady != nil {
+		close(n.sessionConfigReady)
+	}
+}
+
+// visibleSessions is the list sent to the manager. Keep the full inventory for node operations such as update safety.
+func (n *Node) visibleSessions(list []proto.Session) []proto.Session {
+	if !n.personaStartedSessionsOnly.Load() {
+		return list
+	}
+	visible := []proto.Session{}
+	for i := range list {
+		if row := &list[i]; n.startedByPersona(row) {
+			visible = append(visible, *row)
+			visible[len(visible)-1].StartedByPersona = true
+		}
+	}
+	return visible
+}
+
+func (n *Node) startedByPersona(row *proto.Session) bool {
+	if owned, known := n.state.launchOrigin(row.SessionID); known {
+		return owned
+	}
+	if row.StartedByPersona {
+		return true
+	}
+	transcript := n.runtimes.transcriptOf(row.SessionID)
+	return transcript != "" && n.state.ownsLaunch(transcript)
 }
 
 // revsChanged records the list's revs and returns those that differ from the last pushed. Callers hold n.mu.

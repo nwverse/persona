@@ -86,7 +86,7 @@ func (s *Service) archiveAndCloseTool(ctx context.Context, machine, self string,
 	now := time.Now().UTC()
 	ix := proto.Interaction{ID: "ix_" + randomHex(6), MachineID: machine, SessionID: self, Kind: proto.IxPermission, ToolName: "agent_archive",
 		Summary: i18n.T(l, "assistant-tools.archive_close_card", i18n.Args{"agent": agentLabel(c), "machine": am.Name}), ToolInput: args,
-		SessionTitle: "Persona", CreatedAt: now, ExpiresAt: now.Add(15 * time.Minute)}
+		SessionTitle: "Persona", DecisionClass: proto.DecisionIrreversible, CreatedAt: now, ExpiresAt: now.Add(15 * time.Minute)}
 	if conv, ok := s.session(ctx, machine, self); ok {
 		ix.Cwd = conv.Cwd
 	}
@@ -147,6 +147,9 @@ func nativeArchiveWords(n *proto.NativeArchive) string {
 	case nativeArchiveDone:
 		return fmt.Sprintf(" Its own tool has the %s too (native: done).", what)
 	case nativeArchiveUnsupported:
+		if e := strings.TrimSpace(n.Error); e != "" {
+			return fmt.Sprintf(" Its own tool could not follow the %s (native: unsupported, %s).", what, clip(oneLine(e), 200))
+		}
 		return " Its own tool has no archive Persona can drive, so the archive is Persona's alone (native: unsupported)."
 	}
 	out := fmt.Sprintf(" Its own tool has not followed the %s yet; Persona tries again by itself (native: pending", what)

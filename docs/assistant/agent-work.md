@@ -107,7 +107,7 @@ subsequent pages use the exclusive upper bound and the `(created_at,id)` cursor,
 window's lower bound. The snapshot separately reports `requested`, `title`, `named_at` and `observed_at`.
 Neither is the original model call's outcome: call ids are not propagated, an existing requested name may predate
 the request or belong to another caller, and `last_failure` can belong to background naming. Nothing in the result
-says it is safe to retry. Ordinary coding Agents, extensions, work machines and other assistant callers cannot read
+says it is safe to retry. Ordinary coding Agents, extensions and other assistant callers cannot read
 this conversation's cards. The tool is for evidence only and is not part of the iOS HTTP contract.
 
 Cost controls: list events coalesce into one worker, dispatching at most one candidate per 30-second pass.
@@ -413,6 +413,34 @@ later without sending.
 - `TestModelRetryProcessRestart` uses a disposable PostgreSQL database and separate test processes for Assistant and managed Agents: pending sends, delivery before acknowledgement, unknown delivery, process exit during sending, repeated concurrent due events and Stop followed by restart. `TestSendOnceProcessRestart` separately exercises production hub send guards with a fake RPC node. These probes do not exercise a real model provider or app UI.
 - The manager logs the attempt and delay when scheduling and sending. An attempt count is diagnostic only, never a reason to ask the user to continue.
 
+### Runtime step desync
+
+- Antigravity CLI 1.5.19 can end a turn with `agent executor error: expected pending tool step at index N, got status CORTEX_STEP_STATUS_CANCELED`
+  when another agy process revives the running conversation and cancels its queued tool steps (#18239; #18233 removed the
+  companion's own catalog refresh as a trigger). Those steps never ran, but the word `CANCELED` is permanent for
+  `modelretry.Permanent`, so without more the conversation stopped until the owner wrote again.
+- The Antigravity companion (`integrations/antigravity/lib/errors.js`) marks the error `turn_error_kind: "transient"` with
+  `turn_error_code: "runtime_step_desync"` only when all of these hold: the native error step's short error matches those exact
+  words, it follows the turn's last user input, and the companion did not cancel or interrupt the turn itself. It appends the
+  names of the cancelled tool steps, never their arguments: `(not run: name, name)`.
+- `turnErrorTransient` accepts the structured code (with transient kind and the runtime's words) ahead of the permanent-word
+  check; the same words without the code stay permanent, and the generic permanent words are unchanged. Readiness ignores the
+  code: nothing about the model's setup is wrong.
+- The manager continues such a turn once per input with `agents/runtime_step_desync_continue` (it names the tools that did not
+  run and asks the Agent to check what completed before redoing anything), marked `auto-continue` like every hub continuation.
+  A second desync with no input in between stops with the error shown (`runtime_step_desync_stopped`); earlier transient errors of
+  another kind do not use up the one continue.
+- Two agy processes running one conversation give two more variants: `expected pending tool step at index N, got status
+  CORTEX_STEP_STATUS_DONE` (the other executor already ran the step) and `expected tool step at index N, got
+  CORTEX_STEP_TYPE_PLANNER_RESPONSE` (a planner response took its place). The companion and `desyncError` match every
+  `expected (pending )?tool step at index N, got status CORTEX_STEP_STATUS_* | got CORTEX_STEP_TYPE_*` under the same conditions,
+  but only the cancelled variant names tools as not run: a step marked cancelled by one executor may have run in the other. For
+  the other variants the continuation says some steps may have run twice or out of order and asks the Agent to check the actual
+  state before it repeats anything, especially calls with side effects.
+- Starting a fresh `agy acp` is what revives a running conversation (agy 1.5.19 resumes conversations it reads as interrupted by a
+  server restart). Besides deferring `agy models` refreshes while a turn runs, the companion never cold-starts a worker just to
+  read quota while any conversation is natively running or a turn is busy; it reads quota from a live worker or waits.
+
 ### Usage limits: continue at the reset
 
 A subscription's usage limit gets no backoff "Continue" (each would be refused at once): Persona continues the work about a minute after the limit resets, unless the CLI goes on by itself ("Usage limits" below).
@@ -420,7 +448,7 @@ A subscription's usage limit gets no backoff "Continue" (each would be refused a
 ### Waiting: scheduled wakeups
 
 - `external`: register `wake_at` using the model's `check_minutes` (2 minutes to 4 hours, default 10 minutes); double the interval for each further wait (up to 1 hour), with at most 6 wakeups (`max_wakes`).
-  When the wait itself names CI and a GitHub PR is identifiable, Persona first polls its checks without another model turn. The active GitHub connector reads the PR head's check runs and commit statuses, including all pages, and checks the head again; the node's current-branch PR reader is the fallback when it can prove the result complete and the PR matches. Empty, incomplete, or still-running checks never count as complete; an empty set that persists until the original scheduled wake falls back to that wake. Rate limits defer polling, and source errors are retried with backoff; after three consecutive attempts where no source yields usable checks, the ordinary scheduled wake takes over. A valid pending check or explicit rate limit resets that error count and remains monitored. After all reported checks finish, Persona waits two minutes and verifies the same check set on the same head before waking the agent. This observation window reduces early wakes, but a provider can register checks later and no finite window proves it will not. Polling backs off to a capped interval and continues while checks are available, including after a long offline period; it falls back to the scheduled wake if neither source can read the PR; work machines and guest conversations use scheduled wakes to preserve their privacy boundary. The wake contains a localized result and bounded, escaped failing check names explicitly marked as untrusted data, without logs. The watch and its pending message are persisted, and the hub's once-only send guard avoids duplicate messages on retry; an uncertain delivery is not resent. A new turn, a user message or viewing that turn in an app cancels it, and the wake switch controls it.
+  When the wait itself names CI and a GitHub PR is identifiable, Persona first polls its checks without another model turn. The active GitHub connector reads the PR head's check runs and commit statuses, including all pages, and checks the head again; the node's current-branch PR reader is the fallback when it can prove the result complete and the PR matches. Empty, incomplete, or still-running checks never count as complete; an empty set that persists until the original scheduled wake falls back to that wake. Rate limits defer polling, and source errors are retried with backoff; after three consecutive attempts where no source yields usable checks, the ordinary scheduled wake takes over. A valid pending check or explicit rate limit resets that error count and remains monitored. After all reported checks finish, Persona waits two minutes and verifies the same check set on the same head before waking the agent. This observation window reduces early wakes, but a provider can register checks later and no finite window proves it will not. Polling backs off to a capped interval and continues while checks are available, including after a long offline period; it falls back to the scheduled wake if neither source can read the PR; guest conversations use scheduled wakes to preserve their privacy boundary. The wake contains a localized result and bounded, escaped failing check names explicitly marked as untrusted data, without logs. The watch and its pending message are persisted, and the hub's once-only send guard avoids duplicate messages on retry; an uncertain delivery is not resent. A new turn, a user message or viewing that turn in an app cancels it, and the wake switch controls it.
   For other waits, or when no check source works, Persona sends a wakeup message (`prompts/agents/wake.md`): what the previous turn said it was waiting for, what to do afterward, and a request to check for itself. If ready, continue; if not, say how much longer.
   Triage the resulting turn as usual; register again if still waiting. After 6 wakeups without completion, show a card "Still waiting for 'X' after 6 wakeups", with options "Keep waiting" / "Stop waiting".
 - `agent`: the model identifies the target among the working Agents shown to it (short id). Wake this Agent when the target's turn ends (or it goes offline), with `check_minutes` as a fallback.
@@ -430,7 +458,7 @@ A GitHub extension may opt into machine-readable polling with the read tool `git
 ### User decisions: cards
 
 - Persona creates a `question` interaction (`tool_name: persona_triage`, `summary` is `line`; the manager reports it in snapshot `interactions`, and the hub displays, pushes, and expires it accordingly), using the model's questions and options. The App, web, Android, Watch, Lark cards, Inbox's "Agents waiting for you", and main-chat task dock already render and answer them; no client changes needed.
-  Push is time-sensitive, like other questions.
+  Its push is `active`, like other questions: only blocking approvals are `time-sensitive` (#18008, `docs/server/server.md` "Push policy").
 - Normal selections (or typing an "Other answer") reach the manager through `manager.action`, which formats them as a message (`prompts/agents/answer.md`: `关于你上面的问题：Q → A`, "Regarding your question above: Q → A"), and sends it to that Agent with `session.send`.
 - Triage cards advertise `can_cancel:true`. Closing one commits its turn as deferred and clears its scheduled wakeup without sending an Agent message or interrupting the task. A model-generated single-choice option with `action:"defer"` has the same effect when selected; its label remains the answer stored in interaction history. Only options actually offered on the card carry this intent, not arbitrary free text. Legacy persisted pause labels have a narrow compatibility path.
 - A deferred turn stays quiet after refresh, reconnect, and manager restart; a genuinely new turn can ask a new question. Repeated owner snapshots replay the original terminal outcome instead of registering the same question again. Persistence failures remain retryable rather than acknowledging a durable close.
@@ -476,11 +504,11 @@ An owner who relies on the assistant can name backup launchers (#14435): when a 
 
 ### Offline computer: automatic machine failover
 
-An owner with more than one non-work computer can configure ordered backup computers (#15119): when the computer hosting the main conversation, an active direction leader, or unbound default scheduled routines stays offline past a configurable threshold, Persona moves them to an eligible online backup computer so chat and supervision continue without interruption.
+An owner with more than one confirmed computer can configure ordered backup computers (#15119): when the computer hosting the main conversation, an active direction leader, or unbound default scheduled routines stays offline past a configurable threshold, Persona moves them to an eligible online backup computer so chat and supervision continue without interruption.
 
-- **The settings**: `assistant.machine_fallbacks` (ordered list of up to 8 non-work computer IDs; empty by default = disabled) and `assistant.machine_fallback_minutes` (offline duration threshold in minutes; default 10, range 1–1440), both managed through `persona_settings` with owner confirmation (`machine_fallback.go`).
+- **The settings**: `assistant.machine_fallbacks` (ordered list of up to 8 confirmed computer IDs; empty by default = disabled) and `assistant.machine_fallback_minutes` (offline duration threshold in minutes; default 10, range 1–1440), both managed through `persona_settings` with owner confirmation (`machine_fallback.go`).
 - **Offline timing**: reuses `node_recovery.go`'s per-machine `offlineAt` tracking. A computer offline for less than `assistant.machine_fallback_minutes` never triggers failover.
-- **Candidate selection**: walks `assistant.machine_fallbacks` in order and picks the first computer that is physically online, not the current offline computer, not a work computer (`!isWorkMachine`), and has a healthy compatible launcher that supports `SupervisionPolicy` (preferring the conversation's current launcher, then the default launcher, then `assistant.limit_fallbacks`, then other registered non-external launchers on that computer).
+- **Candidate selection**: walks `assistant.machine_fallbacks` in order and picks the first computer that is physically online, not the current offline computer, and has a healthy compatible launcher that supports `SupervisionPolicy` (preferring the conversation's current launcher, then the default launcher, then `assistant.limit_fallbacks`, then other registered non-external launchers on that computer).
 - **Offline-source segment switch**: uses `logical_switch.go` with `AllowOfflineSource` enabled internally for failover batches. When the source computer is offline, segment adoption (`AdoptConversationAliases`), tail boundary (`PrepareConversationSegment`), and handoff context (`logicalSwitchHandoff`) read persisted Postgres `ConversationHistory` (`History`, `TailSeq`, `Summary`) and mark the handoff `Partial` when needed. The public `(machine_id, session_id)` identity stays unchanged so apps keep the same conversation and supervision ownership stays intact.
 - **Queue drainage**: once the failover batch switches and rebinds, Persona immediately wakes and drains queued `assistant.undelivered` owner messages and `assistant.relay` supervision messages to the newly activated segment.
 - **Split-brain prevention and manual-change protection**: the retired source segment is marked `ClosePending` and fenced by `logicalCaller` and `NodeEvent`; when the original computer reconnects (`NodeConnected`), `logicalSweep` is woken immediately to close retired segments. Every failover batch carries an `ExpectedEpoch` fence and execution snapshot so manual user changes are never overwritten.

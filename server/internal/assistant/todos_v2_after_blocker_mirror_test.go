@@ -3,7 +3,6 @@ package assistant
 import (
 	"context"
 	"encoding/json"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -25,7 +24,7 @@ func findTodoByTitleForTest(s *Service, title string) Todo {
 func TestTodosV2AfterBlockerMirrorTodoCreateAndFlagBypass(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("todos_v2_on_mirrors_todo_done_and_validates_stage", func(t *testing.T) {
+	t.Run("todos_v2_on_mirrors_completion_with_legacy_inputs", func(t *testing.T) {
 		st := newMemBlockerQueueStore()
 		f := newFakeHub().withMachine()
 		s := newServiceOn(t, f, st)
@@ -41,22 +40,12 @@ func TestTodosV2AfterBlockerMirrorTodoCreateAndFlagBypass(t *testing.T) {
 			t.Fatalf("create dep: %v", err)
 		}
 
-		// Invalid unlock_stage must be rejected under todos_v2=true.
-		badArgs, _ := json.Marshal(map[string]any{
-			"title":        "Bad unlock stage",
-			"part_of":      root.ID,
-			"after":        []string{dep.ID},
-			"unlock_stage": "not_a_real_stage",
-		})
-		if _, err := s.toolTodoCreate(ctx, "m1", "conv1", badArgs); err == nil {
-			t.Fatal("expected invalid unlock_stage to be rejected under todos_v2=true")
-		}
-
-		// Plain after creates Todo.After and mirrors a persistent todo_done blocker row.
 		args, _ := json.Marshal(map[string]any{
-			"title":   "Downstream step",
-			"part_of": root.ID,
-			"after":   []string{dep.ID},
+			"title":            "Downstream step",
+			"part_of":          root.ID,
+			"after":            []string{dep.ID},
+			"unlock_stage":     "retired_stage",
+			"unlock_contracts": []string{"api_v1"},
 		})
 		if _, err := s.toolTodoCreate(ctx, "m1", "conv1", args); err != nil {
 			t.Fatalf("toolTodoCreate: %v", err)
@@ -123,127 +112,10 @@ func TestTodosV2AfterBlockerMirrorTodoCreateAndFlagBypass(t *testing.T) {
 	})
 }
 
-func TestTodosV2AfterBlockerMirrorStageGateStructuredAndLegacyNotes(t *testing.T) {
-	ctx := context.Background()
-	st := newMemBlockerQueueStore()
-	f := newFakeHub().withMachine()
-	s := newServiceOn(t, f, st)
-	s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
-	setBlockersTodosV2Flag(t, s, true, false)
-
-	root, err := s.createPlainTodo(ctx, "Feature epic", "", db.TodoEdit{}, nil)
-	if err != nil {
-		t.Fatalf("create root: %v", err)
-	}
-	dep, err := s.createPlainTodo(ctx, "API contract PR", "", db.TodoEdit{PartOf: &root.ID}, nil)
-	if err != nil {
-		t.Fatalf("create dep: %v", err)
-	}
-
-	// 1. Structured unlock_stage + unlock_contracts on todo_create (no legacy notes syntax).
-	args, _ := json.Marshal(map[string]any{
-		"title":            "Web consumer",
-		"part_of":          root.ID,
-		"after":            []string{dep.ID},
-		"unlock_stage":     "PR_OPEN",
-		"unlock_contracts": []string{"API_V1", "api_v1", "schema_v1"},
-	})
-	if _, err := s.toolTodoCreate(ctx, "m1", "conv1", args); err != nil {
-		t.Fatalf("toolTodoCreate structured stage gate: %v", err)
-	}
-	child := findTodoByTitleForTest(s, "Web consumer")
-	if child.ID == "" {
-		t.Fatal("expected Web consumer todo")
-	}
-
-	rows, err := st.ListTodoBlockersByTodo(ctx, child.ID)
-	if err != nil {
-		t.Fatalf("ListTodoBlockersByTodo: %v", err)
-	}
-	if len(rows) != 1 || rows[0].Kind != todoBlockerKindTodoStage || rows[0].TargetRef != dep.ID {
-		t.Fatalf("expected single todo_stage blocker, got %+v", rows)
-	}
-	var cond todoStageBlockerCondition
-	if err := json.Unmarshal([]byte(rows[0].ConditionJSON), &cond); err != nil {
-		t.Fatalf("unmarshal condition_json %q: %v", rows[0].ConditionJSON, err)
-	}
-	if cond.RequiredStage != "pr_open" || len(cond.RequiredContracts) != 2 || cond.RequiredContracts[0] != "api_v1" || cond.RequiredContracts[1] != "schema_v1" {
-		t.Fatalf("unexpected stage condition_json: %+v", cond)
-	}
-
-	// Before dep reaches pr_open + contracts, both stagegate evaluation and blocker reconciliation stay blocked.
-	if _, ready := s.todoAfterReadyState(ctx, child); ready {
-		t.Fatal("expected child to remain unready before prereq reaches pr_open + contracts")
-	}
-	sumBefore, err := s.ReconcileTodoBlockers(ctx, dep.ID)
-	if err != nil {
-		t.Fatalf("ReconcileTodoBlockers before ready: %v", err)
-	}
-	if len(sumBefore.ResolvedIDs) != 0 || len(sumBefore.UnblockedTodoIDs) != 0 {
-		t.Fatalf("expected no resolution before ready, got %+v", sumBefore)
-	}
-
-	// 2. Legacy notes syntax remains compatible and also mirrors into todo_stage.
-	legacyArgs, _ := json.Marshal(map[string]any{
-		"title":   "Legacy notes consumer",
-		"part_of": root.ID,
-		"after":   []string{dep.ID},
-		"notes":   "[unlock_stage: pr_open] [unlock_contracts: api_v1]",
-	})
-	if _, err := s.toolTodoCreate(ctx, "m1", "conv1", legacyArgs); err != nil {
-		t.Fatalf("toolTodoCreate legacy notes: %v", err)
-	}
-	legacyChild := findTodoByTitleForTest(s, "Legacy notes consumer")
-	legacyRows, err := st.ListTodoBlockersByTodo(ctx, legacyChild.ID)
-	if err != nil {
-		t.Fatalf("ListTodoBlockersByTodo legacy: %v", err)
-	}
-	if len(legacyRows) != 1 || legacyRows[0].Kind != todoBlockerKindTodoStage {
-		t.Fatalf("expected legacy notes todo to mirror todo_stage blocker, got %+v", legacyRows)
-	}
-
-	// Advance dep to open PR + required contracts.
-	prURL := "https://github.com/example/repo/pull/404"
-	notes := "[contracts: api_v1, schema_v1]"
-	if _, err := s.editTodo(ctx, dep.ID, db.TodoEdit{Notes: &notes}); err != nil {
-		t.Fatalf("edit dep notes: %v", err)
-	}
-	s.todos.mu.Lock()
-	if cur := s.todos.todos[dep.ID]; cur != nil {
-		cur.PRURL = prURL
-		cur.PRStatus = &TodoPRStatus{URL: prURL, State: "open"}
-	}
-	s.todos.mu.Unlock()
-
-	// Structured stage gate must now satisfy todoAfterReadyState even without notes on child.
-	if _, ready := s.todoAfterReadyState(ctx, child); !ready {
-		t.Fatal("expected structured stage gate child to be ready once dep reaches pr_open + contracts")
-	}
-
-	// Reconciling blockers resolves both stage gates and emits an unblock with the upstream PR URL.
-	sumAfter, err := s.ReconcileTodoBlockers(ctx, dep.ID)
-	if err != nil {
-		t.Fatalf("ReconcileTodoBlockers after ready: %v", err)
-	}
-	if len(sumAfter.UnblockedTodoIDs) != 2 {
-		t.Fatalf("expected 2 unblocked todos, got %+v", sumAfter)
-	}
-
-	s.supervise.mu.Lock()
-	sig, ok := s.supervise.pending[child.ID+"|"+sigBlockersUnblocked]
-	s.supervise.mu.Unlock()
-	if !ok {
-		t.Fatalf("expected blockers_unblocked pending for %s", child.ID)
-	}
-	if !slices.Contains(sig.BlockerPRs, prURL) {
-		t.Fatalf("expected blockers_unblocked to carry upstream PR URL %q, got %q", prURL, sig.BlockerPRs)
-	}
-}
-
-func TestTodosV2AfterBlockerMirrorTaskPlanUnlockStage(t *testing.T) {
+func TestTodosV2AfterBlockerMirrorWithLegacyPlans(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("todos_v2_on_mirrors_task_plan_after_and_unlock_stage", func(t *testing.T) {
+	t.Run("saved_plan_mirrors_completion", func(t *testing.T) {
 		st := newMemBlockerQueueStore()
 		f := newFakeHub().withMachine()
 		s := newServiceOn(t, f, st)
@@ -260,26 +132,6 @@ func TestTodosV2AfterBlockerMirrorTaskPlanUnlockStage(t *testing.T) {
 			t.Fatalf("create dep: %v", err)
 		}
 
-		// Invalid unlock_stage on task_plan fails validation under todos_v2=true.
-		badPlanArgs, _ := json.Marshal(map[string]any{
-			"tasks": []map[string]any{
-				{
-					"title":        "Invalid stage task",
-					"prompt":       "do work",
-					"machine":      "server",
-					"cwd":          "/tmp",
-					"role":         "worker",
-					"part_of":      root.ID,
-					"after":        []string{dep.ID},
-					"unlock_stage": "bogus",
-				},
-			},
-		})
-		if _, err := s.toolTaskPlanFrom(ctx, "server", "conv1", badPlanArgs); err == nil {
-			t.Fatal("expected invalid unlock_stage on task_plan to fail")
-		}
-
-		// Valid unlock_stage + unlock_contracts on task_plan -> startPlan mirrors todo_stage blocker.
 		planArgs, _ := json.Marshal(map[string]any{
 			"tasks": []map[string]any{
 				{
@@ -290,7 +142,7 @@ func TestTodosV2AfterBlockerMirrorTaskPlanUnlockStage(t *testing.T) {
 					"role":             "worker",
 					"part_of":          root.ID,
 					"after":            []string{dep.ID},
-					"unlock_stage":     "contract_ready",
+					"unlock_stage":     "retired_stage",
 					"unlock_contracts": []string{"dto_v1"},
 				},
 			},
@@ -322,17 +174,13 @@ func TestTodosV2AfterBlockerMirrorTaskPlanUnlockStage(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ListTodoBlockersByTodo: %v", err)
 		}
-		if len(rows) != 1 || rows[0].Kind != todoBlockerKindTodoStage || rows[0].TargetRef != dep.ID {
-			t.Fatalf("expected mirrored todo_stage blocker from task_plan, got %+v", rows)
-		}
-		if !strings.Contains(rows[0].ConditionJSON, `"required_stage":"contract_ready"`) ||
-			!strings.Contains(rows[0].ConditionJSON, `"required_contracts":["dto_v1"]`) {
-			t.Fatalf("unexpected condition_json: %s", rows[0].ConditionJSON)
+		if len(rows) != 1 || rows[0].Kind != todoBlockerKindTodoDone || rows[0].TargetRef != dep.ID {
+			t.Fatalf("expected mirrored todo_done blocker from task_plan, got %+v", rows)
 		}
 	})
 
-	t.Run("saved_plan_keeps_its_unlock_rule_after_service_recreation", func(t *testing.T) {
-		st := newMemBlockerQueueStore()
+	t.Run("saved_plan_keeps_legacy_metadata_after_service_recreation", func(t *testing.T) {
+		st := todoTestDB(t)
 		f := newFakeHub().withMachine()
 		first := newServiceOn(t, f, st)
 		first.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
@@ -362,17 +210,13 @@ func TestTodosV2AfterBlockerMirrorTaskPlanUnlockStage(t *testing.T) {
 		if _, err := first.toolTaskPlanFrom(ctx, "server", "conv1", planArgs); err != nil {
 			t.Fatalf("toolTaskPlanFrom: %v", err)
 		}
-		var planID string
-		st.planMu.Lock()
-		for id := range st.plans {
-			planID = id
+		plans, err := first.conversationPlans(ctx, "conv1")
+		if err != nil || len(plans) != 1 {
+			t.Fatalf("expected one saved plan, got %v, err=%v", plans, err)
 		}
-		st.planMu.Unlock()
-		if planID == "" {
-			t.Fatal("expected saved plan")
-		}
+		planID := plans[0].ID
 
-		// A fresh Service has none of first's in-memory plan unlock hooks.
+		// Reload the plan and its legacy JSON fields from PostgreSQL.
 		second := newServiceOn(t, f, st)
 		second.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
 		if err := second.ensureTodosLoaded(ctx); err != nil {
@@ -384,7 +228,7 @@ func TestTodosV2AfterBlockerMirrorTaskPlanUnlockStage(t *testing.T) {
 		}
 		if len(persisted.Tasks) != 1 || persisted.Tasks[0].UnlockStage != "pr_open" ||
 			len(persisted.Tasks[0].UnlockContracts) != 1 || persisted.Tasks[0].UnlockContracts[0] != "dto_v1" {
-			t.Fatalf("saved unlock rule did not survive recreation: %+v", persisted.Tasks)
+			t.Fatalf("saved stage context did not survive recreation: %+v", persisted.Tasks)
 		}
 		started, err := second.startPlan(ctx, planID, nil, false)
 		if err != nil {
@@ -397,16 +241,12 @@ func TestTodosV2AfterBlockerMirrorTaskPlanUnlockStage(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ListTodoBlockersByTodo: %v", err)
 		}
-		if len(rows) != 1 || rows[0].Kind != todoBlockerKindTodoStage {
-			t.Fatalf("expected persisted todo_stage blocker, got %+v", rows)
-		}
-		if !strings.Contains(rows[0].ConditionJSON, `"required_stage":"pr_open"`) ||
-			!strings.Contains(rows[0].ConditionJSON, `"required_contracts":["dto_v1"]`) {
-			t.Fatalf("unexpected condition_json after recreation: %s", rows[0].ConditionJSON)
+		if len(rows) != 1 || rows[0].Kind != todoBlockerKindTodoDone {
+			t.Fatalf("expected persisted todo_done blocker, got %+v", rows)
 		}
 	})
 
-	t.Run("todos_v2_off_ignores_task_plan_unlock_stage", func(t *testing.T) {
+	t.Run("todos_v2_off_keeps_after_advisory", func(t *testing.T) {
 		st := newMemBlockerQueueStore()
 		f := newFakeHub().withMachine()
 		s := newServiceOn(t, f, st)
@@ -576,7 +416,8 @@ func TestTodosV2AfterBlockerMirrorSigTodoReadyIncludesUpstreamPRLinks(t *testing
 	if !ok {
 		t.Fatalf("expected sigTodoReady pending for %s", child.ID)
 	}
-	if !strings.Contains(sig.Detail, prURL) {
-		t.Fatalf("expected sigTodoReady Detail to contain upstream PR URL %q, got %q", prURL, sig.Detail)
+	entry, valid, retry := s.digestEntryChecked(ctx, sig, "")
+	if !valid || retry || !strings.Contains(entry.Detail, prURL) {
+		t.Fatalf("expected the readiness digest to contain upstream PR URL %q, got %q", prURL, entry.Detail)
 	}
 }

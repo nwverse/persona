@@ -89,7 +89,7 @@ struct AgentListDisplayChoice {
     var binding: Binding<AgentListDisplay> { Binding(get: { display }, set: { display = $0 }) }
 }
 
-/// Style A's avatar: contact-style model/vendor circular avatar (`CodingAgentAvatar`), its hosting engine badge on the
+/// Style A's leading mark: bare colored Agent mark (`CodingAgentAvatar`), its hosting engine cutout badge on the
 /// bottom-trailing corner and its live state (`StatusDot`, breathing for Needs You) on the top-trailing corner so
 /// neither overlaps. VoiceOver reads both.
 struct AgentAvatar: View {
@@ -100,14 +100,14 @@ struct AgentAvatar: View {
     var muted = false
 
     var body: some View {
-        let side = dense ? Theme.Size.well : Theme.Size.avatar
+        let side = dense ? Theme.Size.icon : Theme.Size.wellXS
         let status = dot ? CodingAgentAvatar.Status(
-            state: session.state,
+            session: session,
             size: dense ? Theme.Size.dot : Theme.Size.dotXL,
-            waiting: session.waitsInBackground,
-            justFinished: session.showsJustFinished(muted: muted)
+            muted: muted
         ) : nil
-        CodingAgentAvatar(session: session, side: side, ringColor: Theme.card, status: status)
+        let rowRing = StyleSpec.current.usesGlass ? Theme.groupedCard : Theme.card
+        CodingAgentAvatar(session: session, side: side, ringColor: rowRing, status: status)
     }
 }
 
@@ -122,16 +122,16 @@ extension SlotRow {
     }
 
     /// Spelled out at the end of the latest words (A) or before them (B): the agent waits for you.
-    var needsYouPill: Bool { session.state == .needsYou && !muted && !hideState && !pendingCount }
+    var needsYouPill: Bool { session.agentView.phase == .needsYou && !muted && !hideState && !pendingCount }
 
     @MainActor private var needsYouChip: some View {
-        Chip(text: session.state.label, look: .tint(StatusPalette.needsYou.text), compact: true)
+        Chip(text: AgentViewWords.needsYou, look: .tint(StatusPalette.needsYou.text), compact: true)
             .fixedSize()
     }
 
     @MainActor private var titleText: some View {
         UltracodeMark.after(rowTitle, on: ultracodeMark)
-            .font(session.state == .unread ? Theme.Font.bodyHeavy : Theme.Font.bodyStrong)
+            .font(session.agentView.isUnseen ? Theme.Font.bodyHeavy : Theme.Font.bodyStrong)
             .lineLimit(1)
             .animation(UltracodeMark.motion, value: ultracodeMark)
     }
@@ -182,6 +182,7 @@ extension SlotRow {
     @MainActor private func avatarRow(dense: Bool) -> some View {
         HStack(alignment: .top, spacing: dense ? Theme.Space.s : Theme.Space.m) {
             AgentAvatar(session: session, dense: dense, dot: dot, muted: muted)
+                .padding(.top, Theme.Space.xxs)
             VStack(alignment: .leading, spacing: Theme.Space.xxs) {
                 TimeBesideOrUnder {
                     titleText.frame(maxWidth: .infinity, alignment: .leading)
@@ -213,7 +214,7 @@ extension SlotRow {
 
     @MainActor private var twoLineRow: some View {
         HStack(alignment: .firstTextBaseline, spacing: Theme.Space.s) {
-            if dot { StatusDot(state: session.state, size: Theme.Size.dot, waiting: session.waitsInBackground, justFinished: session.showsJustFinished(muted: muted)) }
+            if dot { StatusDot(session: session, size: Theme.Size.dot, muted: muted) }
             VStack(alignment: .leading, spacing: Theme.Space.xxs) {
                 TimeBesideOrUnder {
                     HStack(spacing: Theme.Space.xs) {
@@ -254,9 +255,10 @@ extension SlotRow {
 
     @MainActor private var cardRow: some View {
         let tone = session.stateTone(muted: muted)
-        let waits = session.state == .needsYou && !muted
+        let view = session.agentView
+        let waits = view.phase == .needsYou && !muted
         // Its state in words, but not a quiet one's (Seen) nor where the section says it.
-        let word = hideState || muted || (session.state == .idle && !showsReviewWord) ? nil : session.stateLabel(muted: muted)
+        let word = hideState || muted || (view.isSeen && !showsReviewWord) ? nil : session.stateLabel(muted: muted)
         return VStack(alignment: .leading, spacing: Theme.Space.xs) {
             TimeBesideOrUnder {
                 HStack(spacing: Theme.Space.xs) {

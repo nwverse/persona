@@ -21,6 +21,7 @@ const (
 	MethodOffloadCancel     = "offload.cancel"
 	MethodMemoryEntries     = "memory.entries"
 	MethodAuthStatus        = "auth.status"
+	MethodAuthStep          = "auth.step"
 	MethodAuthLogout        = "auth.logout"
 
 	MethodUIPageDispose        = "ui.page.dispose"
@@ -28,6 +29,7 @@ const (
 	MethodUIPageSupported      = "ui.page.supported"
 	MethodAssistantCredentials = "assistant.credentials"
 	MethodAssistantSummary     = "assistant.summary"
+	MethodAssistantGateRules   = "assistant.gate_rules"
 
 	MethodProviderModels = "provider.models"
 	MethodUpgradePrepare = "upgrade.prepare"
@@ -47,6 +49,7 @@ var (
 	MemoryEntriesMethod = buswire.Method[wire.MemoryEntriesParams, json.RawMessage]{Name: MethodMemoryEntries}
 
 	AuthStatusMethod = buswire.Method[buswire.None, wire.AuthStatus]{Name: MethodAuthStatus}
+	AuthStepMethod   = buswire.Method[wire.AuthStepParams, wire.AuthPrompt]{Name: MethodAuthStep}
 	AuthLogoutMethod = buswire.Method[buswire.None, wire.AuthStatus]{Name: MethodAuthLogout}
 
 	UIPageDisposeMethod   = buswire.Method[UIPageSessionParams, buswire.None]{Name: MethodUIPageDispose}
@@ -55,6 +58,7 @@ var (
 
 	AssistantCredentialsMethod = buswire.Method[AssistantCredentialsParams, AssistantCredentialsResult]{Name: MethodAssistantCredentials}
 	AssistantSummaryMethod     = buswire.Method[AssistantSummaryParams, AssistantSummaryResult]{Name: MethodAssistantSummary}
+	AssistantGateRulesMethod   = buswire.Method[wire.AssistantGateRulesParams, wire.AssistantGateRulesResult]{Name: MethodAssistantGateRules}
 
 	ProviderModelsMethod = buswire.Method[ProviderModelsParams, ProviderModelsResult]{Name: MethodProviderModels}
 	UpgradePrepareMethod = buswire.Method[UpgradePrepareParams, UpgradeCheckResult]{Name: MethodUpgradePrepare}

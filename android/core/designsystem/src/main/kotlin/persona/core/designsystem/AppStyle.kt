@@ -57,6 +57,16 @@ enum class SidebarLayout(val key: String) {
     }
 }
 
+/** Coding Agent avatar backdrop preference: bare colored mark (default) or inside a circular card well. */
+enum class AgentIconBackdrop(val key: String) {
+    None("none"),
+    Circle("circle");
+
+    companion object {
+        fun fromKey(key: String?): AgentIconBackdrop = entries.firstOrNull { it.key == key } ?: None
+    }
+}
+
 /** Device-wide appearance choices; not tied to a hub, so they survive re-pairing. */
 class AppStyleStore(context: Context) {
     private val app = context.applicationContext
@@ -126,6 +136,35 @@ class AppStyleStore(context: Context) {
     /** Settings › Appearance › Layout density: Standard (the default) or Compact, on this phone. */
     val density: StateFlow<LayoutDensity> = currentDensity.asStateFlow()
 
+    private val currentAgentIconBackdrop = MutableStateFlow(AgentIconBackdrop.fromKey(preferences.getString(KEY_AGENT_ICON_BACKDROP, null)))
+    /** Settings › Appearance › Agent icons: bare mark (None, default) or circular card well (Circle). */
+    val agentIconBackdrop: StateFlow<AgentIconBackdrop> = currentAgentIconBackdrop.asStateFlow()
+
+    fun setAgentIconBackdrop(choice: AgentIconBackdrop) {
+        preferences.edit().apply {
+            if (choice == AgentIconBackdrop.Circle) putString(KEY_AGENT_ICON_BACKDROP, choice.key)
+            else remove(KEY_AGENT_ICON_BACKDROP)
+        }.apply()
+        currentAgentIconBackdrop.value = choice
+    }
+
+    private val currentAgentEngineBadge = MutableStateFlow(readAgentEngineBadge())
+    /** Settings › Appearance › Hosting engine corner badge: shown by default. */
+    val agentEngineBadge: StateFlow<Boolean> = currentAgentEngineBadge.asStateFlow()
+
+    fun setAgentEngineBadge(enabled: Boolean) {
+        preferences.edit().apply {
+            if (enabled) remove(KEY_AGENT_ENGINE_BADGE) else putBoolean(KEY_AGENT_ENGINE_BADGE, false)
+        }.apply()
+        currentAgentEngineBadge.value = enabled
+    }
+
+    private fun readAgentEngineBadge(): Boolean = try {
+        preferences.getBoolean(KEY_AGENT_ENGINE_BADGE, true)
+    } catch (_: ClassCastException) {
+        true
+    }
+
     init {
         ActiveStyle.value = currentStyle.value
         AppAppearance.scheme = currentScheme.value
@@ -194,6 +233,8 @@ class AppStyleStore(context: Context) {
         const val KEY_NATIVE_INBOX_CHATS = "native-inbox-chats"
         const val KEY_LARK_HOME_MESSAGES = "integrations.lark.enabled"
         const val KEY_NEEDS_YOU_AUTO_OPEN = "needs_you_auto_open"
+        const val KEY_AGENT_ICON_BACKDROP = "agent_icon_backdrop"
+        const val KEY_AGENT_ENGINE_BADGE = "agent_engine_badge"
     }
 }
 

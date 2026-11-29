@@ -135,15 +135,20 @@ func (s *Service) todoBlockersRoutes() {
 			apierr.Write(w, http.StatusNotFound, errors.New("blocker not found"))
 			return
 		}
-		cancelled, err := s.cancelTodoBlocker(ctx, blockerID)
+		cancelled, err := s.cancelTodoBlocker(ctx, *matched)
 		if err != nil {
 			apierr.Write(w, http.StatusInternalServerError, err)
 			return
 		}
 		if cancelled != nil {
 			s.todosChanged(ctx)
-			ready, err := s.blockerUnblockStillHolds(ctx, superviseSignal{Todo: todoID, Key: blockerResolutionKey(*cancelled)})
-			if ready || err != nil {
+		}
+		if cancelled != nil && cancelled.Kind != todoBlockerKindMergeTrain {
+			if receipts, ok := st.(todoBlockerReceiptStore); ok {
+				if err := s.replayTodoBlockerWakes(ctx, receipts); err != nil {
+					s.logf("todo %s: queue dismissed blocker wake: %v", todoID, err)
+				}
+			} else {
 				s.emitTodoBlockerWake(ctx, todoBlockerWake{last: *cancelled})
 			}
 			s.sweepAdmissionQueue(ctx)

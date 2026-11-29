@@ -61,10 +61,6 @@ func (s *Service) healthyPlace(ctx context.Context, t *PlanTask) bool {
 		return false
 	}
 	alt, note, moved := s.healthDetour(ctx, m, s.startLauncher(ctx, t.Launcher), func(alt Device) bool {
-		if t.Role == roleLeader && s.isWorkMachine(alt.ID) { // a task leader never lands on a work-trust computer
-			placementOf(ctx).hit(alt.ID, "leader_work_machine", nil)
-			return false
-		}
 		if t.scratchWorkspace() {
 			if !alt.ScratchWorkspace {
 				placementOf(ctx).hit(alt.ID, "scratch_unsupported", nil)
@@ -92,16 +88,6 @@ func (s *Service) healthyPlace(ctx context.Context, t *PlanTask) bool {
 		}
 	}
 	return moved
-}
-
-// leaderOnWorkMachine refuses a task leader placed on a work-trust computer: its agents there get only the reporting
-// tools, so the role could not work, and the privacy boundary is not widened for it.
-func (s *Service) leaderOnWorkMachine(t *PlanTask, m Device) error {
-	if t.Role == roleLeader && s.isWorkMachine(m.ID) {
-		return fmt.Errorf("role \"leader\" cannot run on %s: a work-trust computer gives its agents only the reporting tools, so it could "+
-			"not supervise workers. Put the task leader on a computer you own", m.Name)
-	}
-	return nil
 }
 
 // noteWhy adds note to t's why (once), in brackets after the assistant's reason: the card shows it.
@@ -569,8 +555,8 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	if len(t.DoneWhen) > 0 { // what the supervisor will check (supervise.go)
 		prompt += "\n\n" + prompts.RenderTaskDoneWhen(t.DoneWhen)
 	}
-	var entry prompts.TaskHandoff // none verified: a work machine, no to-do
-	if t.TodoID != "" && !s.isWorkMachine(m.ID) {
+	var entry prompts.TaskHandoff // none verified: no to-do
+	if t.TodoID != "" {
 		entry = s.taskEntry(ctx, m.ID, fit)
 		rules = append(rules, prompts.RenderTaskHandoff(entry))
 	}
@@ -584,12 +570,15 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	// Files for the user are named by path, never pasted into the reply (task_files.go, #10511). Always asked for,
 	// unlike the closeout form below, which depends on a switch.
 	rules = append(rules, prompts.RenderTaskFiles(answerLanguage(s.hello(ctx).Locale)))
-	// One structured closeout carries delivery too when both switches are on.
-	delivery := !t.Readonly && s.doneNeedsDelivery(ctx)
-	brief := s.closeoutBrief(ctx, m.ID, delivery)
-	if delivery { // what done means: live and checked (delivery.go)
-		rules = append(rules, prompts.RenderTaskDelivery(brief != ""))
+	contract, _ := s.briefOfTodo(t.TodoID)
+	if t.Brief != nil {
+		contract = *t.Brief
 	}
+	delivery := !t.Readonly && s.deliveryGateForMode(ctx, contract.CompletionModeNow) == deliveryGateLive
+	if delivery {
+		rules = append(rules, prompts.RenderTaskDelivery(string(s.lang(ctx))))
+	}
+	brief := s.closeoutBrief(ctx, m.ID, delivery)
 	if brief != "" {
 		rules = append(rules, brief)
 	}

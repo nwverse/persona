@@ -21,11 +21,16 @@ const { navigate, useRoute } = await import("../lib/router");
 const { getState, patchAssistant, refreshTodos, reset } = await import("../lib/store");
 const { useNavPages } = await import("./SidebarParts");
 const { TodosView } = await import("./Todos");
+const { DecisionQueuePanel } = await import("../features/todos/dialogs/lazy-dialogs");
+await DecisionQueuePanel.preload();
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const at = "2026-11-28T08:00:00Z";
-const ask = { outcome: "decide", asked_at: at, verdict: "Choose how to proceed" };
+const ask = {
+  outcome: "decide", asked_at: at, verdict: "Choose how to proceed",
+  options: [{ label: "Proceed" }, { label: "Wait" }],
+};
 const todo = (id: string, patch: Partial<Todo> = {}): Todo => ({
   id, title: id, created_at: at, updated_at: at, project: "sample", item_type: "task", ...patch,
 });

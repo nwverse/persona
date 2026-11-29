@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -182,6 +183,19 @@ func (s *Service) ownAskOf(row, id string) (ownAsk, error) {
 	return a, nil
 }
 
+// expectedDecisionRound pins a batch item to the current decision while its action lock is held.
+// Older callers leave both expectations empty. If both are supplied, both must match.
+func (s *Service) expectedDecisionRound(ctx context.Context, todo, askID, askedAt string) (string, error) {
+	ask, err := s.askRound(ctx, todo, askedAt)
+	if err != nil {
+		return "", err
+	}
+	if ask == nil || askID != "" && askID != projection.DecisionAskID(ask.AskedAt) {
+		return "", errAskStale
+	}
+	return ask.AskedAt.UTC().Format(timeKeyLayout), nil
+}
+
 // answerDecision answers a decision ask (a decision, or a conclusion that says the work cannot be done) with in,
 // filling out's outcome, delivery and receipt. errAskStale when its round no longer waits.
 func (s *Service) answerDecision(ctx context.Context, ask ownAsk, in assistantwire.TodoAskAnswer, out *assistantwire.TodoAskAnswered) error {
@@ -242,7 +256,7 @@ func (s *Service) answerDecision(ctx context.Context, ask ownAsk, in assistantwi
 // (awaitingAcceptance, so whatever leaves one out of the view leaves it out here too); nil otherwise. errAcceptStore
 // when the asks cannot be read.
 func (s *Service) openOwnAsk(ctx context.Context, id, asked string) (*acceptAsk, error) {
-	if a, err := s.askRound(id, asked); err != nil || a != nil {
+	if a, err := s.askRound(ctx, id, asked); err != nil || a != nil {
 		return a, err
 	}
 	at, err := time.Parse(timeKeyLayout, asked)

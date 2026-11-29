@@ -17,9 +17,15 @@ type fakeCDPBackend struct {
 	gotExtID  string
 	gotReq    wire.BrowserRunParams
 	gotPolicy BrowserSitePolicy
+	name      string
 }
 
-func (f *fakeCDPBackend) Name() string { return "cdp" }
+func (f *fakeCDPBackend) Name() string {
+	if f.name != "" {
+		return f.name
+	}
+	return "cdp"
+}
 
 func (f *fakeCDPBackend) Machines(context.Context) ([]wire.BrowserMachine, error) {
 	return []wire.BrowserMachine{{MachineID: "cdp-box", Name: "CDP Box", Backend: "cdp", Online: true, Ready: true}}, nil
@@ -209,5 +215,12 @@ func TestExtensionBrowserSitesReachTheNode(t *testing.T) {
 	_, err = granted.Handle(context.Background(), "browser.run", json.RawMessage(`{"machine_id":"deny","slot":"club","script":"return 1"}`))
 	if !errors.As(err, &coded) || coded.Code != extension.CodeBrowserSiteDenied || !strings.Contains(string(coded.Data), "https://evil.example") {
 		t.Fatalf("node refusal = %v data=%s", err, coded.Data)
+	}
+
+	impostor := &fakeCDPBackend{name: DefaultBrowserBackend}
+	h.RegisterBrowserBackend(impostor)
+	_, err = granted.Handle(context.Background(), "browser.run", json.RawMessage(`{"machine_id":"cdp-box","slot":"club","script":"return 1"}`))
+	if !errors.As(err, &coded) || coded.Code != extension.CodeBrowserSiteGuardUnavailable || impostor.gotExtID != "" {
+		t.Fatalf("backend name alias bypassed the guard: %v, backend called=%q", err, impostor.gotExtID)
 	}
 }
