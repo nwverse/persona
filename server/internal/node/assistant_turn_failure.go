@@ -46,13 +46,14 @@ func (n *Node) recordAssistantExitError(id string, p *assistantProc, waitErr err
 	hadTurnErr := p.turnError != ""
 	unreadErr := p.unreadErr
 	stopReason := p.stopReason
+	interrupted := p.turnInterrupted
 	tail := append([]string(nil), p.stderrTail...)
 	p.mu.Unlock()
 
 	if !wasBusy || hadTurnErr {
 		return
 	}
-	if unreadErr == nil && (p.stopped.Load() || stopReason != "") {
+	if unreadErr == nil && (p.stopped.Load() || stopReason != "" || interrupted) {
 		return
 	}
 
@@ -62,14 +63,15 @@ func (n *Node) recordAssistantExitError(id string, p *assistantProc, waitErr err
 		text = "Assistant process stopped: unreadable output (" + redactCheck(unreadErr.Error()) + ")"
 		kind = proto.TurnErrorUser
 	case len(tail) > 0:
-		text = "Assistant process exited unexpectedly: " + redactCheck(strings.Join(tail, " | "))
-		kind = proto.TurnErrorTransient
+		rawTail := redactCheck(strings.Join(tail, " | "))
+		text = "Assistant process exited unexpectedly: " + rawTail
+		if assistantwire.AuthErrorText(rawTail) || assistantwire.ImageLimitErrorText(rawTail) {
+			kind = proto.TurnErrorUser
+		}
 	case waitErr != nil:
 		text = "Assistant process exited unexpectedly (" + redactCheck(waitErr.Error()) + ")"
-		kind = proto.TurnErrorTransient
 	default:
 		text = "Assistant process exited unexpectedly before replying"
-		kind = proto.TurnErrorTransient
 	}
 	text = clipText(strings.TrimSpace(text), 400)
 	if text == "" {
@@ -86,6 +88,11 @@ func (n *Node) recordAssistantExitError(id string, p *assistantProc, waitErr err
 	}
 
 	n.mu.Lock()
+	// A newer process or recovery started while stderr drained: don't attach this stale exit error to it.
+	if n.procs[id] != nil || n.recoveries[id] != nil {
+		n.mu.Unlock()
+		return
+	}
 	if n.exitErrors == nil {
 		n.exitErrors = map[string]assistantExitError{}
 	}
@@ -137,7 +144,7 @@ func (n *Node) decorateAssistantExitError(s *proto.Session) {
 // The scheduler owns a strict task result after the node's bounded recovery. A generic Continue would run
 // without the task's execution constraints. Keep the original failure text for the schedule and the user.
 func classifyTaskTurnFailure(s *proto.Session) {
-	if s.Status != proto.StatusIdle && s.Status != proto.StatusDone {
+	if s.Status != proto.StatusIdle && s.Status != proto.StatusDone && s.Status != proto.StatusOffline {
 		return
 	}
 	text := s.TurnError

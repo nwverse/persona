@@ -98,7 +98,8 @@ func TestCodexRolloutTurnError(t *testing.T) {
 		{"Login expired · Please run /login", "API Error: Login expired · Please run /login"},
 		{"API Error: 502 bad gateway", "API Error: 502 bad gateway"},
 		{"API 错误：Overloaded", "API 错误：Overloaded"},
-		{"Invalid API key · Fix external API key", "Invalid API key · Fix external API key"},
+		{"Invalid API key · Fix external API key", "API Error: Invalid API key · Fix external API key"},
+		{"This conversation was compacted natively by acct@example.com; the compaction is sealed to that account", "This conversation was compacted natively by acct@example.com; the compaction is sealed to that account"},
 	} {
 		if got := formatCodexTurnError(tc.in); got != tc.want {
 			t.Fatalf("formatCodexTurnError(%q) = %q, want %q", tc.in, got, tc.want)

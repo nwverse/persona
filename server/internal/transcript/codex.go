@@ -11,7 +11,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/tokenuse"
@@ -464,13 +463,8 @@ func formatCodexTurnError(msg string) string {
 }
 
 func hasAPIErrorCardPrefix(trimmed string) bool {
-	if strings.HasPrefix(trimmed, APIErrorPrefix) {
+	if strings.HasPrefix(trimmed, "API Error:") || strings.HasPrefix(trimmed, APIErrorPrefix) {
 		return true
-	}
-	for _, marker := range assistantwire.APIErrorMarkers {
-		if strings.HasPrefix(trimmed, marker) {
-			return true
-		}
 	}
 	const sealedPrefix = "this conversation was compacted natively by "
 	return len(trimmed) >= len(sealedPrefix) &&

@@ -122,9 +122,10 @@ type assistantProc struct {
 	// instructions is the digest of the CLAUDE.md / AGENTS.md in cwd when it started (instructionsDigest): the agent
 	// reads them only at start, so once the hub rewrites them (new prompts, assistant.prepare) the next idle message
 	// resumes the conversation in a fresh process (instructionsStale).
-	instructions string
-	canBypass    bool // started with --permission-mode bypassPermissions: only then can it switch there (needsRestartFor)
-	busy         bool
+	instructions    string
+	canBypass       bool // started with --permission-mode bypassPermissions: only then can it switch there (needsRestartFor)
+	busy            bool
+	turnInterrupted bool // user-initiated Codex turn/interrupt for the active turn; cleared on turn start/completion
 	// finalMessage: message_delta reported end_turn. The process may still be busy until result, but a message
 	// arriving in that gap is after the answer, not an interjection.
 	finalMessage  bool
@@ -1271,6 +1272,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		p.mu.Lock()
 		wasBusy := p.busy
 		p.busy = true
+		p.turnInterrupted = false
 		p.turnError = ""
 		p.turnErrorKind = ""
 		p.lastActive = time.Now()
@@ -1358,6 +1360,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		p.mu.Lock()
 		wasBusy := p.busy
 		p.busy = true
+		p.turnInterrupted = false
 		p.turnError = ""
 		p.turnErrorKind = ""
 		p.compacted = false // a new turn: compact again when it is idle and long

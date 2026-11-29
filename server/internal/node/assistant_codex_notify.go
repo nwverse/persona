@@ -129,6 +129,7 @@ func (c *codexConn) notification(method string, params json.RawMessage) {
 		p.mu.Lock()
 		had := p.partial.Len() > 0
 		p.partial.Reset()
+		p.turnInterrupted = false
 		p.turnError = ""
 		p.turnErrorKind = ""
 		resumed := !p.busy
@@ -247,6 +248,7 @@ func (c *codexConn) notification(method string, params json.RawMessage) {
 		}
 		p.turnError = failure
 		p.turnErrorKind = failureKind
+		p.turnInterrupted = false
 		p.lastActive = time.Now()
 		p.partial.Reset()
 		manual := p.manual

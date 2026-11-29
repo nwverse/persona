@@ -82,7 +82,7 @@ func TestAssistantUnexpectedExitErrorLifecycle(t *testing.T) {
 
 		s := proto.Session{SessionID: p.id, Status: proto.StatusIdle}
 		n.decorate(&s)
-		if !strings.Contains(s.TurnError, "fatal error: out of memory") || s.TurnErrorKind != proto.TurnErrorTransient {
+		if !strings.Contains(s.TurnError, "fatal error: out of memory") || s.TurnErrorKind != "" {
 			t.Fatalf("unexpected exit decorate = %q (%q)", s.TurnError, s.TurnErrorKind)
 		}
 
@@ -95,6 +95,21 @@ func TestAssistantUnexpectedExitErrorLifecycle(t *testing.T) {
 		n.decorate(&after)
 		if after.TurnError != "" {
 			t.Fatalf("exit error survived working state: %q", after.TurnError)
+		}
+	})
+
+	t.Run("auth error stderr tail sets user turn error kind", func(t *testing.T) {
+		n := assistantNode(t)
+		p := &assistantProc{
+			id:         "77777777-2222-3333-4444-555555555555",
+			busy:       true,
+			stderrTail: []string{"Invalid API key · Fix external API key"},
+		}
+		n.recordAssistantExitError(p.id, p, errors.New("exit status 1"))
+		s := proto.Session{SessionID: p.id, Status: proto.StatusIdle}
+		n.decorate(&s)
+		if !strings.Contains(s.TurnError, "Invalid API key") || s.TurnErrorKind != proto.TurnErrorUser {
+			t.Fatalf("auth stderr exit = %q (%q)", s.TurnError, s.TurnErrorKind)
 		}
 	})
 
@@ -145,12 +160,38 @@ func TestAssistantUnexpectedExitErrorLifecycle(t *testing.T) {
 		reasoned := &assistantProc{id: "66666666-2222-3333-4444-555555555555", busy: true, stopReason: "start_timeout"}
 		n.recordAssistantExitError(reasoned.id, reasoned, errors.New("signal: killed"))
 
-		for _, id := range []string{idle.id, stopped.id, reasoned.id} {
+		interrupted := &assistantProc{id: "88888888-2222-3333-4444-555555555555", busy: true, turnInterrupted: true}
+		n.recordAssistantExitError(interrupted.id, interrupted, errors.New("exit status 1"))
+
+		replaced := &assistantProc{id: "99999999-2222-3333-4444-555555555555", busy: true}
+		n.mu.Lock()
+		n.procs[replaced.id] = &assistantProc{id: replaced.id}
+		n.mu.Unlock()
+		n.recordAssistantExitError(replaced.id, replaced, errors.New("exit status 1"))
+
+		for _, id := range []string{idle.id, stopped.id, reasoned.id, interrupted.id, replaced.id} {
 			s := proto.Session{SessionID: id, Status: proto.StatusIdle}
 			n.decorate(&s)
 			if s.TurnError != "" {
 				t.Fatalf("session %s unexpectedly got exit error: %q", id, s.TurnError)
 			}
+		}
+	})
+
+	t.Run("task execution offline exit classifies transient failure as user", func(t *testing.T) {
+		n := assistantNode(t)
+		id := "aaaaaaaa-2222-3333-4444-555555555555"
+		n.state.put(id, sessionState{Cwd: "/tmp/task", Launcher: "claude", TaskExecution: true})
+		p := &assistantProc{
+			id:         id,
+			busy:       true,
+			stderrTail: []string{"503 Service Unavailable"},
+		}
+		n.recordAssistantExitError(id, p, errors.New("exit status 1"))
+		s := proto.Session{SessionID: id, Status: proto.StatusOffline}
+		n.decorate(&s)
+		if !strings.Contains(s.TurnError, "503 Service Unavailable") || s.TurnErrorKind != proto.TurnErrorUser {
+			t.Fatalf("task execution offline decorate = %q (%q)", s.TurnError, s.TurnErrorKind)
 		}
 	})
 }
