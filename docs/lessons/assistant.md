@@ -1192,6 +1192,11 @@ Agent. Record uncertain delivery against that recipient so a restarted worker do
 A to-do can have several live Agents. An automatic resume reserves the exact checkpoint before contacting its
 node. Refund a definite refusal against that same reservation. Keep the reservation when delivery is uncertain.
 
+## Concern wake receipts follow the delivered evidence (#18343)
+
+A merge can become known while a children-complete notice waits or sends. Keep the evidence on the
+signal through rendering and relay delivery. A later observation still needs its own wake.
+
 ## Check-time `@file` content is not what an Auth-less gate sends (#8413)
 
 A command gate without `Auth` has no local proxy to inspect the HTTP body at send time, so check-time `@file` content

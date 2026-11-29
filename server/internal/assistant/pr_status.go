@@ -902,7 +902,7 @@ func (s *Service) applyPRStatus(ctx context.Context, t Todo, status TodoPRStatus
 	}
 	if strings.EqualFold(status.State, "merged") {
 		if parkWoke || needsUserMergeHandled {
-			s.prMergeWakeTold(ctx, []superviseSignal{{Todo: t.ID, Kind: sigPRMerged, PRURL: status.URL, Key: prMergeSignalKey(status.URL)}})
+			s.recordPRMergeWakes(ctx, []superviseSignal{{Todo: t.ID, PRURL: status.URL, GenerationKey: concernGeneration(t)}})
 		} else {
 			s.maybeEmitUnparkedPRMerged(ctx, t.ID, status.URL, held, parkWoke, wasOpen, preStage)
 		}
