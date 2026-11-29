@@ -1,5 +1,12 @@
 # Lessons: hub / node and networking
 
+## Detached runner lifetime and replay
+
+Detached process hosting needs a separate lifetime boundary, not only a process group: Linux service cleanup
+reaches the entire cgroup, while Windows supervisor jobs need both explicit child breakaway and permission on
+the enclosing job. A bounded replay journal must reject an expired cursor explicitly and subscribe to live output
+under the same lock used to read the replay tail (`docs/operations/node-update.md`, "Internal runner foundation").
+
 ## Reds only Postgres or a later hour shows: NUL map keys, fixture times near today (2026-11-29, #18274, #18276)
 
 - A map key joined with NUL came back in the failure-notice book (#18174): every save of `assistant.failure_notices`

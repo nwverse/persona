@@ -25,6 +25,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
 
@@ -899,7 +900,7 @@ func (n *Node) codexOwner(id string) (*codexRemote, remoteThread, error) {
 			continue
 		}
 		if owner != nil {
-			return nil, remoteThread{}, errors.New("仅查看：多个 app-server 声称运行这个会话，不能确定发送目标")
+			return nil, remoteThread{}, errCodexMultipleOwners
 		}
 		owner, thread = c, t
 	}
@@ -1116,8 +1117,14 @@ func (c *codexRemote) coldResume(ctx context.Context, id string, src codexSource
 
 func (c *codexRemote) join(ctx context.Context, id string, remember bool) error {
 	defer c.joins.lock(id)()
-	owner, t, err := c.n.codexOwner(id)
+	owner, t, err := c.n.codexOwnerCtx(ctx, id)
 	if err != nil || owner != c {
+		if err != nil {
+			var re *rpc.Error
+			if errors.As(err, &re) {
+				return re
+			}
+		}
 		return refusal("codex_read_only", "无法确定原 app-server，未接入", nil)
 	}
 	if t.parent != "" && remember {
@@ -1196,9 +1203,9 @@ func (c *codexRemote) join(ctx context.Context, id string, remember bool) error 
 
 func (n *Node) attachCodex(ctx context.Context, id string) error {
 	defer n.typing.lock(id)()
-	c, _, err := n.codexOwner(id)
+	c, _, err := n.codexOwnerCtx(ctx, id)
 	if err != nil {
-		return refusal("codex_read_only", err.Error(), nil)
+		return codexOwnerRefusal(err, "仅查看")
 	}
 	return c.join(ctx, id, true)
 }
@@ -1208,14 +1215,14 @@ func (n *Node) sendCodex(ctx context.Context, id, text string, images []proto.Im
 	if err != nil {
 		return err
 	}
-	c, t, err := n.codexOwner(id)
+	c, t, err := n.codexOwnerCtx(ctx, id)
 	if errors.Is(err, errCodexNoOwner) {
 		if src, ok := n.codexSource(id); ok && codexDesktopChat(src) {
 			return n.sendCodexDesktop(ctx, src, text, images)
 		}
 	}
 	if err != nil {
-		return refusal("codex_read_only", firstNonEmpty(err.Error(), "仅查看"), nil)
+		return codexOwnerRefusal(err, "仅查看")
 	}
 	if err = c.join(ctx, id, true); err != nil {
 		if conflict := codexWriterConflict(err); conflict != nil {
@@ -1247,9 +1254,9 @@ func (n *Node) sendCodex(ctx context.Context, id, text string, images []proto.Im
 		input = append(input, map[string]any{"type": "localImage", "path": p})
 	}
 	previous := c
-	c, t, err = n.codexOwner(id)
+	c, t, err = n.codexOwnerCtx(ctx, id)
 	if err != nil {
-		return refusal("codex_read_only", err.Error(), nil)
+		return codexOwnerRefusal(err, "仅查看")
 	}
 	if len(selected) > 0 && c != previous {
 		return skillSelectionError(assistantskills.ErrReference)
@@ -1375,14 +1382,14 @@ func (c *codexRemote) activeTurn(ctx context.Context, thread string) string {
 
 func (n *Node) interruptCodex(ctx context.Context, id string) error {
 	defer n.typing.lock(id)()
-	c, t, err := n.codexOwner(id)
+	c, t, err := n.codexOwnerCtx(ctx, id)
 	if errors.Is(err, errCodexNoOwner) {
 		if src, ok := n.codexSource(id); ok && codexDesktopChat(src) {
 			return n.interruptCodexDesktop(ctx, src)
 		}
 	}
 	if err != nil {
-		return refusal("codex_read_only", err.Error(), nil)
+		return codexOwnerRefusal(err, "仅查看")
 	}
 	if t.turn == "" && t.parent == "" {
 		t.turn = c.activeTurn(ctx, t.id) // a turn already running when Persona joined (codex_daemon.go)
@@ -1396,7 +1403,7 @@ func (n *Node) interruptCodex(ctx context.Context, id string) error {
 // interruptCodexActiveTurn interrupts a running app-server turn without acquiring n.typing.lock, for callers like
 // quitAgent that already hold it; returns true when turn/interrupt was sent (#12389).
 func (n *Node) interruptCodexActiveTurn(ctx context.Context, id string) bool {
-	c, t, err := n.codexOwner(id)
+	c, t, err := n.codexOwnerCtx(ctx, id)
 	if err != nil {
 		return false
 	}

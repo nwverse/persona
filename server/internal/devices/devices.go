@@ -206,9 +206,10 @@ type Devices struct {
 	metricWrites chan db.MachineSample
 	metricsWait  time.Duration
 
-	usageWin usageWindowsHub // subscription rate-limit windows across machines (usagewindows.go, #2432)
-	usageGW  usageGateways   // the account-pool gateways that add accounts to it (usagegateways.go, #2595)
-	usageBal usageBalances   // the launchers' prepaid balances that add accounts to it (usagebalance.go, #11825)
+	usageWin    usageWindowsHub // subscription rate-limit windows across machines (usagewindows.go, #2432)
+	routeEpochs routeEpochGen   // process-start-scoped session route lease epochs (route_leases.go, #12604)
+	usageGW     usageGateways   // the account-pool gateways that add accounts to it (usagegateways.go, #2595)
+	usageBal    usageBalances   // the launchers' prepaid balances that add accounts to it (usagebalance.go, #11825)
 
 	// reqPrefix and reqSeq make the nodes' requests' keys for the hub (devices.request), unique across managers.
 	reqPrefix string
@@ -788,6 +789,9 @@ func (d *Devices) callNode(ctx context.Context, p devicewire.NodeCall) (json.Raw
 		snapshot = new(sessionSnapshot)
 	}
 	modeSID, modeFrom, modeTo, recordMode := m.modeSetFrom(p, params) // the record of mode changes (mode_changes.go)
+	var routeSID string
+	var leasedRoute proto.SessionRouteRef
+	params, routeSID, leasedRoute = m.attachRouteLease(p.Method, params)
 	var nodeParams any = params
 	if p.Method == devicewire.MethodPortDial {
 		var dial devicewire.PortDial
@@ -804,6 +808,9 @@ func (d *Devices) callNode(ctx context.Context, p devicewire.NodeCall) (json.Raw
 	err := m.callWithSnapshot(ctx, p.Method, nodeParams, &out, snapshot)
 	if try, ok := ctx.Value(heldDeliveryKey{}).(*heldTry); ok {
 		try.called, try.err = true, err // a held delivery is judged on this call alone (held.go)
+	}
+	if err == nil && leasedRoute.Valid() {
+		m.recordRouteWriteSuccess(routeSID, leasedRoute)
 	}
 	if recordMode && err == nil {
 		m.recordModeSet(p.Actor, modeSID, modeFrom, modeTo, out)
@@ -827,8 +834,16 @@ func (d *Devices) callNode(ctx context.Context, p devicewire.NodeCall) (json.Raw
 			Sessions []proto.Session `json:"sessions"`
 		}
 		if json.Unmarshal(out, &list) == nil && list.Sessions != nil {
-			m.acceptSessionsList(snapshot, list.Sessions, true)
+			sessions, accepted := m.acceptSessionsList(snapshot, list.Sessions, true)
+			if accepted && m.hasRouteLeaseAnnotations() {
+				if raw, merr := json.Marshal(map[string]any{"sessions": sessions}); merr == nil {
+					out = raw
+				}
+			}
 		}
+	}
+	if p.Method == "node.doctor" || p.Method == "node.doctor.fix" {
+		out = m.enrichDoctorRouteLeases(out)
 	}
 	if out == nil {
 		out = json.RawMessage(`{}`)
@@ -1132,12 +1147,21 @@ func (d *Devices) CallNode(ctx context.Context, id, method string, params json.R
 	}
 	actor := devicewire.ModeActorOf(ctx)
 	sid, from, to, record := m.modeSetFrom(devicewire.NodeCall{Method: method, Actor: actor}, params)
+	var routeSID string
+	var leasedRoute proto.SessionRouteRef
+	params, routeSID, leasedRoute = m.attachRouteLease(method, params)
 	var out json.RawMessage
 	if err := m.call(ctx, method, params, &out); err != nil {
 		return nil, err
 	}
+	if leasedRoute.Valid() {
+		m.recordRouteWriteSuccess(routeSID, leasedRoute)
+	}
 	if record {
 		m.recordModeSet(actor, sid, from, to, out)
+	}
+	if method == "node.doctor" || method == "node.doctor.fix" {
+		out = m.enrichDoctorRouteLeases(out)
 	}
 	return out, nil
 }

@@ -57,6 +57,7 @@ type Node struct {
 	sourceSend            atomic.Bool
 	managerToolVisibility atomic.Bool
 	managerNetTunnel      atomic.Bool
+	managerRouteLeases    atomic.Bool
 	netTunnels            netTunnelState
 
 	// The assistant's one memory (memory_merge.go), both under memoryMu: per project key, the other profiles' notes
@@ -1309,20 +1310,32 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			}()
 		}
 	}
+	route, hasRoute := parseRouteParam(params)
+	if hasRoute {
+		ctx = withSessionRoute(ctx, route)
+		if route.Kind == proto.SessionRouteAppServer {
+			p.SessionID = n.codexSessionIDForRoute(p.SessionID, route)
+		}
+	}
 	// A session a connected runtime lists is the runtime's, also when its thread is in this machine's own Codex inventory
-	// (a Codex CLI process the runtime hosts): its calls go on to the runtime below.
-	if h, _, _ := n.runtimes.belongs(p.SessionID); h == nil && n.externalCodex(p.SessionID) {
+	// (a Codex CLI process the runtime hosts): its calls go on to the runtime below, unless a manager-leased route
+	// explicitly selects an app-server or terminal route (#12604).
+	forceAppServer := hasRoute && route.Kind == proto.SessionRouteAppServer
+	if forceAppServer || (!hasRoute && func() bool { h, _, _ := n.runtimes.belongs(p.SessionID); return h == nil }() && n.externalCodex(p.SessionID)) {
 		switch method {
 		case "session.keys", "session.screen", "session.screen.before", "terminal.watch", "session.close", "session.queue.edit", "session.queue.send_now", "session.rename", "assistant.send":
 			return nil, refusal("codex_read_only", "这个会话没有终端或启动器控制能力，请在原 app-server 中操作", nil)
 		case "session.modes":
 			// Model and effort, on the app-server running it (codex_effort.go), or in the Codex App window that has it
 			// (codex_desktop_effort.go); permission modes remain on the computer.
-			if c, t, driven := n.codexEffortThread(p.SessionID); driven {
+			if c, t, driven := n.codexEffortThreadCtx(ctx, p.SessionID); driven {
 				if p.PermissionMode != "" {
 					return nil, fmt.Errorf("Codex 的会话在手机上只能改思考强度和模型，权限模式要在电脑上改")
 				}
 				return ok(n.setCodexSettings(ctx, p.SessionID, c, t, p.Model, p.Effort))
+			}
+			if forceAppServer {
+				return nil, routeUnavailable(route)
 			}
 			if src, found := n.codexSource(p.SessionID); found && codexDesktopChat(src) {
 				return ok(n.codexDesktopModes(ctx, p.SessionID, src, p.Model, p.PermissionMode, p.Effort))
@@ -1410,6 +1423,23 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 	// mode go with each message: assistant_runtime.go); the rest (pages, watch, images) is the runtime's.
 	if assistantCall[method] && n.runtimeAssistant(p.SessionID) {
 		// falls through to the assistant's branches below
+	} else if hasRoute && route.Kind == proto.SessionRouteRuntime {
+		h, targetSID, ok := n.runtimeForRoute(route)
+		if !ok {
+			return nil, routeUnavailable(route)
+		}
+		if hasSelectedSkills {
+			return nil, skillSelectionError(assistantskills.ErrReference)
+		}
+		cleanParams := cleanRuntimeRouteParams(params, targetSID)
+		if err := n.switchNowElsewhere(method, targetSID, cleanParams); err != nil {
+			return nil, err
+		}
+		if res, err, handled := n.runtimeHandle(ctx, h, method, cleanParams); handled {
+			return res, err
+		}
+	} else if hasRoute && (route.Kind == proto.SessionRouteAppServer || route.Kind == proto.SessionRouteTerminal) {
+		// Manager-leased app_server or terminal route bypasses runtime interception (#12604).
 	} else if pane, a, held := n.agyOpenCall(method, p.SessionID); held {
 		// The companion's agy-<conversation> while an agy in a terminal has it open (agypresence.go, #13603): a message
 		// or an interrupt goes to the pane running it; nothing else may drive it from the companion.
@@ -1471,6 +1501,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 				n.sourceSend.Store(slices.Contains(p.ManagerFeatures, nodeproto.SourcePermissions))
 				n.managerToolVisibility.Store(slices.Contains(p.ManagerFeatures, nodeproto.ToolVisibility))
 				n.managerNetTunnel.Store(slices.Contains(p.ManagerFeatures, nodeproto.NetTunnel))
+				n.managerRouteLeases.Store(slices.Contains(p.ManagerFeatures, nodeproto.SessionRouteLeases))
 			}
 		})
 		return n.info(ctx), nil

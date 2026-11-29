@@ -527,6 +527,16 @@ going offline and a hub restart (D10 and D13 of `docs/plans/plan-derived-counts.
 | New extension returning `starting` and older hub | JSON decoding in `proc` succeeds without crashing; older `extmgr`/`subscriptionsui` map unrecognized status values to channel/integration/built-in error states (and older `conformance` rejects `"starting"`), matching pre-fix behavior. |
 | Older extension and new hub | An older extension still using `state: "error"` continues working unchanged; the new hub itself initializes unstarted `proc.Conn` instances and `host.StateStarting` / `host.StateStopped` linked hosts as `connector.StateStarting`. |
 
+### Session route leases (#12604)
+
+Both the node (`nodeproto.Announced`) and the devices manager (`NodeInfoQuery.ManagerFeatures`) negotiate `session_route_leases_v1` alongside `session_routes_v1`.
+
+| Pair | Behavior |
+| --- | --- |
+| New manager and new node | The node reports `routes` on multi-route rows and honors `route: {kind, id}` on session writes (`server/internal/node/route_dispatch.go`); the manager maintains soft per-session write leases (`server/internal/devices/route_leases.go`), keeps multi-instance Codex sessions writable through the leased instance, and annotates `route_lease` on multi-route rows and `node.doctor`. Single-route sessions carry neither `routes` nor `route_lease` and send no `route`. |
+| New manager and older node | The node omits `session_route_leases_v1`; the manager leaves multi-instance read-only reasons intact, attaches no `route_lease`, and strips/omits `route` on session writes so the older node keeps its local rules. |
+| Older manager and new node | The older manager sends no `route` on session writes and ignores `routes`; the node keeps its existing local routing rules (including refusing ambiguous multi-instance Codex writes as view-only). |
+
 ## Apple 端交接
 
 原生协议兼容跟踪 #6192；本地状态与系统身份跟踪 #6152。Apple 的实现应遵循上述能力和字节约定；本清单不替它们宣称 Keychain、Intent、偏好、Shortcut、旧 controls、活动或 watch 在途数据已经验证。
