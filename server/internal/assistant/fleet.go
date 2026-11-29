@@ -520,6 +520,10 @@ func sessionTurnErrorCode(c proto.Session) string {
 			return proto.TurnErrorModelFallbackUnavailable
 		}
 	}
+	// Preserve the runtime's own runtime_step_desync (#18239): its words match no other code.
+	if code == "" && runtimeStepDesync(c) {
+		return proto.TurnErrorRuntimeStepDesync
+	}
 	// Preserve a node's transcript-streak upstream_unavailable code (#13372), including on a 503 whose words also
 	// matched model_route, while keeping auth, sign-in, 429 and tool-search codes ahead of it.
 	if c.TurnErrorCode == proto.TurnErrorUpstreamUnavailable &&

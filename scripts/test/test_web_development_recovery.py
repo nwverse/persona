@@ -51,6 +51,10 @@ class RecoveryValidation(unittest.TestCase):
             ("programs.personad.file", "C:\\outside.gz"),
             ("programs.personad.target", {"not": "a path"}),
             ("nodes.linux-arm64.sha256", 123), ("files.files.tar.gz", None),
+            ("backup_policy_version", True), ("backup_policy_version", 0),
+            ("backup_scope", []), ("backup_scope.runtime_paths", ["../outside"]),
+            ("backup_scope.runtime_exclusions", ["cache/", "cache/"]),
+            ("backup_scope.knowledge_exclusions", [None]),
         ]
         values = [None, [], 42]
         for field, value in changes:
@@ -65,6 +69,10 @@ class RecoveryValidation(unittest.TestCase):
         wrong = copy.deepcopy(self.manifest)
         wrong["programs"]["personad"].update(file="node-linux-arm64.gz", sha256=wrong["nodes"]["linux-arm64"]["sha256"])
         values.append(wrong)
+        for field in ("backup_policy_version", "backup_scope"):
+            missing = copy.deepcopy(self.manifest)
+            del missing[field]
+            values.append(missing)
         for i, value in enumerate(values):
             with self.subTest(case=i):
                 self.save_manifest(value)
@@ -78,6 +86,30 @@ class RecoveryValidation(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     webdev.prepare_backup(dict(self.request, backup_id=self.path.name, work=str(work), candidate=None))
                 self.assertFalse((work / "artifacts").exists())
+
+    def test_legacy_snapshot_without_policy_metadata_remains_recoverable(self):
+        # The old collector saved the whole runtime. Verify the stored archive
+        # using its own inventory, even when it includes paths now out of scope.
+        self.archive([("root-0", "directory", ""), ("root-0/hub.json", "file", "{}"),
+                      ("root-0/task-workspaces", "directory", ""),
+                      ("root-0/task-workspaces/old", "file", "legacy data")])
+        legacy = json.loads((self.path / "manifest.json").read_text())
+        del legacy["backup_policy_version"]
+        del legacy["backup_scope"]
+        self.save_manifest(legacy)
+        self.assertEqual(webdev.read_manifest(self.path), legacy)
+        self.assertEqual(webdev.verify(self.path), legacy)
+        self.assertEqual([v["id"] for v in webdev.backups(self.request)["backups"]], [self.path.name])
+
+        work = self.root / "prepare-legacy"
+        work.mkdir()
+        staged = webdev.prepare_backup(dict(self.request, backup_id=self.path.name, work=str(work), candidate=None))
+        artifacts = Path(staged["artifacts"])
+        self.assertEqual(sorted(p.name for p in artifacts.iterdir()), ["personad-linux-amd64.gz", "personad-linux-arm64.gz"])
+        self.assertEqual(gzip.decompress((artifacts / "personad-linux-amd64.gz").read_bytes()), b"fixture installed program")
+        destination = self.root / "legacy-history"
+        webdev.extract_history(self.path, destination)
+        self.assertEqual((destination / "root-0/task-workspaces/old").read_text(), "legacy data")
 
     def test_staged_native_hash_is_checked_after_compressed_checksum(self):
         work = self.root / "prepare"
@@ -207,24 +239,23 @@ class RecoveryValidation(unittest.TestCase):
         skills = runtime / "skills"
         skill = skills / "example"
         skill.mkdir(parents=True)
-        marker = runtime / "persona-views/.persona-managed"
-        marker.parent.mkdir()
+        marker = runtime / "assistant/.agents/skills/persona-views/.persona-managed"
+        marker.parent.mkdir(parents=True)
         marker.write_text("managed")
         owner = runtime / "assistant/.agents/skills/.persona-views-managed"
-        owner.parent.mkdir(parents=True)
         os.link(marker, owner)
         link = runtime / "assistant/.claude/skills/example"
         link.parent.mkdir(parents=True)
         link.symlink_to(skill)
-        (runtime / "skill-directory").symlink_to(skills)
-        (runtime / "example").symlink_to(runtime / "skill-directory/example")
+        (runtime / "assistant/skill-directory").symlink_to(skills)
+        (runtime / "assistant/example").symlink_to(runtime / "assistant/skill-directory/example")
 
         with fixtures.contextlib.redirect_stdout(io.StringIO()):
             receipt = webdev.snapshot(self.request)
         snapshot = self.path.parent / receipt["id"]
         webdev.verify(snapshot)
         with tarfile.open(snapshot / "files.tar.gz") as archive:
-            hard = archive.getmember("root-0/persona-views/.persona-managed")
+            hard = archive.getmember("root-0/assistant/.agents/skills/persona-views/.persona-managed")
             self.assertTrue(hard.islnk())
             self.assertEqual(hard.linkname, "root-0/assistant/.agents/skills/.persona-views-managed")
             soft = archive.getmember("root-0/assistant/.claude/skills/example")
@@ -241,7 +272,7 @@ class RecoveryValidation(unittest.TestCase):
         self.assertEqual(recovered(marker).read_text(), "managed")
         self.assertEqual(os.readlink(recovered(link)), "../../../skills/example")
         self.assertEqual(recovered(link).resolve(), recovered(skill).resolve())
-        self.assertEqual(os.readlink(restored / "example"), "skills/example")
+        self.assertEqual(os.readlink(restored / "assistant/example"), "../skills/example")
 
     def test_forward_hard_link_across_two_inventoried_roots(self):
         self.manifest["roots"].append(str(self.root / "extra"))
@@ -283,7 +314,7 @@ class RecoveryValidation(unittest.TestCase):
             with self.subTest(target=target):
                 link.symlink_to(target)
                 with self.assertRaisesRegex(ValueError, "root-0/data/link"):
-                    webdev.archive_history([runtime, other], {excluded, runtime / "update"},
+                    webdev.archive_history(webdev.HistoryScope((runtime, other), runtime), set(),
                                           self.root / "archive.tar.gz", progress)
                 link.unlink()
 
