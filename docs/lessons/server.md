@@ -1,5 +1,16 @@
 # Lessons: hub / node and networking
 
+## Reds only Postgres or a later hour shows: NUL map keys, fixture times near today (2026-11-29, #18274, #18276)
+
+- A map key joined with NUL came back in the failure-notice book (#18174): every save of `assistant.failure_notices`
+  failed with `22P05` and only the Postgres test showed it, as in #9755 below. Keys of anything saved as JSON use a
+  printable separator (`todo:<id>`) or the JSON tuple encoding; a Postgres-free test can marshal the saved value and
+  look for `\u0000`.
+- A fixture time near today, fed to code that reads the real clock, is a time bomb: an echo test pinned its send to
+  01:00 UTC on the day it merged, and `echoWithin` (2 h of `time.Since`) dropped the echo from 03:00 UTC on every
+  commit. Build such times from `time.Now()`, or hand the code a fixed now when it takes one (`docs/lessons/android.md`
+  has the same pitfall).
+
 ## A stale write gives way only to a newer one already written (2026-11-28, #17826)
 
 #17817 ordered the node's host refreshes so an older snapshot cannot replace a newer one (#2133): each refresh numbers

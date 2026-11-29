@@ -45,6 +45,32 @@ func TestGoldenPRMergedWakeLanguages(t *testing.T) {
 			t.Fatalf("%s multi PR wake lost PR URLs: %s", locale, multi)
 		}
 		golden(t, "pr_merged_wake.multi."+locale, multi)
+
+		concernSingle := prompts.RenderPRMergedWake(prompts.PRMergedWake{
+			Language: answerLanguage(locale),
+			PRURL:    pr1,
+			Concern:  true,
+		})
+		if !strings.Contains(concernSingle, pr1) || !strings.Contains(concernSingle, "concern_report") {
+			t.Fatalf("%s concern single PR wake lost key guidance: %s", locale, concernSingle)
+		}
+		for _, forbidden := range []string{"task_review(accepted)", "todo_complete", "done_when"} {
+			if strings.Contains(concernSingle, forbidden) {
+				t.Fatalf("%s concern PR wake must not mention %q: %s", locale, forbidden, concernSingle)
+			}
+		}
+		golden(t, "pr_merged_wake.concern."+locale, concernSingle)
+
+		concernMulti := prompts.RenderPRMergedWake(prompts.PRMergedWake{
+			Language: answerLanguage(locale),
+			PRURL:    pr1,
+			OtherPRs: []string{pr2},
+			Concern:  true,
+		})
+		if !strings.Contains(concernMulti, pr1) || !strings.Contains(concernMulti, pr2) || !strings.Contains(concernMulti, "concern_report") {
+			t.Fatalf("%s concern multi PR wake lost PR URLs or concern_report: %s", locale, concernMulti)
+		}
+		golden(t, "pr_merged_wake.concern_multi."+locale, concernMulti)
 	}
 }
 
