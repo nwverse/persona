@@ -879,3 +879,34 @@ func TestOrcaRetryLeavesATabWhoseAgentCameUp(t *testing.T) {
 		t.Errorf("the tab is not left kept (its expiry leaves a bound tab open): %v %+v", ok, k)
 	}
 }
+
+// A start never adds a repository in the temporary folder or the home folder to Orca, whichever of a link or its target
+// spells the folder: callers pass paths with links resolved, and on macOS $TMPDIR (/var/folders/…) is a link's
+// spelling of /private/var/folders/… (#18539).
+func TestOrcaCanAutoRegisterSeesThroughLinks(t *testing.T) {
+	base := t.TempDir()
+	tempReal := mkdir(t, filepath.Join(base, "temp"))
+	homeReal := mkdir(t, filepath.Join(base, "home"))
+	tempLink, homeLink := filepath.Join(base, "temp-link"), filepath.Join(base, "home-link")
+	for target, link := range map[string]string{tempReal: tempLink, homeReal: homeLink} {
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("TMPDIR", tempLink)
+	t.Setenv("HOME", homeLink)
+	for _, p := range []string{
+		filepath.Join(realPath(tempReal), "repo"), // what orcaLaunchPath hands over
+		filepath.Join(tempLink, "repo"),
+		realPath(homeReal),
+		homeLink,
+		"/",
+	} {
+		if orcaCanAutoRegister(p) {
+			t.Errorf("%s may be added to Orca", p)
+		}
+	}
+	if p := filepath.Join(string(filepath.Separator), "srv", "example", "repo"); !orcaCanAutoRegister(p) {
+		t.Errorf("an ordinary folder %s may not be added to Orca", p)
+	}
+}
