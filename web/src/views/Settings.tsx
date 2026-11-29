@@ -513,7 +513,7 @@ export function Settings({ onToggleSidebar }: { onToggleSidebar: () => void }) {
     tab === "connectors" ||
     tab === "extensions" ||
     (tab === "sources" && sourcesGraph);
-  const useTocLayout = !listed && !integrationsSplit && !widePage;
+  const useTocLayout = !listed && !integrationsSplit && !widePage && tab !== "sources";
   const pageAnimation = { animation: `fade-up 320ms ${EASE} both` };
   const tabBody = (
     <>
@@ -685,7 +685,9 @@ export function Settings({ onToggleSidebar }: { onToggleSidebar: () => void }) {
                       "mx-auto px-5 py-6 sm:px-8",
                       onExtensionPage && extensionPageWide
                         ? "max-w-[1680px]"
-                        : "max-w-[1120px]",
+                        : widePage
+                          ? "max-w-[1120px]"
+                          : "max-w-[760px]",
                     )
               }
               style={pageAnimation}
