@@ -67,7 +67,10 @@ runtime speaks one of the channel's protocols (or a direct API the channel serve
 Its name becomes that runtime's alias name, its Base URL that protocol's endpoint address when it differs from the
 channel's, and its key, headers, scope and proxy seed the channel's when the save gives none. So several launchers of
 one gateway (say a Claude Code, a Codex, an Antigravity and a direct Messages launcher) fold into one channel of
-three protocols in one save, and every name they had keeps working. A save that leaves no runtime and no direct API
+three protocols in one save, and every name they had keeps working. Each folded launcher's launch tuning (its
+`small_model`, `compact_window` and `args`, such as Codex's extra flags) stays on its alias name and goes out on the
+alias every computer reads, so an older computer starts the runtime exactly as before; a later save whose name for
+the slot carries no tuning (an older client's binding) keeps it. The tuning never decides which runtimes run. A save that leaves no runtime and no direct API
 on the channel is refused (`err_channel_runs_nothing`).
 
 An older client may still send `bindings`; a channel stored with them is read the same way: each binding's alias

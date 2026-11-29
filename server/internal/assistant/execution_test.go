@@ -447,8 +447,8 @@ func TestReplaceLaunchersMergesIntoOneMultiProtocolChannel(t *testing.T) {
 	s, mux := launcherTestService(t)
 	ctx := context.Background()
 	for _, l := range []string{
-		`{"name":"gate","base_url":"https://gate.example.com","model":"m1","api_key":"` + fakeKey + `"}`,
-		`{"name":"gate-codex","agent":"codex","base_url":"https://gate.example.com/v1","model":"gpt-x","api_key":"` + fakeKey + `"}`,
+		`{"name":"gate","base_url":"https://gate.example.com","model":"m1","small_model":"m1-small","compact_window":150000,"api_key":"` + fakeKey + `"}`,
+		`{"name":"gate-codex","agent":"codex","base_url":"https://gate.example.com/v1","model":"gpt-x","args":["--search"],"api_key":"` + fakeKey + `"}`,
 		`{"name":"agy-gate","agent":"agy","base_url":"https://gate.example.com/gemini","model":"gemini-4-neon","api_key":"` + fakeKey + `"}`,
 		`{"name":"gate_api","kind":"api","api":"messages","base_url":"https://gate.example.com","model":"m1","api_key":"` + fakeKey + `"}`,
 	} {
@@ -472,6 +472,28 @@ func TestReplaceLaunchersMergesIntoOneMultiProtocolChannel(t *testing.T) {
 	if l, _ := s.managedNamed(ctx, "gate_api"); l.Kind != "api" {
 		t.Fatalf("the direct API stays one: %+v", l)
 	}
+	// The launch tuning of each folded launcher lives on in its alias, so older computers start it as before.
+	if l, _ := s.managedNamed(ctx, "gate"); l.SmallModel != "m1-small" || l.CompactWindow != 150000 {
+		t.Fatalf("claude alias lost its tuning: %+v", l.ManagedLauncher)
+	}
+	if l, _ := s.managedNamed(ctx, "gate-codex"); !slices.Equal(l.Args, []string{"--search"}) {
+		t.Fatalf("codex alias lost its args: %+v", l.ManagedLauncher)
+	}
+	if l, _ := s.managedNamed(ctx, "gate-omp"); l.SmallModel != "" || l.CompactWindow != 0 || len(l.Args) != 0 {
+		t.Fatalf("a runtime never folded takes no other runtime's tuning: %+v", l.ManagedLauncher)
+	}
+	// Saving the channel again, as an older client does with bindings naming only the alias, keeps the tuning.
+	resave := `{"base_url":"https://gate.example.com","endpoints":[{"protocol":"anthropic_messages"},{"protocol":"openai_responses"},{"protocol":"gemini_native"}],
+		"model_policy":{"mode":"passthrough"},"bindings":[{"runtime":"claude","alias":"gate"},{"runtime":"codex","alias":"gate-codex"}]}`
+	if code, raw := launcherCall(t, mux, "PUT", "/api/v1/execution/channels/gate", resave); code != 200 {
+		t.Fatal(code, raw)
+	}
+	if l, _ := s.managedNamed(ctx, "gate"); l.SmallModel != "m1-small" || l.CompactWindow != 150000 {
+		t.Fatalf("a resave dropped claude's tuning: %+v", l.ManagedLauncher)
+	}
+	if l, _ := s.managedNamed(ctx, "gate-codex"); !slices.Equal(l.Args, []string{"--search"}) {
+		t.Fatalf("a resave dropped codex's args: %+v", l.ManagedLauncher)
+	}
 	if l, ok := s.managedNamed(ctx, "gate-omp"); !ok || l.Agent != "omp" {
 		t.Fatalf("omp speaks Messages and runs on the channel too: %+v %v", l, ok)
 	}
@@ -486,6 +508,31 @@ func TestReplaceLaunchersMergesIntoOneMultiProtocolChannel(t *testing.T) {
 	again := strings.Replace(body, `"replace_launchers":["gate","gate-codex","agy-gate","gate_api"]`, `"replace_launchers":["gate2"]`, 1)
 	if code, raw := launcherCall(t, mux, "PUT", "/api/v1/execution/channels/gate", strings.Replace(again, `"replace_launchers":["gate2"]`, `"replace_launchers":["gate2","gate2"]`, 1)); code != 400 {
 		t.Fatalf("folded twice = %d %s", code, raw)
+	}
+}
+
+// The alias an older computer reads carries the launch tuning kept for its slot, and keepAliasName keeps it when a
+// name without tuning replaces it.
+func TestChannelAliasKeepsLaunchTuning(t *testing.T) {
+	caps := mergeRuntimeCaps(builtinRuntimeCaps(), nil)
+	c := storedChannel{Name: "gw", BaseURL: "https://gw.example.com",
+		Endpoints: []proto.ChannelEndpoint{{Protocol: proto.ProtocolAnthropicMessages}, {Protocol: proto.ProtocolOpenAIResponses}}}
+	c.keepAliasName(channelAliasName{Runtime: "claude", Name: "gw", SmallModel: "s", CompactWindow: 120000})
+	c.keepAliasName(channelAliasName{Runtime: "codex", Name: "gw-cx", Args: []string{"--x"}})
+	c.keepAliasName(channelAliasName{Runtime: "claude", Name: "gw", Model: "m2"})
+	got := map[string]storedLauncher{}
+	for _, r := range c.runs(caps) {
+		got[r.Name] = c.alias(r)
+	}
+	if l := got["gw"]; l.SmallModel != "s" || l.CompactWindow != 120000 || l.Model != "m2" {
+		t.Fatalf("claude alias = %+v", l.ManagedLauncher)
+	}
+	if l := got["gw-cx"]; !slices.Equal(l.Args, []string{"--x"}) || l.SmallModel != "" {
+		t.Fatalf("codex alias = %+v", l.ManagedLauncher)
+	}
+	got["gw-cx"].Args[0] = "changed"
+	if r := c.AliasNames[slices.IndexFunc(c.AliasNames, func(n channelAliasName) bool { return n.Name == "gw-cx" })]; r.Args[0] != "--x" {
+		t.Fatalf("the alias shares the channel's args: %+v", r)
 	}
 }
 

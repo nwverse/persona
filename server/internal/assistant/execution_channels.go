@@ -73,7 +73,17 @@ type channelAliasName struct {
 	Model string `json:"model,omitempty"`
 	// Effort is the alias's default effort; empty: the model's.
 	Effort string `json:"effort,omitempty"`
+	// SmallModel, CompactWindow and Args are the launch tuning of the launcher folded into this slot (Claude Code's
+	// small model and auto-compact window, a runtime's extra arguments such as Codex's): the alias carries them on, so
+	// folding a launcher into a channel, or an older computer reading the alias, starts the runtime as before. They
+	// tune the launch only; every runtime that speaks a channel protocol runs on it with or without them.
+	SmallModel    string   `json:"small_model,omitempty"`
+	CompactWindow int      `json:"compact_window,omitempty"`
+	Args          []string `json:"args,omitempty"`
 }
+
+// tuned says n carries launch tuning of its own.
+func (n channelAliasName) tuned() bool { return n.SmallModel != "" || n.CompactWindow != 0 || len(n.Args) > 0 }
 
 // sameSlot: n and o name the same runtime or the same direct API.
 func (n channelAliasName) sameSlot(o channelAliasName) bool { return n.Runtime == o.Runtime && n.API == o.API }
@@ -167,7 +177,12 @@ func (c storedChannel) runtimeProtocol(rc proto.RuntimeCapability) (proto.WirePr
 }
 
 // keepAliasName records n as the channel's name for its slot, replacing the one there.
+// A name without launch tuning of its own (an older client's binding) keeps the tuning of the slot's name there.
 func (c *storedChannel) keepAliasName(n channelAliasName) {
+	if i := slices.IndexFunc(c.AliasNames, n.sameSlot); i >= 0 && !n.tuned() {
+		old := c.AliasNames[i]
+		n.SmallModel, n.CompactWindow, n.Args = old.SmallModel, old.CompactWindow, slices.Clone(old.Args)
+	}
 	c.AliasNames = slices.DeleteFunc(slices.Clone(c.AliasNames), n.sameSlot)
 	c.AliasNames = append(c.AliasNames, n)
 }
@@ -331,7 +346,8 @@ func (c storedChannel) alias(r channelRun) storedLauncher {
 		ScopeMachines: slices.Clone(c.ScopeMachines), Created: c.Created, Updated: c.Updated, channelAlias: c.Name}
 	l.ManagedLauncher = proto.ManagedLauncher{Agent: agent, API: r.API, Name: r.Name, BaseURL: r.baseURL,
 		Model: r.Model, Effort: r.Effort, Auth: c.Auth, Proxy: c.Proxy, NoProxy: c.NoProxy, Delivery: c.Delivery,
-		Channel: c.Name, Models: c.providerModels()}
+		Channel: c.Name, Models: c.providerModels(), SmallModel: r.SmallModel, CompactWindow: r.CompactWindow,
+		Args: slices.Clone(r.Args)}
 	if r.API != "" {
 		l.Kind = "api"
 	}
@@ -736,7 +752,8 @@ func checkChannelRuns(c storedChannel, r execChannelRecords, caps map[string]pro
 // and its Base URL that of the protocol it speaks. Refused when no protocol of c serves it, or the slot is folded
 // twice.
 func (c *storedChannel) foldLauncher(l storedLauncher, caps map[string]proto.RuntimeCapability, folded []channelAliasName) error {
-	n := channelAliasName{Name: l.Name, Model: l.Model, Effort: l.Effort}
+	n := channelAliasName{Name: l.Name, Model: l.Model, Effort: l.Effort, SmallModel: l.SmallModel,
+		CompactWindow: l.CompactWindow, Args: slices.Clone(l.Args)}
 	var p proto.WireProtocol
 	if l.Kind == "api" {
 		n.API = cmp.Or(l.API, "messages")
