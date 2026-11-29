@@ -1069,6 +1069,11 @@ same repository as another delivery still cannot claim its PR. Recheck the saved
 role after a forge read so a stage mirror cannot act on a PR switched to reference
 while the poll was in flight.
 
+Before emitting a queue promotion, keep the first open and departure times with the saved PR
+observation (#18342). Refreshing the observation must preserve queue order. A blocker dismissal is
+a departure for that observed head, and a follower that joined after the departure has no promotion
+to recover. Test all three departures after rebuilding a manager from PostgreSQL.
+
 ## Manual compaction is not a main-only policy (#10064)
 
 The manual HTTP and node paths already accept side conversations, but all three client menus hid the action behind
@@ -1190,6 +1195,16 @@ Keep the deduplication key independent of the Inbox row and the binding that mat
 the same comment, and the row can collect a later comment while the first is waiting for its digest. Commit the
 source receipt with the Inbox write. Reserve only one action owner and pin the delivery before contacting the
 Agent. Record uncertain delivery against that recipient so a restarted worker does not try another one.
+
+## Recovery attempts follow the checkpointed session (#18343)
+
+A to-do can have several live Agents. An automatic resume reserves the exact checkpoint before contacting its
+node. Refund a definite refusal against that same reservation. Keep the reservation when delivery is uncertain.
+
+## Concern wake receipts follow the delivered evidence (#18343)
+
+A merge can become known while a children-complete notice waits or sends. Keep the evidence on the
+signal through rendering and relay delivery. A later observation still needs its own wake.
 
 ## Check-time `@file` content is not what an Auth-less gate sends (#8413)
 
