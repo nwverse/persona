@@ -3995,10 +3995,12 @@ const (
 // ConnectorCapabilities are the values of ConnectorCapability, in order.
 var ConnectorCapabilities = []string{"status", "tools", "actions", "events", "inbox", "settle", "archive", "chats", "items", "login", "options", "threads", "snapshot", "group", "meta", "fallback", "machines", "recall", "history", "history_anchors", "catalog", "inbox_visibility"}
 
-// ConnectorState: connectorStatus.state. disabled is the hub's own (the user switched it off); a program never
-// answers it.
+// ConnectorState: connectorStatus.state. starting means the connector is starting up or preparing its runtime
+// environment (not ready yet, not broken; error may carry a short neutral progress sentence). disabled is the hub's
+// own (the user switched it off); a program never answers it.
 const (
 	ConnectorStateOk            = "ok"
+	ConnectorStateStarting      = "starting"
 	ConnectorStateNotConfigured = "not_configured"
 	ConnectorStateNotSignedIn   = "not_signed_in"
 	ConnectorStateNoPermission  = "no_permission"
@@ -4008,7 +4010,7 @@ const (
 )
 
 // ConnectorStates are the values of ConnectorState, in order.
-var ConnectorStates = []string{"ok", "not_configured", "not_signed_in", "no_permission", "rate_limited", "error", "disabled"}
+var ConnectorStates = []string{"ok", "starting", "not_configured", "not_signed_in", "no_permission", "rate_limited", "error", "disabled"}
 
 // ConnectorScope: what changed (ConnectorChangedEvent.scope): the knowledge base's chats or items, or the inbox.
 // Another scope is dropped and logged.
@@ -4150,7 +4152,8 @@ type ConnectorStatus struct {
 	Account string `json:"account,omitempty"`
 	// Where the sign-in comes from.
 	Via string `json:"via,omitempty"`
-	// One sentence for people when state is not ok; never a secret.
+	// One sentence for people when state is not ok (a neutral progress or wait sentence for starting or rate_limited,
+	// rather than an error); never a secret.
 	Error string `json:"error,omitempty"`
 	// How to fix it, a step a sentence.
 	Guide []string `json:"guide,omitempty"`

@@ -274,26 +274,28 @@ export function ChannelTargetControls({ ctl, onSettings, embedded = false }: {
   const rows = editable && d.target ? (
     <>
       <Row label={t("settings-channels.target_row")} onClick={() => !ctl.busy && setPicking(true)}>
-        <span className="max-w-[220px] truncate">{targetText(d.target)}</span>
+        <span className="max-w-[220px] truncate" data-channel-saved-target={d.target.kind}>{targetText(d.target)}</span>
       </Row>
       {d.target_override && (
-        <SettingsHint>
-          {targetOverrideText(d.target_override)}
-          {d.settings_url && onSettings && (
-            <>
-              {" "}
-              <button
-                type="button"
-                onClick={() => onSettings(d.settings_url!)}
-                className="font-medium whitespace-nowrap text-accent-ink hover:underline"
-              >
-                {d.source === "plugin"
-                  ? t("settings-channels.target_override_extension_settings")
-                  : t("settings-channels.target_override_settings")}
-              </button>
-            </>
-          )}
-        </SettingsHint>
+        <div data-target-override={d.target_override.mode}>
+          <SettingsHint>
+            {targetOverrideText(d.target_override)}
+            {d.settings_url && onSettings && (
+              <>
+                {" "}
+                <button
+                  type="button"
+                  onClick={() => onSettings(d.settings_url!)}
+                  className="font-medium whitespace-nowrap text-accent-ink hover:underline"
+                >
+                  {d.source === "plugin"
+                    ? t("settings-channels.target_override_extension_settings")
+                    : t("settings-channels.target_override_settings")}
+                </button>
+              </>
+            )}
+          </SettingsHint>
+        </div>
       )}
     </>
   ) : null;
@@ -337,6 +339,26 @@ export function ChannelDeliveryControls({
 
   return (
     <>
+      {ctl.conflict && (
+        <div
+          data-channel-conflict
+          className="mb-3 flex flex-wrap items-center gap-x-3 gap-y-2 rounded-card bg-surface px-4 py-2.5 shadow-card"
+        >
+          <p role="alert" className="min-w-0 flex-1 text-meta leading-snug text-red">{ctl.conflict}</p>
+          <Button
+            size="sm"
+            tone="secondary"
+            icon="retry"
+            busy={ctl.loading}
+            className="whitespace-nowrap"
+            data-channel-conflict-refresh
+            onClick={() => void ctl.load()}
+          >
+            {t("settings-channels.refresh")}
+          </Button>
+        </div>
+      )}
+
       {d.state === "error" && d.error && (
         <div role="alert" className="mb-4 flex items-start gap-2 rounded-card bg-red-tint px-3.5 py-2.5 text-meta text-red">
           <Icon name="info" size={14} className="mt-px shrink-0" />

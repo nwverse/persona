@@ -548,12 +548,6 @@ func (s *Service) effective(ctx context.Context, v Settings) Settings {
 	if v.MachineID == "" || !slices.Contains(def.Machines, v.MachineID) {
 		v.MachineID = def.MachineID
 	}
-	if s.isWorkMachine(v.MachineID) {
-		v.MachineID = def.MachineID
-		if s.isWorkMachine(v.MachineID) {
-			v.MachineID = ""
-		}
-	}
 	if v.Launcher == "" {
 		v.Launcher = def.Launcher
 	}

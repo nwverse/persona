@@ -309,6 +309,8 @@ func connectorIntegrationState(status string) assistantwire.IntegrationAvailabil
 	switch status {
 	case connector.StateOK:
 		return integrationAvailable()
+	case connector.StateStarting:
+		return integrationUnavailable(assistantwire.IntegrationReasonNotConnected)
 	case connector.StateNotConfigured, connector.StateNotSignedIn, connector.StateNoPermission:
 		return assistantwire.IntegrationAvailability{State: assistantwire.IntegrationStateNeedsSetup}
 	case connector.StateDisabled:

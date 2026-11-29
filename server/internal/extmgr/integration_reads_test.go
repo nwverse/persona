@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botport"
+	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/mailwire"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/subscriptions"
@@ -182,5 +183,18 @@ func TestIntegrationSubscriptionsUseEffectiveAlertState(t *testing.T) {
 		if !ok || sub.AlertState != tc.want || sub.AlertMessage != wantMessage {
 			t.Errorf("%s: got %q and %q, want %q and %q", tc.id, sub.AlertState, sub.AlertMessage, tc.want, wantMessage)
 		}
+	}
+}
+
+func TestConnectorIntegrationStateStarting(t *testing.T) {
+	got := connectorIntegrationState(connector.StateStarting)
+	want := integrationUnavailable(assistantwire.IntegrationReasonNotConnected)
+	if got != want {
+		t.Fatalf("connectorIntegrationState(StateStarting) = %+v, want %+v", got, want)
+	}
+	errGot := connectorIntegrationState(connector.StateError)
+	errWant := integrationUnavailable(assistantwire.IntegrationReasonRuntimeError)
+	if errGot != errWant {
+		t.Fatalf("connectorIntegrationState(StateError) = %+v, want %+v", errGot, errWant)
 	}
 }

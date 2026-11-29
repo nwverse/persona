@@ -524,7 +524,7 @@ function BuiltinCapabilityDetail({
       (editConnector && showHubSideNote(connector)) ||
       (editConnector && connector.id === "github" && signsInHere(connector)) ||
       (editConnector && connector.id !== "github" && hasConnectorEnableSwitch(connector)) ||
-      (connector.status !== "ok" && Boolean(connector.guide?.length))
+      (connector.status !== "ok" && connector.status !== "starting" && Boolean(connector.guide?.length))
     ),
   );
   const showConnection = (service && editService && (!projection || serviceConnection) && (isMail || isLarkGateway)) ||
@@ -1040,7 +1040,7 @@ function ExtensionCapabilityResource({
   const hasVisibleConnectorConn = connectors.some((c) => {
     const connReadOnly = !!projection && !projectedConnections.some((section) => section.ref.id === c.id && editableSection(section));
     if (!showAuth) return true;
-    if (c.error || (c.status !== "ok" && Boolean(c.guide?.length))) return true;
+    if (c.error || (c.status !== "ok" && c.status !== "starting" && Boolean(c.guide?.length))) return true;
     if (!connReadOnly && hasConnectorEnableSwitch(c)) return true;
     if (!connReadOnly && (c.id === "imessage" || c.id === "github")) return true;
     if (!connReadOnly && c.enabled === false) return true;
