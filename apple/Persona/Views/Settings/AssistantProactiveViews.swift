@@ -1266,7 +1266,7 @@ struct AssistantMemoryDetail: View {
     @Environment(\.dismiss) private var dismiss
     let initial: AssistantMemoryEntry
     let page: AssistantMemoryModel
-    @State private var editing = false
+    @State private var editingEntry: AssistantMemoryEntry?
     @State private var confirmingDelete = false
     @State private var deleting = false
 
@@ -1311,7 +1311,7 @@ struct AssistantMemoryDetail: View {
         .navigationBarTitleDisplayMode(.inline)
         .pageToolbar {
             if entry.file.card?.revision != nil {
-                ToolbarItem(placement: .primaryAction) { Button("Edit [Message Menu 051836]") { editing = true }.disabled(deleting) }
+                ToolbarItem(placement: .primaryAction) { Button("Edit [Message Menu 051836]") { editingEntry = entry }.disabled(deleting) }
             }
         }
         .accessibleConfirmationDialog("Delete This Memory?", isPresented: $confirmingDelete, titleVisibility: .visible) {
@@ -1319,14 +1319,14 @@ struct AssistantMemoryDetail: View {
         } message: {
             Text("\(health ? String(localized: "Health Chats") : "Persona") will no longer remember “\(entry.title)”.")
         }
-        .sheet(isPresented: $editing, onDismiss: { Task { await page.load() } }) {
+        .sheet(item: $editingEntry, onDismiss: { Task { await page.load() } }) { entry in
             if let revision = entry.file.card?.revision {
                 AssistantMemoryEditor(entry: entry, revision: revision) { edit in await page.edit(entry, edit) }
             }
         }
         #if DEBUG
         .onAppear {
-            if UserDefaults.standard.string(forKey: "openAssistantPage") == "memoryEdit", entry.file.card?.revision != nil { editing = true }
+            if UserDefaults.standard.string(forKey: "openAssistantPage") == "memoryEdit", entry.file.card?.revision != nil { editingEntry = entry }
         }
         #endif
     }
