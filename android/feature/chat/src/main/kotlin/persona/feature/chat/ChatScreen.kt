@@ -615,6 +615,18 @@ private fun ChatPage(
     // Drawn whatever the composer area shows: a read-only assistant conversation's task cards open their sheet too. A
     // wide window's page is drawn over the chat instead (below).
     if (pushedDetail == null) taskHost?.let { AssistantTaskSheets(it) }
+    interactionController.routeAttachmentPrompt.value?.let { prompt ->
+        JDialog(
+            onDismiss = { interactionController.routeAttachmentPrompt.value = null },
+            title = res.getString(R.string.chat_tasks_route_attachment_title, prompt.title),
+            text = res.getString(R.string.chat_tasks_route_attachment_body),
+            confirm = res.getString(R.string.chat_tasks_route_attachment_persona) to prompt.sendToPersona,
+            dismiss = res.getString(R.string.chat_tasks_route_attachment_task) to {
+                interactionController.routeAttachmentPrompt.value = null
+                openTaskChatOrDetail(taskHost, prompt.todoId)
+            },
+        )
+    }
     if (backgroundOpen) CompositionLocalProvider(LocalAssistantTaskHost provides taskHost) {
         AssistantBackgroundRecords(assistantPresentation.background, key, loader,
             onToggle = ::toggle, onFold = ::expand, folding = folding, foldErrors = foldErrors, hideTaskPrompts = foldsBackground,

@@ -1723,6 +1723,12 @@ workaround that outlives the fix it stood in for is wrong advice to the model.
 
 ## Peer attestation needs the receiver's live permission mode (#9672)
 
+Manager-created triage cards are a different route from native question cards (#18151). The latter use
+`codex.answer`; the former used a snapshot waiter calling `Action(context.Background())`, losing authenticated
+owner provenance before `session.send`. Test the real resolution boundary for both choices and typed answers,
+not only the node's native-card handler. Record success after delivery, keep a failed card's identity, and never
+turn a missing source observation into a bypass declaration.
+
 Claude Code 2.1.326's `sessions/<pid>.json` names the live process, session and tmux pane, but not its permission mode or
 bypass availability. A transcript's standalone `permission-mode` row is not rewritten on shift+tab; the next prompt records
 the mode instead. Reading even the newest transcript at send time therefore states the old class immediately after a switch:

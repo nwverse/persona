@@ -171,9 +171,6 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		if err != nil {
 			return "", err
 		}
-		if err := verifyParkTarget(strings.TrimSpace(a.TodoID), p.Evidence); err != nil {
-			return "", err
-		}
 		park = p
 	} else if strings.TrimSpace(a.Until) != "" || strings.TrimSpace(a.WaitingOn) != "" || a.Evidence != nil {
 		return "", fmt.Errorf("until, waiting_on and evidence apply to parked only")
@@ -357,8 +354,13 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		// Its supervisor is a task leader's agent, whose supervision messages do not know parked_due (task_leader.go).
 		return "", fmt.Errorf("task %s is supervised by a task leader agent: parking applies to tasks a conversation supervises", t.ID)
 	}
+	var target parkTarget
 	if verdict == reviewParked {
 		if err := s.verifyParkInteraction(t, park.Evidence); err != nil {
+			return "", err
+		}
+		target, err = s.resolveParkTarget(ctx, t, park.Evidence)
+		if err != nil {
 			return "", err
 		}
 	}
@@ -394,6 +396,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		closing = &taskReviewClose{reason: reason, accepted: verdict == reviewAccepted, untouched: untouched, ownerDelivery: ownerDelivery}
 	}
 	var findingErr error
+	var parkTargetErr error
 	var reviewedAt time.Time
 	withdrawGone := false // withdraw_needs_user, but the task stopped waiting for the user meanwhile: nothing is written
 	var cancelCheckedAgents []TodoAgent
@@ -428,6 +431,12 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 				if !s.canReviewLedger(ctx, self, cur, cur.Supervision) {
 					unauthorized = true
 					return false
+				}
+				if verdict == reviewParked {
+					parkTargetErr = verifyParkTarget(cur, target)
+					if parkTargetErr != nil {
+						return false
+					}
 				}
 				if cur.DoneAt != nil {
 					return true
@@ -557,6 +566,9 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	}
 	if findingErr != nil {
 		return "", findingErr
+	}
+	if parkTargetErr != nil {
+		return "", parkTargetErr
 	}
 	if unauthorized {
 		return "", fmt.Errorf("task %s was not handed out from this conversation", t.ID)
@@ -1189,14 +1201,14 @@ func (s *Service) afterReviewClose(ctx context.Context, before Todo, row db.Todo
 			s.evaluateTodoAfterDependents(ctx, id)
 			s.evaluateParentCloseoutForChild(ctx, id)
 		}
-		if s.settings(ctx).todosV2On() {
+		if s.supervisedTaskRecoveryEnabled(ctx) {
 			if recErr := s.ResetSupervisedTaskRecovery(ctx, id); recErr != nil {
-				s.logf("task %s: reset todos_v2 restart recovery: %v", id, recErr)
+				s.logf("task %s: reset restart recovery: %v", id, recErr)
 			}
-			if accepted && row.DoneAt != nil {
-				if _, blkErr := s.ReconcileTodoBlockers(ctx, id); blkErr != nil {
-					s.logf("task %s: reconcile todos_v2 blockers: %v", id, blkErr)
-				}
+		}
+		if s.settings(ctx).todosV2On() && accepted && row.DoneAt != nil {
+			if _, blkErr := s.ReconcileTodoBlockers(ctx, id); blkErr != nil {
+				s.logf("task %s: reconcile todos_v2 blockers: %v", id, blkErr)
 			}
 		}
 		if t, ok := s.todoNow(id); ok {

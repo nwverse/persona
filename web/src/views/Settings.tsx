@@ -22,6 +22,7 @@ import { setTheme, useTheme, type Theme } from "./theme";
 import { Group, Row, Pill, RowConfirm, SettingsHint, Switch } from "./settings/SettingsParts";
 import { LanguageRow } from "./settings/LanguageRow";
 import { FontRows, PhoneNavRow, RecentChatsRow, SidebarIconsRow, SidebarUsageRow, SurfaceStyleRow, TextSizeRow, ThemeColorPicker } from "./settings/LookSettings";
+import { UsageSettingsRow } from "./settings/UsageSettingsRow";
 import { setStarredEnabled, useStarredSetting } from "../lib/starred-summary";
 import { setNeedsYouAutoOpen, useNeedsYouAutoOpen } from "../lib/needs-you-auto-open";
 import { setReplyMotionEnabled, useReplyMotionSetting } from "../ui/stream/motion";
@@ -172,8 +173,9 @@ const Integrations = lazyPage(() => import("./settings/Integrations").then((m) =
 const SourcesUI = lazyPage(() => import("./subscriptions/SourcesUI").then((m) => m.SourcesUI));
 // Labs and the shared configuration form load on first use.
 const LabsSettings = lazyPage(() => import("./settings/Labs").then((m) => m.LabsSettings));
+const MessagesSettings = lazyPage(() => import("./settings/MessagesSettings").then((m) => m.MessagesSettings));
 const ModuleFeaturesForm = lazyPage(() => import("./settings/configuration/ConfigurationForm").then((m) => m.ConfigurationForm));
-const TAB_PAGES: Partial<Record<Tab, { preload: () => Promise<unknown> }>> = { extensions: Extensions, connectors: Connectors, integrations: Integrations, sources: SourcesUI };
+const TAB_PAGES: Partial<Record<Tab, { preload: () => Promise<unknown> }>> = { extensions: Extensions, connectors: Connectors, integrations: Integrations, sources: SourcesUI, messaging: MessagesSettings };
 // a failed load is not kept (lazyPage): opening the page asks again, and PageBoundary shows the failure then
 const preloadTab = (k: Tab) => void TAB_PAGES[k]?.preload().catch(() => {});
 
@@ -556,6 +558,7 @@ export function Settings({ onToggleSidebar }: { onToggleSidebar: () => void }) {
               style={{ animation: `fade-up 320ms ${EASE} both` }}
             >
               {tab === "general" && <General onModel={() => pick("models", "translate", "model-config")} />}
+              {tab === "messaging" && <Suspense fallback={<Loading />}><MessagesSettings /></Suspense>}
               {tab === "advanced" && <Advanced onPick={pick} />}
               {advancedChild && !phone && (
                 <Button tone="quiet" icon="chevronLeft" aria-label={backLabel} onClick={goBack} className="-ml-2 mb-3">{TAB_INFO.advanced.label}</Button>
@@ -912,6 +915,7 @@ function General({ onModel }: { onModel: () => void }) {
           <Switch on={starred} onChange={setStarredEnabled} label={t("settings.starred_messages")} />
         </Row>
         <SidebarUsageRow />
+        <UsageSettingsRow />
         <Row label={t("settings.needs_you_auto_open")} hint={t("settings.needs_you_auto_open_hint")} wrapHint stackOnNarrow anchor="needs-you-auto-open">
           <Switch on={autoOpenNeedsYou} onChange={setNeedsYouAutoOpen} label={t("settings.needs_you_auto_open")} />
         </Row>

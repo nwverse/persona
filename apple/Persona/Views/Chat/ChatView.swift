@@ -19,6 +19,13 @@ enum ChatStyle {
     case assistant
 }
 
+private struct RouteAttachmentPrompt: Equatable {
+    var conversation: String
+    var todoID: String
+    var title: String
+    var raw: String
+}
+
 struct ChatView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.scenePhase) private var scenePhase
@@ -4043,7 +4050,7 @@ struct ChatView: View {
         let devSession = style == .dev ? session.flatMap { $0.assistant ? nil : $0 } : nil
         return HStack(spacing: Theme.Space.s) {
             if let s = devSession {
-                CodingAgentAvatar(session: s, side: Theme.Size.well, ringColor: Theme.pageBackground, decorative: true)
+                CodingAgentAvatar(session: s, side: Theme.Size.iconS, ringColor: Theme.pageBackground, decorative: true)
             }
             VStack(alignment: devSession != nil ? .leading : .center, spacing: Theme.Space.xxs) {
                 HStack(spacing: Theme.Space.xs) {
@@ -5876,6 +5883,8 @@ struct Composer: View, Equatable {
     @State private var selection: TextSelection?
     @State private var declarations = ExtensionTextContributions()
     @State private var confirmClear = false
+    @State private var confirmMainClear = false
+    @State private var routeAttachment: RouteAttachmentPrompt?
     @State private var clearing = false
     /// The draft a "/" row was picked into: the list stays closed for it until the draft changes.
     @State private var slashPicked: String?
@@ -6037,7 +6046,7 @@ struct Composer: View, Equatable {
     }
 
     /// Quick messages and /clear in the + menu (`ComposerRow`, and an agent's in the shell).
-    /// The main conversation adds `/clear` (#5100), and it does not ask first.
+    /// The main conversation's `/clear` stays in the "/" list; its + menu does not carry it (#18013).
     @ViewBuilder private var quickCommands: some View {
         Section("Quick Commands [Chat View c813e6]") {
             ForEach(SlashCommand.commands(loop: canLoop)) { cmd in
@@ -6045,12 +6054,7 @@ struct Composer: View, Equatable {
                     if cmd.drafts { startDraft(cmd.text) } else { Task { await sendText(cmd.text) } }
                 } label: { Label(cmd.title, systemImage: cmd.symbol) }
             }
-            if offersMainClear {
-                Button { Task { await runMainClear() } } label: {
-                    Label("Clear Context /clear", systemImage: Theme.Icon.clearContext)
-                }
-                .disabled(model.mainClear.busy)
-            } else if canClear {
+            if !offersMainClear, canClear {
                 Button(role: .destructive) { confirmClear = true } label: {
                     Label("Clear Context /clear", systemImage: Theme.Icon.clearContext)
                 }
@@ -6216,6 +6220,14 @@ struct Composer: View, Equatable {
 
     /// Clears the main conversation. On a failure, `/clear` is back in the box.
     private func runMainClear() async {
+        if model.mainClearNeedsConfirmation() {
+            confirmMainClear = true
+            return
+        }
+        await performMainClear()
+    }
+
+    private func performMainClear() async {
         text = ""
         let ok = await model.clearMainContext()
         if !ok { text = MainClearCommand.word }
@@ -6469,6 +6481,11 @@ struct Composer: View, Equatable {
                                send: { // the bar clears the draft right after
                                    let t = text
                                    if offersMainClear, MainClearCommand.isCommand(t, attachments: ridingAlong) {
+                                       if model.mainClearNeedsConfirmation() {
+                                           confirmMainClear = true
+                                           Task { @MainActor in text = t }
+                                           return
+                                       }
                                        Task {
                                            let ok = await model.clearMainContext()
                                            if !ok { text = t }
@@ -6600,6 +6617,29 @@ struct Composer: View, Equatable {
         } message: {
             Text("\(model.session(key)?.agentLabel ?? "Claude") will start a new session. This chat stays in your history, and the page moves to the new session.")
         }
+        .accessibleConfirmationDialog("Clear Context?", isPresented: $confirmMainClear, titleVisibility: .visible) {
+            Button("Clear", role: .destructive) { Task { await performMainClear() } }
+        } message: {
+            Text("The current main chat will be archived with any running reply, waiting card, or unsent attachment. You can open it from the next notice.")
+        }
+        .accessibleConfirmationDialog("Attachments can't be sent straight to a task yet.", isPresented: Binding(
+            get: { routeAttachment != nil },
+            set: { if !$0 { routeAttachment = nil } }
+        ), titleVisibility: .visible) {
+            Button("Send to Persona") {
+                guard let pending = routeAttachment else { return }
+                routeAttachment = nil
+                TasksStore.shared.routes[pending.conversation] = nil
+                Task { _ = await sendText(pending.raw) }
+            }
+            Button("Open Chat") {
+                guard let pending = routeAttachment else { return }
+                routeAttachment = nil
+                TasksStore.shared.detailTask = pending.todoID
+            }
+        } message: {
+            Text("Send through Persona to forward, or open the task chat and attach them there.")
+        }
         // the hub's pictures without the session's agent: reading the session here would redraw the box on every row
         // update (P5); past them a pick goes as a file anyway
         .mediaPicker(isPresented: $showPhotos, selection: $picks, limit: model.imageLimits(key.group).perMessage + VideoAttachments.most)
@@ -6688,7 +6728,9 @@ struct Composer: View, Equatable {
     /// What + offers besides photos and files (#3225), one list for three places: the panel's More tab, the iPhone's touch
     /// and hold on +, and the iPad's + menu under Photos and Files. The most used first (the menu puts it nearest the
     /// finger): the camera and (Persona's main conversation) Meeting Recording, Mention, an Agent's Quick Commands, then
-    /// extension prompts. No voice or call rows (#9887 one button): the composer's phone icon is the one voice entry. Rows a chat or device can never use are left out; /clear while the Agent works is dimmed.
+    /// extension prompts. No voice or call rows (#9887 one button): the composer's phone icon is the one voice entry.
+    /// Rows a chat or device can never use are left out; an Agent's /clear while it works is dimmed. The main
+    /// conversation's /clear stays in "/" and the title menu, never this attachment list (#18013).
     private var attachMoreSections: [AttachMoreSection] {
         var sections = AttachMoreSection.common(camera: CameraPicker.isAvailable ? { showCamera = true } : nil,
                                                 scan: DocumentScanner.isAvailable ? { showScan = true } : nil,
@@ -6704,10 +6746,7 @@ struct Composer: View, Equatable {
                     if cmd.drafts { startDraft(cmd.text) } else { Task { await sendText(cmd.text) } }
                 }
             }
-            if offersMainClear {
-                rows.append(AttachMoreRow(id: "attach-main-clear", title: String(localized: "Clear Context /clear"), symbol: Theme.Icon.clearContext,
-                                          word: "/clear", disabled: model.mainClear.busy) { Task { await runMainClear() } })
-            } else if canClear {
+            if !offersMainClear, canClear {
                 rows.append(AttachMoreRow(id: "attach-clear", title: String(localized: "Clear Context /clear"), symbol: Theme.Icon.clearContext,
                                           word: "/clear", destructive: true, disabled: status.isActive || clearing) { confirmClear = true })
             }
@@ -6767,6 +6806,10 @@ struct Composer: View, Equatable {
             return true
         }
         if offersMainClear, MainClearCommand.isCommand(raw, attachments: ridingAlong) {
+            if model.mainClearNeedsConfirmation() {
+                confirmMainClear = true
+                return false
+            }
             let restoring = raw
             text = ""
             let ok = await model.clearMainContext()
@@ -6791,6 +6834,12 @@ struct Composer: View, Equatable {
         let typed = alone ? "" : t.isEmpty ? (images.isEmpty ? (files.isEmpty ? lone : AttachedFile.standIn(files)) : String(localized: "Please look at the image [Assistant View 5ad878]")) : t
         let body = MessageComments.message(comments, text: AttachedFile.message(typed, files: files))
         let message = ContextRef.message(ctx, body: body)
+        if let todoID = TasksStore.shared.routes[key.sessionID],
+           let todo = TasksStore.shared.todos[todoID],
+           RouteAttachmentGuard.needsChoice(hasRoute: true, attachments: images.count + files.count) {
+            routeAttachment = RouteAttachmentPrompt(conversation: key.sessionID, todoID: todoID, title: todo.title, raw: raw)
+            return false
+        }
         // Routed to a task ("Tell “xx”"): straight to its agent, not to Persona (docs/assistant/unified-entry.md「指向谁」).
         // Not with videos: they are on this conversation's machine, the task's agent may be on another.
         if images.isEmpty, files.isEmpty, key.group == (model.hub?.group ?? ""), TasksStore.shared.sendRouted(key.sessionID, text: message) {

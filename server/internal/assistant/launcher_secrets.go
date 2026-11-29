@@ -37,6 +37,9 @@ type launcherSecrets interface {
 	SecretProviderOf(reference string) (extension.SecretProvider, bool)
 	// SecretReference is reference as a settings field shows it.
 	SecretReference(ctx context.Context, reference string) *extmgr.SecretReferenceView
+	// ChannelSecret is reference's value for channel's key, asked now and kept nowhere (the channel seals it): only
+	// while the owner saves or rotates that key.
+	ChannelSecret(ctx context.Context, reference, channel string) (string, error)
 }
 
 var _ launcherSecrets = (*extmgr.Manager)(nil)

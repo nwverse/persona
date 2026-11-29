@@ -20,13 +20,13 @@ import {
 export { settingsHref } from "./href";
 export { INTEGRATIONS_SETTINGS_REGISTRATION } from "./integrations-registration";
 
-export type CoreTab = "general" | "persona" | "prompts" | "notifications" | "models" | "agents" | "integrations" | "channels" | "connectors" | "sources" | "extensions" | "shortcuts" | "advanced" | "devices" | "hub" | "managers" | "knowledge" | "avatar" | "labs";
+export type CoreTab = "general" | "messaging" | "persona" | "prompts" | "notifications" | "models" | "agents" | "integrations" | "channels" | "connectors" | "sources" | "extensions" | "shortcuts" | "advanced" | "devices" | "hub" | "managers" | "knowledge" | "avatar" | "labs";
 /** A feature module's category (core/module-host.ts `settingsTabs`): its key, never a core one. */
 export type ModuleTab = string & { readonly moduleTab?: never };
 /** A category: one of the core's, or an enabled module's. */
 export type Tab = CoreTab | ModuleTab;
 /** The core's categories (core/module-host.ts CORE_SETTINGS_TABS names the same; nav.test.ts keeps them in step). */
-export const TABS: CoreTab[] = ["general", "persona", "prompts", "notifications", "models", "agents", "integrations", "channels", "connectors", "sources", "extensions", "shortcuts", "advanced", "devices", "hub", "managers", "knowledge", "avatar", "labs"];
+export const TABS: CoreTab[] = ["general", "messaging", "persona", "prompts", "notifications", "models", "agents", "integrations", "channels", "connectors", "sources", "extensions", "shortcuts", "advanced", "devices", "hub", "managers", "knowledge", "avatar", "labs"];
 export const AGENT_KINDS = ["claude", "codex", "agy", "omp", "grok"] as const;
 export type AgentTab = (typeof AGENT_KINDS)[number];
 export type SettingsSection = "providers" | "model-config" | "runtimes" | "execution-channels" | "translation" | "seen-rows" | "repositories" | "knowledge-items" | AgentTab;
@@ -50,6 +50,7 @@ const LEGACY_TABS: Record<string, { tab: Tab; section: SettingsSection | null }>
 // `hint`: one short line under the category on the phone's list (#3636), so what it holds is clear without opening it.
 export const TAB_INFO: Record<CoreTab, { label: string; icon: IconName; hint: string }> = {
   general: { label: t("settings-nav.tab_general"), icon: "gear", hint: t("settings-nav.hint_general") },
+  messaging: { label: t("settings-nav.tab_messaging"), icon: "send", hint: t("settings-nav.hint_messaging") },
   persona: { label: t("settings-nav.tab_profile"), icon: "spark", hint: t("settings-nav.hint_persona") },
   avatar: { label: t("settings.avatar"), icon: "smile", hint: t("settings-nav.hint_avatar") },
   // the user's own "/" prompts, this assistant's (#7329, SavedPrompts.tsx)
@@ -84,7 +85,7 @@ export const TAB_INFO: Record<CoreTab, { label: string; icon: IconName; hint: st
 export type NavGroup = "assistant" | "device" | "hub" | "labs";
 export const NAV_GROUPS: { key: NavGroup; tabs: CoreTab[] }[] = [
   { key: "assistant", tabs: ["models", "persona", "prompts", "integrations", "channels", "connectors", "sources", "extensions", "knowledge", "agents"] },
-  { key: "device", tabs: ["general", "notifications", "shortcuts", "advanced"] },
+  { key: "device", tabs: ["general", "messaging", "notifications", "shortcuts", "advanced"] },
   { key: "hub", tabs: ["hub", "avatar"] },
   { key: "labs", tabs: ["labs"] },
 ];

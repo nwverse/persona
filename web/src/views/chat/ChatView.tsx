@@ -135,7 +135,7 @@ import { PageBoundary } from "../PageBoundary";
 import { ViewLayer } from "../session/ViewLayer";
 import { conversationTitle } from "../assistant/conversations";
 import { useDirectionName } from "../../lib/direction-names";
-import { chatPlaceIn, dropChatPlace, firstLineInView, handoffFrom, leaveChat, type ChatPlace, type HandoffFrom } from "../../lib/handoff";
+import { chatPlaceIn, dropChatPlace, firstLineInView, handoffFrom, leaveChat, openTask, type ChatPlace, type HandoffFrom } from "../../lib/handoff";
 import { externalOpening, openerOf } from "../../lib/conversation-origins";
 import { usePersona } from "../assistant/Persona";
 import { agentLabel } from "../../lib/mentions";
@@ -146,7 +146,7 @@ import { codedFailure, knownAction, refreshReadiness, type CodedFailure } from "
 import { FALLBACK_UNAVAILABLE, recoveryExhausted } from "../../lib/model-fallback";
 import { BASE } from "../../lib/base";
 import { usageLimitLabel } from "../../lib/usage-limit";
-import { displayLines, getFeedState, loadedFrom, loadFeed, loadToday, sendRouted, startOfDay, useFeed, type DisplayLine, type FeedItem } from "../../lib/feed";
+import { displayLines, getFeedState, loadedFrom, loadFeed, loadToday, routeTodoId, sendRouted, setRoute, startOfDay, useFeed, type DisplayLine, type FeedItem } from "../../lib/feed";
 import { splitBackgroundActivity } from "../../lib/quiet-activity";
 import { CardConversation } from "../../ui/AssistantCard";
 import { sessionMarkName } from "../../ui/AgentMark";
@@ -158,6 +158,7 @@ import { decisionKey, taskDecisionCards, type DecisionCard } from "../../lib/dec
 import { t } from "../../i18n";
 import { lazyDialog, lazyOverlay } from "../LazyOverlay";
 import { AssistantUpdateSlot } from "./AssistantUpdateSlot";
+import { askChoice } from "../../lib/node-ask";
 
 // The terminal view (TerminalPanel and its stream / cell parsing) loads on demand: most visits only read the chat, so it
 // stays out of the main chunk. A page that can switch to it fetches it in the background (loadTerminal below), so the
@@ -1614,11 +1615,30 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       return true;
     }
     // Routed to a task ("Tell "xx""): straight to its agent, not to Persona (docs/assistant/unified-entry.md "Routing").
-    if (assistant && out.images.length && getFeedState().routes[sid]) {
-      toast(t("chat-chatview.route_no_images"), "error");
-      return false;
+    // The route endpoint carries text only. An image or file must never silently take the main-chat fallback instead.
+    const route = assistant ? getFeedState().routes[sid] : undefined;
+    const routedFiles = /<persona-file\b/.test(out.text);
+    if (route && (out.images.length > 0 || routedFiles)) {
+      const todoId = routeTodoId(route);
+      if (!todoId) {
+        setRoute(sid, null);
+      } else {
+        const todo = getState().todos.find((row) => row.id === todoId);
+        const choice = await askChoice(
+          t("chat-chatview.route_attachment_title", { title: todo?.title ?? "" }),
+          t("chat-chatview.route_attachment_body"),
+          t("chat-chatview.route_attachment_persona"),
+          t("chat-chatview.route_attachment_task"),
+        );
+        if (choice === "secondary") {
+          openTask(todoId);
+          return false;
+        }
+        if (choice !== "primary") return false;
+        setRoute(sid, null);
+      }
     }
-    if (assistant && !out.images.length && out.text.trim() && getFeedState().routes[sid]) {
+    if (assistant && !out.images.length && !routedFiles && out.text.trim() && getFeedState().routes[sid]) {
       if (splitSkillDraft(out.text).skills.length) {
         toast(t("chat-chatview.skills_route"), "error");
         return false;
@@ -3827,13 +3847,14 @@ export function AgentDeviceMark({ session, machineName }: { session: Session; ma
   const where = t(offline ? "chat-chatview.agent_device_offline" : "chat-chatview.agent_device", { device: machineName });
   // the engine's name comes with the avatar's tables (ui/CodingAgentAvatar.tsx avatarParts); until then the Agent's own
   const parts = avatarParts.useModule();
-  const engine = parts?.resolveHostingEngine(session);
-  const agent = parts && engine ? parts.codingAgentAvatarLabel(parts.resolveCodingAgentAvatar(session), engine) : sessionMarkName(session);
+  const engine = parts?.resolveHostingEngine(session) ?? null;
+  const avatar = parts ? parts.resolveCodingAgentAvatar(session) : null;
+  const agent = parts && avatar ? (engine ? parts.codingAgentAvatarLabel(avatar, engine) : avatar.label) : sessionMarkName(session);
   const title = engine ? `${agent} · ${where}` : where;
   // the hover is cindy's sentence (with model/engine prefix when a host is present); the spoken name names all three
   return (
     <span role="img" aria-label={t("chat-chatview.agent_device_label", { agent, where })} title={title} data-agent-device={offline ? "offline" : "online"} className={cx("mr-2 inline-flex shrink-0", offline && "opacity-75")}>
-      <CodingAgentAvatar session={session} size={28} ring="page" remote decorative />
+      <CodingAgentAvatar session={session} size={22} markSize={20} ring="page" remote decorative />
     </span>
   );
 }
