@@ -492,11 +492,37 @@ class DisposableHub:
         status, body = self.api("POST", f"/api/v1/machines/{machine_id}/confirm", body={})
         check(status == 200, f"confirm {machine_id}: HTTP {status} {body[:300]}")
 
-    def disable_herdr_autostart(self, machine_id, allow_fail=False):
-        """Turn off herdr_autostart so disposable e2e nodes never spawn detached herdr daemons."""
+    def wait_manager_knows(self, machine_id, deadline, timeout=30, interval=0.25):
+        """Wait until the manager has machine_id in its own list. A computer added and confirmed through the hub reaches
+        the manager a moment later (its configuration handover): until then every per-machine route the manager answers
+        is 404 "unknown machine". GET .../herdr answers 404 only for that (it does not look at the computer's engine), so
+        it is the probe; any answer other than 200 or 404 fails at once. Returns how many reads it took."""
+        tries = [0]
+        last = [""]
+
+        def probe():
+            tries[0] += 1
+            status, body = self.api("GET", f"/api/v1/machines/{machine_id}/herdr")
+            if status == 200:
+                return tries[0]
+            check(status == 404, f"GET herdr state of {machine_id}: HTTP {status} {body[:300]}")
+            last[0] = body[:300]
+            return None
+
+        try:
+            return wait_for(f"manager knows machine {machine_id}", deadline.remaining(timeout), probe, interval=interval)
+        except TimedOut as e:
+            raise TimedOut(f"{e}: last answer HTTP 404 {last[0]}") from None
+
+    def disable_herdr_autostart(self, machine_id, deadline):
+        """Turn off herdr_autostart so disposable e2e nodes never spawn detached herdr daemons. Waits first until the
+        manager knows the computer (wait_manager_knows), then requires the switch to be accepted."""
+        reads = self.wait_manager_knows(machine_id, deadline)
         status, body = self.api("PUT", f"/api/v1/machines/{machine_id}/herdr", body={"autostart": False})
-        if not allow_fail:
-            check(status == 200, f"disable herdr autostart for {machine_id}: HTTP {status} {body[:300]}")
+        check(status == 200, f"disable herdr autostart for {machine_id}: HTTP {status} {body[:300]}")
+        state = json.loads(body)
+        check(state.get("autostart") is False, f"herdr autostart for {machine_id} is still on: {body[:300]}")
+        return reads
 
     def machines(self):
         status, body = self.api("GET", "/api/v1/machines")
@@ -1138,14 +1164,16 @@ def run_phase_b_checks(rep, hub, pg, nodes, services, bindir, work, tmp_dir, res
     delta = IsolatedNode("delta", bindir, work, tmp_dir)
     nodes["delta"] = delta
     delta.pair(delta_pair, deadline)
-    hub.disable_herdr_autostart("delta", allow_fail=True)
+    delta_known = hub.disable_herdr_autostart("delta", deadline)
     delta.start(deadline)
     hub.wait_machine_online("delta", deadline, want_online=True, want_trust="pending", timeout=60)
     r_d2b = delta.run_net(["ssh-proxy", "beta", str(http_port)], deadline)
     assert_refusal_stderr(r_d2b, "net_pending", "pending initiator delta -> beta")
     r_a2d = alpha.run_net(["ssh-proxy", "delta", str(http_port)], deadline)
     assert_refusal_stderr(r_a2d, "net_pending", "pending target alpha -> delta")
-    rep.record("refusal net_pending both directions", True, "delta->beta (net_pending), alpha->delta (net_pending)")
+    rep.record("refusal net_pending both directions", True,
+               f"delta->beta (net_pending), alpha->delta (net_pending); delta known after {delta_known} read(s), "
+               "herdr autostart off")
 
     # 5e. Refusal: offline target (stop beta's node by PID -> net_offline, then start again).
     beta.stop_node()
@@ -1398,19 +1426,21 @@ def main():
                    f"http=127.0.0.1:{http_port} tls=127.0.0.1:{tls_port} in {time.monotonic() - t0:.1f}s")
 
         # Pair and start alpha, beta, gamma in separate isolated homes without systemd.
+        known_after = {}
         for mid in ("alpha", "beta", "gamma"):
             node = IsolatedNode(mid, bindir, work, tmp_dir)
             nodes[mid] = node
             pair_url = hub.pair_link(mid, add=True, deadline=deadline)
             node.pair(pair_url, deadline)
             hub.confirm_machine(mid)
-            hub.disable_herdr_autostart(mid)
+            known_after[mid] = hub.disable_herdr_autostart(mid, deadline)
             node.start(deadline)
 
         for mid in ("alpha", "beta", "gamma"):
             m = hub.wait_machine_online(mid, deadline, want_online=True, want_trust="")
             rep.record(f"node {mid} paired, confirmed and online", True,
-                       f"transport={m.get('transport') or m.get('kind')}")
+                       f"transport={m.get('transport') or m.get('kind')}, manager knew it after "
+                       f"{known_after[mid]} read(s), herdr autostart off")
 
         # Set gamma to trust=work at run time via manager.json + live devices.config handover.
         t0 = time.monotonic()
