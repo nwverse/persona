@@ -148,7 +148,7 @@ func (s *Service) loadChannelAdmissionsLocked(ctx context.Context, st channelAdm
 		ref := threadBindingRef{channel: row.Channel, topic: channelTopicID{value: row.Topic}, channelGeneration: c.bindings.generation(row.Channel)}
 		a := channelAdmission{store: st, seq: row.Seq, reservation: c.bindings.reserve(ref)}
 		c.admissions[row.Seq] = struct{}{}
-		go a.run(s, st)
+		go a.run(s)
 	}
 	c.admissionsLoaded = true
 	return nil
