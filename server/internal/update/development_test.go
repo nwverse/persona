@@ -145,6 +145,24 @@ while not pathlib.Path(os.environ["FIXTURE_DUMP_CONTINUE"]).exists():
 	if err != nil || logErr != nil || !strings.Contains(string(log), private) {
 		t.Fatalf("missing private diagnostics: %v, %v", err, logErr)
 	}
+
+	t.Run("inspect without writing to the runtime or snapshot store", func(t *testing.T) {
+		work := filepath.Join(home, "browse-work")
+		cfg := &DevelopmentConfig{Backup: DevelopmentBackupConfig{Directory: store}}
+		for _, operation := range []string{"backup_scope", "backup_entries"} {
+			var result json.RawMessage
+			if err := DevelopmentRequest(ctx, cfg, work, operation,
+				map[string]any{"runtime": home, "path": "uploads", "backup_id": saved.ID}, &result, nil, nil); err != nil {
+				t.Fatalf("%s: %v", operation, err)
+			}
+			if !strings.Contains(string(result), `"name": "attachment"`) || strings.Contains(string(result), "fixture-db") {
+				t.Fatalf("%s returned unexpected metadata", operation)
+			}
+		}
+		if _, err := os.Lstat(work); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("inspection created persistent helper state: %v", err)
+		}
+	})
 }
 
 func assertDevelopmentArchiveMembers(t *testing.T, archive string, want []string) {
