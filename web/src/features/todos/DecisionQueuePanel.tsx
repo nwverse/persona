@@ -1,8 +1,8 @@
-// Single-screen Decision Queue panel strictly gated behind `todos_v2 === true` (#15757).
+// Single-screen Decision Queue panel strictly gated behind `todos_v2 === true` (#15757, #18345).
 // Lets the owner resolve multiple pending decisions in one batch via POST /api/v1/todos/decisions/batch:
 // - Mode A: pick an explicit option per item (never pre-selected or auto-picked).
-// - Mode B: check one or more items and apply or directly submit a shared custom reply.
-// Surfaces per-item partial success/failure results returned by the server.
+// - Mode B: check one or more items and type a shared reply that submits directly with the batch.
+// Binds drafts, two-step confirmation, and results to each item's displayed ask round (`expected_ask_id` / `expected_asked_at`).
 import { useEffect, useMemo, useState } from "react";
 import { t } from "../../i18n";
 import { errorText } from "../../lib/api";
@@ -22,6 +22,7 @@ import {
 } from "../../lib/todos";
 import { Button, cx, Dialog } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
+import { EvidenceLink } from "../../views/assistant/EvidenceLink";
 
 export type DecisionDraftChoice =
   | { kind: "option"; value: string }
@@ -41,12 +42,25 @@ export function decisionQueueCandidates(todos: readonly Todo[]): Todo[] {
   });
 }
 
-function decisionRoundKey(todo: string, askedAt?: string) {
-  return JSON.stringify([todo, askedAt]);
+function decisionAskId(todo: Todo, ask?: TodoAsk): string | undefined {
+  if (!ask?.asked_at) return undefined;
+  const projected = todo.view?.asks?.find(
+    (item) => item.home === "todo" && item.kind === "decision" && item.round === ask.asked_at,
+  );
+  return projected?.id || undefined;
 }
 
-function decisionKey(todo: Todo) {
-  return decisionRoundKey(todo.id, todo.ask?.asked_at);
+function decisionRoundKey(todoId: string, askedAt?: string, askId?: string): string {
+  return JSON.stringify([todoId, askedAt ?? "", askId ?? ""]);
+}
+
+function decisionKey(todo: Todo): string {
+  const ask = openAsk(todo);
+  return decisionRoundKey(todo.id, ask?.asked_at, decisionAskId(todo, ask));
+}
+
+function isTwoStepDecision(ask?: TodoAsk): boolean {
+  return ask?.why_owner === "irreversible" || ask?.why_owner === "visible_to_others";
 }
 
 /** Build the ordered batch payload from explicit per-item choices and checked items covered by the shared reply. */
@@ -63,7 +77,12 @@ function buildDecisionBatchItems(
     const ask = openAsk(td);
     const key = decisionKey(td);
     if (!ask || settledRounds.has(key)) continue;
-    const target = { todo_id: td.id, expected_asked_at: ask.asked_at };
+    const askId = decisionAskId(td, ask);
+    const target: Pick<TodoDecisionBatchItem, "todo_id" | "expected_ask_id" | "expected_asked_at"> = {
+      todo_id: td.id,
+      expected_asked_at: ask.asked_at,
+      ...(askId ? { expected_ask_id: askId } : {}),
+    };
     const explicit = choices.get(key);
     if (explicit) {
       if (explicit.kind === "option" && explicit.value.trim()) {
@@ -84,6 +103,7 @@ export interface DecisionQueuePanelProps {
   open: boolean;
   items: readonly Todo[];
   onClose: () => void;
+  onOpenTodo?: (todoId: string) => void;
   onRefresh?: () => void | Promise<void>;
   onSubmitBatch?: (items: readonly TodoDecisionBatchItem[]) => Promise<TodoDecisionBatchResponse>;
   onFetchGroups?: (signal?: AbortSignal) => Promise<TodoDecisionGroupsResponse>;
@@ -118,15 +138,18 @@ export function DecisionQueuePanel({
   open,
   items,
   onClose,
+  onOpenTodo,
   onRefresh,
   onSubmitBatch = submitTodoDecisionsBatch,
   onFetchGroups = fetchTodoDecisionGroups,
 }: DecisionQueuePanelProps) {
-  // Choices, checkboxes, and results belong to the displayed ask round.
+  // Choices, checkboxes, and results belong to the displayed ask round (asked_at + ask_id).
   const [choices, setChoices] = useState<Map<string, DecisionDraftChoice>>(() => new Map());
   const [checkedRounds, setCheckedRounds] = useState<Set<string>>(() => new Set());
   const [sharedReply, setSharedReply] = useState("");
+  const [armedBatchKey, setArmedBatchKey] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
   const [requestError, setRequestError] = useState<string | null>(null);
   const [resultsByRound, setResultsByRound] = useState<Map<string, TodoDecisionBatchResult>>(() => new Map());
   const [lastSummary, setLastSummary] = useState<{ succeeded: number; failed: number } | null>(null);
@@ -138,6 +161,7 @@ export function DecisionQueuePanel({
     setChoices(new Map());
     setCheckedRounds(new Set());
     setSharedReply("");
+    setArmedBatchKey(null);
     setRequestError(null);
     setResultsByRound(new Map());
     setLastSummary(null);
@@ -174,11 +198,37 @@ export function DecisionQueuePanel({
     [items, choices, checkedRounds, sharedReply, settledRounds],
   );
 
+  const twoStepReadyIds = useMemo(() => {
+    const byId = new Map(items.map((td) => [td.id, td]));
+    const ids = new Set<string>();
+    for (const entry of batchPayload) {
+      const td = byId.get(entry.todo_id);
+      if (td && isTwoStepDecision(openAsk(td))) {
+        ids.add(entry.todo_id);
+      }
+    }
+    return ids;
+  }, [items, batchPayload]);
+
+  const currentBatchFingerprint = useMemo(() => JSON.stringify(batchPayload), [batchPayload]);
+  const confirmArmed = twoStepReadyIds.size > 0 && armedBatchKey === currentBatchFingerprint;
+
   const allActiveChecked =
     activeItems.length > 0 && activeItems.every((td) => checkedRounds.has(decisionKey(td)));
 
+  const clearItemError = (key: string) => {
+    setResultsByRound((prev) => {
+      const existing = prev.get(key);
+      if (!existing || existing.ok) return prev;
+      const next = new Map(prev);
+      next.delete(key);
+      return next;
+    });
+  };
+
   const toggleOption = (key: string, optionLabel: string) => {
     setRequestError(null);
+    setArmedBatchKey(null);
     setChoices((prev) => {
       const next = new Map(prev);
       const current = next.get(key);
@@ -189,44 +239,55 @@ export function DecisionQueuePanel({
       }
       return next;
     });
-    // Clear any previous error on this item once the user adjusts their choice.
-    setResultsByRound((prev) => {
+    // Selecting an explicit option moves this round out of Mode B shared-reply selection.
+    setCheckedRounds((prev) => {
       if (!prev.has(key)) return prev;
-      const next = new Map(prev);
+      const next = new Set(prev);
       next.delete(key);
       return next;
     });
-  };
-
-  const clearItemChoice = (key: string) => {
-    setChoices((prev) => {
-      if (!prev.has(key)) return prev;
-      const next = new Map(prev);
-      next.delete(key);
-      return next;
-    });
+    clearItemError(key);
   };
 
   const toggleChecked = (key: string) => {
+    setRequestError(null);
+    setArmedBatchKey(null);
+    let added = false;
     setCheckedRounds((prev) => {
       const next = new Set(prev);
-      if (next.has(key)) next.delete(key);
-      else next.add(key);
+      if (next.has(key)) {
+        next.delete(key);
+      } else {
+        next.add(key);
+        added = true;
+      }
       return next;
     });
+    if (added) {
+      setChoices((prev) => {
+        if (!prev.has(key)) return prev;
+        const next = new Map(prev);
+        next.delete(key);
+        return next;
+      });
+    }
+    clearItemError(key);
   };
 
   const selectAllActive = () => {
+    setArmedBatchKey(null);
     setCheckedRounds(new Set(activeItems.map(decisionKey)));
   };
 
   const clearChecked = () => {
+    setArmedBatchKey(null);
     setCheckedRounds(new Set());
   };
 
   const toggleGroupChecked = (groupTodos: readonly Todo[]) => {
     const activeGroupRounds = groupTodos.map(decisionKey).filter((key) => !settledRounds.has(key));
     if (activeGroupRounds.length === 0) return;
+    setArmedBatchKey(null);
     setCheckedRounds((prev) => {
       const next = new Set(prev);
       const allSelected = activeGroupRounds.every((id) => next.has(id));
@@ -276,37 +337,38 @@ export function DecisionQueuePanel({
     return out;
   }, [serverGroups, items]);
 
-  const applySharedReplyToChecked = () => {
-    const text = sharedReply.trim();
-    if (!text || checkedRounds.size === 0) return;
-    setRequestError(null);
-    setChoices((prev) => {
-      const next = new Map(prev);
-      for (const id of checkedRounds) {
-        if (!settledRounds.has(id)) {
-          next.set(id, { kind: "reply", value: text });
-        }
-      }
-      return next;
-    });
-    setResultsByRound((prev) => {
-      const next = new Map(prev);
-      for (const id of checkedRounds) {
-        if (next.get(id) && !next.get(id)!.ok) next.delete(id);
-      }
-      return next;
-    });
-    setSharedReply("");
+  const handleManualRefresh = async () => {
+    if (!onRefresh || refreshing || submitting) return;
+    setRefreshing(true);
+    setArmedBatchKey(null);
+    try {
+      await Promise.resolve(onRefresh());
+    } catch (e) {
+      setRequestError(errorText(e));
+    } finally {
+      setRefreshing(false);
+    }
   };
 
   const handleSubmit = async () => {
     if (submitting || batchPayload.length === 0) return;
+    // Two-step guard for irreversible or externally visible decisions: first press arms confirmation, second submits.
+    if (twoStepReadyIds.size > 0 && !confirmArmed) {
+      setArmedBatchKey(currentBatchFingerprint);
+      return;
+    }
+    setArmedBatchKey(null);
     setSubmitting(true);
     setRequestError(null);
     try {
       const res = await onSubmitBatch(batchPayload);
       const nextResults = new Map(resultsByRound);
-      const submittedRounds = new Map(batchPayload.map((item) => [item.todo_id, decisionRoundKey(item.todo_id, item.expected_asked_at)]));
+      const submittedRounds = new Map(
+        batchPayload.map((item) => [
+          item.todo_id,
+          decisionRoundKey(item.todo_id, item.expected_asked_at, item.expected_ask_id),
+        ]),
+      );
       const succeededRounds = new Set<string>();
       for (const r of res.results) {
         const key = submittedRounds.get(r.todo_id);
@@ -345,7 +407,10 @@ export function DecisionQueuePanel({
 
   const totalCount = activeItems.length;
   const readyCount = batchPayload.length;
-  const checkedActiveCount = activeItems.filter((td) => checkedRounds.has(decisionKey(td))).length;
+  const checkedActiveCount = activeItems.filter((td) => {
+    const key = decisionKey(td);
+    return !choices.has(key) && checkedRounds.has(key);
+  }).length;
 
   return (
     <Dialog
@@ -364,24 +429,37 @@ export function DecisionQueuePanel({
             {t("todos.decision_queue_ready_count", { ready: readyCount, total: totalCount })}
           </span>
           <div className="flex items-center gap-2">
+            {confirmArmed && (
+              <Button
+                tone="quiet"
+                disabled={submitting}
+                onClick={() => setArmedBatchKey(null)}
+                testId="decision-queue-disarm"
+              >
+                {t("common.cancel")}
+              </Button>
+            )}
             <Button tone="quiet" disabled={submitting} onClick={onClose}>
               {t("ui-atoms.close")}
             </Button>
             <Button
-              tone="primary"
+              tone={confirmArmed ? "accent" : "primary"}
               busy={submitting}
               disabled={submitting || readyCount === 0}
               onClick={() => void handleSubmit()}
               testId="decision-queue-submit"
+              aria-pressed={confirmArmed || undefined}
               className="whitespace-nowrap"
             >
-              {t("todos.decision_queue_submit", { count: readyCount })}
+              {confirmArmed
+                ? t("todos.decision_queue_confirm_submit", { count: readyCount })
+                : t("todos.decision_queue_submit", { count: readyCount })}
             </Button>
           </div>
         </div>
       }
     >
-      <div data-testid="decision-queue-panel" className="space-y-3">
+      <div data-testid="decision-queue-panel" data-confirm-armed={confirmArmed ? "true" : undefined} className="space-y-3">
         {/* Subtitle + multi-select controls */}
         <div className="flex flex-wrap items-center justify-between gap-2">
           <p className="text-submeta leading-snug text-ink-3">
@@ -410,6 +488,20 @@ export function DecisionQueuePanel({
             </div>
           )}
         </div>
+
+        {/* Two-step confirmation banner when armed for irreversible / externally visible decisions */}
+        {confirmArmed && (
+          <div
+            role="status"
+            data-testid="decision-queue-confirm-banner"
+            className="flex items-start gap-2 rounded-control border border-attention/40 bg-field px-3 py-2 text-submeta text-ink shadow-hairline"
+          >
+            <Icon name="shieldAlert" size={14} stroke={2.1} className="mt-0.5 shrink-0 text-attention" />
+            <span className="min-w-0 flex-1 leading-snug [overflow-wrap:anywhere]">
+              {t("todos.decision_queue_confirm_banner", { count: twoStepReadyIds.size })}
+            </span>
+          </div>
+        )}
 
         {/* Batch feedback banner */}
         {requestError && (
@@ -457,10 +549,16 @@ export function DecisionQueuePanel({
                 const choice = choices.get(key);
                 const checked = checkedRounds.has(key);
                 const options = decisionOptions(ask);
+                const optionConsequences = options.filter(
+                  (opt) => typeof opt.leads_to === "string" && opt.leads_to.trim().length > 0,
+                );
                 const questionText = ask?.question?.trim() || ask?.verdict || "";
                 const recommendLabel = ask?.recommend?.trim() || "";
+                const twoStep = isTwoStepDecision(ask);
+                const itemArmed = confirmArmed && twoStepReadyIds.has(td.id);
                 const willUseSharedReply =
                   !settled && !choice && checked && sharedReply.trim().length > 0;
+                const isStaleConflict = Boolean(result && !result.ok && result.status === 409);
 
                 return (
                   <div
@@ -468,15 +566,21 @@ export function DecisionQueuePanel({
                     data-testid="decision-queue-item"
                     data-todo-id={td.id}
                     data-settled={settled ? "true" : undefined}
+                    data-two-step={twoStep ? ask?.why_owner : undefined}
+                    data-confirm-armed={itemArmed ? "true" : undefined}
                     className={cx(
                       "rounded-control border p-3 transition-colors",
                       settled
                         ? "border-green/30 bg-inset"
-                        : result && !result.ok
-                          ? "border-red/40 bg-surface"
-                          : choice || willUseSharedReply
-                            ? "border-accent/50 bg-accent-tint"
-                            : "border-line bg-surface",
+                        : isStaleConflict
+                          ? "border-attention/50 bg-field shadow-hairline"
+                          : result && !result.ok
+                            ? "border-red/40 bg-surface"
+                            : itemArmed
+                              ? "border-attention/60 bg-field ring-1 ring-attention/40"
+                              : choice || willUseSharedReply
+                                ? "border-accent/50 bg-accent-tint"
+                                : "border-line bg-surface",
                     )}
                   >
                     <div className="flex items-start gap-2.5">
@@ -491,10 +595,53 @@ export function DecisionQueuePanel({
                         className="mt-0.5 size-4 shrink-0 cursor-pointer accent-accent disabled:opacity-40"
                       />
                       <div className="min-w-0 flex-1">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className={cx("min-w-0 truncate text-meta font-semibold", settled ? "text-ink-2" : "text-ink")}>
-                            {td.title}
-                          </span>
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                            {onOpenTodo ? (
+                              <button
+                                type="button"
+                                data-testid="decision-queue-open-todo"
+                                data-todo-id={td.id}
+                                disabled={submitting}
+                                onClick={() => onOpenTodo(td.id)}
+                                title={t("assistant-brief.open_row", { title: td.title })}
+                                aria-label={t("assistant-brief.open_row", { title: td.title })}
+                                className={cx(
+                                  "touch-hit group inline-flex min-w-0 max-w-full items-center gap-1 rounded-sm text-left text-meta font-semibold transition-colors hover:text-accent-ink hover:underline focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-50",
+                                  settled ? "text-ink-2" : "text-ink",
+                                )}
+                              >
+                                <span className="truncate">{td.title}</span>
+                                <Icon
+                                  name="chevronRight"
+                                  size={12}
+                                  stroke={2}
+                                  className="shrink-0 text-ink-3 transition-colors group-hover:text-accent-ink"
+                                />
+                              </button>
+                            ) : (
+                              <span
+                                className={cx(
+                                  "min-w-0 truncate text-meta font-semibold",
+                                  settled ? "text-ink-2" : "text-ink",
+                                )}
+                              >
+                                {td.title}
+                              </span>
+                            )}
+                            {twoStep && !settled && (
+                              <span
+                                data-testid="decision-queue-caution-badge"
+                                data-why-owner={ask?.why_owner}
+                                className="inline-flex shrink-0 items-center gap-1 rounded-chip bg-field px-1.5 py-0.5 text-xs font-medium whitespace-nowrap text-attention shadow-hairline"
+                              >
+                                <Icon name="shieldAlert" size={11} stroke={2.1} className="shrink-0" />
+                                {ask?.why_owner === "irreversible"
+                                  ? t("todos.decision_queue_irreversible")
+                                  : t("todos.decision_queue_visible_to_others")}
+                              </span>
+                            )}
+                          </div>
                           {settled && (
                             <span
                               data-testid="decision-queue-item-ok"
@@ -507,7 +654,7 @@ export function DecisionQueuePanel({
                         </div>
 
                         {questionText && (
-                          <p className="mt-1 text-submeta leading-snug text-ink-2">
+                          <p className="mt-1 text-submeta leading-snug text-ink-2 [overflow-wrap:anywhere]">
                             {questionText}
                           </p>
                         )}
@@ -529,7 +676,6 @@ export function DecisionQueuePanel({
                                   data-option={opt.label}
                                   aria-pressed={selected}
                                   disabled={submitting}
-                                  title={opt.leads_to || opt.label}
                                   onClick={() => toggleOption(key, opt.label)}
                                   className={cx(
                                     "touch-hit inline-flex max-w-full items-center gap-1.5 rounded-control border px-2.5 py-1 text-submeta font-medium whitespace-nowrap transition-colors focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-50",
@@ -558,6 +704,28 @@ export function DecisionQueuePanel({
                           </div>
                         )}
 
+                        {/* Visible option consequences (leads_to) directly under the options */}
+                        {!settled && optionConsequences.length > 0 && (
+                          <ul
+                            data-testid="decision-queue-leads"
+                            className="mt-1.5 flex min-w-0 flex-col gap-0.5 text-submeta text-ink-2"
+                          >
+                            {optionConsequences.map((opt) => (
+                              <li key={opt.label} className="[overflow-wrap:anywhere]">
+                                <span className="font-medium text-ink">{opt.label}</span>
+                                {t("assistant-decisionrow.leads_to", { leads: opt.leads_to! })}
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+
+                        {/* Clickable evidence link (PR / Issue / safe URL) directly under the options */}
+                        {ask?.link && (
+                          <div data-testid="decision-queue-evidence" className="mt-1.5">
+                            <EvidenceLink link={ask.link} todoId={td.id} />
+                          </div>
+                        )}
+
                         {/* Recommendation hint when there are no structured option buttons */}
                         {!settled && options.length === 0 && recommendLabel && (
                           <p className="mt-1.5 text-submeta text-ink-3">
@@ -565,20 +733,20 @@ export function DecisionQueuePanel({
                           </p>
                         )}
 
-                        {/* Staged custom reply pill (Mode B) */}
-                        {!settled && choice?.kind === "reply" && (
+                        {/* Pending shared reply preview when checked + shared reply typed (Mode B) */}
+                        {willUseSharedReply && (
                           <div
-                            data-testid="decision-queue-item-reply"
-                            className="mt-2 flex items-center justify-between gap-2 rounded-control border border-accent/30 bg-inset px-2.5 py-1 text-submeta text-ink"
+                            data-testid="decision-queue-item-shared-preview"
+                            className="mt-2 flex items-center justify-between gap-2 rounded-control border border-accent/30 bg-inset px-2.5 py-1 text-submeta text-accent-ink"
                           >
                             <span className="min-w-0 truncate">
-                              {t("todos.decision_queue_reply_preview", { reply: choice.value })}
+                              {t("todos.decision_queue_shared_preview", { reply: sharedReply.trim() })}
                             </span>
                             <button
                               type="button"
                               aria-label={t("todos.decision_queue_clear_choice")}
                               disabled={submitting}
-                              onClick={() => clearItemChoice(key)}
+                              onClick={() => toggleChecked(key)}
                               className="touch-hit shrink-0 text-ink-3 hover:text-ink"
                             >
                               <Icon name="x" size={12} />
@@ -586,18 +754,34 @@ export function DecisionQueuePanel({
                           </div>
                         )}
 
-                        {/* Pending shared reply preview when checked + shared reply typed */}
-                        {willUseSharedReply && (
-                          <p
-                            data-testid="decision-queue-item-shared-preview"
-                            className="mt-1.5 truncate text-submeta text-accent-ink"
+                        {/* Per-item server error / stale round conflict feedback */}
+                        {isStaleConflict && result ? (
+                          <div
+                            role="alert"
+                            data-testid="decision-queue-item-error"
+                            data-conflict="stale"
+                            className="mt-1.5 flex flex-wrap items-center justify-between gap-2 rounded-control border border-attention/40 bg-field px-2.5 py-1.5 text-submeta shadow-hairline"
                           >
-                            {t("todos.decision_queue_shared_preview", { reply: sharedReply.trim() })}
-                          </p>
-                        )}
-
-                        {/* Per-item server error feedback */}
-                        {result && !result.ok && (
+                            <span className="min-w-0 flex-1 text-ink [overflow-wrap:anywhere]">
+                              <span className="font-medium text-attention">
+                                {t("todos.decision_queue_stale_conflict")}
+                              </span>
+                              {result.error ? `${t("assistant-decisionrow.separator")}${result.error}` : ""}
+                            </span>
+                            {onRefresh && (
+                              <Button
+                                tone="secondary"
+                                size="sm"
+                                disabled={submitting || refreshing}
+                                busy={refreshing}
+                                testId="decision-queue-refresh-stale"
+                                onClick={() => void handleManualRefresh()}
+                              >
+                                {t("todos.decision_queue_refresh")}
+                              </Button>
+                            )}
+                          </div>
+                        ) : result && !result.ok ? (
                           <p
                             role="alert"
                             data-testid="decision-queue-item-error"
@@ -605,7 +789,7 @@ export function DecisionQueuePanel({
                           >
                             {result.error || t("todos.decision_queue_item_failed")}
                           </p>
-                        )}
+                        ) : null}
                       </div>
                     </div>
                   </div>
@@ -678,7 +862,7 @@ export function DecisionQueuePanel({
           </div>
         )}
 
-        {/* Mode B: shared custom reply composer for checked items */}
+        {/* Mode B: direct shared custom reply composer for checked items */}
         {activeItems.length > 0 && (
           <div className="rounded-control border border-line bg-inset p-2.5">
             <label
@@ -687,7 +871,7 @@ export function DecisionQueuePanel({
             >
               {t("todos.decision_queue_shared_label", { count: checkedActiveCount })}
             </label>
-            <div className="mt-1.5 flex flex-wrap items-center gap-2">
+            <div className="mt-1.5 flex items-center gap-2">
               <input
                 id="decision-queue-shared-reply"
                 data-testid="decision-queue-shared-reply"
@@ -695,26 +879,34 @@ export function DecisionQueuePanel({
                 value={sharedReply}
                 disabled={submitting}
                 placeholder={t("todos.decision_queue_shared_placeholder")}
-                onChange={(e) => setSharedReply(e.target.value)}
+                onChange={(e) => {
+                  setSharedReply(e.target.value);
+                  setArmedBatchKey(null);
+                }}
                 onKeyDown={(e) => {
                   if (e.nativeEvent.isComposing) return;
                   if (e.key === "Enter" && checkedActiveCount > 0 && sharedReply.trim()) {
                     e.preventDefault();
-                    applySharedReplyToChecked();
+                    void handleSubmit();
                   }
                 }}
                 className="h-8 min-w-0 flex-1 rounded-control border border-line bg-surface px-2.5 text-meta text-ink placeholder:text-ink-3 focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-50"
               />
-              <Button
-                tone="secondary"
-                size="sm"
-                disabled={submitting || checkedActiveCount === 0 || !sharedReply.trim()}
-                onClick={applySharedReplyToChecked}
-                testId="decision-queue-apply-reply"
-                className="whitespace-nowrap"
-              >
-                {t("todos.decision_queue_apply_reply", { count: checkedActiveCount })}
-              </Button>
+              {sharedReply.length > 0 && (
+                <button
+                  type="button"
+                  data-testid="decision-queue-clear-shared"
+                  aria-label={t("todos.decision_queue_clear_choice")}
+                  disabled={submitting}
+                  onClick={() => {
+                    setSharedReply("");
+                    setArmedBatchKey(null);
+                  }}
+                  className="touch-hit inline-flex size-8 shrink-0 items-center justify-center rounded-control text-ink-3 transition-colors hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-40"
+                >
+                  <Icon name="x" size={14} />
+                </button>
+              )}
             </div>
           </div>
         )}

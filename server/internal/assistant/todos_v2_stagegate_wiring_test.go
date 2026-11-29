@@ -71,7 +71,9 @@ func TestTodosV2StageGateEarlyUnlockOnPROpenAndClosedPRRejected(t *testing.T) {
 	root := createRequestAndPiece(t, s, "conv1", "Feature", "", "", nil)
 	pre := createRequestAndPiece(t, s, "conv1", "Backend PR", "", root.ID, nil)
 	dep := createRequestAndPiece(t, s, "conv1", "E2E verification", "", root.ID, []string{pre.ID})
-	s.syncAfterBlockers(ctx, dep.ID, dep.After, "pr_open", nil)
+	if err := writeAfterBlockers(ctx, st, dep, dep.After, "pr_open", nil, time.Now()); err != nil {
+		t.Fatalf("save explicit stage binding: %v", err)
+	}
 
 	// While upstream is only in develop (linked agent, no PR), dep waits.
 	s.todos.mu.Lock()
@@ -300,15 +302,17 @@ func TestTodosV2StageGateLosslessRollbackToggle(t *testing.T) {
 
 	// Flag on -> early unlock ready.
 	setTodosV2Enabled(t, s, true)
-	s.syncAfterBlockers(ctx, dep.ID, dep.After, "pr_open", nil)
+	if err := writeAfterBlockers(ctx, st, dep, dep.After, "pr_open", nil, time.Now()); err != nil {
+		t.Fatalf("save explicit stage binding: %v", err)
+	}
 	if _, ready, err := s.checkTodoAfterReady(ctx, dep); err != nil || !ready {
 		t.Fatalf("flag=true = (%v, %v), want (true, nil)", ready, err)
 	}
 
-	// Rollback flag off -> immediately reverts to not ready without side effects.
+	// The saved stage rule still applies after the view rolls back.
 	setTodosV2Enabled(t, s, false)
-	if _, ready, err := s.checkTodoAfterReady(ctx, dep); err != nil || ready {
-		t.Fatalf("flag=false after rollback = (%v, %v), want (false, nil)", ready, err)
+	if _, ready, err := s.checkTodoAfterReady(ctx, dep); err != nil || !ready {
+		t.Fatalf("flag=false after rollback = (%v, %v), want (true, nil)", ready, err)
 	}
 }
 

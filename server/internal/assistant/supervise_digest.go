@@ -935,11 +935,11 @@ func (s *Service) todoReadyDigestEntry(ctx context.Context, g superviseSignal, w
 	if !ok || t.DoneAt != nil {
 		return prompts.SuperviseEntry{}, false, false
 	}
-	prereqs, ready, err := s.checkTodoAfterReady(ctx, t)
+	prereqs, key, err := s.checkTodoAfterReadyRound(ctx, t)
 	if err != nil {
 		return prompts.SuperviseEntry{}, false, true
 	}
-	if !ready || todoReadyKey(t) != g.Key {
+	if key == "" || key != g.Key {
 		return prompts.SuperviseEntry{}, false, false
 	}
 	var doneWhen []string
@@ -953,6 +953,7 @@ func (s *Service) todoReadyDigestEntry(ctx context.Context, g superviseSignal, w
 		DoneWhen: doneWhen,
 		Link:     todoLink(web, t.ID),
 		Quiet:    t.Quiet,
+		Detail:   g.Detail,
 		TodoReady: &prompts.SuperviseTodoReady{
 			PartOf:    t.PartOf,
 			Notes:     clip(strings.TrimSpace(t.Notes), 2000),

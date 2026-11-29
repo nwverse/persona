@@ -221,7 +221,9 @@ func managerSentTypes(t *testing.T) []string {
 							t.Errorf("%s %s: broadcastExtension of a kind the test cannot read", name, fn.Name.Name)
 						}
 					case pkg == "assistant" && recv != nil && recv.Name == "s" && len(call.Args) == 2 &&
-						(sel.Sel.Name == "event" || (sel.Sel.Name == "broadcastEvent" && fn.Name.Name != "event")),
+						(sel.Sel.Name == "event" || (sel.Sel.Name == "broadcastEvent" && fn.Name.Name != "event" && fn.Name.Name != "conversationEvent")),
+						// a typed event with a conversation's content: (ctx, conversation, event)
+						pkg == "assistant" && recv != nil && recv.Name == "s" && sel.Sel.Name == "conversationEvent" && len(call.Args) == 3,
 						// a package moved out of assistant sends through the Host's Event, with the same two arguments
 						pkg == "assistant/saved" && sel.Sel.Name == "Event" && len(call.Args) == 2,
 						// These modules send through their Host the same way (their event, as the assistant's).

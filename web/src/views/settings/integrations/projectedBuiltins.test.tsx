@@ -19,11 +19,16 @@ const work = "work";
 const shared = "shared-notes";
 const roster = { default: home, managers: [home, work].map((id) => ({ id, name: id, online: true, integrations_projection_v1: true })) };
 const projection = "/assistant/integrations";
-const detailFixtures: Record<string, unknown> = {
-  ...fixture.details,
-  "/connector/lark": fixture.details["/service/lark"],
-  "/connector/imessage": fixture.details["/extension/imessage"],
-};
+const catalogFixture = fixture.cases.find(({ expected }) => expected.catalog)?.expected.catalog;
+const detailFixtures: Record<string, unknown> = {};
+for (const { expected: { detail } } of fixture.cases) {
+  if (detail) {
+    const { kind, id } = detail.item.ref;
+    detailFixtures[`/${kind}/${id}`] = detail;
+  }
+}
+detailFixtures["/connector/lark"] = detailFixtures["/service/lark"];
+detailFixtures["/connector/imessage"] = detailFixtures["/extension/imessage"];
 
 let host: HTMLDivElement;
 let root: Root;
@@ -52,8 +57,10 @@ function fixtureHub(address: string, init?: RequestInit) {
     config: { folder: configs[owner ?? home] }, form: { fields: [{ name: "folder", title: "Folder", type: "string", required: true }] },
     ui: [{ id: "workspace", title: "Workspace" }],
   });
-  if (path === projection) return ok(owner === work ? { ...fixture.catalog, items: [item] }
-    : { ...fixture.catalog, items: [...fixture.catalog.items, item] });
+  if (path === projection) {
+    if (!catalogFixture) throw new Error("Missing built-in integration catalog fixture");
+    return ok({ ...catalogFixture, items: owner === work ? [item] : [...catalogFixture.items, item] });
+  }
   if (path === `${projection}/extension/${shared}`) return ok({ item, availability: [], sections: [
     { kind: "lifecycle", ref: item.ref, availability: { state: "available" }, edit: "settings" },
     { kind: "extension_configuration", ref: item.ref, availability: { state: "available" }, edit: "settings", configuration_groups: ["general"] },

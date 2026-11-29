@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 )
 
 // Pure, extensible pull-based blocker evaluation engine for todos_v2 (#15731).
@@ -50,6 +51,7 @@ type todoBlockerRecord struct {
 	ConditionJSON string `json:"condition_json,omitempty"`
 	State         string `json:"state"`
 	Attempts      int    `json:"attempts,omitempty"`
+	waitSince     time.Time
 }
 
 type todoBlockerTodoFact struct {
@@ -61,12 +63,18 @@ type todoBlockerTodoFact struct {
 	Contracts       []string `json:"contracts,omitempty"`
 	HasActiveAgent  bool     `json:"has_active_agent,omitempty"`
 	HasOpenDecision bool     `json:"has_open_decision,omitempty"`
+	reopenedAt      time.Time
 }
 
 type todoBlockerPRFact struct {
-	URL    string `json:"url"`
-	State  string `json:"state"`
-	Merged bool   `json:"merged,omitempty"`
+	URL       string    `json:"url"`
+	State     string    `json:"state"`
+	Merged    bool      `json:"merged,omitempty"`
+	CheckedAt time.Time `json:"checked_at,omitzero"`
+}
+
+func (f todoBlockerPRFact) merged() bool {
+	return f.Merged || strings.EqualFold(strings.TrimSpace(f.State), "merged")
 }
 
 type todoBlockerMergeTrainFact struct {
@@ -535,10 +543,17 @@ func resolveExternalPRBlocker(b todoBlockerRecord, facts todoBlockerFactSnapshot
 		return todoBlockerResolution{Resolved: false, Reason: "pr_not_found"}, nil
 	}
 	state := strings.ToLower(strings.TrimSpace(pr.State))
-	if pr.Merged || state == "merged" {
+	if pr.merged() {
 		return todoBlockerResolution{Resolved: true, Reason: "pr_merged"}, nil
 	}
 	if state == "closed" {
+		waitSince := b.waitSince
+		if reopened := facts.Todos[b.TodoID].reopenedAt; reopened.After(waitSince) {
+			waitSince = reopened
+		}
+		if pr.CheckedAt.Before(waitSince) {
+			return todoBlockerResolution{Reason: "pr_observation_predates_wait"}, nil
+		}
 		if cond.RequireMerged {
 			return todoBlockerResolution{Resolved: false, Escalate: true, Reason: "pr_closed_without_merge"}, nil
 		}

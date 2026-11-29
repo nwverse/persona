@@ -345,6 +345,9 @@ fields in the alphabetical order of their JSON names so the bytes stay those of 
 (`TestHubEventsMatchTheirMapBytes`); `Hub.broadcast` reads a typed event's type and card through `proto.HubEvent`.
 P7b adds `revs`, `conversation_deleted` and `hub_restarting` there, and `fleet` and `hub_update`, whose payloads are the
 hub's own types, in `server/internal/hub/hub_events.go`.
+P7c types the assistant's core events in `server/internal/assistantwire/assistant_events.go`: `todos` and `directions`
+(`ChangedEvent`), `interaction_reanswered` and `assistant_view`, the last through `Service.conversationEvent`, which keeps
+the deleted-conversation check; the remaining `task_plan` maps use the existing `TaskPlanEvent`.
 Generating the clients' decoders from an events schema under schema/wire follows once `Machine`, `Session` and
 `Interaction` have schemas of their own.
 

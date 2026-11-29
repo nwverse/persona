@@ -365,22 +365,27 @@ func (s *Service) evaluateTodoAfterStageGate(ctx context.Context, candidate Todo
 // checkTodoAfterReady checks whether candidate is an open, unstarted dependent to-do whose after prerequisites are
 // all satisfied, distinguishing a transient store read failure (err != nil) from a genuinely unready/ineligible to-do.
 func (s *Service) checkTodoAfterReady(ctx context.Context, candidate Todo) ([]prompts.SupervisePrerequisite, bool, error) {
+	prereqs, key, err := s.checkTodoAfterReadyRound(ctx, candidate)
+	return prereqs, key != "", err
+}
+
+func (s *Service) checkTodoAfterReadyRound(ctx context.Context, candidate Todo) ([]prompts.SupervisePrerequisite, string, error) {
 	if candidate.DoneAt != nil || candidate.Cancelled() || candidate.StartError != "" ||
 		candidate.isConcern() || isAskTodo(candidate.ID) {
-		return nil, false, nil
+		return nil, "", nil
 	}
 	if todoHasActiveAgent(candidate) || len(cleanIDs(candidate.After)) == 0 {
-		return nil, false, nil
+		return nil, "", nil
 	}
 	task, err := s.readinessPlan(ctx, candidate)
 	if err != nil || task.Queue != nil && (task.RequestGate != "" || task.Queue.Workspace != nil) {
-		return nil, false, err
+		return nil, "", err
 	}
 	result, err := s.readTodoReadiness(ctx, candidate, task, false)
 	if err != nil || !result.ready() {
-		return nil, false, err
+		return nil, "", err
 	}
-	return result.prerequisites, true, nil
+	return result.prerequisites, s.todoReadyRound(candidate, result.blockerRound), nil
 }
 
 // todoAfterReadyState is checkTodoAfterReady when callers only need a boolean readiness verdict.
@@ -449,6 +454,25 @@ func todoReadyKey(candidate Todo) string {
 	key := "after:" + strings.Join(ids, ",")
 	if candidate.ReopenedAt != nil && !candidate.ReopenedAt.IsZero() {
 		key += "@reopen:" + candidate.ReopenedAt.UTC().Truncate(time.Microsecond).Format(time.RFC3339Nano)
+	}
+	return key
+}
+
+// Mirrors and the live After graph describe the same dependency. Only an upstream
+// reopen or a distinct non-mirror blocker resolution starts a new readiness round.
+func (s *Service) todoReadyRound(candidate Todo, blockerRound string) string {
+	key := todoReadyKey(candidate)
+	ids := cleanIDs(candidate.After)
+	slices.Sort(ids)
+	s.todos.mu.RLock()
+	for _, id := range ids {
+		if dep := s.todos.todos[id]; dep != nil && dep.ReopenedAt != nil {
+			key += "@" + id + ":" + dep.ReopenedAt.UTC().Truncate(time.Microsecond).Format(time.RFC3339Nano)
+		}
+	}
+	s.todos.mu.RUnlock()
+	if blockerRound != "" {
+		key += "@blocker:" + blockerRound
 	}
 	return key
 }
@@ -652,31 +676,34 @@ func (s *Service) pruneTodoReadyWakes(ctx context.Context) {
 // maybeEmitTodoReady evaluates candidate and, if ready and not already woken for its current after set, queues a
 // todo_ready supervision signal for its owning supervisor conversation.
 func (s *Service) maybeEmitTodoReady(ctx context.Context, candidate Todo) {
-	prereqs, ready := s.todoAfterReadyState(ctx, candidate)
-	if !ready {
-		return
-	}
-	key := todoReadyKey(candidate)
-	recorded, err := s.todoReadyWakeRecorded(ctx, candidate.ID, key)
+	g, recorded, err := s.todoReadySignal(ctx, candidate)
 	if err != nil {
-		s.logf("todo_ready: check wake marker for %s: %v", candidate.ID, err)
+		s.logf("todo_ready: check wake for %s: %v", candidate.ID, err)
 		return
 	}
-	if recorded {
-		return
+	if g.Kind != "" && !recorded {
+		s.signal(g)
 	}
-	cfg := s.settings(ctx)
-	to := s.todoReadySupervisor(ctx, cfg, candidate)
+}
+
+func (s *Service) todoReadySignal(ctx context.Context, candidate Todo) (superviseSignal, bool, error) {
+	prereqs, key, err := s.checkTodoAfterReadyRound(ctx, candidate)
+	if err != nil || key == "" {
+		return superviseSignal{}, false, err
+	}
+	if recorded, err := s.todoReadyWakeRecorded(ctx, candidate.ID, key); recorded || err != nil {
+		return superviseSignal{}, recorded, err
+	}
 	// The sweep takes a snapshot before reading the plans and prerequisites. A workspace waiter can
 	// finish its automatic dispatch in the meantime. Its cleared queue is no longer a request to start it.
 	if s.isWorkspaceDispatching(candidate.ID) {
-		return
+		return superviseSignal{}, false, nil
 	}
 	current, ok := s.todoNow(candidate.ID)
 	if !ok || current.DoneAt != nil || current.Cancelled() || current.StartError != "" || todoHasActiveAgent(current) ||
 		current.PlanID != candidate.PlanID || current.Origin != candidate.Origin || current.PartOf != candidate.PartOf ||
-		todoReadyKey(current) != key {
-		return
+		todoReadyKey(current) != todoReadyKey(candidate) {
+		return superviseSignal{}, false, nil
 	}
 	var extraPRs []string
 	for _, p := range prereqs {
@@ -686,13 +713,13 @@ func (s *Service) maybeEmitTodoReady(ctx context.Context, candidate Todo) {
 	if prURLs := s.collectUpstreamPRURLs(ctx, candidate.ID, current.After, nil, extraPRs); len(prURLs) > 0 {
 		detail = "upstream PRs: " + strings.Join(prURLs, ", ")
 	}
-	s.signal(superviseSignal{
+	return superviseSignal{
 		Todo:   candidate.ID,
 		Kind:   sigTodoReady,
 		Key:    key,
-		To:     to,
+		To:     s.todoReadySupervisor(ctx, s.settings(ctx), candidate),
 		Detail: detail,
-	})
+	}, false, nil
 }
 
 // evaluateTodoAfterDependents deterministically checks every open dependent to-do whose after list names prereqID.
