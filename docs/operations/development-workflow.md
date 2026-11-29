@@ -15,7 +15,7 @@ This is the complete change flow and local check reference for people and Agents
   with a scrubbed body and a dedupe marker (`docs/operations/collaboration.md`, "TestFlight feedback").
 - **Write lessons down as you go**: pitfalls into `docs/lessons/<topic>.md` (index `docs/lessons/README.md`), design trade-offs into the
   module doc. Only the cross-module pitfalls people hit most get a line in `docs/lessons/common.md`; keep the root file short.
-  One-off plans, acceptance reports and audits go to `docs/archive/` when done. New maintained docs go into the Docs index below
+  One-off plans, acceptance reports and audits go to `docs/archive/` when done. New maintained docs go into `docs/README.md`'s Docs index
   (`scripts/test/test_doc_paths.py` checks the index and every quoted path).
 - **Quality bar**: a top App Store app. Check every changed screen (watch included) in a simulator screenshot, dark and light, through
   DEBUG launch arguments + `xcrun simctl io <udid> screenshot`, and actually look at it; compiling is not enough (`docs/operations/testing.md`).
