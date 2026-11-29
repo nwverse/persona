@@ -144,4 +144,71 @@ describe("ExecutionPoolsCard", () => {
     await flush();
     expect(host.textContent).toContain("m1");
   });
+
+  it("preserves candidate speed and permission_mode when editing and saving a pool", async () => {
+    view.pools = [
+      {
+        id: "core",
+        name: "Core Tier",
+        kind: "node",
+        member_mode: "auto_matching",
+        spec: { runtime: "claude", channel: "gw", model: "claude-sonnet-4-6" },
+        speed: "fast",
+        permission_mode: "acceptEdits",
+        candidates: [
+          {
+            spec: { runtime: "claude", channel: "native:claude", model: "claude-sonnet-4-6" },
+            speed: "fast",
+            permission_mode: "acceptEdits",
+          },
+          {
+            spec: { runtime: "claude", channel: "gw", model: "claude-sonnet-4-6" },
+            launcher: "gw-claude",
+            speed: "standard",
+            permission_mode: "plan",
+          },
+        ],
+        source: "legacy_tier",
+        legacy_ref: "tier:core",
+        materialized: false,
+        ready_machines: ["m1"],
+        active_tasks: 0,
+        available_slots: -1,
+      },
+    ];
+
+    await act(async () => { root.render(<ExecutionPoolsCard />); });
+    await flush();
+
+    const nameInput = host.querySelector('input[placeholder="Coding Pool"]') as HTMLInputElement;
+    expect(nameInput).toBeTruthy();
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+      setter.call(nameInput, "Core Tier Custom");
+      nameInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await flush();
+
+    const saveBtn = Array.from(host.querySelectorAll("button")).find((b) => b.textContent?.trim() === t("execution.pool_save"));
+    expect(saveBtn).toBeTruthy();
+    expect((saveBtn as HTMLButtonElement).disabled).toBe(false);
+    await act(async () => { saveBtn!.click(); });
+    await flush();
+
+    const putCall = calls.find((c) => c.method === "PUT" && c.url.endsWith("/execution/pools/core"));
+    expect(putCall).toBeTruthy();
+    expect(putCall?.body?.candidates).toEqual([
+      {
+        spec: { runtime: "claude", channel: "native:claude", model: "claude-sonnet-4-6" },
+        speed: "fast",
+        permission_mode: "acceptEdits",
+      },
+      {
+        spec: { runtime: "claude", channel: "gw", model: "claude-sonnet-4-6" },
+        launcher: "gw-claude",
+        speed: "standard",
+        permission_mode: "plan",
+      },
+    ]);
+  });
 });

@@ -45,6 +45,8 @@ interface RouteRow {
   model: string;
   effort: string;
   launcher: string;
+  speed: string;
+  permissionMode: string;
 }
 
 interface PoolDraft {
@@ -85,10 +87,14 @@ function routeFromCandidate(c: ExecutionPoolCandidate, kind: ExecutionPoolKind):
     model: c.spec?.model || "",
     effort: c.spec?.effort || "",
     launcher: c.launcher || "",
+    speed: c.speed || "",
+    permissionMode: c.permission_mode || "",
   };
 }
 
 function candidateFromRoute(r: RouteRow, kind: ExecutionPoolKind): ExecutionPoolCandidate {
+  const speed = r.speed.trim() || undefined;
+  const permission_mode = r.permissionMode.trim() || undefined;
   if (kind === "api" || r.mode === "api") {
     return {
       spec: {
@@ -97,6 +103,8 @@ function candidateFromRoute(r: RouteRow, kind: ExecutionPoolKind): ExecutionPool
         effort: r.effort.trim() || undefined,
       },
       launcher: r.launcher.trim() || undefined,
+      speed,
+      permission_mode,
     };
   }
   if (r.mode === "local") {
@@ -108,6 +116,8 @@ function candidateFromRoute(r: RouteRow, kind: ExecutionPoolKind): ExecutionPool
         model: r.model.trim() || undefined,
         effort: r.effort.trim() || undefined,
       },
+      speed,
+      permission_mode,
     };
   }
   return {
@@ -118,6 +128,8 @@ function candidateFromRoute(r: RouteRow, kind: ExecutionPoolKind): ExecutionPool
       effort: r.effort.trim() || undefined,
     },
     launcher: r.launcher.trim() || undefined,
+    speed,
+    permission_mode,
   };
 }
 
@@ -161,6 +173,8 @@ function emptyDraft(catalog: ExecutionCatalog | null): PoolDraft {
         model: "",
         effort: "",
         launcher: "",
+        speed: "",
+        permissionMode: "",
       },
     ],
     aliases: "",
@@ -691,6 +705,8 @@ export function ExecutionPoolsCard() {
                                   model: "",
                                   effort: "",
                                   launcher: "",
+                                  speed: "",
+                                  permissionMode: "",
                                 },
                               ],
                             });
