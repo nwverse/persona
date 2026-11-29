@@ -3,6 +3,7 @@
 // path a selection lights up are worked out here, so the view only draws them.
 import { useEffect, useState } from "react";
 import { api } from "./api";
+import type { ScopedAssistantClient } from "./scoped-assistant-api";
 import { onHubEvent } from "./store";
 
 export interface GraphBadge {
@@ -62,14 +63,14 @@ export interface SourcesGraph {
 
 /** The graph, read now and again whenever a subscription changes (at most once a second). null before the first
  *  answer; error after a failed one (what was shown stays). */
-export function useSourcesGraph(): { graph: SourcesGraph | null; error: string } {
+export function useSourcesGraph(client?: ScopedAssistantClient): { graph: SourcesGraph | null; error: string } {
   const [graph, setGraph] = useState<SourcesGraph | null>(null);
   const [error, setError] = useState("");
   useEffect(() => {
     let alive = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const load = () =>
-      api<SourcesGraph>("/subscriptions/-/graph").then(
+      (client?.request ?? api)<SourcesGraph>("/subscriptions/-/graph").then(
         (g) => {
           if (!alive) return;
           setGraph({ extensions: g.extensions ?? [], reads: g.reads ?? [], sources: g.sources ?? [], destinations: g.destinations ?? [] });
@@ -87,7 +88,7 @@ export function useSourcesGraph(): { graph: SourcesGraph | null; error: string }
       clearTimeout(timer);
       off();
     };
-  }, []);
+  }, [client]);
   return { graph, error };
 }
 
@@ -146,8 +147,10 @@ export const COLUMNS_MIN = 168 + 140 + 272 + 172 + 3 * MIN_GAP;
  *  extension with the middle of its reads, the destinations spread down the side. The server's order already keeps
  *  links from crossing (docs/extensions/subscriptions.md "Pages"). */
 export function layoutColumns(g: SourcesGraph, width: number): GraphLayout {
-  const widths = [168, 140, 272, 172];
-  const gap = Math.max(MIN_GAP, Math.min(72, (width - widths.reduce((a, b) => a + b, 0)) / 3));
+  const compact = width < COLUMNS_MIN;
+  const widths = compact ? [156, 132, 248, 160] : [168, 140, 272, 172];
+  const minGap = compact ? 18 : MIN_GAP;
+  const gap = Math.max(minGap, Math.min(72, (width - widths.reduce((a, b) => a + b, 0)) / 3));
   const columns = [0, widths[0] + gap, widths[0] + widths[1] + 2 * gap, widths[0] + widths[1] + widths[2] + 3 * gap];
   const top: Record<string, number> = {};
   const readOf = new Map(g.reads.map((r) => [r.id, r]));
@@ -178,9 +181,22 @@ export function layoutColumns(g: SourcesGraph, width: number): GraphLayout {
   return { width: columns[3] + widths[3], height, columns, widths, top, heights: HEIGHTS };
 }
 
-/** The filters of the tree view (a phone-wide page): all, into the Inbox, into the knowledge base, can't read now. */
+/** The filters of the graph and tree views: all, into the Inbox, into the knowledge base, can't read now. */
 export type GraphFilter = "all" | "inbox" | "kb" | "idle";
 
 export function filtered(g: SourcesGraph, f: GraphFilter): GraphSource[] {
   return g.sources.filter((s) => (f === "all" ? true : f === "idle" ? !s.reading : s.to.includes(f)));
+}
+
+/** Projects a SourcesGraph down to only the sources matching `f` and their connected reads, extensions, and destinations. */
+export function filterSourcesGraph(g: SourcesGraph, f: GraphFilter): SourcesGraph {
+  if (f === "all") return g;
+  const sources = filtered(g, f);
+  const readIds = new Set(sources.map((s) => s.read));
+  const reads = g.reads.filter((r) => readIds.has(r.id));
+  const extIds = new Set(reads.map((r) => r.extension));
+  const extensions = g.extensions.filter((e) => extIds.has(e.id));
+  const destIds = new Set(sources.flatMap((s) => s.to));
+  const destinations = g.destinations.filter((d) => destIds.has(d.id));
+  return { extensions, reads, sources, destinations };
 }

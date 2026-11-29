@@ -9,7 +9,7 @@
 import { defaultKnown, defaultManager, fromDefaultManager, messageManager, onDefaultManager, otherManager } from "./manager-choice";
 import { feedCacheScope, scopedKey } from "./feed-cache";
 import { useEffect, useMemo, useSyncExternalStore } from "react";
-import { applyBadge, inboxItemPlace, placesOf, uiPlaces, type BadgeEvent, type SlotName, type UIPlace } from "./extension-ui";
+import { applyBadge, inboxItemPlace, placesOf, uiPlaces, type BadgeEvent, type SlotName, type UIPlace } from "./extension-ui-slots";
 import { isResumed } from "./reconnect";
 import { getState, onHubEvent, useStore } from "./store";
 import { extIdOf, hubHasExt, newRoutes } from "./extension-api";
@@ -37,7 +37,9 @@ const NONE: UIPlace[] = [];
 function keptPlaces(): UIPlace[] {
   try {
     const v = JSON.parse(localStorage.getItem(scopedKey(placesScope, KEPT) ?? "") ?? "null");
-    const list = v.places.filter((u: UIPlace) => [u.extension, u.id, u.title, u.placement].every((x) => typeof x === "string"));
+    const list = v.places
+      .filter((u: UIPlace) => [u.extension, u.id, u.title, u.placement].every((x) => typeof x === "string"))
+      .map((u: UIPlace) => (u.icon_url === undefined || typeof u.icon_url === "string" ? u : { ...u, icon_url: undefined }));
     kept = String(v.manager);
     return list;
   } catch {

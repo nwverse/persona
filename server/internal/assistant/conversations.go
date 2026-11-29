@@ -1071,6 +1071,9 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 	}
 	// A hand-over of the owner's words into a lead holds its writable plans from before the send (relay_lead_hold.go).
 	handed := s.holdForHandover(to, msg)
+	// Background, scheduled, supervision, and extension-event turns do not originate from a user's device;
+	// clear any previous human turn's origin device so it never leaks into this turn's connector calls.
+	s.clearConversationOriginDevice(to)
 	var res superviseRoundReply
 	if err := s.call(ctx, machine, DeviceAssistantSend, params, &res); err != nil {
 		if msg.Tool == superviseTool && !relayInDoubt(err) { // in doubt, drainRelays lets go once it knows it did not go in
@@ -1248,12 +1251,14 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 	}
 	leads := s.queueLeads(context.Background())
 	placeholders := make([]bool, len(list))
+	undeliveredWaiting := make([]bool, len(list))
 	for i := range list {
 		if list[i].LogicalPlaceholder {
 			placeholders[i] = true
 		} else if list[i].Assistant && list[i].Cwd == "" && list[i].Space == "" {
 			placeholders[i] = s.isLogicalOfflineRow(list[i])
 		}
+		undeliveredWaiting[i] = s.hasWaitingUndelivered(list[i].SessionID)
 	}
 	b := &s.relays
 	b.mu.Lock()
@@ -1271,7 +1276,7 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 	now := time.Now()
 	for i, c := range list {
 		id := c.SessionID
-		if len(b.st.Queue[id]) == 0 || b.draining[id] || b.replacing[id] {
+		if len(b.st.Queue[id]) == 0 || b.draining[id] || b.replacing[id] || undeliveredWaiting[i] {
 			continue
 		}
 		placeholder := placeholders[i]

@@ -26,6 +26,7 @@
   "new_version": "New version {version}",
   "saved_restart": "Saved. The extension will restart.",
   "not_saved": "Not saved: {error}",
+  "config_conflict_review": "These settings changed elsewhere. Review the current settings and save again. Your edits are kept.",
   "auto_upgrade_on": "Auto-upgrade on",
   "auto_upgrade_off": "Auto-upgrade off",
   "auto_upgrade_on_failed": "Couldn't turn on auto-upgrade: {error}",

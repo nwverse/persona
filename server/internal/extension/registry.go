@@ -483,6 +483,11 @@ func snapshotExtension(p *Extension) *Extension {
 	out.Record.Aliases = slices.Clone(p.Record.Aliases)
 	out.Record.Granted.Network = slices.Clone(p.Record.Granted.Network)
 	out.Record.Granted.Hub = slices.Clone(p.Record.Granted.Hub)
+	if p.Record.Granted.Browser != nil {
+		browser := *p.Record.Granted.Browser
+		browser.Sites = slices.Clone(browser.Sites)
+		out.Record.Granted.Browser = &browser
+	}
 	if p.Record.Granted.Storage != nil {
 		storage := *p.Record.Granted.Storage
 		storage.Keys = slices.Clone(storage.Keys)
@@ -607,7 +612,7 @@ func (r *Registry) put(ctx context.Context, row Record) (time.Time, error) {
 // it in the record with the change, since storage binds an installation by it (#16920).
 func (r *Registry) write(ctx context.Context, row Record) (time.Time, error) {
 	if r.store == nil {
-		return row.UpdatedAt, nil // no database: the choice lasts until the hub restarts
+		return r.revisionAfter(row.UpdatedAt), nil // the revision and settings live until restart
 	}
 	if row.InstalledAt.IsZero() {
 		row.InstalledAt = r.now()

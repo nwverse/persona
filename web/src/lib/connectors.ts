@@ -6,6 +6,7 @@
 //
 // The pure parts (state words, rows, sign-in checks, footers, thread pages) are plain functions for the tests.
 
+import type { ScopedAssistantClient } from "./scoped-assistant-api";
 import { formatList, formatNumber, t } from "../i18n";
 import { api, enc } from "./api";
 import { connectorProfile } from "./connector-profiles";
@@ -376,31 +377,40 @@ export function mutableRepo(input: string, muted: string[]): string | null {
 // ── requests ─────────────────────────────────────────────
 
 /** The hub's connectors; `all` takes Feishu and mail too. */
-export async function listConnectors(all = false): Promise<HubConnector[]> {
-  const r = await api<{ connectors?: HubConnector[] }>(`/connectors${all ? "?all=1" : ""}`);
+export async function listConnectors(all = false, client?: ScopedAssistantClient): Promise<HubConnector[]> {
+  const r = await (client?.request ?? api)<{ connectors?: HubConnector[] }>(`/connectors${all ? "?all=1" : ""}`);
   return r.connectors ?? [];
 }
 
-export function connectorLogin(id: string, step: string, values: Record<string, string>): Promise<ConnectorPrompt> {
-  return api<ConnectorPrompt>(`/connectors/${enc(id)}/login`, { method: "POST", json: { step, values } });
+/** A connector from a scoped list, with the unstamped shape from older hubs. */
+export function connectorOf(list: HubConnector[], id: string, manager: string): HubConnector | undefined {
+  return list.find((c) => c.id === id && c.manager === manager) ?? list.find((c) => c.id === id && !c.manager);
 }
 
-export function connectorLogout(id: string): Promise<unknown> {
-  return api(`/connectors/${enc(id)}/logout`, { method: "POST" });
+export function connectorLogin(id: string, step: string, values: Record<string, string>, client?: ScopedAssistantClient): Promise<ConnectorPrompt> {
+  return (client?.request ?? api)<ConnectorPrompt>(`/connectors/${enc(id)}/login`, { method: "POST", json: { step, values } });
+}
+
+export function connectorLogout(id: string, client?: ScopedAssistantClient): Promise<unknown> {
+  return (client?.request ?? api)(`/connectors/${enc(id)}/logout`, { method: "POST" });
 }
 
 /** The switch (`enabled`), "Add to knowledge base" (`archive`), "Add to Inbox" (`inbox`) or its own settings (`options`).
  *  `manager`: whose connector (another manager's extension page names it); none: the default's, or the page's pin. */
-export function setConnector(id: string, body: { enabled?: boolean; archive?: boolean; inbox?: boolean; options?: unknown }, manager?: string): Promise<HubConnector> {
-  return api<HubConnector>(`/connectors/${enc(id)}/settings`, { method: "PUT", json: body, headers: itemHeaders(manager) });
+export function setConnector(id: string, body: { enabled?: boolean; archive?: boolean; inbox?: boolean; options?: unknown }, manager?: string, client?: ScopedAssistantClient): Promise<HubConnector> {
+  const path = `/connectors/${enc(id)}/settings`;
+  const mutation = { method: "PUT", json: body } as const;
+  return client
+    ? client.request<HubConnector>(path, mutation).then((next) => ({ ...next, manager: client.managerId }))
+    : api<HubConnector>(path, { ...mutation, headers: itemHeaders(manager) });
 }
 
-export function deleteConnectorData(id: string): Promise<ConnectorDeleted> {
-  return api<ConnectorDeleted>(`/connectors/${enc(id)}/data`, { method: "DELETE" });
+export function deleteConnectorData(id: string, client?: ScopedAssistantClient): Promise<ConnectorDeleted> {
+  return (client?.request ?? api)<ConnectorDeleted>(`/connectors/${enc(id)}/data`, { method: "DELETE" });
 }
 
-export function deleteConnectorArchive(id: string): Promise<ConnectorDeleted> {
-  return api<ConnectorDeleted>(`/connectors/${enc(id)}/archive`, { method: "DELETE" });
+export function deleteConnectorArchive(id: string, client?: ScopedAssistantClient): Promise<ConnectorDeleted> {
+  return (client?.request ?? api)<ConnectorDeleted>(`/connectors/${enc(id)}/archive`, { method: "DELETE" });
 }
 
 // ── Messages (iMessage): "Hand to Persona" and deleting what the hub kept (iOS MessagesConnectorView) ──
@@ -415,18 +425,18 @@ export interface IMessageStatus {
   ai?: boolean;
 }
 
-export function imessageStatus(): Promise<IMessageStatus> {
-  return api<IMessageStatus>("/imessage");
+export function imessageStatus(client?: ScopedAssistantClient): Promise<IMessageStatus> {
+  return (client?.request ?? api)<IMessageStatus>("/imessage");
 }
 
 /** "Hand to Persona" on or off: off stops at once, what the hub kept stays until deleteIMessageData. */
-export function setIMessageAI(on: boolean): Promise<IMessageStatus> {
-  return api<IMessageStatus>("/imessage/settings", { method: "PUT", json: { ai: on } });
+export function setIMessageAI(on: boolean, client?: ScopedAssistantClient): Promise<IMessageStatus> {
+  return (client?.request ?? api)<IMessageStatus>("/imessage/settings", { method: "PUT", json: { ai: on } });
 }
 
 /** What the hub kept of iMessage (knowledge base chats and people, inbox items); the hub refuses while "Hand to Persona" is on. */
-export function deleteIMessageData(): Promise<ConnectorDeleted> {
-  return api<ConnectorDeleted>("/imessage/data", { method: "DELETE" });
+export function deleteIMessageData(client?: ScopedAssistantClient): Promise<ConnectorDeleted> {
+  return (client?.request ?? api)<ConnectorDeleted>("/imessage/data", { method: "DELETE" });
 }
 
 /** The words under the "Hand to Persona" switch, as iOS says them. */
@@ -434,13 +444,13 @@ export function imessageAIFooter(on: boolean): string {
   return on ? t("lib-connectors.imessage_ai_on") : t("lib-connectors.imessage_ai_off");
 }
 
-export function githubAuth(): Promise<GitHubAuth> {
-  return api<GitHubAuth>("/connectors/github/auth");
+export function githubAuth(client?: ScopedAssistantClient): Promise<GitHubAuth> {
+  return (client?.request ?? api)<GitHubAuth>("/connectors/github/auth");
 }
 
 /** Where GitHub's token comes from: a machine's gh login, or the device flow (machine null). */
-export function setGitHubAuth(machine: string | null): Promise<GitHubAuth> {
-  return api<GitHubAuth>("/connectors/github/auth", { method: "PUT", json: machine ? { source: "machine", machine } : { source: "device" } });
+export function setGitHubAuth(machine: string | null, client?: ScopedAssistantClient): Promise<GitHubAuth> {
+  return (client?.request ?? api)<GitHubAuth>("/connectors/github/auth", { method: "PUT", json: machine ? { source: "machine", machine } : { source: "device" } });
 }
 
 // ── threads (an inbox item opened) ───────────────────────

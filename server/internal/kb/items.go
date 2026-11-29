@@ -308,6 +308,43 @@ func (e *Engine) Search(query string, messages bool, limit int, skip ...func(lin
 	return s.hits
 }
 
+// SearchRanked is Search ordered by distilled-knowledge tier (projects, topics, recordings, docs/meetings/events,
+// people, then chats; summary.md before log.md before meta.json) so high-volume chat profiles do not exhaust the
+// hit cap before summaries are scanned.
+func (e *Engine) SearchRanked(query string, messages bool, limit int, skip ...func(line string) bool) []Hit {
+	s := e.newSearcher(query, limit, true)
+	if s == nil {
+		return nil
+	}
+	s.skip = skip
+	o := e.searchFiles()
+	ordered := slices.Clone(o.files)
+	sort.SliceStable(ordered, func(i, j int) bool { return searchFileTier(ordered[i].rel) < searchFileTier(ordered[j].rel) })
+	s.scanAll(ordered)
+	for _, dir := range e.ExtraDirs {
+		if s.full() {
+			break
+		}
+		_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+			if err != nil {
+				return nil
+			}
+			if d.IsDir() && p != dir && strings.HasPrefix(d.Name(), ".") {
+				return filepath.SkipDir
+			}
+			if !d.IsDir() && strings.HasSuffix(p, ".md") {
+				s.scan(p)
+			}
+			return nil
+		})
+	}
+	if messages {
+		s.scanAll(o.days)
+	}
+	s.scanAll(o.moments)
+	return s.hits
+}
+
 // SearchKind is Search within one kind of entry (projects, chats, people, docs, meetings, events, recordings): the
 // files under that kind's directory, by entry, those whose name has every word of the query first, then as List ranks
 // them (the walk alone goes by id, and a recording's id is random, so "last week's" one could come after older ones);

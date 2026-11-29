@@ -76,7 +76,7 @@ func (s *Service) executionRoutes() {
 			if catalog, rerr := s.readChannelCatalog(r.Context()); rerr == nil {
 				for _, c := range catalog {
 					if c.Name == strings.TrimSpace(in.Name) {
-						out["channel"] = c.view()
+						out["channel"] = s.channelConfigView(c)
 					}
 				}
 			}

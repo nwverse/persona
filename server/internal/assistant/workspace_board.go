@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -17,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/workspaceboard"
 )
@@ -261,7 +263,7 @@ func (s *Service) resolveBoardCard(ctx context.Context, op *workspaceboard.Mutat
 	if op.WorkspaceID != "" {
 		sessions, _ := s.boardSessions(m.ID)
 		for _, session := range sessions {
-			candidate := workspaceForSession(m.ID, session)
+			candidate := session.workspace(m.ID)
 			if candidate.Cwd != "" && candidate.ID == op.WorkspaceID {
 				selected = &candidate
 				break
@@ -375,36 +377,32 @@ func qualifyWorkspace(machine string, w proto.Workspace) proto.Workspace {
 	return w
 }
 
-func sessionBoardDirectory(s proto.Session) string {
-	if s.WorkspaceCwd != "" {
-		return workspaceDirectory(s.WorkspaceCwd)
-	}
-	return workspaceDirectory(s.Cwd)
+type sessionDirectory struct {
+	cwd   string
+	title string
 }
 
-// boardSessions are, of a machine's sessions, the first to name each directory (WorkspaceCwd, else Cwd), in list order,
-// and how many its node listed. The board reads a directory's first session only: a later one in the same directory
-// is either taken as that first one was or skipped, since sessionBoardDirectory canonicalizes a path to one it leaves
-// as it is. So a machine listing thousands of sessions in a few directories copies a few.
-func (s *Service) boardSessions(machine string) ([]proto.Session, int) {
+// boardSessions projects the first session naming each directory. Keep only
+// the fields used by workspace discovery while walking the device inventory.
+func (s *Service) boardSessions(machine string) ([]sessionDirectory, int) {
 	named := map[string]bool{}
-	return s.nodeSessionsWhere(machine, func(sess *proto.Session) bool {
+	var dirs []sessionDirectory
+	_, listed := s.nodeSessionsWhere(machine, func(sess *proto.Session) bool {
 		dir := cmp.Or(sess.WorkspaceCwd, sess.Cwd)
 		if dir == "" || named[dir] {
-			return false // none (sessionBoardDirectory ""), or one already read
+			return false
 		}
 		named[dir] = true
-		return true
+		if !identity.IsGoSuiteScratch(dir) {
+			dirs = append(dirs, sessionDirectory{cwd: workspaceDirectory(dir), title: cmp.Or(sess.SpaceName, sess.Cwd)})
+		}
+		return false // the projection above is all we need from this session
 	})
+	return dirs, listed
 }
 
-func workspaceForSession(machine string, s proto.Session) proto.Workspace {
-	title := s.SpaceName
-	if title == "" {
-		title = s.Cwd
-	}
-	cwd := sessionBoardDirectory(s)
-	return qualifyWorkspace(machine, proto.Workspace{Source: "session-directory", SourceID: cwd, Title: title, Cwd: cwd})
+func (d sessionDirectory) workspace(machine string) proto.Workspace {
+	return qualifyWorkspace(machine, proto.Workspace{Source: "session-directory", SourceID: d.cwd, Title: d.title, Cwd: d.cwd})
 }
 
 type workspaceDiscoveryError struct {
@@ -451,6 +449,8 @@ func (s *Service) getWorkspaces(w http.ResponseWriter, r *http.Request) {
 		err          error
 		at           time.Time
 		directories  map[string]bool
+		sessions     []sessionDirectory
+		listed       int
 		sourceErrors []proto.WorkspaceSourceError
 	}
 	machines := s.boardMachines()
@@ -458,30 +458,44 @@ func (s *Service) getWorkspaces(w http.ResponseWriter, r *http.Request) {
 	for _, m := range machines {
 		go func(m boardMachine) {
 			v := discovered{machine: m, at: time.Now().UTC()}
+			v.sessions, v.listed = s.boardSessions(m.ID)
 			if !s.boardMachineOnline(m.ID) {
 				results <- v
 				return
 			}
 			ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
 			defer cancel()
+			var paths []string
 			var response proto.WorkspacesResponse
 			v.err = s.nodeCall(ctx, m.ID, "workspaces.list", map[string]any{}, &response)
 			v.sourceErrors = response.Errors
 			if v.err == nil {
 				v.workspaces = make([]proto.Workspace, 0, len(response.Workspaces))
 				for _, item := range response.Workspaces {
+					if identity.IsGoSuiteScratch(item.Cwd) {
+						continue
+					}
 					item = qualifyWorkspace(m.ID, item)
 					item.Online = true
 					item.LastSeen = v.at.Format(time.RFC3339Nano)
 					v.workspaces = append(v.workspaces, item)
+					if item.Available && item.Cwd != "" {
+						paths = append(paths, item.Cwd)
+					}
 				}
 			}
-			var paths []string
+			for _, session := range v.sessions {
+				paths = append(paths, session.cwd)
+			}
 			for _, c := range state.Cards {
 				if c.MachineID == m.ID {
 					paths = append(paths, c.Cwd)
 				}
 			}
+			// Check availability on the owning computer. A connected node may hold stale
+			// engine workspaces and session metadata for directories that are gone.
+			slices.Sort(paths)
+			paths = slices.Compact(paths)
 			v.directories = map[string]bool{}
 			for start := 0; start < len(paths); start += 200 {
 				end := min(start+200, len(paths))
@@ -543,17 +557,24 @@ func (s *Service) getWorkspaces(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
+		// Old snapshots can still contain scratch entries from before discovery skipped them.
+		entries = slices.DeleteFunc(entries, func(item proto.Workspace) bool { return identity.IsGoSuiteScratch(item.Cwd) })
 		for i := range entries {
-			entries[i] = qualifyWorkspace(m.ID, entries[i])
-			entries[i].Online = online
-			if result.err != nil || !online {
-				entries[i].Available = false
+			item := &entries[i]
+			item.Online = online
+			exists, checked := result.directories[item.Cwd]
+			if item.Source == "session-directory" {
+				item.Available = online && exists
+				if item.Available {
+					item.LastSeen = result.at.Format(time.RFC3339Nano)
+				}
+			} else if result.err != nil || !online || (checked && !exists) {
+				item.Available = false
 			}
 		}
 		if result.err != nil {
 			errs = append(errs, workspaceDiscoveryError{m.ID, i18n.Localize(result.err, l)})
 		}
-		sessions, listed := s.boardSessions(m.ID)
 		containsDirectory := func(cwd string) bool {
 			for _, item := range entries {
 				if workspaceboard.CwdKey(item.Cwd) == workspaceboard.CwdKey(cwd) {
@@ -562,13 +583,14 @@ func (s *Service) getWorkspaces(w http.ResponseWriter, r *http.Request) {
 			}
 			return false
 		}
-		for _, session := range sessions {
-			if sessionBoardDirectory(session) == "" || containsDirectory(sessionBoardDirectory(session)) {
+		for _, session := range result.sessions {
+			cwd := session.cwd
+			if containsDirectory(cwd) {
 				continue
 			}
-			item := workspaceForSession(m.ID, session)
-			item.Online, item.Available = online, online
-			if online {
+			item := session.workspace(m.ID)
+			item.Online, item.Available = online, online && result.directories[cwd]
+			if item.Available {
 				item.LastSeen = result.at.Format(time.RFC3339Nano)
 			}
 			entries = append(entries, item)
@@ -591,7 +613,7 @@ func (s *Service) getWorkspaces(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		// Persist the merged directory catalog, not only spaces that still have a host terminal.
-		if online && (result.err == nil || listed > 0) {
+		if online && (result.err == nil || result.listed > 0) {
 			raw, _ := json.Marshal(entries)
 			if err := store.SaveWorkspaceSnapshot(r.Context(), m.ID, raw); err != nil {
 				errs = append(errs, workspaceDiscoveryError{m.ID, i18n.T(l, "hub-workspace_board.err_snapshot_save")})

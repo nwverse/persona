@@ -477,8 +477,8 @@ describe("startup catalog check", () => {
 
 describe("first-screen room", () => {
   it("says each language's count and the room left in the fullest", () => {
-    expect(firstScreenRoom([["en", 1000], ["ja", 1500], ["zh-Hans", 1200]], 4000)).toEqual({
-      line: "startup-preload: first screen en 1,000 B, ja 1,500 B, zh-Hans 1,200 B; 2,500 B left under FIRST_SCREEN_BUDGET (ja)",
+    expect(firstScreenRoom([["en", 1000], ["ja", 1500], ["zh-Hans", 1200]], 7000)).toEqual({
+      line: "startup-preload: first screen en 1,000 B, ja 1,500 B, zh-Hans 1,200 B; 5,500 B left under FIRST_SCREEN_BUDGET (ja)",
       low: false,
     });
   });
@@ -487,5 +487,15 @@ describe("first-screen room", () => {
     const room = firstScreenRoom([["en", 3000], ["ja", 3100]], 3100 + FIRST_SCREEN_LOW_ROOM - 1);
     expect(room.low).toBe(true);
     expect(room.line).toContain(`${(FIRST_SCREEN_LOW_ROOM - 1).toLocaleString("en-US")} B left under FIRST_SCREEN_BUDGET (ja), under FIRST_SCREEN_LOW_ROOM`);
+  });
+
+  it("uses a 3,000 B advisory and does not warn at or above it", () => {
+    expect(FIRST_SCREEN_LOW_ROOM).toBe(3000);
+    for (const room of [3000, 3001, 5000]) {
+      const result = firstScreenRoom([["en", 1000], ["ja", 2000]], 2000 + room);
+      expect(result.low).toBe(false);
+      expect(result.line).not.toContain("under FIRST_SCREEN_LOW_ROOM");
+    }
+    expect(firstScreenRoom([["en", 1000], ["ja", 2000]], 4999).line).toContain("under FIRST_SCREEN_LOW_ROOM (3,000 B)");
   });
 });

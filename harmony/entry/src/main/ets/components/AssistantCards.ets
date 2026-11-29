@@ -930,58 +930,73 @@ export struct AssistantCards {
       ForEach(this.shownDecisions,(request:Decision) => {
         this.questionCard(request,this.supervised(request),this.trayScope())
       },(request:Decision) => JSON.stringify([this.trayScope(),request.id,request.raw]))
-      Scroll() {
-        Row({space:8}) {
-          if (this.decisionPager && this.decisionIds.length) this.decisionEntry()
-          ForEach(['needs','progress','done'],(bucket:string) => {
-            if (bucket!=='done' || this.trayBucket==='done' && this.trayOpen || this.trayRows.some((r:TaskTrayRow) => r.bucket===bucket)) Button({type:ButtonType.Capsule}) {
-              Row({space:6}) {
-                Circle()
-                  .width(7.5)
-                  .height(7.5)
-                  .fill(this.trayOpen && this.trayBucket===bucket ? Colors.onAction : this.trayDotColor(bucket))
-                  .opacity(this.trayOpen && this.trayBucket===bucket || this.trayCount(bucket) > 0 ? 1 : 0.45)
-                  .accessibilityLevel('no')
-                Text(this.trayLabel(bucket)).fontSize(Tokens.typeCaption).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption)).fontWeight(FontWeight.Medium)
-                  .fontColor(this.trayOpen && this.trayBucket===bucket ? Colors.onAction : this.trayCount(bucket) > 0 ? Colors.ink : Colors.secondary)
-                Text(String(this.trayCount(bucket))).fontSize(Tokens.typeLabel).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel)).fontWeight(FontWeight.Bold)
-                  .fontColor(this.trayOpen && this.trayBucket===bucket ? Colors.onAction : this.trayCount(bucket) > 0 ? this.trayColor(bucket) : Colors.secondary)
-                  .padding({left:6,right:6,top:1,bottom:1}).borderRadius(Tokens.radiusCapsule)
-                  .backgroundColor(this.trayOpen && this.trayBucket===bucket
-                    ? Colors.onActionWash
-                    : this.trayCount(bucket) > 0 && bucket === 'needs'
-                      ? Colors.accentWell
-                      : Colors.pressOverlay)
-              }
-            }.constraintSize({minHeight:32}).padding({left:11,right:9,top:5,bottom:5})
-              .backgroundColor(this.trayOpen && this.trayBucket===bucket ? Colors.action : (Colors.styleCard || Colors.sheetBackground))
-              .border({
-                width: PhoneStyle.surfaceEdgeWidth(0.5),
-                color: PhoneStyle.cardBorder(this.environment.dark),
-                radius: Tokens.radiusCapsule
-              })
-              .shadow(PhoneStyle.cardElevation(this.environment.dark))
-              .scale({
-                x: this.pressedTrayChip === bucket ? MotionTokens.pressScale : 1,
-                y: this.pressedTrayChip === bucket ? MotionTokens.pressScale : 1
-              })
-              .animation(Motion.release(this.environment.reduceMotion))
-              .onTouch((event: TouchEvent) => {
-                if (event.type === TouchType.Down) this.pressedTrayChip = bucket;
-                else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
-                  if (this.pressedTrayChip === bucket) this.pressedTrayChip = '';
+      Stack({ alignContent: Alignment.End }) {
+        Scroll() {
+          Row({space:8}) {
+            if (this.decisionPager && this.decisionIds.length) this.decisionEntry()
+            ForEach(['needs','progress','done'],(bucket:string) => {
+              if (bucket!=='done' || this.trayBucket==='done' && this.trayOpen || this.trayRows.some((r:TaskTrayRow) => r.bucket===bucket)) Button({type:ButtonType.Capsule}) {
+                Row({space:6}) {
+                  Circle()
+                    .width(7.5)
+                    .height(7.5)
+                    .fill(this.trayOpen && this.trayBucket===bucket ? Colors.onAction : this.trayDotColor(bucket))
+                    .opacity(this.trayOpen && this.trayBucket===bucket || this.trayCount(bucket) > 0 ? 1 : 0.45)
+                    .accessibilityLevel('no')
+                  Text(this.trayLabel(bucket)).fontSize(Tokens.typeCaption).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption)).fontWeight(FontWeight.Medium)
+                    .fontColor(this.trayOpen && this.trayBucket===bucket ? Colors.onAction : this.trayCount(bucket) > 0 ? Colors.ink : Colors.secondary)
+                  Text(String(this.trayCount(bucket))).fontSize(Tokens.typeLabel).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel)).fontWeight(FontWeight.Bold)
+                    .fontColor(this.trayOpen && this.trayBucket===bucket ? Colors.onAction : this.trayCount(bucket) > 0 ? this.trayColor(bucket) : Colors.secondary)
+                    .padding({left:6,right:6,top:1,bottom:1}).borderRadius(Tokens.radiusCapsule)
+                    .backgroundColor(this.trayOpen && this.trayBucket===bucket
+                      ? Colors.onActionWash
+                      : this.trayCount(bucket) > 0 && bucket === 'needs'
+                        ? Colors.accentWell
+                        : Colors.pressOverlay)
                 }
-              })
-              .responseRegion({x:0,y:-6,width:'100%',height:44}).accessibilitySelected(this.trayOpen && this.trayBucket===bucket)
-              .accessibilityText(this.trayLabel(bucket)+'、'+String(this.trayCount(bucket)))
-              .onClick(() => { Haptics.tap(); this.openTray(bucket); }).id('chat.tasks.'+bucket)
-          },(bucket:string) => bucket)
-        }.padding({ top: 2, bottom: 3 })
-      }.scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off).width('100%').align(Alignment.Start)
-        .padding({left:4,right:4}).margin({top:this.shownDecisions.length ? Tokens.page : 0})
-        .onAreaChange((_before:Area,area:Area):void => {
-          const h=Number(area.height);if (h>0 && Math.abs(h-this.actionBarHeight)>0.5) this.actionBarHeight=h;
-        })
+              }.constraintSize({minHeight:32}).padding({left:11,right:9,top:5,bottom:5})
+                .backgroundColor(this.trayOpen && this.trayBucket===bucket ? Colors.action : (Colors.styleCard || Colors.sheetBackground))
+                .border({
+                  width: PhoneStyle.surfaceEdgeWidth(0.5),
+                  color: PhoneStyle.cardBorder(this.environment.dark),
+                  radius: Tokens.radiusCapsule
+                })
+                .shadow(PhoneStyle.cardElevation(this.environment.dark))
+                .scale({
+                  x: this.pressedTrayChip === bucket ? MotionTokens.pressScale : 1,
+                  y: this.pressedTrayChip === bucket ? MotionTokens.pressScale : 1
+                })
+                .animation(Motion.release(this.environment.reduceMotion))
+                .onTouch((event: TouchEvent) => {
+                  if (event.type === TouchType.Down) this.pressedTrayChip = bucket;
+                  else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+                    if (this.pressedTrayChip === bucket) this.pressedTrayChip = '';
+                  }
+                })
+                .responseRegion({x:0,y:-6,width:'100%',height:44}).accessibilitySelected(this.trayOpen && this.trayBucket===bucket)
+                .accessibilityText(this.trayLabel(bucket)+'、'+String(this.trayCount(bucket)))
+                .onClick(() => { Haptics.tap(); this.openTray(bucket); }).id('chat.tasks.'+bucket)
+            },(bucket:string) => bucket)
+          }.padding({ top: 2, bottom: 3, right: 20 })
+        }.scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off).width('100%').align(Alignment.Start)
+          .padding({left:4,right:4})
+          .onAreaChange((_before:Area,area:Area):void => {
+            const h=Number(area.height);if (h>0 && Math.abs(h-this.actionBarHeight)>0.5) this.actionBarHeight=h;
+          })
+        Row()
+          .width(24)
+          .height(this.actionBarHeight)
+          .linearGradient({
+            direction: GradientDirection.Right,
+            colors: [
+              [Colors.canvasFogStart, 0],
+              [Colors.canvas, 1]
+            ]
+          })
+          .hitTestBehavior(HitTestMode.None)
+          .accessibilityLevel('no')
+          .id('chat.tasks.edge_fade')
+      }.width('100%').margin({top:this.shownDecisions.length ? Tokens.page : 0})
     }.width('100%').alignItems(HorizontalAlign.Start).padding({top:3,bottom:Tokens.fine})
   }
 

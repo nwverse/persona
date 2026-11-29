@@ -112,6 +112,11 @@ function injectedIcon(n: Injected): { name: IconName; tone: string } {
     return { name: "check", tone: "text-green" };
   }
   if (n.kind === "followup") return n.state === "wake" ? { name: "bell", tone: "text-accent" } : { name: "clock", tone: "text-accent" };
+  if (n.kind === "extension_event") {
+    if (n.state === "critical") return { name: "warning", tone: "text-red" };
+    if (n.state === "warning") return { name: "warning", tone: "text-accent" };
+    return { name: "extension", tone: "text-ink-3" };
+  }
   return { name: "info", tone: "text-ink-3" };
 }
 

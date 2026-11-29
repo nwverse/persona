@@ -92,4 +92,23 @@ class MainConversationActionsTest {
         assertEquals("已新建主对话，旧对话没有能带过来的内容", notice(carried = false, asked = true))
         assertEquals("已新建主对话", notice(carried = false, asked = false))
     }
+
+    @Test fun askedOverCompactionConvergesWhenFinishedAtChangesOrGraceExpires() {
+        val prior = SessionCompaction("done", startedAt = null, finishedAt = first)
+        val next = SessionCompaction("done", startedAt = null, finishedAt = second)
+        var status = CompactionStatus().asked(prior)
+        assertEquals(CompactionLine.Running, status.line)
+        status = status.observe(prior)
+        assertEquals(CompactionLine.Running, status.line)
+        status = status.observe(next)
+        assertEquals(CompactionLine.Done, status.line)
+
+        // If the hub never publishes a new compaction run, expiring the asked grace clears Running.
+        val stuck = CompactionStatus().asked(prior).expireAsked(prior)
+        assertNull(stuck.line)
+        // If the hub IS actually running, expiring asked keeps Running and watches it.
+        val stillRunning = CompactionStatus().asked(prior).expireAsked(running(second))
+        assertEquals(CompactionLine.Running, stillRunning.line)
+        assertEquals(CompactionLine.Done, stillRunning.observe(done(second)).line)
+    }
 }

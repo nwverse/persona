@@ -19,6 +19,13 @@ enum ChatStyle {
     case assistant
 }
 
+private struct RouteAttachmentPrompt: Equatable {
+    var conversation: String
+    var todoID: String
+    var title: String
+    var raw: String
+}
+
 struct ChatView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.scenePhase) private var scenePhase
@@ -1578,6 +1585,7 @@ struct ChatView: View {
             SentPhotos(images: items.compactMap(\.image)).padding(.bottom, -8)
         case .work(let id, let items, let live, let start, let end):
             WorkLine(items: items, live: live, start: start, end: end, open: isOpen(id, live: live), agents: live ? agentsWorking : nil,
+                     compaction: live ? model.liveCompaction(key) : nil,
                      accepting: live && items.isEmpty && sendPhase == .processing && !status.isActive,
                      openTerminal: live && style == .dev && session?.canTerminal == true ? { openTerminal() } : nil) {
                 toggleWork(id, fromHeader: true)
@@ -4039,26 +4047,32 @@ struct ChatView: View {
     /// The title over its second line; `chevron` adds the ⌄ of a title that switches agents.
     private func titleLabel(chevron: Bool) -> some View {
         let link = model.connection.shown
-        return VStack(spacing: Theme.Space.xxs) {
-            HStack(spacing: Theme.Space.xs) {
-                Text(shownTitle).font(Theme.Font.heading).lineLimit(1).truncationMode(.tail)
-                if chevron {
-                    ThemedIcon(Theme.Icon.expand).font(Theme.Font.labelStrong).foregroundStyle(.secondary)
-                }
+        let devSession = style == .dev ? session.flatMap { $0.assistant ? nil : $0 } : nil
+        return HStack(spacing: Theme.Space.s) {
+            if let s = devSession {
+                CodingAgentAvatar(session: s, side: Theme.Size.well, ringColor: Theme.pageBackground, decorative: true)
             }
-            ZStack {
-                if link != .online {
-                    ConnectionLabel(phase: link, compact: true).transition(.opacity)
-                } else {
-                    HStack(spacing: Theme.Space.xs) {
-                        if style == .dev, let s = session { devSubtitle(s) } else { Text(subtitle).lineLimit(1) }
+            VStack(alignment: devSession != nil ? .leading : .center, spacing: Theme.Space.xxs) {
+                HStack(spacing: Theme.Space.xs) {
+                    Text(shownTitle).font(Theme.Font.heading).lineLimit(1).truncationMode(.tail)
+                    if chevron {
+                        ThemedIcon(Theme.Icon.expand).font(Theme.Font.labelStrong).foregroundStyle(.secondary)
                     }
-                    .font(Theme.Font.label)
-                    .foregroundStyle(.secondary)
-                    .transition(.opacity)
                 }
+                ZStack {
+                    if link != .online {
+                        ConnectionLabel(phase: link, compact: true).transition(.opacity)
+                    } else {
+                        HStack(spacing: Theme.Space.xs) {
+                            if style == .dev, let s = session { devSubtitle(s) } else { Text(subtitle).lineLimit(1) }
+                        }
+                        .font(Theme.Font.label)
+                        .foregroundStyle(.secondary)
+                        .transition(.opacity)
+                    }
+                }
+                .animation(Theme.Motion.standard, value: link)
             }
-            .animation(Theme.Motion.standard, value: link)
         }
         // All the room between the round buttons on an iPhone; a readable cap on a wide page.
         .scaledFrame(maxWidth: Theme.Size.headerTitle)
@@ -4115,8 +4129,7 @@ struct ChatView: View {
             let machine = model.namedMachine(s.machineRef)?.title ?? s.machineID
             let rest = s.chatSubtitleParts(machine: machine, tabShown: tabShown, preferTab: preferHerdrTabName)
             HStack(spacing: Theme.Space.xs) {
-                AgentMark(s, side: Theme.Size.markXS) // its agent before its state (#6390); this line is an agent's only
-                StatusDot(state: s.state, size: 7, waiting: s.waitsInBackground)
+                StatusDot(state: s.state, size: Theme.Size.dotS, waiting: s.waitsInBackground)
                 // Not ViewThatFits: that measured both lines again at every width of a window resize (#1337).
                 FirstFitting {
                     subtitleLine(s, words, rest.full)
@@ -5870,6 +5883,8 @@ struct Composer: View, Equatable {
     @State private var selection: TextSelection?
     @State private var declarations = ExtensionTextContributions()
     @State private var confirmClear = false
+    @State private var confirmMainClear = false
+    @State private var routeAttachment: RouteAttachmentPrompt?
     @State private var clearing = false
     /// The draft a "/" row was picked into: the list stays closed for it until the draft changes.
     @State private var slashPicked: String?
@@ -6031,7 +6046,7 @@ struct Composer: View, Equatable {
     }
 
     /// Quick messages and /clear in the + menu (`ComposerRow`, and an agent's in the shell).
-    /// The main conversation adds `/clear` (#5100), and it does not ask first.
+    /// The main conversation's `/clear` stays in the "/" list; its + menu does not carry it (#18013).
     @ViewBuilder private var quickCommands: some View {
         Section("Quick Commands [Chat View c813e6]") {
             ForEach(SlashCommand.commands(loop: canLoop)) { cmd in
@@ -6039,12 +6054,7 @@ struct Composer: View, Equatable {
                     if cmd.drafts { startDraft(cmd.text) } else { Task { await sendText(cmd.text) } }
                 } label: { Label(cmd.title, systemImage: cmd.symbol) }
             }
-            if offersMainClear {
-                Button { Task { await runMainClear() } } label: {
-                    Label("Clear Context /clear", systemImage: Theme.Icon.clearContext)
-                }
-                .disabled(model.mainClear.busy)
-            } else if canClear {
+            if !offersMainClear, canClear {
                 Button(role: .destructive) { confirmClear = true } label: {
                     Label("Clear Context /clear", systemImage: Theme.Icon.clearContext)
                 }
@@ -6210,6 +6220,14 @@ struct Composer: View, Equatable {
 
     /// Clears the main conversation. On a failure, `/clear` is back in the box.
     private func runMainClear() async {
+        if model.mainClearNeedsConfirmation() {
+            confirmMainClear = true
+            return
+        }
+        await performMainClear()
+    }
+
+    private func performMainClear() async {
         text = ""
         let ok = await model.clearMainContext()
         if !ok { text = MainClearCommand.word }
@@ -6463,6 +6481,11 @@ struct Composer: View, Equatable {
                                send: { // the bar clears the draft right after
                                    let t = text
                                    if offersMainClear, MainClearCommand.isCommand(t, attachments: ridingAlong) {
+                                       if model.mainClearNeedsConfirmation() {
+                                           confirmMainClear = true
+                                           Task { @MainActor in text = t }
+                                           return
+                                       }
                                        Task {
                                            let ok = await model.clearMainContext()
                                            if !ok { text = t }
@@ -6594,6 +6617,29 @@ struct Composer: View, Equatable {
         } message: {
             Text("\(model.session(key)?.agentLabel ?? "Claude") will start a new session. This chat stays in your history, and the page moves to the new session.")
         }
+        .accessibleConfirmationDialog("Clear Context?", isPresented: $confirmMainClear, titleVisibility: .visible) {
+            Button("Clear", role: .destructive) { Task { await performMainClear() } }
+        } message: {
+            Text("The current main chat will be archived with any running reply, waiting card, or unsent attachment. You can open it from the next notice.")
+        }
+        .accessibleConfirmationDialog("Attachments can't be sent straight to a task yet.", isPresented: Binding(
+            get: { routeAttachment != nil },
+            set: { if !$0 { routeAttachment = nil } }
+        ), titleVisibility: .visible) {
+            Button("Send to Persona") {
+                guard let pending = routeAttachment else { return }
+                routeAttachment = nil
+                TasksStore.shared.routes[pending.conversation] = nil
+                Task { _ = await sendText(pending.raw) }
+            }
+            Button("Open Chat") {
+                guard let pending = routeAttachment else { return }
+                routeAttachment = nil
+                TasksStore.shared.detailTask = pending.todoID
+            }
+        } message: {
+            Text("Send through Persona to forward, or open the task chat and attach them there.")
+        }
         // the hub's pictures without the session's agent: reading the session here would redraw the box on every row
         // update (P5); past them a pick goes as a file anyway
         .mediaPicker(isPresented: $showPhotos, selection: $picks, limit: model.imageLimits(key.group).perMessage + VideoAttachments.most)
@@ -6682,7 +6728,9 @@ struct Composer: View, Equatable {
     /// What + offers besides photos and files (#3225), one list for three places: the panel's More tab, the iPhone's touch
     /// and hold on +, and the iPad's + menu under Photos and Files. The most used first (the menu puts it nearest the
     /// finger): the camera and (Persona's main conversation) Meeting Recording, Mention, an Agent's Quick Commands, then
-    /// extension prompts. No voice or call rows (#9887 one button): the composer's phone icon is the one voice entry. Rows a chat or device can never use are left out; /clear while the Agent works is dimmed.
+    /// extension prompts. No voice or call rows (#9887 one button): the composer's phone icon is the one voice entry.
+    /// Rows a chat or device can never use are left out; an Agent's /clear while it works is dimmed. The main
+    /// conversation's /clear stays in "/" and the title menu, never this attachment list (#18013).
     private var attachMoreSections: [AttachMoreSection] {
         var sections = AttachMoreSection.common(camera: CameraPicker.isAvailable ? { showCamera = true } : nil,
                                                 scan: DocumentScanner.isAvailable ? { showScan = true } : nil,
@@ -6698,10 +6746,7 @@ struct Composer: View, Equatable {
                     if cmd.drafts { startDraft(cmd.text) } else { Task { await sendText(cmd.text) } }
                 }
             }
-            if offersMainClear {
-                rows.append(AttachMoreRow(id: "attach-main-clear", title: String(localized: "Clear Context /clear"), symbol: Theme.Icon.clearContext,
-                                          word: "/clear", disabled: model.mainClear.busy) { Task { await runMainClear() } })
-            } else if canClear {
+            if !offersMainClear, canClear {
                 rows.append(AttachMoreRow(id: "attach-clear", title: String(localized: "Clear Context /clear"), symbol: Theme.Icon.clearContext,
                                           word: "/clear", destructive: true, disabled: status.isActive || clearing) { confirmClear = true })
             }
@@ -6761,6 +6806,10 @@ struct Composer: View, Equatable {
             return true
         }
         if offersMainClear, MainClearCommand.isCommand(raw, attachments: ridingAlong) {
+            if model.mainClearNeedsConfirmation() {
+                confirmMainClear = true
+                return false
+            }
             let restoring = raw
             text = ""
             let ok = await model.clearMainContext()
@@ -6785,6 +6834,12 @@ struct Composer: View, Equatable {
         let typed = alone ? "" : t.isEmpty ? (images.isEmpty ? (files.isEmpty ? lone : AttachedFile.standIn(files)) : String(localized: "Please look at the image [Assistant View 5ad878]")) : t
         let body = MessageComments.message(comments, text: AttachedFile.message(typed, files: files))
         let message = ContextRef.message(ctx, body: body)
+        if let todoID = TasksStore.shared.routes[key.sessionID],
+           let todo = TasksStore.shared.todos[todoID],
+           RouteAttachmentGuard.needsChoice(hasRoute: true, attachments: images.count + files.count) {
+            routeAttachment = RouteAttachmentPrompt(conversation: key.sessionID, todoID: todoID, title: todo.title, raw: raw)
+            return false
+        }
         // Routed to a task ("Tell “xx”"): straight to its agent, not to Persona (docs/assistant/unified-entry.md「指向谁」).
         // Not with videos: they are on this conversation's machine, the task's agent may be on another.
         if images.isEmpty, files.isEmpty, key.group == (model.hub?.group ?? ""), TasksStore.shared.sendRouted(key.sessionID, text: message) {
@@ -8198,6 +8253,7 @@ struct WorkLine: View, Equatable {
     nonisolated static func == (a: Self, b: Self) -> Bool {
         a.isEmpty == b.isEmpty && a.counts == b.counts && a.live == b.live && a.accepting == b.accepting && a.start == b.start && a.end == b.end
             && a.open == b.open && (a.openTerminal == nil) == (b.openTerminal == nil) && a.agents == b.agents && a.doing == b.doing
+            && a.compaction == b.compaction
     }
 
     private let isEmpty: Bool
@@ -8212,12 +8268,15 @@ struct WorkLine: View, Equatable {
     /// Otherwise, while it runs, the step it names instead of its counts (#2987); drawn as `shown`, which follows it at
     /// most about twice a second.
     private let doing: WorkNow?
+    /// Persona's plugin says the main loop is compacting: the running line says so for as long as the same push lasts.
+    private let compaction: SessionLiveCompactionPresentation?
     @State private var shown: WorkNow?
     @State private var shownAt = Date.distantPast
     let openTerminal: (() -> Void)?
     let toggle: () -> Void
 
     init(items: [WorkItem], live: Bool, start: Date?, end: Date?, open: Bool, agents: AgentsWorking? = nil,
+         compaction: SessionLiveCompactionPresentation? = nil,
          accepting: Bool = false, openTerminal: (() -> Void)?, toggle: @escaping () -> Void) {
         isEmpty = items.isEmpty
         counts = WorkSummary(items)
@@ -8227,6 +8286,7 @@ struct WorkLine: View, Equatable {
         self.end = end
         self.open = open
         self.agents = live ? agents : nil
+        self.compaction = live ? compaction : nil
         doing = live && self.agents == nil ? WorkNow.of(items) : nil
         _shown = State(initialValue: doing)
         self.openTerminal = openTerminal
@@ -8327,7 +8387,20 @@ struct WorkLine: View, Equatable {
     }
 
     @ViewBuilder private func summary(now: Date) -> some View {
-        if let step { stepSummary(step, now: now) } else { counted(now: now) }
+        if let compaction { compactionSummary(compaction) } else if let step { stepSummary(step, now: now) } else { counted(now: now) }
+    }
+
+    /// The same words as the web for this push, with the elapsed time the node sent.
+    private func compactionSummary(_ compaction: SessionLiveCompactionPresentation) -> some View {
+        HStack(spacing: Theme.Space.flush) {
+            Text(Self.compactionWords).truncationMode(.tail)
+            let took = compaction.compactDuration
+            if !took.isEmpty {
+                Text(took).fixedSize()
+            }
+        }
+        .lineLimit(1)
+        .accessibilityElement(children: .combine)
     }
 
     /// One line: the step's words give way (a path or a command in the middle, a sentence at the end), "+2" and the
@@ -8352,6 +8425,11 @@ struct WorkLine: View, Equatable {
 
     private func label(now: Date, short: Bool) -> String {
         if accepting { return String(localized: "Processing…") }
+        if let compaction {
+            let took = compaction.compactDuration
+            let words = Self.compactionWords
+            return took.isEmpty ? words : "\(words) · \(took)"
+        }
         // The step in full: the line may have cut it.
         if let step { return step.text + step.trailer(took: Self.duration(from: start, to: now)) }
         let parts = agents.map { [SubagentGridText.working(count: $0.count, doing: $0.doing, short: short)] } ?? (short ? counts.short : counts.full)
@@ -8370,10 +8448,23 @@ struct WorkLine: View, Equatable {
 
     static func duration(from start: Date?, to end: Date) -> String {
         guard let start else { return "" }
-        let s = max(0, Int(end.timeIntervalSince(start)))
+        return duration(seconds: max(0, Int(end.timeIntervalSince(start))))
+    }
+
+    static func duration(seconds s: Int) -> String {
         if s < 60 { return String(localized: "\(s) s") }
         if s < 3600 { return s % 60 == 0 ? String(localized: "\(s / 60) min [Chat View a38788]") : String(localized: "\(s / 60)m \(s % 60)s") }
         return String(localized: "\(s / 3600) hr \(s % 3600 / 60) min")
+    }
+
+    /// The web's running-status words verbatim, within each interface language.
+    private static var compactionWords: String { String(localized: "Compacting context…") }
+}
+
+private extension SessionLiveCompactionPresentation {
+    var compactDuration: String {
+        guard let elapsedS else { return "" }
+        return WorkLine.duration(seconds: max(0, elapsedS))
     }
 }
 
