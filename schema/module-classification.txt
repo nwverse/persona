@@ -224,6 +224,8 @@ go server/internal/nodeclient core
 go server/internal/nodecmd core
 go server/internal/nodecmd/commandport core
 go server/internal/nodeproto core
+go server/internal/noderunner core
+go server/internal/noderunner/runnerproto core
 go server/internal/nodesign core
 go server/internal/nodeupdate core
 go server/internal/operations/backup core
