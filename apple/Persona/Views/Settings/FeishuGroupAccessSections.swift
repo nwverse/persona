@@ -78,7 +78,7 @@ struct FeishuGroupAccessSections: View {
 
     private func modeSection(_ access: FeishuGroupAccess) -> some View {
         Section {
-            Picker(selection: Binding(get: { access.policy.mode }, set: { mode in Task { await model.setMode(mode) } })) {
+            Picker(selection: Binding(get: { access.policy.mode }, set: { mode in Task { await model.setAccessMode(mode) } })) {
                 ForEach(FeishuGroupAccessMode.allCases, id: \.self) { Text(FeishuGroupAccessText.modeName($0)).tag($0) }
             } label: {
                 VStack(alignment: .leading, spacing: Theme.Space.xxs) {

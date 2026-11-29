@@ -275,8 +275,27 @@ nonisolated struct CodingAgentAvatarModel: Equatable, Sendable {
     }
 }
 
+/// Device-local presentation preferences for `CodingAgentAvatar` (`Settings › Appearance`).
+nonisolated enum AgentIconPrefs {
+    enum Backdrop: String, CaseIterable, Identifiable, Equatable, Sendable {
+        case none
+        case circle
+        var id: String { rawValue }
+
+        var title: String {
+            switch self {
+            case .none: String(localized: "Bare")
+            case .circle: String(localized: "Circle")
+            }
+        }
+    }
+
+    static let backdropKey = "persona.agentIconBackdrop"
+    static let showEngineBadgeKey = "persona.agentEngineBadge"
+}
+
 /// Reusable bare colored coding Agent mark with a bold cutout hosting-engine corner badge:
-/// - Main icon: bare Agent brand mark (colored for Claude/TRAE/Antigravity/Gemini/DeepSeek, foreground-adaptive for monochrome brands, or a compact monogram tile fallback).
+/// - Main icon: bare Agent brand mark (colored for Claude/TRAE/Antigravity/Gemini/DeepSeek, foreground-adaptive for monochrome brands, or a compact monogram tile fallback), or inside a circular card disc when opted in (`AgentIconPrefs.Backdrop.circle`).
 /// - Bottom-trailing corner: bold full-bleed official hosting-engine mark (`HostingEngineBadge`) with a surface-matched cutout halo.
 /// - Top-trailing corner: optional live `StatusDot`, kept separate from the icon's accessibility element so VoiceOver announces both.
 struct CodingAgentAvatar: View {
@@ -292,31 +311,84 @@ struct CodingAgentAvatar: View {
     var ringColor: Color = Theme.card
     var status: Status? = nil
     var decorative = false
+    var backdropOverride: AgentIconPrefs.Backdrop? = nil
+    var engineBadgeOverride: Bool? = nil
 
-    init(session: Session, side: CGFloat = Theme.Size.iconL, ringColor: Color = Theme.card, status: Status? = nil, showEngineBadge: Bool = true, decorative: Bool = false) {
+    @StoredValue(AgentIconPrefs.backdropKey) private var backdropRaw = AgentIconPrefs.Backdrop.none.rawValue
+    @StoredValue(AgentIconPrefs.showEngineBadgeKey) private var engineBadgePref = true
+
+    init(
+        session: Session,
+        side: CGFloat = Theme.Size.iconL,
+        ringColor: Color = Theme.card,
+        status: Status? = nil,
+        showEngineBadge: Bool = true,
+        decorative: Bool = false,
+        backdropOverride: AgentIconPrefs.Backdrop? = nil,
+        engineBadgeOverride: Bool? = nil
+    ) {
         self.model = CodingAgentAvatarModel(session, showEngineBadge: showEngineBadge)
         self.side = side
         self.ringColor = ringColor
         self.status = status
         self.decorative = decorative
+        self.backdropOverride = backdropOverride
+        self.engineBadgeOverride = engineBadgeOverride
     }
 
-    init(model: CodingAgentAvatarModel, side: CGFloat = Theme.Size.iconL, ringColor: Color = Theme.card, status: Status? = nil, decorative: Bool = false) {
+    init(
+        model: CodingAgentAvatarModel,
+        side: CGFloat = Theme.Size.iconL,
+        ringColor: Color = Theme.card,
+        status: Status? = nil,
+        decorative: Bool = false,
+        backdropOverride: AgentIconPrefs.Backdrop? = nil,
+        engineBadgeOverride: Bool? = nil
+    ) {
         self.model = model
         self.side = side
         self.ringColor = ringColor
         self.status = status
         self.decorative = decorative
+        self.backdropOverride = backdropOverride
+        self.engineBadgeOverride = engineBadgeOverride
     }
 
-    private var badgeSide: CGFloat {
+    private var effectiveBackdrop: AgentIconPrefs.Backdrop {
+        backdropOverride ?? AgentIconPrefs.Backdrop(rawValue: backdropRaw) ?? .none
+    }
+
+    private var effectiveEngine: HostingEngine? {
+        (engineBadgeOverride ?? engineBadgePref) ? model.engine : nil
+    }
+
+    static func markSide(for side: CGFloat) -> CGFloat {
+        let ratio = side >= Theme.Size.avatar ? EngineBadgeTokens.largeMarkRatio : EngineBadgeTokens.markRatio
+        return side * ratio
+    }
+
+    static func badgeSide(for side: CGFloat) -> CGFloat {
         min(EngineBadgeTokens.badgeMaxSide, max(EngineBadgeTokens.badgeMinSide, side * EngineBadgeTokens.badgeRatio))
     }
 
+    static func badgeOffset(for side: CGFloat) -> CGFloat {
+        side <= Theme.Size.iconXS ? EngineBadgeTokens.compactCornerOffset : EngineBadgeTokens.cornerOffset
+    }
+
     var body: some View {
+        let usesCircle = effectiveBackdrop == .circle
+        let rawMarkSide = Self.markSide(for: side)
+        let glyphSide = usesCircle ? rawMarkSide * 0.72 : rawMarkSide
+        let tileSide = glyphSide * 0.92
+        let badgeOffset = Self.badgeOffset(for: side)
         ZStack {
+            if usesCircle {
+                Circle()
+                    .fill(Theme.card)
+                    .overlay(Circle().strokeBorder(Theme.cardStroke, lineWidth: Theme.Size.hairline))
+            }
             if let brand = model.identity.brand {
-                BrandMark(brand, side: side * EngineBadgeTokens.markRatio)
+                BrandMark(brand, side: glyphSide)
                     .foregroundStyle(.primary)
             } else {
                 Text(model.identity.letter)
@@ -325,13 +397,16 @@ struct CodingAgentAvatar: View {
                     .lineLimit(1)
                     .foregroundStyle(.secondary)
                     .dynamicTypeSize(...DynamicTypeSize.xLarge)
-                    .scaledFrame(width: side * 0.92, height: side * 0.92)
-                    .background(Theme.Fill.chip, in: RoundedRectangle(cornerRadius: Theme.Radius.thumbnail, style: .continuous))
+                    .scaledFrame(width: tileSide, height: tileSide)
+                    .background(
+                        usesCircle ? Color.clear : Theme.Fill.chip,
+                        in: RoundedRectangle(cornerRadius: Theme.Radius.thumbnail, style: .continuous)
+                    )
             }
         }
         .scaledFrame(width: side, height: side)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(model.spokenLabel)
+        .accessibilityLabel(effectiveEngine == nil ? model.identity.name : model.spokenLabel)
         .accessibilityHidden(decorative)
         .accessibilityIdentifier("agent.mark")
         .overlay(alignment: .topTrailing) {
@@ -344,9 +419,9 @@ struct CodingAgentAvatar: View {
             }
         }
         .overlay(alignment: .bottomTrailing) {
-            if let engine = model.engine {
-                HostingEngineBadge(engine: engine, side: badgeSide, ringColor: ringColor)
-                    .offset(x: EngineBadgeTokens.cornerOffset, y: EngineBadgeTokens.cornerOffset)
+            if let engine = effectiveEngine {
+                HostingEngineBadge(engine: engine, side: Self.badgeSide(for: side), ringColor: ringColor)
+                    .offset(x: badgeOffset, y: badgeOffset)
             }
         }
     }

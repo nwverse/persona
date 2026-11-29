@@ -3854,7 +3854,7 @@ export function AgentDeviceMark({ session, machineName }: { session: Session; ma
   // the hover is cindy's sentence (with model/engine prefix when a host is present); the spoken name names all three
   return (
     <span role="img" aria-label={t("chat-chatview.agent_device_label", { agent, where })} title={title} data-agent-device={offline ? "offline" : "online"} className={cx("mr-2 inline-flex shrink-0", offline && "opacity-75")}>
-      <CodingAgentAvatar session={session} size={22} markSize={20} ring="page" remote decorative />
+      <CodingAgentAvatar session={session} size={20} markSize={19} ring="page" remote decorative />
     </span>
   );
 }

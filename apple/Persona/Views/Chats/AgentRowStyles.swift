@@ -183,6 +183,7 @@ extension SlotRow {
     @MainActor private func avatarRow(dense: Bool) -> some View {
         HStack(alignment: .top, spacing: dense ? Theme.Space.s : Theme.Space.m) {
             AgentAvatar(session: session, dense: dense, dot: dot, muted: muted)
+                .padding(.top, Theme.Space.xxs)
             VStack(alignment: .leading, spacing: Theme.Space.xxs) {
                 TimeBesideOrUnder {
                     titleText.frame(maxWidth: .infinity, alignment: .leading)

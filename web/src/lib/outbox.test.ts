@@ -36,7 +36,7 @@ vi.mock("./store", () => {
 vi.mock("./router", () => ({ navigate: vi.fn() }));
 vi.mock("../ui/atoms", async (actual) => ({ ...(await actual<typeof import("../ui/atoms")>()), toast: vi.fn() }));
 
-import { acceptOutgoing, arrived, checkOutbox, entryReason, failureText, forgetOutgoing, askPersona, discardOutbox, inSendOrder, keepFailed, keepOutgoing, noteSent, noteWritten, outboxMessage, placeFailed, queueToSession, registerOutboxRecheck, resetOutboxClaimsForTests, resetRestoredForTests, restoreOutbox, retryOutbox, sendToSession, settle, settleOutbox, SENT_GRACE_MS, startOutboxRechecks, type OutboxEntry } from "./outbox";
+import { acceptOutgoing, arrived, checkOutbox, conversationSwitching, entryReason, failureText, forgetOutgoing, askPersona, discardOutbox, inSendOrder, keepFailed, keepOutgoing, noteSent, noteWritten, outboxMessage, placeFailed, queueToSession, registerOutboxRecheck, resetOutboxClaimsForTests, resetRestoredForTests, restoreOutbox, retryOutbox, sendToSession, settle, settleOutbox, SENT_GRACE_MS, startOutboxRechecks, type OutboxEntry } from "./outbox";
 import { messageFeedback, resetMessageFeedback } from "./message-send";
 import type { ChatLine } from "./turns";
 import { ApiError } from "./api";
@@ -658,6 +658,19 @@ describe("where a failed message goes (#1122)", () => {
     const placed = placeFailed([quiet], [failed]);
     expect([...placed.before.keys()]).toEqual(["quiet"]);
     expect(placed.rest).toEqual([]);
+  });
+
+  it("a message refused because its conversation is switching stays a failed bubble that says so, with Retry", () => {
+    const refused = new ApiError(409, "This conversation is busy.", { code: "busy", error: "This conversation is busy.", delivered: "none", reason: "switching", retryable: true }, true);
+    expect(conversationSwitching(refused)).toBe(true);
+    expect(failureText(refused)).toBe(t("lib-outbox.conversation_switching"));
+    keepFailed("m", "s", { id: "sw1", text: "切换中发的", images: [], at: 1000 }, refused);
+    // kept where it was sent, with why, and a definite refusal: Retry sends it again as a new operation
+    expect(outbox()["m/s"]).toEqual([expect.objectContaining({ id: "sw1", state: "failed", text: "切换中发的", error: t("lib-outbox.conversation_switching"), code: "busy", newId: true })]);
+    // a plain busy refusal keeps the server's own words
+    const busy = new ApiError(409, "This conversation is busy.", { code: "busy", error: "This conversation is busy.", delivered: "none" }, true);
+    expect(conversationSwitching(busy)).toBe(false);
+    expect(failureText(busy)).not.toBe(t("lib-outbox.conversation_switching"));
   });
 
   it("keepFailed puts the composer's message in the outbox as failed, with why", () => {

@@ -74,14 +74,20 @@ enum class AgentSurface { Desktop, Cli }
 private val MarkBox = 14.dp
 private const val BadgeShare = 0.62f
 private const val EngineBadgeShare = 0.48f
+private val EngineBadgeMin = Tokens.Space.Standard.s
+private val EngineBadgeMax = Tokens.Space.Standard.l
 private const val EngineCutoutShare = 0.65f
 private const val BadgeOffsetX = 0.22f
 private const val BadgeOffsetY = 0.18f
+private const val CompactBadgeOffsetX = 0.16f
+private const val CompactBadgeOffsetY = 0.14f
 private val BadgeCorner = 3.dp
 private const val TileShare = 0.92f
 private const val LetterScale = 0.6f
 private val Hairline = 1.dp
 private const val BadgeInset = 0.14f
+
+internal fun engineBadgeSize(markSize: Dp): Dp = (markSize * EngineBadgeShare).coerceIn(EngineBadgeMin, EngineBadgeMax)
 
 /**
  * The mark of the agent in a session, in a square [size] box so a column of rows lines up; drawn before the state
@@ -107,7 +113,9 @@ fun JAgentMark(
     }
     val engine = if (showEngineBadge) spec.hostingEngine else null
     val spoken = if (engine != null) "$baseSpoken · ${engine.displayName}" else baseSpoken
-    val engineBadge = maxOf(size * EngineBadgeShare, Tokens.Size.markXS)
+    val engineBadge = engineBadgeSize(size)
+    val offsetX = if (size <= Tokens.Size.iconXS) CompactBadgeOffsetX else BadgeOffsetX
+    val offsetY = if (size <= Tokens.Size.iconXS) CompactBadgeOffsetY else BadgeOffsetY
     Box(modifier.size(size).clearAndSetSemantics { contentDescription = spoken }, contentAlignment = Alignment.Center) {
         Box(
             Modifier.matchParentSize().then(
@@ -118,11 +126,11 @@ fun JAgentMark(
                             val badgePx = engineBadge.toPx()
                             val cutoutRadius = badgePx * EngineCutoutShare
                             val cx = if (rtl) {
-                                -badgePx * BadgeOffsetX + badgePx / 2f
+                                -badgePx * offsetX + badgePx / 2f
                             } else {
-                                this.size.width + badgePx * BadgeOffsetX - badgePx / 2f
+                                this.size.width + badgePx * offsetX - badgePx / 2f
                             }
-                            val cy = this.size.height + badgePx * BadgeOffsetY - badgePx / 2f
+                            val cy = this.size.height + badgePx * offsetY - badgePx / 2f
                             drawCircle(palette.ink, cutoutRadius, Offset(cx, cy), blendMode = BlendMode.Clear)
                         }
                 } else {
@@ -155,7 +163,7 @@ fun JAgentMark(
             JHostingEngineBadge(
                 engine,
                 size = engineBadge,
-                modifier = Modifier.align(Alignment.BottomEnd).offset(engineBadge * BadgeOffsetX, engineBadge * BadgeOffsetY),
+                modifier = Modifier.align(Alignment.BottomEnd).offset(engineBadge * offsetX, engineBadge * offsetY),
             )
         } else if (spec.surface == AgentSurface.Cli) {
             val badge = size * BadgeShare

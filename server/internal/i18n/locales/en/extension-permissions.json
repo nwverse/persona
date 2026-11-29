@@ -93,6 +93,7 @@
   "scope_decisions_raise": "Ask you for decisions and read or withdraw its own requests",
   "scope_bots_feishu_identity": "See the paired Lark bot's public identity (name, app id, whether it can reply)",
   "scope_bots_feishu_handoff": "Hand a group question to the Lark bot so it can reply there",
+  "scope_health_archive_read": "Read the Apple Health records backed up to the hub",
   "scope_leaders_read": "View directions and what they report",
   "scope_leaders_write": "Create directions and report their progress",
   "scope_assistant_dispatch_policy": "Read and change the assistant dispatch policy (which conversations may hand out work)",
