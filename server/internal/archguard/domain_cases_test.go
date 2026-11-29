@@ -1169,3 +1169,128 @@ func TestContractExternalInterfacesListed(t *testing.T) {
 			strings.Join(missing, "\n"))
 	}
 }
+
+// TestSeamValueObjectRules pins core-field-name and core-distinct-shape on application seam exported struct types
+// (#15088), including grouped vs separate fields, local defined struct types, ID-suffix field naming, unexported
+// structs, and same-name build-variant declarations.
+func TestSeamValueObjectRules(t *testing.T) {
+	seamCase := func(extra map[string]string) []string {
+		files := map[string]string{
+			"internal/assistant/myseam/doc.go":        "// Package myseam is a seam.\n//\n//persona:layer application seam\npackage myseam\n\nimport \"sync\"\n\nfunc locked(mu *sync.Mutex) { mu.Lock() }\n",
+			"internal/assistant/myseam/rules_test.go": hook("myseam"),
+		}
+		for k, v := range extra {
+			files[k] = v
+		}
+		got, _, _ := domainCase(t, files, nil)
+		return got
+	}
+
+	t.Run("wrong single field name fails core-field-name", func(t *testing.T) {
+		got := seamCase(map[string]string{
+			"internal/assistant/myseam/seam.go": "package myseam\n\ntype LoopName struct{ name string }\n",
+		})
+		want := []string{"core-field-name internal/assistant/myseam/seam.go:3"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	})
+
+	t.Run("distinct single-field and ID-suffix seam values pass", func(t *testing.T) {
+		got := seamCase(map[string]string{
+			"internal/assistant/myseam/seam.go": "package myseam\n\n" +
+				"type ModuleName struct{ moduleName string }\n" +
+				"type LoopName struct{ loopName string }\n" +
+				"type ModuleID struct{ module string }\n" +
+				"type box struct{ v string }\n" +
+				"type twin struct{ v string }\n",
+		})
+		if len(got) != 0 {
+			t.Fatalf("compliant seam value objects failed: %v", got)
+		}
+	})
+
+	t.Run("grouped and separate fields share shape", func(t *testing.T) {
+		got := seamCase(map[string]string{
+			"internal/assistant/myseam/seam.go": "package myseam\n\n" +
+				"type RouteKey struct{ kind, id string }\n" +
+				"type AliasKey struct {\n\tkind string\n\tid   string\n}\n",
+		})
+		want := []string{"core-distinct-shape internal/assistant/myseam/seam.go:4"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	})
+
+	t.Run("defined type over local struct shares shape and field name", func(t *testing.T) {
+		got := seamCase(map[string]string{
+			"internal/assistant/myseam/seam.go": "package myseam\n\n" +
+				"type LoopName struct{ loopName string }\n" +
+				"type ModuleName LoopName\n",
+		})
+		want := []string{
+			"core-distinct-shape internal/assistant/myseam/seam.go:4",
+			"core-field-name internal/assistant/myseam/seam.go:4",
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	})
+
+	t.Run("defined type over multi-field struct shares shape only", func(t *testing.T) {
+		got := seamCase(map[string]string{
+			"internal/assistant/myseam/seam.go": "package myseam\n\n" +
+				"type RouteKey struct{ kind, id string }\n" +
+				"type ModuleRoute RouteKey\n",
+		})
+		want := []string{"core-distinct-shape internal/assistant/myseam/seam.go:4"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	})
+
+	t.Run("defined type over unexported single-field struct fails core-field-name", func(t *testing.T) {
+		got := seamCase(map[string]string{
+			"internal/assistant/myseam/seam.go": "package myseam\n\n" +
+				"type raw struct{ name string }\n" +
+				"type ModuleName raw\n",
+		})
+		want := []string{"core-field-name internal/assistant/myseam/seam.go:4"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	})
+
+	t.Run("defined pointer type over struct is not treated as a struct", func(t *testing.T) {
+		got := seamCase(map[string]string{
+			"internal/assistant/myseam/seam.go": "package myseam\n\n" +
+				"type ModuleName struct{ moduleName string }\n" +
+				"type ModulePtr *ModuleName\n",
+		})
+		if len(got) != 0 {
+			t.Fatalf("pointer defined type falsely failed: %v", got)
+		}
+	})
+
+	t.Run("generic instantiations with distinct type arguments do not collide", func(t *testing.T) {
+		got := seamCase(map[string]string{
+			"internal/assistant/myseam/seam.go": "package myseam\n\n" +
+				"type Box[T any] struct{ box T }\n" +
+				"type IntBox Box[int]\n" +
+				"type StrBox Box[string]\n",
+		})
+		if len(got) != 0 {
+			t.Fatalf("distinct generic instantiations falsely failed: %v", got)
+		}
+	})
+
+	t.Run("same-name build variants do not self-collide on shape", func(t *testing.T) {
+		got := seamCase(map[string]string{
+			"internal/assistant/myseam/hook_darwin.go": "package myseam\n\ntype Hook struct{}\n",
+			"internal/assistant/myseam/hook_linux.go":  "package myseam\n\ntype Hook struct{}\n",
+		})
+		if len(got) != 0 {
+			t.Fatalf("same-name build variants falsely failed: %v", got)
+		}
+	})
+}
