@@ -332,15 +332,6 @@ func (b *BusHub) onHello(res json.RawMessage) error {
 			svc.refreshToolVisibility(ctx, func() bool { return true }, keep)
 		}
 	}
-	if own, err := readOwnConfig(b.opts.ConfigFile); err == nil {
-		if err := own.validatePlacement(h); err != nil {
-			// Existing node connections survive a failed hub handshake. Keep its new
-			// restrictions before rejecting placement, so they cannot serve stale access.
-			keepHello()
-			b.helloKept(conn)
-			return err
-		}
-	}
 	keepHello()
 	// The outbox waits until what follows has reported the manager's state on this connection (its extensions, its
 	// cards): a card's push needs the card, an extension's live update the extension (outbox.go).
@@ -445,9 +436,6 @@ func (b *BusHub) setHello(h Hello) Hello {
 	}
 	b.legacyMu.Unlock()
 	own, err := readOwnConfig(b.opts.ConfigFile)
-	if err == nil {
-		err = own.validatePlacement(h)
-	}
 	b.mu.Lock()
 	if err != nil {
 		own = b.own

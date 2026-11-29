@@ -1,7 +1,7 @@
 // Connector connection and inbox/sync sections shared by built-in connectors and extensions in IntegrationDetail (#14847).
 import { t } from "../../../i18n";
 import {
-  connectorState, connectorTone, githubOptions, isEnabled, isSignedIn, larkcliOptions,
+  connectorState, connectorTone, githubOptions, isCalmConnectorNotice, isEnabled, isSignedIn, larkcliOptions,
   signInFooter, signsInHere, undescribed,
   type ConnectorTone, type HubConnector,
 } from "../../../lib/connectors";
@@ -74,7 +74,8 @@ export function ConnectorConnectionBlock({
 }) {
   const { client } = useScopedAssistant(ownedAssistant(manager), "connector", c.id);
   const a = useActions(c.id, reload, client);
-  const rateLimited = c.status === "rate_limited";
+  const calmNotice = isCalmConnectorNotice(c);
+  const startingState = c.status === "starting";
   const presentationCtx: ConnectorPresentationContext = {
     authManagedByHost,
     hostHasAuth,
@@ -94,13 +95,13 @@ export function ConnectorConnectionBlock({
           </Row>
           {c.via && <Row label={connectorViaLabel(c, presentationCtx)}>{c.via}</Row>}
           {c.last_sync && <Row label={t("settings-hubconnector.last_sync")}>{ago(c.last_sync)}</Row>}
-          {c.error && <SettingsHint alert={!rateLimited}>{c.error}</SettingsHint>}
+          {c.error && <SettingsHint alert={!calmNotice}>{c.error}</SettingsHint>}
         </Group>
       )}
 
       {!showStatusCard && c.error && (
         <Group>
-          <SettingsHint alert={!rateLimited}>{c.error}</SettingsHint>
+          <SettingsHint alert={!calmNotice}>{c.error}</SettingsHint>
         </Group>
       )}
 
@@ -110,12 +111,18 @@ export function ConnectorConnectionBlock({
         </p>
       )}
 
-      {!readOnly && c.id === "github" && signsInHere(c) && <GitHubSections c={c} reload={reload} hideFeeds client={client} />}
+      {!readOnly && c.id === "github" && !startingState && signsInHere(c) && <GitHubSections c={c} reload={reload} hideFeeds client={client} />}
 
       {!readOnly && c.id !== "github" && hasConnectorEnableSwitch(c) && (
         <>
           <SwitchGroup c={c} a={a} />
-          {isEnabled(c) && !isSignedIn(c) && (signsInHere(c) ? (
+          {isEnabled(c) && !isSignedIn(c) && (startingState ? (
+            !c.error && (
+              <Group>
+                <p className="px-4 py-3 text-meta text-ink-3">{t("settings-hubconnector.starting", { name: c.name })}</p>
+              </Group>
+            )
+          ) : signsInHere(c) ? (
             !hideSignIn && <SignInSteps c={c} reload={reload} footer={signInFooter(c)} client={client} />
           ) : (
             <Group>
@@ -126,7 +133,7 @@ export function ConnectorConnectionBlock({
         </>
       )}
 
-      {c.status !== "ok" && !!c.guide?.length && (
+      {c.status !== "ok" && !startingState && !!c.guide?.length && (
         <Group title={t("settings-hubconnector.fix_title")}>
           {c.guide.map((step, i) => (
             <div key={i} className="flex items-baseline gap-3 px-4 py-2.5">

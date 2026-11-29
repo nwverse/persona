@@ -12318,8 +12318,6 @@ def _agy_settings():  # Settings › Antigravity Settings: the node's whitelist 
          "options": ["default", "accept-edits", "auto", "plan"], "default": "default", "value": "default"},
         {"key": "toolPermission", "title": "工具权限", "detail": "调用工具或跑命令前要不要问你；选 always-proceed 会自动放行所有权限检查（全部放行）", "type": "enum",
          "options": ["ask", "always-proceed"], "default": "ask", "value": None},
-        {"key": "modelProvider", "title": "模型接入方式", "detail": "oauth 走 Google / Antigravity 登录；填了 GOOGLE_GEMINI_BASE_URL + GEMINI_API_KEY 时选 gemini", "type": "enum",
-         "options": ["oauth", "gemini"], "default": "oauth", "value": None},
         {"key": "showFeedbackSurvey", "title": "显示反馈问卷", "detail": "在终端里偶尔弹出反馈调查", "type": "bool", "default": True, "value": None},
     ]
 

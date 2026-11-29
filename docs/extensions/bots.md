@@ -586,7 +586,7 @@ A teammate in a group can ask the bot a question and get one answer, without eve
 | The mode is `allowlist` and the sender is not on `allowed_users` | refused, `user_not_allowed` |
 | Otherwise | the guest answers |
 
-**The guest.** The assistant runs the question as a guest conversation of its own (`bot_group`, `docs/assistant/assistant.md` "Guest conversations"), one per chat and thread, kept apart from the owner's chats. It lists only `bot_group_reply` and the connector tools the owner named in `guest_tools` (read-only connector tools, at most 8; a name that fails the guest check is dropped, never added). It gets no snapshot, no memory, no skills and none of the owner's files, and it never runs on a work machine. A follow-up in the same thread continues the same conversation; a thread nobody finished is dropped.
+**The guest.** The assistant runs the question as a guest conversation of its own (`bot_group`, `docs/assistant/assistant.md` "Guest conversations"), one per chat and thread, kept apart from the owner's chats. It lists only `bot_group_reply` and the connector tools the owner named in `guest_tools` (read-only connector tools, at most 8; a name that fails the guest check is dropped, never added). It gets no snapshot, no memory, no skills and none of the owner's files. A follow-up in the same thread continues the same conversation; a thread nobody finished is dropped.
 
 **What is posted.** One plain-text reply, anchored under the message that triggered it, in the owner's language, through `feishu.text` with the turn's id so a retry lands once. Paths and private hub links in the answer are replaced before it goes out. While the guest works, the group sees a guest chain of thought whose tool titles are sanitized the same way; the owner's own progress card is never used.
 
@@ -596,7 +596,7 @@ A teammate in a group can ask the bot a question and get one answer, without eve
 
 **What stays the owner's.** Cards, approvals, commands (`/topics`, `/ai`, `/read`, `/stop` and the rest), the private chat, pushes and the workbench are unchanged: a guest cannot reach any of them, and a teammate's tap on a card left in the group does nothing.
 
-**Known limitations.** The reply is one text message; a topic group gets it as a reply in the triggering topic, and a thread the platform does not anchor falls back to the chat. A node too old for guest conversations refuses the start, and the turn ends quietly. A work machine never hosts the guest, so a hub whose only machine is a work machine answers no guest.
+**Known limitations.** The reply is one text message; a topic group gets it as a reply in the triggering topic, and a thread the platform does not anchor falls back to the chat. A node too old for guest conversations refuses the start, and the turn ends quietly.
 
 ## Commands
 

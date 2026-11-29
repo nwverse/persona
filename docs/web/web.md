@@ -3244,13 +3244,14 @@ people who manage the gateways and keys behind it. Builds on the hub's execution
 runtime, channel, model, effort). A hub without the routes (404) keeps the launcher UI described above.
 
 - **Model panel (main chat, space new conversation)**: `views/execution/SimpleModelSheet.tsx` opens in place of the
-  launcher panel when the catalog (`GET /execution/catalog?machine=`) has recommended combinations for the chat's
+  launcher panel when the catalog (`GET /execution/catalog?machine=`) has recommended verdicts (`verdicts`) for the chat's
   computer. It shows only **Model** and **Thinking effort**, from the combinations that are not blocked and recommended,
   once per model + effort; an experimental bridge is never offered here. **Advanced / route** folds out engine, channel,
   model and effort (`views/execution/RouteFields.tsx`), each "Automatic" by default and narrowing the next (engine →
   the computer's channels that run it → the channel's models → the model's efforts, else the engine's); a value that no
   longer fits is cleared. A route is checked (`POST /execution/validate`, a moment after the last change). **Use** sends
-  `PUT …/conversations/{id}/model` with `runtime` and `channel` beside the launcher alias the hub matched. "All models and
+  `PUT …/conversations/{id}/model` with the spec (`runtime`, `channel`, model, effort) and the catalog's alias for it, never the
+  launcher the chat ran before (`pickOfSpec`); the hub fills the alias or says why it can't run. "All models and
   providers" opens the launcher panel.
 - **Last working setup**: a kept chat's panel names it (`GET …/model/last-good`) with **Restore** (`POST …/model/restore`);
   a turn that failed on its setup offers the same on its card ("Restore last working setup"). Nothing kept: a quiet note.
