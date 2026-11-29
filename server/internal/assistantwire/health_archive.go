@@ -457,3 +457,14 @@ func (t HealthArchiveSampleType) Valid() bool { return HealthArchiveNameValid(st
 
 // Valid reports whether k is a well-formed kind name.
 func (k HealthArchiveSampleKind) Valid() bool { return HealthArchiveNameValid(string(k)) }
+
+// HealthArchiveSampleQuery asks for one type's samples whose start is in [From, Until) (a zero bound is open), after
+// Cursor (a page's NextCursor; "" from the first), at most Limit, tombstones of stored samples too when IncludeDeleted.
+type HealthArchiveSampleQuery struct {
+	Of             HealthArchiveSampleType
+	From           time.Time
+	Until          time.Time
+	Cursor         string
+	Limit          int
+	IncludeDeleted bool
+}

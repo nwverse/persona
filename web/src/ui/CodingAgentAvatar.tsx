@@ -23,10 +23,10 @@ export interface CodingAgentAvatarStatus {
 
 export type CodingAgentAvatarRing = "page" | "canvas" | "surface";
 
-export const AVATAR_RING: Record<CodingAgentAvatarRing, [ring: string, bg: string]> = {
-  page: ["ring-page", "bg-page"],
-  canvas: ["ring-canvas", "bg-canvas"],
-  surface: ["ring-surface", "bg-surface"],
+export const AVATAR_RING: Record<CodingAgentAvatarRing, [ring: string, bg: string, color: string]> = {
+  page: ["ring-page", "bg-page", "var(--page)"],
+  canvas: ["ring-canvas", "bg-canvas", "var(--canvas)"],
+  surface: ["ring-surface", "bg-surface", "var(--surface)"],
 };
 
 export interface CodingAgentAvatarProps {
@@ -60,8 +60,9 @@ export function CodingAgentAvatar({
   const label = parts ? parts.codingAgentAvatarLabel(avatar, engine) : avatar.label;
   // a mark whose file cannot load draws the avatar's letter, as before the tables are in (ui/mark-file.ts)
   const mark = useMarkFailed(avatar.mark ? agentMarkFile(avatar.mark) : undefined) ? null : avatar.mark;
-  const inner = markSize ?? Math.max(12, Math.round(size * 0.56));
-  const badge = Math.max(11, Math.min(20, Math.round(size * 0.42)));
+  const inner = markSize ?? size;
+  const badge = Math.max(9, Math.min(18, Math.round(size * 0.48)));
+  const tile = Math.round(inner * 0.92);
   const stBox = size >= 36 ? 14 : 12;
   const [ringCls, bgCls] = AVATAR_RING[ring];
   const a11y = decorative ? { "aria-hidden": true as const } : { role: "img" as const, "aria-label": label };
@@ -74,14 +75,21 @@ export function CodingAgentAvatar({
       className={cx("relative inline-flex shrink-0 items-center justify-center select-none text-ink-3", className)}
       style={{ width: size, height: size }}
     >
-      <span
-        {...a11y}
-        className="flex size-full items-center justify-center overflow-hidden rounded-full bg-surface text-ink shadow-hairline ring-1 ring-line"
-      >
+      <span {...a11y} className="flex size-full items-center justify-center text-ink">
         {mark ? (
           <AgentMark agent={mark} size={inner} decorative className="text-ink" />
         ) : (
-          <span aria-hidden data-agent-mark="letter" className="font-semibold leading-none text-ink-2" style={{ fontSize: Math.max(9, Math.round(inner * 0.68)) }}>
+          <span
+            aria-hidden
+            data-agent-mark="letter"
+            className="flex items-center justify-center bg-hover font-semibold leading-none text-ink-2"
+            style={{
+              width: tile,
+              height: tile,
+              borderRadius: Math.max(3, Math.round(inner * 0.28)),
+              fontSize: Math.max(9, Math.round(inner * 0.62)),
+            }}
+          >
             {avatar.letter}
           </span>
         )}
@@ -99,7 +107,7 @@ export function CodingAgentAvatar({
 
       {remote && !status && <RemoteSignal size={size} />}
 
-      {parts && engine && <parts.HostingEngineBadge engine={engine} size={badge} ring={ring} decorative className="absolute -right-0.5 -bottom-0.5 z-10" />}
+      {parts && engine && <parts.HostingEngineBadge engine={engine} size={badge} ring={ring} decorative className="absolute -right-1 -bottom-0.5 z-10" />}
     </span>
   );
 }

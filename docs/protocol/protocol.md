@@ -177,6 +177,12 @@ Session rows may carry `title_source` (`manual`, `auto`, `prompt` or `runtime`),
 provenance never proves that a title was not manually chosen. The manager uses them for guarded naming,
 then publishes the resulting name in the existing `title` field; no client-side renaming algorithm is needed.
 
+Session rows may also carry `current_summary` while their `state` is `working`. It is one trimmed line derived from
+`activity` when that has visible text, otherwise from `last_text`: whitespace runs become one space, and the value is at
+most 80 Unicode code points, with a trailing ellipsis when the source is longer. It is omitted for every other state and
+when neither source has visible text. All list shapes and exact session rows expose the same derived value; clients may
+ignore it, and it adds no stored field or read to the server.
+
 ### Naming an Agent on request
 
 `POST /api/v1/sessions/{mid}/{sid}/autoname` (#7432; hello / health feature `agent_autoname`, manager capability

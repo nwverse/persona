@@ -1795,14 +1795,14 @@ When an extension needs the user to sign in to some service (scan a QR code, dev
 | Method | Params → answer | Notes |
 | --- | --- | --- |
 | `auth.status` | `{}` → `AuthStatus` | Looks only at local state and must be fast (the hub waits at most 10 seconds) |
-| `auth.step` | `{step, values}` → `AuthPrompt` | Step-by-step sign-in; `step` of `""` starts from the beginning. Must answer right away: the hub waits only for the process call timeout (30 seconds, 2 minutes for extensions with connectors) |
+| `auth.step` | `{step, values, callback_url?}` → `AuthPrompt` | Step-by-step sign-in; `step` of `""` starts from the beginning. `callback_url` is an optional loopback HTTP callback URL (`http://127.0.0.1:<port>/...`, `http://localhost:<port>/...`, or `http://[::1]:<port>/...`) for `loopback_oauth`. Must answer right away: the hub waits only for the process call timeout (30 seconds, 2 minutes for extensions with connectors) |
 | `auth.logout` | `{}` → `AuthStatus` | Clears the credentials the extension stores itself |
 | Event `auth.changed` | `{}` | The state changed on its own (expired, signed out elsewhere): the hub asks `auth.status` again |
 
 `AuthStatus`: `{state, account?, message?, expires_at?}`, where `state` is `signed_out`, `pending` (sign-in in progress), `signed_in`, `expired` or `error` (`message` gives the reason).
 `AuthPrompt` is the connector's `Prompt` (end of `../protocol/connector-protocol.md`) plus an optional `expires_at`: a fill-in-fields step, `device_code` (open `url`, enter `user_code`; `user_code` may be absent), `qr` (scan `url` with another app), or `done`.
 For `device_code` / `qr`, the client asks again every `interval` seconds with the same `step` and no values, until a different step or `done` comes back. The hub renders a QR code matrix (`qr`) for the `url` of both `qr` and `device_code`; the extension gives only `url`.
-Go SDK: put `ext.AuthHandler(a)` in `Program.Namespaces["auth"]`, and send the event with `hub.AuthChanged()`.
+Go SDK: put `ext.AuthHandler(a)` in `Program.Namespaces["auth"]`, and send the event with `hub.AuthChanged()`. Extensions that support `loopback_oauth` declare `"flows": ["loopback_oauth", "steps"]` in `manifest.auth` (absent defaults to `["steps"]`), read the optional callback URL via `ext.AuthCallbackURL(ctx)` (or by implementing `ext.AuthWithParams`), return `kind: "loopback_oauth"` with `url` and a non-empty CSRF `state` when `callback_url` is offered, and fall back to standard `fields` (optionally with `url`) when `callback_url` is absent (for example from a remote browser).
 When wrapping a CLI's sign-in, "wait for the user to confirm" is often a blocking command (for example, some CLIs poll once with the device code and take about 30 seconds to time out), longer than the call timeout:
 start a background poll in the extension, have `auth.step` answer only what it knows now (the same step while still waiting, `done` once confirmed), and send `auth.changed` once confirmed.
 
@@ -1813,7 +1813,10 @@ start a background poll in the extension, have `auth.step` answer only what it k
 | Method | Path | Notes |
 | --- | --- | --- |
 | GET | `/api/v1/extensions/{id}/-/auth` | Asks the extension now and returns `ExtensionAuth`: `{title, description?, page?, state, account?, message?, expires_at?, checked_at?}`; `state` can also be `unknown` (the extension isn't running: disabled, missing settings); without `auth` declared, 404 `no_auth` |
-| POST | `/api/v1/extensions/{id}/-/auth/step` | `{step, values}` → `AuthPrompt` (with `qr`); disabled: 409 `disabled`, not running: 409 `not_running` |
+| POST | `/api/v1/extensions/{id}/-/auth/step` | `{step, values, callback_url?}` → `AuthPrompt` (with `qr`); `callback_url` is strictly validated as credential-free, fragment-free loopback HTTP (`127.0.0.1` / `localhost` / `[::1]` with explicit port); disabled: 409 `disabled`, not running: 409 `not_running`, invalid callback: 400 `invalid_callback_url` |
+| POST | `/api/v1/extensions/{id}/-/auth/loopback` | Same-machine plaintext loopback HTTP only (`127.0.0.1` / `localhost` / `[::1]`): mints a one-time callback token, starts `auth.step` with the hub callback URL, and returns `{session_token, callback_url, prompt}` |
+| GET / DELETE | `/api/v1/extensions/{id}/-/auth/loopback/{token}` | Polls or cancels a pending hub loopback OAuth session |
+| GET | `/api/v1/auth/extension-loopback/{token}` | Unauthenticated, loopback-only hub callback route: verifies loopback peer/Host, single-use token, and constant-time `state`, completes `auth.step`, broadcasts `extension_auth`, and returns static `Content-Security-Policy: default-src 'none'` HTML with zero input reflection |
 | POST | `/api/v1/extensions/{id}/-/auth/logout` | → `ExtensionAuth` |
 
 - `auth` in the list and details is the last state the hub recorded (if it hasn't asked yet, it asks once in the background and pushes an event when it gets an answer); it asks again after the extension restarts, upgrades or changes config.

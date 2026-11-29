@@ -333,7 +333,7 @@ private struct LarkAccountsPage: View {
     }
 }
 
-private struct MultiSourceTaskKey: Equatable, Hashable, Sendable {
+private nonisolated struct MultiSourceTaskKey: Equatable, Hashable, Sendable {
     var online: Bool
     var usesMultiSource: Bool
     var usesLegacyLark: Bool
