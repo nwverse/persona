@@ -3416,3 +3416,15 @@ zoom transition hid the status bar fine, which pointed away from SwiftUI.
 (778 pt of an 874 pt screen), not the full screen it draws on, with the safe area in its proxy's `safeAreaInsets`;
 the bars' cover computed from it came out short by the status bar. Add the insets back (`ImageViewer.obscured`), and
 read the measured numbers through a debug probe before guessing (a named coordinate space changed nothing).
+
+## Extension refreshes must not undo navigation
+
+A background extension-page read can finish after a user selects a different space. Fence page reads, action answers,
+and their fallback reads with the foreground generation before replacing the view or presenting a link. An older
+completion must neither clear a newer action's busy state nor roll back its tab highlight. Restore authoritative tab
+selection after failure, cancellation or an answer that did not switch tabs, so the same choice remains retryable.
+Native space navigation follows track data; an optional extension navigation contribution is not a data capability.
+
+Tab highlighting needs its own monotonically increasing selection identity, captured synchronously on tap. Equality of
+values does not establish ownership when a user chooses B, A, then B again. Use the same model-owned preparation path
+for HTTP and displayed stream tabs so obsolete completions cannot restore a newer highlight or present their effects.

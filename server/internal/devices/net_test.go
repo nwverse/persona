@@ -531,7 +531,8 @@ func TestNetDialRefusals(t *testing.T) {
 		}
 	})
 
-	t.Run("work initiator and work target", func(t *testing.T) {
+	// A computer's trust label is no tunnel gate (#18462): a work computer opens tunnels and is reached like any other.
+	t.Run("work initiator and work target are not refused", func(t *testing.T) {
 		a := newNetFakeNode("a", 22)
 		w := newNetFakeNode("w", 22)
 		h := newNetTestHarness(t,
@@ -542,18 +543,20 @@ func TestNetDialRefusals(t *testing.T) {
 			map[string]*netFakeNode{"a": a, "w": w},
 		)
 		// Work initiator -> personal target.
-		_, err := w.callDial(ctx, nodeproto.NetDial{ID: "net-nw-1", Machine: "a", Port: 22, Via: nodeproto.NetViaSSHProxy, StreamVersion: 1})
-		if rpcCode(err) != string(nodeproto.NetCodeWork) {
-			t.Fatalf("work initiator: got %v", err)
+		r1, err := w.callDial(ctx, nodeproto.NetDial{ID: "net-nw-1", Machine: "a", Port: 22, Via: nodeproto.NetViaSSHProxy, StreamVersion: 1})
+		if err != nil || r1.Tunnel == "" {
+			t.Fatalf("work initiator: %+v %v", r1, err)
 		}
 		// Personal initiator -> work target.
-		_, err = a.callDial(ctx, nodeproto.NetDial{ID: "net-na-1", Machine: "w", Port: 22, Via: nodeproto.NetViaSSHProxy, StreamVersion: 1})
-		if rpcCode(err) != string(nodeproto.NetCodeWork) {
-			t.Fatalf("work target: got %v", err)
+		r2, err := a.callDial(ctx, nodeproto.NetDial{ID: "net-na-1", Machine: "w", Port: 22, Via: nodeproto.NetViaSSHProxy, StreamVersion: 1})
+		if err != nil || r2.Tunnel == "" {
+			t.Fatalf("work target: %+v %v", r2, err)
 		}
-		rows := h.st.all()
-		if len(rows) != 2 || rows[0].Code != string(nodeproto.NetCodeWork) || rows[1].Code != string(nodeproto.NetCodeWork) {
-			t.Fatalf("audit rows %+v", rows)
+		for _, id := range []nodeproto.NetTunnelID{r1.Tunnel, r2.Tunnel} {
+			eventually(t, 5*time.Second, "open audit row "+string(id), func() bool {
+				r, ok := h.st.find(string(id))
+				return ok && r.State == string(nodeproto.NetStateOpen) && r.Code == ""
+			})
 		}
 	})
 
@@ -1109,8 +1112,8 @@ func TestNetBridgeAbortCloseAndUnknownStreamIDs(t *testing.T) {
 	}
 }
 
-// Verify immediate cuts when target or initiator becomes trust=work, becomes pending, is removed, drops an exposed
-// port, has its Persona Link credential revoked, or disconnects.
+// Verify immediate cuts when target or initiator becomes pending, is removed, drops an exposed port, has its Persona
+// Link credential revoked, or disconnects; and that a work end is no reason for a cut.
 func TestNetLiveCuts(t *testing.T) {
 	ctx := context.Background()
 
@@ -1136,62 +1139,47 @@ func TestNetLiveCuts(t *testing.T) {
 		return reply.Tunnel, tid
 	}
 
-	t.Run("target becomes trust=work", func(t *testing.T) {
+	// The tunnel layer does not look at a computer's trust label (#18462): a configuration handover, which rechecks
+	// every live tunnel, leaves one to or from a work computer open. (Whether a change of an entry reconnects that
+	// computer is the device manager's business and not asserted here.)
+	t.Run("a work end is not cut by the recheck", func(t *testing.T) {
 		a := newNetFakeNode("a", 22)
 		b := newNetFakeNode("b", 22)
-		h := newNetTestHarness(t,
-			[]MachineConfig{{ID: "a", Name: "Alpha", Kind: "ssh"}, {ID: "b", Name: "Beta", Kind: "ssh"}},
-			map[string]*netFakeNode{"a": a, "b": b},
-		)
-		tunID, bStreamID := openTunnel(t, a, b, "net-na-w1", 22)
-
-		h.d.Configure(devicewire.Config{
-			HubID: "hub-test", HubName: "test", HubVersion: "test",
-			Machines: []json.RawMessage{
-				rawMachineCfg(MachineConfig{ID: "a", Name: "Alpha", Kind: "ssh"}),
-				rawMachineCfg(MachineConfig{ID: "b", Name: "Beta", Kind: "ssh", Trust: "work"}),
-			},
-		})
-
-		if ev := a.waitClose(t, "net-na-w1"); !ev.abort || ev.errMsg != string(nodeproto.NetCodeWork) {
-			t.Fatalf("initiator close: %+v", ev)
+		w := newNetFakeNode("w", 22)
+		cfgs := []MachineConfig{
+			{ID: "a", Name: "Alpha", Kind: "ssh"},
+			{ID: "b", Name: "Beta", Kind: "ssh", Trust: "work"},
+			{ID: "w", Name: "Workbox", Kind: "ssh", Trust: "work"},
 		}
-		if ev := b.waitClose(t, bStreamID); !ev.abort || ev.errMsg != string(nodeproto.NetCodeWork) {
-			t.Fatalf("target close: %+v", ev)
-		}
-		eventually(t, 5*time.Second, "audit row cut/net_work", func() bool {
-			r, ok := h.st.find(string(tunID))
-			return ok && r.State == string(nodeproto.NetStateCut) && r.Code == string(nodeproto.NetCodeWork)
-		})
-	})
+		h := newNetTestHarness(t, cfgs, map[string]*netFakeNode{"a": a, "b": b, "w": w})
+		toWork, bStreamID := openTunnel(t, a, b, "net-na-w1", 22)
+		fromWork, aStreamID := openTunnel(t, w, a, "net-nw-w2", 22)
 
-	t.Run("initiator becomes trust=work", func(t *testing.T) {
-		a := newNetFakeNode("a", 22)
-		b := newNetFakeNode("b", 22)
-		h := newNetTestHarness(t,
-			[]MachineConfig{{ID: "a", Name: "Alpha", Kind: "ssh"}, {ID: "b", Name: "Beta", Kind: "ssh"}},
-			map[string]*netFakeNode{"a": a, "b": b},
-		)
-		tunID, bStreamID := openTunnel(t, a, b, "net-na-w2", 22)
-
-		h.d.Configure(devicewire.Config{
-			HubID: "hub-test", HubName: "test", HubVersion: "test",
-			Machines: []json.RawMessage{
-				rawMachineCfg(MachineConfig{ID: "a", Name: "Alpha", Kind: "ssh", Trust: "work"}),
-				rawMachineCfg(MachineConfig{ID: "b", Name: "Beta", Kind: "ssh"}),
-			},
-		})
-
-		if ev := a.waitClose(t, "net-na-w2"); !ev.abort || ev.errMsg != string(nodeproto.NetCodeWork) {
-			t.Fatalf("initiator close: %+v", ev)
+		raw := make([]json.RawMessage, 0, len(cfgs))
+		for _, c := range cfgs {
+			raw = append(raw, rawMachineCfg(c))
 		}
-		if ev := b.waitClose(t, bStreamID); !ev.abort || ev.errMsg != string(nodeproto.NetCodeWork) {
-			t.Fatalf("target close: %+v", ev)
+		h.d.Configure(devicewire.Config{HubID: "hub-test", HubName: "test", HubVersion: "test", Machines: raw})
+		h.d.netRecheckConfig()
+
+		// Bytes still go both ways through both tunnels after the recheck: a cut would have queued its close first.
+		payload := base64.StdEncoding.EncodeToString([]byte("still open"))
+		_ = a.currentPeer().Notify(streams.EventData, map[string]any{"id": "net-na-w1", "data": payload})
+		b.waitEvent(t, streams.EventData, bStreamID)
+		_ = w.currentPeer().Notify(streams.EventData, map[string]any{"id": "net-nw-w2", "data": payload})
+		a.waitEvent(t, streams.EventData, aStreamID)
+		for _, n := range []*netFakeNode{a, b, w} {
+			for _, ev := range n.allEvents() {
+				if ev.event == streams.EventClose {
+					t.Fatalf("[%s] a tunnel was closed: %+v", n.id, ev)
+				}
+			}
 		}
-		eventually(t, 5*time.Second, "audit row cut/net_work", func() bool {
-			r, ok := h.st.find(string(tunID))
-			return ok && r.State == string(nodeproto.NetStateCut) && r.Code == string(nodeproto.NetCodeWork)
-		})
+		for _, id := range []nodeproto.NetTunnelID{toWork, fromWork} {
+			if r, ok := h.st.find(string(id)); !ok || r.State != string(nodeproto.NetStateOpen) {
+				t.Fatalf("audit row %s: %+v %v (want open)", id, r, ok)
+			}
+		}
 	})
 
 	t.Run("target becomes pending and computer removed", func(t *testing.T) {
@@ -1388,8 +1376,8 @@ func TestNetList(t *testing.T) {
 	if list.Self != "a" {
 		t.Fatalf("self = %q, want a", list.Self)
 	}
-	if len(list.Computers) != 2 || list.Computers[0].ID != "b" || list.Computers[1].ID != "c" {
-		t.Fatalf("computers = %+v, want [b, c] sorted by id", list.Computers)
+	if len(list.Computers) != 3 || list.Computers[0].ID != "b" || list.Computers[1].ID != "c" || list.Computers[2].ID != "w" {
+		t.Fatalf("computers = %+v, want [b, c, w] sorted by id (a work computer is listed)", list.Computers)
 	}
 	if !list.Computers[0].Online || !slices.Equal(list.Computers[0].Ports, []int{22, 8080}) || list.Computers[0].Name != "Beta" {
 		t.Fatalf("b = %+v", list.Computers[0])
@@ -1398,9 +1386,9 @@ func TestNetList(t *testing.T) {
 		t.Fatalf("c = %+v (want offline with empty non-nil ports)", list.Computers[1])
 	}
 
-	// Work and pending computers are refused net.list.
-	if _, err := w.callList(ctx); rpcCode(err) != string(nodeproto.NetCodeWork) {
-		t.Fatalf("work net.list: %v", err)
+	// A work computer lists its peers like any other; a pending one is refused.
+	if wl, err := w.callList(ctx); err != nil || wl.Self != "w" || len(wl.Computers) != 3 {
+		t.Fatalf("work net.list: %+v %v", wl, err)
 	}
 	if _, err := p.callList(ctx); rpcCode(err) != string(nodeproto.NetCodePending) {
 		t.Fatalf("pending net.list: %v", err)

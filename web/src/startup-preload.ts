@@ -893,6 +893,9 @@ export function firstScreenOverBudget(bytes: [string, number][], budget = FIRST_
 // And 37 B of chunk-hash gzip drift (#18345): no idle-tier source or raw byte size changed (Todos stays intent-loaded;
 // updating lazy locale catalogs changes the modules-standalone chunk hash imported by the 13 idle chunks, measuring
 // 46,135–46,140 B at idle vs 46,134 B). 31 B of room on top of the measured 46,140 B so the next main does not tip it.
+// And +4 B of chunk-hash gzip drift (#18455): adding the connector `starting` state (lazy settings views and locale
+// catalogs only, zero idle-tier source changes) shifted shared chunk hashes to 46,175 B at idle vs 46,171 B; 31 B of
+// room on top of the measured 46,175 B.
 // And the Web CI repair's shared Settings URL move and small production fixes (#18460): main 388af783 measured
 // 46,161 B for the regular build and 46,340 B for core-only; this tree measured 46,175 B and 46,334 B respectively,
 // including chunk-hash drift (14 B more regular, 6 B less core-only). No page moved into the idle tier. The old

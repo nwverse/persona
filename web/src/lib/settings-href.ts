@@ -7,7 +7,7 @@ export type ModuleTab = string & { readonly moduleTab?: never };
 export type Tab = CoreTab | ModuleTab;
 export const AGENT_KINDS = ["claude", "codex", "agy", "omp", "grok"] as const;
 export type AgentTab = (typeof AGENT_KINDS)[number];
-export type SettingsSection = "providers" | "model-config" | "runtimes" | "execution-channels" | "execution-pools" | "execution-zones" | "translation" | "seen-rows" | "repositories" | "knowledge-items" | AgentTab;
+export type SettingsSection = "providers" | "model-config" | "runtimes" | "execution-channels" | "execution-pools" | "execution-zones" | "translation" | "repositories" | "knowledge-items" | AgentTab;
 
 // The tab whose page opens one of its items, and the query parameter that names it.
 export const SUB: Partial<Record<Tab, string>> = { models: "purpose", channels: "channel", extensions: "extension", connectors: "connector", sources: "state", integrations: "integration", hub: "page" };

@@ -4,10 +4,12 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 // modelUsageDays: Settings › Models shows each purpose's calls of the last 7 UTC days, today's included
@@ -46,9 +48,9 @@ func (s *Service) countedClient(purpose, operation, provider string, c ai.Config
 			result = "error"
 		}
 		model := cmp.Or(reply.Model, c.Model)
-		s.logf("model_usage purpose=%q operation=%q route=%s provider=%q model=%q result=%s usage_reported=%t input_tokens=%d output_tokens=%d cache_read_input_tokens=%d cache_creation_input_tokens=%d",
+		s.logf("model_usage purpose=%q operation=%q route=%s provider=%q model=%q result=%s usage_reported=%t input_tokens=%d output_tokens=%d cache_read_input_tokens=%d cache_creation_input_tokens=%d%s",
 			purpose, operation, route, provider, model, result, u != (ai.Usage{}),
-			u.InputTokens, u.OutputTokens, u.CacheReadInputTokens, u.CacheCreationInputTokens)
+			u.InputTokens, u.OutputTokens, u.CacheReadInputTokens, u.CacheCreationInputTokens, modelUsageError(err))
 		st := s.modelUsageStore()
 		if st == nil {
 			return
@@ -65,6 +67,17 @@ func (s *Service) countedClient(purpose, operation, provider string, c ai.Config
 			}
 		})
 	})
+}
+
+// modelUsageError is a failed call's reason as the model_usage line ends with it: ` error="…"`, the error's words on
+// one line, "" for an answered call. A failed call used to say result=error and nothing else, so a model that declined
+// its input read the same as an upstream that was down (#18444). An error holds what the upstream or the CLI said went
+// wrong, never the prompt.
+func modelUsageError(err error) string {
+	if err == nil {
+		return ""
+	}
+	return fmt.Sprintf(" error=%q", textfmt.Clip(textfmt.OneLine(err.Error()), 300))
 }
 
 // addModelUsage gives each listed purpose what its calls of the last modelUsageDays added up to: its own, and those of

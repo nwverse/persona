@@ -13,9 +13,9 @@ an HTTP server with a known file, and an unexposed TCP listener), and verifies:
 - forward (`persona-node net forward` + HTTP GET of the known file);
 - socks (`persona-node net socks` + `curl --socks5-hostname` to beta.persona);
 - refusals with their codes: unexposed port (`net_not_exposed`), local SOCKS5 refusals for IPv4/IPv6
-  and non-.persona names (no manager audit row), work computer both ways (`net_work`), pending
+  and non-.persona names (no manager audit row), a work computer connecting both ways (trust is no tunnel gate), pending
   computer both ways (`net_pending`), and offline target (`net_offline`);
-- live tunnel cuts with measured timings when beta becomes trust=work at run time (`cut`/`net_work`)
+- beta becoming trust=work at run time ends no tunnel as `net_work` and leaves beta reachable
   and when beta's link credential is revoked (`cut`/`net_credential_revoked`);
 - audit rows via `GET /api/v1/net/audit` and `persona-node net audit` on alpha.
 
@@ -492,11 +492,37 @@ class DisposableHub:
         status, body = self.api("POST", f"/api/v1/machines/{machine_id}/confirm", body={})
         check(status == 200, f"confirm {machine_id}: HTTP {status} {body[:300]}")
 
-    def disable_herdr_autostart(self, machine_id, allow_fail=False):
-        """Turn off herdr_autostart so disposable e2e nodes never spawn detached herdr daemons."""
+    def wait_manager_knows(self, machine_id, deadline, timeout=30, interval=0.25):
+        """Wait until the manager has machine_id in its own list. A computer added and confirmed through the hub reaches
+        the manager a moment later (its configuration handover): until then every per-machine route the manager answers
+        is 404 "unknown machine". GET .../herdr answers 404 only for that (it does not look at the computer's engine), so
+        it is the probe; any answer other than 200 or 404 fails at once. Returns how many reads it took."""
+        tries = [0]
+        last = [""]
+
+        def probe():
+            tries[0] += 1
+            status, body = self.api("GET", f"/api/v1/machines/{machine_id}/herdr")
+            if status == 200:
+                return tries[0]
+            check(status == 404, f"GET herdr state of {machine_id}: HTTP {status} {body[:300]}")
+            last[0] = body[:300]
+            return None
+
+        try:
+            return wait_for(f"manager knows machine {machine_id}", deadline.remaining(timeout), probe, interval=interval)
+        except TimedOut as e:
+            raise TimedOut(f"{e}: last answer HTTP 404 {last[0]}") from None
+
+    def disable_herdr_autostart(self, machine_id, deadline):
+        """Turn off herdr_autostart so disposable e2e nodes never spawn detached herdr daemons. Waits first until the
+        manager knows the computer (wait_manager_knows), then requires the switch to be accepted."""
+        reads = self.wait_manager_knows(machine_id, deadline)
         status, body = self.api("PUT", f"/api/v1/machines/{machine_id}/herdr", body={"autostart": False})
-        if not allow_fail:
-            check(status == 200, f"disable herdr autostart for {machine_id}: HTTP {status} {body[:300]}")
+        check(status == 200, f"disable herdr autostart for {machine_id}: HTTP {status} {body[:300]}")
+        state = json.loads(body)
+        check(state.get("autostart") is False, f"herdr autostart for {machine_id} is still on: {body[:300]}")
+        return reads
 
     def machines(self):
         status, body = self.api("GET", "/api/v1/machines")
@@ -795,6 +821,8 @@ class TargetServices:
         self.known_hosts.write_text(
             f"[127.0.0.1]:{self.ssh_port} {host_pub}\n"
             f"[beta.persona]:{self.ssh_port} {host_pub}\n"
+            # gamma's loopback is this same sshd (every node of the run shares the host): its tunnel reaches it too.
+            f"[gamma.persona]:{self.ssh_port} {host_pub}\n"
         )
         self.known_hosts.chmod(0o600)
 
@@ -942,6 +970,14 @@ def write_alpha_ssh_config(work, bindir, services):
     return cfg_path
 
 
+def ssh_echo(node, ssh_config, host, ssh_port, word, work, deadline):
+    """Log in to host (<machine>.persona) through `persona-node net ssh-proxy` run as node, and echo word there."""
+    r = run(["ssh", "-F", str(ssh_config), "-p", str(ssh_port), host, f"echo {word}"], deadline.remaining(30),
+            cwd=work, env=node.env(), stdin=subprocess.DEVNULL)
+    check(r.returncode == 0 and r.stdout.strip() == word,
+          f"ssh {node.id} -> {host} failed (exit {r.returncode}): stdout={r.stdout!r} stderr={r.stderr.strip()[:400]!r}")
+
+
 def start_live_ssh_tunnel(alpha_node, ssh_config, ssh_port, work, deadline, bg_procs):
     """Open a long-lived ssh session through ssh-proxy and wait until remote stdout prints TUNNEL_READY.
 
@@ -1008,14 +1044,20 @@ def run_phase_b_checks(rep, hub, pg, nodes, services, bindir, work, tmp_dir, res
     http_port = services.http_port
     unexposed_port = services.unexposed_port
 
-    # 1. beta exposes sshd and HTTP ports; alpha sees them in `net ls` (and never gamma).
+    # 1. beta exposes sshd and HTTP ports, the work computer gamma its sshd port (every node of this run shares one
+    # loopback, so gamma's 127.0.0.1:<ssh> is the same sshd); alpha's `net ls` lists both, gamma included: a work
+    # computer is no different for tunnels.
     r = beta.run_net(["expose", str(ssh_port), str(http_port)], deadline)
     check(r.returncode == 0, f"beta net expose failed (exit {r.returncode}): {(r.stderr or r.stdout).strip()[:400]}")
     exposed_lines = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
     want_sorted = [str(p) for p in sorted((ssh_port, http_port))]
     check(exposed_lines == want_sorted, f"beta net expose stdout={exposed_lines!r}, want {want_sorted!r}")
-    alpha.wait_net_ls_ports("beta", (ssh_port, http_port), deadline, absent_ids=("gamma",))
-    rep.record("expose and net ls", True, f"beta exposed {','.join(want_sorted)}; gamma omitted from alpha net ls")
+    r = gamma.run_net(["expose", str(ssh_port)], deadline)
+    check(r.returncode == 0, f"gamma net expose failed (exit {r.returncode}): {(r.stderr or r.stdout).strip()[:400]}")
+    alpha.wait_net_ls_ports("beta", (ssh_port, http_port), deadline)
+    alpha.wait_net_ls_ports("gamma", (ssh_port,), deadline)
+    rep.record("expose and net ls", True,
+               f"beta exposed {','.join(want_sorted)}; work computer gamma listed by alpha with {ssh_port}")
 
     # 2. ssh-proxy: ssh login + command, and scp file transfer.
     ssh_cfg = write_alpha_ssh_config(work, bindir, services)
@@ -1123,14 +1165,13 @@ def run_phase_b_checks(rep, hub, pg, nodes, services, bindir, work, tmp_dir, res
         stop_proc_group(socks_proc, "net-socks", timeout=10)
         socks_log_f.close()
 
-    # 5c. Refusal: work computer both directions (gamma -> beta and alpha -> gamma).
-    r_g2b = gamma.run_net(["ssh-proxy", "beta", str(http_port)], deadline)
-    assert_refusal_stderr(r_g2b, "net_work", "work initiator gamma -> beta")
-    r_a2g = alpha.run_net(["ssh-proxy", "gamma", str(http_port)], deadline)
-    assert_refusal_stderr(r_a2g, "net_work", "work target alpha -> gamma")
-    r_gls = gamma.run_net(["ls"], deadline)
-    assert_refusal_stderr(r_gls, "net_work", "work net ls on gamma")
-    rep.record("refusal net_work both directions", True, "gamma->beta (net_work), alpha->gamma (net_work), gamma net ls (net_work)")
+    # 5c. A work computer connects both ways (trust is no tunnel gate): gamma -> beta and alpha -> gamma ssh logins,
+    # and gamma's own `net ls` lists its peers.
+    ssh_echo(gamma, ssh_cfg, "beta.persona", ssh_port, "work-to-personal-ok", work, deadline)
+    ssh_echo(alpha, ssh_cfg, "gamma.persona", ssh_port, "personal-to-work-ok", work, deadline)
+    gamma.wait_net_ls_ports("beta", (ssh_port, http_port), deadline)
+    rep.record("work computer connects both ways", True,
+               "gamma->beta ssh (work-to-personal-ok), alpha->gamma ssh (personal-to-work-ok), gamma net ls lists beta")
 
     # 5d. Refusal: pending computer both directions (delta -> beta and alpha -> delta).
     dev_tok = hub.create_device_token(name="net-e2e-phone", kind="phone")
@@ -1138,14 +1179,16 @@ def run_phase_b_checks(rep, hub, pg, nodes, services, bindir, work, tmp_dir, res
     delta = IsolatedNode("delta", bindir, work, tmp_dir)
     nodes["delta"] = delta
     delta.pair(delta_pair, deadline)
-    hub.disable_herdr_autostart("delta", allow_fail=True)
+    delta_known = hub.disable_herdr_autostart("delta", deadline)
     delta.start(deadline)
     hub.wait_machine_online("delta", deadline, want_online=True, want_trust="pending", timeout=60)
     r_d2b = delta.run_net(["ssh-proxy", "beta", str(http_port)], deadline)
     assert_refusal_stderr(r_d2b, "net_pending", "pending initiator delta -> beta")
     r_a2d = alpha.run_net(["ssh-proxy", "delta", str(http_port)], deadline)
     assert_refusal_stderr(r_a2d, "net_pending", "pending target alpha -> delta")
-    rep.record("refusal net_pending both directions", True, "delta->beta (net_pending), alpha->delta (net_pending)")
+    rep.record("refusal net_pending both directions", True,
+               f"delta->beta (net_pending), alpha->delta (net_pending); delta known after {delta_known} read(s), "
+               "herdr autostart off")
 
     # 5e. Refusal: offline target (stop beta's node by PID -> net_offline, then start again).
     beta.stop_node()
@@ -1154,14 +1197,17 @@ def run_phase_b_checks(rep, hub, pg, nodes, services, bindir, work, tmp_dir, res
     assert_refusal_stderr(r_off, "net_offline", "offline target alpha -> beta")
     beta.start_node(deadline)
     hub.wait_machine_online("beta", deadline, want_online=True, timeout=60)
-    alpha.wait_net_ls_ports("beta", (ssh_port, http_port), deadline, absent_ids=("gamma", "delta"))
+    alpha.wait_net_ls_ports("beta", (ssh_port, http_port), deadline, absent_ids=("delta",))
     rep.record("refusal net_offline", True, "alpha->beta refused (net_offline) while stopped, recovered online")
 
-    # 6a. Live cut: open long-lived tunnel to beta, make beta trust=work at run time, measure cut time.
+    # 6a. beta becomes trust=work at run time while a tunnel to it is live. The tunnel layer does not look at trust, so
+    # nothing ends as net_work. Whether a changed entry makes the manager connect to beta again is the device manager's
+    # business: if it does, the live tunnel ends with its connection (net_offline); either way beta, now a work
+    # computer, is reachable at once afterwards.
     live_work = start_live_ssh_tunnel(alpha, ssh_cfg, ssh_port, work, deadline, bg_procs)
     try:
         open_work = hub.wait_net_audit(
-            "open audit row for beta->work live tunnel",
+            "open audit row for the live tunnel to beta",
             lambda rows: next((r for r in rows if r.get("from_machine") == "alpha" and r.get("to_machine") == "beta"
                                and r.get("port") == ssh_port and r.get("state") == "open"), None),
             deadline,
@@ -1169,39 +1215,35 @@ def run_phase_b_checks(rep, hub, pg, nodes, services, bindir, work, tmp_dir, res
             timeout=15,
         )
         tun_work_id = open_work["id"]
-        t0 = time.monotonic()
         hub.set_machine_trust("beta", "work", deadline)
-        try:
-            rc = live_work.wait(timeout=deadline.remaining(15))
-        except subprocess.TimeoutExpired:
-            raise TimedOut("live ssh tunnel did not close when beta became trust=work")
-        cut_work_s = time.monotonic() - t0
+        hub.wait_reported_trust(pg, "beta", "work", deadline, timeout=30)
+        hub.wait_machine_online("beta", deadline, want_online=True, timeout=60)
+        alpha.wait_net_ls_ports("beta", (ssh_port, http_port), deadline, absent_ids=("delta",))
+        ssh_echo(alpha, ssh_cfg, "beta.persona", ssh_port, "work-beta-ok", work, deadline)
+        live_after = "still open" if live_work.poll() is None else f"ended (ssh exit {live_work.returncode})"
     finally:
         close_live_proc_pipes(live_work)
         stop_proc_group(live_work, "live-ssh-work", timeout=5)
-    check(rc != 0, f"expected non-zero ssh exit when cut by trust=work, got {rc}")
-    check(cut_work_s < 10.0, f"trust=work live cut took {cut_work_s:.2f}s (want < 10s)")
-    cut_work_row = hub.wait_net_audit(
-        f"audit row {tun_work_id} cut/net_work",
+    work_row = hub.wait_net_audit(
+        f"audit row {tun_work_id} ended",
         lambda rows: next((r for r in rows if r.get("id") == tun_work_id and r.get("state") != "open"), None),
         deadline,
         machine="beta",
         timeout=10,
     )
-    check(
-        cut_work_row.get("state") == "cut"
-        and (cut_work_row.get("failure") or {}).get("code") == "net_work"
-        and bool(cut_work_row.get("ended_at")),
-        f"unexpected audit row for beta->work cut: {cut_work_row}",
-    )
-    rep.record("cut live tunnel on beta -> trust=work", True,
-               f"ended in {cut_work_s:.2f}s, state=cut, code=net_work, bytes={cut_work_row.get('bytes_out')}/{cut_work_row.get('bytes_in')}")
+    work_code = (work_row.get("failure") or {}).get("code") or ""
+    check(work_code != "net_work", f"the live tunnel to beta ended as net_work: {work_row}")
+    check(work_row.get("state") in ("done", "failed") or (work_row.get("state") == "cut" and work_code == "net_offline"),
+          f"unexpected end of the live tunnel to beta after it became trust=work: {work_row}")
+    rep.record("beta -> trust=work at run time", True,
+               f"live tunnel {live_after} through the change, its row {work_row.get('state')}"
+               f"{'/' + work_code if work_code else ''} (never net_work); new ssh to work beta ok")
 
-    # Restore beta to personal and wait for it to reconnect and re-report its exposed ports.
+    # Restore beta to personal and wait for it to be connected and re-report its exposed ports.
     hub.set_machine_trust("beta", "", deadline)
     hub.wait_reported_trust(pg, "beta", "", deadline, timeout=30)
     hub.wait_machine_online("beta", deadline, want_online=True, timeout=60)
-    alpha.wait_net_ls_ports("beta", (ssh_port, http_port), deadline, absent_ids=("gamma", "delta"))
+    alpha.wait_net_ls_ports("beta", (ssh_port, http_port), deadline, absent_ids=("delta",))
 
     # 6b. Live cut: revoke beta's link credential through the hub's API, measure cut time.
     beta_tok_id = hub.find_active_link_token_id("beta")
@@ -1280,8 +1322,6 @@ def run_phase_b_checks(rep, hub, pg, nodes, services, bindir, work, tmp_dir, res
     expected_refusals = [
         ("net_not_exposed ssh-proxy", dict(from_machine="alpha", to_machine="beta", port=unexposed_port, via="ssh-proxy", state="refused", code="net_not_exposed")),
         ("net_not_exposed socks", dict(from_machine="alpha", to_machine="beta", port=unexposed_port, via="socks", state="refused", code="net_not_exposed")),
-        ("net_work gamma->beta", dict(from_machine="gamma", to_machine="beta", port=http_port, state="refused", code="net_work")),
-        ("net_work alpha->gamma", dict(from_machine="alpha", to_machine="gamma", port=http_port, state="refused", code="net_work")),
         ("net_pending delta->beta", dict(from_machine="delta", to_machine="beta", port=http_port, state="refused", code="net_pending")),
         ("net_pending alpha->delta", dict(from_machine="alpha", to_machine="delta", port=http_port, state="refused", code="net_pending")),
         ("net_offline alpha->beta", dict(from_machine="alpha", to_machine="beta", port=http_port, state="refused", code="net_offline")),
@@ -1289,8 +1329,11 @@ def run_phase_b_checks(rep, hub, pg, nodes, services, bindir, work, tmp_dir, res
     for label, crit in expected_refusals:
         check(bool(has_row(**crit)), f"missing audit refusal row for {label}; rows={json.dumps(rows)[:1000]}")
 
-    check(bool(has_row(id=tun_work_id, state="cut", code="net_work", need_bytes=True)),
-          f"missing cut/net_work audit row {tun_work_id} with bytes & times")
+    for label, crit in [("work gamma->beta", dict(from_machine="gamma", to_machine="beta", port=ssh_port, state="done")),
+                        ("work alpha->gamma", dict(from_machine="alpha", to_machine="gamma", port=ssh_port, state="done"))]:
+        check(bool(has_row(need_bytes=True, **crit)), f"missing done audit row with bytes for {label}")
+    check(not any((r.get("failure") or {}).get("code") == "net_work" for r in rows),
+          "an audit row has net_work, which is no longer produced")
     check(bool(has_row(id=tun_rev_id, state="cut", code="net_credential_revoked", need_bytes=True)),
           f"missing cut/net_credential_revoked audit row {tun_rev_id} with bytes & times")
     refused_count = sum(1 for r in rows if r.get("state") == "refused")
@@ -1309,7 +1352,7 @@ def run_phase_b_checks(rep, hub, pg, nodes, services, bindir, work, tmp_dir, res
     for row in aud_rows:
         check(row.get("FROM") == "alpha" or row.get("TO") == "alpha",
               f"alpha net audit leaked non-alpha row: {row}")
-    for needle in ("ssh-proxy", "forward", "socks", "net_not_exposed", "net_work", "net_pending", "net_offline", "net_credential_revoked"):
+    for needle in ("ssh-proxy", "forward", "socks", "net_not_exposed", "net_pending", "net_offline", "net_credential_revoked"):
         check(needle in r_aud.stdout, f"alpha net audit missing {needle!r}:\n{r_aud.stdout}")
     rep.record("audit persona-node net audit on alpha", True, f"{len(aud_rows)} own rows, no gamma->beta or delta->beta leakage")
 
@@ -1398,19 +1441,21 @@ def main():
                    f"http=127.0.0.1:{http_port} tls=127.0.0.1:{tls_port} in {time.monotonic() - t0:.1f}s")
 
         # Pair and start alpha, beta, gamma in separate isolated homes without systemd.
+        known_after = {}
         for mid in ("alpha", "beta", "gamma"):
             node = IsolatedNode(mid, bindir, work, tmp_dir)
             nodes[mid] = node
             pair_url = hub.pair_link(mid, add=True, deadline=deadline)
             node.pair(pair_url, deadline)
             hub.confirm_machine(mid)
-            hub.disable_herdr_autostart(mid)
+            known_after[mid] = hub.disable_herdr_autostart(mid, deadline)
             node.start(deadline)
 
         for mid in ("alpha", "beta", "gamma"):
             m = hub.wait_machine_online(mid, deadline, want_online=True, want_trust="")
             rep.record(f"node {mid} paired, confirmed and online", True,
-                       f"transport={m.get('transport') or m.get('kind')}")
+                       f"transport={m.get('transport') or m.get('kind')}, manager knew it after "
+                       f"{known_after[mid]} read(s), herdr autostart off")
 
         # Set gamma to trust=work at run time via manager.json + live devices.config handover.
         t0 = time.monotonic()

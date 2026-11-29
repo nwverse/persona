@@ -248090,6 +248090,54 @@
           }
         }
       }
+    },
+    "Turn on notifications so Persona can tell you when something needs you, even while the app is closed.": {
+      "comment": "Persona's own one-sentence ask before the system's notification prompt (HIG-069)",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Turn on notifications so Persona can tell you when something needs you, even while the app is closed."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "通知をオンにすると、Persona を開いていなくても、あなたの対応が必要なときにお知らせします。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打开通知后，即使没打开 Persona，有事需要你时也能及时提醒你。"
+          }
+        }
+      }
+    },
+    "Turn On Notifications": {
+      "comment": "Button under Persona's notification ask; shows the system's permission prompt",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Turn On Notifications"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "通知をオンにする"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打开通知"
+          }
+        }
+      }
     }
   },
   "version": "1.0"
