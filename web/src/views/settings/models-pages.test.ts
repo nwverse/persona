@@ -1,7 +1,7 @@
 // Settings › Models' pages: which one an address asks for, and which a hub has (#18378).
 import { describe, expect, it } from "vitest";
 import { takeImportLink } from "../../lib/import-link";
-import { providersPath } from "../../lib/readiness";
+import { MODEL_CONFIG_PATH, PROVIDERS_PATH, providersPath } from "../../lib/readiness";
 import { MODELS_VIEW_PARAM, availableModelsPages, modelsPageOfAnchor, requestedModelsPage, shownModelsPage } from "./models-pages";
 import { settingsAt } from "./nav";
 import { SEARCH_INDEX } from "./search";
@@ -40,6 +40,12 @@ describe("the page an address asks for", () => {
     expect(settingsAt("?tab=models", "#settings-execution-zones").section).toBe("execution-zones");
   });
 
+  it("opens the model configuration for the links that mean the main chat's model", () => {
+    // lib/readiness.ts main_chat_model and pick_model, and the launcher note's action (lib/assistant-start.ts)
+    expect(at(MODEL_CONFIG_PATH)).toBe("uses");
+    expect(MODEL_CONFIG_PATH).toBe("/settings?tab=models#settings-model-config");
+  });
+
   it("keeps an open use on its page whatever else the address says", () => {
     expect(at("/settings?tab=models&purpose=kb")).toBe("uses");
     expect(at("/settings?tab=models&purpose=kb&view=connections#settings-providers")).toBe("uses");
@@ -52,6 +58,7 @@ describe("the page an address asks for", () => {
   it("opens the providers for the links that add or open one", () => {
     expect(at(providersPath())).toBe("connections");
     expect(at(providersPath("work-claude"))).toBe("connections");
+    expect(at(PROVIDERS_PATH)).toBe("connections");
     // a provider import link, as main.tsx and App.tsx leave the address (lib/import-link.ts)
     expect(at(takeImportLink("https://hub.example/settings?tab=models#import=eyJr")!.rest)).toBe("connections");
     expect(at(takeImportLink("https://hub.example/overview#import=eyJr")!.rest)).toBe("connections");

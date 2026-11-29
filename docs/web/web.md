@@ -3274,7 +3274,9 @@ runtime, channel, model, effort). A hub without the routes (404) keeps the launc
     (`?add=1`, `?launcher=<name>`), and a provider import link, which `lib/import-link.ts` now leaves at
     `view=connections`. A fragment wins over a page named beside it; an open use wins over both. A use that closes
     stays on By use. A Settings search result under Models opens its page first (`modelsPageOfAnchor`; the test
-    checks every Models entry of the index has one). Each page keeps its own scroll position.
+    checks every Models entry of the index has one). Each page keeps its own scroll position. A link from elsewhere
+    in the app names the section it means, never the plain tab, whose first page differs by hub: `lib/readiness.ts`
+    keeps `PROVIDERS_PATH` and `MODEL_CONFIG_PATH` for "edit a provider" and "the main chat's model".
   - A page has under three chapters, so the in-page outline (`SettingsToc.tsx`) never shows on this tab: the page
     control is its outline.
 - **Settings › Models › Pools** (`views/settings/ExecutionPoolsCard.tsx`, anchor `#settings-execution-pools`,
