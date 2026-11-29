@@ -132,9 +132,10 @@ import (
 // agy acp worker for quota while a conversation runs natively or a turn is busy, add 129 B (331,407 B -> 331,536 B on main).
 // Bounded Antigravity model discovery diagnostics, cross-platform timeout classification, per-channel backoff,
 // and last-known-good catalog retention increase the budget from 331,536 B to 332,459 B.
+// Publishing validated model IDs instead of display names in Antigravity launcher announcements (#18503) adds 62 B (332,459 B -> 332,521 B).
 // Raise the budget only for code a runtime needs, never to embed the packages raw again.
 func TestDistBudget(t *testing.T) {
-	const budget = 332_459
+	const budget = 332_521
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {

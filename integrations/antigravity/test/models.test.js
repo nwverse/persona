@@ -106,9 +106,25 @@ test('catalog discovery and refresh use native CLI data and current settings', a
   settings({ model: 'new-native-model' })
   result = await n.peer.call('launchers.models', { refresh: true })
   assert.equal(result.models.at(-1).default, true)
-  await until('native configuration', () => n.last('runtime.launchers')?.launchers[0].model === 'New Native Model')
+  await until('native configuration', () => n.last('runtime.launchers')?.launchers[0].model === 'new-native-model')
   catalog({ error: 'Please sign in' })
   await assert.rejects(n.peer.call('launchers.models', { refresh: true }), /Please sign in/)
+})
+
+test('launcher publication uses model ID rather than display name from settings.json', async (t) => {
+  const { n, catalog, settings } = await fixture(t, { noStart: true })
+  const models = [
+    { modelId: 'gemini-4-neon-high', name: 'Gemini 4 Neon (High)' },
+    { modelId: 'gemini-4-neon-xhigh', name: 'Gemini 4 Neon (XHigh)' },
+  ]
+  settings({ model: 'Gemini 4 Neon (XHigh)', agentMode: 'default' })
+  catalog({ models })
+  const result = await n.peer.call('launchers.models', { refresh: true })
+  assert.equal(result.models.find((model) => model.default)?.id, 'gemini-4-neon-xhigh')
+  await until('launcher publishes model id', () => n.last('runtime.launchers')?.launchers[0].model === 'gemini-4-neon-xhigh')
+  for (const event of n.all('runtime.launchers')) {
+    assert.notEqual(event.launchers[0]?.model, 'Gemini 4 Neon (XHigh)')
+  }
 })
 
 test('session controls confirm native state and preserve acknowledged fields on failure', async (t) => {

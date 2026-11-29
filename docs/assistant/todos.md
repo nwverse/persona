@@ -965,7 +965,7 @@ group Inbox source can close on supervisor review.
 
   ```jsonc
   {"aps": {"alert": {"title": "Conclusion: <task>", "subtitle": "Persona", "body": "🤔 Needs your decision: <reason>\nRecommended: <option>"},
-           "sound": "default", "thread-id": "<origin conversation>", "category": "TODO_DECIDE", "interruption-level": "time-sensitive"},
+           "sound": "default", "thread-id": "<origin conversation>", "category": "TODO_DECIDE", "interruption-level": "active"},
    "machine_id": "<the assistant's machine>", "session_id": "<origin conversation>", "todo_id": "<to-do id>",
    "todo": {"id": "<to-do id>", "asked_at": "<RFC 3339, the round>", "recommend": "<option>", "manager": "<manager id>",
             "ask": "todo:decision@<asked_at>", "lockscreen": "answer", "options": ["<option>", "<option>"]}}
