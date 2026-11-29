@@ -1641,9 +1641,14 @@ Only the main conversation and the ones acting for it (the background supervisor
    A reviewed or automatically completed row is delivered until its seen receipt covers that completion. A launch
    failure is open with execution state `start_failed`. The v1 failure timestamp remains in the legacy `done_at` field.
 
-   Dispatch results carry their run epoch, and saved plan tasks keep it through queue reloads. Decision replies carry
-   the exact ask ID. Delivery verification reads the repository links and their revision together. The manager checks
-   the same revision under the to-do row lock when it commits acceptance, and a link edit requires fresh verification.
+   Dispatch results carry their run epoch. Saved queue entries, completion judgments and direct-start receipts keep
+   that epoch across restarts. A late session with a creation ID can join its original attempt. A newer attempt
+   discards the old queue entry and rejects the late session or judgment. Decision replies carry the exact ask ID.
+
+   Delivery verification reads the repository links and their revision together. Acceptance checks that revision,
+   the stage's PR references and the brief's completion mode in the closure transaction. A change to any checked
+   input calls for fresh verification. When acceptance is deferred to the owner's Pass, the saved review carries
+   the same evidence. Supervision writes compare the version of the ledger the manager read before changing it.
 3. **One active to-do**: `UNIQUE (machine_id, session_id) WHERE released_at IS NULL` ensures each Agent serves only one current to-do at a time. Assigning other work automatically marks the previous task "Previously involved", keeping context and execution goal clear.
 4. **Delivery is not acceptance**: chat-dispatched tasks have explicit requirements and deliverables, so the judge can provide a useful delivery assessment without burdening the owner with progress interpretation. It cannot know whether the result should be accepted and disappear, however, and a wrong close hides work. Since #5732 `done` therefore leaves the task visible for the main conversation's `task_review accepted`; only that review or explicit user completion closes it. This is intentionally different from the legacy model-judged automatic completion.
 5. **A continuation is the same task**: `continues` reuses the original to-do and its immutable brief. At Start, stop and release prior Agents and reopen the to-do in place if closed; planning does not mutate a running Agent or closed task. A failed or unauthorized takeover must not create another to-do; an unreachable prior Agent and legacy open successor duplicates are refused. Plain `todo_id` remains limited to an open to-do without live Agents.

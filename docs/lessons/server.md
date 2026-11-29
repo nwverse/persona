@@ -3354,3 +3354,7 @@ Verification outside the transaction must carry the revision it checked into the
 revision at commit time alone can accept an earlier set of links. The regression edits a link during a forge lookup
 and checks that the original acceptance leaves the to-do open. On writes returning completion timestamps directly,
 round them to database precision so a reload still recognizes the same receipt or failure round.
+
+Persist an execution guard with work that can be applied after a restart, including saved judgments and a direct
+launch's creation receipt. A task may enter another run under the same ID. Reading its current epoch at replay
+time gives the old result the new run's identity.
