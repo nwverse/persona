@@ -35,7 +35,7 @@ export function newMachineHandoffID(): string {
 }
 
 export function queueMachineHandoff(request: MachineHandoffRequest, manager?: string): Promise<FeedItem> {
-  return api<FeedItem>("/assistant/machine-handoffs", { method: "POST", body: request, headers: ownerHeaders(manager) });
+  return api<FeedItem>("/assistant/machine-handoffs", { method: "POST", json: request, headers: ownerHeaders(manager) });
 }
 
 // ── stopping idle Agents ──
