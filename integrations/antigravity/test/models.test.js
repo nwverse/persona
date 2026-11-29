@@ -526,7 +526,8 @@ test('a discovery that times out reports an expired sign-in', async (t) => {
 
 // #11106: discoveries that keep timing out back off, doubling the wait; one that answers brings the usual pace back.
 test('periodic discovery backs off while it keeps timing out', { timeout: 30_000 }, async (t) => {
-  const { catalog, modelsCalls } = await fixture(t, { noStart: true, modelsTimeoutMs: 100, catalogEveryMs: 250, catalogMaxMs: 10_000 })
+  const { catalog, modelsCalls } = await fixture(t, { noStart: true, modelsTimeoutMs: 250, catalogEveryMs: 250, catalogMaxMs: 10_000 })
+  await until('startup discovery finishes', () => modelsCalls().length === 1)
   catalog({ hang: true })
   await until('four periodic discoveries', () => modelsCalls().length >= 5, 20_000)
   const at = modelsCalls()
@@ -563,16 +564,17 @@ test('periodic discovery publishes a changed catalog while idle, before the cach
   assert.deepEqual(models.map((model) => [model.id, model.default]), [['new-native-model', true]])
 })
 
-test('on-demand discovery backs off unforced lookups after a sign-in timeout while explicit refresh retries immediately', async (t) => {
+test('on-demand discovery serves cached models after a sign-in timeout while explicit refresh retries immediately', async (t) => {
   const { n, catalog, modelsCalls } = await fixture(t, { noStart: true, modelsTimeoutMs: 250, catalogTtlMs: 500, catalogMaxMs: 10_000 })
   await until('startup discovery finishes', () => modelsCalls().length === 1 && n.last('runtime.launchers')?.launchers[0].models.length === entries.length)
+  const saved = await n.peer.call('launchers.models', {})
   catalog({ hang: true })
   await new Promise((resolve) => setTimeout(resolve, 550))
-  await assert.rejects(n.peer.call('launchers.models', {}), /sign-in may have expired/)
+  assert.deepEqual(await n.peer.call('launchers.models', {}), saved)
   assert.equal(modelsCalls().length, 2)
 
   catalog({ models: entries })
-  await assert.rejects(n.peer.call('launchers.models', {}), /sign-in may have expired/)
+  assert.deepEqual(await n.peer.call('launchers.models', {}), saved)
   assert.equal(modelsCalls().length, 2, 'unforced lookup during backoff window does not spawn agy models')
 
   const refreshed = await n.peer.call('launchers.models', { refresh: true })
