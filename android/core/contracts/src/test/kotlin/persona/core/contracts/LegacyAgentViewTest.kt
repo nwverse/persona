@@ -8,10 +8,6 @@ import persona.core.contracts.generated.AgentPhase
 import persona.core.contracts.generated.AgentView
 import persona.core.contracts.generated.ReasonAsks
 import persona.core.contracts.generated.ReasonHostUnknown
-import persona.core.contracts.generated.ReasonJustFinished
-import persona.core.contracts.generated.ReasonSeen
-import persona.core.contracts.generated.ReasonTurn
-import persona.core.contracts.generated.ReasonUnseen
 
 /**
  * An older manager's rows get the view the manager would send (legacyAgentViews, #15397 P5c): every case of
@@ -64,17 +60,5 @@ class LegacyAgentViewTest {
         val row = Session("m", "s", view = codec.decodeFromString(AgentView.serializer(), """{"phase":"paused","rank":45,"counted":true}"""))
         assertEquals(AgentView(AgentPhase.Idle, ReasonHostUnknown(), counted = true, rank = 45), row.agentView)
         assertEquals(AgentState.Unknown, row.agentState)
-    }
-
-    @Test fun seeingAndAnsweringHereMoveTheViewAtOnce() {
-        val unseen = Session("m", "s", state = "unread", view = AgentView(AgentPhase.Done, ReasonUnseen(), rank = 30))
-        assertEquals(AgentView(AgentPhase.Idle, ReasonSeen(), rank = 40), unseen.seenHere().view)
-        assertEquals(AgentState.Idle, unseen.seenHere().agentState)
-        val finished = unseen.copy(view = AgentView(AgentPhase.Done, ReasonJustFinished(), rank = 32))
-        assertEquals(AgentPhase.Idle, finished.seenHere().agentPhase)
-        val waiting = Session("m", "s", state = "needs_you", view = AgentView(AgentPhase.NeedsYou, counted = true, rank = 0))
-        assertEquals(AgentView(AgentPhase.Working, ReasonTurn(), rank = 20), waiting.answeredHere().view)
-        // an older manager's row has no view to move: its frozen fields still say it
-        assertEquals(Session("m", "s", state = "unread"), Session("m", "s", state = "unread").seenHere())
     }
 }

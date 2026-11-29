@@ -89,8 +89,8 @@ class ShadowAgentListAdapter(
 
     /**
      * Kotlin reads the manager's view (#15397 P5c): By Status's five phase sections, the order by `view.rank` and the Needs
-     * you count by `view.counted`. The Rust core still projects the older order until it reads the view too (P5d of
-     * docs/plans/plan-typed-core.md), so those three are not compared until then; everything else still is.
+     * you count by `view.counted`. The Rust core reads the view only with `settings.agent_view` (P5d, #18382), which
+     * [AgentListCoreCodec] does not send yet, so those three are not compared until it does; everything else still is.
      */
     private fun AgentListAdapter.Input.ordersByRank() =
         settings.quick == AgentQuickFilter.All && settings.sort == persona.core.domain.sort.AgentSort.State

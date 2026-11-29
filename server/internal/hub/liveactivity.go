@@ -406,7 +406,7 @@ func (la *liveActivities) broadcast(st FleetState) {
 	la.mu.Unlock()
 	st.Stats = &stats
 	la.stats, _ = json.Marshal(stats)
-	la.h.broadcast(map[string]any{"type": "fleet", "fleet": st})
+	la.h.broadcast(newFleetEvent(st))
 }
 
 // tick: end an activity that has been over for a while, refresh one about to go stale, update the numbers.

@@ -1,7 +1,6 @@
 package persona.core.data
 
 import persona.core.contracts.AgentState
-import persona.core.contracts.answeredHere
 import persona.core.contracts.withAgentViews
 import persona.core.contracts.Interaction
 import persona.core.contracts.Session
@@ -50,7 +49,7 @@ fun answeredSessions(sessions: List<Session>, pending: List<Interaction>, answer
             // Only a host `blocked` becomes `working` on purpose: that is what the chat's status line and composer read
             // for "waiting on you". Any other host status (idle, done…) is the host's own word and stays as it is.
             session.copy(state = AgentState.Working.wire, pendingInteractions = 0,
-                status = if (session.status == "blocked") "working" else session.status).answeredHere()
+                status = if (session.status == "blocked") "working" else session.status)
         }
     }
     return if (changed) shown else sessions

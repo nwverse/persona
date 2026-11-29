@@ -39,7 +39,6 @@ import persona.core.designsystem.JSheet
 import persona.core.designsystem.JTextButton
 import persona.core.designsystem.JTextField
 import persona.core.domain.sort.AgentSession
-import persona.core.contracts.seenHere
 import persona.feature.agents.AgentsPreferences
 import persona.feature.agents.AgentsPreferencesSnapshot
 import javax.inject.Inject
@@ -75,7 +74,7 @@ class DiagnosticsShareActivity : ComponentActivity() {
                     .map { session ->
                         val version = "${session.updatedAt.orEmpty()}|${session.rev ?: ""}"
                         val visible = if (session.agentState == persona.core.contracts.AgentState.Unread &&
-                            sorting.seen[session.key.path] == version) session.copy(state = "idle").seenHere() else session
+                            sorting.seen[session.key.path] == version) session.copy(state = "idle") else session
                         AgentSession(visible, session.stateSince, session.subagents.orEmpty().any { it.running == true })
                     }
                     .sortedWith(compareBy<AgentSession> { it.view.rank }

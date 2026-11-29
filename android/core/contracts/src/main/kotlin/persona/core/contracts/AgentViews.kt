@@ -67,23 +67,6 @@ internal fun Session.activityFromView(): AgentState {
     }
 }
 
-/**
- * This phone has seen the row's finished turn before the hub recorded it (#9786): a Done row that was unseen or just
- * finished is Seen at once; one that asks a question stays Done, its question answered by nobody yet.
- */
-fun Session.seenHere(): Session {
-    val current = view ?: return this
-    return when (val reason = current.reason) {
-        is ReasonUnseen, is ReasonJustFinished -> copy(view = current.copy(phase = AgentPhase.Idle, reason = ReasonSeen(), rank = RANK_SEEN))
-        is ReasonAsks -> if (reason.unseen == true) copy(view = current.copy(reason = reason.copy(unseen = null))) else this
-        else -> this
-    }
-}
-
-/** A card answered here ended this row's wait (#4525): at work until the manager's next view. */
-fun Session.answeredHere(): Session =
-    if (view == null) this else copy(view = AgentView(AgentPhase.Working, ReasonTurn(), rank = RANK_TURN))
-
 private const val RANK_TURN = 20
 private const val RANK_SEEN = 40
 
