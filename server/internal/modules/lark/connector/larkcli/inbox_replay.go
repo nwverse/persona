@@ -83,7 +83,7 @@ func (c *Connector) ReplayMessages(ctx context.Context, chatID, start, end strin
 	ownApps := c.ownAppIDs(ctx, auth.AppID)
 	messages := make([]adapter.Message, 0, len(found))
 	for _, message := range found {
-		if isOwnAppMessage(message, ownApps) {
+		if strings.TrimSpace(message.Sender.ID) != auth.OpenID && isOwnAppMessage(message, ownApps) {
 			continue // Recovery must not turn our own bot's output back into work.
 		}
 		messages = append(messages, message)
