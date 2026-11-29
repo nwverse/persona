@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -100,6 +101,36 @@ func TestAcceptanceRejectsRepositoryLinksChangedDuringVerification(t *testing.T)
 				t.Fatalf("acceptance with fresh verification: %v", err)
 			}
 		})
+	}
+}
+
+func TestUserCheckPassRejectsChangedDeliveryLinks(t *testing.T) {
+	ctx := t.Context()
+	s, todo, forge := linkRoleTask(t)
+	forge.merged = true
+	st := s.store().(*repositorystore.Store)
+	for _, link := range []repository.LinkInput{{URL: ownDeliveryPR, Role: repository.LinkRoleDelivery}, {URL: foreignPR, Role: repository.LinkRoleReference}} {
+		if _, _, err := st.ImportTodoRepositoryLinkDetails(ctx, todo.ID, []repository.LinkInput{link}, "explicit"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	verify := func() {
+		t.Helper()
+		if _, err := acceptReview(s, todo.ID, map[string]any{"user_check": true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	verify()
+	setTestTodoLinkRole(t, s, todo.ID, foreignPR, repository.LinkRoleDelivery)
+	if result, err := s.acceptTry(ctx, todo.ID, ""); result.taken || !errors.Is(err, db.ErrTodoRepositoryRevision) {
+		t.Fatalf("owner Pass used stale delivery evidence: %+v, %v", result, err)
+	}
+	if row, err := st.GetTodo(ctx, todo.ID); err != nil || row.DoneAt != nil {
+		t.Fatalf("stale evidence closed the task: %+v, %v", row, err)
+	}
+	verify()
+	if result, err := s.acceptTry(ctx, todo.ID, ""); err != nil || !result.taken {
+		t.Fatalf("owner Pass after a fresh review: %+v, %v", result, err)
 	}
 }
 

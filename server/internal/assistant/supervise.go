@@ -151,6 +151,8 @@ type TaskReview struct {
 	// "Please verify" waits for them instead of being passed by the supervisor (acceptance_supervisor.go, #3240).
 	UserCheck bool   `json:"user_check,omitempty"`
 	Link      string `json:"link,omitempty"` // Deliverable named by the supervisor for owner verification.
+	// DeliveryRevision keeps the checked link set when acceptance is deferred to the owner's Pass.
+	DeliveryRevision *int64 `json:"delivery_revision,omitempty"`
 	// UnconfirmedOwnerInstructions records the number of linked sessions with an owner instruction outside the last assignment.
 	UnconfirmedOwnerInstructions int `json:"unconfirmed_owner_instructions,omitempty"`
 	// DeferredScope and FollowUpTodoID record what an accepted review handed back or assigned separately.
