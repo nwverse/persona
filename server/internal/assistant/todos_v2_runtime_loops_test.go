@@ -436,7 +436,7 @@ func TestTodosV2RuntimeLoopsBypassWhenFlagOff(t *testing.T) {
 		t.Fatalf("expected BlockedByPR cleared when todos_v2=false, got tasks=%+v", savedTasks)
 	}
 
-	// 3. An existing blocker remains untouched while todos_v2 is off.
+	// 3. A persisted explicit wait still settles when todos_v2 is off.
 	task := setupSupervisedRecoveryTask(t, s, f, "Flag-off task", "s-off-loop", "assistant", []string{"Done."})
 	if _, err := st.UpsertTodoBlocker(ctx, db.TodoBlockerRow{
 		ID:        "blk_off_1",
@@ -447,12 +447,8 @@ func TestTodosV2RuntimeLoopsBypassWhenFlagOff(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	unblocked := 0
-	s.setTodoBlockerUnblockedHook(func(_ context.Context, _ string) {
-		unblocked++
-	})
 	s.setTodoBlockerPRFetcher(func(_ context.Context, _ string) (todoBlockerPRFact, bool) {
-		return todoBlockerPRFact{URL: prURL, State: "merged", Merged: true}, true
+		return todoBlockerPRFact{}, false
 	})
 
 	s.superviseWatch(ctx, time.Now())
@@ -466,10 +462,7 @@ func TestTodosV2RuntimeLoopsBypassWhenFlagOff(t *testing.T) {
 		t.Fatalf("applyPRStatus: %v", err)
 	}
 
-	if unblocked != 0 {
-		t.Fatalf("expected 0 blocker unblocks when todos_v2=false, got %d", unblocked)
-	}
-	if active, err := st.ListActiveTodoBlockers(ctx); err != nil || len(active) != 1 {
-		t.Fatalf("expected blocker untouched when todos_v2=false, got len=%d err=%v", len(active), err)
+	if rows, err := st.ListTodoBlockersByTodo(ctx, task.ID); err != nil || len(rows) != 1 || rows[0].State != db.TodoBlockerStateSatisfied {
+		t.Fatalf("merged PR did not settle the persisted wait with Labs off: %+v, %v", rows, err)
 	}
 }

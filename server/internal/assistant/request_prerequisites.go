@@ -83,7 +83,7 @@ func (s *Service) requestBlockersForRows(ctx context.Context, task PlanTask, row
 			return []string{id}
 		}
 	}
-	return s.requestBlockersForIDs(ctx, task, ids)
+	return s.requestBlockersForIDs(ctx, task, cleanIDs(slices.Concat(task.After, ids)))
 }
 
 func (s *Service) requestBlockersForIDs(ctx context.Context, task PlanTask, ids []string) []string {
