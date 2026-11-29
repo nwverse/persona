@@ -100,6 +100,7 @@ go server/internal/assistant/supervisionrole/supervisionroleadapt core
 go server/internal/assistant/todo/conflict core
 go server/internal/assistant/todo/mergetrain core
 go server/internal/assistant/todo/projection core
+go server/internal/assistant/todo/runtime core
 go server/internal/assistant/todo/state core
 go server/internal/assistant/todo/state/stateadapt core
 go server/internal/assistant/todo/statestore core
