@@ -66,7 +66,7 @@ import { loadRoster, resetRoster } from "../../../lib/managers";
 import { filterSourcesGraph, type SourcesGraph } from "../../../lib/sources-graph";
 import type { BindingMatch, ExternalPolicy, ExternalRef } from "../../../features/external-sources/api";
 import { refKey } from "../../../features/external-sources/draft";
-import { formatPolicySummary, PolicySummaryRow } from "../../../features/external-sources/PolicySummaryRow";
+import { formatPolicySummary, PolicySummaryGroup, PolicySummaryRow } from "../../../features/external-sources/PolicySummaryRow";
 import { SourcesUI } from "../../subscriptions/SourcesUI";
 import { IntegrationsFlow } from "./IntegrationsFlow";
 
@@ -381,7 +381,8 @@ describe("IntegrationsFlow secondary tabs, graph filters, explicit assistant sco
     // Legend & quick filter chips rendered in wide view
     await wait(() => expect(host.textContent).toContain("PR Reviews"));
     expect(host.querySelector("[data-sources-graph-legend]")).not.toBeNull();
-    expect(host.querySelector('[data-graph-filter="idle"]')?.textContent).toContain("Issues 1");
+    expect(host.querySelector("[data-sources-graph-legend]")?.textContent).toContain("Paused or failing");
+    expect(host.querySelector('[data-graph-filter="idle"]')?.textContent).toContain("Paused or failing 1");
 
     // Quick filter switches graph to issues only, then back to all
     await act(async () => host.querySelector<HTMLButtonElement>('[data-graph-filter="idle"]')!.click());
@@ -515,5 +516,85 @@ describe("IntegrationsFlow secondary tabs, graph filters, explicit assistant sco
     } finally {
       consoleError.mockRestore();
     }
+  });
+
+  it("self-hides PolicySummaryGroup on 404 without leaving a 0px ghost card, supports controlled flow tab, and hides 0-count idle filter chip", async () => {
+    const allReadingGraph: SourcesGraph = {
+      ...SAMPLE_GRAPH,
+      sources: [SAMPLE_GRAPH.sources[0]],
+    };
+    vi.stubGlobal("fetch", vi.fn(async (address: string) => {
+      const path = new URL(address, "https://app.example.test").pathname.replace(/^\/api\/v1/, "");
+      if (path === "/managers") return ok({ default: "assistant", managers: [{ id: "assistant", name: "Home", online: true }] });
+      if (path === "/subscriptions/-/graph") return ok(allReadingGraph);
+      if (path === "/mail/accounts") return ok({ accounts: [] });
+      if (path === "/assistant") return ok({ inbox_todo_forward: false });
+      if (path === "/assistant/external-source-bindings/summary") {
+        return ok({ bindings: [], total_count: 0, omitted_done_count: 0, done_only_supported: true });
+      }
+      if (path === "/assistant/external-source-policies") return ok({ error: "not found" }, 404);
+      return ok({});
+    }));
+
+    // Standalone PolicySummaryGroup hides its entire <Group> when every policy endpoint returns 404.
+    await render(
+      <PolicySummaryGroup
+        anchor="ghost-check"
+        title="Default policy"
+        manager="assistant"
+        items={[{ externalRef: { provider: "github" }, label: "GitHub" }]}
+      />,
+    );
+    await wait(() => expect(host.querySelector('[data-settings-group="ghost-check"]')).toBeNull());
+
+    // When hasOtherRows is true, the card stays mounted even if the policy endpoint returns 404.
+    await render(
+      <PolicySummaryGroup
+        anchor="keep-other-rows"
+        title="Policy and subscriptions"
+        manager="assistant"
+        items={[{ externalRef: { provider: "github" }, label: "GitHub" }]}
+        hasOtherRows
+        extraRows={<div data-extra-row>Active subscription</div>}
+      />,
+    );
+    await wait(() => {
+      expect(host.querySelector('[data-settings-group="keep-other-rows"]')).not.toBeNull();
+      expect(host.querySelector("[data-extra-row]")).not.toBeNull();
+      expect(host.querySelector("[data-policy-summary-row]")).toBeNull();
+    });
+
+    // Controlled IntegrationsFlow honors tab="rules", hides 404 channel-defaults group completely, and notifies onTabChange.
+    const onTabChange = vi.fn();
+    await render(
+      <IntegrationsFlow
+        manager="assistant"
+        reloadKey={0}
+        tab="rules"
+        onTabChange={onTabChange}
+        onOpenSource={vi.fn()}
+      />,
+    );
+    await wait(() => {
+      expect(host.querySelector('[data-flow-panel="rules"]')).not.toBeNull();
+      expect(host.querySelector('[data-flow-tab="rules"]')?.getAttribute("aria-selected")).toBe("true");
+      expect(host.querySelector('[data-settings-group="channel-defaults"]')).toBeNull();
+    });
+
+    // Clicking Overview notifies parent onTabChange("overview"); when rendered on overview with 0 paused sources, idle filter chip is hidden.
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-flow-tab="overview"]')!.click());
+    expect(onTabChange).toHaveBeenCalledWith("overview");
+
+    await render(
+      <IntegrationsFlow
+        manager="assistant"
+        reloadKey={0}
+        tab="overview"
+        onTabChange={onTabChange}
+        onOpenSource={vi.fn()}
+      />,
+    );
+    await wait(() => expect(host.querySelector('[data-sources-graph-legend]')).not.toBeNull());
+    expect(host.querySelector('[data-graph-filter="idle"]')).toBeNull();
   });
 });

@@ -262,7 +262,7 @@ export function searchSettings(query: string, integrationsV2 = false, hasInboxSo
   };
   const showSources = integrationsV2 && (hasInboxSources ?? getState().features.includes(INBOX_SOURCES_FEATURE));
   const indexed = integrationsV2 ? UNIFIED_INDEX.filter((g) => {
-    if (g.sub === "-sources") return showSources;
+    if (g.sub === "-sources" || g.sub?.startsWith("-sources:")) return showSources;
     if (g.tab === "persona" && g.anchor === "inbox-todo-forward") return !showSources;
     return true;
   }) : SEARCH_INDEX;

@@ -254,7 +254,8 @@ export function Settings({ onToggleSidebar }: { onToggleSidebar: () => void }) {
   // An item that opens in a dialog over its category's page (a model purpose) is not a page: the key leaves it out, so
   // opening and closing it leave the page where it was (#4282).
   const scroller = useRef<HTMLDivElement>(null);
-  useScrollMemory(scroller, listed ? "settings" : `settings/${tab}/${namedManager ? `${namedManager}/` : ""}${itemIsPage(tab) ? (at.sub ?? "") : ""}`);
+  const flowScrollKey = integration?.view.kind === "data-flow" && integration.view.tab ? `:${integration.view.tab}` : "";
+  useScrollMemory(scroller, listed ? "settings" : `settings/${tab}/${namedManager ? `${namedManager}/` : ""}${itemIsPage(tab) ? `${at.sub ?? ""}${flowScrollKey}` : ""}`);
   const { sub } = at;
   const view = integration?.view;
   const legacyChannel = view?.kind === "channel" || view?.kind === "builtin"
@@ -287,11 +288,13 @@ export function Settings({ onToggleSidebar }: { onToggleSidebar: () => void }) {
     history.replaceState(categoryState(history.state), "", BASE + settingsHref(tab, null, phone));
     setAddress(readSettingsLocation());
   }, [tab, sub, phone, picked, namedManager]);
+  const rawHashAnchor = canonical.hash.startsWith("#") ? canonical.hash.slice(1) : "";
   useEffect(() => {
-    if (!at.section || listed) return;
-    const section = document.getElementById(`settings-${at.section}`);
+    const targetAnchor = at.section ?? (tab === "integrations" && rawHashAnchor ? rawHashAnchor : null);
+    if (!targetAnchor || listed) return;
+    const section = at.section ? document.getElementById(`settings-${at.section}`) : null;
     if (!section) {
-      setScrollAnchor(at.section);
+      setScrollAnchor(targetAnchor);
       return;
     }
     section.scrollIntoView?.({ block: "start" });
@@ -301,7 +304,7 @@ export function Settings({ onToggleSidebar }: { onToggleSidebar: () => void }) {
     if (scroller.current) observer.observe(scroller.current);
     const timer = setTimeout(() => observer.disconnect(), 500);
     return () => { clearTimeout(timer); observer.disconnect(); };
-  }, [tab, at.section, listed]);
+  }, [tab, at.section, rawHashAnchor, listed]);
   // "Extensions" only on a hub with the extension base (docs/extensions/extensions.md "The hub's API"); a link to it still opens it.
   const hasExtensions = useStore((s) => hubHasExt(s.features, "manager"));
   const hasChannels = useStore((s) => s.features.includes("channels"));
