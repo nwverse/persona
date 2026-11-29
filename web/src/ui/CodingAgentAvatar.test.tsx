@@ -1,4 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
   codingAgentAvatarLabel,
@@ -8,9 +10,13 @@ import {
   resolveModelVendorMark,
   type CodingAgentAvatarSession,
 } from "../lib/coding-agent-avatar";
-import { CodingAgentAvatar, HostingEngineBadge } from "./CodingAgentAvatar";
+import { avatarParts, CodingAgentAvatar } from "./CodingAgentAvatar";
+import { HostingEngineBadge } from "./coding-agent-avatar-parts";
 import { AgentDeviceMark } from "../views/chat/ChatView";
 import type { Session } from "../lib/types";
+
+// the tables an avatar draws its mark and badge with come in a chunk of their own (#18057): in before these render
+beforeAll(() => avatarParts.load());
 
 describe("coding-agent-avatar resolvers", () => {
   it("maps model identifiers (including vendor-prefixed gateway IDs) to bundled vendor marks", () => {
@@ -202,5 +208,25 @@ describe("CodingAgentAvatar & HostingEngineBadge rendering", () => {
     expect(html).toContain('data-engine-badge="paseo"');
     expect(html).toContain("data-agent-remote");
     expect(html).toContain("Antigravity CLI · Paseo");
+  });
+
+  it("ships official vector marks for Orca, Herdr, Herdr App, T3 Code, and Paseo as compact external SVGs", () => {
+    const readEngine = (name: string) => readFileSync(fileURLToPath(new URL(`./engines/${name}.svg`, import.meta.url)), "utf8");
+    const orca = readEngine("orca");
+    const herdr = readEngine("herdr");
+    const herdrCore = readEngine("herdr-core");
+    const t3 = readEngine("t3code");
+    const paseo = readEngine("paseo");
+    for (const svg of [orca, herdr, herdrCore, t3, paseo]) {
+      expect(svg).toContain('viewBox="0 0 16 16"');
+      expect(svg).toContain("<path ");
+      expect(svg.length).toBeLessThan(4096);
+    }
+    expect(orca).toContain("#135ee0");
+    expect(herdr).toContain("#26292e");
+    expect(herdrCore).toContain("#f4f1e9");
+    expect(herdr).not.toBe(herdrCore);
+    expect(t3).toContain("#111214");
+    expect(paseo).toContain("#0f766e");
   });
 });

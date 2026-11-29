@@ -536,7 +536,7 @@ async function readFeedPages(conversation: string) {
   const headers = itemHeaders(owner);
   for (let n = 0; n < FEED_PAGES; n++) {
     const readingAt = feedRevision;
-    const query = cursor ? `?cursor=${enc(cursor)}` : `?paginate=1${last ? `&since=${enc(last)}` : ""}`;
+    const query = cursor ? `?cursor=${enc(cursor)}&snapshot=0` : `?paginate=1${last ? `&since=${enc(last)}` : ""}`;
     const res = await api<{ items: FeedItem[]; next_cursor?: string; plans?: Record<string, TaskPlan>; pending_plan_ids?: string[]; task_cards?: TaskCardMetadata[] | null; views?: Record<string, AssistantView>; view_actions?: Record<string, ViewAction>; view_blocks?: string[] }>(endpoint + query, { headers });
     if (scope !== conversationDeletionScope() || deletedConversationID(conversation)) return;
     if (!st.feeds[conversation]) set({ feeds: { ...st.feeds, [conversation]: [] } });
@@ -560,8 +560,8 @@ async function readFeedPages(conversation: string) {
     }
     received(items.filter((it) => (itemRevisions.get(feedKey(it)) ?? 0) <= readingAt), res.plans ? Object.fromEntries(Object.entries(res.plans).filter(([id]) => (planRevisions.get(id) ?? 0) <= readingAt)) : undefined);
     if (res.task_cards?.length) set({ taskCards: { ...st.taskCards, [conversation]: upsertTaskCards(st.taskCards[conversation] ?? [], res.task_cards) } });
-    // the cards' snapshot comes whole with every page: what an event missed comes back here
-    applySnapshot(conversation, res);
+    // Page 1 carries the full cards snapshot; continuation pages opt out via snapshot=0 while legacy hubs still merge cleanly.
+    if (res.views || res.view_actions || res.view_blocks) applySnapshot(conversation, res);
     if (typeof res.next_cursor === "string") {
       if (!res.next_cursor || res.next_cursor === cursor || !items.length) break;
       cursor = res.next_cursor;
@@ -844,20 +844,24 @@ export function setRoute(conversation: string, todoId: string | null, askedAt?: 
   set({ routes });
 }
 
-/** Sends text straight to the task the conversation is routed to; false when none (send it to Persona as usual). */
-export async function sendRouted(conversation: string, text: string): Promise<boolean> {
-  const route = st.routes[conversation];
+/** Sends text straight to a task. A decision card supplies its own route and leaves the conversation's draft alone. */
+export async function sendRouted(conversation: string, text: string, decision?: { todoId: string; askedAt: string; manager?: string }): Promise<boolean> {
+  const route = decision ?? st.routes[conversation];
   const todoId = routeTodoId(route);
   if (!todoId) return false;
   // A failed send keeps the route for the retry, so a task gone elsewhere (its chip no longer drawn) must not hold it.
   const { todos, todosLoaded } = getState();
-  if (todosLoaded && !todos.some((t) => t.id === todoId)) {
+  if (!decision && todosLoaded && !todos.some((t) => t.id === todoId)) {
     setRoute(conversation, null);
     return false;
   }
   const askedAt = typeof route === "object" ? route.askedAt : undefined;
-  const res = await api<{ item: FeedItem }>(`/assistant/conversations/${enc(conversation)}/route`, { method: "POST", json: { todo_id: todoId, text, ...(askedAt ? { asked_at: askedAt } : {}) } });
-  if (st.routes[conversation] === route) setRoute(conversation, null);
+  const res = await api<{ item: FeedItem }>(`/assistant/conversations/${enc(conversation)}/route`, {
+    method: "POST",
+    json: { todo_id: todoId, text, ...(askedAt ? { asked_at: askedAt } : {}) },
+    headers: decision?.manager ? { [MANAGER_HEADER]: decision.manager } : undefined,
+  });
+  if (!decision && st.routes[conversation] === route) setRoute(conversation, null);
   if (res.item) received([res.item]);
   if (askedAt) void refreshTodos();
   return true;

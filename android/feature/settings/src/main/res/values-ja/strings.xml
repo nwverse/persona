@@ -9,4 +9,6 @@
     <string name="settings_sidebar">サイドバー</string>
     <string name="settings_sidebar_separate">分ける</string>
     <string name="settings_sidebar_merged">まとめる</string>
+    <string name="settings_needs_you_auto_open">メインチャットを開いたときに「要対応」を自動展開</string>
+    <string name="settings_needs_you_auto_open_hint">対応待ちがある状態でメインチャットを開いたときに展開します。件数のカプセルは常に残り、手動で開閉できます。</string>
 </resources>

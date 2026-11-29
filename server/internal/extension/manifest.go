@@ -219,6 +219,9 @@ func Parse(data []byte) (*Manifest, error) {
 	if err := m.Validate(); err != nil {
 		return nil, err
 	}
+	if m.Permissions.Browser != nil {
+		m.Permissions.Browser = m.Permissions.Browser.normalized()
+	}
 	if !ValidIconPath(m.Icon) {
 		m.Icon = ""
 	}

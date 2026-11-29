@@ -245,6 +245,15 @@ describe("conversation links", () => {
     expect(renderToStaticMarkup(createElement(Markdown, { text: "[另一个文件](./other.md)" }))).toContain('href="./other.md"');
   });
 
+  it("keeps a parent-relative link without an href in ordinary Markdown", async () => {
+    const { renderToStaticMarkup } = await import("react-dom/server");
+    const { createElement } = await import("react");
+    const { Markdown } = await import("./Markdown");
+    const html = renderToStaticMarkup(createElement(Markdown, { text: "[Open](../x.md)" }));
+    expect(html).toMatch(/<a\b[^>]*>Open<\/a>/);
+    expect(html).not.toContain("href=");
+  });
+
   it("passes machine context through both finished and streaming answers", async () => {
     const { renderToStaticMarkup } = await import("react-dom/server");
     const { createElement } = await import("react");

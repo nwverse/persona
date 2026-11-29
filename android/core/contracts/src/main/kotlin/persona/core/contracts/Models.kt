@@ -5,6 +5,7 @@ package persona.core.contracts
 import persona.core.contracts.CoreText.Key
 import persona.core.contracts.CoreText
 import persona.core.contracts.api.ExtensionView
+import persona.core.contracts.generated.AgentView
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.KeepGeneratedSerializer
@@ -582,6 +583,14 @@ data class ModeChange(
     @WireTime val at: String = "",
 )
 
+/** Advertised running-session speed tier or native catalog speed tier (`proto.ServiceTier`, #14495). */
+@Serializable
+data class ServiceTier(
+    val id: String,
+    val name: String = "",
+    val description: String? = null,
+)
+
 /** Hub hello feature advertising cross-machine subagent folding, orphan filtering, and parent_machine_id queries. */
 const val SESSIONS_CROSS_MACHINE_HIERARCHY = "sessions_cross_machine_hierarchy"
 
@@ -717,6 +726,8 @@ data class Session(
     @SerialName("branch") val branch: String? = null,
     @WireEnum("needs_you", "unread", "working", "idle", "offline", "unknown")
     @SerialName("state") val state: String? = AgentState.of(null, status).wire,
+    /** Five-phase view computed by the hub (#15397); null on older hubs. */
+    @SerialName("view") val view: AgentView? = null,
     @WireTime @SerialName("seen_at") val seenAt: String? = null,
     @SerialName("queued") val queued: List<String>? = null,
     /**
@@ -879,6 +890,10 @@ data class Session(
     val undelivered: List<HeldAgentMessage>? = null,
     /** Terminal host reported by the hub (`herdr`, `herdr-core`, `orca`, `tern`, `rex`, `botmux`); optional on older hubs. */
     @SerialName("host") val host: String? = null,
+    /** The acknowledged native speed tier (`default`, `priority`, `fast`, `ultrafast`, …); null while unknown or on an older hub. */
+    @SerialName("service_tier") val serviceTier: String? = null,
+    /** Advertised live speed choices for this running session; empty on an older hub or when speed switching is unsupported. */
+    @SerialName("service_tiers") val serviceTiers: List<ServiceTier> = emptyList(),
 ) {
     val key: SessionKey get() = SessionKey(machineId, sessionId)
     /** The listed ancestor's key (`folded_under_machine_id` when cross-machine, else `machine_id`); null when not folded. */
@@ -950,8 +965,9 @@ data class Session(
     /** Codex in a terminal, or a thread from a Codex app-server / Codex history. */
     val isCodex: Boolean get() = agent == "codex" || sourceKind == "codex_app_server" || sourceKind == "codex_history"
 
-    /** The launcher's catalog identity when a row omits an explicit launcher. */
+    /** The launcher's catalog identity when a row omits an explicit launcher (#14889: agy terminal sessions resolve to "agy"). */
     val effectiveLauncher: String get() = launcher?.takeIf(String::isNotEmpty) ?: when {
+        agent.equals("agy", ignoreCase = true) -> "agy"
         spaceKind == "codex_app" -> "codex-app"
         isCodex -> "codex"
         else -> "claude"

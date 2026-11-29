@@ -47,6 +47,7 @@
   "advanced_other_app": "Advanced: use another Lark app",
   "read_needs_app": "Create the app above by scanning first; then you can let Persona read your Lark here.",
   "credentials_from_config": "The credentials in manager.json are in use; saving here switches to these.",
+  "credentials_managed": "These credentials are managed in the hub configuration.",
   "credentials_secret_note": "The App Secret is stored encrypted on the hub and won't be shown again.",
   "required": "Required",
   "secret_saved": "Saved; leave empty to keep",

@@ -9,7 +9,7 @@
 import { defaultKnown, defaultManager, fromDefaultManager, messageManager, onDefaultManager, otherManager } from "./manager-choice";
 import { feedCacheScope, scopedKey } from "./feed-cache";
 import { useEffect, useMemo, useSyncExternalStore } from "react";
-import { applyBadge, inboxItemPlace, placesOf, uiPlaces, type BadgeEvent, type SlotName, type UIPlace } from "./extension-ui";
+import { applyBadge, inboxItemPlace, placesOf, uiPlaces, type BadgeEvent, type SlotName, type UIPlace } from "./extension-ui-slots";
 import { isResumed } from "./reconnect";
 import { getState, onHubEvent, useStore } from "./store";
 import { extIdOf, hubHasExt, newRoutes } from "./extension-api";

@@ -25,7 +25,7 @@ import { NATIVE_UI_VERSION } from "../../lib/extension-view-cache";
 type Props = Parameters<typeof LegacyExtensionUI>[0];
 type Page = { key: string; ui: string; state?: string; title?: string; legacy?: boolean };
 export function NativeExtensionUI(props: Props & { legacy: (props: Props) => ReactNode; onLegacyFallback?: () => void }) {
-  const [manager, setManager] = useState<string | undefined>(() => confirmedDefaultManager());
+  const [manager, setManager] = useState<string | undefined>(() => props.manager ?? confirmedDefaultManager());
   const [unavailable, setUnavailable] = useState(false);
   const [stack, setStack] = useState<Page[]>(() => [{ key: uuid(), ui: props.ui, state: props.state, title: props.title }]);
   const stackRef = useRef(stack); stackRef.current = stack;

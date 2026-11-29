@@ -41,9 +41,10 @@ const base = (id: string) => `${extRoot()}/${enc(id)}/-/auth`;
 
 export const getAuth = (id: string, client?: ScopedAssistantClient) => (client?.request ?? api)<ExtensionAuth>(base(id));
 /** One step: "" starts over; a device code / QR step is asked again with no values. */
-export const authStep = (id: string, step: string, values: Record<string, string> = {}) =>
-  api<AuthPrompt>(`${base(id)}/step`, { method: "POST", json: { step, values } });
-export const authLogout = (id: string) => api<ExtensionAuth>(`${base(id)}/logout`, { method: "POST", json: {} });
+export const authStep = (id: string, step: string, values: Record<string, string> = {}, client?: ScopedAssistantClient) =>
+  (client?.request ?? api)<AuthPrompt>(`${base(id)}/step`, { method: "POST", json: { step, values } });
+export const authLogout = (id: string, client?: ScopedAssistantClient) =>
+  (client?.request ?? api)<ExtensionAuth>(`${base(id)}/logout`, { method: "POST", json: {} });
 
 /** Calls l with each extension_auth the hub pushes (extension id, its new state, and the manager whose extension it is:
  *  the same id may be installed under several managers, docs/assistant/managers.md "Clients"). */

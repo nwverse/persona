@@ -100,6 +100,7 @@ data class AssistantConversation(val foreground: List<ChatLine>, val background:
                     // What a quiet run's work looked at goes with its work line.
                     is ChatLine.Viewed -> "w-" + line.id.removePrefix("vi-") in quietGroups
                     is ChatLine.ApiError -> line.id in quiet
+                    is ChatLine.EmptyResponse -> line.user.id in quiet
                     is ChatLine.Recaps, is ChatLine.Wakes -> true
                     is ChatLine.Extra -> (line.payload as? AssistantExtra.Feed)?.item?.let(AssistantTaskCards::isBackgroundEvent) == true
                     else -> false
@@ -135,6 +136,7 @@ data class AssistantConversation(val foreground: List<ChatLine>, val background:
                 is ChatLine.End -> workRound[line.groupId]
                 is ChatLine.Viewed -> workRound["w-" + line.id.removePrefix("vi-")]
                 is ChatLine.ApiError -> roundOf[line.item.id]
+                is ChatLine.EmptyResponse -> roundOf[line.user.id]
                 else -> null
             }
             val owners = lines.map(::of)

@@ -1,7 +1,8 @@
 // Claude Code asking on its own terminal to run a shell command (its permission prompt, or its safety check in bypass
-// mode), as the hub reads it off the screen (#5265, #5266): whether a screen card is one, and its Allow / Deny. The words
-// the card says it in are lib/command-ask-lines.ts, with the lazy views/chat/CommandScreenCard.tsx (off the first screen).
-// The same rules as the iPhone's CommandAsk (apple/Shared/CommandAsk.swift).
+// mode), as the hub reads it off the screen (#5265, #5266): whether a screen card is one (lib/command-prompt.ts), and
+// its Allow / Deny. The words the card says it in are lib/command-ask-lines.ts, with the lazy
+// views/chat/CommandScreenCard.tsx (off the first screen). The same rules as the iPhone's CommandAsk
+// (apple/Shared/CommandAsk.swift).
 import type { DialogOption, ScreenDialog } from "./types";
 
 export interface CommandAsk {
@@ -15,11 +16,6 @@ export interface CommandAsk {
   /** When the countdown runs out (ms, the hub's clock), and whether it lets the request through then. */
   deadlineAt?: number;
   deadlineAllows: boolean;
-}
-
-/** screen.describe preserves the terminal's command heading in detail even when dialogwire omits an empty command. */
-export function isCommandPrompt(d?: ScreenDialog): boolean {
-  return !!d && (d.command !== undefined || /^(Bash|PowerShell) command\b/.test(d.detail ?? ""));
 }
 
 /** The command prompt of a screen card's dialog; null for any other dialog, and from a hub before #5265. */

@@ -1,5 +1,6 @@
 import { phoneDueDate, phoneTodoPlanDate, relativeActivityDate } from '../core/PhoneDate';
-import { nativeEnvironment } from '../platform/NativeEnvironment';
+import { nativeEnvironment, NativeEnvironment } from '../platform/NativeEnvironment';
+import { nativeSheetInset } from '../platform/NativeInsets';
 import { i18n } from '@kit.LocalizationKit';
 import settings from '@ohos.settings';
 import { IconActions } from '../design/IconActions';
@@ -63,6 +64,8 @@ export struct TodoWorkspacePage {
   @Event onCreateAgent: (todo: ResourceRow) => void = (_todo: ResourceRow) => {};
   @Event onTitle: (title: string) => void = (_title: string) => {};
   @Local workspace: TodoWorkspace = new TodoWorkspace();
+  @Local private env: NativeEnvironment = nativeEnvironment;
+  @Local private footerInset: number = 0;
   @Local listWidth: number = 0;
   @Local detailWidth:number=402;
   @Local detailEditor: PhoneTodoDetailEditor = new PhoneTodoDetailEditor();
@@ -1620,7 +1623,24 @@ export struct TodoWorkspacePage {
     return line && ![todo.notes,todo.startError,todo.doneReason].includes(line) ? line : '';
   }
 
+  @Monitor('env.safeBottomPx') safeBottomChanged(): void {
+    this.measureFooter();
+  }
+
+  private measureFooter(): void {
+    const next = nativeSheetInset(this.getUIContext(), 'todo.detail.footer', this.env.safeBottomPx);
+    if (Math.abs(next - this.footerInset) > 0.5) {
+      this.footerInset = next;
+    }
+  }
+
   private detailFooterHeight():number { return PhoneStyle.formSize(46,60.3,nativeEnvironment.fontScale); }
+  private detailBottomReserve(): number {
+    const footerSpan = this.stackFooter()
+      ? this.detailFooterHeight() * 2 + 32
+      : this.detailFooterHeight() + 28;
+    return footerSpan + 32 + this.footerInset;
+  }
   private footerWords(handoff:boolean):string {
     if (handoff) return tr('todo_detail_hand_to_agent');
     return tr(this.workspace.selected.isDone() && !this.workspace.selected.startError ? 'reopen' : 'todo_detail_done');
@@ -1651,11 +1671,13 @@ export struct TodoWorkspacePage {
     if (this.stackFooter()) Column({space:8}) {
       this.detailFooterAction(true)
       this.detailFooterAction(false)
-    }.width('100%').constraintSize({maxWidth:680}).padding({left:16,right:16,bottom:14})
+    }.width('100%').constraintSize({maxWidth:680}).padding({left:16,right:16,bottom:14+this.footerInset})
+      .onAreaChange((_before: Area, _after: Area): void => this.measureFooter()).id('todo.detail.footer')
     else Row({space:12}) {
       if (!this.workspace.selected.isDone()) Row() { this.detailFooterAction(true) }.layoutWeight(1)
       Row() { this.detailFooterAction(false) }.layoutWeight(1)
-    }.width('100%').constraintSize({maxWidth:680}).padding({left:16,right:16,bottom:14})
+    }.width('100%').constraintSize({maxWidth:680}).padding({left:16,right:16,bottom:14+this.footerInset})
+      .onAreaChange((_before: Area, _after: Area): void => this.measureFooter()).id('todo.detail.footer')
   }
 
   @Builder detailContent() {
@@ -1758,10 +1780,25 @@ export struct TodoWorkspacePage {
           }
           if (this.workspace.error) Text(tr(this.workspace.error)).fontSize(Tokens.meta).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta))
             .fontColor($r('app.color.persona_danger')).width('100%')
-        }.alignItems(HorizontalAlign.Start).padding({left:16,right:16,top:16,bottom:this.stackFooter() ? this.detailFooterHeight()*2+48 : this.detailFooterHeight()+38}).width('100%')
+        }.alignItems(HorizontalAlign.Start).padding({left:16,right:16,top:16,bottom:this.detailBottomReserve()}).width('100%')
         else Text(tr(this.detailEmptyKey())).fontSize(Tokens.meta).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).padding(Tokens.page).width('100%')
       }.align(Alignment.TopStart).height('100%').width('100%')
-      if (this.workspace.selected.id) this.detailFooter()
+      if (this.workspace.selected.id) {
+        Row()
+          .width('100%')
+          .height(this.detailBottomReserve())
+          .linearGradient({
+            direction: GradientDirection.Bottom,
+            colors: [
+              [Colors.canvasFogStart, 0],
+              [Colors.canvasFogEnd, 1]
+            ]
+          })
+          .hitTestBehavior(HitTestMode.None)
+          .accessibilityLevel('no')
+          .id('todo.detail.footer_fog')
+        this.detailFooter()
+      }
     }.width('100%').height('100%').backgroundColor(Colors.grouped)
       .onAreaChange((_:Area,area:Area)=>{this.detailWidth=Number(area.width);})
   }

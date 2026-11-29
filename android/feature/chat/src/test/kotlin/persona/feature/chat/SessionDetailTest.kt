@@ -70,4 +70,17 @@ class SessionDetailTest {
         val complete = Session("demo", "task", queued = emptyList())
         assertEquals(complete, sessionWithDetail(complete, old, null))
     }
+
+    @Test fun summaryKeepsCompactionUntilCompleteRowConvergesIt() {
+        val running = persona.core.contracts.SessionCompaction("running", startedAt = "2026-11-28T10:00:00Z")
+        val done = persona.core.contracts.SessionCompaction("done", startedAt = "2026-11-28T10:00:00Z", finishedAt = "2026-11-28T10:00:10Z")
+        val held = Session("demo", "task", compaction = running)
+        val summary = Session("demo", "task", waiting = false)
+        assertEquals(running, sessionWithDetail(summary, held, null).compaction)
+        val complete = Session("demo", "task", compaction = done)
+        assertEquals(done, sessionWithDetail(summary, held, null, complete).compaction)
+        val obs = SessionDetailObservations(SessionKey("demo", "task"))
+        obs.pushed(complete, trackSwitch = false)
+        assertEquals(complete, obs.completeRow)
+    }
 }

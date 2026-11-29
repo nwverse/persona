@@ -4,6 +4,7 @@ import { setSidebarCollapsed, toggleMaximized } from "../lib/layout";
 import { appleG2Contour, appleG2ContourAt } from "../lib/mac-chrome";
 import { jumpHint, useBindings } from "../lib/shortcuts";
 import type { MacContourDriver } from "../lib/sidebar-transition";
+export type { MacContourDriver } from "../lib/sidebar-transition";
 import { cx } from "../ui/atoms";
 import { Icon } from "../ui/icons";
 import { CollapseButton, SIDEBAR_CONTROL } from "./SidebarRail";

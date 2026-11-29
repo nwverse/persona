@@ -403,6 +403,46 @@
     {
       "name": "persona_canvas_fog_end",
       "value": "#E6FFFFFF"
+    },
+    {
+      "name": "persona_pair_control_rim",
+      "value": "#D4D4D7"
+    },
+    {
+      "name": "persona_pair_segment_active",
+      "value": "#FFFFFF"
+    },
+    {
+      "name": "persona_pair_segment_track",
+      "value": "#EEEEEF"
+    },
+    {
+      "name": "persona_lift_scrim",
+      "value": "#14000000"
+    },
+    {
+      "name": "persona_lift_shadow",
+      "value": "#26000000"
+    },
+    {
+      "name": "persona_knowledge_neutral",
+      "value": "#7C7C80"
+    },
+    {
+      "name": "persona_knowledge_attention_wash",
+      "value": "#21007AFF"
+    },
+    {
+      "name": "persona_knowledge_working_wash",
+      "value": "#21E8890C"
+    },
+    {
+      "name": "persona_knowledge_blue_wash",
+      "value": "#212E6FD0"
+    },
+    {
+      "name": "persona_knowledge_neutral_wash",
+      "value": "#0F000000"
     }
   ]
 }

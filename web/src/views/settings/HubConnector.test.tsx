@@ -1,6 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { ConnectorPrompt, HubConnector } from "../../lib/connectors";
+import type { ScopedAssistantClient } from "../../lib/scoped-assistant-api";
 import { ExtensionConnectorGroup, IMessageGroups, SignInStep } from "./HubConnector";
 
 // Settings › Connectors' login card (#1693): a QR code step is drawn and a step the page can't draw says so, never an empty
@@ -110,8 +111,9 @@ describe("信息's page", () => {
 // Settings › Extensions › GitHub (persona#3178): the connector's own "Add to Inbox" switch, and the way to its page.
 describe("an extension's connector group", () => {
   const github = (inbox: boolean) => ({ id: "github", name: "GitHub", inbox }) as HubConnector;
+  const client: ScopedAssistantClient = { managerId: "assistant", key: "test", request: vi.fn(), subscribe: vi.fn() };
   const draw = (c: HubConnector, onOpen?: (id: string) => void) =>
-    renderToStaticMarkup(<ExtensionConnectorGroup c={c} reload={async () => {}} onOpen={onOpen} />);
+    renderToStaticMarkup(<ExtensionConnectorGroup c={c} client={client} reload={async () => {}} onOpen={onOpen} />);
 
   it("draws the switch on, and the link to the connector's page", () => {
     const html = draw(github(true), () => {});

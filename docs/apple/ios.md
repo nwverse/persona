@@ -782,6 +782,12 @@ Only at iPhone compact width; iPad, open iPhone Duo, Mac and watch remain unchan
 | Chat | User bubbles share Agents-chat colors (`Theme.userBubble` from the interface style, #2647; previously shell-specific neutral gray) |
 | Slow network | Small pill below the top bar (Waiting for network / Connecting…), shared by both pages; the page switch occupies the original title area |
 
+**Clear context and routed attachments (#18013):** the main chat's `+` panel no longer duplicates **Clear context**;
+the `/` list and the avatar/top-bar and sidebar menus keep it. A running turn, waiting cards or unsent attachments first
+show the app's confirmation; success shows an eight-second **Open Chat** action for the archived conversation. The
+`RouteChip` × uses the 44 pt tap-target helper. An attachment with a route opens **Send to Persona** / **Open Chat**
+instead of silently falling back to Persona.
+
 Routing stays unchanged: all navigation still writes `AppModel.selectedTab` (notifications, Siri, hand to Persona, Inbox rows…); the shell treats `.assistant` / `.chats` as its pages,
 `.mail` as "push Inbox on Assistant", `.settings` as "open Settings sheet", then returns to the original page. Foreground page has one source, `ShellState.page`;
 writing `selectedTab` forwards immediately to the shell (not through `onChange`), and switch segments and dragging use it too: see `docs/apple/shell.md`.

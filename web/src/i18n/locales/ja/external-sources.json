@@ -105,5 +105,13 @@
   "flows_count_active": "進行中 {count} 件",
   "flows_count_total_other": "{count} 件",
   "repository_link": "リポジトリのリンク",
-  "source_details": "ソースの詳細"
+  "source_details": "ソースの詳細",
+  "summary_inherit_default": "Persona の既定値に従う",
+  "summary_digest_interval": "まとめて転送（{minutes} 分ごと）",
+  "summary_custom_filter": "独自フィルター",
+  "summary_loading": "既定値を読み込み中…",
+  "summary_unavailable": "既定値を編集",
+  "rules_section": "全体の転送ルール",
+  "audit_section": "監査と記録",
+  "finished_section": "完了・キャンセル済み"
 }

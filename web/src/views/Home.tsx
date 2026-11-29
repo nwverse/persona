@@ -8,7 +8,7 @@ import { cardState, requestRoute } from "../lib/card-focus";
 import { interactionAsk } from "../lib/inbox";
 import { interactionKicker } from "../lib/row-line";
 import { answerLines, type Resolution } from "../lib/answered";
-import { approvalImpact } from "../lib/approval-impact";
+import { approvalReviewMayApply, approvalRules } from "../lib/approval-impact-load";
 import { useApprovalConfirmation } from "../lib/approval-confirmation";
 import { quickAnswers, withHeld, type HeldRow, type QuickChoice } from "../lib/quick-answers";
 import { cardTapKey } from "../lib/card-tap-key";
@@ -73,6 +73,9 @@ export function Home({ onNewAgent, onToggleSidebar }: { onNewAgent: () => void; 
   // the cards that are the user's: one a task's supervisor holds is its until it passes it up (lib/supervisor-held.ts),
   // so Needs you neither lists nor counts it, and its agent, waiting on nothing else, is listed Working (as the counts say)
   const interactions = useMemo(() => userCards(scopedCards), [scopedCards]);
+  // the approval rules come with the first card they apply to (lib/approval-impact-load.ts); until then such a row
+  // offers no answer in one tap
+  const impactRules = approvalRules.useModule(checkApprovals && interactions.some(approvalReviewMayApply));
   const answered = useStore((s) => s.answered);
   // a card answered here moves its agent out of "Stuck" at once, not at the hub's next push (#4286)
   const agentSessions = useScopedAgentSessions();
@@ -210,7 +213,7 @@ export function Home({ onNewAgent, onToggleSidebar }: { onNewAgent: () => void; 
                   detail={(tool && ask && ask !== tool ? t("home.permission_detail", { tool, what: ask }) : ask) || undefined}
                   pill={!done && <Pill>{interactionKicker(ix)}</Pill>}
                   entry={cardState(ix.id)}
-                  actions={done ? <AnsweredLine ix={ix} body={h.body} /> : quick && <QuickAnswers ix={ix} review={checkApprovals && !!approvalImpact(ix)} choices={quick} sending={h?.pick} onPick={(c) => void answer(ix, i, rows[i + 1]?.ix.id, c)} />}
+                  actions={done ? <AnsweredLine ix={ix} body={h.body} /> : quick && !(checkApprovals && !impactRules && approvalReviewMayApply(ix)) && <QuickAnswers ix={ix} review={checkApprovals && !!impactRules?.approvalImpact(ix)} choices={quick} sending={h?.pick} onPick={(c) => void answer(ix, i, rows[i + 1]?.ix.id, c)} />}
                 />
               </div>
             </Collapse>
@@ -687,11 +690,11 @@ function FailedOutboxRow({ item, i, machine }: { item: ActionableOutbox; i: numb
         title={title}
         tags={rowTags(title, [machine, session.space_name, tabLabel(session)])}
         detail={t(entry.inDoubt ? "home.outbox_uncertain" : "home.outbox_failed", { reason })}
-        pill={<Pill>{t(entry.inDoubt ? "chat-outboxbubbles.check" : "home.not_sent")}</Pill>}
+        pill={!entry.inDoubt || entry.checkFailed ? <Pill>{t(entry.inDoubt ? "chat-outboxbubbles.check" : "home.not_sent")}</Pill> : undefined}
         actions={
           <div className="flex flex-wrap gap-1.5 px-3 pb-2 pl-10.5">
             {entry.inDoubt ? (
-              <Button testId="outbox-check" busy={busy} onClick={() => void run(async () => {
+              entry.checkFailed && <Button testId="outbox-check" busy={busy} onClick={() => void run(async () => {
                 if (await checkOutbox(mid, sid, entry.id) === "unknown") toast(t(heldOnComputer(entry) ? "lib-outbox.still_held" : "lib-outbox.still_unknown"), "info");
               })}>{t("chat-outboxbubbles.check")}</Button>
             ) : (
