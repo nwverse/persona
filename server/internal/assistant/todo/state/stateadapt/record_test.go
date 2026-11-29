@@ -10,6 +10,8 @@ import (
 )
 
 func TestRecordRoundTrip(t *testing.T) {
+	canWait, cannotWait := true, false
+	wakeAt := int64(1795939200000000000)
 	for _, tc := range []stateadapt.Record{
 		{Lifecycle: "open", ExecutionState: "idle"},
 		{Lifecycle: "someday", ExecutionState: "queued", RunEpoch: 3, RepoRevision: 7},
@@ -21,11 +23,11 @@ func TestRecordRoundTrip(t *testing.T) {
 		{Lifecycle: "cancelled", ExecutionState: "start_failed"},
 		{Lifecycle: "open", ExecutionState: "waiting_agent_input", AskID: "ask-1", WaitActor: "owner"},
 		{Lifecycle: "open", ExecutionState: "waiting_agent_input", AskID: "ask-1", WaitActor: "supervisor"},
-		{Lifecycle: "open", ExecutionState: "waiting_owner", AskID: "ask-2", CanWait: new(true)},
-		{Lifecycle: "open", ExecutionState: "waiting_owner", AskID: "ask-2", CanWait: new(false)},
+		{Lifecycle: "open", ExecutionState: "waiting_owner", AskID: "ask-2", CanWait: &canWait},
+		{Lifecycle: "open", ExecutionState: "waiting_owner", AskID: "ask-2", CanWait: &cannotWait},
 		{Lifecycle: "open", ExecutionState: "waiting_external", WaitSource: "issue", WaitReference: "example/repo#1", Wake: "on_event"},
 		{Lifecycle: "open", ExecutionState: "waiting_external", WaitSource: "person_reply", WaitReference: "request-1", Wake: "manual"},
-		{Lifecycle: "open", ExecutionState: "waiting_external", WaitSource: "pull_request", WaitReference: "example/repo#2", Wake: "at_time", WakeAt: new(int64(1795939200000000000))},
+		{Lifecycle: "open", ExecutionState: "waiting_external", WaitSource: "pull_request", WaitReference: "example/repo#2", Wake: "at_time", WakeAt: &wakeAt},
 	} {
 		got := stateadapt.Store(restore(t, tc, "", ""))
 		if !reflect.DeepEqual(got, tc) {

@@ -65,7 +65,8 @@ func (w *writer) VisitWaitingAgentInput(ask state.AskID, actor state.WaitActor) 
 	actor.Accept(w)
 }
 func (w *writer) VisitWaitingOwner(ask state.AskID, canWait state.CanWait) {
-	w.ExecutionState, w.AskID, w.CanWait = "waiting_owner", ask.Wire(), new(canWait.Wire())
+	canWaitValue := canWait.Wire()
+	w.ExecutionState, w.AskID, w.CanWait = "waiting_owner", ask.Wire(), &canWaitValue
 }
 func (w *writer) VisitWaitingExternal(target state.WaitTarget, wake state.Wake) {
 	w.ExecutionState = "waiting_external"
@@ -81,8 +82,9 @@ func (w *writer) VisitWaitTarget(source state.WaitSource, ref state.WaitReferenc
 func (w *writer) VisitManual()  { w.Wake = "manual" }
 func (w *writer) VisitOnEvent() { w.Wake = "on_event" }
 func (w *writer) VisitAtTime(at instant.Instant) {
+	wakeAt := at.Wire()
 	w.Wake = "at_time"
-	w.WakeAt = new(at.Wire())
+	w.WakeAt = &wakeAt
 }
 
 // Restore reads the canonical axes and derives each missing axis from the observed legacy facts.

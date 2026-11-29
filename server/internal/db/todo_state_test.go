@@ -59,6 +59,7 @@ func TestTodoStateDualWrite(t *testing.T) {
 	at := time.Date(2026, 11, 29, 9, 0, 0, 0, time.UTC)
 	later := at.Add(time.Hour)
 	wake := later.UnixNano()
+	canWait := false
 	for _, tc := range []struct {
 		name       string
 		state      TodoStateRecord
@@ -97,7 +98,7 @@ func TestTodoStateDualWrite(t *testing.T) {
 		},
 		{
 			name:       "ask cannot wait",
-			state:      TodoStateRecord{Lifecycle: "open", ExecutionState: "waiting_owner", AskID: "ask-1", CanWait: new(false)},
+			state:      TodoStateRecord{Lifecycle: "open", ExecutionState: "waiting_owner", AskID: "ask-1", CanWait: &canWait},
 			legacy:     TodoStateLegacy{AutoSeenUndone: true, UpdatedAt: at},
 			supervised: "needs_user",
 		},
@@ -192,7 +193,8 @@ func TestTodoStateGuardConflicts(t *testing.T) {
 		change func(id string, prior TodoStateRow) error
 	}{
 		{"another canonical ask", func(_ string, prior TodoStateRow) error {
-			next := TodoStateRecord{Lifecycle: "open", ExecutionState: "waiting_owner", AskID: "new", CanWait: new(false)}
+			canWait := false
+			next := TodoStateRecord{Lifecycle: "open", ExecutionState: "waiting_owner", AskID: "new", CanWait: &canWait}
 			return d.WriteTodoState(t.Context(), prior, next, TodoStateProjection{Todo: prior.Legacy})
 		}},
 		{"another supervision round", func(id string, _ TodoStateRow) error {
