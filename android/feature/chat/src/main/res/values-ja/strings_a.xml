@@ -142,6 +142,7 @@
     <string name="chat_refusal_draft_terminal">コンピューターに未送信の下書きがあります。先にターミナルで対応してください。スマートフォンの入力は保持されています。</string>
     <string name="chat_refusal_draft_clearable">コンピューターに未送信の下書きがあります。確認後にクリアして送信できます。</string>
     <string name="chat_refusal_dialog_open">コンピューターのダイアログが入力をふさいでいます。先に下のパネルで対応するか、ターミナルを開いてください。</string>
+    <string name="chat_refusal_dialog_open_named">コンピューターのダイアログ「%1$s」が入力をふさいでいます。先に下のパネルで対応するか、ターミナルを開いてください。</string>
     <string name="chat_refusal_clear_and_send">クリアして送信</string>
     <string name="chat_refusal_open_terminal">ターミナルを開く</string>
     <string name="chat_refusal_edit">編集</string>

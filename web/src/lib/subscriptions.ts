@@ -1,6 +1,7 @@
 // Source subscriptions (#2041, docs/extensions/subscriptions.md "Pages"): the manager draws the pages as declarative UI
 // (POST /api/v1/subscriptions/-/ui); the web opens them at /subscriptions and shows entry rows, once the manager reports
 // that subscriptions deliver to the Inbox and the knowledge base (feature source_subscriptions).
+import type { ScopedAssistantClient } from "./scoped-assistant-api";
 import { useEffect, useState } from "react";
 import { api } from "./api";
 import { itemHeaders } from "./manager-choice";
@@ -70,8 +71,10 @@ export function subscriptionSourceState(id: string): string {
 }
 
 /** Reads all subscriptions from the hub (or a specific manager when provided). */
-export async function listSubscriptions(manager?: string): Promise<HubSubscription[]> {
-  const res = await api<{ subscriptions?: HubSubscription[] }>("/subscriptions", manager ? { headers: itemHeaders(manager) } : undefined);
+export async function listSubscriptions(manager?: string, client?: ScopedAssistantClient): Promise<HubSubscription[]> {
+  const res = client
+    ? await client.request<{ subscriptions?: HubSubscription[] }>("/subscriptions")
+    : await api<{ subscriptions?: HubSubscription[] }>("/subscriptions", manager ? { headers: itemHeaders(manager) } : undefined);
   return Array.isArray(res.subscriptions) ? res.subscriptions : [];
 }
 

@@ -2,7 +2,7 @@ import { currentLanguage, t } from "../i18n";
 import { api, ApiError, credentialOwner, getToken, HubTimeoutError, invalidateInFlightGets, onCredentialChange, READ_TIMEOUT_MS } from "./api";
 import { BASE } from "./base";
 import { BUILTIN_MANAGER, chosenManager, MANAGER_HEADER, managerHeaderFor, shownManager } from "./manager-choice";
-import { currentRoster, listManagers, multiManager, unsupported, type ManagerList } from "./managers";
+import { currentRoster, listManagers, unsupported, type ManagerList } from "./managers";
 
 export type AssistantScope = Readonly<{ kind: "current" } | { kind: "owned"; managerId: string }>;
 export const currentAssistant = { kind: "current" } as const;
@@ -14,7 +14,7 @@ type Mutation = { method: "POST" | "PUT" | "PATCH" | "DELETE"; json?: unknown };
 export interface ScopedAssistantClient {
   readonly managerId: string;
   readonly key: string;
-  request<T>(path: string, mutation?: Mutation, legacy?: () => Promise<T>): Promise<T>;
+  request<T>(path: string, mutation?: Mutation, legacy?: () => Promise<T>, timeout?: number): Promise<T>;
   subscribe(listener: () => void): () => void;
 }
 
@@ -94,7 +94,7 @@ export function bindScopedAssistant(scope: AssistantScope, { kind, id }: Assista
   return {
     managerId,
     key,
-    async request<T>(path: string, mutation?: Mutation, legacy?: () => Promise<T>): Promise<T> {
+    async request<T>(path: string, mutation?: Mutation, legacy?: () => Promise<T>, timeout?: number): Promise<T> {
       assertCredential(owner);
       const query = path.indexOf("?");
       if (!managerId || managerId !== managerId.trim() || (query >= 0 && new URLSearchParams(path.slice(query + 1)).has("manager"))) {
@@ -108,22 +108,18 @@ export function bindScopedAssistant(scope: AssistantScope, { kind, id }: Assista
         if (roster.default !== managerId) throw new AssistantScopeUnverified();
         verified = true;
       }
-      const named = Boolean(multiManager(roster));
-      if (!named) {
-        if ((roster?.default ?? BUILTIN_MANAGER) !== managerId) {
-          throw new ApiError(404, t("settings-managers.err_gone"), { code: "no_manager" });
-        }
-        // The headerless compatibility path must have no implicit choice or pin for this route.
-        if (managerHeaderFor(path)) throw new AssistantScopeUnverified();
+      const named = roster !== null;
+      if (!named && managerId !== BUILTIN_MANAGER) {
+        throw new ApiError(404, t("settings-managers.err_gone"), { code: "no_manager" });
       }
       const headers = named ? { [MANAGER_HEADER]: managerId } : undefined;
-      const transport = { token: getToken(), tokenOwner: owner, headers };
+      const transport = { token: getToken(), tokenOwner: owner, headers, skipManagerSelection: !named };
       // The pre-roster hub keeps the original operation through the same scope and response fences.
-      const legacyRequest = roster === null ? legacy : undefined;
+      const legacyRequest = named ? undefined : legacy;
+      if (legacyRequest && managerHeaderFor(path)) throw new AssistantScopeUnverified();
       const verifyResponse = () => {
         assertCredential(owner);
-        const latest = rosterForCredential();
-        if (!named && latest && (latest.default !== managerId || multiManager(latest))) throw new AssistantScopeUnverified();
+        if (!named && rosterForCredential()) throw new AssistantScopeUnverified();
       };
 
       if (mutation) {
@@ -142,7 +138,7 @@ export function bindScopedAssistant(scope: AssistantScope, { kind, id }: Assista
         return result;
       }
 
-      const requestKey = JSON.stringify([path, named, currentLanguage()]);
+      const requestKey = JSON.stringify([path, named, currentLanguage(), timeout]);
       const bucket = reads.get(key) ?? new Map<string, Read>();
       const existing = bucket.get(requestKey);
       if (existing) {
@@ -152,12 +148,12 @@ export function bindScopedAssistant(scope: AssistantScope, { kind, id }: Assista
       }
       const controller = new AbortController();
       // A retry of a headerless request could follow a new default. Give that read its usual deadline with one attempt.
-      const deadline = named ? undefined : AbortSignal.timeout(READ_TIMEOUT_MS);
+      const deadline = named ? undefined : AbortSignal.timeout(timeout ?? READ_TIMEOUT_MS);
       const signal = deadline ? AbortSignal.any([controller.signal, deadline]) : controller.signal;
       if (legacyRequest) invalidateInFlightGets(path); // Legacy track helpers also use api's route-level deduplication.
       const entry: Read = {
         controller,
-        promise: (legacyRequest?.() ?? api<T>(path, { ...transport, signal, dedupe: false, timeout: named ? undefined : 0 }))
+        promise: (legacyRequest?.() ?? api<T>(path, { ...transport, signal, dedupe: false, timeout: named ? timeout : 0 }))
           .then((value) => {
             controller.signal.throwIfAborted();
             verifyResponse();

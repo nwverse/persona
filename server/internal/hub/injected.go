@@ -59,6 +59,15 @@ func (h *Hub) taskByTitle(title string) string {
 // the model read it; localized wakes carry a structured marker and legacy messages retain their template fallback.
 // The line follows the viewer's language. ParseInjected supplies the canonical zh-Hans line.
 func injectedLine(l i18n.Lang, in *proto.Injected) string {
+	if in.Kind == proto.InjectedExtensionEvent {
+		if in.Line != "" {
+			return in.Line
+		}
+		if in.Title != "" {
+			return i18n.T(l, "injected.extension_event", i18n.Args{"title": in.Title})
+		}
+		return i18n.T(l, "injected.extension_event_generic")
+	}
 	if l == i18n.ZhHans {
 		return in.Line
 	}

@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/streams"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // What the hub opens on a node through the manager — a stream (a forwarded port's: port.dial, a plugin program's:
@@ -77,7 +78,7 @@ func (m *Machine) noteOpened(method string, params json.RawMessage, err error) {
 		SessionID string `json:"session_id"`
 	}
 	switch method {
-	case "plugin.node.dial", "preview.open", "terminal.watch", "terminal.unwatch":
+	case "plugin.node.dial", "preview.open", "terminal.watch", devicewire.MethodTerminalUnwatch:
 	default:
 		return
 	}
@@ -98,7 +99,7 @@ func (m *Machine) noteOpened(method string, params json.RawMessage, err error) {
 			o.terms = map[string]bool{}
 		}
 		o.terms[p.SessionID] = true
-	case method == "terminal.unwatch":
+	case method == devicewire.MethodTerminalUnwatch:
 		delete(o.terms, p.SessionID)
 	}
 }
@@ -149,7 +150,7 @@ func (d *Devices) endHubOpened() {
 			go func() {
 				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer cancel()
-				_ = p.Call(ctx, "terminal.unwatch", map[string]any{"session_id": id}, nil)
+				_, _ = buswire.Call(ctx, p, devicewire.TerminalUnwatchMethod, devicewire.TerminalUnwatchParams{SessionID: wireids.SessionID(id)})
 			}()
 		}
 	}

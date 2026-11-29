@@ -4,6 +4,7 @@
 // An operation lives only in the memory of the manager running it (#1832): a manager that restarts has none, sends no
 // final push, and the hub only pushes `managers`. So that push lists every manager's operations again, and one a
 // manager no longer lists, or answers 404 for, is let go: the page stops showing it in progress.
+import { stampedHeaders } from "./manager-choice";
 import { api, ApiError, enc } from "./api";
 import { extRoot } from "./extension-api";
 import { itemHeaders, messageManager, otherManager } from "./manager-choice";
@@ -89,20 +90,20 @@ function orGone<T>(p: Promise<T>, id: string, manager?: string): Promise<T> {
 }
 
 // `manager` below: whose operation (ExtensionOperation.manager, or the manager a page installs for); none: the default's.
-export const getOperation = (id: string, manager?: string) => orGone(api<ExtensionOperation>(`${OPS()}/${enc(id)}`, { headers: itemHeaders(manager) }), id, manager);
+export const getOperation = (id: string, manager?: string) => orGone(api<ExtensionOperation>(`${OPS()}/${enc(id)}`, { headers: stampedHeaders(manager) }), id, manager);
 export const retryOperation = (id: string, manager?: string) =>
-  orGone(api<Accepted>(`${OPS()}/${enc(id)}/retry`, { method: "POST", headers: itemHeaders(manager) }), id, manager).then((r) => track(r.operation, manager));
-export const cancelOperation = (id: string, manager?: string) => orGone(api<unknown>(`${OPS()}/${enc(id)}`, { method: "DELETE", headers: itemHeaders(manager) }), id, manager);
+  orGone(api<Accepted>(`${OPS()}/${enc(id)}/retry`, { method: "POST", headers: stampedHeaders(manager) }), id, manager).then((r) => track(r.operation, manager));
+export const cancelOperation = (id: string, manager?: string) => orGone(api<unknown>(`${OPS()}/${enc(id)}`, { method: "DELETE", headers: stampedHeaders(manager) }), id, manager);
 
 /** Starts installing (or upgrading) a market's extension: download and checks in the background. */
 export const startFromMarket = (market: string, extension: string, manager?: string) =>
-  api<Accepted>(`${extRoot()}/-/catalog/preview`, { method: "POST", json: { market, extension, plugin: extension, async: true }, headers: itemHeaders(manager) }).then((r) => track(r.operation, manager));
+  api<Accepted>(`${extRoot()}/-/catalog/preview`, { method: "POST", json: { market, extension, plugin: extension, async: true }, headers: stampedHeaders(manager) }).then((r) => track(r.operation, manager));
 /** The user agreed to the preview: the same operation goes on. */
 export const agreeTo = (pv: MarketPreview, upgradeOf?: string, manager?: string) =>
   api<Accepted>(pv.rename_from || upgradeOf ? `${extRoot()}/${enc(pv.rename_from || upgradeOf!)}/-/upgrade` : `${extRoot()}/-/install`, {
     method: "POST",
     json: { ...previewConsent(pv), async: true },
-    headers: itemHeaders(manager),
+    headers: stampedHeaders(manager),
   }).then((r) => track(r.operation, manager));
 
 // ── what the page knows ─────────────────────────────────

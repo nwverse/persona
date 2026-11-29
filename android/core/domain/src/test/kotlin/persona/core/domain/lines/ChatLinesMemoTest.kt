@@ -83,7 +83,7 @@ class ChatLinesMemoTest {
                     val at = if (r.nextBoolean()) items.lastIndex else r.nextInt(items.size)
                     items += next(items[at].seq, "i${n++}#${1 + r.nextInt(3)}")
                 }
-                else -> options = when (r.nextInt(5)) {
+                else -> options = when (r.nextInt(10)) {
                     0 -> options.copy(live = !options.live)
                     1 -> {
                         val ids = last?.lines.orEmpty().filterIsInstance<ChatLine.Work>().map { it.id } + LiveWorkId
@@ -96,6 +96,11 @@ class ChatLinesMemoTest {
                         val at = it[r.nextInt(it.size)]
                         Frozen(at.seq, at.part, last?.liveTurnId)
                     })
+                    4 -> options.copy(stale = !options.stale)
+                    5 -> options.copy(needsYou = !options.needsYou)
+                    6 -> options.copy(statusUnknown = !options.statusUnknown)
+                    7 -> options.copy(compacting = !options.compacting)
+                    8 -> options.copy(streaming = !options.streaming)
                     else -> options.copy(pendingInteractionIds = if (options.pendingInteractionIds == null) listOf("q") else null)
                 }
             }

@@ -92,6 +92,7 @@ func ParseInjected(text string) *proto.Injected {
 	if UserAuthoredContext(text) {
 		return nil
 	}
+	srcMeta, hasSrcMeta := sourceMetadata(text)
 	for {
 		loc := leadContextRe.FindStringIndex(text)
 		if loc == nil {
@@ -102,6 +103,14 @@ func ParseInjected(text string) *proto.Injected {
 	text = strings.TrimSpace(text)
 	head, rest, _ := strings.Cut(text, "\n")
 	switch {
+	case head == extEventHead:
+		if hasSrcMeta && (srcMeta == nil || srcMeta.Kind != proto.SourceExtension) {
+			return nil
+		}
+		if _, in, ok := parseExtensionEvent(text); ok {
+			return in
+		}
+		return nil
 	case strings.HasPrefix(head, "<persona-inbox"):
 		return parseInboxMarker(head, rest)
 	case head == "<persona-answer-again />" && strings.TrimSpace(rest) != "":

@@ -39,6 +39,7 @@ The prototype is the UI and interaction standard; compare screen by screen durin
 - Tasks you explicitly request in the chat (a direct instruction, "have an Agent do it," "go ahead and start," #2559) also start directly. Persona sets `user_requested: true` for that `task_plan` item, and the card shows progress only. A direction's lead's own plan starts at once also after a hand-over of your quoted words was sent to it (decision rights; "Across a relay": **Start in a lead after a hand-over**).
   Inferred tasks you did not request still wait for Start. If any item in a plan needs to wait, the whole plan waits. "Start tasks I request in chat directly" under Settings › Assistant (`assistant.start_requested_tasks`, on by default) can disable this.
 - The plan card offers "Start These Directly," remembered per "computer × repository (or directory) × read-only / file changes." Similar tasks no longer ask. Stored in settings `tasks.trust`; entries can be viewed and deleted in Settings.
+  Current hubs compute the open plan's optional `start` presentation wherever the plan is read: its `reason` says why Start is still required, and `remember` lists only the zero-based writable task indexes not already covered by `tasks.trust`. iOS and web draw the checkbox only for `start_authorization` with at least one such index. A hard owner/request/continuation/outbound gate, an unknown future reason, or a plan whose work is already covered offers no ineffective checkbox; withdrawing an offer also stops a previously ticked local choice from being submitted. This filtering does not withdraw the separate scheduled-task grant. Start itself and its authorization checks are unchanged. A hub without `start`, or a legacy plan whose gate is ambiguous without the hub-owned `confirm_outbound` decision and cannot be classified without another model call, keeps the legacy offer.
   An entry covers its directory and every directory under it (#8095, `assistant/task_trust_scope.go`). Directories are compared as the computer
   names them: `~` is its home, extra and trailing slashes and `.` / `..` are cleaned, and the home as its links resolve (`home_real` in
   `node.info`) is the home as the node names it, so `/home/me/x` and `/data/home/me/x` are one directory when `/home/me` links there. An entry
@@ -433,6 +434,11 @@ keeps one outage from filling the chat:
 - By default, messages go to Persona, which decides whether to answer, start a task, or forward to an existing task with `agent_send`. A follow-up that only asks about work a task has already done (how far it got, its conclusion, a PR link, why it stopped) is answered from the snapshot and `agent_read`, not sent to the agent: a send queues behind its turn or resumes a closed agent, and the user waits for that extra turn (#2124). The snapshot's line for tasks and the `agent_read` tool description say the same, so the assistant is not pointed at `agent_send` there. When the input contains text, a gray label above it says "Persona decides who handles this."
 - To speak directly to a task, type `@` for a list (tasks, computers, projects, people) and select a task, or tap Message on its card. A purple routing label appears above the input,
   "To ‘xx’ ×." The App sends directly to that Agent, bypassing Persona. The chat bubble carries the same label (`routed` chat-activity entry).
+- **Attachments with a route (#18013)**: `POST /assistant/conversations/{id}/route` carries text only. An image or file
+  picked while the chip is active therefore opens the in-app choice **Send to Persona** or **Open task chat** instead of
+  silently taking the main-chat path. The first clears the route and sends the message and attachments to Persona; the
+  second opens that task's lead Agent chat (or its detail while it has no Agent yet) and leaves the route and draft in
+  place. Cancelling sends nothing. The rule is the same on Web, iOS, and Android.
 
 ### Messages to agents (#1542)
 

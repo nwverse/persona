@@ -44,6 +44,8 @@ func TestMCPCaller(t *testing.T) {
 		{"task_plan", "", true, ""},
 		{"todo_repository_links_add", "", true, ""},
 		{"kb_search", "", false, ""},
+		{assistantwire.KBAgentSearch, "", false, "sess-pane"},
+		{assistantwire.KBAgentRead, "", false, "sess-pane"},
 		{"todo_decisions", "", true, ""},
 		{"todo_bind_thread", "", true, ""},
 		{"todo_decisions", "sess-named", false, "sess-named"},

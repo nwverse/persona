@@ -1253,10 +1253,14 @@ extension AssistantSidebar {
             }
         } else {
             HStack {
-                if model.showsAssistantSwitcher, let current = model.currentAssistant {
-                    // One installed assistant uses the switcher too; only a missing roster or current assistant keeps the persona title.
-                    AssistantSwitcherHeader(manager: current, nameFont: Theme.Font.title,
-                                            faceGap: part == .header ? Self.headFaceGap : Theme.Space.m, openSettings: showSettings)
+                if model.showsAssistantHeader, let current = model.currentAssistant {
+                    if model.showsAssistantSwitcher {
+                        AssistantSwitcherHeader(manager: current, nameFont: Theme.Font.title,
+                                                faceGap: part == .header ? Self.headFaceGap : Theme.Space.m, openSettings: showSettings)
+                    } else {
+                        AssistantStaticHeader(manager: current, nameFont: Theme.Font.title,
+                                              faceGap: part == .header ? Self.headFaceGap : Theme.Space.m)
+                    }
                 } else {
                     // A hub without a roster has no switcher: with several hubs the title keeps a hub menu under it (#12594).
                     VStack(alignment: .leading, spacing: Theme.Space.xxs) {
@@ -1397,6 +1401,9 @@ extension AssistantSidebar {
                 if showsInbox {
                     action(String(localized: "Inbox"), Theme.Icon.inbox, id: "sidebar-inbox", count: InboxStore.shared.unreadCount, place: .inbox, run: openInbox)
                 }
+                if let openMessages {
+                    action(String(localized: "Messages [Quote Views 4da199]"), Theme.Icon.messages, id: "sidebar-messages", place: .messages, run: openMessages)
+                }
                 starredRow
                 if showsTodos {
                     todosRow { (openTodos ?? openInbox)() }
@@ -1405,9 +1412,6 @@ extension AssistantSidebar {
                 action(String(localized: "Knowledge"), Theme.Icon.knowledge, place: .knowledge, run: openKnowledge)
                 if let openHealth, hasHealth { action(String(localized: "Health"), Theme.Icon.health, id: "sidebar-health", place: .health, run: openHealth) }
                 action(String(localized: "Machines"), Theme.Icon.machines, id: "sidebar-machines", place: .machines, run: onMachines)
-                if let openMessages {
-                    action(String(localized: "Messages [Quote Views 4da199]"), Theme.Icon.feishuChats, id: "sidebar-messages", place: .messages, run: openMessages)
-                }
                 extensionRows
             }
         } else {

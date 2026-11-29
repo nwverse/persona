@@ -75,7 +75,7 @@ func TestSessionReadersAnswerAsBefore(t *testing.T) {
 	if len(listed.Workspaces) != len(want) || fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Errorf("workspaces %v, want %v", listed.Workspaces, want)
 	}
-	id := workspaceForSession("laptop", proto.Session{Cwd: "/work/app"}).ID
+	id := (sessionDirectory{cwd: "/work/app"}).workspace("laptop").ID
 	st := boardState(t, boardCall(s, "POST", "/api/v1/workspace-board",
 		`{"revision":0,"action":"add_card","machine_id":"laptop","workspace_id":"`+id+`","column_id":"todo"}`, roleFull))
 	if len(st.Cards) != 1 || st.Cards[0].Title != "App" {

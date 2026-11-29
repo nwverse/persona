@@ -116,7 +116,7 @@ export struct PhoneFirstRun {
       .width('100%')
       .height(this.metric(54, 64))
       .padding({ left: 16, right: 16 })
-      .backgroundColor(this.env.dark ? '#0A84FF' : '#007AFF')
+      .backgroundColor(Colors.needsMark)
       .scale({ x: this.pressedId === 'connect' ? MotionTokens.pressScale : 1, y: this.pressedId === 'connect' ? MotionTokens.pressScale : 1 })
       .animation(Motion.release(this.env.reduceMotion))
       .onTouch((event: TouchEvent) => {
@@ -140,8 +140,8 @@ export struct PhoneFirstRun {
         }
         .width('100%')
         .padding({ left: 14, right: 14, top: 10, bottom: 10 })
-        .backgroundColor(this.env.dark ? '#28FF453A' : '#14BA1A1A')
-        .borderRadius(14)
+        .backgroundColor(Colors.dangerWash)
+        .borderRadius(Tokens.radiusCard)
       }
       if (this.pendingCleanup) {
         Button(tr('retry_cleanup'), { buttonStyle: ButtonStyleMode.TEXTUAL }).onClick(() => { Haptics.tap(); this.onCleanup(); })
