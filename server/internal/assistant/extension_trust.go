@@ -275,11 +275,11 @@ func (s *Service) extensionTrustSet(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		cats, known := normalCategories([]string{in.Category})
-		if !known || in.Granted == nil {
-			apierr.Write(w, http.StatusBadRequest, errors.New("a known category and explicit granted value are required"))
+		if !known || !in.Action.Valid() {
+			apierr.Write(w, http.StatusBadRequest, errors.New("a known category and a grant or revoke action are required"))
 			return
 		}
-		current, err = st.SetExtensionGrant(r.Context(), id, cats[0], *in.Granted, infoTaggedByUser)
+		current, err = st.SetExtensionGrant(r.Context(), id, cats[0], in.Action == assistantwire.GrantExtensionCategory, infoTaggedByUser)
 	} else {
 		var in assistantwire.ExtensionTrustChange
 		if err := decoder.Decode(&in); err != nil {

@@ -70,10 +70,23 @@ type ExtensionTrustChange struct {
 	ExpectedRevision *string  `json:"expected_revision,omitempty"`
 }
 
-// ExtensionGrantChange sets one grant, with an explicit true or false, against the current saved grants.
+// ExtensionGrantAction is the intent to grant or revoke one category.
+type ExtensionGrantAction string
+
+const (
+	GrantExtensionCategory  ExtensionGrantAction = "grant"
+	RevokeExtensionCategory ExtensionGrantAction = "revoke"
+)
+
+// Valid reports whether the request carries a supported action.
+func (a ExtensionGrantAction) Valid() bool {
+	return a == GrantExtensionCategory || a == RevokeExtensionCategory
+}
+
+// ExtensionGrantChange applies one action to the current saved grants.
 type ExtensionGrantChange struct {
-	Category string `json:"category"`
-	Granted  *bool  `json:"granted"`
+	Category string               `json:"category"`
+	Action   ExtensionGrantAction `json:"action"`
 }
 
 // ConversationCategories is GET …/conversations/{id}/categories' answer: the categories the conversation carries,

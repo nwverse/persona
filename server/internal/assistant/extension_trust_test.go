@@ -215,13 +215,20 @@ func TestInfoAccessRoutesAreTheUsers(t *testing.T) {
 	if w := serve(s, http.MethodPut, "/api/v1/assistant/extension-trust/qa-memory", `{"trust":"third_party","categories":["passwords"]}`); w.Code != http.StatusBadRequest {
 		t.Errorf("an unknown category: %d", w.Code)
 	}
-	for _, body := range []string{`{"category":"health"}`, `{"category":"passwords","granted":true}`} {
+	if w := serve(s, http.MethodPatch, "/api/v1/assistant/extension-trust/qa-memory", `{"category":"health","action":"grant"}`); w.Code != http.StatusOK {
+		t.Fatalf("the user grants health: %d %s", w.Code, w.Body)
+	}
+	for _, body := range []string{
+		`{"category":"health"}`,
+		`{"category":"health","action":null}`,
+		`{"category":"health","action":"replace"}`,
+		`{"category":"health","action":false}`,
+		`{"category":"health","granted":false}`,
+		`{"category":"passwords","action":"grant"}`,
+	} {
 		if w := serve(s, http.MethodPatch, "/api/v1/assistant/extension-trust/qa-memory", body); w.Code != http.StatusBadRequest {
 			t.Errorf("invalid grant edit %s: %d", body, w.Code)
 		}
-	}
-	if w := serve(s, http.MethodPatch, "/api/v1/assistant/extension-trust/qa-memory", `{"category":"health","granted":true}`); w.Code != http.StatusOK {
-		t.Fatalf("the user grants health: %d %s", w.Code, w.Body)
 	}
 	w := serve(s, http.MethodGet, "/api/v1/assistant/extension-trust", "")
 	var trustList struct {

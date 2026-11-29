@@ -227,7 +227,7 @@ func TestExtensionTrustThroughManagerRouting(t *testing.T) {
 	}
 	put(builtin, assistantwire.ExtensionTrustOwner, nil)
 	put(trustManager, assistantwire.ExtensionTrustThirdParty, []string{"health"})
-	write(trustManager, http.MethodPatch, `{"category":"finance","granted":true}`)
+	write(trustManager, http.MethodPatch, `{"category":"finance","action":"grant"}`)
 	checkTrust("", assistantwire.ExtensionTrustOwner, []string{})
 	checkTrust(trustManager, assistantwire.ExtensionTrustThirdParty, []string{"finance", "health"})
 	checkOwner(builtin, aToken, extwire.OwnerConfirmed)
@@ -239,11 +239,13 @@ func TestExtensionTrustThroughManagerRouting(t *testing.T) {
 		for _, id := range []string{builtin, trustManager} {
 			trustScopeRequest(t, srv, http.MethodGet, trustPath, id, token, "", http.StatusForbidden)
 			trustScopeRequest(t, srv, http.MethodPut, putPath, id, token, `{"trust":"owner"}`, http.StatusForbidden)
-			trustScopeRequest(t, srv, http.MethodPatch, putPath, id, token, `{"category":"health","granted":false}`, http.StatusForbidden)
+			trustScopeRequest(t, srv, http.MethodPatch, putPath, id, token, `{"category":"health","action":"revoke"}`, http.StatusForbidden)
 		}
 	}
 	checkTrust(builtin, assistantwire.ExtensionTrustOwner, []string{})
 	checkTrust(trustManager, assistantwire.ExtensionTrustThirdParty, []string{"finance", "health"})
+	write(trustManager, http.MethodPatch, `{"category":"finance","action":"revoke"}`)
+	checkTrust(trustManager, assistantwire.ExtensionTrustThirdParty, []string{"health"})
 
 	trustScopeRequest(t, srv, http.MethodPatch, "/api/v1/managers/"+trustManager, "", full, `{"default":true}`, http.StatusOK)
 	defaultManager = trustManager
