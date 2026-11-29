@@ -187,6 +187,11 @@ func (s *Service) reserveSupervisionDelivery(ctx context.Context, entries []prom
 			out, kept = append(out, entry), append(kept, signals[i])
 			continue
 		}
+		if owned, err := s.outboxOwnsReviewWake(ctx, signals[i]); err != nil {
+			return nil, signals, nil, err
+		} else if owned {
+			continue
+		}
 		key, hash := digestFingerprint(entry, signals[i])
 		current, undelivered := pending[signals[i].id()]
 		seen, ok := next[key]

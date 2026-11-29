@@ -555,21 +555,24 @@ func (s *Service) todoReadySignal(ctx context.Context, candidate Todo) (supervis
 		todoReadyKey(current) != todoReadyKey(candidate) {
 		return superviseSignal{}, false, nil
 	}
-	var extraPRs []string
-	for _, p := range prereqs {
-		extraPRs = append(extraPRs, p.MergedPRs...)
-	}
-	detail := ""
-	if prURLs := s.collectUpstreamPRURLs(ctx, candidate.ID, current.After, nil, extraPRs); len(prURLs) > 0 {
-		detail = "upstream PRs: " + strings.Join(prURLs, ", ")
-	}
 	return superviseSignal{
 		Todo:   candidate.ID,
 		Kind:   sigTodoReady,
 		Key:    key,
 		To:     s.todoReadySupervisor(ctx, s.settings(ctx), candidate),
-		Detail: detail,
+		Detail: s.todoReadyDetail(ctx, current, prereqs),
 	}, false, nil
+}
+
+func (s *Service) todoReadyDetail(ctx context.Context, candidate Todo, prereqs []prompts.SupervisePrerequisite) string {
+	var merged []string
+	for _, p := range prereqs {
+		merged = append(merged, p.MergedPRs...)
+	}
+	if prs := s.collectUpstreamPRURLs(ctx, candidate.ID, candidate.After, nil, merged); len(prs) > 0 {
+		return "upstream PRs: " + strings.Join(prs, ", ")
+	}
+	return ""
 }
 
 // evaluateTodoAfterDependents deterministically checks every open dependent to-do whose after list names prereqID.

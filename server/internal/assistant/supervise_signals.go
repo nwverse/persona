@@ -1561,9 +1561,6 @@ func (s *Service) superviseWatch(ctx context.Context, now time.Time) {
 			if g.Kind == sigNeedsYou && routed[[2]string{g.Machine, g.Session}] {
 				continue // its card is with the supervisor as an ask already
 			}
-			if s.outboxOwnsReviewWake(ctx, t, g) {
-				continue
-			}
 			s.signal(g)
 		}
 		if !allStopped && t.Supervision.state(t) == "" { // going on: neither parked nor with the owner nor waiting for review

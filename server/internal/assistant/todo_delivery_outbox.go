@@ -75,20 +75,20 @@ func (s *Service) enqueueTodoWake(ctx context.Context, g superviseSignal, covers
 
 func hasTodoDelivery(g superviseSignal) bool { return len(g.Deliveries) != 0 }
 
-func (s *Service) outboxOwnsReviewWake(ctx context.Context, t Todo, g superviseSignal) bool {
-	if g.Kind != sigReview || len(t.Supervision.Reviews) == 0 || t.Supervision.Reviews[len(t.Supervision.Reviews)-1].Verdict != reviewParked {
-		return false
+func (s *Service) outboxOwnsReviewWake(ctx context.Context, g superviseSignal) (bool, error) {
+	if g.Kind != sigReview || g.Recipient != "" {
+		return false, nil
+	}
+	t, ok := s.todoNow(g.Todo)
+	if !ok || t.Supervision == nil || len(t.Supervision.Reviews) == 0 || t.Supervision.Reviews[len(t.Supervision.Reviews)-1].Verdict != reviewParked {
+		return false, nil
 	}
 	box, ok := s.todoOutbox()
 	if !ok {
-		return false
+		return false, nil
 	}
 	_, owned, err := box.Lookup(ctx, wakeDeliveryKey(g))
-	if err != nil {
-		s.logf("to-do Outbox: review wake lookup: %v", err)
-		return true // retry the watch when its delivery status can be read
-	}
-	return owned
+	return owned, err
 }
 
 func legacyTodoSignals(list []superviseSignal) []superviseSignal {
