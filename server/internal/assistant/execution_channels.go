@@ -83,10 +83,14 @@ type channelAliasName struct {
 }
 
 // tuned says n carries launch tuning of its own.
-func (n channelAliasName) tuned() bool { return n.SmallModel != "" || n.CompactWindow != 0 || len(n.Args) > 0 }
+func (n channelAliasName) tuned() bool {
+	return n.SmallModel != "" || n.CompactWindow != 0 || len(n.Args) > 0
+}
 
 // sameSlot: n and o name the same runtime or the same direct API.
-func (n channelAliasName) sameSlot(o channelAliasName) bool { return n.Runtime == o.Runtime && n.API == o.API }
+func (n channelAliasName) sameSlot(o channelAliasName) bool {
+	return n.Runtime == o.Runtime && n.API == o.API
+}
 
 // storedChannel is a managed channel as kept: its key and headers sealed.
 type storedChannel struct {
