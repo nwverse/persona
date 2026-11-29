@@ -1219,8 +1219,23 @@ describe("Settings category navigation", () => {
     expect(profileReads).toHaveBeenCalledWith("work");
     expect(host.querySelector('[data-page="extensions"], [data-page="integrations"]')).toBeNull();
     expect(host.textContent).toContain(t("settings.start_page_unavailable"));
+    expect(host.querySelector("[data-retry-integrations-mode]")).not.toBeNull();
     await act(async () => host.querySelector<HTMLButtonElement>('[role="region"] button')!.click());
     expect(host.querySelector('[data-page="integrations"]')?.getAttribute("data-view")).toBe("list");
+  });
+
+  it("offers an in-place Retry button when another assistant is unavailable and opens the page after recovery", async () => {
+    viewport.integrationsV2 = true;
+    viewport.otherModes.work = null;
+    await mount("/settings?tab=extensions&manager=work&extension=example");
+    expect(host.textContent).toContain(t("settings.start_page_unavailable"));
+    const retry = host.querySelector<HTMLButtonElement>("[data-retry-integrations-mode]");
+    expect(retry).not.toBeNull();
+
+    viewport.otherModes.work = true;
+    await act(async () => retry!.click());
+    expect(host.querySelector('[data-page="integrations"]')?.getAttribute("data-manager")).toBe("work");
+    expect(host.querySelector('[data-page="integrations"]')?.getAttribute("data-open")).toBe("ext:example@work");
   });
 
   it("keeps a complete parent across a same-address filter replacement and browser Forward", async () => {

@@ -75,7 +75,6 @@ import { ProviderLinkCopy } from "./settings/ProviderLinkCopy";
 import { builtinRows, loadLaunchers, rcFilesOf, rcGroups, syncStateText, type LauncherSync } from "../lib/launcher-list";
 import { TerminalModeRow } from "./settings/TerminalModeSetting";
 import { AgentOpenRow } from "./settings/AgentOpenSetting";
-import { SeenRowsRow } from "./settings/SeenRowsSetting";
 import { ADVANCED_HUB_TABS, AGENT_KINDS, ASSISTANT_TABS, categoryState, FROM_LIST, INTEGRATIONS_SETTINGS_REGISTRATION, integrationChildState, integrationParent, isAdvancedHubTab, isCoreTab, isModuleTab, itemIsPage, itemState, navGroups, openedFromSub, redirectLegacySettings, settingsAt, settingsHref, SENT_SUB, stepsToList, tabInfo, TAB_INFO, type AgentTab, type SettingsSection, type Tab } from "./settings/nav";
 import { decodeIntegrationsRoute, integrationHref, integrationManager, integrationScope, isIntegrationDetailRoute, isIntegrationTab, isLegacyIntegrationTab, readIntegrationsAddress, type IntegrationsRoute, type IntegrationView } from "./settings/integrations-route";
 import { useOtherIntegrationsMode } from "./settings/integrations-mode";
@@ -219,7 +218,7 @@ export function Settings({ onToggleSidebar }: { onToggleSidebar: () => void }) {
   const integration = integrationAddress?.route;
   const namedManager = integration && integrationManager(integration.scope);
   const other = namedManager && namedManager !== targetManager ? namedManager : undefined;
-  const otherMode = useOtherIntegrationsMode(other);
+  const { mode: otherMode, retry: retryOtherMode } = useOtherIntegrationsMode(other);
   const mode = other ? otherMode : integrationsMode;
   const unavailable = integration?.view.kind === "unavailable" || mode === "unavailable";
   const redirect = redirectLegacySettings(searchAt, address.hash, path, mode === "unavailable" ? "loading" : mode, integrationAddress);
@@ -606,9 +605,25 @@ export function Settings({ onToggleSidebar }: { onToggleSidebar: () => void }) {
               </>}
               {unavailable && (
                 <Group>
-                  <div className="px-4 py-3">
+                  <div className="px-4 py-3" data-integrations-unavailable>
                     {!phone && <Button tone="quiet" icon="chevronLeft" onClick={backIntegration} className="-ml-2">{integrationBackLabel(tab, parent?.view)}</Button>}
-                    <SettingsHint>{t(integration?.view.kind === "unavailable" ? "settings-integrations.link_conflict" : "settings.start_page_unavailable")}</SettingsHint>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="min-w-0 flex-1">
+                        <SettingsHint>{t(integration?.view.kind === "unavailable" ? "settings-integrations.link_conflict" : "settings.start_page_unavailable")}</SettingsHint>
+                      </div>
+                      {other && mode === "unavailable" && integration?.view.kind !== "unavailable" && (
+                        <Button
+                          size="sm"
+                          tone="secondary"
+                          icon="retry"
+                          className="whitespace-nowrap"
+                          data-retry-integrations-mode
+                          onClick={retryOtherMode}
+                        >
+                          {t("settings-channels.retry")}
+                        </Button>
+                      )}
+                    </div>
                   </div>
                 </Group>
               )}
@@ -1090,7 +1105,6 @@ function AgentPreferences() {
   return (
     <Group title={t("settings.agent_preferences")} anchor="agent-preferences">
       <AgentOpenRow />
-      <SeenRowsRow />
       <TerminalModeRow />
       {!workBrowserReady && <Row label={t("settings.sidebar_terminals")} hint={t("settings.sidebar_terminals_hint")} wrapHint>
         <Switch on={sidebarTerminals} onChange={setSidebarTerminals} label={t("settings.sidebar_terminals")} />

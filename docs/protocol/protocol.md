@@ -2529,6 +2529,19 @@ event carries `answer_delivery: "codex_answer_gone"`.
 
 For mail, see "Mail API" below. For the HTTP error format and optional fields, see "Error body" above.
 
+### Moving work between computers (#18021)
+
+A manager that returns `machine_handoffs: true` from `GET /api/v1/assistant` accepts an owner-only
+`POST /api/v1/assistant/machine-handoffs`. It takes a client-generated `request_id` (32 lowercase hex digits),
+`source_machine_id`, `target_machine_id` and 1–50 distinct `session_ids`. A replay with the same ID and selection
+returns the existing record. Reusing an ID for a different selection returns 409.
+
+The manager saves one main-conversation `FeedItem` before running the work and returns it with 202. Its
+`kind` is `machine_handoff` and its `body` is `MachineHandoffJob` from `schema/wire/machine-handoff.schema.json`.
+Updates keep the same item ID and timestamp and come through `assistant_feed` and incremental feed reads.
+An offline source has up to 24 hours to reconnect. Each handoff keeps the owner-approved single-to-do stop,
+workspace and permission checks. An interrupted start with no confirmed result is reported as unconfirmed.
+
 ### Channel settings revisions
 
 Each entry in `GET /api/v1/channels` and each detail returned by `GET` or `PUT /api/v1/channels/{id}` carries an opaque,
@@ -3441,7 +3454,7 @@ Server → client:
 | `extension_ui` | `extension`, then either `id`, `badge` (a badge change, as `plugin_ui`, which is sent first with `plugin` for old apps) or `id?`, `invalidate: true` (the extension's `ui.invalidate`, gathered for one second; no `id` means all its UIs; only this name is sent): clients redraw the pages they show ([extensions.md](../extensions/extensions.md) "`ui.invalidate`", "Naming and compatibility") |
 | `plugin_ui` | `plugin`, `id`, `badge` (`{text, tone}`, `null` clears it): a plugin changed the badge on its main navigation entry (`nav_page`), [extensions.md](../extensions/extensions.md) "UI slots" |
 | `extension_ui_stream` | `kind` (`snapshot` / `delta` / `receipt` / `error` / `closed` / `suspended`), the payload under the name of its kind (`session` for `closed` / `suspended`), `request_id?`, `manager` (set by the hub: the manager that sent it): a frame of a native extension page stream, sent only to the one connection that opened it (feature `extension_ui_stream_v1` and `context.stream`); never broadcast, not in the event log. The hub itself only sends `kind: error` with `error.code` `manager_unavailable` when the manager does not answer the request; every other frame is the manager's ([extensions.md](../extensions/extensions.md) "Source runtime (#5956)", [schema/extension/README.md](../../schema/extension/README.md) "Canonical main-app WebSocket envelopes") |
-| `assistant_feed` | `conversation`, `item` (`FeedItem`): a new entry in the chat feed; kind `view` is a live card's original position, and body.view is the AssistantView |
+| `assistant_feed` | `conversation`, `item` (`FeedItem`): an entry added or updated in the chat feed. Kind `view` locates a live card and carries its AssistantView in `body.view`. Kind `machine_handoff` tracks a confirmed move in one stable entry. |
 | `assistant_view` | `conversation`, `view` (the schema's AssistantView: id, conversation, version, view, created_at, updated_at): an update to a live card already stored in the database; at most once per second per card, old updates ignored by version; no separate notification |
 | `assistant_view_block` | `conversation`, `key`: a body card has been validated from a trusted assistant text item and stored in the database, so its single reply can be enabled; replaying the same source doesn't broadcast again; goes into the existing event resume, and if missed is filled in by the feed.view_blocks snapshot |
 | `assistant_pages` | `{}`: the places of the assistant's pages changed (Dashboards, #15017, #13020: a page kept, pinned, unpinned, renamed, removed, restored, deleted or toggled on Overview, or the `dashboards` switch turned on or off); clients read `GET /api/v1/extensions/-/ui` again (with `?pages_overview=1` on web/desktop). What a page draws changed is `extension_ui` with `extension: "-pages"`, `id` (`index`, the page's `pg_…`, or its Overview card `g_…`) and `invalidate: true`, each page's at most once a second and the index's times at most once a minute, all of them within 150 in 15 minutes |
