@@ -28,12 +28,22 @@ func TestTierSkipsCachedSessionQuotaUntilReset(t *testing.T) {
 				t.Fatalf("limited launcher selected: %+v %v", pick, err)
 			}
 			raw, _ := json.Marshal(pick.dispatch())
-			note := taskPlanRoutingNotes([]PlanTask{{Title: "Check", Dispatch: pick.dispatch()}})
+			var restored TaskDispatch
+			if err := json.Unmarshal(raw, &restored); err != nil {
+				t.Fatal(err)
+			}
+			note := taskPlanRoutingNotes([]PlanTask{{Title: "Check", Dispatch: &restored}})
 			if !strings.Contains(note, "usage_limit") || !strings.Contains(note, reset.Format(time.RFC3339)) {
 				t.Fatalf("task_plan receipt lacks skip/reset: %s", note)
 			}
 			if !strings.Contains(string(raw), "usage_limit") || !strings.Contains(string(raw), reset.Format(time.RFC3339)) {
 				t.Fatalf("receipt lacks skip/reset: %s", raw)
+			}
+			// A pace-ranked tier may put the healthy fallback first; the later exhausted candidate still needs a reason.
+			prof := ModelProfile{ID: "reverse", Tiers: map[string]ModelTier{"dev": {Candidates: []TierCandidate{{Launcher: "fast"}, {Launcher: launcher}}}}}
+			reverse, err := s.pickTierCandidate(ctx, "dev", tierFacts{Machine: "server", Profile: &prof})
+			if err != nil || reverse.Tier.Launcher != "fast" || !strings.Contains(taskPlanRoutingNotes([]PlanTask{{Dispatch: reverse.dispatch()}}), "usage_limit") {
+				t.Fatalf("later exhausted candidate has no receipt: %+v %v", reverse, err)
 			}
 			if len(f.checked) != 0 {
 				t.Fatalf("known limit probed: %v", f.checked)
