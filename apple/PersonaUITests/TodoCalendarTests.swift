@@ -702,8 +702,9 @@ final class TodoCalendarTests: XCTestCase {
         return f.date(from: String(line.dropFirst("make let go ".count)))
     }
 
-    /// The middle of an hour wholly in sight with no to-do on it or the hour after, the latter in sight too (a carry an
-    /// hour down stays clear of the axis's bottom edge, where it would scroll), in the day's column.
+    /// The middle of an hour wholly in sight with no to-do on it or the hour after, at least an hour under the All Day
+    /// row and the hour after in sight too: held within a finger of the axis's top or bottom edge, the axis scrolls
+    /// (as a carried to-do does), and the time under the finger moves with it. In the day's column.
     @MainActor private func emptyHour() throws -> XCUICoordinate {
         let allDay = app.staticTexts["全天"].firstMatch
         let bar = app.descendants(matching: .any)["todo.calendar.undated"]
@@ -715,7 +716,7 @@ final class TodoCalendarTests: XCTestCase {
         let hours = app.descendants(matching: .any).matching(identifier: "todo.calendar.hour").allElementsBoundByIndex.map(\.frame)
         let free = try XCTUnwrap(hours.first { h in
             let both = CGRect(x: h.minX, y: h.minY, width: h.width, height: h.height * 2)
-            return h.minY >= top && both.maxY <= bottom && !taken.contains { $0.intersects(both) }
+            return h.minY >= top + Self.hour && both.maxY <= bottom && !taken.contains { $0.intersects(both) }
         }, "no empty hour in sight: \(hours) taken \(taken)")
         return app.coordinate(withNormalizedOffset: .zero)
             .withOffset(CGVector(dx: free.minX + free.width * 0.6, dy: free.minY + free.height * 0.6))
