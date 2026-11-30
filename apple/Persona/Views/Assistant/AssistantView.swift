@@ -475,6 +475,7 @@ struct AssistantView: View {
                 let current = embedded ? unified?.shownPlace : places.current
                 if let page = current?.navigationPage, hidden.contains(page) { leavePlace() }
                 if hidden.contains(.todos) { showTodos = false }
+                if hidden.contains(.routines) { showRoutines = false }
             }
             #endif
             .onChange(of: model.assistantManagerID) {
