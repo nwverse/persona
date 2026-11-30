@@ -2786,6 +2786,8 @@ ASSISTANT_CONFIG = {"machine_id": "server", "launcher": "claude", "timezone": "A
                     "task_lessons": False,
                     # Memory dreaming (#18472), off by default.
                     "memory_dreaming": False,
+                    # Task orchestration policy: guided (default) or model_led.
+                    "orchestration_policy": "guided",
                     # The manager's next-message suggestions (#4644), off by default; MOCK_NEXT_SUGGESTIONS=1 starts on.
                     "next_suggestions": os.environ.get("MOCK_NEXT_SUGGESTIONS") == "1",
                     # Claude chats in interactive Claude Code (#10058), off by default; MOCK_CLAUDE_INTERACTIVE=on starts on,
@@ -2845,7 +2847,7 @@ def assistant_state(space="", archived=False):
         out.update(dictation_transcription_mode=cfg["dictation_transcription_mode"], dictation_transcription_extension=cfg["dictation_transcription_extension"], dictation_transcription_ready=True)
         out["work_guide"] = MANAGER_WORK_GUIDES.get(MANAGERS["default"], WORK_GUIDE_DEFAULT)
         out["integrations_v2"] = MANAGER_INTEGRATIONS_V2.get(MANAGERS["default"], INTEGRATIONS_V2_DEFAULT)
-        out.update(agent_tasks=cfg["agent_tasks"], task_lessons=cfg["task_lessons"], memory_dreaming=cfg["memory_dreaming"], close_ended_terminals=cfg["close_ended_terminals"], inbox_signals=cfg["inbox_signals"], archive_closed_days=cfg["archive_closed_days"],
+        out.update(agent_tasks=cfg["agent_tasks"], task_lessons=cfg["task_lessons"], memory_dreaming=cfg["memory_dreaming"], orchestration_policy=cfg["orchestration_policy"], close_ended_terminals=cfg["close_ended_terminals"], inbox_signals=cfg["inbox_signals"], archive_closed_days=cfg["archive_closed_days"],
                    idle_close_hours=cfg["idle_close_hours"], kb_topics=cfg["kb_topics"],
                    main_supervises_own_tasks=cfg["main_supervises_own_tasks"], next_suggestions=cfg["next_suggestions"],
                    auto_supervision_mode=cfg["auto_supervision_mode"], auto_supervision_messages=cfg["auto_supervision_mode"] != "off",
@@ -3275,6 +3277,82 @@ def _todo_list_fixture(variant):
 _TODO_LIST = os.environ.get("MOCK_TODO_LIST", "")
 if _TODO_LIST:
     TODOS_INIT[:] = _todo_list_fixture(_TODO_LIST)
+
+# MOCK_TODO_CALENDAR=1 (the to-dos calendar, docs/assistant/todos.md "Calendar"): only these to-dos, a month of them
+# around today, for the calendar's screenshots: a busy afternoon whose to-dos overlap, two at 18:00, an all-day one
+# today, overdue ones (a day and a moment), done ones earlier in the month and this morning, a day with five, a day
+# with four all day, some open later, and one without a due date. Each row: days from today (None: no due date),
+# "HH:MM" or None (all day), title, who works on it (own: nobody; else the Agent's state), flags (done, high, remind).
+# Plain literals: the simulator's Calendar is seeded from the same rows.
+_CALENDAR_TODOS = [
+    (-24, None, "交季度物业费", "own", "done"),
+    (-17, "10:00", "体检预约", "own", "done"),
+    (-11, None, "更新简历", "own", "done"),
+    (-6, "15:00", "给客户发报价单", "own", "done"),
+    (-3, None, "照片同步脚本支持 HEIC", "working", ""),
+    (-1, "16:00", "续签健身卡", "own", ""),
+    (0, None, "提交报销单", "own", ""),
+    (0, "08:30", "整理本周会议纪要", "idle", "done"),
+    (0, "10:00", "检查 PR #42", "working", ""),
+    (0, "14:00", "排查 /orders 接口变慢", "needs_you", ""),
+    (0, "14:00", "给妈妈订生日蛋糕", "own", "high,remind"),
+    (0, "14:30", "回复房东邮件", "own", ""),
+    (0, "18:00", "天气 App 发 1.3 版", "needs_you", ""),
+    (0, "20:00", "博客迁移到 Astro", "unread", ""),
+    (1, None, "准备季度汇报", "own", "high"),
+    (1, "10:30", "牙医复诊", "own", "remind"),
+    (2, None, "给 NAS 配自动备份", "own", "high,remind"),
+    (2, "09:00", "设置页加搜索", "idle", ""),
+    (2, "13:00", "数据库升级到 18", "needs_you", ""),
+    (2, "16:00", "补 #412 回归测试", "working", ""),
+    (2, "19:30", "取快递", "own", ""),
+    (3, "19:00", "订周末机票", "own", ""),
+    (5, "11:00", "去宜家买书架", "own", ""),
+    (6, None, "交电费", "own", ""),
+    (6, None, "给猫买粮", "own", ""),
+    (6, None, "备份照片库", "working", ""),
+    (6, None, "洗车", "own", ""),
+    (8, None, "年会节目排练", "own", ""),
+    (10, "09:30", "续保车险", "own", "high"),
+    (15, None, "给 NAS 换硬盘", "working", ""),
+    (None, None, "研究一下家用储能", "own", ""),
+]
+
+
+def _todo_calendar_fixture():
+    out = []
+    local = NOW.astimezone()
+    states = {"working": "working", "needs_you": "blocked", "unread": "done", "idle": "idle"}
+    for n, (days, clock, title, who, flags) in enumerate(_CALENDAR_TODOS):
+        flags = set(filter(None, flags.split(",")))
+        t = {"id": f"tc_{n}", "title": title, "notes": "", "done_at": None, "created_at": ago(days=30),
+             "updated_at": ago(hours=2), "origin": "" if who == "own" else "conv_demo", "spaces": [], "agents": [],
+             "priority": "high" if "high" in flags else ""}
+        if days is None:
+            pass
+        elif clock:
+            hour, minute = (int(x) for x in clock.split(":"))
+            t["due_at"] = today_at(hour, minute, days=days)
+        else:
+            t["due_date"] = (local + timedelta(days=days)).date().isoformat()
+        if "done" in flags:
+            t["done_at"] = t.get("due_at") or today_at(17, days=days)
+        if "remind" in flags:
+            t["remind_at"] = later(hours=20)
+        if who != "own":
+            sid = f"c3d5e7f9-0000-4000-8000-{2029000 + n:012d}"
+            cwd = "/Users/me/code/persona"
+            SESSIONS.append(sess("macbook", sid, title, cwd, states[who], who, "persona", 7, "1", 1, 30, "在做了。",
+                                 pending=1 if who == "needs_you" else 0))
+            t["agents"].append({"machine_id": "macbook", "session_id": sid, "linked_at": ago(days=1), "released_at": None,
+                                "title": title, "cwd": cwd, "agent": "claude", "start_error": "", "source": "spawned",
+                                "via": ""})
+        out.append(t)
+    return out
+
+
+if os.environ.get("MOCK_TODO_CALENDAR") == "1":
+    TODOS_INIT[:] = _todo_calendar_fixture()
 
 # MOCK_TODO_BADGE=1 (#11085, docs/assistant/todos.md "Sidebar and main navigation"): only these to-dos, for the sidebar's
 # To-dos badge. A goal of the owner's whose two pieces (`part_of`) Agents are working on, and an errand of the owner's
@@ -4909,6 +4987,8 @@ def assistant_for_manager(h):
         st["integrations_v2"] = MANAGER_INTEGRATIONS_V2.get(mid, INTEGRATIONS_V2_DEFAULT)
     if "memory_dreaming" in st:
         st["memory_dreaming"] = MANAGER_MEMORY_DREAMING.get(mid, False)
+    if "orchestration_policy" in st:
+        st["orchestration_policy"] = MANAGER_ORCHESTRATION_POLICY.get(mid, "guided")
     return (dict(st, manager=mid, conversations=[], tasks=[], notes=notes, notes_effective=notes), 200)
 
 
@@ -4958,6 +5038,25 @@ INTEGRATIONS_V2_DEFAULT = True
 MANAGER_LABS_LOCK = threading.Lock()
 MANAGER_NOTES = {"m-3fa21c": "这是「工作」管理者：只管工作电脑上的事和工作邮箱。"}
 MANAGER_MEMORY_DREAMING = {}
+MANAGER_ORCHESTRATION_POLICY = {}
+
+
+def validate_orchestration_policy_put(h, body):
+    """Matches hub explicitSettingsTarget, role, and enum validation for orchestration_policy."""
+    if "orchestration_policy" not in body:
+        return None
+    val = body["orchestration_policy"]
+    if type(val) is not str or val not in ("guided", "model_led"):
+        return ({"error": "Task orchestration policy must be guided or model_led.", "code": "bad_request"}, 400)
+    header = h.headers.get("X-Persona-Manager")
+    query = (parse_qs(urlparse(h.path).query).get("manager") or [None])[0]
+    if not (header or query):
+        return ({"error": "Name the assistant this setting is for.", "code": "manager_required"}, 400)
+    if header and query and header != query:
+        return ({"code": "bad_request"}, 400)
+    if is_read_only(h):
+        return ({"error": "only devices with full credentials can do this", "code": "forbidden"}, 403)
+    return None
 
 
 def validate_memory_dreaming_put(h, body):
@@ -29948,10 +30047,13 @@ class H(BaseHTTPRequestHandler):
             body = json.loads(self.last_body or b"{}")
             if error := update_labs(self, body): return self.send_json(*error)
             if error := validate_memory_dreaming_put(self, body): return self.send_json(*error)
+            if error := validate_orchestration_policy_put(self, body): return self.send_json(*error)
             mid = other[0]["manager"]
             if body.get("notes") is not None: MANAGER_NOTES[mid] = body["notes"]
             if body.get("memory_dreaming") is not None and not os.environ.get("MOCK_LEGACY_HUB"):
                 MANAGER_MEMORY_DREAMING[mid] = body["memory_dreaming"]
+            if body.get("orchestration_policy") is not None and not os.environ.get("MOCK_LEGACY_HUB"):
+                MANAGER_ORCHESTRATION_POLICY[mid] = body["orchestration_policy"]
             return self.send_json(assistant_for_manager(self)[0])
         if p == "/api/v1/assistant" and self.command == "PUT":  # Settings › Assistant: only the fields sent change
             body = json.loads(self.last_body or b"{}")
@@ -29994,6 +30096,8 @@ class H(BaseHTTPRequestHandler):
                 return self.send_json({"error": "Name the assistant this setting is for.", "code": "manager_required"}, 400)
             if error := validate_memory_dreaming_put(self, body):
                 return self.send_json(*error)
+            if error := validate_orchestration_policy_put(self, body):
+                return self.send_json(*error)
             for key, (low, high) in (("agent_auto_naming_max", (1, 1000)), ("agent_auto_naming_interval_hours", (0, 8760))):
                 if key in body and (type(body[key]) is not int or not low <= body[key] <= high):
                     return self.send_json({"error": "%s must be %d–%d" % (key, low, high)}, 400)
@@ -30025,6 +30129,8 @@ class H(BaseHTTPRequestHandler):
                 ASSISTANT_CONFIG["task_lessons"] = body["task_lessons"]
             if isinstance(body.get("memory_dreaming"), bool) and not os.environ.get("MOCK_LEGACY_HUB"):
                 ASSISTANT_CONFIG["memory_dreaming"] = body["memory_dreaming"]
+            if body.get("orchestration_policy") in ("guided", "model_led") and not os.environ.get("MOCK_LEGACY_HUB"):
+                ASSISTANT_CONFIG["orchestration_policy"] = body["orchestration_policy"]
             if isinstance(body.get("inbox_signals"), bool):
                 ASSISTANT_CONFIG["inbox_signals"] = body["inbox_signals"]
             if body.get("auto_supervision_mode") in ("all", "outcomes", "off"):

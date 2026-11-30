@@ -810,6 +810,11 @@ checks the orders a stress test meets only by chance; and a status that says "at
 that can say otherwise: the requests out, the cap, and how long the longest has been out, since none outlives its
 caller's deadline.
 
+## Outbound commitments (#9754)
+
+- An outward promise belongs to the actual source topic, not the task's work topic (#9754). A request forwarded from one group can have a separate Lark work thread, and a GitHub Inbox comment can be associated with that same task. Keep the original source thread identity; never substitute the work thread or use an update there as proof that the other person received a follow-up. An intent without a saved delivery receipt requires source readback, not a resend.
+- Keep local reply deduplication, provider readback, and receipt attachment distinct (#9754). Validate a source and check local duplicates before preparing an intent, require explicit receipts to match the original topic for every source, and retain the first confirmation until task attachment is durable. A retry repairs the original receipt; it cannot invent a send, advance its time, or fulfill a newer promise. Only real reply content enters this bookkeeping: automatic bot status notes, especially a deferred missing-pieces warning, must stay outside it.
+
 ## Channel image downloads reuse the bytes already read (#12654)
 
 An inline-size check must not discard a resource that its file fallback immediately needs (#12654). The official Feishu bot read a 4 MiB image twice: the 3 MiB inline decision used the 50 MiB downloader, then saving fetched it again. Decide inline versus file inside the same download lifecycle and upload the existing bytes; pass the image-count decision into that call too. Keep the file ceiling on both routes, distinguish download and upload failures, and turn only the size sentinel into the existing skipped-file result so accompanying words survive. Count actual response-body reads and uploads at the production transport entry, and separately test the asynchronous message entry.
@@ -1272,3 +1277,20 @@ response body. The line is written for every purpose, so Agent naming's failed c
 which its failure logs promise never to show (#7337), and its two tests went red on every run (#18514). A log line
 shared by every purpose has to keep the strictest of their rules: an HTTP failure is logged as its status and the
 gateway's error code (`ai.LogReason`), and a code that is not a short identifier is left out too.
+
+## A status read for a handover is not a routing fact (#18782)
+
+`sideConversationStatus` says a side conversation is "gone" when the machine's session list is complete and does
+not have it. That inference is enough to hand its tasks over to main, and #18661 reused the same status to hold
+supervision digests until the handover (`sideDigestWaits`). Holding on the inference took the queue away from two
+paths that exist for exactly that conversation: the 30-minute escalation of a supervisor missing from the list
+(#14937) read the held target as a reassignment and never fired, and with no main conversation set the digest waited
+for a handover that cannot run. Eight tests on main said so, but the change had only run its own. A digest waits only
+on what is known about the conversation (Inbox origin, archived, deleted, no longer an assistant conversation, an
+unreadable origin book); absence from a list keeps the routing it had. When a predicate gains a second caller, list
+which of its answers are facts and which are inferences, and run the whole package: `go test ./internal/assistant/`
+catches what a focused set cannot.
+
+One of the eight was the fixture gap of "A node's own session rows never carry the assistant mark" above: its side
+conversations had no `Cwd`, so the manager's own device layer read them as listed but not assistant conversations,
+which the hold rightly waits on. Give such sessions `fleetMachine.assistantCwd`.

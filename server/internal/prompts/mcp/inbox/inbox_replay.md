@@ -1,4 +1,4 @@
-On explicit request, recover 1-10 exact om_ IDs from one oc_ chat over up to one hour (RFC3339). Inbox routing includes main-chat bot handoff. No Lark sends or global cursor changes. read_only=true reads retained items by latest message ID without fetching or replay.{{template "shared/mcp_language" .}}
+Only on explicit user request, recover 1-10 exact om_ message IDs from one oc_ chat in an RFC3339 window of at most one hour. Uses Inbox routing (including bot handoff to the main chat), never sends Lark messages or moves the global cursor. Use read_only=true after replay to read retained items by latest message ID without fetching or replaying history.{{template "shared/mcp_language" .}}
 
 ```json
 {

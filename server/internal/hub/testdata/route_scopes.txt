@@ -157,6 +157,7 @@ agents.read          GET /api/v1/agents/accounts/{source}/{accountId}/avatar
 -                    GET /api/v1/agents/botmux-owner-candidates
 -                    GET /api/v1/agents/display-settings
 -                    GET /api/v1/agents/hidden
+-                    GET /api/v1/agents/highlights
 -                    GET /api/v1/agents/outbox
 -                    GET /api/v1/agents/prefs
 agents.read          GET /api/v1/agents/sessions
@@ -460,6 +461,7 @@ agents.read          GET /api/v1/sessions/{mid}/{sid}/screen
 -                    GET /api/v1/sessions/{mid}/{sid}/share-catalog
 -                    GET /api/v1/sessions/{mid}/{sid}/share-preview/{preview_id}
 -                    GET /api/v1/sessions/{mid}/{sid}/skills
+-                    GET /api/v1/settings/account-language
 -                    GET /api/v1/settings/web-fonts
 -                    GET /api/v1/skills
 -                    GET /api/v1/subscriptions
@@ -653,6 +655,7 @@ decisions.raise      POST /api/v1/decisions/{id}/withdraw
 -                    POST /api/v1/devices/{id}/lock-tests/{test_id}/receipt
 -                    POST /api/v1/error-reports
 -                    POST /api/v1/execution/channels/rollback
+-                    POST /api/v1/execution/channels/{name}/refresh-models
 -                    POST /api/v1/execution/channels/{name}/rotate-key
 agents.control       POST /api/v1/execution/pools/resolve
 -                    POST /api/v1/execution/pools/rollback
@@ -1002,6 +1005,7 @@ push.grading         PUT /api/v1/push/grading/layer
 -                    PUT /api/v1/recordings/{id}/speakers/turns
 -                    PUT /api/v1/recordings/{id}/title
 -                    PUT /api/v1/resources
+-                    PUT /api/v1/settings/account-language
 -                    PUT /api/v1/settings/web-fonts
 -                    PUT /api/v1/subscriptions/{id}
 todos.write          PUT /api/v1/todos/{id}/agents/{mid}/{sid}

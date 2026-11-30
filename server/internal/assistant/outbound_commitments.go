@@ -431,8 +431,7 @@ func (s *Service) outboundFeishuSourceTopic(ctx context.Context, chat, message s
 	var response struct {
 		Items []botcard.Item `json:"items"`
 	}
-	err := s.appCall(lookup, AppFeishu, FeishuMessages, map[string]any{"message_id": message}, &response)
-	if err == nil {
+	if err := s.appCall(lookup, AppFeishu, FeishuMessages, map[string]any{"message_id": message}, &response); err == nil {
 		for _, m := range response.Items {
 			if m.MessageID == message && m.ChatID == chat && m.ThreadID != "" && !m.Deleted && m.UpperMessageID == "" {
 				return "lark-bot/" + chat + "/" + m.ThreadID

@@ -116,6 +116,7 @@ func (h *Hub) routes() http.Handler {
 	h.pinRoutes(api)
 	h.notifyRoutes(api)
 	h.pushGradingRoutes(api)
+	h.accountLanguageRoutes(api)
 	h.personaRoutes(api)
 	h.lookRoutes(api)
 	h.lookUploadRoutes(api)
@@ -670,10 +671,14 @@ func (h *Hub) sessionItems(w http.ResponseWriter, r *http.Request, m *Machine) {
 	}
 	userInputs := q.Get("user_inputs") == "1"
 	metaOnly := q.Get("meta_only") == "1"
+	highlights := q.Get("highlights") == "1"
 	if userInputs {
 		params["user_inputs"] = true // the index carries positions and bounded excerpts
 		if metaOnly {
 			params["meta_only"] = true
+		}
+		if highlights {
+			params["highlights"] = true
 		}
 	}
 	// Only the paging the app gave: one it left out or sent empty (iOS's latest page has before_seq=) is not 0 to a
@@ -977,6 +982,9 @@ func writeSessionLists(w http.ResponseWriter, lists []stampedList) {
 }
 
 type sessionStartRequest struct {
+	// Runtime and Channel are the requested execution dimensions; the manager resolves their legacy launcher.
+	Runtime          string             `json:"runtime,omitempty"`
+	Channel          string             `json:"channel,omitempty"`
 	ModelAliases     proto.ModelAliases `json:"model_aliases,omitempty"`
 	MachineID        string             `json:"machine_id"`
 	Cwd              string             `json:"cwd"`
@@ -1128,8 +1136,10 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 			AllowedMachines: allowed,
 			MachineDirs:     p.MachineDirs,
 			SpecOverride: proto.ExecutionSpec{
-				Model:  strings.TrimSpace(p.Model),
-				Effort: strings.TrimSpace(p.Effort),
+				Runtime: strings.TrimSpace(p.Runtime),
+				Channel: strings.TrimSpace(p.Channel),
+				Model:   strings.TrimSpace(p.Model),
+				Effort:  strings.TrimSpace(p.Effort),
 			},
 		})
 		poolReservation = reservationID
@@ -1164,8 +1174,15 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 		}
 		p.MachineID = resolved.Machine
 		p.Cwd = cmp.Or(strings.TrimSpace(p.Cwd), resolved.ResolvedCwd)
-		requirePoolLauncher = strings.TrimSpace(p.Launcher) == "" && resolved.Launcher != ""
-		p.Launcher = cmp.Or(strings.TrimSpace(p.Launcher), resolved.Launcher)
+		explicitLauncher := strings.TrimSpace(p.Launcher)
+		explicitRuntime := strings.TrimSpace(p.Runtime)
+		explicitChannel := strings.TrimSpace(p.Channel)
+		requirePoolLauncher = explicitLauncher == "" && resolved.Launcher != ""
+		p.Launcher = cmp.Or(explicitLauncher, resolved.Launcher)
+		if explicitLauncher == "" || explicitRuntime != "" || explicitChannel != "" {
+			p.Runtime = cmp.Or(explicitRuntime, resolved.Spec.Runtime)
+			p.Channel = cmp.Or(explicitChannel, resolved.Spec.Channel)
+		}
 		p.Model = cmp.Or(strings.TrimSpace(p.Model), resolved.Spec.Model)
 		p.Effort = cmp.Or(strings.TrimSpace(p.Effort), resolved.Spec.Effort)
 		p.Speed = cmp.Or(strings.TrimSpace(p.Speed), resolved.Speed)
@@ -2275,11 +2292,14 @@ func (h *Hub) sendBacklog(ctx context.Context, c *client, m *Machine, sid string
 	c.mu.Unlock()
 	after := since
 	for page := 0; ; page++ {
-		params := map[string]any{"session_id": sid, "turns": 2, "lazy_images": lazy} // the last two exchanges, however many rows they are
+		params := map[string]any{"session_id": sid, "lazy_images": lazy}
 		if since > 0 {
 			params["after_seq"] = after
-		} else if fold {
-			params["fold_work"] = true
+		} else {
+			params["turns"] = 2 // the last two exchanges, however many rows they are
+			if fold {
+				params["fold_work"] = true
+			}
 		}
 		var res struct {
 			Items     []proto.Item `json:"items"`

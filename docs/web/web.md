@@ -1816,6 +1816,7 @@ The left gutter helps people using Assistant and Agents return to their own ques
 - **Jump and return.** Click, captured drag and release, or Enter and Space select a question. Arrow keys and Home or End preview across the whole track. Escape dismisses a preview or cancels a scrub. A loaded question lands and highlights in place. An unloaded question opens a context window with 40 source lines on either side. Load earlier messages and Load later messages follow that window's cursors. Jump to bottom returns to the live view, which keeps receiving updates while the earlier window is open. The existing backward paging path handles older hubs and nodes without window support. A changed history generation refreshes the position list and transcript together. The wire details are in [Chat navigation reads](../protocol/protocol.md#chat-navigation-reads).
 - **Question states.** Persona chats use question state from loaded exchanges, the working turn and the Hub's read marks. Not started is fainter, In progress uses the busy animation, Answer not read yet adds a dot, and Read keeps the plain mark. Follow-ups have a shorter mark. Opening an answer or seeing enough of its exchange marks it read. State words are available in the preview, spoken labels and keyboard announcement. Touch-only Persona chats can tap or scrub on the active strip.
 - **Scroll cost.** The rail, index and preview cache load together off the first screen. The track caches measured transcript anchors and binary-searches them during chat scrolls. Rail scrolls update only the mounted marks and reuse the cached anchors. Geometry lives in `src/ui/nav-rail-metrics.ts`.
+- **Timeline highlights (Labs, #18813, #18867).** When `timeline_highlights` is enabled for the active Assistant in Settings › Labs, `ChatNavRail` appends `highlights=1` to `user_inputs=1&meta_only=1` and `preview=` reads, refreshes on `assistant_starred` events, and overlays live local starred rows and active non-folded pending interactions (`web/src/lib/nav-rail-highlights.ts`). `NavRail` renders four-way redundant visual encoding (existing semantic CSS tokens, width/thickness, left geometric micro-shapes, and preview-card tags/ARIA labels), dashed shorter ticks with origin labels for visible important non-user turns, a `2 × 10 px` `--ink` left active pointer preserving semantic colors, right-edge star overlay dots for P0/P1 + starred turns, adaptive important-preserving bucket compression above 120 turns (with overflow jump badges and an overview/all toggle), collapsed hover/focus prev/next important jump (`↑`/`↓`, `Shift+↑`/`Shift+↓`) and rail-only category filter controls, drag-outside-to-cancel touch scrubbing, and a lazy **Important turns** bottom drawer (`web/src/views/chat/TimelineHighlightsDrawer.tsx`) reachable from the chat `⋯` menu (`web/src/views/chat/TimelineHighlightsMenuItem.tsx`). All highlight code, CSS (`web/src/views/chat/nav-rail.css`), and localized strings stay in lazy chunks off the first screen, and switching `timeline_highlights` off restores the exact baseline rail.
 
 Mock-only browser acceptance is `web/e2e/user-navigation.mjs` for legacy loaded questions, hover, drag, keyboard and the
 usual left and right gutters. The [browser test guide](../../web/e2e/README.md#on-demand-user-input-history-15813)
@@ -2435,6 +2436,13 @@ request; switching it off restores the standard experience with zero data migrat
 not expose boolean `todos_v2` degrade gracefully to a read-only row with an update hint. Graduation (making the new
 experience the default for at least one release with rollback kept) or removal is tracked in #14538.
 
+**Chat timeline highlights** (#18813, #18863, `web/src/lib/labs-timeline-highlights.ts`). This assistant-scoped switch
+applies to the selected Assistant and defaults to off (`timeline_highlights` on `GET`/`PUT /api/v1/assistant`, guarded
+by `expected_timeline_highlights` optimistic locking and explicit manager targeting). Changes take effect immediately on
+open and newly opened chats and broadcast `assistant_settings` to keep other open tabs in sync; turning it off restores
+the uniform timeline rail immediately with zero effect on messages, stars, or history. Older hubs that omit boolean
+`timeline_highlights` degrade to a read-only row with an update hint. Graduation or removal is tracked in #18813.
+
 **Unified Integrations & Extensions** (#14802, #14805, #14868, #14874, #15423, #15424, `web/src/lib/labs-integrations-v2.ts`,
 `web/src/views/settings/Integrations.tsx`, `web/src/views/settings/IntegrationDetail.tsx`). This single assistant-scoped
 switch applies to the selected Assistant across devices and defaults to on (`integrations_v2` on `GET`/`PUT /api/v1/assistant`,
@@ -2528,6 +2536,17 @@ leaves the page.
   from its unchanged buffer, input keeps flowing, and the choice is set back to Standard so the next terminal does not fail
   the same way. A toast says so; if Standard could not be saved, it says that instead. A terminal that fell back stays on
   Standard until it is opened again.
+
+**Agents Highlights tab** (#18803, #18806, #18807, `web/src/lib/labs-agents-highlights.ts`,
+`web/src/lib/agent-highlights.ts`, `web/src/views/agents/HighlightsList.tsx`). This assistant-scoped switch applies across
+devices and defaults to off (`agents_highlights` on `GET`/`PUT /api/v1/assistant`, guarded by `expected_agents_highlights`
+optimistic locking and explicit manager targeting). When enabled, a leading **Highlights** segment appears in the Agents
+`GroupingBar` (which scrolls horizontally without truncating labels when more than five segments are shown) without switching
+away from the current grouping automatically; selecting it remembers the choice in `persona.agentGrouping` and lazy-loads
+the server-ranked projection (`GET /api/v1/agents/highlights`) with three mutually exclusive tiers (`needs_you`, `focused`,
+and `recent_quiet`), row-order locking while hovered or focused, and zero cold first-screen bundle growth. Turning the switch
+off—or connecting to an older hub that omits `agents_highlights` or answers 404—hides the tab and falls back cleanly to the
+previous ordinary grouping while preserving all session engagement data. Graduation or removal is tracked in #18803.
 
 ### Adding, graduating and removing an entry
 
@@ -3642,7 +3661,7 @@ Conventions (languages, fallback, glossary) are in [i18n.md](../protocol/i18n.md
   so several people editing at once don't collide on the same file. `common.json` only holds what's used everywhere (Cancel, Save, Loading); don't pile things into it.
 - **Usage**: `t("inbox.empty")`, `t("inbox.count", { count })` (with `_one` / `_other`, chosen by `Intl.PluralRules`). Sentences with elements use `tRich("ns.key", { link: <a…/> })`:
   one string per whole sentence, never stitched from halves. Dates, numbers, and lists use `formatDate` / `formatNumber` / `formatRelative` / `formatList` from `src/i18n` (all `Intl`); never hand-assemble month / day words.
-- **With the hub**: every request sends `Accept-Language` (`lib/api.ts`), and a WebSocket first sends `client_hello.locale` on connect (`lib/store.ts`); the hub uses it for the language of error messages, pushes, and the assistant's answers ([protocol.md](../protocol/protocol.md)).
+- **With the hub**: every request sends `Accept-Language` (`lib/api.ts`), and a WebSocket first sends `client_hello.locale` on connect (`lib/store.ts`); the hub uses these for the language of responses on that request/connection. Settings › Appearance has a separate account-wide assistant/hub reply language that uses `GET`/`PUT /api/v1/settings/account-language`; changing the browser UI language never changes that account setting ([protocol.md](../protocol/protocol.md)).
 - **Checks** (`src/i18n/catalog.test.ts`): all discovered languages have valid metadata and matching namespaces, keys, and placeholders; every `_one` has an `_other`; "Persona" is not translated. Every key in `t("…")` in the code exists, and when the second argument is an object literal (or omitted) it must supply every placeholder that key's text uses (calls with spreads, computed property names, or a passed variable are skipped). Every catalog key is used: some string in the code equals it (or its plural base), or it starts with the fixed head of a template literal or with a literal passed to a local wrapper that appends a suffix.
   The client strings contain no `admin-*`, the two together are exactly all strings, and `admin-*` keys are only used under `src/admin/`.
   Hardcoded Chinese (strings, JSX text; comments and tests don't count) can only decrease per file, with the baseline in `src/i18n/hardcoded-baseline.json`; a file below its record passes with a note, and `UPDATE_I18N_BASELINE=1 npx vitest run src/i18n/catalog.test.ts` records the lower counts (tidying anyone can do; it never raises one; `docs/operations/testing.md`, "Count ratchets").

@@ -667,13 +667,30 @@ on-demand model panel, not the everyday Assistant home (#6887).
   `GraphicsLayer`); Brief and Board share the words. What you see is what you share: a reply's cards are drawn as the
   chat draws them, with nothing to use, and a card that only draws live is its fallback, never its JSON (#7261,
   `docs/assistant/assistant-views.md` "Sharing a reply as a picture").
-- A message sent from here and not in the transcript yet (iOS `PendingBubble`): drawn as a sent bubble at once, with a
-  mark before it, level with its last line: a quiet clock while it sends; a clock while it waits for the network, whose
-  small menu is Retry Now and Don't Send, with "Sends when connected" under the bubble; a red mark once it failed, with
-  Resend and Delete. Waiting or failed, the bubble is at 0.6. The long press ends in the mark's own word (Don't Send or
-  Delete). A failed one with messages sent after it sits before the first of them, at the end of the exchange it was
-  written in (`ChatLines.placeFailed`; Android in every style, `placeFailed`). Android draws the bubble so on Glass
-  (`OutboxBubble`, #4339 C9) and keeps its status line for a delivery the phone has to check.
+- A message sent from here and not in the transcript yet (iOS `PendingBubble`, web `UserBubble` + `SendGutterMark`, Android
+  `OutboxBubble` on Glass): drawn as a solid 100% opaque bubble at once on online send — only genuine exception
+  states (waiting for network, unconfirmed/in-doubt, or failed/held) dim the bubble to 0.6. Status marks live in a
+  dedicated outer-leading gutter outside the bubble's fixed max-width allocation (`UserBubbleGutterLayout` in
+  `apple/Persona/Views/Chat/MessageViews.swift`, `UserBubbleFrame` in
+  `android/core/designsystem/src/main/kotlin/persona/core/designsystem/Chat.kt`, `SendGutterMark` in
+  `web/src/views/chat/SegmentView.tsx`), optically centered on one-line bubbles or aligned with the last line on
+  multi-line bubbles (`8 pt` / `8 dp` trailing gap while interactive touch targets fit inside the outer gutter), and
+  keep an invariant wrapper tree (`MessageActions` `disabled` in `web/src/views/chat/MessageActions.tsx`; single
+  `Layout` tree on Android and iOS) so send-state transitions produce `0` reflow and zero remount flash.
+  - While sending online, the quiet clock hides during the first `500 ms` grace window so fast sends never flicker,
+    fades in smoothly (`reveal`, disabled under Reduce Motion) only past `500 ms`, and clears immediately when a hub
+    `processing` receipt arrives or delivery finishes.
+  - While waiting for the network, a clock mark with `Retry Now` / `Don't Send` and `"Sends when connected"` under the
+    bubble shows at `0 ms`; once failed, a red mark with `Resend` / `Delete` shows at `0 ms`. The long press ends in
+    the mark's own word (`Don't Send` or `Delete`).
+  - Pending bubbles render the same rich blocks (`ContextGroup`, forwards, attached files, and attached images) before
+    echo as transcript bubbles (`ChatPageReaderContent.kt` raw text; `PendingBubble` and `UndeliveredBubble`
+    `ContextGroup`). Immediate `"Sending…"` feedback stays owned by the single active status slot (never duplicated by
+    overlap with a second ready or bubble badge) and transitions directly to `"Processing…"` on receipt (#18838).
+  - A failed message with messages sent after it sits before the first of them, at the end of the exchange it was
+    written in (`ChatLines.placeFailed`; Android in every style, `placeFailed`). Android draws the bubble so on Glass
+    (`OutboxBubble`, #4339 C9) and keeps its status line for a delivery the phone has to check (`OutboxStatus` uses
+    `Processing` rather than `"Delivered, waiting for the chat history"`).
 - Files sent with a message (iOS `AttachedFileCards`, #8361; web `FileCards`, Android `FileCards.kt`): above your bubble,
   right-aligned, one card each, at most `box280` wide: a video or a recording plays (`AttachedVideoCard`), any other file
   opens the file viewer (`AttachedDocumentCard`: an `avatarL` tile of its kind in the accent's tint, the name in
@@ -2219,6 +2236,7 @@ still opens it directly (principle 2).
 | Tap on a saved place's map | moves the place there (#4248); search and Use Current Location do the same without the gesture |
 | Drag the sidebar (iPad, open Duo; #4206) | at its one width, the line between the column and the page follows the finger: from the window's leading edge (a finger's width in) while the column is away, from the line beside it (a tap target wide) while it shows. Pictures of the screen taken as the finger lands, the top and side bars in them, are stretched or squeezed with it, both blurred (most at 80 pt), with a 3 pt guide line in the theme color on the line; where the column lies over the page the page's picture stays and darkens as the column comes out. Let go, a flick above 500 pt/s or past halfway decides out or away, else it snaps back; the line springs there (with Reduce Motion it is there at once) and the pictures fade. Where the page can go back, its swipe back keeps the edge. The rows' own swipes and the list's scroll start only once the drag has failed (it fails at once off the line or moving up and down). The sidebar button is the plain alternative. Where it is left is remembered with the column's shown state. The column is never resized |
 | Hold a to-do on the calendar | after 0.35 s held still it follows the finger (a pointer: once it moves) to another time, day or All Day row; saved on release with Undo in the toast; "Change Due Date…" for VoiceOver (`docs/assistant/todos.md`, "Calendar") |
+| Swipe sideways on the calendar (iOS) | turns the day, week or month; never from the screen's left edge, which stays the system's Back on the pushed To-dos page (#18857) |
 | Long press / trailing swipe on an extension's row or tile | its extra actions (`.extensionRowActions`, UI version 6): the menu has them all, usual ones first and destructive ones red and last; the swipe has those marked `swipe`, the destructive one at the edge, never run by a full swipe; one with `confirm` asks in an alert with Cancel; VoiceOver has them as the row's actions |
 
 Every gesture-only action needs a plain alternative for VoiceOver and Switch Control (see the audit).
@@ -2298,7 +2316,7 @@ Which action gives which haptic, on both (#4209; the rule iOS follows):
 | Pressing Approve, Deny or a choice | tap on the press; success when the answer went through |
 | Archive a conversation or an Agent | tap, then its "Archived" notice (iOS `archiveConversation`; marking a to-do done on today's To-dos list plays none) |
 | Done or Move Back on one Inbox item, by swipe, menu or the Lark chat's button | tap, both ways (iOS `setDone(_ item:)`); many at once (Mark all as seen, Clear all, the picked rows' Mark done) buzz success when filed and tap when put back (iOS `run`). Android's conversation rows count as one item (#4210) |
-| A to-do ticked, put in Someday, deleted or added on the To-dos list, and its Undo (iOS, hubs with `todo_view`, from #10465's switch-on) | tap, as Done on an Inbox item; error when the hub turns the write down |
+| A to-do ticked, put in Someday, deleted or added on the To-dos list, and its Undo (iOS, hubs with `todo_view`, from #10465's switch-on); a to-do ticked on the calendar (#18857) | tap, as Done on an Inbox item; error when the hub turns the write down |
 | Save, an answer or approval that went through | success |
 | A request newly arrives, or what the user acted on changed and must wait | attention |
 | An operation failed | error, paired with its error notice |
@@ -2595,6 +2613,24 @@ The wheel belongs to an overflowing track and leaves the transcript in place. Th
 mark and follows chat scrolling when the track is idle. Previews appear on demand with locally available excerpts
 first. Selecting a question opens and highlights its context. Jump to bottom restores the latest messages. The
 implementation and checks are in [User-input rail](../web/web.md#user-input-rail-15813).
+
+When the opt-in Assistant Labs switch **Highlight important turns in chat timeline** (`timeline_highlights`, #18813,
+#18867) is enabled, the rail distinguishes five deterministic importance tiers using four redundant cues — existing
+semantic color tokens (`--orange`, `--red`, `--attention`, `--green`), bar width and thickness, a 5–6 px left geometric
+micro-shape (`◆` Needs your input, `▲` Error/Interrupted, `★` Starred, `◇` Confirmed, `■` Delivered), and a preview-card
+semantic pill row (plus full spoken labels). Ordinary user turns remain muted baseline marks (`6 × 1 px`, follow-ups
+`4 × 1 px`). The active reading turn keeps its semantic color and shape instead of overwriting them with `--ink`, adding
+a `2 × 10 px` `--ink` left-edge pointer bar so important turns remain recognizable while reading. Visible non-user turns
+that hit an important category (for example supervision confirmation cards, failed scheduled tasks, or accepted reports)
+shorten by 3 px with a dashed bar and carry an origin label in the preview card; silently folded background rounds stay
+excluded. When a turn carries both P0/P1 and `starred`, a 3 px `--attention` dot sits at the bar's right end so stars
+are never hidden. Above 120 turns, the rail defaults to an important-preserving compressed overview that folds ordinary
+stretches into expandable micro-dots while guaranteeing 1:1 slots for all important, active, and recent turns (with top
+and bottom overflow jump badges when important turns exceed viewport capacity, and an inline toggle back to all ticks).
+Collapsed-by-default hover/focus micro-controls provide previous/next important jump (`↑`/`↓`, `Shift+↑`/`Shift+↓`) and a
+rail-only category filter popover; touch and narrow viewports also expose an **Important turns** bottom drawer in the
+chat `⋯` menu. Turning `timeline_highlights` off restores the exact baseline rail with zero impact on first-screen
+bundle size.
 
 ### 4.8 Pending requests
 
@@ -5175,3 +5211,33 @@ Headers use the existing sidebar glyph, spacing, type and disclosure tokens; eve
 Foreground extension navigation supersedes older HTTP results, and unsuccessful tab changes restore authoritative selection.
 The UI change self-check follows principles 1–4 and 7; light/dark simulator review and optimized-build measurements remain
 required on an Apple build host before merge.
+
+## Connection model recommendations and refresh (web)
+
+Audience: people configuring model connections in Settings › Models › Connections, and specialists choosing an Agent
+model. Reuse the existing model select and form input tokens. A passthrough connection offers its recommendations
+plus an adjacent optional custom model ID field; typing an ID keeps the execution's other dimensions unchanged.
+Fixed connections retain their list-only choice. Connection details offer Refresh models with immediate busy state,
+a disabled duplicate action while pending, localized success/failure feedback and the saved list kept on failure.
+The refresh is explicit and never adds work to a conversation send. No new style or token is introduced.
+
+| Surface | Discovery and selection parity for this change |
+| --- | --- |
+| Hub | One explicit discovery operation updates the shared recommendations; manual overrides and process isolation are preserved. |
+| Web | Connections has manual refresh; passthrough model fields combine recommendations and a custom ID. |
+| Android | Existing catalog-alias readers keep their read-only compatibility projection; no native refresh or model-input UI changes. |
+| Apple | No execution-catalog reader or native UI changes in this change. |
+
+## Machines hot-update status
+
+Audience: people managing their connected computers. Reuse the deployment strip and its existing
+spacing, status role and button components. `switching` explains that conversations continue;
+`legacy_runners` counts distinct conversations on an older reported version and explains their
+automatic transition after finishing. The strip wraps on narrow screens. No setting or style is
+added. Apply principles 1, 2, 4 and 7: no new choice, capability-based disclosure, one consistent
+count, and an explicit switching state through confirmation. Assistant chat gains no engineering
+metadata. English, Simplified Chinese and Japanese ship together.
+
+The deployment detail stepper keeps its legacy idle/drain sequence for older nodes and uses
+transfer → switching → done after a hot switch has been observed. Assistant's existing update
+notice says people can keep chatting during switching, without exposing node or Runner terms.

@@ -11,13 +11,6 @@ import (
 	"github.com/nwverse/persona/server/internal/channel"
 )
 
-func testFeishuRunTarget(ext map[string]string) feishuTarget {
-	if ext["chat"] == "" || ext["thread"] == "" {
-		return feishuTarget{}
-	}
-	return feishuTarget{ChatID: ext["chat"], InThread: true}
-}
-
 func TestOutboundPromiseAutomaticBotNoteDoesNotCreatePromise(t *testing.T) {
 	st := &memStore{}
 	s, f, r, _ := outwardBot(t, st)

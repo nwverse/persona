@@ -39,7 +39,7 @@ func TestInboxReplayHandoffDetachedAndBounded(t *testing.T) {
 		}
 		return json.RawMessage(`{}`), nil
 	}
-	if err := h.replayLarkInbox(ctx, assistantwire.InboxLarkReplay{ChatID: "c", Start: "s", End: "e", MessageIDs: []assistantwire.InboxReplayMessageID{"m"}}); err != nil {
+	if err := h.replayLarkInbox(ctx, assistantwire.InboxLarkReplay{ChatID: "c", Start: "s", End: "e", MessageIDs: []string{"m"}}); err != nil {
 		t.Fatal(err)
 	}
 	if handoff == nil || !errors.Is(handoff.Err(), context.Canceled) {
@@ -82,7 +82,7 @@ func TestInboxReplayHandoffFailureReleasesCollectionLock(t *testing.T) {
 				return nil, failure.err
 			}
 			err := h.replayLarkInbox(context.Background(), assistantwire.InboxLarkReplay{
-				ChatID: "c", Start: "s", End: "e", MessageIDs: []assistantwire.InboxReplayMessageID{"m"},
+				ChatID: "c", Start: "s", End: "e", MessageIDs: []string{"m"},
 			})
 			if !errors.Is(err, failure.err) || handoff == nil || !errors.Is(handoff.Err(), context.Canceled) {
 				t.Fatalf("failed handoff was not returned and canceled: %v", err)

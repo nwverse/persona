@@ -9,11 +9,12 @@ import (
 // adapter accepts. Keep this pinned and raise it only with fixture updates.
 const MinimumVersion = "1.0.72"
 
+// BotOpenID identifies the bound bot in the source service.
+type BotOpenID string
+
 // AuthStatus is the user identity and bound app reported by `lark-cli auth status --json`.
 // GrantedScopes and MissingScopes are best-effort because older CLI releases did
 // not include both fields.
-type BotOpenID string
-
 type AuthStatus struct {
 	AppID string `json:"app_id,omitempty"`
 	// BotOpenID is resolved separately from the bound app's public bot info.

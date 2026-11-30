@@ -39,11 +39,7 @@ func (c *replayInboxConnector) Collect(context.Context) ([]connector.InboxThing,
 func (*replayInboxConnector) Reply(context.Context, connector.InboxReply) error { return nil }
 func (c *replayInboxConnector) ReplayMessages(_ context.Context, chat, start, end string, ids []string) ([]connector.InboxThing, error) {
 	c.replays.Add(1)
-	messageIDs := make([]assistantwire.InboxReplayMessageID, len(ids))
-	for i, id := range ids {
-		messageIDs[i] = assistantwire.InboxReplayMessageID(id)
-	}
-	c.got = assistantwire.InboxLarkReplay{ChatID: assistantwire.InboxReplayChatID(chat), Start: start, End: end, MessageIDs: messageIDs}
+	c.got = assistantwire.InboxLarkReplay{ChatID: assistantwire.InboxReplayChatID(chat), Start: start, End: end, MessageIDs: ids}
 	if c.err != nil {
 		return nil, c.err
 	}
@@ -75,7 +71,7 @@ func TestInboxReplayReadsOnlyLarkAndHandsNormalRound(t *testing.T) {
 	}
 	mailSource := &inboxMail{msgs: []mailwire.MailSummary{{UID: 1}}}
 	h.mail = mailSource
-	in := assistantwire.InboxLarkReplay{ChatID: "chat-1", Start: "2026-11-13T10:00:00Z", End: "2026-11-13T10:30:00Z", MessageIDs: []assistantwire.InboxReplayMessageID{"m1"}}
+	in := assistantwire.InboxLarkReplay{ChatID: "chat-1", Start: "2026-11-13T10:00:00Z", End: "2026-11-13T10:30:00Z", MessageIDs: []string{"m1"}}
 	raw, _ := json.Marshal(assistantwire.InboxCollectRequest{LarkReplay: &in})
 	if _, _, err := h.inboxAppCall(context.Background(), assistantwire.AppCall{AppID: assistantwire.AppInbox, Method: assistantwire.InboxCollect, Params: raw}); err != nil {
 		t.Fatal(err)
@@ -117,7 +113,7 @@ func TestInboxReplayRefusesUnsafeStates(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			err := h.replayLarkInbox(context.Background(), assistantwire.InboxLarkReplay{ChatID: "c", Start: "s", End: "e", MessageIDs: []assistantwire.InboxReplayMessageID{"m"}})
+			err := h.replayLarkInbox(context.Background(), assistantwire.InboxLarkReplay{ChatID: "c", Start: "s", End: "e", MessageIDs: []string{"m"}})
 			if err == nil || lark.replays.Load() != 0 {
 				t.Fatalf("error=%v replay calls=%d", err, lark.replays.Load())
 			}
@@ -132,7 +128,7 @@ func TestInboxReplayFailureDoesNotFallBackToCollect(t *testing.T) {
 	if err := h.addConnector(lark); err != nil {
 		t.Fatal(err)
 	}
-	err := h.replayLarkInbox(context.Background(), assistantwire.InboxLarkReplay{ChatID: "c", Start: "s", End: "e", MessageIDs: []assistantwire.InboxReplayMessageID{"m"}})
+	err := h.replayLarkInbox(context.Background(), assistantwire.InboxLarkReplay{ChatID: "c", Start: "s", End: "e", MessageIDs: []string{"m"}})
 	if err == nil || lark.replays.Load() != 1 || lark.collects.Load() != 0 {
 		t.Fatalf("error=%v replay=%d collect=%d", err, lark.replays.Load(), lark.collects.Load())
 	}
@@ -183,7 +179,7 @@ func TestInboxReplayLogsPairedOutcomeWithoutPrivateSelectors(t *testing.T) {
 			}
 			err := h.replayLarkInbox(ctx, assistantwire.InboxLarkReplay{
 				ChatID: "private-chat", Start: "private-start", End: "private-end",
-				MessageIDs: []assistantwire.InboxReplayMessageID{"private-message"},
+				MessageIDs: []string{"private-message"},
 			})
 			if (err == nil) != (tc.outcome == "complete") {
 				t.Fatalf("error=%v outcome=%s", err, tc.outcome)

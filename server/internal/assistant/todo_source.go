@@ -518,8 +518,8 @@ func (s *Service) sendSourceReport(ctx context.Context, src TodoSource, todoID s
 		r := outboundReply{ID: reportKey(todoID, src.MessageID), TodoID: todoID, Text: src.ReportText,
 			Topic: "lark-message/" + src.ChatID + "/" + src.MessageID, URL: "/todos/" + todoID}
 		if src.ThreadID != "" {
-			r.Topic = "lark-bot/" + src.ChatID + "/" + string(src.ThreadID)
-			r.URL = outboundTopicURL(src.ChatID, string(src.ThreadID), src.MessageID)
+			r.Topic = "lark-bot/" + src.ChatID + "/" + src.ThreadID
+			r.URL = outboundTopicURL(src.ChatID, src.ThreadID, src.MessageID)
 		} else {
 			r.Topic = s.outboundFeishuSourceTopic(ctx, src.ChatID, src.MessageID)
 		}

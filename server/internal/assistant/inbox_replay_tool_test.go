@@ -3,7 +3,6 @@ package assistant
 import (
 	"context"
 	"encoding/json"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -21,7 +20,7 @@ func TestInboxReplayToolForwardsBoundedReplay(t *testing.T) {
 	h.in.asked = nil
 	h.in.mu.Unlock()
 	args := `{"chat_id":"oc_example_chat","start":"2026-11-13T10:00:00Z","end":"2026-11-13T10:30:00Z","message_ids":["om_first","om_second"]}`
-	if _, err := h.runTool(ctx, "", "", "inbox_replay", json.RawMessage(args)); err != nil {
+	if _, err := h.toolInboxReplay(ctx, json.RawMessage(args)); err != nil {
 		t.Fatal(err)
 	}
 	h.in.mu.Lock()
@@ -42,7 +41,7 @@ func TestInboxReplayToolForwardsBoundedReplay(t *testing.T) {
 	}
 	if req.Round != "" || req.LarkReplay == nil || req.LarkReplay.ChatID != "oc_example_chat" ||
 		req.LarkReplay.Start != "2026-11-13T10:00:00Z" || req.LarkReplay.End != "2026-11-13T10:30:00Z" ||
-		!slices.Equal(req.LarkReplay.MessageIDs, []assistantwire.InboxReplayMessageID{"om_first", "om_second"}) {
+		strings.Join(req.LarkReplay.MessageIDs, ",") != "om_first,om_second" {
 		t.Fatalf("InboxCollect replay request = %+v", req)
 	}
 }
