@@ -253,6 +253,8 @@ type todoBook struct {
 	writing             sync.Mutex
 	loaded              bool
 	todos               map[string]*Todo
+	childrenByTodo      todoMembership
+	closedByRelation    todoMembership
 	deletedRequestGates map[string]bool
 	activeBySession     map[[2]string]string        // (machine_id, session_id) -> the open todo it works for
 	refusedResumes      map[resumeAttempt]time.Time // pending manual-resume decisions, scoped to this binding
@@ -491,6 +493,9 @@ func (s *Service) loadTodosLocked(ctx context.Context) error {
 	}
 
 	b.todos = tmap
+	for _, todo := range tmap {
+		b.indexTodoLocked(todo, true)
+	}
 	b.activeBySession = active
 	b.spacesByKey = spaces
 	b.loaded = true
@@ -628,6 +633,7 @@ func (s *Service) removeTodo(ctx context.Context, id string) error {
 			delete(s.todos.spacesByKey, sp.MachineID+"/"+sp.Space)
 		}
 		s.todoGone(cur)
+		s.todos.indexTodoLocked(cur, false)
 		delete(s.todos.todos, id)
 	}
 	s.todos.mu.Unlock()
@@ -789,6 +795,7 @@ func (s *Service) addTodoRowLocked(row db.TodoRow) Todo {
 		ExternalRun: cloneExternalRun(row.ExternalRun)}
 	t.setPlan(row)
 	s.todos.todos[id] = t
+	s.todos.indexTodoLocked(t, true)
 	return formatTodo(copyTodoLocked(t))
 }
 
@@ -1865,6 +1872,7 @@ func (s *Service) setTodoRowLocked(id string, row db.TodoRow, guard func(*Todo) 
 		// A concern closes only by its report (concerns.go): no other writer's row closes it in memory either.
 		return Todo{}, nil, nil, false
 	}
+	s.todos.indexTodoLocked(t, false)
 	t.Title = row.Title
 	t.Notes = row.Notes
 	becameDone := t.DoneAt == nil && row.DoneAt != nil
@@ -1892,6 +1900,7 @@ func (s *Service) setTodoRowLocked(id string, row db.TodoRow, guard func(*Todo) 
 		t.Check = nil // the work it judged is over (task_check.go)
 	}
 	t.setPlan(row)
+	s.todos.indexTodoLocked(t, true)
 	t.UpdatedAt = row.UpdatedAt
 	var doneKeys [][2]string
 	for _, a := range t.Agents {
@@ -2319,7 +2328,9 @@ func (s *Service) failTodoIf(ctx context.Context, id, reason string, keep func(T
 	if t != nil {
 		before = copyTodoLocked(t)
 		closing = threadClosing(t.DoneAt == nil, reason, "")
+		s.todos.indexTodoLocked(t, false)
 		t.DoneAt, t.StartError, t.UpdatedAt = row.DoneAt, row.StartError, row.UpdatedAt
+		s.todos.indexTodoLocked(t, true)
 		for _, a := range t.Agents {
 			key := [2]string{a.MachineID, a.SessionID}
 			if s.todos.activeBySession[key] == id {

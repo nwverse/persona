@@ -1734,7 +1734,11 @@ func putTodo(s *Service, t Todo) {
 	if t.Spaces == nil {
 		t.Spaces = []TodoSpace{}
 	}
+	if previous := s.todos.todos[t.ID]; previous != nil {
+		s.todos.indexTodoLocked(previous, false)
+	}
 	s.todos.todos[t.ID] = &t
+	s.todos.indexTodoLocked(&t, true)
 	for _, a := range t.Agents {
 		if a.ReleasedAt == nil && a.DismissedAt == nil && t.DoneAt == nil {
 			s.todos.activeBySession[[2]string{a.MachineID, a.SessionID}] = t.ID

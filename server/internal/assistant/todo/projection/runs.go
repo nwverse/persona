@@ -146,6 +146,19 @@ func activeRuns(f *Facts, now time.Time) []run {
 				break
 			}
 		}
+		if f.Canonical != nil {
+			if f.Canonical.ExecutionState == "waiting_agent_input" {
+				for i := range f.Interactions {
+					c := &f.Interactions[i]
+					if c.ID == string(f.Canonical.AskID) && cardForRun(c, a) {
+						r.card = c
+						break
+					}
+				}
+			}
+			out = append(out, r)
+			continue
+		}
 		var userCard, heldCard *proto.Interaction
 		for i := range f.Interactions {
 			c := &f.Interactions[i]
