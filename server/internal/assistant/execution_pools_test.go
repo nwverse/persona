@@ -16,38 +16,21 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func TestExecutionPoolsLazyAutoMigrationAndMaterialize(t *testing.T) {
+func TestExecutionPoolsAreOnlySavedPools(t *testing.T) {
 	s, mux := launcherTestService(t)
 	ctx := context.Background()
 
-	// Seed a shared managed channel so the legacy tier launcher resolves cleanly.
 	if code, raw := launcherCall(t, mux, "PUT", "/api/v1/execution/channels/gw", testChannel); code != 200 {
 		t.Fatalf("seed channel: %d %s", code, raw)
 	}
-	// Seed an active legacy model profile with tiers and aliases, plus a legacy direct-API purpose.
+	// Model profile tiers and a direct-API purpose no longer turn into pools (#18707).
 	profiles := modelProfiles{
 		Revision: 1,
 		Profiles: []ModelProfile{{
 			ID:   "performance",
 			Name: "Performance",
 			Tiers: map[string]ModelTier{
-				"core": {
-					Launcher:    "gw-claude",
-					Model:       "m1",
-					Effort:      "high",
-					Description: "Core design and implementation",
-					Aliases:     []string{"strong"},
-				},
-				"dev": {
-					Launcher:    "gw-codex",
-					Model:       "m1",
-					Description: "Development and debugging",
-					Aliases:     []string{"standard"},
-					Candidates: []TierCandidate{
-						{Launcher: "gw-codex", Model: "m1"},
-						{Launcher: "gw-claude", Model: "m1"},
-					},
-				},
+				"core": {Launcher: "gw-claude", Model: "m1", Effort: "high", Aliases: []string{"strong"}},
 			},
 			UpdatedAt: time.Now().UTC(),
 		}},
@@ -65,13 +48,6 @@ func TestExecutionPoolsLazyAutoMigrationAndMaterialize(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Verify fresh execution.pools setting is still empty (zero SQL/settings backfill on read).
-	var rawPools []json.RawMessage
-	if ok, err := s.store().Setting(ctx, execPoolsKey, &rawPools); err != nil || ok || len(rawPools) != 0 {
-		t.Fatalf("execution.pools should remain empty before explicit write: ok=%v len=%d err=%v", ok, len(rawPools), err)
-	}
-
-	// GET /api/v1/execution/pools lazily synthesizes both legacy tiers and the direct-API purpose.
 	code, body := launcherCall(t, mux, "GET", "/api/v1/execution/pools", "")
 	if code != 200 {
 		t.Fatalf("GET pools = %d %s", code, body)
@@ -80,102 +56,67 @@ func TestExecutionPoolsLazyAutoMigrationAndMaterialize(t *testing.T) {
 	if err := json.Unmarshal([]byte(body), &catalog); err != nil {
 		t.Fatalf("decode catalog: %v", err)
 	}
-	if catalog.Revision != 0 || len(catalog.Pools) != 3 {
-		t.Fatalf("catalog = rev %d pools %d (%+v)", catalog.Revision, len(catalog.Pools), catalog.Pools)
+	if catalog.Revision != 0 || len(catalog.Pools) != 0 {
+		t.Fatalf("fresh catalog = rev %d pools %+v, want none", catalog.Revision, catalog.Pools)
+	}
+	for _, ref := range []string{"core", "strong", "api-kb"} {
+		if code, raw := launcherCall(t, mux, "GET", "/api/v1/execution/pools/"+ref, ""); code != 404 {
+			t.Fatalf("GET %s = %d %s, want 404", ref, code, raw)
+		}
 	}
 
-	// Lookup by legacy alias ("strong" -> "core") works seamlessly.
+	saveBody := `{"revision":0,"name":"Core Pool","kind":"node","member_mode":"explicit","machines":["m1","m2"],"spec":{"runtime":"claude","channel":"gw","model":"m1","effort":"high"},"aliases":["strong"],"max_concurrent_tasks":4}`
+	if code, raw := launcherCall(t, mux, "PUT", "/api/v1/execution/pools/core", saveBody); code != 200 {
+		t.Fatalf("save core = %d %s", code, raw)
+	}
 	code, body = launcherCall(t, mux, "GET", "/api/v1/execution/pools/strong", "")
 	if code != 200 {
-		t.Fatalf("GET pool by alias = %d %s", code, body)
+		t.Fatalf("GET saved core by alias = %d %s", code, body)
 	}
 	var coreView proto.ExecutionPoolView
 	if err := json.Unmarshal([]byte(body), &coreView); err != nil {
 		t.Fatal(err)
 	}
-	if coreView.ID != "core" || coreView.Materialized || coreView.Source != proto.PoolSourceLegacyTier ||
-		coreView.LegacyRef != "tier:core" || coreView.MemberMode != proto.PoolMembersAutoMatching ||
-		coreView.Launcher != "gw-claude" || coreView.Spec.Runtime != "claude" || coreView.Spec.Channel != "gw" {
-		t.Fatalf("core view = %+v", coreView)
-	}
-
-	// Verify API purpose synthesis.
-	code, body = launcherCall(t, mux, "GET", "/api/v1/execution/pools/api-kb", "")
-	if code != 200 {
-		t.Fatalf("GET api-kb = %d %s", code, body)
-	}
-	var kbView proto.ExecutionPoolView
-	if err := json.Unmarshal([]byte(body), &kbView); err != nil {
-		t.Fatal(err)
-	}
-	if kbView.Kind != proto.ExecutionPoolAPI || kbView.Materialized || kbView.Source != proto.PoolSourceLegacyPurpose ||
-		kbView.LegacyRef != "purpose:kb" || kbView.Spec.Channel != "gw" || kbView.Spec.Model != "m1" {
-		t.Fatalf("kb view = %+v", kbView)
-	}
-
-	// Materialize-on-Write: editing "core" saves it to execution.pools without mutating model_profiles.
-	saveBody := `{"revision":0,"name":"Core Pool","kind":"node","member_mode":"explicit","machines":["m1","m2"],"spec":{"runtime":"claude","channel":"gw","model":"m1","effort":"high"},"aliases":["strong"],"max_concurrent_tasks":4}`
-	if code, raw := launcherCall(t, mux, "PUT", "/api/v1/execution/pools/core", saveBody); code != 200 {
-		t.Fatalf("materialize core = %d %s", code, raw)
-	}
-	code, body = launcherCall(t, mux, "GET", "/api/v1/execution/pools/core", "")
-	if code != 200 {
-		t.Fatalf("GET materialized core = %d %s", code, body)
-	}
-	if err := json.Unmarshal([]byte(body), &coreView); err != nil {
-		t.Fatal(err)
-	}
-	if !coreView.Materialized || coreView.Source != proto.PoolSourceExplicit || coreView.LegacyRef != "tier:core" ||
+	if coreView.ID != "core" || coreView.Source != proto.PoolSourceExplicit || coreView.LegacyRef != "" ||
 		coreView.MaxConcurrentTasks != 4 || coreView.AvailableSlots != 4 || !slices.Equal(coreView.Machines, []string{"m1", "m2"}) {
-		t.Fatalf("materialized core = %+v", coreView)
+		t.Fatalf("saved core = %+v", coreView)
 	}
 
-	// Legacy model_profiles record is untouched.
+	// Pools never write model settings.
 	afterProfiles, ok, err := s.readModelProfiles(ctx)
 	if err != nil || !ok || afterProfiles.Profiles[0].Tiers["core"].Launcher != "gw-claude" {
-		t.Fatalf("legacy model_profiles changed: ok=%v err=%v %+v", ok, err, afterProfiles)
+		t.Fatalf("model_profiles changed: ok=%v err=%v %+v", ok, err, afterProfiles)
 	}
 
-	// Stale revision is rejected with 409 Conflict.
 	if code, raw := launcherCall(t, mux, "PUT", "/api/v1/execution/pools/core", saveBody); code != 409 {
 		t.Fatalf("stale revision = %d %s, want 409", code, raw)
 	}
 
-	// Deleting materialized "core" reverts cleanly back to the live synthesized legacy tier view.
+	// Deleting the saved pool leaves nothing behind; rollback restores it and a second rollback undoes that.
 	if code, raw := launcherCall(t, mux, "DELETE", "/api/v1/execution/pools/core?revision=1", ""); code != 200 {
 		t.Fatalf("delete core = %d %s", code, raw)
 	}
-	code, body = launcherCall(t, mux, "GET", "/api/v1/execution/pools/core", "")
-	if code != 200 {
-		t.Fatalf("GET reverted core = %d %s", code, body)
+	if code, raw := launcherCall(t, mux, "GET", "/api/v1/execution/pools/core", ""); code != 404 {
+		t.Fatalf("GET deleted core = %d %s, want 404", code, raw)
 	}
-	if err := json.Unmarshal([]byte(body), &coreView); err != nil {
-		t.Fatal(err)
-	}
-	if coreView.Materialized || coreView.Source != proto.PoolSourceLegacyTier {
-		t.Fatalf("expected live legacy fallback after delete, got %+v", coreView)
-	}
-
-	// Rollback restores the materialized "core" pool; a second rollback undoes the rollback.
 	if code, raw := launcherCall(t, mux, "POST", "/api/v1/execution/pools/rollback", `{}`); code != 200 {
 		t.Fatalf("rollback 1 = %d %s", code, raw)
 	}
 	code, body = launcherCall(t, mux, "GET", "/api/v1/execution/pools/core", "")
+	if code != 200 {
+		t.Fatalf("GET restored core = %d %s", code, body)
+	}
 	if err := json.Unmarshal([]byte(body), &coreView); err != nil {
 		t.Fatal(err)
 	}
-	if !coreView.Materialized || coreView.MaxConcurrentTasks != 4 {
+	if coreView.MaxConcurrentTasks != 4 {
 		t.Fatalf("after rollback 1 = %+v", coreView)
 	}
 	if code, raw := launcherCall(t, mux, "POST", "/api/v1/execution/pools/rollback", `{}`); code != 200 {
 		t.Fatalf("rollback undo = %d %s", code, raw)
 	}
-	code, body = launcherCall(t, mux, "GET", "/api/v1/execution/pools/core", "")
-	if err := json.Unmarshal([]byte(body), &coreView); err != nil {
-		t.Fatal(err)
-	}
-	if coreView.Materialized {
-		t.Fatalf("after undo rollback = %+v", coreView)
+	if code, raw := launcherCall(t, mux, "GET", "/api/v1/execution/pools/core", ""); code != 404 {
+		t.Fatalf("after undo rollback = %d %s, want 404", code, raw)
 	}
 }
 
@@ -321,7 +262,7 @@ func TestExecutionPoolResolveStickyFailoverAndTaskPlanHook(t *testing.T) {
 	}
 }
 
-func TestExecutionPoolDefaultSlotsStickyContinuesAndAdmissionCap(t *testing.T) {
+func TestExecutionPoolStickyContinuesAndAdmissionCap(t *testing.T) {
 	s, f, _ := modelService(t)
 	mux := http.Handler(s)
 	ctx := context.Background()
@@ -352,47 +293,6 @@ func TestExecutionPoolDefaultSlotsStickyContinuesAndAdmissionCap(t *testing.T) {
 		"spec":{"channel":"gw","model":"m1","effort":"low"}
 	}`); code != 200 {
 		t.Fatalf("seed bg-api pool: %d %s", code, raw)
-	}
-
-	// 1. Default slots infer sensible fallbacks before explicit save, and PUT /slots persists + dual-syncs legacy model_config.*.
-	code, body := launcherCall(t, mux, "GET", "/api/v1/execution/pools", "")
-	if code != 200 {
-		t.Fatalf("GET pools = %d %s", code, body)
-	}
-	var catalog proto.ExecutionPoolCatalogView
-	if err := json.Unmarshal([]byte(body), &catalog); err != nil {
-		t.Fatal(err)
-	}
-	if catalog.DefaultSlots.Chat != "coding" || catalog.DefaultSlots.Agent != "coding" || catalog.DefaultSlots.Background != "bg-api" {
-		t.Fatalf("inferred default_slots = %+v", catalog.DefaultSlots)
-	}
-
-	// Assigning an API pool to chat slot is rejected cleanly.
-	if code, raw := launcherCall(t, mux, "PUT", "/api/v1/execution/pools/slots", `{"chat":"bg-api"}`); code != 400 {
-		t.Fatalf("api pool in chat slot = %d %s, want 400", code, raw)
-	}
-
-	// Saving the slots as they were inferred keeps them and writes no model_config.* record: a slot is written into
-	// its purposes only when it changes (execution_pools_slots_test.go).
-	if code, raw := launcherCall(t, mux, "PUT", "/api/v1/execution/pools/slots", `{"chat":"coding","background":"bg-api","agent":"coding"}`); code != 200 {
-		t.Fatalf("PUT slots = %d %s", code, raw)
-	}
-	for _, id := range []string{"assistant", "agent.new", "kb"} {
-		if rec, err := s.modelRecord(ctx, id); err != nil || rec.Binding != (ModelBinding{}) {
-			t.Fatalf("model_config.%s after saving the inferred slots = %+v err=%v, want it untouched", id, rec, err)
-		}
-	}
-	// The slots' pools are the only ones listed: no api-* pool beside bg-api.
-	code, body = launcherCall(t, mux, "GET", "/api/v1/execution/pools", "")
-	if code != 200 {
-		t.Fatalf("GET pools after slot sync = %d %s", code, body)
-	}
-	catalog = proto.ExecutionPoolCatalogView{}
-	if err := json.Unmarshal([]byte(body), &catalog); err != nil {
-		t.Fatal(err)
-	}
-	if len(catalog.Pools) != 2 {
-		t.Fatalf("expected 2 pools (coding + bg-api) without redundant api-* duplicates, got %d (%+v)", len(catalog.Pools), catalog.Pools)
 	}
 
 	// 2. Sticky continuation: applyTaskPool prefers the previous todo's linked agent machine (m2).
@@ -445,7 +345,7 @@ func TestExecutionPoolDefaultSlotsStickyContinuesAndAdmissionCap(t *testing.T) {
 	}`); code != 200 {
 		t.Fatalf("save native local-login pool: %d %s", code, raw)
 	}
-	code, body = launcherCall(t, mux, "POST", "/api/v1/execution/pools/resolve", `{"pool":"claude-local"}`)
+	code, body := launcherCall(t, mux, "POST", "/api/v1/execution/pools/resolve", `{"pool":"claude-local"}`)
 	if code != 200 {
 		t.Fatalf("resolve native local-login pool = %d %s", code, body)
 	}
@@ -647,26 +547,21 @@ func TestExecutionTopologyProjectPlacementAndModelRuntimeEdges(t *testing.T) {
 func TestExecutionPoolLegacyRefIsServerOwned(t *testing.T) {
 	s, _, _ := modelService(t)
 	ctx := t.Context()
-	p := ModelProfile{ID: "active", Name: "Active", Tiers: map[string]ModelTier{
-		"dev": {Launcher: "codex"}, "review": {Launcher: "claude"},
-	}}
-	if err := s.store().PutSetting(ctx, modelProfilesKey, modelProfiles{Profiles: []ModelProfile{p}}); err != nil {
+	// A pool an older hub saved from a model tier keeps its provenance; a client cannot set one.
+	if err := s.store().PutSetting(ctx, execPoolsKey, []storedExecutionPool{{proto.ExecutionPoolConfig{
+		ID: "dev", Launcher: "codex", LegacyRef: "tier:dev", Source: proto.PoolSourceExplicit,
+	}}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.store().PutSetting(ctx, modelProfileStateKey, modelProfileState{Active: p.ID}); err != nil {
-		t.Fatal(err)
-	}
+	s.execPools.invalidate()
 	for _, tc := range []struct{ id, want string }{{"custom", ""}, {"dev", "tier:dev"}, {"dev", "tier:dev"}} {
 		saved, err := s.saveExecutionPool(ctx, proto.ExecutionPoolConfig{ID: proto.ExecutionPoolID(tc.id),
-			Launcher: "codex", LegacyRef: "tier:review", Source: proto.PoolSourceLegacyTier}, nil)
+			Launcher: "codex", LegacyRef: "tier:review", Source: "legacy_tier"}, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if saved.LegacyRef != tc.want || saved.Source != proto.PoolSourceExplicit {
 			t.Errorf("saved %s: legacy_ref=%q, source=%q", tc.id, saved.LegacyRef, saved.Source)
-		}
-		if tier, ok := s.lookupEffectivePool(ctx, "review"); !ok || tier.config.Source != proto.PoolSourceLegacyTier {
-			t.Errorf("saving %s hid the synthesized review tier", tc.id)
 		}
 	}
 }
