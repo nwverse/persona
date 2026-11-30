@@ -2596,6 +2596,24 @@ mark and follows chat scrolling when the track is idle. Previews appear on deman
 first. Selecting a question opens and highlights its context. Jump to bottom restores the latest messages. The
 implementation and checks are in [User-input rail](../web/web.md#user-input-rail-15813).
 
+When the opt-in Assistant Labs switch **Highlight important turns in chat timeline** (`timeline_highlights`, #18813,
+#18867) is enabled, the rail distinguishes five deterministic importance tiers using four redundant cues — existing
+semantic color tokens (`--orange`, `--red`, `--attention`, `--green`), bar width and thickness, a 5–6 px left geometric
+micro-shape (`◆` Needs your input, `▲` Error/Interrupted, `★` Starred, `◇` Confirmed, `■` Delivered), and a preview-card
+semantic pill row (plus full spoken labels). Ordinary user turns remain muted baseline marks (`6 × 1 px`, follow-ups
+`4 × 1 px`). The active reading turn keeps its semantic color and shape instead of overwriting them with `--ink`, adding
+a `2 × 10 px` `--ink` left-edge pointer bar so important turns remain recognizable while reading. Visible non-user turns
+that hit an important category (for example supervision confirmation cards, failed scheduled tasks, or accepted reports)
+shorten by 3 px with a dashed bar and carry an origin label in the preview card; silently folded background rounds stay
+excluded. When a turn carries both P0/P1 and `starred`, a 3 px `--attention` dot sits at the bar's right end so stars
+are never hidden. Above 120 turns, the rail defaults to an important-preserving compressed overview that folds ordinary
+stretches into expandable micro-dots while guaranteeing 1:1 slots for all important, active, and recent turns (with top
+and bottom overflow jump badges when important turns exceed viewport capacity, and an inline toggle back to all ticks).
+Collapsed-by-default hover/focus micro-controls provide previous/next important jump (`↑`/`↓`, `Shift+↑`/`Shift+↓`) and a
+rail-only category filter popover; touch and narrow viewports also expose an **Important turns** bottom drawer in the
+chat `⋯` menu. Turning `timeline_highlights` off restores the exact baseline rail with zero impact on first-screen
+bundle size.
+
 ### 4.8 Pending requests
 
 Manager-created Agent question cards keep their identity and the current form when answer delivery fails. A
@@ -5191,3 +5209,17 @@ The refresh is explicit and never adds work to a conversation send. No new style
 | Web | Connections has manual refresh; passthrough model fields combine recommendations and a custom ID. |
 | Android | Existing catalog-alias readers keep their read-only compatibility projection; no native refresh or model-input UI changes. |
 | Apple | No execution-catalog reader or native UI changes in this change. |
+
+## Machines hot-update status
+
+Audience: people managing their connected computers. Reuse the deployment strip and its existing
+spacing, status role and button components. `switching` explains that conversations continue;
+`legacy_runners` counts distinct conversations on an older reported version and explains their
+automatic transition after finishing. The strip wraps on narrow screens. No setting or style is
+added. Apply principles 1, 2, 4 and 7: no new choice, capability-based disclosure, one consistent
+count, and an explicit switching state through confirmation. Assistant chat gains no engineering
+metadata. English, Simplified Chinese and Japanese ship together.
+
+The deployment detail stepper keeps its legacy idle/drain sequence for older nodes and uses
+transfer → switching → done after a hot switch has been observed. Assistant's existing update
+notice says people can keep chatting during switching, without exposing node or Runner terms.
