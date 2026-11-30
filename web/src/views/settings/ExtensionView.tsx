@@ -348,7 +348,7 @@ function KeptView({ view, native, compact, bare, title, onWide, onTitle }: { vie
 }
 export function LegacyExtensionUI({
   extension, ui, context, embedded, compact, bare, title, onUnsupported, onMissing, onFailed, revision, onOpenSource, pages, history: withHistory, state: firstState, onWide, onDepth, navigation, active = true, manager, client,
-  placeholder, onView, onTitle, openPage, onClose, setupOwner,
+  placeholder, onView, onTitle, openPage, onClose, setupOwner, missingView,
 }: {
   extension: string; ui: string; context?: UIContext; embedded?: boolean; compact?: boolean; bare?: boolean; title?: string;
   /** Whose extension it is (for example, an inbox item's or computer's manager). Omit to follow the default. */
@@ -356,6 +356,8 @@ export function LegacyExtensionUI({
   client?: ScopedAssistantClient;
   /** A direct page can recover from its first 404 by opening the owning installation's settings. */
   setupOwner?: string; // empty until the direct page's default manager is known
+  /** Shown instead of the generic error card when the first draw returns 404 and the extension is not awaiting setup. */
+  missingView?: ReactNode;
   onUnsupported?: () => void; onMissing?: () => void; onFailed?: (e: unknown) => void; revision?: string; onOpenSource?: () => void;
   pages?: "stack" | "open"; history?: boolean; state?: string;
   /** A native/legacy mixed stack has one history owner; HTTP entries delegate navigation. */
@@ -405,7 +407,7 @@ export function LegacyExtensionUI({
   const patchItems = (items: UIItem[]) => {
     setShownView((cur) => cur?.key === targetKey ? { ...cur, view: patchView(cur.view, items) } : cur);
   };
-  const [failure, setFailure] = useState<{ message: string; checkSetup: boolean; attempt: number }>();
+  const [failure, setFailure] = useState<{ message: string; checkSetup: boolean; notFound: boolean; attempt: number }>();
   const error = failure?.message;
   const [unsupported, setUnsupported] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -541,8 +543,8 @@ export function LegacyExtensionUI({
         else if (onMissing && e instanceof ApiError && e.status === 404 && depth === 1) onMissing();
         else if (onFailed && !drawnRef.current) onFailed(e);
         else {
-          setFailure({ message: errorText(e), attempt: mine, checkSetup: setupOwner !== undefined && !drawnRef.current
-            && depth === 1 && !httpOnlyUI(extension) && e instanceof ApiError && e.status === 404 });
+          const notFound = !drawnRef.current && depth === 1 && e instanceof ApiError && e.status === 404;
+          setFailure({ message: errorText(e), attempt: mine, notFound, checkSetup: notFound && setupOwner !== undefined && !httpOnlyUI(extension) });
           setDrawnAt(Date.now()); // a failed refresh waits a whole interval too
         }
       })
@@ -974,16 +976,18 @@ export function LegacyExtensionUI({
       )}
       {error && !compact && (
         <ExtensionSetupNotice key={JSON.stringify([failure.attempt, setupOwner])} check={failure.checkSetup} extension={extension} manager={setupOwner || undefined}>
-          <div className={cx("flex flex-col items-center gap-2 px-6 text-center", embedded ? "rounded-control bg-inset py-4 shadow-hairline" : "rounded-card bg-surface py-8 shadow-card")}>
-            <span className="flex size-9 items-center justify-center rounded-[10px] bg-red-tint text-red">
-              <Icon name="extension" size={16} />
-            </span>
-            <p className="text-meta font-medium text-ink">{view ? t("settings-extensionview.update_failed") : t("settings-extensionview.draw_failed")}</p>
-            <p className="max-w-[420px] text-label leading-relaxed break-words text-ink-3 select-text">{error}</p>
-            <Button tone="secondary" icon="retry" busy={loading} onClick={() => load()}>
-              {t("settings-extensionview.retry")}
-            </Button>
-          </div>
+          {failure.notFound && missingView ? missingView : (
+            <div className={cx("flex flex-col items-center gap-2 px-6 text-center", embedded ? "rounded-control bg-inset py-4 shadow-hairline" : "rounded-card bg-surface py-8 shadow-card")}>
+              <span className="flex size-9 items-center justify-center rounded-[10px] bg-red-tint text-red">
+                <Icon name="extension" size={16} />
+              </span>
+              <p className="text-meta font-medium text-ink">{view ? t("settings-extensionview.update_failed") : t("settings-extensionview.draw_failed")}</p>
+              <p className="max-w-[420px] text-label leading-relaxed break-words text-ink-3 select-text">{error}</p>
+              <Button tone="secondary" icon="retry" busy={loading} onClick={() => load()}>
+                {t("settings-extensionview.retry")}
+              </Button>
+            </div>
+          )}
         </ExtensionSetupNotice>
       )}
       {view && (

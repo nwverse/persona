@@ -255,8 +255,8 @@ export function AssistantTrayContents({ tray, id, label, expanded, toggleExpande
   );
   const plans = useFeed((s) => s.plans);
   const runningDetails = useMemo(
-    () => (tray === "running" ? partitionRunningDetails({ running: entries.running, todos, sessions, plans }) : undefined),
-    [tray, entries.running, todos, sessions, plans],
+    () => (tray === "running" ? partitionRunningDetails({ running: entries.running, shelved: entries.shelved, todos, sessions, plans }) : undefined),
+    [tray, entries.running, entries.shelved, todos, sessions, plans],
   );
   const [runningMode, setRunningMode] = useState<RunningTrayMode>(() => loadRunningTrayMode());
   const changeRunningMode = (next: RunningTrayMode) => {

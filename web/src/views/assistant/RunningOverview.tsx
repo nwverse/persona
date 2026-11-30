@@ -277,8 +277,8 @@ export function RunningOverviewList({
   toggleShelved: () => void;
 }) {
   const overview = useMemo(
-    () => buildRunningOverview({ running: entries.running, todos, sessions, plans }),
-    [entries.running, todos, sessions, plans],
+    () => buildRunningOverview({ running: entries.running, shelved: entries.shelved, todos, sessions, plans }),
+    [entries.running, entries.shelved, todos, sessions, plans],
   );
   const todoById = useMemo(() => new Map(todos.map((todo) => [todo.id, todo])), [todos]);
   const [expandedGroups, setExpandedGroups] = useState<ReadonlySet<string>>(() => new Set());

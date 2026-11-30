@@ -157,3 +157,71 @@ func TestPortableKeepsUnionWithoutSiblingPropertiesAndPrunesBranchRequired(t *te
 		t.Fatalf("unexpected union output: %s", out)
 	}
 }
+
+func TestPortablePreservesInstanceAnnotations(t *testing.T) {
+	const instance = `{"count":9007199254740993,"enum":[""],"mode":"run","required":["keep"]}`
+	const annotations = `"default":` + instance + `,"const":` + instance + `,"examples":[` + instance + `]`
+	clean := json.RawMessage(`{"type":"object",` + annotations + `}`)
+	if p := Problems(clean); len(p) != 0 {
+		t.Errorf("instance annotations reported as schema issues: %v", p)
+	}
+	if out := Portable(clean); string(out) != string(clean) {
+		t.Errorf("clean schema changed: %s", out)
+	}
+
+	// An actual schema change still has to preserve numbers and instance fields on re-encoding.
+	in := json.RawMessage(`{"type":"object",` + annotations + `,"properties":{"mode":{"type":"string","enum":["","run"]}},` +
+		`"oneOf":[{"default":` + instance + `,"required":["mode"],"properties":{"mode":{"type":"string"}}},` +
+		`{"required":["fallback"],"properties":{"fallback":{"type":"boolean"}}}]}`)
+	out := Portable(in)
+	if p := Problems(out); len(p) != 0 {
+		t.Fatalf("portable schema still has %q: %s", p, out)
+	}
+	var got struct {
+		Default    json.RawMessage                     `json:"default"`
+		Const      json.RawMessage                     `json:"const"`
+		Examples   json.RawMessage                     `json:"examples"`
+		OneOf      []struct{ Default json.RawMessage } `json:"oneOf"`
+		Properties map[string]struct{ Enum []string }  `json:"properties"`
+	}
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatal(err)
+	}
+	if string(got.Default) != instance || string(got.Const) != instance || string(got.Examples) != `[`+instance+`]` {
+		t.Errorf("instance annotations changed: %s", out)
+	}
+	if len(got.OneOf) != 2 || string(got.OneOf[0].Default) != instance {
+		t.Errorf("valid oneOf or its branch default changed: %s", out)
+	}
+	if mode := got.Properties["mode"].Enum; len(mode) != 1 || mode[0] != "run" {
+		t.Errorf("actual enum was not sanitized: %s", out)
+	}
+}
+
+func TestPortableKeepsUsableInputsAfterPruningOneOf(t *testing.T) {
+	const choice = `"oneOf":[{"required":["goal"]},{"properties":{"query":{"type":"string"}},"required":["query"]}]`
+	const constrainedChoice = `{"type":"object","oneOf":[{"type":"object","properties":{"mode":{"type":"string"}},"required":["mode","goal"]},` +
+		`{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}]}`
+	for _, test := range []struct{ name, in, want string }{
+		{"unconstrained branch", `{"type":"object",` + choice + `}`, `{"type":"object"}`},
+		{"with branch constraints", constrainedChoice,
+			`{"anyOf":[{"properties":{"mode":{"type":"string"}},"required":["mode"],"type":"object"},` +
+				`{"properties":{"query":{"type":"string"}},"required":["query"],"type":"object"}],"type":"object"}`},
+		{"with existing anyOf", `{"type":"object",` + choice + `,"anyOf":[{"minProperties":2},{"maxProperties":0}]}`,
+			`{"anyOf":[{"minProperties":2},{"maxProperties":0}],"type":"object"}`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			out := Portable(json.RawMessage(test.in))
+			if string(out) != test.want || len(Problems(out)) != 0 {
+				t.Fatalf("Portable = %s, want %s", out, test.want)
+			}
+		})
+	}
+}
+
+func TestPortableLeavesInvalidJSONUnchanged(t *testing.T) {
+	in := json.RawMessage(`{"enum":[""]} {}`)
+	if out := Portable(in); string(out) != string(in) || len(Problems(in)) == 0 {
+		t.Fatalf("invalid JSON was accepted: %s", out)
+	}
+}

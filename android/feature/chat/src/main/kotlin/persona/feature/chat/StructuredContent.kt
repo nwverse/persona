@@ -182,7 +182,8 @@ internal fun MergedUserBubble(items: List<Item>, updates: Map<String, ChatTextUp
     faded: Boolean = false,
     /** Whether this is the latest sent user message in the transcript (pins its compact action bar, #5411). */
     isLatest: Boolean = false,
-    leading: (@Composable () -> Unit)? = null, openingSource: (@Composable () -> Unit)? = null) {
+    leading: (@Composable () -> Unit)? = null, openingSource: (@Composable () -> Unit)? = null,
+    bubbleModifier: Modifier = Modifier) {
     // Keyed on this bubble's own texts: [updates] is the whole chat's, and changes with every streamed chunk of a reply.
     val texts = bubbleTexts(items, updates)
     val models = remember(items, texts) { items.mapIndexed { index, item -> messageModel(texts[index], item.from, user = true) } }
@@ -261,7 +262,7 @@ internal fun MergedUserBubble(items: List<Item>, updates: Map<String, ChatTextUp
             own = own,
             faded = faded,
             leading = leading,
-            bubbleModifier = Modifier.onUserBubbleTap(canToggleActions, target.id) { menuState?.toggleUserBubbleActions(target.id) },
+            bubbleModifier = Modifier.onUserBubbleTap(canToggleActions, target.id) { menuState?.toggleUserBubbleActions(target.id) }.then(bubbleModifier),
         ) {
             forwards.forEachIndexed { index, forward ->
                 ForwardBubbleGroup(forward, "${items.firstOrNull()?.id.orEmpty()}/forward/$index")
