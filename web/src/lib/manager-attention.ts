@@ -12,6 +12,7 @@ import { useShownManager } from "./manager-choice";
 import { installedManagers, multiManager, ownerIn, useRoster, type ManagerList } from "./managers";
 import { isMuted } from "./session-actions";
 import { directoryVisibleCards, useFullAgentSessions } from "./sessions";
+import { agentsNeedsYouCount, currentCountsHub } from "./counts-view";
 import { useStore } from "./store";
 import type { Interaction, Session } from "./types";
 
@@ -62,9 +63,12 @@ export function waitingAgents(list: ManagerList, sessions: readonly Session[], i
 
 /** Each installed assistant's count: its agents waiting plus its inbox items that need the user (none where the
  *  roster has no `inbox_needs_you`). */
-export function managerBadges(list: ManagerList, sessions: readonly Session[], interactions: readonly Interaction[], mutes: AgentMutes = NO_MUTES): Record<string, number> {
+export function managerBadges(list: ManagerList, sessions: readonly Session[], interactions: readonly Interaction[], mutes: AgentMutes = NO_MUTES, serverAgents?: (manager: string) => number | undefined): Record<string, number> {
   const agents = waitingAgents(list, sessions, interactions, mutes);
-  return Object.fromEntries(installedManagers(list).map((m) => [m.id, (agents[m.id] ?? 0) + Math.max(0, m.inbox_needs_you ?? 0)]));
+  return Object.fromEntries(installedManagers(list).map((m) => {
+    const canonical = serverAgents?.(m.id);
+    return [m.id, (canonical === undefined ? agents[m.id] ?? 0 : canonical) + Math.max(0, m.inbox_needs_you ?? 0)];
+  }));
 }
 
 const NONE: Record<string, number> = {};
@@ -77,7 +81,10 @@ export function useManagerBadges(): Record<string, number> {
   const { sessions } = useFullAgentSessions(several);
   const interactions = useStore((s) => directoryVisibleCards(s.interactions));
   const mutes = useStore((s) => s.mutes);
-  return useMemo(() => (several ? managerBadges(roster, sessions, interactions, mutes) : NONE), [several, roster, sessions, interactions, mutes]);
+  const counts = useStore((s) => ({ views: s.countsViews, features: s.features }));
+  return useMemo(() => (several ? managerBadges(roster, sessions, interactions, mutes,
+    (id) => agentsNeedsYouCount(counts.views, currentCountsHub(), counts.features, roster, id)) : NONE),
+  [several, roster, sessions, interactions, mutes, counts]);
 }
 
 /** Whether an assistant other than the current one has something waiting: the dot on the sidebar's avatar. */
