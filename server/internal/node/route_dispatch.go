@@ -130,7 +130,7 @@ func (n *Node) onRouteFenceEvent(event string, params json.RawMessage) bool {
 	if p.Route != nil && p.Route.Valid() {
 		route = *p.Route
 	}
-	n.advanceRouteFence(p.SessionID, route, p.Epoch)
+	n.advanceRouteFence(n.resolveAlias(p.SessionID), route, p.Epoch)
 	return true
 }
 
@@ -429,6 +429,9 @@ func (n *Node) codexLoadedSummary(id string) (remoteThread, bool) {
 		}
 		if statusRank(t.status) > statusRank(best.status) {
 			best.status = t.status
+		}
+		if (t.status == proto.StatusWorking || t.status == proto.StatusBlocked) && t.externalTurn {
+			best.externalTurn = true
 		}
 		if best.title == "" {
 			best.title = t.title

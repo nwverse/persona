@@ -1056,7 +1056,7 @@ func (s *Service) signalReplacing(old *superviseSignal, g superviseSignal) bool 
 	}
 	s.restoreSupervisePending(context.Background())
 	b := &s.supervise
-	if turnSignalKind(g) && s.turnSignalled(g) {
+	if turnSignalKind(g) && !g.Handoff && s.turnSignalled(g) {
 		// How its turn ended was told already, by this manager or by the one before a restart (task_turns.go).
 		b.mu.Lock()
 		b.init()

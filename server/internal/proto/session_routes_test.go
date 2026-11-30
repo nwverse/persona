@@ -131,3 +131,45 @@ func TestSessionRouteLeaseCopyOnWriteAndRoundTrip(t *testing.T) {
 		t.Fatalf("cleared session unexpectedly serialized route_lease: %s", raw["route_lease"])
 	}
 }
+
+func TestSessionExternalTurnCopyOnWriteAndRoundTrip(t *testing.T) {
+	var base Session
+	base.SessionID = "s1"
+	copyBefore := base
+	base.SetExternalTurn(true)
+	if copyBefore.ExternalTurn() {
+		t.Fatal("prior copy mutated")
+	}
+	if !base.ExternalTurn() {
+		t.Fatal("ExternalTurn = false, want true")
+	}
+
+	b, err := json.Marshal(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded Session
+	if err := json.Unmarshal(b, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if !decoded.ExternalTurn() {
+		t.Fatal("round-trip ExternalTurn = false, want true")
+	}
+
+	cleared := base
+	cleared.SetExternalTurn(false)
+	if cleared.ExternalTurn() || cleared.Hierarchy != nil {
+		t.Fatalf("clearing external turn left hierarchy: %+v", cleared.Hierarchy)
+	}
+	bEmpty, err := json.Marshal(cleared)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(bEmpty, &raw); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := raw["external_turn"]; ok {
+		t.Fatalf("cleared session unexpectedly serialized external_turn: %s", raw["external_turn"])
+	}
+}

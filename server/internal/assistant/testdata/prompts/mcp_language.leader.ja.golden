@@ -196,7 +196,14 @@
                   },
                   "follow_up_todo_id": {
                     "type": "string",
-                    "description": "Supervised to-do with the exact next action in done_when."
+                    "description": "Legacy single supervised to-do with the exact next action in done_when."
+                  },
+                  "follow_up_todo_ids": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "One or more supervised to-dos splitting the next action; each must be bound by part_of, the exact done_when, or an explicit next-action reference in its title or notes. Mutually exclusive with follow_up_todo_id."
                   },
                   "needs_user_todo_id": {
                     "type": "string",
@@ -208,7 +215,7 @@
                   },
                   "done_evidence": {
                     "type": "string",
-                    "description": "Evidence that this finding was resolved."
+                    "description": "Evidence that this finding was resolved. The exact next action must be in done_when unless a completed bound follow-up covers it; this evidence becomes the supervisor check."
                   },
                   "owner_drop_decision_id": {
                     "type": "string",

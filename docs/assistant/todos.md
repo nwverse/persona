@@ -1064,19 +1064,34 @@ originating to-do end the old wait. Owner decisions and acceptance keep their ex
 
 ## Multi-issue investigation reports
 
-Use `task_plan.multi_issue_report` when the task investigates multiple issues and returns a report. A worker can also
-declare actionable findings with `report_to_supervisor.findings` on a done or blocked report. Each finding has a stable
-`id`, a short `summary`, a concrete `next` action, and a `source` such as a report section. Use `findings: []` when the
-current report adds no findings. Earlier findings stay on the task until they are accounted for.
+Use `task_plan.multi_issue_report` when the task investigates multiple issues and returns a report. Only that explicit
+opt-in accepts `report_to_supervisor.findings`: an ordinary task refuses non-empty findings and ignores `findings: []`,
+so incidental report fields cannot create a findings gate. Each finding has a stable `id`, a short `summary`, a
+concrete `next` action, and a `source` such as a report section. On an opted-in task, `findings: []` records a report
+with no new findings. Earlier findings stay on the task until they are accounted for.
 
-The supervisor reads the list using `task_review` with `verdict: "findings"`. Submit the displayed version in
-`findings_review` and record dispositions by ID. This confirms the current report without moving the task. A follow-up
-must be an independent supervised to-do with the finding's exact `next` action in its `done_when`—either still open or
-already completed with that criterion met by a supervisor. A single finding
-may remain on the parked task when its `wait_target` matches the validated external park evidence. Resolved findings carry
-`done_evidence` backed by a supervisor check for that exact next action in the current `done_when` or in a completed
-independent supervised follow-up to-do. Submit the same evidence in `checks` with the findings review if the check is new. For an owner decision, add a child to-do with `part_of` set to the investigation, then use `task_review needs_user` on that child with the exact `next` action as its reason. Record the child ID as `needs_user_todo_id`. Its card stays answerable when the investigation is accepted. An owner's explicit drop can be recorded in the to-do's decision history as question
-`Drop investigation finding <id>?`, choice `Drop`, and a reason, then referenced by `owner_drop_decision_id`.
+The supervisor reads the list using `task_review` with `verdict: "findings"`. `todo_get` prints each decision's ID so a
+supervisor can reference it. Submit the displayed version in `findings_review` and record dispositions by ID. This
+confirms the current report without moving the task. A follow-up may use the legacy single `follow_up_todo_id`, or
+`follow_up_todo_ids` for a split; the two are mutually exclusive. Every receiver must be an independent supervised to-do,
+open or already completed, and explicitly bound to the finding by `part_of` equal to the investigation, the exact
+`next` action in its `done_when`, or an explicit copy of that action in its title or notes. This allows a receiver in
+another direction or under another supervisor to use its own criteria without making unrelated to-dos count. A single
+finding may remain on the parked task when its `wait_target` matches the validated external park evidence.
+
+`done_evidence` is recorded directly as a supervisor check once the finding's exact `next` action is in the task's
+current `done_when`; the same evidence does not also need a byte-identical `checks` entry. If the action is not in
+`done_when`, the review names `task_scope` as the fix, unless a completed bound follow-up already proves it. A
+contradictory `checks` entry with `met: false` for that action refuses the findings review.
+
+For an owner decision, add a child to-do with `part_of` set to the investigation, then use `task_review needs_user` on
+that child with the exact `next` action as its reason. Record the child ID as `needs_user_todo_id`. Its card stays
+answerable when the investigation is accepted. An owner's explicit drop can be recorded in the to-do's decision history
+as question `Drop investigation finding <id>?`, choice `Drop`, and a reason, then referenced by
+`owner_drop_decision_id`. An authenticated owner app answering that card through `/accept`, the to-do ask route or the
+batch route mints the required owner provenance; `task_decided`, extensions, automatic defaults and unverified callers
+do not. Finding-drop answers are never forwarded to the worker Agent: the decision is recorded for the supervisor, the
+card says so, and an immediate handoff carries its ID and chosen option.
 
 Manual and automatic parking, acceptance (including `user_check`), owner Pass and other completion paths check the current report. A
 new working turn can mark a recorded report stale while keeping its disposition history. On an open task, the current

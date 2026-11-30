@@ -32,6 +32,7 @@ func (m *Machine) setInitialSessions(peer *rpc.Peer, revision uint64, list []pro
 	m.sessionsListed = true
 	m.lastSeen = time.Now().UTC()
 	m.mu.Unlock()
+	m.lanes.observeSessions(list)
 	m.sendRouteFences(fences)
 	return true
 }

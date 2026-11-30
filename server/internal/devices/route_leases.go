@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -199,12 +200,68 @@ func pinMatchesSingleRow(s *proto.Session, pin proto.SessionRouteRef) bool {
 // Caller holds m.mu.
 func (m *Machine) clearRouteLeasesLocked() {
 	m.routeLeases.leases = nil
+	m.sessionAliases = nil
+	m.lanes.clearExternal()
+}
+
+// updateSessionAliasesLocked refreshes m.sessionAliases from the aliases reported on list. Zero allocations when no
+// listed session carries aliases. Caller holds m.mu.
+func (m *Machine) updateSessionAliasesLocked(list []proto.Session) {
+	hasAliases := false
+	for i := range list {
+		if list[i].Hierarchy != nil && len(list[i].Hierarchy.Aliases) > 0 {
+			hasAliases = true
+			break
+		}
+	}
+	if !hasAliases {
+		m.sessionAliases = nil
+		return
+	}
+	aliases := make(map[string]string)
+	for i := range list {
+		s := &list[i]
+		if s.SessionID == "" || s.Hierarchy == nil || len(s.Hierarchy.Aliases) == 0 {
+			continue
+		}
+		for _, a := range s.Hierarchy.Aliases {
+			if a != "" && a != s.SessionID {
+				aliases[a] = s.SessionID
+			}
+		}
+	}
+	if len(aliases) == 0 {
+		m.sessionAliases = nil
+		return
+	}
+	m.sessionAliases = aliases
+}
+
+func (m *Machine) canonicalSessionIDLocked(id string) string {
+	if id == "" || len(m.sessionAliases) == 0 {
+		return id
+	}
+	if c := m.sessionAliases[id]; c != "" {
+		return c
+	}
+	return id
+}
+
+func (m *Machine) canonicalSessionID(id string) string {
+	if id == "" {
+		return ""
+	}
+	m.mu.Lock()
+	c := m.canonicalSessionIDLocked(id)
+	m.mu.Unlock()
+	return c
 }
 
 // reconcileRouteLeasesLocked updates soft leases from list and annotates multi-route rows (and unavailable-pin rows)
 // in place. Returns whether any row in list was modified and any route fence notifications to send outside m.mu.
 // Caller holds m.mu.
 func (m *Machine) reconcileRouteLeasesLocked(list []proto.Session) (bool, []routeFenceNotice) {
+	m.updateSessionAliasesLocked(list)
 	if !nodeHas(m.info, nodeproto.SessionRouteLeases) {
 		m.routeLeases.leases = nil
 		return false, nil
@@ -505,6 +562,7 @@ func (d *Devices) SetSessionRoutePin(ctx context.Context, machineID, sessionID s
 		m.sessions = updated
 	}
 	m.mu.Unlock()
+	m.lanes.observeSessions(updated)
 	m.sendRouteFences(fences)
 
 	if d.opts.Store != nil {
@@ -554,13 +612,13 @@ func (d *Devices) SessionRouteLeases(machineID string) map[string]proto.SessionR
 func isSessionWriteMethod(method string) bool {
 	switch method {
 	case "session.send", proto.MethodSessionSendUnseen, "session.send_once", "session.a2a.send", "session.send.a2a_idle",
-		"session.interrupt", "session.attach", "session.modes", "session.speed", "session.ultracode",
+		"session.a2a.wake", "session.interrupt", "session.attach", "session.modes", "session.speed", "session.ultracode",
 		"session.rewind", "codex.answer", "session.keys", "session.queue.edit", "session.queue.send_now",
 		"session.rename", "session.close", "session.archive", "session.unarchive",
 		"session.retire", "session.retire_guarded", "session.stop", nodeproto.StopIfIdle:
 		return true
 	default:
-		return false
+		return devicewire.IsSessionStart(method)
 	}
 }
 
@@ -571,13 +629,34 @@ type routeWriteMeta struct {
 	fencing   bool
 }
 
+// hasRouteParamKeys reports whether params may contain a `route` or `route_epoch` key (including alternate case or
+// JSON-escaped spellings) without allocating on ordinary single-route params.
 func hasRouteParamKeys(params json.RawMessage) bool {
-	return bytes.Contains(params, []byte(`"route"`)) || bytes.Contains(params, []byte(`"route_epoch"`))
+	if bytes.Contains(params, []byte(`"route"`)) || bytes.Contains(params, []byte(`"route_epoch"`)) {
+		return true
+	}
+	// Check for uppercase/mixed-case "route" or backslash-escaped keys only when present.
+	for i := 0; i < len(params); i++ {
+		if params[i] == '\\' {
+			return true
+		}
+		if params[i] == '"' && i+6 < len(params) {
+			if (params[i+1] == 'r' || params[i+1] == 'R') &&
+				(params[i+2] == 'o' || params[i+2] == 'O') &&
+				(params[i+3] == 'u' || params[i+3] == 'U') &&
+				(params[i+4] == 't' || params[i+4] == 'T') &&
+				(params[i+5] == 'e' || params[i+5] == 'E') {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // attachRouteLease injects the manager-chosen `route` (and `route_epoch` when the node announces
-// session_route_fencing_v1) onto a session-scoped write when the session holds an active lease, and strips any
-// client-supplied `route` or `route_epoch`. Single-route machines with no active leases take a zero-allocation fast path.
+// session_route_fencing_v1) onto a session-scoped write (including resumed session starts and session.a2a.wake) when
+// the canonical session holds an active lease, and strips any client-supplied `route` or `route_epoch`. Single-route
+// machines with no active leases take a zero-allocation fast path.
 func (m *Machine) attachRouteLease(method string, params json.RawMessage) (json.RawMessage, routeWriteMeta) {
 	if !isSessionWriteMethod(method) {
 		return params, routeWriteMeta{}
@@ -596,9 +675,20 @@ func (m *Machine) attachRouteLease(method string, params json.RawMessage) (json.
 	}
 
 	var idObj struct {
-		SessionID string `json:"session_id"`
+		SessionID       string `json:"session_id"`
+		ResumeSessionID string `json:"resume_session_id"`
 	}
-	if json.Unmarshal(params, &idObj) != nil || idObj.SessionID == "" {
+	if json.Unmarshal(params, &idObj) != nil {
+		if hasRouteParamKeys(params) {
+			return stripRouteFields(params), routeWriteMeta{fencing: fencing}
+		}
+		return params, routeWriteMeta{fencing: fencing}
+	}
+	sid := idObj.SessionID
+	if devicewire.IsSessionStart(method) {
+		sid = idObj.ResumeSessionID
+	}
+	if sid == "" {
 		if hasRouteParamKeys(params) {
 			return stripRouteFields(params), routeWriteMeta{fencing: fencing}
 		}
@@ -606,7 +696,8 @@ func (m *Machine) attachRouteLease(method string, params json.RawMessage) (json.
 	}
 
 	m.mu.Lock()
-	entry, ok := m.routeLeases.leases[idObj.SessionID]
+	canonical := m.canonicalSessionIDLocked(sid)
+	entry, ok := m.routeLeases.leases[canonical]
 	m.mu.Unlock()
 	if !ok || !entry.holder.Valid() {
 		if hasRouteParamKeys(params) {
@@ -619,17 +710,16 @@ func (m *Machine) attachRouteLease(method string, params json.RawMessage) (json.
 	if json.Unmarshal(params, &obj) != nil || obj == nil {
 		return params, routeWriteMeta{fencing: fencing}
 	}
+	deleteRouteKeys(obj)
 	obj["route"] = entry.holder
 	meta := routeWriteMeta{
-		sessionID: idObj.SessionID,
+		sessionID: canonical,
 		route:     entry.holder,
 		fencing:   fencing,
 	}
 	if fencing && entry.epoch != "" {
 		obj["route_epoch"] = entry.epoch
 		meta.epoch = entry.epoch
-	} else {
-		delete(obj, "route_epoch")
 	}
 	raw, err := json.Marshal(obj)
 	if err != nil {
@@ -638,18 +728,25 @@ func (m *Machine) attachRouteLease(method string, params json.RawMessage) (json.
 	return raw, meta
 }
 
+func deleteRouteKeys(obj map[string]any) bool {
+	removed := false
+	for k := range obj {
+		if strings.EqualFold(k, "route") || strings.EqualFold(k, "route_epoch") {
+			delete(obj, k)
+			removed = true
+		}
+	}
+	return removed
+}
+
 func stripRouteFields(params json.RawMessage) json.RawMessage {
 	var obj map[string]any
 	if json.Unmarshal(params, &obj) != nil || obj == nil {
 		return params
 	}
-	_, hasRoute := obj["route"]
-	_, hasEpoch := obj["route_epoch"]
-	if !hasRoute && !hasEpoch {
+	if !deleteRouteKeys(obj) {
 		return params
 	}
-	delete(obj, "route")
-	delete(obj, "route_epoch")
 	raw, err := json.Marshal(obj)
 	if err != nil {
 		return params

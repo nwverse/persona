@@ -272,7 +272,7 @@ func (s *Service) toolTodoGet(ctx context.Context, machine, self string, args js
 				if _, earlier := earlierOutcomeSummary(t, d); earlier {
 					question = "Earlier phase outcome"
 				}
-				fmt.Fprintf(&b, "- %s → %s", clip(oneLine(question), 160), clip(oneLine(d.Choice), 160))
+				fmt.Fprintf(&b, "- [%s] %s → %s", d.ID, clip(oneLine(question), 160), clip(oneLine(d.Choice), 160))
 				if at, ok := completionOfDecision(d); ok {
 					_, earlier := earlierPhase(t, d)
 					phase := "current completion"

@@ -1135,7 +1135,14 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 	}
 	if !routeEpochChecked(ctx) {
-		if err := n.checkRouteEpochForCall(p.SessionID, params); err != nil {
+		fenceSID := p.SessionID
+		if fenceSID == "" && devicewire.IsSessionStart(method) {
+			fenceSID = p.ResumeSessionID
+		}
+		if fenceSID != "" {
+			fenceSID = n.resolveSessionAlias(method, fenceSID)
+		}
+		if err := n.checkRouteEpochForCall(fenceSID, params); err != nil {
 			return nil, err
 		}
 		ctx = withRouteEpochChecked(ctx)
@@ -1154,6 +1161,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		cause := n.stopCause(id)
 		if cause != proto.StopIdle && cause != proto.StopRestart {
 			return nil, refusal("a2a_session_busy", "A2A can resume a session only after an idle stop or restart", nil)
+		}
+		if route, hasRoute := parseRouteParam(params); hasRoute {
+			ctx = withSessionRoute(ctx, route)
 		}
 		params, err := json.Marshal(map[string]any{"resume_automatic": true, "resume_session_id": id,
 			"prompt": p.Text, "client_msg_id": p.ClientMsgID, "message_source": p.MessageSource, "supervision_instructions": p.SupervisionInstructions,
@@ -1318,6 +1328,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 	}
 	route, hasRoute := parseRouteParam(params)
+	if !hasRoute {
+		route, hasRoute = sessionRouteFrom(ctx)
+	}
 	if hasRoute {
 		ctx = withSessionRoute(ctx, route)
 		if route.Kind == proto.SessionRouteAppServer {

@@ -18,6 +18,14 @@ type SessionRouteEpoch string
 // older than the session's current fence or from a retired manager process (#12604).
 const CodeStaleRoute = "stale_route"
 
+// CodeDuplicateOp is returned by the devices manager's per-session message lane with delivered:"none" when a
+// concurrent write repeats an op_id/client_msg_id that is already active in that session's message lane (#12604).
+const CodeDuplicateOp = "duplicate_op"
+
+// CodeStaleInteraction is returned by the devices manager's per-session control lane with delivered:"none" when an
+// answer targets an interaction ID that has already been settled (#12604).
+const CodeStaleInteraction = "stale_interaction"
+
 // SessionRouteRef identifies one Persona-side route on a computer (#12604).
 type SessionRouteRef struct {
 	Kind SessionRouteKind `json:"kind"`
@@ -139,5 +147,24 @@ func (s *Session) SetRouteLease(lease *SessionRouteLease) {
 	}
 	h := s.hierarchy()
 	h.RouteLease = lease.Clone()
+	s.setHierarchy(h)
+}
+
+// ExternalTurn reports whether the session's active turn was started outside Persona (#12604).
+func (s *Session) ExternalTurn() bool {
+	if s.Hierarchy == nil {
+		return false
+	}
+	return s.Hierarchy.ExternalTurn
+}
+
+// SetExternalTurn marks whether the session's active turn was started outside Persona without mutating other copies
+// of the row. Setting false clears the field so ordinary rows omit "external_turn" on the wire.
+func (s *Session) SetExternalTurn(external bool) {
+	if s.ExternalTurn() == external {
+		return
+	}
+	h := s.hierarchy()
+	h.ExternalTurn = external
 	s.setHierarchy(h)
 }
