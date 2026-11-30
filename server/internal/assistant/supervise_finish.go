@@ -22,6 +22,10 @@ func (s *Service) promoteSupervision(self string) error {
 	if err := s.loadSupervisionHoldsLocked(ctx); err != nil {
 		return err
 	}
+	if pending, ok := b.pendingHolds[key]; ok {
+		pending.hold.Visible = true
+		b.pendingHolds[key] = pending
+	}
 	return s.promoteSupervisionLocked(ctx, key)
 }
 
@@ -138,9 +142,12 @@ func (s *Service) toolSupervisionFinish(ctx context.Context, self string, args j
 		b.mu.Unlock()
 		current := s.pendingSupervisionIsCurrent(ctx, key, pending)
 		b.mu.Lock()
-		// Take the latest visibility, but require the same attempt after the transcript read.
-		if latest := b.pendingHolds[key]; current && latest.hold.At == pending.hold.At && latest.hold.active(time.Now()) {
-			b.holds[key] = latest.hold
+		hold = b.holds[key]
+		latest := b.pendingHolds[key]
+		if current && !hold.active(time.Now()) && latest.hold.active(time.Now()) &&
+			latest.hold.At.Equal(pending.hold.At) && latest.clientID == pending.clientID && latest.machine == pending.machine {
+			hold = latest.hold
+			b.holds[key] = hold
 			b.holdsDirty = true
 			if err := s.saveSupervisionHoldsLocked(ctx); err != nil {
 				delete(b.holds, key)
@@ -151,7 +158,7 @@ func (s *Service) toolSupervisionFinish(ctx context.Context, self string, args j
 			defer s.publish(ctx)
 		}
 		hold = b.holds[key]
-		if hold.At != pending.hold.At {
+		if !hold.At.Equal(pending.hold.At) {
 			hold = supervisionHold{}
 		}
 	}
