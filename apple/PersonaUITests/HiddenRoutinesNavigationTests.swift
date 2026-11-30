@@ -49,7 +49,7 @@ final class HiddenRoutinesNavigationTests: XCTestCase {
     }
 
     private func scheduledTasks(_ app: XCUIApplication) -> XCUIElement {
-        app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Scheduled Tasks'")).firstMatch
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Scheduled Tasks' OR label BEGINSWITH '定时任务'")).firstMatch
     }
 
     @MainActor func testSidebarOmitsHiddenScheduledTasks() throws {
