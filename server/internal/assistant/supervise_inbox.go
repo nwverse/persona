@@ -110,7 +110,7 @@ func (s *Service) superviseInbox(ctx context.Context, items []*InboxItem, linked
 		if it.Agent == nil || it.Agent.TodoID != todos[i] || !afterAcceptance && !r.active && !r.needsUser {
 			continue // relinked meanwhile, or its task cannot hear it: the messages wait, uncounted
 		}
-		if forwarding && it.Agent.TaskMatchOf != "" {
+		if forwarding && it.Agent.TaskMatchOf != "" && it.Agent.TaskMatchOf == it.Last {
 			continue // the existing forwarding ledger owns high-confidence delivery; low confidence is a suggestion
 		}
 		if g, ok := inboxSignalOf(it, linked[it]); ok {

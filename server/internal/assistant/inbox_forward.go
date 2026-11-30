@@ -406,6 +406,9 @@ func (idx *inboxForwardTodoIndex) addChatWriters(rows []db.SentAsUser, allowed f
 		}
 	}
 	for _, row := range rows {
+		if row.RecalledAt != nil {
+			continue
+		}
 		feed, chat := wroteFeed(row)
 		ref, writer := outboundChatSession(row)
 		tasks := tasksByAgent[ref]
