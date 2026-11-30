@@ -45,6 +45,10 @@ func (d *DB) ExpireConversationInput(ctx context.Context, machine, session strin
 		if err := lockConversationDelivery(ctx, tx, machine, session, epoch, input); err != nil {
 			return err
 		}
+		// A drain delivering this very attempt holds its lease through the node call (#18578): its outcome settles it.
+		if err := requireNoInputDrainLease(ctx, tx, machine, session, input.ClientMsgID); err != nil {
+			return err
+		}
 		var due bool
 		if err := tx.QueryRow(ctx, `SELECT coalesce(claimed_at,created_at) <= $4 FROM conversation_inputs WHERE logical_machine=$1 AND logical_session=$2 AND client_msg_id=$3`, machine, session, input.ClientMsgID, cutoff).Scan(&due); err != nil {
 			return err
