@@ -112,13 +112,16 @@ func (b *relayBook) ownerNoticeTextLocked(sessionID string, now time.Time) strin
 		b.ownerNoticeAnnounced[ownerNoticeKey(sessionID, msg)] = struct{}{}
 	}
 
-	// Summarize the newest arrival by queue order (appends are arrival order; callers seed in arrival order and the
-	// queue rank selection only reorders delivery candidates, not the persisted slice order).
-	latest := fresh[len(fresh)-1]
+	// Summarize the timestamp-newest arrival. The queue slice is a delivery ordering, not an arrival log:
+	// frontLocked moves a rank-selected message to the head in place (a never-failed newer quote can jump ahead of
+	// an older quote still in its retry gap), and a hub restart reloads the reordered slice with the in-memory
+	// announced set reset. Taking the slice's last element could therefore label an older tail message "newest".
+	// Select by the message's event time (At; QueuedAt only fills a zero At) with a stable slice-order tie-break.
+	latest := newestOwnerQuote(fresh)
 	notice := ownerWaitingNotice{
 		Count:     len(quotes),
 		FromTitle: latest.FromTitle,
-		At:        latest.At,
+		At:        ownerQuoteTime(latest),
 		QuoteText: latest.Quote.Text,
 	}
 	if strings.TrimSpace(notice.FromTitle) == "" {
@@ -128,6 +131,30 @@ func (b *relayBook) ownerNoticeTextLocked(sessionID string, now time.Time) strin
 		notice.FromTitle = "the owner"
 	}
 	return renderOwnerWaitingNotice(notice, now)
+}
+
+// ownerQuoteTime is the event time used to order verified owner corrections: the relay's At (the owner message
+// time carried by the quote), falling back to QueuedAt for records that only stamped queue admission.
+func ownerQuoteTime(msg relayMsg) time.Time {
+	if !msg.At.IsZero() {
+		return msg.At
+	}
+	return msg.QueuedAt
+}
+
+// newestOwnerQuote returns the fresh verified quote with the latest event time. On equal timestamps the later
+// element of the queue slice wins, so the choice is deterministic for identical clocks and preserves arrival order
+// in the common case where At is monotonic.
+func newestOwnerQuote(msgs []relayMsg) relayMsg {
+	latest := msgs[len(msgs)-1]
+	latestAt := ownerQuoteTime(latest)
+	for i := len(msgs) - 2; i >= 0; i-- {
+		if at := ownerQuoteTime(msgs[i]); !at.Before(latestAt) {
+			latest = msgs[i]
+			latestAt = at
+		}
+	}
+	return latest
 }
 
 // renderOwnerWaitingNotice builds the block with a hard byte cap on the FINAL rendered string. Both variable fields
