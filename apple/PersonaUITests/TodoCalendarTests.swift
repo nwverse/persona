@@ -414,6 +414,35 @@ final class TodoCalendarTests: XCTestCase {
         app.buttons["sheet-close"].firstMatch.tap()
     }
 
+    /// A to-do due as late as 23:59 (#18857, the owner's report from a phone): its line runs past the day's end, and
+    /// the axis scrolled to its end shows it whole above the bar under it, with no pull past the end; on the day and a
+    /// phone's few days.
+    @MainActor func testALateToDoScrollsIntoSightWhole() throws {
+        guard let hub = ProcessInfo.processInfo.environment["PERSONA_MOCK_HUB"] else {
+            throw XCTSkip("needs scripts/mock/mock_hub.py (PERSONA_MOCK_HUB)")
+        }
+        continueAfterFailure = true
+        let late = Calendar.current.date(bySettingHour: 23, minute: 59, second: 0, of: .now)!
+        try resetReview(hub, to: late)
+        for mode in ["day", "week"] {
+            start(hub, ["-calendarStartsAt", mode])
+            let calendarSwitch = app.buttons["日历"]
+            XCTAssertTrue(calendarSwitch.waitForExistence(timeout: 60), mode)
+            if !calendarSwitch.isSelected { calendarSwitch.tap() }
+            let review = entry("检查 PR #42")
+            XCTAssertTrue(review.waitForExistence(timeout: 60), mode)
+            let axis = try XCTUnwrap(app.scrollViews.containing(.any, identifier: "todo.calendar.axis").allElementsBoundByIndex
+                .min { $0.frame.height < $1.frame.height }, mode)
+            for _ in 0..<4 { axis.swipeUp(velocity: .fast) }
+            sleep(2)
+            XCTAssertLessThanOrEqual(review.frame.maxY, axis.frame.maxY + 0.5, "\(mode): the line \(review.frame) past the axis \(axis.frame)")
+            XCTAssertGreaterThanOrEqual(review.frame.minY, axis.frame.minY - 0.5, "\(mode): \(review.frame) in \(axis.frame)")
+            shot("late-\(mode)")
+            app.terminate()
+        }
+        try resetReview(hub, to: Calendar.current.date(bySettingHour: 10, minute: 0, second: 0, of: .now)!)
+    }
+
     /// The axis pinched (#18857): together, the hours are at their shortest (40 pt); apart, taller, and kept on the device
     /// (the next launch opens with them). Launched without the zoom other tests start from.
     @MainActor func testPinchZoomsTheAxis() throws {

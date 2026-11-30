@@ -195,6 +195,9 @@ struct TodoCalendarTests {
         #expect(TodoCalendar.pinchedScroll(minutes: 30, y: 100, hour: 104, visible: 500) == 0)
         #expect(TodoCalendar.pinchedScroll(minutes: 23 * 60 + 50, y: 10, hour: 40, visible: 500) == 24 * 40 - 500)
         #expect(TodoCalendar.pinchedScroll(minutes: 12 * 60, y: 10, hour: 20, visible: 500) == 0)
+        // room under 24:00 for a line due at 23:59: half an hour's line and a margin
+        #expect(TodoCalendar.axisTail(hour: 52, rowMinutes: 30, margin: 16) == 42)
+        #expect(TodoCalendar.axisTail(hour: 150, rowMinutes: 30, margin: 16) == 91)
     }
 
     /// The levels' zoom (#18857): down, the level below comes small and the one above grows as it goes; up the other

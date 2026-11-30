@@ -256,6 +256,13 @@ nonisolated enum TodoCalendar {
         return min(max(base * factor, least), max(most, base))
     }
 
+    /// The room under 24:00 on the axis (#18857): a line's height (`rowMinutes` at an hour's height `hour`) and a
+    /// margin, so a to-do due as late as 23:59, whose line runs past the day's end, is in sight whole once the axis is
+    /// scrolled to its end.
+    static func axisTail(hour: Double, rowMinutes: Double, margin: Double) -> Double {
+        hour * rowMinutes / 60 + margin
+    }
+
     /// Where the axis is scrolled while it is pinched: the moment `minutes` that was between the fingers stays `y` below
     /// the top of the part in sight at an hour's height `hour`, within the day's height past that part (`visible`).
     static func pinchedScroll(minutes: Double, y: Double, hour: Double, visible: Double) -> Double {

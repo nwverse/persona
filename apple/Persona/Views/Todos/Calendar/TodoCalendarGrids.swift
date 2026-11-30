@@ -565,8 +565,9 @@ struct TodoCalendarTimeline: View {
                 guard var p = pinch else { return }
                 p.hour = zoomed(p.zoom * Double(value.magnification))
                 pinch = p
+                let tail = TodoCalendar.axisTail(hour: Double(p.hour), rowMinutes: rowMinutes, margin: Double(Theme.Space.l))
                 scroll.scrollTo(y: CGFloat(TodoCalendar.pinchedScroll(minutes: p.minutes, y: Double(p.y), hour: Double(p.hour),
-                                                                      visible: Double(axisFrame.height))))
+                                                                      visible: Double(axisFrame.height) - tail)))
             }
     }
 
@@ -654,7 +655,7 @@ struct TodoCalendarTimeline: View {
     private func scrollWhileHeld(_ way: Int) async {
         guard way != 0 else { return }
         while !Task.isCancelled {
-            let bottom = max(0, hour * 24 - axisFrame.height)
+            let bottom = max(0, axisHeight - axisFrame.height)
             let y = min(max(scrolled + CGFloat(way) * Theme.CalendarGrid.autoscrollStep, 0), bottom)
             if y != scrolled { scroll.scrollTo(y: y) }
             try? await Task.sleep(for: .milliseconds(16))
@@ -866,11 +867,11 @@ struct TodoCalendarTimeline: View {
                 let column = (geo.size.width - gutter) / CGFloat(max(days.count, 1))
                 ForEach(Array(days.enumerated()), id: \.offset) { i, day in
                     dayColumn(day, width: column, now: now)
-                        .calendarPlaced(CGRect(x: gutter + column * CGFloat(i), y: .zero, width: column, height: hour * 24))
+                        .calendarPlaced(CGRect(x: gutter + column * CGFloat(i), y: .zero, width: column, height: axisHeight))
                 }
             }
         }
-        .frame(height: hour * 24)
+        .frame(height: axisHeight, alignment: .top)
         // the moment across the other days of a week, faint (#18857, as the system Calendar's)
         .overlay(alignment: .topLeading) {
             if todayShown && days.count > 1 {
@@ -978,6 +979,11 @@ struct TodoCalendarTimeline: View {
     }
 
     private func y(_ minutes: Double) -> CGFloat { CGFloat(minutes / 60) * hour }
+
+    /// The axis's height: the day's hours and room under 24:00 (#18857), so a line due late in the evening (a 23:59
+    /// deadline runs half an hour past the day's end) scrolls into sight whole, its margin under it, with no pull past
+    /// the end.
+    private var axisHeight: CGFloat { hour * 24 + TodoCalendar.axisTail(hour: Double(hour), rowMinutes: rowMinutes, margin: Double(Theme.Space.l)) }
 
     /// A to-do's line in its day's column (#18857): its top edge at the time it is due, half an hour high, the column wide.
     private func rowFrame(_ start: Date, in day: Date, width: CGFloat) -> CGRect {
