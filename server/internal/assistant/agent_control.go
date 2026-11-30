@@ -1096,7 +1096,9 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 		if err != nil {
 			return "", err
 		}
-		text = fmt.Sprintf("Investigation findings version %d; review the list on the to-do before parking or closing.\n%s", version, clip(text, 1850))
+		if version > 0 {
+			text = fmt.Sprintf("Investigation findings version %d; review the list on the to-do before parking or closing.\n%s", version, clip(text, 1850))
+		}
 	}
 	if err := s.recordCriterionReports(ctx, t, machine, session, reports, now.UTC()); err != nil {
 		return "", err

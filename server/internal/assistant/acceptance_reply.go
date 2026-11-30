@@ -196,6 +196,25 @@ func (s *Service) acceptReply(ctx context.Context, messageID, text string, media
 			return true
 		}
 	}
+	if _, findingDrop := findingDropID(current.Reason); findingDrop {
+		s.reviewDismissals.actions.release(id)
+		result, err := s.answerDecisionText(ctx, id, current.AskedAt.UTC().Format(timeKeyLayout), text)
+		switch {
+		case errors.Is(err, errAcceptStore):
+			s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.T(l, "http-status.unavailable"))
+		case err != nil:
+			s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.T(l, "assistant-reports.accept_not_taken",
+				i18n.Args{"error": clip(oneLine(i18n.Localize(err, l)), 120)}))
+		case !result.taken:
+			s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.T(l, "assistant-feishu_cards.already_handled"))
+		default:
+			if cur, ok := s.askCopy(id); ok {
+				current = cur
+			}
+			s.chat().Note(ctx, larkhost.Target{}, messageID, withMediaDropped(l, acceptedNote(l, &current), media))
+		}
+		return true
+	}
 	if current.manualTerminalAnswer(text, t.Agents) {
 		s.reviewDismissals.actions.release(id)
 		s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.T(l, "assistant-reports.manual_terminal_resume"))
@@ -296,8 +315,9 @@ func withMediaDropped(l i18n.Lang, note string, media bool) string {
 // acceptResult is what came of one accept operation. The zero value means the round was not taken. undelivered is
 // non-nil only for a decision that was recorded and handed to its supervisor because no Agent could receive it.
 type acceptResult struct {
-	taken       bool
-	undelivered error
+	taken             bool
+	undelivered       error
+	supervisorHandled bool
 }
 
 func acceptSucceeded() acceptResult { return acceptResult{taken: true} }
@@ -365,12 +385,16 @@ func (s *Service) acceptTryAsDismissalLocked(ctx context.Context, id, card strin
 		return acceptResult{}, errAcceptStore
 	}
 	a, ok := b.asks[id]
+	findingDrop := false
+	if a != nil {
+		_, findingDrop = findingDropID(a.Reason)
+	}
 	resumeOwnerPass := ok && todoOK && ownerPassPending(a, t)
 	ownerCheck := todoOK && t.Supervision != nil && (t.Supervision.State == reviewUserCheck || resumeOwnerPass)
 	if !ok || a.AskedAt.IsZero() || !askedAt.IsZero() && !a.AskedAt.Equal(askedAt) ||
 		!a.AcceptedAt.IsZero() && !resumeOwnerPass || (todoOK && acceptAskStale(a, t)) || (card != "" && card != a.MessageID && !slices.Contains(a.Messages, card)) ||
 		decideAsk(a) && (a.Recommend == "" || todoOK && acceptAskEnded(a, t) || !a.RecheckAt.IsZero() || todoOK && ownerDecisionReturned(t.Supervision)) ||
-		byDefault && !(decideAsk(a) && a.Reversible && !a.Deadline.IsZero() && a.DueAt.IsZero() && !time.Now().Before(a.Deadline)) {
+		byDefault && (findingDrop || !(decideAsk(a) && a.Reversible && !a.Deadline.IsZero() && a.DueAt.IsZero() && !time.Now().Before(a.Deadline))) {
 		b.mu.Unlock()
 		return acceptResult{}, nil
 	}
@@ -520,6 +544,11 @@ func (s *Service) acceptTryAsDismissalLocked(ctx context.Context, id, card strin
 		}
 	case cp.Conclusion:
 		// Seen: the review already closed the task and told where it came from; "verified" is for deployed work.
+	}
+	if result.supervisorHandled {
+		if cur, ok := s.askCopy(id); ok {
+			cp = cur
+		}
 	}
 	if decideAsk(&cp) {
 		s.todoPushOver(id) // taken: its next push may ring

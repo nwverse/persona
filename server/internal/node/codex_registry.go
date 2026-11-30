@@ -1059,6 +1059,9 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *codexListPass) []prot
 			}
 			s.Capabilities.Send, s.Capabilities.Attach = t.parent == "", t.parent == ""
 			s.Capabilities.Approve, s.Capabilities.Interrupt = t.joined, t.turn != "" && t.parent == ""
+			if (t.status == proto.StatusWorking || t.status == proto.StatusBlocked) && t.externalTurn {
+				s.SetExternalTurn(true)
+			}
 			s.ReadOnlyReason = ""
 			if t.parent != "" {
 				s.ReadOnlyReason = "仅查看：这个子 Agent 由父 Agent 驱动"
@@ -1087,6 +1090,9 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *codexListPass) []prot
 					}
 					if summary.parent != "" && s.ParentThreadID == "" {
 						s.ParentThreadID = summary.parent
+					}
+					if (summary.status == proto.StatusWorking || summary.status == proto.StatusBlocked) && summary.externalTurn {
+						s.SetExternalTurn(true)
 					}
 				}
 			}

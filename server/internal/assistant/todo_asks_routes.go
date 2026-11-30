@@ -86,6 +86,10 @@ func (s *Service) postTodoAskAnswer(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, http.StatusForbidden, i18n.ErrEnglish("http-status.forbidden"))
 		return
 	}
+	ctx := r.Context()
+	if ownerFindingDropRequest(r) {
+		ctx = withOwnerFindingDrop(ctx)
+	}
 	var in assistantwire.TodoAskAnswer
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxTodoAnswerBody)).Decode(&in); err != nil && !errors.Is(err, io.EOF) {
 		writeTypedNothing(w, http.StatusBadRequest, "", err)
@@ -95,7 +99,7 @@ func (s *Service) postTodoAskAnswer(w http.ResponseWriter, r *http.Request) {
 		writeTypedNothing(w, http.StatusBadRequest, "", err)
 		return
 	}
-	ctx, id, askID := r.Context(), r.PathValue("id"), r.PathValue("ask")
+	id, askID := r.PathValue("id"), r.PathValue("ask")
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		writeTypedNothing(w, http.StatusServiceUnavailable, "", errTodosUnavailable)
 		return
@@ -245,7 +249,7 @@ func (s *Service) answerDecision(ctx context.Context, ask ownAsk, in assistantwi
 	if !result.taken {
 		return errAskStale
 	}
-	if result.undelivered != nil {
+	if result.undelivered != nil || result.supervisorHandled {
 		out.Delivered = "none"
 	}
 	return nil

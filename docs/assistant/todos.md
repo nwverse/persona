@@ -147,6 +147,7 @@ Server state is stored in the hub's Postgres database (read/written by the assis
 - `part_of` (text, NOT NULL, DEFAULT '') / `after_ids` (text[], NOT NULL, DEFAULT '{}'): the to-do whose request this one is a piece of, `''` for none, and the pieces of that request it waits for (JSON `part_of`, `after`; "Requests in pieces" below). Migration `0542` (manager side). Not foreign keys: the manager checks them when they are written, and a deleted to-do leaves an id the readers skip.
 - `restored_at` (timestamptz): when the owner last brought the to-do back from Inactive; `someday_until` (timestamptz): when a to-do the owner put off to Someday comes back, `NULL` while it is not put off, `9999-12-31` for Someday with no date. Neither is an edit: `updated_at` stays. Migration `0552` (manager side, #10226, "Restores and Someday" below).
 - `responsible` (jsonb, NULL): optional responsible party that is not a Persona-started Agent, `{"kind": "session" | "person", "name": string, "machine_id"?, "session_id"?}` (#12712); `NULL` when unset. A `CHECK` (`todos_responsible_valid`) enforces a valid `kind`, non-empty trimmed `name`, and string optional hints. When `responsible` is set and no Persona Agent is linked, derived state comes from `updated_at` (updated via `PATCH /api/v1/todos/{id}`, e.g. editing notes) rather than reading as `planned`, and the direction tree counts it the same way; linked Persona Agents take precedence whenever present. Migration `20261122023000_todo_responsible.sql` (manager side).
+- `external_run` (jsonb, NULL): an opt-in generic binding to one run in an external workflow system (#16160), `{"source", "run_id", "status", "summary"?, "url"?, "updated_at"}`; `NULL` when none is linked. `source` is a lowercase adapter-owned slug and `run_id` is opaque. `running` and `waiting` are active; `done`, `failed` and `cancelled` are terminal. A source + run id belongs to one to-do (`todos_external_run_identity`), an exact update is idempotent, an older `updated_at` never replaces a newer one, and a terminal run cannot become active again. The generic field carries no runner-specific concepts; an extension or runtime adapter maps its own API into it. Migration `20261130021830_todo_external_run.sql` (manager side).
 - (Not in the table) `stage`, `stage_kind`, `pr_url`, `pr_status`, `delivery`: stage strip, task kind, change link, observed PR facts and delivery-card location, stored in settings `assistant.todo_stages`, merged when reading to-dos ("Delivery"); `stage_done` is worked out from them when the to-do is listed (below). `pr_url` comes from the full PR or merge request link in an Agent's reply; a PR named by number alone ("PR #7350", or "#7350" in a reply that speaks of a PR) becomes a full GitHub URL when its repository is known without guessing: the task's own PRs, the one repository the reply or the to-do's title or notes link, or the repository earlier full links from the same repository root on that computer showed (settings `assistant.repo_roots`, `assistant/pr_number_ref.go`, #7921). Anything ambiguous records nothing.
   Number-only references are recorded only after GitHub confirms a pull request, normally through the issue response's non-null `pull_request` field (#8248). An issue URL alone is not a delivery PR. If acceptance encounters a stale PR record and verification fails, it removes that record only after confirming an ordinary issue or a missing item with readable PR access; remaining PRs still pass the same delivery gate. A 404 from an inaccessible repository, permission failures, rate limits and transient errors do not discard the record. Item-level 404/422 responses do not pause unrelated PR checks.
   A complete final closeout's explicit `artifact: pr` outranks incidental PR numbers or URL artifacts elsewhere in that reply; full PR links, `#N`, `N` and `owner/repo#N` are supported. The reference must be the artifact itself, not a URL embedded in an annotation, quote, fenced example, document or ordinary reference. A closeout without a PR artifact does not fall back to incidental PR prose. Before accepting, the hub reads only the active linked agents' latest full turns, rejects peer, side-conversation, injected and unrelated-request evidence, and applies the normal merge/deployment gate to a recovered explicit PR even when the stored link is a different, valid PR. It never promotes an unproven link from saved reference history. If every active agent's own final record says `status="done"`, `merged="n/a"` and `deployed="n/a"` with a non-PR artifact, the task has no PR delivery: remove the contaminated current/history links and stale delivery hold, then check the original task criteria. Missing or duplicate applicability fields, unreadable or unrelated turns, malformed artifacts, and conflicting explicit deliveries cannot establish that exception. Legacy progress without a closeout keeps its existing link detection; normal polling still never fetches a transcript for a clipped preview. A recognizable full PR URL in `task_review.link` is checked ahead of the stored link and remains subject to the gate; an issue URL or number alone is not a PR override.
@@ -290,6 +291,8 @@ Link/release semantics:
 | DELETE | `/api/v1/todos/{id}/spaces/{mid}/{space...}` | Unlink the project (physically delete this project's space-linked Agents under the to-do) → `{"ok": true}`; missing 404; read-only role 403 |
 | PUT | `/api/v1/todos/{id}/agents/{mid}/{sid}` | Link an existing Agent (no message) → `{"ok": true}`; clears `dismissed_at`; completed to-do cannot be linked (409); missing 404; read-only role 403; an extension's token gets, for an Agent its computer does not list, 404 `machine_not_found` when the computer is not one of the hub's, 503 `machine_offline` with `Retry-After` when it is off, and 409 `agent_not_listed` with `Retry-After` when it is on (#10941, #12216) |
 | DELETE | `/api/v1/todos/{id}/agents/{mid}/{sid}` | Remove Agent (soft removal: sets `released_at` and `dismissed_at`, excluded from API and never automatically relinked) → `{"ok": true}`; missing 404; read-only role 403 |
+| PUT | `/api/v1/todos/{id}/external-run` | Link or update the generic external workflow run under `todos_v2` → `{"todo": Todo, "changed": bool}`. Body `{"source", "run_id", "status", "summary"?, "url"?, "updated_at"}` (`TodoExternalRun` in `schema/wire/todo-external-run.schema.json`). `running`/`waiting` count as working; `done` moves a supervised task to review; `failed`/`cancelled` wake its supervisor for follow-up. An identical repeat is a 200 no-op. A different run already linked is 409 `external_run_linked`; an older time is 409 `external_run_stale`; the same time with different fields is 409 `external_run_conflict`; a terminal run cannot change again (409 `external_run_terminal`), and a later attempt uses a new `run_id`. A closed to-do 409 `todo_closed`; missing 404; read-only role 403; `todos_v2` off 409 `todos_v2_required` |
+| DELETE | `/api/v1/todos/{id}/external-run` | Unlink the external run without deleting the to-do → `{"todo": Todo, "changed": bool}`; no binding is an idempotent 200 with `changed: false`; missing 404; read-only role 403; `todos_v2` off 409 `todos_v2_required` |
 | PUT / DELETE | `/api/v1/todos/{id}/seen` | The owner saw it in Just finished (`PUT`: Got it, or opening it, #5707) or not (`DELETE`: Undo) → `{"todo": Todo}` with `seen_at` set or gone; `updated_at` does not move; `{"type":"todos"}` is broadcast; missing 404; read-only role 403 (`docs/assistant/todo-status-sop.md` "Seen") |
 | PUT | `/api/v1/todos/{id}/restored` | The owner brought an inactive to-do back (Restore, #10226) → `{"todo": Todo}` with `restored_at` now; `updated_at` does not move; `{"type":"todos"}` is broadcast; missing 404 `todo_not_found`; read-only role 403; to-dos not loaded yet 503 ("Restores and Someday") |
 | PUT / DELETE | `/api/v1/todos/{id}/someday` | The owner put an open to-do off to Someday (`PUT {"until"?}`, #10226: until an RFC 3339 time ahead, or with no body or `null` with no date) or took it out (`DELETE`) → `{"todo": Todo}` with `someday_until` set or gone; `updated_at` does not move; `{"type":"todos"}` is broadcast; an `until` not ahead, later than `9999-12-31T00:00:00Z` or unreadable 400 `someday_until`; `PUT` on a closed to-do 409 `todo_closed`; missing 404 `todo_not_found`; read-only role 403; to-dos not loaded yet 503 ("Restores and Someday") |
@@ -316,6 +319,22 @@ edge still names its prerequisite after a Labs rollback. The `GET /api/v1/todos/
 `repos` and `by_todo` shape under `todos_v2`. Its position labels are display context, and entries give the observed
 `conflicts`, `head_oid` and `checked_at`. Saved merge-train rows remain in storage, while Agents coordinate the work.
 
+### Generic external runs (#16160)
+
+`external_run` is for work a to-do tracks in a workflow system outside Persona. Core stores only
+`source`, `run_id`, `status`, optional `summary` / `url`, and the runner's `updated_at`; it has no repository, CLI,
+workflow, job or vendor-specific fields. An extension or runtime adapter owns the translation from its own API.
+
+The binding is opt-in and gated by `todos_v2`. A to-do without one keeps its existing JSON, counts and wording.
+`running` and `waiting` project as working and keep the to-do out of idle and inactive states. `done` is finished work
+awaiting review; `failed` and `cancelled` remain open for follow-up. For a supervised task, an active-to-terminal
+update also wakes the existing supervisor path (`review` for `done`, `idle` for a failed or cancelled run), so the
+supervisor and the list agree. A terminal run is final; a retry or later attempt links a new `run_id`.
+
+`source + run_id` identifies one run across all to-dos. Updates are ordered by `updated_at`: an identical replay is a
+no-op, an older timestamp is refused instead of regressing state, and the same timestamp with different content is a
+conflict. Unlinking removes only this binding and leaves the to-do, its notes, Agents and history intact.
+
 ### Session decoration fields
 In session lists (`GET /api/v1/sessions` and WebSocket `sessions` pushes), hub injects to-do fields using the assistant snapshot's report (`todos.links`):
 ```jsonc
@@ -338,6 +357,30 @@ The internal `spawn_from` field carried in session reports is stripped before hu
 - Linking to a completed to-do: 409 Conflict. Binding a chat thread another to-do holds: 409 Conflict.
 - Assistant disconnected: 503 `assistant_offline` (to-do APIs and create/send with `todo_id`).
 - Read-only role (e.g. paired Apple Watch, `role: "answer"`): every to-do write API (POST / PATCH / DELETE / PUT), plus create/send with `todo_id`, returns 403 Forbidden.
+
+### Board read contract
+
+This contract serves to-do clients that render the same status, actions and counts across devices. For a row with
+stored state, the v2 projection uses the lifecycle and execution section table and the active blocker edges.
+Bound session data supplies display text and evidence for the current ask. The legacy view covers earlier rows
+without stored axes and the rollback layout. An open to-do with idle local execution can use its explicitly
+bound external run's recorded status. A detail read projects the target and its direct hierarchy, with
+blocker labels looked up by ID. Rank belongs to a list section, so a single detail has rank zero.
+
+- `board.project_groups` partitions the complete board by effective direction, then explicit project or the
+  bound repository set. Each to-do belongs to one group. Its counts describe that group's membership, including
+  folded rows. A repository set retains every binding.
+- `primary_wait` carries the chosen wait and its typed target. A pull request is identified by `repo_key` and
+  `pr_number`, independent of captions and catalog bindings. `repo_id` identifies the matching binding when
+  present. A wait may also identify a target to-do or the persisted blocker edge.
+- `board.pending_decisions` contains current answerable batch decisions. Each candidate's `ask_id` and
+  `asked_at` can be sent as `expected_ask_id` and `expected_asked_at`.
+- The complete list and assistant settings expose `settings_revision` for the effective to-do settings and
+  `todo_contract` for backend capabilities. The layout setting is independent of capability advertisement.
+  A merged list advertises the common capabilities and includes settings revisions by manager.
+- PATCH, both seen operations and DELETE can return a `summary` and signed board `counts` deltas. Apply counts
+  only when `base_count_revision` matches that manager's loaded count revision, then keep `count_revision`.
+  A merged board lists `count_revisions_by_manager`. A missing delta calls for a list refresh.
 
 ## Whole-project linking and automatic linking
 
@@ -991,7 +1034,7 @@ The Web Decision Queue groups open, answerable decisions with options. `POST /ap
 from an earlier question yields a 409 for that item and the other items are processed. Older clients that omit both
 continue to answer the question waiting at submission.
 
-- **Ask in main chat** ([#14880](https://github.com/nwverse/persona/issues/14880), Web) lets the owner ask about a pending task review decision from Needs you, the linked Agent page, or a direction's tray. It opens the owning assistant's main chat and attaches a removable quote to the existing composer. Direction cards also go to main, where the owner can discuss decisions escalated from different directions. The quote carries the task title and to-do ID, the question, each option and its consequences, the recommendation, and context asking Persona to leave the decision open. The owner can keep typing in the same draft. Sending uses the chat outbox and leaves the round and its deadline in place. **Other…** still routes a free-text answer to the task.
+- **Ask in main chat** ([#14880](https://github.com/nwverse/persona/issues/14880), Web) lets the owner ask about a pending task review decision from Needs you, the linked Agent page, or a direction's tray. It opens the owning assistant's main chat and attaches a removable quote to the existing composer. Direction cards also go to main, where the owner can discuss decisions escalated from different directions. The quote carries the task title and to-do ID, the question, each option and its consequences, the recommendation, and context asking Persona to leave the decision open. The owner can keep typing in the same draft. Sending uses the chat outbox and leaves the round and its deadline in place. The inline custom-instruction input directly below the option buttons still submits a free-text answer to the task.
 
 - **A decision or nothing**: `task_review` with `needs_user` is refused unless it carries `why_owner` (`irreversible`, `visible_to_others`, `priority`, `acceptance` or `only_owner_knows`: why only the owner can decide), `reason` (one sentence: what is to be decided), `recommend`, `options` (2 to 4 of `{label, leads_to}`, the recommended one first; the hub moves it first if the review did not) and `cost_of_waiting` (one sentence). The refusal names everything missing and says what to do when nothing needs the owner: decide it and send the Agent on, send the work back, or close the task. A task that only waits for something is not a decision. A third `rework` is refused the same way unless it carries these fields, in which case it becomes the decision. The ledger's review keeps the fields (`supervision.reviews[]`), with the decision's `deadline` and `reversible` as the review gave them (absent when it gave none, and on reviews from before they were kept), so they can still be read once the decision is made.
 - **Self-contained**: the hub, not the model, adds where the task came from and where it stands, read when the decision is asked. `from`: the origin conversation (`main` for the main chat, else its `title` when it has a name of its own), the to-do's creation time, and the owner's message that led to the work: the one the task's brief froze at dispatch (`request`, with its time; `docs/assistant/unified-entry.md` "Briefs"), else, for a task whose brief does not know, the first message the owner typed to the task (the first `routed` chat-activity entry with neither `from` nor `relay`, from before the task's first review). A to-do with no such message is `by_assistant` (with `started_by` when its brief says who: `assistant`, `leader`, `routine`, `hub`) and names that actual origin: the assistant, a leader conversation, a routine, or Persona itself; an unknown non-owner origin keeps the assistant fallback rather than guessing an owner message. `stands`: the latest Agent's closeout when it wrote one (what it did, else what is missing, what it waits for, what it verified), else its work line. Both are on the to-do's `ask`, in the decision push and on the Lark card, next to each option with what it leads to and the cost of waiting.
@@ -1064,19 +1107,34 @@ originating to-do end the old wait. Owner decisions and acceptance keep their ex
 
 ## Multi-issue investigation reports
 
-Use `task_plan.multi_issue_report` when the task investigates multiple issues and returns a report. A worker can also
-declare actionable findings with `report_to_supervisor.findings` on a done or blocked report. Each finding has a stable
-`id`, a short `summary`, a concrete `next` action, and a `source` such as a report section. Use `findings: []` when the
-current report adds no findings. Earlier findings stay on the task until they are accounted for.
+Use `task_plan.multi_issue_report` when the task investigates multiple issues and returns a report. Only that explicit
+opt-in accepts `report_to_supervisor.findings`: an ordinary task refuses non-empty findings and ignores `findings: []`,
+so incidental report fields cannot create a findings gate. Each finding has a stable `id`, a short `summary`, a
+concrete `next` action, and a `source` such as a report section. On an opted-in task, `findings: []` records a report
+with no new findings. Earlier findings stay on the task until they are accounted for.
 
-The supervisor reads the list using `task_review` with `verdict: "findings"`. Submit the displayed version in
-`findings_review` and record dispositions by ID. This confirms the current report without moving the task. A follow-up
-must be an independent supervised to-do with the finding's exact `next` action in its `done_when`—either still open or
-already completed with that criterion met by a supervisor. A single finding
-may remain on the parked task when its `wait_target` matches the validated external park evidence. Resolved findings carry
-`done_evidence` backed by a supervisor check for that exact next action in the current `done_when` or in a completed
-independent supervised follow-up to-do. Submit the same evidence in `checks` with the findings review if the check is new. For an owner decision, add a child to-do with `part_of` set to the investigation, then use `task_review needs_user` on that child with the exact `next` action as its reason. Record the child ID as `needs_user_todo_id`. Its card stays answerable when the investigation is accepted. An owner's explicit drop can be recorded in the to-do's decision history as question
-`Drop investigation finding <id>?`, choice `Drop`, and a reason, then referenced by `owner_drop_decision_id`.
+The supervisor reads the list using `task_review` with `verdict: "findings"`. `todo_get` prints each decision's ID so a
+supervisor can reference it. Submit the displayed version in `findings_review` and record dispositions by ID. This
+confirms the current report without moving the task. A follow-up may use the legacy single `follow_up_todo_id`, or
+`follow_up_todo_ids` for a split; the two are mutually exclusive. Every receiver must be an independent supervised to-do,
+open or already completed, and explicitly bound to the finding by `part_of` equal to the investigation, the exact
+`next` action in its `done_when`, or an explicit copy of that action in its title or notes. This allows a receiver in
+another direction or under another supervisor to use its own criteria without making unrelated to-dos count. A single
+finding may remain on the parked task when its `wait_target` matches the validated external park evidence.
+
+`done_evidence` is recorded directly as a supervisor check once the finding's exact `next` action is in the task's
+current `done_when`; the same evidence does not also need a byte-identical `checks` entry. If the action is not in
+`done_when`, the review names `task_scope` as the fix, unless a completed bound follow-up already proves it. A
+contradictory `checks` entry with `met: false` for that action refuses the findings review.
+
+For an owner decision, add a child to-do with `part_of` set to the investigation, then use `task_review needs_user` on
+that child with the exact `next` action as its reason. Record the child ID as `needs_user_todo_id`. Its card stays
+answerable when the investigation is accepted. An owner's explicit drop can be recorded in the to-do's decision history
+as question `Drop investigation finding <id>?`, choice `Drop`, and a reason, then referenced by
+`owner_drop_decision_id`. An authenticated owner app answering that card through `/accept`, the to-do ask route or the
+batch route mints the required owner provenance; `task_decided`, extensions, automatic defaults and unverified callers
+do not. Finding-drop answers are never forwarded to the worker Agent: the decision is recorded for the supervisor, the
+card says so, and an immediate handoff carries its ID and chosen option.
 
 Manual and automatic parking, acceptance (including `user_check`), owner Pass and other completion paths check the current report. A
 new working turn can mark a recorded report stale while keeping its disposition history. On an open task, the current
@@ -1287,7 +1345,7 @@ The line is "New decision: …", "3 new decisions: …", "An agent finished a tu
 (#5279, step 5.) The extensions are told of the to-dos too, through two events (`todo.changed`, `todo.decision`; [extensions.md](../extensions/extensions.md) "To-do events"): the ones that subscribed and were granted `todos.read` (the read scope that already lets them call `GET /api/v1/todos`), so a connector extension can post into a thread it owns as the user. Nothing needs a binding: they go for every to-do. `assistant/todo_events.go`.
 
 - **`todo.decision`** is sent from `insertDecision`, the one place every decision is written through, so every source is told (the thread's own too, with `source: "thread"`).
-- **`todo.changed`** is not hung on the writers. Whenever the to-dos change (`todosChanged`, what tells the apps) a timer of one second starts; at its end the to-dos are compared with what the extensions were last told of (title, done or failed to start, bound thread), and a to-do created, deleted or different is told once. A new way to change a to-do cannot forget it, and several changes inside the second are one event. The baseline is taken when the to-dos are loaded, so nothing is told of the ones found there.
+- **`todo.changed`** is not hung on the writers. Whenever the to-dos change (`todosChanged`, what tells the apps) a timer of one second starts; at its end the to-dos are compared with what the extensions were last told of (title, done or failed to start, supervisor, bound thread, responsible party and generic external run), and a to-do created, deleted or different is told once. A new way to change a to-do cannot forget it, and several changes inside the second are one event. The baseline is taken when the to-dos are loaded, so nothing is told of the ones found there.
 
 ### Opening a to-do from a topic
 

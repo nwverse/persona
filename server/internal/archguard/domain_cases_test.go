@@ -223,6 +223,14 @@ func TestDomainRuleCases(t *testing.T) {
 		{"a getter with a dummy parameter", core("// Note is a note. The zero Note is none.\ntype Note struct {\n\ttitle Tag\n\tbody  Tag\n}\n\n" +
 			"// Tag is a tag. The zero Tag is none.\ntype Tag struct{ tag uint8 }\n\n" +
 			"// Title hands the title out.\nfunc (n Note) Title(_ Tag) Tag { return n.title }\n"), []string{"core-accessor"}},
+		{"multi-statement getter bodies in a core (switch, guard, named return)", core("// Note is a note. The zero Note is none.\ntype Note struct {\n\ttitle Tag\n\tbody  Tag\n}\n\n" +
+			"// Tag is a tag. The zero Tag is none.\ntype Tag struct{ tag uint8 }\n\n" +
+			"func (n Note) guard() {}\n\n" +
+			"// GuardedTitle hands out a field after a guard call.\nfunc GuardedTitle(n Note) Tag {\n\tn.guard()\n\treturn n.title\n}\n\n" +
+			"// SwitchedTitle hands out a field in every switch branch.\nfunc SwitchedTitle(a, b Note) Tag {\n\tswitch {\n\tcase a == b:\n\t\treturn a.title\n\tdefault:\n\t\treturn b.body\n\t}\n}\n\n" +
+			"// OverwrittenNamed overwrites a named result before naked return, so it is not a getter.\nfunc OverwrittenNamed(n Note) (out Tag) {\n\tout = n.title\n\tvar zero Tag\n\tout = zero\n\treturn\n}\n\n" +
+			"// MaybeBody returns self on one branch, so not every return hands a field out.\nfunc (n Note) MaybeBody(other Note) Note {\n\tif n == other {\n\t\treturn n\n\t}\n\treturn other\n}\n"),
+			[]string{"core-accessor", "core-accessor"}},
 		{"Decide with a sealed Command passes", plantedDirs(t, "internal/assistant/inbox/item"), []string{}},
 		{"another package's interface as a parameter", merged(fleet, core("import \"github.com/nwverse/persona/server/internal/agentref\"\n\n"+
 			"// Tag is a tag. The zero Tag is none.\ntype Tag struct{ tag uint8 }\n\n"+
@@ -249,6 +257,42 @@ func TestDomainRuleCases(t *testing.T) {
 			app("internal/assistant/sample", "", ""), map[string]string{"internal/assistant/sample/sample_test.go": "package sample\n\n" +
 				"import (\n\t\"github.com/nwverse/persona/server/internal/agentref\"\n\t\"github.com/nwverse/persona/server/internal/" +
 				"agentref/agentrefadapt\"\n)\n\nfunc wire(r agentref.Ref) { _ = agentrefadapt.Wire(r) }\n"}), []string{}},
+		{"calls on a core's package variable, chained aliases, index and type method expression", merged(
+			pkgFiles("internal/assistant/legacycore", "core",
+				"// Parser parses items. The zero Parser is idle.\ntype Parser struct{ parser uint8 }\n\n"+
+					"// ParseItem parses an item.\nfunc (p Parser) ParseItem() Parser { return p }\n\n"+
+					"// RestoreItem restores an item.\nfunc (p Parser) RestoreItem() Parser { return p }\n\n"+
+					"// Describe describes the parser.\nfunc (p Parser) Describe() bool { return false }\n\n"+
+					"// Holder wraps a parser. The zero Holder is idle.\ntype Holder struct{ Holder Parser }\n\n"+
+					"// Default is a package var.\nvar Default Parser\n\n"+
+					"// Holders is a slice package var.\nvar Holders []Holder\n"),
+			app("internal/assistant/caller", "\"github.com/nwverse/persona/server/internal/assistant/legacycore\"",
+				"var aliasB = aliasA\nvar aliasA = legacycore.Default\n\n"+
+					"type fakeParser struct{}\nfunc (fakeParser) ParseItem() {}\n\n"+
+					"func call() {\n"+
+					"\t_ = legacycore.Default.ParseItem()\n"+
+					"\t_ = legacycore.Holders[0].Holder.RestoreItem()\n"+
+					"\t_ = aliasB.ParseItem()\n"+
+					"\t_ = (*legacycore.Parser).RestoreItem(&legacycore.Default)\n"+
+					"\t_ = legacycore.Default.Describe()\n"+
+					"\tif aliasA := (fakeParser{}); true { aliasA.ParseItem() }\n"+
+					"\t_ = aliasA.ParseItem()\n"+
+					"}\n\n"+
+					"func shadowed(aliasA fakeParser) { aliasA.ParseItem() }\n"),
+			map[string]string{
+				"internal/assistant/caller/other.go": "package caller\n\nvar aliasC = aliasB\n\nfunc callFromOtherFile() {\n\t_ = aliasC.ParseItem()\n}\n",
+			},
+		), []string{"core-exported-field", "core-field-name", "core-package-var", "core-package-var",
+			"out-parse-call", "out-parse-call", "out-parse-call", "out-parse-call", "out-parse-call", "out-parse-call"}},
+		{"calls on a core's package variable from its adapter pass", merged(
+			pkgFiles("internal/assistant/legacycore", "core",
+				"// Parser parses items. The zero Parser is idle.\ntype Parser struct{ parser uint8 }\n\n"+
+					"// ParseItem parses an item.\nfunc (p Parser) ParseItem() Parser { return p }\n\n"+
+					"// Default is a package var.\nvar Default Parser\n"),
+			pkgFiles("internal/assistant/legacycore/legacycoreadapt", "adapter",
+				"import \"github.com/nwverse/persona/server/internal/assistant/legacycore\"\n\n"+
+					"func Parse() legacycore.Parser { return legacycore.Default.ParseItem() }\n"),
+		), []string{"core-package-var"}},
 		// A call written as a statement drops its results when the parsed declarations say it has some: another
 		// core's method, an interface method; one they cannot tell (the standard library's, a name declared both
 		// ways) is left alone.
@@ -293,6 +337,30 @@ func TestDomainRuleCases(t *testing.T) {
 			"func Put(w fleetcount.Why, rows assistantwire.Rows) error { return rows.Put(assistantwire.Row{}) }\n\n"+
 				"func Fill(w fleetcount.Why, r *assistantwire.Row) {}\n\n"+
 				"func Rows(w fleetcount.Why) (assistantwire.Rows, []assistantwire.Row) { return nil, nil }\n"), []string{}},
+		{"contract types holding any or interface{} are refused as results and parameters", adapt(contract(""+
+			"// Bag is a map of untyped values.\ntype Bag map[string]any\n\n"+
+			"// Empty is a named empty interface.\ntype Empty interface{}\n\n"+
+			"// Wrap holds a slice of any.\ntype Wrap struct { Items []any }\n\n"+
+			"// EmbedAny embeds any in an interface.\ntype EmbedAny interface { any }\n\n"+
+			"// EmbedEmpty embeds interface{} in an interface.\ntype EmbedEmpty interface { interface{} }\n"),
+			"func ReturnBag(w fleetcount.Why) assistantwire.Bag { return nil }\n\n"+
+				"func ReturnEmpty(w fleetcount.Why) assistantwire.Empty { return nil }\n\n"+
+				"func ReturnWrap(w fleetcount.Why) assistantwire.Wrap { return assistantwire.Wrap{} }\n\n"+
+				"func ReturnEmbedAny(w fleetcount.Why) assistantwire.EmbedAny { return nil }\n\n"+
+				"func ReturnEmbedEmpty(w fleetcount.Why) assistantwire.EmbedEmpty { return nil }\n\n"+
+				"func TakeBag(w fleetcount.Why, b assistantwire.Bag) {}\n\n"+
+				"func TakeWrap(w fleetcount.Why, x assistantwire.Wrap) {}\n\n"+
+				"func TakeEmbedAny(w fleetcount.Why, e assistantwire.EmbedAny) {}\n\n"+
+				"func TakeEmbedEmpty(w fleetcount.Why, e assistantwire.EmbedEmpty) {}\n"),
+			[]string{
+				"adapter-exported-result", "adapter-exported-result", "adapter-exported-result",
+				"adapter-exported-result", "adapter-exported-result", "adapter-exported-result",
+				"adapter-exported-result", "adapter-exported-result", "adapter-exported-result",
+			}},
+		{"contract struct with json.RawMessage and unexported any passes", adapt(contract("import \"encoding/json\"\n\n"+
+			"// Envelope holds raw JSON bytes and an unexported any.\ntype Envelope struct {\n\tRaw    json.RawMessage\n\thidden any\n}\n"),
+			"func Encode(w fleetcount.Why) assistantwire.Envelope { return assistantwire.Envelope{} }\n\n"+
+				"func Decode(w fleetcount.Why, e assistantwire.Envelope) {}\n"), []string{}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			got, findings, _ := domainCase(t, c.files, []string{"internal/assistantwire"})

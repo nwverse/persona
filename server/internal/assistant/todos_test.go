@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -39,6 +40,7 @@ func todoTestDB(t testing.TB) *db.DB {
 	if err := database.TruncateForTest(context.Background()); err != nil {
 		t.Fatal(err)
 	}
+	limitTestPool(t, database)
 	return database
 }
 
@@ -959,23 +961,24 @@ func TestAutoDoneThenRetitleKeepsTheNewTitle(t *testing.T) {
 	}
 }
 
-// A failed start recorded after the judgment's close: memory keeps its start error, as the store has it.
-func TestAutoDoneThenFailKeepsTheStartError(t *testing.T) {
+// A failed start that arrives after the judgment's close is refused: a completed to-do does not fail (#18538). The
+// store keeps the close without a start error, and memory agrees with it.
+func TestAutoDoneThenFailKeepsTheClose(t *testing.T) {
 	database := todoTestDB(t)
 	st := &pausingAutoDoneStore{DB: database, stored: make(chan struct{}), release: make(chan struct{})}
 	e := newTodoEnv(t, st)
 	todo := e.create("修")
 	var failErr error
 	raceAutoDone(t, e, st, todo.ID, func() { failErr = e.s.failTodo(context.Background(), todo.ID, "agent did not start") })
-	if failErr != nil {
-		t.Fatal(failErr)
+	if !errors.Is(failErr, db.ErrTodoCompleted) {
+		t.Fatalf("failTodo after the close = %v, want %v", failErr, db.ErrTodoCompleted)
 	}
 	rows, err := database.ListTodos(context.Background())
-	if err != nil || len(rows) != 1 || rows[0].StartError != "agent did not start" {
+	if err != nil || len(rows) != 1 || rows[0].DoneAt == nil || rows[0].StartError != "" {
 		t.Fatalf("store = %+v %v", rows, err)
 	}
-	if got := e.get(todo.ID); got.StartError != "agent did not start" {
-		t.Fatalf("memory start error %q; want the store's %q", got.StartError, rows[0].StartError)
+	if got := e.get(todo.ID); got.DoneAt == nil || got.StartError != "" {
+		t.Fatalf("memory done %v, start error %q; want the store's close and no start error", got.DoneAt != nil, got.StartError)
 	}
 }
 
@@ -1024,5 +1027,22 @@ func TestDelayedDoneCreationStoreKeepsManualChoice(t *testing.T) {
 	got := todoNow(s, "t_done")
 	if got.DoneAt == nil || len(got.Agents) != 1 || got.Agents[0].SessionID != "s_exact" {
 		t.Fatalf("done creation after the guarded store write = %+v", got)
+	}
+}
+
+// limitTestPool caps database's pool at PERSONA_TEST_DB_MAX_CONNS connections when it is set (#18578): with 1, any
+// path that holds a transaction across a node call or re-enters the store fails at once instead of only under load.
+func limitTestPool(t testing.TB, database *db.DB) {
+	t.Helper()
+	raw := os.Getenv("PERSONA_TEST_DB_MAX_CONNS")
+	if raw == "" {
+		return
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 1 {
+		t.Fatalf("PERSONA_TEST_DB_MAX_CONNS=%q", raw)
+	}
+	if err := database.LimitPoolForTest(context.Background(), int32(n)); err != nil {
+		t.Fatal(err)
 	}
 }

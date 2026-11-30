@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -14,8 +15,10 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // codexMultipleAppServersReason matches the read-only reason a node emits when several app-server instances of one
@@ -38,7 +41,7 @@ type routeEpochGen struct {
 	seq    atomic.Uint64
 }
 
-func (g *routeEpochGen) next() proto.SessionRouteEpoch {
+func (g *routeEpochGen) prefixID() string {
 	g.once.Do(func() {
 		var b [6]byte
 		if _, err := rand.Read(b[:]); err == nil {
@@ -47,7 +50,27 @@ func (g *routeEpochGen) next() proto.SessionRouteEpoch {
 			g.prefix = fmt.Sprintf("%x", time.Now().UTC().UnixNano())
 		}
 	})
-	return proto.SessionRouteEpoch(fmt.Sprintf("%s:%d", g.prefix, g.seq.Add(1)))
+	return g.prefix
+}
+
+func (g *routeEpochGen) next() proto.SessionRouteEpoch {
+	return proto.SessionRouteEpoch(fmt.Sprintf("%s:%d", g.prefixID(), g.seq.Add(1)))
+}
+
+type routeFenceNotice struct {
+	SessionID string                  `json:"session_id"`
+	Route     *proto.SessionRouteRef  `json:"route,omitempty"`
+	Epoch     proto.SessionRouteEpoch `json:"route_epoch"`
+}
+
+func (m *Machine) sendRouteFences(fences []routeFenceNotice) {
+	for _, f := range fences {
+		raw, err := json.Marshal(f)
+		if err != nil {
+			continue
+		}
+		m.queueNote(nodeproto.EventRouteFence, raw)
+	}
 }
 
 type routeLeaseEntry struct {
@@ -177,15 +200,71 @@ func pinMatchesSingleRow(s *proto.Session, pin proto.SessionRouteRef) bool {
 // Caller holds m.mu.
 func (m *Machine) clearRouteLeasesLocked() {
 	m.routeLeases.leases = nil
+	m.sessionAliases = nil
+	m.lanes.clearExternal()
+}
+
+// updateSessionAliasesLocked refreshes m.sessionAliases from the aliases reported on list. Zero allocations when no
+// listed session carries aliases. Caller holds m.mu.
+func (m *Machine) updateSessionAliasesLocked(list []proto.Session) {
+	hasAliases := false
+	for i := range list {
+		if list[i].Hierarchy != nil && len(list[i].Hierarchy.Aliases) > 0 {
+			hasAliases = true
+			break
+		}
+	}
+	if !hasAliases {
+		m.sessionAliases = nil
+		return
+	}
+	aliases := make(map[string]string)
+	for i := range list {
+		s := &list[i]
+		if s.SessionID == "" || s.Hierarchy == nil || len(s.Hierarchy.Aliases) == 0 {
+			continue
+		}
+		for _, a := range s.Hierarchy.Aliases {
+			if a != "" && a != s.SessionID {
+				aliases[a] = s.SessionID
+			}
+		}
+	}
+	if len(aliases) == 0 {
+		m.sessionAliases = nil
+		return
+	}
+	m.sessionAliases = aliases
+}
+
+func (m *Machine) canonicalSessionIDLocked(id string) string {
+	if id == "" || len(m.sessionAliases) == 0 {
+		return id
+	}
+	if c := m.sessionAliases[id]; c != "" {
+		return c
+	}
+	return id
+}
+
+func (m *Machine) canonicalSessionID(id string) string {
+	if id == "" {
+		return ""
+	}
+	m.mu.Lock()
+	c := m.canonicalSessionIDLocked(id)
+	m.mu.Unlock()
+	return c
 }
 
 // reconcileRouteLeasesLocked updates soft leases from list and annotates multi-route rows (and unavailable-pin rows)
-// in place. Returns true when any row in list was modified, so callers can avoid re-marshaling untouched lists.
+// in place. Returns whether any row in list was modified and any route fence notifications to send outside m.mu.
 // Caller holds m.mu.
-func (m *Machine) reconcileRouteLeasesLocked(list []proto.Session) bool {
+func (m *Machine) reconcileRouteLeasesLocked(list []proto.Session) (bool, []routeFenceNotice) {
+	m.updateSessionAliasesLocked(list)
 	if !nodeHas(m.info, nodeproto.SessionRouteLeases) {
 		m.routeLeases.leases = nil
-		return false
+		return false, nil
 	}
 	// Fast path for single-route machines with no active leases or pins: zero allocations.
 	if len(m.routeLeases.leases) == 0 && len(m.routeLeases.pins) == 0 {
@@ -197,14 +276,16 @@ func (m *Machine) reconcileRouteLeasesLocked(list []proto.Session) bool {
 			}
 		}
 		if !hasMulti {
-			return false
+			return false, nil
 		}
 	}
 
+	fencing := nodeHas(m.info, nodeproto.SessionRouteFencing)
 	now := m.routeClock()
 	hold := m.routeSwitchHold()
 	seen := make(map[string]bool, len(m.routeLeases.leases)+4)
 	annotated := false
+	var fences []routeFenceNotice
 
 	for i := range list {
 		s := &list[i]
@@ -213,7 +294,12 @@ func (m *Machine) reconcileRouteLeasesLocked(list []proto.Session) bool {
 		pin, hasPin := m.routeLeases.pins[sid]
 
 		if len(routes) <= 1 {
-			delete(m.routeLeases.leases, sid)
+			if _, had := m.routeLeases.leases[sid]; had {
+				delete(m.routeLeases.leases, sid)
+				if fencing {
+					fences = append(fences, routeFenceNotice{SessionID: sid, Epoch: m.d.routeEpochs.next()})
+				}
+			}
 			if hasPin && !pinMatchesSingleRow(s, pin) {
 				p := pin
 				s.SetRouteLease(&proto.SessionRouteLease{
@@ -229,7 +315,12 @@ func (m *Machine) reconcileRouteLeasesLocked(list []proto.Session) bool {
 		last, hasLast := m.routeLeases.lastWrite[sid]
 		best, hasBest := bestAvailableRoute(routes, hasPin, pin, hasLast, last)
 		if !hasBest {
-			delete(m.routeLeases.leases, sid)
+			if _, had := m.routeLeases.leases[sid]; had {
+				delete(m.routeLeases.leases, sid)
+				if fencing {
+					fences = append(fences, routeFenceNotice{SessionID: sid, Epoch: m.d.routeEpochs.next()})
+				}
+			}
 			if hasPin {
 				p := pin
 				s.SetRouteLease(&proto.SessionRouteLease{
@@ -336,6 +427,10 @@ func (m *Machine) reconcileRouteLeasesLocked(list []proto.Session) bool {
 			m.routeLeases.leases = map[string]routeLeaseEntry{}
 		}
 		m.routeLeases.leases[sid] = next
+		if fencing && (!hadCur || next.epoch != cur.epoch) {
+			holder := next.holder
+			fences = append(fences, routeFenceNotice{SessionID: sid, Route: &holder, Epoch: next.epoch})
+		}
 		s.SetRouteLease(next.wire())
 		applyLeasedAppServerWritability(s, next.holder)
 		annotated = true
@@ -344,9 +439,12 @@ func (m *Machine) reconcileRouteLeasesLocked(list []proto.Session) bool {
 	for sid := range m.routeLeases.leases {
 		if !seen[sid] {
 			delete(m.routeLeases.leases, sid)
+			if fencing {
+				fences = append(fences, routeFenceNotice{SessionID: sid, Epoch: m.d.routeEpochs.next()})
+			}
 		}
 	}
-	return annotated
+	return annotated, fences
 }
 
 // applyLeasedAppServerWritability clears the node's multiple-app-server read-only blocker on rows backed by a
@@ -450,7 +548,7 @@ func (d *Devices) SetSessionRoutePin(ctx context.Context, machineID, sessionID s
 	}
 	// Re-reconcile current session list snapshot in place.
 	updated := slices.Clone(m.sessions)
-	changed := m.reconcileRouteLeasesLocked(updated)
+	changed, fences := m.reconcileRouteLeasesLocked(updated)
 	if changed || len(updated) > 0 {
 		// Also clear route_lease on sessionID if pin was removed on a single-route row.
 		if route == nil {
@@ -464,6 +562,8 @@ func (d *Devices) SetSessionRoutePin(ctx context.Context, machineID, sessionID s
 		m.sessions = updated
 	}
 	m.mu.Unlock()
+	m.lanes.observeSessions(updated)
+	m.sendRouteFences(fences)
 
 	if d.opts.Store != nil {
 		if err := d.opts.Store.PutSetting(ctx, routePinsKey(m.cfg.ID), pinsCopy); err != nil {
@@ -511,82 +611,183 @@ func (d *Devices) SessionRouteLeases(machineID string) map[string]proto.SessionR
 
 func isSessionWriteMethod(method string) bool {
 	switch method {
-	case "session.send", proto.MethodSessionSendUnseen, "session.send_once", "session.send.a2a_idle",
-		"session.interrupt", "session.attach", "session.modes", "session.speed", "session.ultracode",
+	case "session.send", proto.MethodSessionSendUnseen, "session.send_once", "session.a2a.send", "session.send.a2a_idle",
+		"session.a2a.wake", "session.interrupt", "session.attach", "session.modes", "session.speed", "session.ultracode",
 		"session.rewind", "codex.answer", "session.keys", "session.queue.edit", "session.queue.send_now",
 		"session.rename", "session.close", "session.archive", "session.unarchive",
 		"session.retire", "session.retire_guarded", "session.stop", nodeproto.StopIfIdle:
 		return true
 	default:
-		return false
+		return devicewire.IsSessionStart(method)
 	}
 }
 
-// attachRouteLease injects the manager-chosen `route` onto a session-scoped write when the node announces
-// session_route_leases_v1 and the session holds an active lease, and strips any client-supplied `route`.
-// Single-route machines with no active leases take a zero-allocation fast path.
-func (m *Machine) attachRouteLease(method string, params json.RawMessage) (json.RawMessage, string, proto.SessionRouteRef) {
+type routeWriteMeta struct {
+	sessionID string
+	route     proto.SessionRouteRef
+	epoch     proto.SessionRouteEpoch
+	fencing   bool
+}
+
+// hasRouteParamKeys reports whether params may contain a `route` or `route_epoch` key (including alternate case or
+// JSON-escaped spellings) without allocating on ordinary single-route params.
+func hasRouteParamKeys(params json.RawMessage) bool {
+	if bytes.Contains(params, []byte(`"route"`)) || bytes.Contains(params, []byte(`"route_epoch"`)) {
+		return true
+	}
+	// Check for uppercase/mixed-case "route" or backslash-escaped keys only when present.
+	for i := 0; i < len(params); i++ {
+		if params[i] == '\\' {
+			return true
+		}
+		if params[i] == '"' && i+6 < len(params) {
+			if (params[i+1] == 'r' || params[i+1] == 'R') &&
+				(params[i+2] == 'o' || params[i+2] == 'O') &&
+				(params[i+3] == 'u' || params[i+3] == 'U') &&
+				(params[i+4] == 't' || params[i+4] == 'T') &&
+				(params[i+5] == 'e' || params[i+5] == 'E') {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// attachRouteLease injects the manager-chosen `route` (and `route_epoch` when the node announces
+// session_route_fencing_v1) onto a session-scoped write (including resumed session starts and session.a2a.wake) when
+// the canonical session holds an active lease, and strips any client-supplied `route` or `route_epoch`. Single-route
+// machines with no active leases take a zero-allocation fast path.
+func (m *Machine) attachRouteLease(method string, params json.RawMessage) (json.RawMessage, routeWriteMeta) {
 	if !isSessionWriteMethod(method) {
-		return params, "", proto.SessionRouteRef{}
+		return params, routeWriteMeta{}
 	}
 	m.mu.Lock()
 	supports := nodeHas(m.info, nodeproto.SessionRouteLeases)
+	fencing := supports && nodeHas(m.info, nodeproto.SessionRouteFencing)
 	hasLeases := len(m.routeLeases.leases) > 0
 	m.mu.Unlock()
 
 	if !supports || !hasLeases {
-		if bytes.Contains(params, []byte(`"route"`)) {
-			return stripRouteField(params), "", proto.SessionRouteRef{}
+		if hasRouteParamKeys(params) {
+			return stripRouteFields(params), routeWriteMeta{fencing: fencing}
 		}
-		return params, "", proto.SessionRouteRef{}
+		return params, routeWriteMeta{fencing: fencing}
 	}
 
 	var idObj struct {
-		SessionID string `json:"session_id"`
+		SessionID       string `json:"session_id"`
+		ResumeSessionID string `json:"resume_session_id"`
 	}
-	if json.Unmarshal(params, &idObj) != nil || idObj.SessionID == "" {
-		if bytes.Contains(params, []byte(`"route"`)) {
-			return stripRouteField(params), "", proto.SessionRouteRef{}
+	if json.Unmarshal(params, &idObj) != nil {
+		if hasRouteParamKeys(params) {
+			return stripRouteFields(params), routeWriteMeta{fencing: fencing}
 		}
-		return params, "", proto.SessionRouteRef{}
+		return params, routeWriteMeta{fencing: fencing}
+	}
+	sid := idObj.SessionID
+	if devicewire.IsSessionStart(method) {
+		sid = idObj.ResumeSessionID
+	}
+	if sid == "" {
+		if hasRouteParamKeys(params) {
+			return stripRouteFields(params), routeWriteMeta{fencing: fencing}
+		}
+		return params, routeWriteMeta{fencing: fencing}
 	}
 
 	m.mu.Lock()
-	entry, ok := m.routeLeases.leases[idObj.SessionID]
+	canonical := m.canonicalSessionIDLocked(sid)
+	entry, ok := m.routeLeases.leases[canonical]
 	m.mu.Unlock()
 	if !ok || !entry.holder.Valid() {
-		if bytes.Contains(params, []byte(`"route"`)) {
-			return stripRouteField(params), "", proto.SessionRouteRef{}
+		if hasRouteParamKeys(params) {
+			return stripRouteFields(params), routeWriteMeta{fencing: fencing}
 		}
-		return params, "", proto.SessionRouteRef{}
+		return params, routeWriteMeta{fencing: fencing}
 	}
 
 	var obj map[string]any
 	if json.Unmarshal(params, &obj) != nil || obj == nil {
-		return params, "", proto.SessionRouteRef{}
+		return params, routeWriteMeta{fencing: fencing}
 	}
+	deleteRouteKeys(obj)
 	obj["route"] = entry.holder
+	meta := routeWriteMeta{
+		sessionID: canonical,
+		route:     entry.holder,
+		fencing:   fencing,
+	}
+	if fencing && entry.epoch != "" {
+		obj["route_epoch"] = entry.epoch
+		meta.epoch = entry.epoch
+	}
 	raw, err := json.Marshal(obj)
 	if err != nil {
-		return params, "", proto.SessionRouteRef{}
+		return params, routeWriteMeta{fencing: fencing}
 	}
-	return raw, idObj.SessionID, entry.holder
+	return raw, meta
 }
 
-func stripRouteField(params json.RawMessage) json.RawMessage {
+func deleteRouteKeys(obj map[string]any) bool {
+	removed := false
+	for k := range obj {
+		if strings.EqualFold(k, "route") || strings.EqualFold(k, "route_epoch") {
+			delete(obj, k)
+			removed = true
+		}
+	}
+	return removed
+}
+
+func stripRouteFields(params json.RawMessage) json.RawMessage {
 	var obj map[string]any
 	if json.Unmarshal(params, &obj) != nil || obj == nil {
 		return params
 	}
-	if _, ok := obj["route"]; !ok {
+	if !deleteRouteKeys(obj) {
 		return params
 	}
-	delete(obj, "route")
 	raw, err := json.Marshal(obj)
 	if err != nil {
 		return params
 	}
 	return raw
+}
+
+// isStaleRouteNotDelivered reports whether err is an explicit node refusal for a stale route epoch that guarantees
+// nothing was delivered ("delivered": "none"). Unclear outcomes always return false so they are never retried (#12604).
+func isStaleRouteNotDelivered(err error) bool {
+	var re *rpc.Error
+	if !errors.As(err, &re) || re.Code != proto.CodeStaleRoute || len(re.Data) == 0 {
+		return false
+	}
+	var data struct {
+		Delivered string `json:"delivered"`
+	}
+	return json.Unmarshal(re.Data, &data) == nil && data.Delivered == "none"
+}
+
+// callWithRouteFence runs invoke with the session's leased route and epoch attached. If the node explicitly refuses
+// the write with stale_route and delivered:"none", and the manager's lease for the session has moved to a newer epoch
+// (or cleared back to single-route), invoke is retried at most once on the current route. Writes with an unclear
+// outcome are never retried (#12604).
+func (m *Machine) callWithRouteFence(
+	ctx context.Context,
+	method string,
+	baseParams json.RawMessage,
+	invoke func(params json.RawMessage) error,
+) (json.RawMessage, routeWriteMeta, error) {
+	params, meta := m.attachRouteLease(method, baseParams)
+	err := invoke(params)
+	if err == nil || !meta.fencing || meta.epoch == "" || !isStaleRouteNotDelivered(err) || ctx.Err() != nil {
+		return params, meta, err
+	}
+	retryParams, retryMeta := m.attachRouteLease(method, baseParams)
+	if retryMeta.epoch == meta.epoch {
+		return params, meta, err
+	}
+	err = invoke(retryParams)
+	return retryParams, retryMeta, err
 }
 
 // recordRouteWriteSuccess remembers the route of the last successful Persona write for sessionID (Tier 4 preference).

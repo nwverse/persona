@@ -689,6 +689,8 @@ struct PhoneDataView: View {
         .task { refresh() }
         // Back from the system's Settings, where a permission may have been given or taken away.
         .onChange(of: phase) { _, p in if p == .active { refresh() } }
+        // Re-read if background HealthKit lost-flag recovery restores access while this page is open.
+        .onReceive(NotificationCenter.default.publisher(for: .phoneAccessAnswered)) { _ in refresh() }
     }
 
     private func isOn(_ s: PhoneDataSource) -> Bool {

@@ -42,7 +42,7 @@ rows (preserving the empty-table invariant for `db.CopyTables`):
 2. Healthy or unknown quota headroom ahead of known exhausted (`H <= 0`) candidates.
 3. `sticky_machine` hit when online, allowed, non-blocked, and not quota-exhausted (for retries and continuations).
 4. Combination verdict quality (`allowed` before `notice`, native before bridged).
-5. Declared candidate order, then higher known headroom, then machine ID.
+5. Declared candidate order. Within a candidate, known headroom ranks ahead of unknown headroom, higher values rank first, and machine ID breaks ties.
 
 A candidate that names a `launcher` starts under that launcher and no other: the runtime and channel it leaves out
 are the launcher's, and one it names must be the launcher's own. A save refuses a candidate that disagrees with its
@@ -60,7 +60,17 @@ and health detours choose among every computer, so a full computer queues the ta
 it with its predecessor's. `agent_start` follows the same rules: the pool sees the start's directory (a project route
 matches it) and the start stays on the pool's computer when its launcher fails the health check there. Pools with
 `max_concurrent_tasks > 0` also enforce their concurrency cap through the admission gate (`withPoolLimit`), queueing
-saturated plan tasks until a slot frees up. Tasks that omit `pool` behave unchanged.
+saturated plan tasks until a slot frees up. The launcher a pool chose is never swapped for another of the same kind
+(`require_launcher`, also sent to the node): a computer without it refuses the start. The assistant's pool starts hold a
+launcher the caller named the same way; `POST /api/v1/sessions` keeps its older rule for one the caller names (a missing
+default-kind launcher gives way to one of the same kind there).
+`POST /api/v1/sessions` with `pool` atomically resolves and reserves a slot through `execution.pool_reserve`
+(gated on manager capability `execution_pool_reserve`), sharing the pool's `admission.groupClaims` counter with
+assistant starts so concurrent HTTP and assistant starts cannot oversubscribe `max_concurrent_tasks`; full pools answer
+`409 pool_saturated`. The hub releases the reservation via `execution.pool_release` on any early error, when the session
+is linked/listed (or once an async start leaves `Starting`), and the manager automatically reclaims unreturned
+reservations after their TTL (4 minutes) if the hub is lost. Older managers without `execution_pool_reserve` keep the
+previous check-only `execution.pool_resolve` behaviour. Tasks that omit `pool` behave unchanged.
 
 ## Default pool slots
 

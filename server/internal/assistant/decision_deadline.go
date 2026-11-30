@@ -179,7 +179,8 @@ func (s *Service) handleTaskDeadline(ctx context.Context, id string, asked, now 
 		b.mu.Unlock()
 		return
 	}
-	if a.Reversible && a.Recommend != "" && !a.manualTerminalRecommendation(t.Agents) {
+	_, findingDrop := findingDropID(a.Reason)
+	if !findingDrop && a.Reversible && a.Recommend != "" && !a.manualTerminalRecommendation(t.Agents) {
 		b.mu.Unlock()
 		result, err := s.acceptTryAsDismissalLocked(ctx, id, "", asked, true)
 		switch {

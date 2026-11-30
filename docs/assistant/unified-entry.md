@@ -1196,6 +1196,16 @@ permissions and questions go to its supervising conversation (the main conversat
   holds (any kind but a question) is not the owner's: the apps count no session that waits only on such cards in Needs
   you (the hub's `supervisor_held` count) and offer no buttons to answer it (2026-11-23, D11 of
   `docs/plans/plan-derived-counts.md`).
+- **Unattended Assistant permissions** (#18619): A scheduled run's own conversation and conversations the hub
+  opened for inbox work, an Agent handoff or an extension use the same active internal reviewer route. The manager
+  uses its persisted conversation origin and scheduled run binding to select candidates, then checks the current
+  turn's provenance. Later owner inputs and owner messages queued into that round keep their interactive approval;
+  historical routine membership never establishes current reviewer authority. Missing current-turn evidence closes
+  the request unanswered. A title or runtime-supplied origin never grants this authority. Their non-owner permissions remain with
+  the task supervisor or main conversation until answered or expired. The designated reviewer can use
+  `interaction_answer`, attributed to the assistant, including after route restoration. Missing reviewers or durable
+  delivery close the request unanswered. The owner's user/channel side conversations retain immediate Allow/Deny
+  (#17771); secrets, private turns and the six owner decision classes keep their existing boundaries.
 - **Permissions without an open to-do** (#16093): An ordinary tool permission from an Agent gives the main
   conversation a turn when it is available. After a hold of up to five minutes, the next routing tick makes a still
   pending card answerable in the Agent's chat without a push, bot card or Persona Link notification. The hold ends

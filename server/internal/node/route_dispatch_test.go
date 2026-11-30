@@ -170,6 +170,285 @@ func TestRouteDispatchRuntimeAndAppServerSwitch(t *testing.T) {
 	}
 }
 
+func TestSessionRouteFencingCapabilityAnnounced(t *testing.T) {
+	n, _ := testNode(t)
+	if !slices.Contains(n.capabilities(), nodeproto.SessionRouteFencing) {
+		t.Fatalf("node capabilities %v missing %s", n.capabilities(), nodeproto.SessionRouteFencing)
+	}
+}
+
+func assertStaleRouteNone(t *testing.T, err error) {
+	t.Helper()
+	var re *rpc.Error
+	if !errors.As(err, &re) {
+		t.Fatalf("err = %v, want *rpc.Error code %s", err, proto.CodeStaleRoute)
+	}
+	if re.Code != proto.CodeStaleRoute {
+		t.Fatalf("rpc error code = %q, want %q (err=%v)", re.Code, proto.CodeStaleRoute, err)
+	}
+	var data struct {
+		Delivered string `json:"delivered"`
+	}
+	if err := json.Unmarshal(re.Data, &data); err != nil {
+		t.Fatalf("stale_route data invalid json (%q): %v", string(re.Data), err)
+	}
+	if data.Delivered != "none" {
+		t.Fatalf("stale_route delivered = %q, want \"none\" (data=%s)", data.Delivered, string(re.Data))
+	}
+}
+
+func TestNodeRouteEpochFencing(t *testing.T) {
+	n := remoteTestNode(t)
+	home := t.TempDir()
+	f1, _ := connectRemoteFixture(t, n, home, "as-1", remoteRaw)
+	f2, _ := connectRemoteFixture(t, n, home, "as-2", remoteRaw)
+	id := n.registerCodex(home, remoteRaw, "")
+
+	// Manager handshake announces its process-scoped epoch prefix.
+	infoParams, _ := json.Marshal(nodeproto.NodeInfoQuery{
+		ManagerFeatures:  []string{nodeproto.SessionRouteLeases, nodeproto.SessionRouteFencing},
+		RouteEpochPrefix: "mgrA",
+	})
+	if _, err := n.handle(context.Background(), "node.info", infoParams); err != nil {
+		t.Fatalf("node.info failed: %v", err)
+	}
+
+	sendFenced := func(route proto.SessionRouteRef, epoch proto.SessionRouteEpoch, text string) error {
+		raw, _ := json.Marshal(map[string]any{
+			"session_id":  id,
+			"text":        text,
+			"route":       route,
+			"route_epoch": epoch,
+		})
+		_, err := n.handle(context.Background(), "session.send", raw)
+		return err
+	}
+	r1 := proto.SessionRouteRef{Kind: proto.SessionRouteAppServer, ID: "as-1"}
+	r2 := proto.SessionRouteRef{Kind: proto.SessionRouteAppServer, ID: "as-2"}
+
+	// Epoch mgrA:1 on as-1 succeeds.
+	writes := func(f interface{ count(string) int }) int { return f.count("turn/start") + f.count("turn/steer") }
+	if err := sendFenced(r1, "mgrA:1", "m1"); err != nil {
+		t.Fatalf("mgrA:1 failed: %v", err)
+	}
+	// Advancing to mgrA:2 on as-2 succeeds.
+	if err := sendFenced(r2, "mgrA:2", "m2"); err != nil {
+		t.Fatalf("mgrA:2 failed: %v", err)
+	}
+	if writes(f1) != 1 || writes(f2) != 1 {
+		t.Fatalf("counts = (%d, %d), want (1, 1)", writes(f1), writes(f2))
+	}
+
+	// Delayed write carrying stale epoch mgrA:1 is refused with stale_route + delivered:"none", zero delivery.
+	assertStaleRouteNone(t, sendFenced(r1, "mgrA:1", "stale-1"))
+	if writes(f1) != 1 || writes(f2) != 1 {
+		t.Fatalf("stale write delivered! counts = (%d, %d)", writes(f1), writes(f2))
+	}
+
+	// Same epoch mgrA:2 with mismatched route r1 is refused with stale_route + delivered:"none".
+	assertStaleRouteNone(t, sendFenced(r1, "mgrA:2", "wrong-route"))
+	if writes(f1) != 1 || writes(f2) != 1 {
+		t.Fatalf("mismatched-route write delivered! counts = (%d, %d)", writes(f1), writes(f2))
+	}
+
+	// Malformed route_epoch is refused with stale_route + delivered:"none".
+	assertStaleRouteNone(t, sendFenced(r2, "not-an-epoch", "bad"))
+	assertStaleRouteNone(t, sendFenced(r2, "mgrA:0", "zero"))
+
+	// Proactive session.route_fence event advances fence to mgrA:3 on as-1; older mgrA:2 is now refused.
+	fenceRaw, _ := json.Marshal(map[string]any{
+		"session_id":  id,
+		"route":       r1,
+		"route_epoch": "mgrA:3",
+	})
+	if !n.onRouteFenceEvent(nodeproto.EventRouteFence, fenceRaw) {
+		t.Fatal("onRouteFenceEvent returned false for session.route_fence")
+	}
+	assertStaleRouteNone(t, sendFenced(r2, "mgrA:2", "stale-after-fence"))
+	if err := sendFenced(r1, "mgrA:3", "m3"); err != nil {
+		t.Fatalf("mgrA:3 after fence failed: %v", err)
+	}
+	if writes(f1) != 2 || writes(f2) != 1 {
+		t.Fatalf("after mgrA:3: counts = (%d, %d), want (2, 1)", writes(f1), writes(f2))
+	}
+
+	// Closing fence (lease dropped to single-route) refuses stale mgrA:3.
+	closeRaw, _ := json.Marshal(map[string]any{
+		"session_id":  id,
+		"route_epoch": "mgrA:4",
+	})
+	n.onRouteFenceEvent(nodeproto.EventRouteFence, closeRaw)
+	assertStaleRouteNone(t, sendFenced(r1, "mgrA:3", "stale-after-close"))
+	assertStaleRouteNone(t, sendFenced(r1, "mgrA:4", "closed-epoch"))
+
+	// Manager restart announces a new RouteEpochPrefix (mgrB): old mgrA writes are refused even with high seq,
+	// while new mgrB:1 succeeds.
+	infoB, _ := json.Marshal(nodeproto.NodeInfoQuery{
+		ManagerFeatures:  []string{nodeproto.SessionRouteLeases, nodeproto.SessionRouteFencing},
+		RouteEpochPrefix: "mgrB",
+	})
+	if _, err := n.handle(context.Background(), "node.info", infoB); err != nil {
+		t.Fatalf("second node.info failed: %v", err)
+	}
+	assertStaleRouteNone(t, sendFenced(r1, "mgrA:99", "old-manager"))
+	if err := sendFenced(r2, "mgrB:1", "new-manager"); err != nil {
+		t.Fatalf("mgrB:1 after manager restart failed: %v", err)
+	}
+	if writes(f1) != 2 || writes(f2) != 2 {
+		t.Fatalf("after manager restart: counts = (%d, %d), want (2, 2)", writes(f1), writes(f2))
+	}
+}
+
+func TestCleanRuntimeRouteParamsStripsEpoch(t *testing.T) {
+	raw, _ := json.Marshal(map[string]any{
+		"session_id":  "old-id",
+		"text":        "hi",
+		"route":       proto.SessionRouteRef{Kind: proto.SessionRouteRuntime, ID: "paseo/s1"},
+		"route_epoch": "mgrA:5",
+	})
+	cleaned := cleanRuntimeRouteParams(raw, "s1")
+	var m map[string]any
+	if err := json.Unmarshal(cleaned, &m); err != nil {
+		t.Fatal(err)
+	}
+	if _, has := m["route"]; has {
+		t.Fatalf("route leaked: %+v", m)
+	}
+	if _, has := m["route_epoch"]; has {
+		t.Fatalf("route_epoch leaked: %+v", m)
+	}
+	if m["session_id"] != "s1" || m["text"] != "hi" {
+		t.Fatalf("unexpected cleaned params: %+v", m)
+	}
+}
+
+func TestNodeReportsExternalTurnOnCodexAppServer(t *testing.T) {
+	n := remoteTestNode(t)
+	home := t.TempDir()
+	f, _ := connectRemoteFixture(t, n, home, "as-1", remoteRaw)
+	id := n.registerCodex(home, remoteRaw, "")
+
+	// A turn started by Persona via session.send is NOT external.
+	sendParams, _ := json.Marshal(map[string]any{"session_id": id, "text": "from persona"})
+	if _, err := n.handle(context.Background(), "session.send", sendParams); err != nil {
+		t.Fatalf("persona send failed: %v", err)
+	}
+	if row := listed(t, n)[id]; row.ExternalTurn() {
+		t.Fatalf("persona-started turn reported ExternalTurn=true: %+v", row)
+	}
+
+	// Complete the persona-started turn.
+	f.push(map[string]any{
+		"method": "turn/completed",
+		"params": map[string]any{
+			"threadId": remoteRaw,
+			"turn":     map[string]any{"id": "turn-1", "status": "completed"},
+		},
+	})
+	waitFor(t, "persona turn completed", func() bool {
+		row := listed(t, n)[id]
+		return row.Status == proto.StatusDone && !row.ExternalTurn()
+	})
+
+	// Now an external client starts a turn directly on the app-server (no Persona turn/start).
+	f.push(map[string]any{
+		"method": "turn/started",
+		"params": map[string]any{
+			"threadId": remoteRaw,
+			"turn":     map[string]any{"id": "ext-turn-99"},
+		},
+	})
+	waitFor(t, "external turn reported on listed row", func() bool {
+		row := listed(t, n)[id]
+		return row.Status == proto.StatusWorking && row.ExternalTurn()
+	})
+
+	// External turn enters StatusBlocked (e.g. waitingOnApproval): ExternalTurn remains true.
+	f.push(map[string]any{
+		"method": "thread/status/changed",
+		"params": map[string]any{
+			"threadId": remoteRaw,
+			"status":   map[string]any{"type": "active", "activeFlags": []string{"waitingOnApproval"}},
+		},
+	})
+	waitFor(t, "blocked external turn still reports external_turn", func() bool {
+		row := listed(t, n)[id]
+		return row.Status == proto.StatusBlocked && row.ExternalTurn()
+	})
+
+	// When the external turn finishes, ExternalTurn clears.
+	f.push(map[string]any{
+		"method": "turn/completed",
+		"params": map[string]any{
+			"threadId": remoteRaw,
+			"turn":     map[string]any{"id": "ext-turn-99", "status": "completed"},
+		},
+	})
+	waitFor(t, "external turn cleared on completion", func() bool {
+		row := listed(t, n)[id]
+		return row.Status == proto.StatusDone && !row.ExternalTurn()
+	})
+}
+
+func TestNodeRouteEpochFencingOnResumeWakeAndAlias(t *testing.T) {
+	n, _, _, _ := setNode(t)
+	n.noteRouteEpochPrefix("mgrA")
+
+	canonical := "canon-fence-1"
+	alias := "alias-fence-1"
+	n.mu.Lock()
+	if n.idAlias == nil {
+		n.idAlias = map[string]paneAlias{}
+	}
+	n.idAlias[alias] = paneAlias{id: canonical}
+	n.mu.Unlock()
+
+	routeA := proto.SessionRouteRef{Kind: proto.SessionRouteAppServer, ID: "inst-a"}
+	n.advanceRouteFence(canonical, routeA, "mgrA:5")
+
+	for _, tc := range []struct {
+		name   string
+		method string
+		params map[string]any
+	}{
+		{
+			name:   "stale resumed session.start",
+			method: "session.start",
+			params: map[string]any{"resume_session_id": canonical, "route": routeA, "route_epoch": "mgrA:4"},
+		},
+		{
+			name:   "stale session.a2a.wake",
+			method: "session.a2a.wake",
+			params: map[string]any{"session_id": canonical, "text": "hi", "route": routeA, "route_epoch": "mgrA:4"},
+		},
+		{
+			name:   "stale aliased session.send",
+			method: "session.send",
+			params: map[string]any{"session_id": alias, "text": "hi", "route": routeA, "route_epoch": "mgrA:4"},
+		},
+		{
+			name:   "stale aliased resumed session.start",
+			method: "session.start",
+			params: map[string]any{"resume_session_id": alias, "route": routeA, "route_epoch": "mgrA:4"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, _ := json.Marshal(tc.params)
+			_, err := n.handle(context.Background(), tc.method, raw)
+			var re *rpc.Error
+			if !errors.As(err, &re) || re.Code != proto.CodeStaleRoute {
+				t.Fatalf("err = %v, want rpc.Error %s", err, proto.CodeStaleRoute)
+			}
+			var data struct {
+				Delivered string `json:"delivered"`
+			}
+			if json.Unmarshal(re.Data, &data) != nil || data.Delivered != "none" {
+				t.Fatalf("data = %s, want delivered:none", string(re.Data))
+			}
+		})
+	}
+}
+
 func TestRouteDispatchContestedTerminalHosts(t *testing.T) {
 	n, h1, h2, _ := setNode(t)
 	if err := n.refreshHosts(context.Background()); err != nil {
