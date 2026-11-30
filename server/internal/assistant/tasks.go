@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -763,6 +764,8 @@ func (s *Service) rawFeed(ctx context.Context, conversation string, since time.T
 			}
 		}
 		s.tasks.mu.Unlock()
+		// Cards can be appended with earlier timestamps, so match the database's (at, id) order.
+		slices.SortFunc(items, func(a, b FeedItem) int { return cmp.Or(a.At.Compare(b.At), cmp.Compare(a.ID, b.ID)) })
 	} else {
 		rows, err := st.Feed(ctx, conversation, since, feedPage)
 		if err != nil {
