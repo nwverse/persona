@@ -51388,6 +51388,29 @@
       },
       "extractionState": "manual"
     },
+    "Compact [To-dos Calendar]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Compact"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "コンパクト"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "紧凑"
+          }
+        }
+      }
+    },
     "Compact context": {
       "localizations": {
         "en": {
@@ -128555,6 +128578,29 @@
         }
       }
     },
+    "Nothing due this day [To-dos Calendar]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nothing due this day"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この日のToDoはありません"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这天没有待办"
+          }
+        }
+      }
+    },
     "Nothing due this month": {
       "extractionState": "manual",
       "localizations": {
@@ -178777,6 +178823,29 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Stacked [To-dos Calendar]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stacked"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "スタック"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "叠放"
+          }
+        }
+      }
     },
     "Stage": {
       "extractionState": "manual",
