@@ -291,12 +291,20 @@ func (s *Service) askLadder(ctx context.Context, ix proto.Interaction) (ladder [
 	if cfg.Main == "" || sid == "" {
 		return nil, "", "", false
 	}
+	// The asker is never a rung of its own card: a card that would wait on its own conversation (it supervises its
+	// own task, or its chain comes back to it) is the user's (#18719).
+	defer func() {
+		if ok {
+			ladder = slices.DeleteFunc(ladder, func(rung string) bool { return rung == "" || rung == sid })
+			ok = len(ladder) > 0
+		}
+	}()
 	if cfg.supervisorConversation(sid) {
-		if !routable(ix) || !s.internalCard(ix) {
+		if !routable(ix) || !s.internalCard(ix) || s.ownerStartedSupervisorPermission(ctx, ix) {
 			return nil, "", "", false
 		}
 		to, home := s.internalReviewer(ctx, ix)
-		if to == "" || home == "" {
+		if to == "" || home == "" || to == sid {
 			return nil, "", "", false
 		}
 		return []string{to}, "", home, true

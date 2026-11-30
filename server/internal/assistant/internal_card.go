@@ -103,9 +103,11 @@ func (s *Service) activeInternalCard(ix proto.Interaction) bool {
 		return false
 	}
 	src := s.inputCardSource(ix, false)
-	if ix.ToolName == "ask_user" || src == cardConfirmOutbound || src == cardExtensionApproval ||
-		s.settings(context.Background()).supervisorConversation(ix.SessionID) {
+	if ix.ToolName == "ask_user" || src == cardConfirmOutbound || src == cardExtensionApproval {
 		return true
+	}
+	if s.settings(context.Background()).supervisorConversation(ix.SessionID) {
+		return !s.ownerStartedSupervisorPermission(context.Background(), ix)
 	}
 	unattended, _ := s.unattendedAssistantPermission(context.Background(), ix)
 	return unattended
@@ -120,11 +122,39 @@ func (s *Service) unattendedAssistantPermission(ctx context.Context, ix proto.In
 		!s.unattendedAssistantConversation(ctx, ix.MachineID, ix.SessionID) {
 		return false, nil
 	}
+	switch s.permissionTurnInput(ctx, ix) {
+	case turnOwnerInput:
+		return false, nil
+	case turnBackgroundInput:
+		return true, nil
+	case turnNoInput:
+		return true, errors.New("unattended permission has no current input")
+	case turnInputUnknown:
+		return true, errors.New("unattended permission input provenance unavailable")
+	default:
+		return true, errors.New("unattended permission turn unavailable")
+	}
+}
+
+// turnInput is who started the turn a permission was raised in, read from that conversation's latest turn.
+type turnInput int
+
+const (
+	turnUnread          turnInput = iota // the turn could not be read: nothing is known
+	turnNoInput                          // the turn has no input message
+	turnInputUnknown                     // an input whose provenance cannot be told
+	turnBackgroundInput                  // only hub-made input: a patrol, follow-up, supervision, extension or inbox round
+	turnOwnerInput                       // the owner's own message, including one queued into a background round
+)
+
+// permissionTurnInput reads who started the latest turn of the conversation that raised ix. The first owner message
+// decides it even after background notices, as an owner keeps an interactive approval for what they asked for.
+func (s *Service) permissionTurnInput(ctx context.Context, ix proto.Interaction) turnInput {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	items, read := s.lastTurnItems(ctx, s.canonical(ix.MachineID), ix.SessionID)
 	if !read || len(items) == 0 {
-		return true, errors.New("unattended permission turn unavailable")
+		return turnUnread
 	}
 	background := false
 	for _, it := range items {
@@ -147,14 +177,25 @@ func (s *Service) unattendedAssistantPermission(ctx context.Context, ix proto.In
 			}
 		}
 		if it.ClientMsgID != "" && !strings.HasPrefix(it.ClientMsgID, proto.A2ADeliveryPrefix) || prompts.UserAuthoredContext(it.Text) {
-			return false, nil
+			return turnOwnerInput
 		}
-		return true, errors.New("unattended permission input provenance unavailable")
+		return turnInputUnknown
 	}
 	if !background {
-		return true, errors.New("unattended permission has no current input")
+		return turnNoInput
 	}
-	return true, nil
+	return turnBackgroundInput
+}
+
+// ownerStartedSupervisorPermission: a supervising conversation (main, background supervisor, leader) asks for a tool
+// permission in a turn the owner started. The owner is the one waiting for it, so it is theirs to allow at once, as a
+// side conversation's is (#17771): its reviewer could only decline it and has no to-do to escalate it to (#18719).
+func (s *Service) ownerStartedSupervisorPermission(ctx context.Context, ix proto.Interaction) bool {
+	if ix.Kind != proto.IxPermission || s.inputCardSource(ix, false) != cardAgentPermission ||
+		!s.settings(ctx).supervisorConversation(ix.SessionID) {
+		return false
+	}
+	return s.permissionTurnInput(ctx, ix) == turnOwnerInput
 }
 
 // unattendedAssistantConversation distinguishes hub-started work from the owner's
