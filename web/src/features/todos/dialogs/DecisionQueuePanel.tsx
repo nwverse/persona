@@ -7,19 +7,15 @@ import { useEffect, useMemo, useState } from "react";
 import { t } from "../../../i18n";
 import { errorText } from "../../../lib/api";
 import { safeWebURL } from "../../../lib/format";
-import {
-  fetchTodoDecisionGroups,
-  submitTodoDecisionsBatch,
-  type TodoDecisionBatchItem,
-  type TodoDecisionBatchResponse,
-  type TodoDecisionBatchResult,
-} from "../../../lib/todos";
+import type { TodoDecisionBatchItem, TodoDecisionBatchResponse, TodoDecisionBatchResult } from "../../../lib/todos";
 import type {
   TodoAskID, TodoDecisionAsk, TodoDecisionCauseKind, TodoDecisionGroup, TodoDecisionGroupsResponse, TodoPendingDecision,
 } from "../../../lib/todo-board-wire";
 import { Button, cx, Dialog } from "../../../ui/atoms";
 import { Icon } from "../../../ui/icons";
 import { EvidenceLink } from "../../../views/assistant/EvidenceLink";
+
+import { fetchTodoDecisionGroups, submitTodoDecisionsBatch } from "./decision-queue-api";
 
 export type DecisionDraftChoice =
   | { kind: "option"; value: string }
@@ -339,7 +335,7 @@ export function DecisionQueuePanel({
     try {
       const res = await onSubmitBatch(batchPayload);
       const nextResults = new Map(resultsByRound);
-      const submittedRounds = new Map(
+      const submittedRounds = new Map<string, string>(
         batchPayload.map((item) => [
           item.todo_id,
           decisionRoundKey(item.todo_id, item.expected_asked_at, item.expected_ask_id),

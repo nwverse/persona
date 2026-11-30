@@ -319,7 +319,8 @@ export function TodoDetailFocusBanner({
   const repoGate = todo.repo_gate;
   const primary = todo.primary_wait;
   const wait = primary ?? todo.wait;
-  const legacyParkedMerges = !wait && !todo.view && !repoGate && triage(todo, lookup, Date.now()).section === "parked"
+  const legacyParkedMerges = !wait && !repoGate &&
+    (todo.view ? todo.view.section === "waiting" : triage(todo, lookup, Date.now()).section === "parked")
     ? openMergePRs(todo, Date.now())
     : [];
   const waitBlocker = primary && blockers ? primaryWaitBlocker(primary, blockers) : undefined;

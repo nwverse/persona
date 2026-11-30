@@ -304,7 +304,7 @@ export function TodoDetail({
     if (unseeing) return;
     setUnseeing(true);
     try {
-      const updated = await unseeTodo(todo.id);
+      const updated = await unseeTodo(todo.id, todo.manager);
       onUnseen?.(todo.id);
       if (updated) {
         putTodo({ ...updated, seen_at: updated.seen_at ?? null });

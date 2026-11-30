@@ -1196,19 +1196,17 @@ describe("TodosView badge deduplication across direction, project, status, and c
     // The bound repository group hides the matching direction badge even when the Agent cwd names another repo.
     await act(async () => root.unmount());
     remountRoot();
-    const repoTodos: Todo[] = [
-      {
-          id: "repo_same_dir",
-          title: "Repo task matching direction name",
-          direction_id: "dir-repo-persona",
-          effective_direction_id: "dir-repo-persona",
-          effective_direction_name: "Persona",
-          agents: [{ machine_id: "m1", session_id: "s-repo", cwd: "/work/unrelated", linked_at: iso(2 * HOUR) }],
-          created_at: iso(3 * HOUR),
-          updated_at: iso(1 * HOUR),
-          view: view("working", "agent_running", "working", 0),
-        },
-    ];
+    const repoTodos: Todo[] = [{
+      id: "repo_same_dir",
+      title: "Repo task matching direction name",
+      direction_id: "dir-repo-persona",
+      effective_direction_id: "dir-repo-persona",
+      effective_direction_name: "Persona",
+      agents: [{ machine_id: "m1", session_id: "s-repo", cwd: "/work/unrelated", linked_at: iso(2 * HOUR) }],
+      created_at: iso(3 * HOUR),
+      updated_at: iso(1 * HOUR),
+      view: view("working", "agent_running", "working", 0),
+    }];
     const projectKey = "direction:dir-repo-persona/repositories/persona";
     const repoBoard = testBoard(repoTodos);
     await render({

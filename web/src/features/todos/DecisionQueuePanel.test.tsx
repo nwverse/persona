@@ -26,7 +26,7 @@ vi.mock("../../lib/api", async (orig) => ({
 }));
 
 const { initI18n } = await import("../../i18n");
-const { submitTodoDecisionsBatch } = await import("../../lib/todos");
+const { submitTodoDecisionsBatch } = await import("./dialogs/decision-queue-api");
 import type { DecisionQueueItem } from "./DecisionQueuePanel";
 const { DecisionQueuePanel } = await import("./DecisionQueuePanel");
 

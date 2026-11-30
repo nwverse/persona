@@ -74,7 +74,7 @@ const DOT_STATE: Record<TodoStatus, StatusMarkState> = {
  *  else what its agent last reported to its supervisor (#3156). */
 export function todoRowView(todo: Todo, lookup: SessionLookup, interactions: Interaction[], projectedStatus?: TodoStatus): TodoRowView {
   const view = agentRowView(todo, lookup, interactions, projectedStatus);
-  if (todo.primary_wait || todo.wait != null) return view;
+  if ((projectedStatus && todo.primary_wait) || todo.wait != null) return view;
   // Nobody is working on it (#3618): the hub's finding goes ahead of what a stopped agent last said (Interrupted,
   // Follow up; docs/assistant/todos.md). A card that waits for the user still says its question.
   const orphan = view.status !== "needs_you" ? orphanedLine(todo) : undefined;
@@ -103,11 +103,11 @@ function lastMoved(todo: Todo, lookup: SessionLookup): string {
 
 function agentRowView(todo: Todo, lookup: SessionLookup, interactions: Interaction[], projectedStatus?: TodoStatus): TodoRowView {
   const status = projectedStatus ?? todoStatus(todo, lookup);
-  const wait = todo.primary_wait ? serverWaitReason(todo.primary_wait) : waitOf(todo, status, lookup);
+  const wait = projectedStatus && todo.primary_wait ? serverWaitReason(todo.primary_wait) : waitOf(todo, status, lookup);
   const urgent = mostUrgentAgent(todo, lookup);
   const activeCount = (todo.agents ?? []).filter((a) => !a.released_at).length;
   const view: TodoRowView = { status, dotState: DOT_STATE[projectedStatus ?? shownStatus(todo, status)], age: lastMoved(todo, lookup), activeCount, urgentLine: false, urgentLead: "", urgentText: "", orphaned: false, ultracode: todoUltracode(todo, lookup), wait, supervisorLabel: todoSupervisorLabel(todo, status, lookup) };
-  if (todo.primary_wait || todo.wait != null || todo.done_at || !urgent?.session) return view;
+  if ((projectedStatus && todo.primary_wait) || todo.wait != null || todo.done_at || !urgent?.session) return view;
   const limit = status === "usage_limit" ? usageLimitLabel(urgent.session) : undefined;
   if (limit) {
     view.urgentLine = true;

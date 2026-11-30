@@ -1,4 +1,4 @@
-import { memo, useContext, useLayoutEffect, type ReactNode } from "react";
+import { memo, useContext, useLayoutEffect, useState, type ReactNode } from "react";
 import { formatDate, t } from "../../../i18n";
 import { useStore } from "../../../lib/store";
 import { cancellationReason, seenCanFile } from "../../../lib/todo-details";
@@ -879,14 +879,22 @@ export const TodoListItem = memo(function TodoListItem({
  * capsule at the end of the status line, under the time (#6578), so the row is as tall as any other: its 20 px hang
  * over the 18 px line (the negative margin keeps them out of the line's height), and `touch-hit` gives a finger 44 px.
  * Its press stays its own and never opens the row. Supervised work and unaccepted deliveries get no such receipt. */
-function SeenButton({ onClick }: { onClick: () => void }) {
+function SeenButton({ onClick }: { onClick: () => void | Promise<void> }) {
+  const [pending, setPending] = useState(false);
   return (
     <button
       type="button"
       data-testid="todo-seen"
-      onClick={(e) => {
+      disabled={pending}
+      aria-busy={pending}
+      onClick={async (e) => {
         e.stopPropagation();
-        onClick();
+        setPending(true);
+        try {
+          await onClick();
+        } finally {
+          setPending(false);
+        }
       }}
       className="touch-hit -my-1 inline-flex h-5 shrink-0 items-center gap-1 rounded-full bg-surface px-2 text-[11.5px] font-medium whitespace-nowrap text-ink-2 shadow-btn transition-colors hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-accent"
     >
