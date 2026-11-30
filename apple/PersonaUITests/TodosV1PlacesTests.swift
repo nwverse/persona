@@ -281,22 +281,27 @@ final class TodosV1PlacesTests: XCTestCase {
         XCTAssertEqual(titleMenu().label, title, "the place never changed")
     }
 
-    /// An hour tapped on Upcoming's calendar opens the list's New To-Do (saved on the device first, as the foot's +),
-    /// due that day at that time, All Day off; never the calendar's own sheet, which waits for the hub.
+    /// A finger held on an hour of Upcoming's calendar (#18857, a tap makes nothing) opens the list's New To-Do (saved on
+    /// the device first, as the foot's +), due that day at that time, All Day off; never the calendar's own sheet, which
+    /// waits for the hub.
     @MainActor func testAnHourOnUpcomingsCalendarStartsANewToDoThen() throws {
         try launch(try hub, ["-openTodoPlace", "upcoming", "-todos.v1.upcomingCalendar", "YES", "-todos.calendar.mode", "day"])
+        // the V1 page's (its foot's +): until the hub's view is read the page before it can show its own calendar, which
+        // has the calendar's own sheet (it does once an earlier test left that page on its calendar)
+        XCTAssertTrue(element("todos.new").waitForExistence(timeout: 60), "no V1 page:\n\(app.debugDescription)")
         XCTAssertTrue(element("todo.calendar.strip").waitForExistence(timeout: 60), "no calendar day:\n\(app.debugDescription)")
-        hourOnTheCalendar().tap() // the mock's dated to-dos are all day: every hour is empty
-        XCTAssertTrue(element("todos.new.title").waitForExistence(timeout: 10), "no New To-Do:\n\(app.debugDescription)")
+        hourOnTheCalendar().press(forDuration: 0.8) // the mock's dated to-dos are all day: every hour is empty
+        XCTAssertTrue(element("todos.new.title").waitForExistence(timeout: 10),
+                      "no New To-Do; trace: \(element("todo.calendar.undated").value as? String ?? "none")\n\(app.debugDescription)")
         XCTAssertTrue(element("todos.new.due").exists, "due on the day tapped")
         XCTAssertEqual(element("todos.new.allDay").value as? String, "0", "at the hour tapped, not all day")
         XCTAssertFalse(element("todo.calendar.newTitle").exists, "not the calendar's own sheet")
     }
 
-    /// An hour on the calendar's day that is on screen, below its strip and its all-day row: half way between the first
-    /// two hour lines in sight, found by their labels in the hours' column, in the day's column. The day opens scrolled
-    /// to its first timed to-do or to now, so which hours are in sight depends on the time of day; the column is the
-    /// whole day tall, and its middle is off screen in the evening (a tap there landed on the bar above the hours).
+    /// An hour on the calendar's day that is on screen, below its strip and its all-day row: the middle of the first hour
+    /// wholly in sight (each hour is an element, `todo.calendar.hour`), in the day's column. The day opens scrolled to
+    /// its first timed to-do or to now, so which hours are in sight depends on the time of day; the column is the whole
+    /// day tall, and its middle is off screen in the evening (a tap there landed on the bar above the hours).
     @MainActor private func hourOnTheCalendar() -> XCUICoordinate {
         let column = element("todo.calendar.axis")
         guard column.exists else { return app.coordinate(withNormalizedOffset: CGVector(dx: 0.6, dy: 0.7)) }
@@ -306,11 +311,9 @@ final class TodosV1PlacesTests: XCTestCase {
             .filter { $0.frame.intersects(day) }.min { $0.frame.height < $1.frame.height }
         let within: XCUIElement = scroll ?? app
         let shown = within.frame.intersection(day).intersection(app.frame)
-        // The labels left of the column, wholly in sight: each sits on its hour's line (the now line's time among them).
-        let lines = within.staticTexts.allElementsBoundByIndex.map(\.frame)
-            .filter { $0.maxX <= day.minX + 1 && $0.minY >= shown.minY && $0.maxY <= shown.maxY }
-            .map(\.midY).sorted()
-        let y = lines.count >= 2 ? (lines[0] + lines[1]) / 2 : shown.midY
+        let hours = app.descendants(matching: .any).matching(identifier: "todo.calendar.hour").allElementsBoundByIndex
+            .map(\.frame).filter { $0.minY >= shown.minY && $0.maxY <= shown.maxY }.map(\.midY).sorted()
+        let y = hours.first ?? shown.midY
         return app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: shown.midX, dy: y))
     }
 
@@ -480,7 +483,7 @@ final class TodosV1PlacesTests: XCTestCase {
         }
         if wants("~new-slot") {
             try relaunch(["-openTodoPlace", "upcoming", "-todos.v1.upcomingCalendar", "YES", "-todos.calendar.mode", "day"])
-            if element("todo.calendar.strip").waitForExistence(timeout: 10) { hourOnTheCalendar().tap() }
+            if element("todo.calendar.strip").waitForExistence(timeout: 10) { hourOnTheCalendar().press(forDuration: 0.8) }
             newSheet("~new-slot")
         }
         if wants("~all-projects") {

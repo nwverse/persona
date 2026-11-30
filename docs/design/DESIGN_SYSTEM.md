@@ -1951,7 +1951,7 @@ machine path.
 
 **Web complete Agents list loading** (#12231): while the first complete baseline is still being read, an unfiltered grouped sidebar may show the first authoritative summary page as neutral rows under the existing **Loading…** line, once the default grouping's to-dos are available. These rows have no provisional group headings, group counts, Pinned or Recent sections, or empty-filter result; they do not seed filter membership or saved workspace placement. The complete snapshot replaces the preview atomically with the ordinary groups and counts. Filtered and chat-list views, failures, and older hubs' pushed rows keep their existing loading behavior.
 
-Toasts: error, success or info; one slot, so a new toast replaces the old. Duration 2.5 s, 4 s for errors, 5 s with an action (`apple/Persona/DesignSystem/Toasts.swift:57`). Drawn in a pass-through window and announced to VoiceOver. About 255 call sites. Loading and error shapes are inconsistent across screens (DS-15, DS-16). Web toasts are dark capsules at the bottom (2.8 / 5.2 / at least 8 s with an action, #18014). On a narrow web screen (#11442) they sit in the part the soft keyboard leaves visible and rise clear of the chat's dock or the open sheet's footer (`--toast-lift`, `web/src/ui/toast-lift.tsx`), so a toast never covers a control; only a mouse pointer holds one, so a tapped toast still runs out, and an action's touch target meets the close button's instead of being covered by it. Android draws the same toast (`JToastHost`, one per window: the root's, and the image viewer's) and keeps system toasts for places where no Persona screen shows (DS-25).
+Toasts: error, success or info; one slot, so a new toast replaces the old. Duration 2.5 s, 4 s for errors, 5 s with an action (`apple/Persona/DesignSystem/Toasts.swift:57`). Drawn in a pass-through window and announced to VoiceOver, under the top bar; on the Inbox list at the bottom of its column, above its search field (#19082: at the top it covered the section bar and the source chips; docs/apple/shell.md "Connection status and toasts"). About 255 call sites. Loading and error shapes are inconsistent across screens (DS-15, DS-16). Web toasts are dark capsules at the bottom (2.8 / 5.2 / at least 8 s with an action, #18014). On a narrow web screen (#11442) they sit in the part the soft keyboard leaves visible and rise clear of the chat's dock or the open sheet's footer (`--toast-lift`, `web/src/ui/toast-lift.tsx`), so a toast never covers a control; only a mouse pointer holds one, so a tapped toast still runs out, and an action's touch target meets the close button's instead of being covered by it. Android draws the same toast (`JToastHost`, one per window: the root's, and the image viewer's) and keeps system toasts for places where no Persona screen shows (DS-25).
 
 **Error notices** (web, #5157, #5313; cindy's `ErrorNotice`, `ErrorBanner` and `ErrorMessageCard`, which the owner asked this part of the chat to follow, 2026-11-12): a model error in the chat, and the subscription usage limit that stands in for one (with the same red mark: cindy shows a usage limit as an error banner), is `ErrorNotice`: a `rounded-xl` card, 1 px `--line` border, `bg-surface`, 12 px padding; a 16 px `alertCircle` mark in `--red`, 2 px down; what happened in 13 / 20 `--ink` (it wraps); what helps in 12 / 20 `--ink-2`; then a wrapping row (8 px above and between) of the caller's buttons, 28 px tall (`Button size="sm"`: a height in `className` does not win over the button's own 32 px) with a 44 px touch target (`touch-hit`), followed by **Error details** / **Hide details** (a quiet button with a 12 px chevron, `aria-expanded`) when there is something to unfold; the details 8 px under it, the raw text in a `bg-inset` well with `rounded-control`, 8 px padding, 12 / 20 mono `--ink-2`, every character kept (`pre-wrap`, `break-all`) and scrolling past 160 px. No red fill and no red ring: red is only the state's mark, per 5.3 and "Color hierarchy and quiet surfaces" in `docs/web/web.md`. The status code and how many times in a row moved from the head into the details, so the head says only what happened and what helps. The card is drawn with 12 px padding, cindy's live banner's, also for an older error: cindy's in-stream record uses 8 px, but here one card shape serves both.
 
@@ -2240,6 +2240,9 @@ still opens it directly (principle 2).
 | Drag the sidebar (iPad, open Duo; #4206) | at its one width, the line between the column and the page follows the finger: from the window's leading edge (a finger's width in) while the column is away, from the line beside it (a tap target wide) while it shows. Pictures of the screen taken as the finger lands, the top and side bars in them, are stretched or squeezed with it, both blurred (most at 80 pt), with a 3 pt guide line in the theme color on the line; where the column lies over the page the page's picture stays and darkens as the column comes out. Let go, a flick above 500 pt/s or past halfway decides out or away, else it snaps back; the line springs there (with Reduce Motion it is there at once) and the pictures fade. Where the page can go back, its swipe back keeps the edge. The rows' own swipes and the list's scroll start only once the drag has failed (it fails at once off the line or moving up and down). The sidebar button is the plain alternative. Where it is left is remembered with the column's shown state. The column is never resized |
 | Hold a to-do on the calendar | after 0.35 s held still it follows the finger (a pointer: once it moves) to another time, day or All Day row; saved on release with Undo in the toast; "Change Due Date…" for VoiceOver (`docs/assistant/todos.md`, "Calendar") |
 | Swipe sideways on the calendar (iOS) | the day, a phone's few days and an iPad's week follow the finger and settle on a page; the week's strip turns a week; the month scrolls up and down instead; never from the screen's left edge, which stays the system's Back on the pushed To-dos page (#18857) |
+| Hold an empty hour on the calendar (iOS) | after 0.35 s held still (a pointer too) "New To-Do" appears, ringed in the accent, its time in the hours' column, and follows the finger a quarter hour at a time with a selection tick each; New To-Do opens due where it is let go. A tap there makes nothing; a hold on a to-do picks it up; VoiceOver: each hour's "New To-Do" action (#18857) |
+| Pinch the calendar's hours (iOS) | the day's and the few days' hours grow or shrink about the fingers, 40–150 pt an hour, kept per device; the pages hold still meanwhile (#18857) |
+| Go up or down a level of the calendar (iOS) | the month opens out of its place in the year, a day out of its place in the month (`Theme.Motion.layout`), and closes back into it going up; a fade under Reduce Motion (#18857) |
 | Long press / trailing swipe on an extension's row or tile | its extra actions (`.extensionRowActions`, UI version 6): the menu has them all, usual ones first and destructive ones red and last; the swipe has those marked `swipe`, the destructive one at the edge, never run by a full swipe; one with `confirm` asks in an alert with Cancel; VoiceOver has them as the row's actions |
 
 Every gesture-only action needs a plain alternative for VoiceOver and Switch Control (see the audit).
@@ -3248,7 +3251,7 @@ Current gaps against this contract are listed in `docs/design/HIG_AUDIT.md`. No 
 | Inline selection comment images | Tracked in #5785 | Paste or pick, preview, remove | Outside #14518 scope | Web first |
 | Motion | token set | 150/220/300 ms | Glass: the iOS state and layout springs, the composer's send swap and press | web differs |
 | Reduce Motion | environment value | CSS strip, busy exempt | animator scale only | different policy |
-| Toast | capsule, top | dark capsule, bottom | capsule, top (`JToastHost`) | web differs |
+| Toast | capsule, top (the Inbox list: bottom, #19082) | dark capsule, bottom | capsule, top (`JToastHost`; the Inbox: #19088) | web differs |
 | Haptics | 4 kinds, 443 sites | none | 4 kinds, every copy plus some actions | thin on Android beyond copy |
 | Icons | SF Symbols | custom strokes | Phosphor, by meaning (`spec/icons/meanings.json`) | web has no map |
 | Text size setting | Small/Standard/Large | same ratios | none | missing on Android |
@@ -5256,3 +5259,63 @@ metadata. English, Simplified Chinese and Japanese ship together.
 The deployment detail stepper keeps its legacy idle/drain sequence for older nodes and uses
 transfer → switching → done after a hot switch has been observed. Assistant's existing update
 notice says people can keep chatting during switching, without exposing node or Runner terms.
+
+## In-place message editing and read-only history branches (#18238)
+
+Audience: everyday Assistant users editing or revising an earlier message, and Agents users revising a turn in any
+rewind-capable Agent session. Everyday Assistant copy uses plain words ("Edit", "Rewind to here", "Version 1/2") and
+never exposes transcript internals (`parentUuid`, JSONL, `compact_boundary`, or segment IDs). This is a bug fix enabled
+by default without any user-facing Labs toggle (Principles 1, 2, 3, 4, 6, and 7; Super Rules 0, 2, 4, and 5).
+
+- **Honest menu labeling (shared fixtures `spec/fixtures/rewind-edit/eligibility.json`)**:
+  - When a session and message support conversation rewind (`capabilities.rewind == true`, or legacy Claude terminal
+    Agent rows) and lie inside the editable boundary (not `before_compact`, not `retired_segment`, not a non-user
+    injected/supervision/followup item), the primary menu action is **Edit** (`编辑` / `編集`) and opens the inline
+    in-place editor; **Rewind to here** (`回退到这里` / `ここまで戻す`) remains in the secondary/more menu (offering
+    "Rewind Code and Chat" only when `capabilities.rewind_code` allows it, never on Assistant chats).
+  - When rewind is structurally unavailable (unsupported runtime/launcher, older node/CLI without Assistant rewind,
+    `before_compact`, `retired_segment`, sub-Agent, guest), the action is strictly labeled **Edit as new** (`编辑并重发` /
+    `編集して再送信`) and copies the message into the bottom composer. Never label a resend-as-new action as bare "Edit".
+  - When a rewind-capable session is temporarily blocked (`offline`, `switching`, `needs_you`, `working`, `queued`),
+    keep the label **Edit** disabled with the block hint rather than silently falling back to resend-as-new.
+  - Read-only viewers and archived sessions hide edit and rewind actions.
+- **In-place edit bubble and zero-side-effect cancel**:
+  - Choosing **Edit** turns that user bubble in place into an inline editor reusing existing input and surface tokens,
+    leaving any unsent draft in the bottom composer untouched. On desktop Web, pressing `↑` / `Esc Esc` in an empty
+    composer continues to jump directly into in-place editing of the last editable user message.
+  - Below the inline editor sit a single plain-language notice and two single-line, non-wrapping buttons (**Cancel** and
+    **Send**, with Send disabled when the text is unchanged):
+    - Agent session: sending replaces this message and folds N later turns into a historical branch without restoring
+      code files on the computer.
+    - Assistant conversation (Track A baseline, when `capabilities.rewind_impact` is absent/`false`): sending replaces
+      this message and folds N later turns into a historical branch, and explicitly states that tasks, messages, or
+      settings already issued will not be automatically undone.
+    - Track B reservation: when `capabilities.rewind_impact == true`, sending opens the lazy-loaded side-effect
+      confirmation sheet before mutating.
+  - Pressing **Cancel** or `Esc` restores the original bubble immediately with **zero network requests**.
+- **Optimistic feedback and two-phase failure recovery (Super Rule 5 / Principle 7)**:
+  - Submitting immediately updates the bubble locally with a clear updating state and collapses superseded turns.
+  - Execution runs `POST …/rewind` (`restore: "conversation"`, `target_item_id`, `expected_history`, `reason: "edit"`)
+    before `POST …/messages` (`client_msg_id`, `edit_group_id`). If the branch changed while editing, block submission,
+    keep the edited text, and ask the user to review and confirm again.
+  - If `rewind` fails, roll back the optimistic state, keep the full edited text in the inline editor, and never send a
+    new message. If `rewind` succeeds and `messages` fails, keep the failed bubble with the edited text and offer
+    **Retry send** without automatically re-running `rewind`.
+- **Read-only history branch switcher (shared fixtures `spec/fixtures/rewind-edit/branch_view.json`)**:
+  - The active branch is shown by default. An edited user bubble with prior versions displays a quiet pill **`‹ 2/2 ›`**
+    at its corner using secondary ink and hairline border tokens (accessible label naming the current and total
+    versions).
+  - Tapping `‹` lazily fetches `GET /api/v1/assistant/conversations/{mid}/{sid}/branches/{branch_id}` and swaps the
+    conversation from that message onward in place with the historical version's items and attributed `assistant_feed`
+    cards. Tool execution inside historical branches stays collapsed by default (Super Rule 2).
+  - While viewing history, show a calm read-only bar above the branch ("Viewing version 1/2 · Read-only" + "Return to
+    current (2/2)") and replace the bottom composer with a read-only prompt bar ("Return to the current version to keep
+    chatting"). Copying and quoting historical messages remain available; continuing a chat from an old branch is not
+    offered in Track A.
+  - After a pure **Rewind to here** with no replacement message yet, show a single quiet disclosure row at the bottom
+    ("1 rewound history · View") that opens the detached tail branch read-only on tap.
+- **Cross-platform parity and Web budget**:
+  - Web, iOS, Android, and HarmonyOS all validate their eligibility and branch-view logic against
+    `spec/fixtures/rewind-edit/eligibility.json` and `spec/fixtures/rewind-edit/branch_view.json`.
+  - On Web, the inline edit bubble, branch history viewer, and new localization strings load lazily off the first screen
+    so `FIRST_SCREEN_BUDGET` adds zero bytes.

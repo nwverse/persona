@@ -760,9 +760,12 @@ nonisolated enum Theme {
     /// The to-dos' calendar (#2029, docs/assistant/todos.md "Calendar"): its time axis, its columns and how a to-do's
     /// block is drawn on it.
     enum CalendarGrid {
-        /// An hour on the time axis: a to-do's block (`Size.tapTarget` high) takes most of one, so two an hour apart
-        /// never overlap.
+        /// An hour on the time axis at the default text size and zoom: a to-do's line takes half of one. It grows with
+        /// the text (#18857), so a line keeps a whole line of it, and is pinched in or out between `hourLeast` (which
+        /// grows with the text too) and `hourMost`.
         static let hour: CGFloat = 52
+        static let hourLeast: CGFloat = 40
+        static let hourMost: CGFloat = 150
         /// The column of hours at the left of a day: "09:00", "11:00 AM" and the now line's "2:20 PM" fit.
         static let gutter: CGFloat = 60
         /// The same on a phone's week, whose seven columns need the room: the hours alone, and the moment's "14:20".
@@ -788,8 +791,9 @@ nonisolated enum Theme {
         static let autoscrollStep: CGFloat = 4
         /// Lines a day of the month grid shows: its entries, or one fewer and "N more".
         static let monthLines = 3
-        /// Where a new to-do's time snaps to when the empty axis is tapped, in minutes.
-        static let snapMinutes = 30
+        /// Where a new to-do's time snaps to under a finger held on the empty axis, in minutes (#18857), a haptic tick
+        /// at each.
+        static let snapMinutes = 15
         /// A to-do's row on the axis (#18857): half an hour high, as the system Calendar draws a reminder, so two half an
         /// hour apart sit one above the other; those whose rows would overlap fold into one. Hit as a finger's row
         /// (`tapTargetOutset`), not drawn as one.
@@ -803,6 +807,10 @@ nonisolated enum Theme {
         static let pageSlop = Space.xl
         /// The strip at the screen's leading edge where a swipe is the system's Back, never a page turn (#18857).
         static let backEdge = Space.xl
+        /// The levels' zoom (#18857, the system Calendar's): the level below starts this small in its place in the one
+        /// above, which grows this much as it goes (and the other way round going up).
+        static let zoomIn: CGFloat = 0.3
+        static let zoomOut: CGFloat = 2.5
         /// Today's mark (a red disc, as the moment's line) and the picked day's (a disc in the text's color).
         static var today: Color { Theme.danger }
         static let picked = Color.primary

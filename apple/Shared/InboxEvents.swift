@@ -433,7 +433,7 @@ nonisolated enum InboxSuggestionOutcome: Equatable, Sendable {
         guard let e = error as? APIError else { return .failed(error.localizedDescription, nil) }
         let item = e.status == 409 ? embeddedItem(e.details) : nil
         if e.status == 409 && e.code == staleCode { return .stale(item) }
-        return .failed(e.message, item)
+        return .failed(e.userMessage != nil ? e.localizedDescription : e.message, item)
     }
 
     /// The `item` of an error's body.
