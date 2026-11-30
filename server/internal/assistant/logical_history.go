@@ -211,6 +211,8 @@ func (s *Service) logicalHistoryPage(ctx context.Context, st logicalConversation
 	var coverage []conversationlog.Range
 	end := 0
 	moreSource := false
+	strictQueried := 0
+	allStrict := p.Strict
 	var committedToSeq *int
 	for index, seg := range segs {
 		if p.Before != nil && *p.Before > 0 && seg.Offset >= *p.Before {
@@ -307,6 +309,8 @@ func (s *Service) logicalHistoryPage(ctx context.Context, st logicalConversation
 		if err := st.ObserveConversationSource(ctx, seg.MachineID, seg.SessionID, source.History); err != nil {
 			return page, err
 		}
+		strictQueried++
+		allStrict = allStrict && source.StrictRead
 		// A fold must be built after combining segments, never imported as source data.
 		for _, it := range source.Items {
 			projected, ok, err := seg.Project(it, c.MachineID, c.SessionID, c.History)
@@ -355,11 +359,11 @@ func (s *Service) logicalHistoryPage(ctx context.Context, st logicalConversation
 		if (p.After != nil || p.Through != nil) && seg.FrozenEnd != nil && (source.MoreAfter || source.More) {
 			break // finish this segment before advancing to its successor
 		}
-		if len(page.Items) >= limit && p.Turns <= 0 {
+		if len(page.Items) >= limit && (p.Turns <= 0 || forward) {
 			moreSource = moreSource || forward && index+1 < len(segs)
 			break
 		}
-		if p.Turns > 0 {
+		if p.Turns > 0 && !forward {
 			seen := 0
 			for _, it := range page.Items {
 				if transcript.IsPagePrompt(it) {
@@ -422,13 +426,16 @@ func (s *Service) logicalHistoryPage(ctx context.Context, st logicalConversation
 			from = max(from, page.Items[0].Seq-1)
 		}
 	}
-	if p.Turns > 0 && len(page.Items) > 0 {
+	if p.Turns > 0 && !forward && len(page.Items) > 0 {
 		from = max(from, page.Items[0].Seq-1)
 	}
 	if to < from {
 		to = from
 	}
 	page.FromSeq, page.ToSeq = &from, &to
+	if p.Strict && strictQueried > 0 && allStrict {
+		page.StrictRead = true
+	}
 	if committedToSeq != nil && *committedToSeq < to {
 		page.CommittedToSeq = committedToSeq
 	}
