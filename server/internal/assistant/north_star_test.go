@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
+
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -433,7 +435,7 @@ func TestNorthStarCommandReadsReadOnly(t *testing.T) {
 	roHub, err := attachReadOnly(ctx, hubURL, db.HubSet)
 	mustDo(t, err)
 	t.Cleanup(roHub.Close)
-	if err := ro.PutSetting(ctx, "north-star-write-probe", 1); err == nil || !strings.Contains(err.Error(), "read-only") {
+	if err := ro.PutSetting(ctx, "north-star-write-probe", 1); !refusedAsReadOnly(err) {
 		t.Fatalf("the command's connection could write: %v", err)
 	}
 	// Postgres timestamps the messages on its own clock, which may be ahead of the test host's. The command only
@@ -671,4 +673,11 @@ func TestGoldenNorthStarRunFacts(t *testing.T) {
 		"Interruptions today: 1 (0 questions · 0 cards to act on · 1 notifications · 0 authorization cards); yesterday by this time 3, -2",
 		"Availability today (main and leader conversations): 75% (3 of 4 starts and resumes worked); yesterday by this time 50%, +25 pp",
 	}))
+}
+
+// refusedAsReadOnly: err is Postgres refusing a write in a read-only transaction (SQLSTATE 25006,
+// read_only_sql_transaction), told by its code because the message is in the server's language.
+func refusedAsReadOnly(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "25006"
 }
