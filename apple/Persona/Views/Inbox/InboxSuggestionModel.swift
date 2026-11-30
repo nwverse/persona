@@ -81,7 +81,7 @@ final class InboxSuggestionModel {
             return await instruct(.withoutSuggestion, InboxEventText.retryInstruction)
         } catch {
             outcome = InboxSuggestionOutcome.retried(error)
-            said = (error as? APIError)?.message
+            said = (error as? APIError).map { $0.userMessage != nil ? $0.localizedDescription : $0.message } // as `of` words them
         }
         busy = nil
         switch outcome {
