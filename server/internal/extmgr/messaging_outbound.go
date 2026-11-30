@@ -485,7 +485,7 @@ func scanMessagingProseMentions(text string, mentions []validatedMessagingMentio
 				rest := text[i+1 : chunkEnd]
 				hit := false
 				for _, c := range candidates {
-					if strings.HasPrefix(rest, c.name) && isMessagingMentionBoundary(rest[len(c.name):]) {
+					if strings.HasPrefix(rest, c.name) && isMessagingMentionBoundary(text[i+1+len(c.name):]) {
 						if emitLarkXML {
 							if c.larkCanon != "" {
 								b.WriteString(`<at user_id="` + c.larkCanon + `">` + messagingXMLEscaper.Replace(c.name) + `</at>`)

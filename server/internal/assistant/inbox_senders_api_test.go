@@ -912,7 +912,17 @@ func TestInboxOutboundMentionSmugglingProseOnlyAndConflicts(t *testing.T) {
 			Mentions: []InboxMention{{ID: "ou_alice_1", Name: "Alice"}, {ID: "ou_alice_2", Name: "Alice"}},
 		},
 	}
-	proseMsg := "Hi @Alice, see `@Bob`, [doc](https://example.com/@Bob), https://example.com/@Bob, user@Bob.example.com\n```\n@Bob\n```"
+	h.inbox.items["lark:cf_name"] = &InboxItem{
+		ID: "lark:cf_name", Source: "lark", Kind: KindGroup, Last: "700999", UpdatedAt: now,
+		Lark: &InboxLark{AccountID: 2, FeedID: "700123456", ReplyTo: "700999"},
+		Suggestion: &InboxSuggestion{
+			Version:  1,
+			Kind:     SuggestReply,
+			Text:     "Hi @Ali\u200bce",
+			Mentions: []InboxMention{{ID: "ou_alice_1", Name: "Ali\u200bce"}},
+		},
+	}
+	proseMsg := "Hi @Alice, see `@Bob`, [doc](https://example.com/@Bob), https://example.com/@Bob, user@Bob.example.com, @Bobhttps://example.com, @allhttps://example.com\n```\n@Bob\n```"
 	h.inbox.items["lark:prose_cli"] = &InboxItem{
 		ID: "lark:prose_cli", Source: "lark", Kind: KindGroup, Last: "700999", UpdatedAt: now,
 		Lark: &InboxLark{AccountID: 2, FeedID: "700123456", ReplyTo: "700999"},
@@ -921,6 +931,7 @@ func TestInboxOutboundMentionSmugglingProseOnlyAndConflicts(t *testing.T) {
 			Mentions: []InboxMention{
 				{ID: "ou_alice_1", Name: "Alice"},
 				{ID: "ou_bob_1", Name: "Bob"},
+				{ID: "all", Name: "all"},
 				{ID: "ou_carol_1", Name: "Carol"},
 			},
 		},
@@ -933,8 +944,17 @@ func TestInboxOutboundMentionSmugglingProseOnlyAndConflicts(t *testing.T) {
 			Mentions: []InboxMention{
 				{ID: "ou_alice_1", Name: "Alice"},
 				{ID: "ou_bob_1", Name: "Bob"},
+				{ID: "all", Name: "all"},
 				{ID: "ou_carol_1", Name: "Carol"},
 			},
+		},
+	}
+	h.inbox.items["lark:url_adj"] = &InboxItem{
+		ID: "lark:url_adj", Source: "lark", Kind: KindGroup, Last: "700999", UpdatedAt: now,
+		Lark: &InboxLark{AccountID: 2, FeedID: "700123456", ReplyTo: "700999"},
+		Suggestion: &InboxSuggestion{
+			Version: 1, Kind: SuggestReply, Text: "@Alicehttps://example.com and @allhttps://example.com",
+			Mentions: []InboxMention{{ID: "ou_alice_1", Name: "Alice"}, {ID: "all", Name: "all"}},
 		},
 	}
 	h.inbox.mu.Unlock()
@@ -955,15 +975,18 @@ func TestInboxOutboundMentionSmugglingProseOnlyAndConflicts(t *testing.T) {
 			t.Fatalf("raw <at> reply (%q) = %d %v, want 400", rawText, code, out)
 		}
 	}
-	// 2) Conflicting same-Name different-Ref structured mentions rejected fail-closed.
+	// 2) Conflicting same-Name different-Ref and unicode.Cf control runes in mention names rejected fail-closed.
 	if code, out := inboxCall(t, mux, "POST", "/api/v1/inbox/lark:conflict/suggestion", `{"version":1,"action":"confirm","selected_sender":"larkcli:user"}`); code != http.StatusBadRequest || out["code"] != "invalid_sender_selection" {
 		t.Fatalf("conflicting mentions = %d %v, want 400", code, out)
+	}
+	if code, out := inboxCall(t, mux, "POST", "/api/v1/inbox/lark:cf_name/suggestion", `{"version":1,"action":"confirm","selected_sender":"larkcli:user"}`); code != http.StatusBadRequest || out["code"] != "invalid_sender_selection" {
+		t.Fatalf("unicode.Cf mention name = %d %v, want 400", code, out)
 	}
 	if len(larkCLI.sentList()) != 0 || len(larkPlug.sentList()) != 0 {
 		t.Fatalf("smuggled/conflicting mentions reached transport")
 	}
 
-	// 3) Single-pass prose scanner skips code/links/URLs/emails and prunes unmentioned mentions.
+	// 3) Single-pass prose scanner skips code/links/URLs/emails, preserves full-text URL boundary, and prunes unmentioned mentions.
 	if code, out := inboxCall(t, mux, "POST", "/api/v1/inbox/lark:prose_cli/suggestion", `{"version":1,"action":"confirm","selected_sender":"larkcli:user"}`); code != http.StatusOK {
 		t.Fatalf("prose_cli confirm = %d %v", code, out)
 	}
@@ -971,6 +994,13 @@ func TestInboxOutboundMentionSmugglingProseOnlyAndConflicts(t *testing.T) {
 	wantCLI := strings.Replace(proseMsg, "@Alice", `<at user_id="ou_alice_1">Alice</at>`, 1)
 	if cliSent.Text != wantCLI || len(cliSent.Mentions) != 1 || cliSent.Mentions[0].Ref != "ou_alice_1" {
 		t.Fatalf("larkcli prose send = text:%q mentions:%+v", cliSent.Text, cliSent.Mentions)
+	}
+	if code, out := inboxCall(t, mux, "POST", "/api/v1/inbox/lark:url_adj/suggestion", `{"version":1,"action":"confirm","selected_sender":"larkcli:user"}`); code != http.StatusOK {
+		t.Fatalf("url_adj confirm = %d %v", code, out)
+	}
+	urlAdjSent := larkCLI.sentList()[1]
+	if urlAdjSent.Text != "@Alicehttps://example.com and @allhttps://example.com" || len(urlAdjSent.Mentions) != 0 {
+		t.Fatalf("URL-adjacent @Alice/@all falsely matched: text=%q mentions=%+v", urlAdjSent.Text, urlAdjSent.Mentions)
 	}
 
 	if code, out := inboxCall(t, mux, "POST", "/api/v1/inbox/lark:prose_plug/suggestion", `{"version":1,"action":"confirm","selected_sender":"lark:acct:2:user"}`); code != http.StatusOK {
@@ -1093,6 +1123,10 @@ func TestInboxSelectedSenderPrePrepareReceiptAuditSettlementAndCrossThreadGuard(
 		ID: "cli:m2", Source: "larkcli", Kind: KindGroup, Last: "om_123", UpdatedAt: now,
 		Connector: &InboxConnector{Thread: "larkcli:chat:oc_example_group", CanReply: true},
 	}
+	h.inbox.items["cli:m2_unk"] = &InboxItem{
+		ID: "cli:m2_unk", Source: "larkcli", Kind: KindGroup, Last: "om_123", UpdatedAt: now,
+		Connector: &InboxConnector{Thread: "larkcli:chat:oc_example_group", CanReply: true},
+	}
 	h.inbox.items["cli:m3_outcome"] = &InboxItem{
 		ID: "cli:m3_outcome", Source: "larkcli", Kind: KindGroup, Last: "om_123", UpdatedAt: now,
 		Connector: &InboxConnector{Thread: "larkcli:chat:oc_example_group", CanReply: true},
@@ -1138,20 +1172,24 @@ func TestInboxSelectedSenderPrePrepareReceiptAuditSettlementAndCrossThreadGuard(
 	connState.mu.Lock()
 	connState.botDisabled = true
 	connState.mu.Unlock()
-	// Retrying with a NOW-DISABLED sender MUST return 200 idempotent (NOT 400 delivered:none).
+	// Retrying with a NOW-DISABLED sender MUST converge archival (done_by=="replied") and never re-send.
 	bodyDone, _ := json.Marshal(map[string]any{"text": "Already sent", "client_id": cidDone, "selected_sender": "larkcli:bot"})
-	if code, out := inboxCall(t, mux, "POST", "/api/v1/inbox/cli:m2/reply", string(bodyDone)); code != http.StatusOK {
-		t.Fatalf("already-delivered retry with disabled sender = %d %v, want 200", code, out)
+	if code, out := inboxCall(t, mux, "POST", "/api/v1/inbox/cli:m2/reply", string(bodyDone)); code != http.StatusOK || out["done_by"] != "replied" {
+		t.Fatalf("already-delivered retry with disabled sender = %d %v, want 200 done_by=replied", code, out)
+	}
+	// A second retry stays idempotent (200 done_by=replied, zero sends).
+	if code, out := inboxCall(t, mux, "POST", "/api/v1/inbox/cli:m2/reply", string(bodyDone)); code != http.StatusOK || out["done_by"] != "replied" {
+		t.Fatalf("second already-delivered retry = %d %v, want 200 done_by=replied", code, out)
 	}
 
 	// Pre-populated SendStateUnknown on "inbox:" + sendID -> 502 assistant_in_doubt even with disabled sender!
 	cidUnk := "6f1c2b9e-4d3a-4c5b-8e7f-0a1b2c3d4e92"
-	sendIDUnk := replySendID("cli:m2", "In doubt", cidUnk, nil)
+	sendIDUnk := replySendID("cli:m2_unk", "In doubt", cidUnk, nil)
 	st.auditMu.Lock()
 	st.claims["inbox:"+sendIDUnk] = db.SendStateUnknown
 	st.auditMu.Unlock()
 	bodyUnk, _ := json.Marshal(map[string]any{"text": "In doubt", "client_id": cidUnk, "selected_sender": "larkcli:bot"})
-	if code, out := inboxCall(t, mux, "POST", "/api/v1/inbox/cli:m2/reply", string(bodyUnk)); code != http.StatusBadGateway || out["code"] != assistantwire.CodeAssistantInDoubt || out["delivered"] != "unknown" {
+	if code, out := inboxCall(t, mux, "POST", "/api/v1/inbox/cli:m2_unk/reply", string(bodyUnk)); code != http.StatusBadGateway || out["code"] != assistantwire.CodeAssistantInDoubt || out["delivered"] != "unknown" {
 		t.Fatalf("unknown retry with disabled sender = %d %v, want 502 assistant_in_doubt", code, out)
 	}
 	if len(larkCLI.sentList()) != 0 {

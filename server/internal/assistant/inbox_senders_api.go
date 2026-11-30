@@ -406,6 +406,15 @@ type validatedInboxMention struct {
 	larkCanon string // non-empty when ref is a valid lark-cli ou_ open_id or "all"
 }
 
+func hasInboxFormatControlRune(s string) bool {
+	for _, r := range s {
+		if unicode.Is(unicode.Cf, r) {
+			return true
+		}
+	}
+	return false
+}
+
 // validateInboxMentions strictly validates structured mentions, rejecting
 // invalid tokens and conflicting duplicate ref/name mappings fail-closed.
 func validateInboxMentions(mentions []InboxMention) ([]validatedInboxMention, error) {
@@ -425,8 +434,8 @@ func validateInboxMentions(mentions []InboxMention) ([]validatedInboxMention, er
 			return nil, errOutboundMentionBad
 		}
 		if name == "" || strings.TrimSpace(name) != name || !utf8.ValidString(name) ||
-			hasUnsafeOutboundDisplay(name, false) || strings.Contains(name, "@") ||
-			utf8.RuneCountInString(name) > maxOutboundMentionNameRunes {
+			hasUnsafeOutboundDisplay(name, false) || hasInboxFormatControlRune(name) ||
+			strings.Contains(name, "@") || utf8.RuneCountInString(name) > maxOutboundMentionNameRunes {
 			return nil, errOutboundMentionBad
 		}
 		canon, _, isLark := normalizeOutboundMentionUserID(ref)
@@ -495,7 +504,7 @@ func scanInboxProseMentions(rawText string, validated []validatedInboxMention, e
 				rest := rawText[i+1 : chunkEnd]
 				hit := false
 				for _, c := range candidates {
-					if strings.HasPrefix(rest, c.name) && isOutboundMentionBoundary(rest[len(c.name):]) {
+					if strings.HasPrefix(rest, c.name) && isOutboundMentionBoundary(rawText[i+1+len(c.name):]) {
 						if emitLarkXML {
 							if tag, ok := tags[c.ref]; ok {
 								b.WriteString(tag)
@@ -669,8 +678,11 @@ func (s *Service) replyInboxSelectedSender(ctx context.Context, r inboxReplyReq,
 	}
 	switch prevState {
 	case db.SendStateDelivered:
+		// Return already=false so replyInboxDoFull still converges archival
+		// (noteSent / it.done / saveReplied) after a crash between send
+		// settlement and item archival; subsequent retries hit r.once.repeated.
 		r.once.clientID = r.sendID
-		return true, nil
+		return false, nil
 	case "":
 	default:
 		return false, unknownSuggestionReply()

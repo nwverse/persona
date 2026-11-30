@@ -819,8 +819,8 @@ func TestMessagingOutboundMentionSmugglingProseOnlyAndCrossChannelThreadGuard(t 
 		}
 	})
 
-	t.Run("prose-only mention scanner skips code/links/URLs/emails and prunes unmentioned entries", func(t *testing.T) {
-		msg := "Hi @Alice, see `@Bob`, [doc](https://example.com/@Bob), https://example.com/@Bob, user@Bob.example.com\n```\n@Bob\n```"
+	t.Run("prose-only mention scanner skips code/links/URLs/emails, URL-adjacent tokens, and prunes unmentioned entries", func(t *testing.T) {
+		msg := "Hi @Alice, see `@Bob`, [doc](https://example.com/@Bob), https://example.com/@Bob, user@Bob.example.com, @Bobhttps://example.com, @allhttps://example.com\n```\n@Bob\n```"
 		reqBody, _ := json.Marshal(map[string]any{
 			"selected_sender": "larkcli:user",
 			"text":            msg,
@@ -828,6 +828,7 @@ func TestMessagingOutboundMentionSmugglingProseOnlyAndCrossChannelThreadGuard(t 
 			"mentions": []map[string]string{
 				{"ref": "ou_alice_1", "name": "Alice"},
 				{"ref": "ou_bob_1", "name": "Bob"},
+				{"ref": "all", "name": "all"},
 				{"ref": "ou_carol_1", "name": "Carol"},
 			},
 		})
@@ -844,6 +845,25 @@ func TestMessagingOutboundMentionSmugglingProseOnlyAndCrossChannelThreadGuard(t 
 			t.Fatalf("larkcli surviving mentions = %+v, want only Alice", got.Mentions)
 		}
 
+		// Explicit URL-adjacent boundary check: @Alicehttps://example.com and @allhttps://example.com must NOT match.
+		urlAdjMsg := "@Alicehttps://example.com and @allhttps://example.com"
+		reqAdj, _ := json.Marshal(map[string]any{
+			"selected_sender": "larkcli:user",
+			"text":            urlAdjMsg,
+			"client_id":       "c-prose-urladj-cli",
+			"mentions": []map[string]string{
+				{"ref": "ou_alice_1", "name": "Alice"},
+				{"ref": "all", "name": "all"},
+			},
+		})
+		if code, out := call(t, mux, "POST", "/api/v1/messaging/lark/conversations/700123456/outbound", phone, string(reqAdj)); code != http.StatusOK {
+			t.Fatalf("url-adjacent larkcli send = %d %v", code, out)
+		}
+		gotAdj := larkCLI.sentCopy()[1]
+		if gotAdj.Text != urlAdjMsg || len(gotAdj.Mentions) != 0 {
+			t.Fatalf("URL-adjacent @Alice/@all falsely matched: text=%q mentions=%+v", gotAdj.Text, gotAdj.Mentions)
+		}
+
 		// Same check for external plugin: XML-free text and only prose-matched Alice survives.
 		reqPlug, _ := json.Marshal(map[string]any{
 			"selected_sender": "lark:acct:2:user",
@@ -852,6 +872,7 @@ func TestMessagingOutboundMentionSmugglingProseOnlyAndCrossChannelThreadGuard(t 
 			"mentions": []map[string]string{
 				{"ref": "ou_alice_1", "name": "Alice"},
 				{"ref": "ou_bob_1", "name": "Bob"},
+				{"ref": "all", "name": "all"},
 				{"ref": "ou_carol_1", "name": "Carol"},
 			},
 		})
