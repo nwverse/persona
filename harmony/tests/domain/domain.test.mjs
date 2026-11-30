@@ -586,7 +586,6 @@ for (const scenario of rewindEligibilityFixture.cases) {
               rewind: rawCaps.rewind,
               rewindCode: rawCaps.rewind_code,
               editInPlace: rawCaps.edit_in_place,
-              rewindImpact: rawCaps.rewind_impact,
             },
       },
       {

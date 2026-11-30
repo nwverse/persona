@@ -12,6 +12,8 @@ type (
 	ItemID string
 	// LineUUID identifies one JSONL transcript record line in a Claude parentUuid tree.
 	LineUUID string
+	// FeedID identifies one assistant_feed row attributed to a conversation or historical branch.
+	FeedID string
 )
 
 // Rewind refusal codes added for boundary protection (#18238).

@@ -3621,6 +3621,26 @@ a page's title is "Ownership line (#15017)" below. What the iPhone and iPad do o
   whose extension id starts with "-" (Dashboards' watch cards, `g_…`, which the hub lists only to the web's Overview) is
   never asked for or drawn there.
 
+## Presenting a weekly review (#19125)
+
+The weekly review (`docs/assistant/weekly-review.md`) is the first content Persona presents a page at a time. Its
+presenter is a pattern of its own because none of the existing ones fits: a dashboard scrolls and is edited, a chat
+card sits in a conversation, and a document preview shows every page at once.
+
+- **One page per screen**, its title and lead on top in the page's own words (the hub's), then what the page's kind
+  shows: big numbers in cards, a list of rows (title, then a quiet line of detail, project and time), bars against the
+  largest value, or a day-by-hour grid whose cells are as strong as their count against the busiest. A kind the client
+  does not know shows its rows and bars, never nothing.
+- **Turning pages**: the arrow keys, Page Up / Page Down, the space bar, Home / End, a horizontal swipe, the previous /
+  next buttons and the dots at the bottom (each dot is a button named for its page). Keys are left alone while a field
+  has focus. The header says where the review is (`2 / 6`).
+- **Full screen** on request (the header's expand button) where the browser allows it; it hides the way back until it
+  is left. System screen mirroring shows it as it is.
+- **States**: Preparing (a spinner and one line; the page reads the review again by itself), failed (the hub's reason
+  and Try again), not found or not loaded (the error and Retry).
+- **Where it lives**: no sidebar entry. The review comes to the owner (push, chat card) or is opened from its Settings
+  category, so the primary screens are unchanged while it is off (principle 2).
+
 ## Sidebar icon colors (#10822)
 
 Who it serves: anyone whose sidebar lists many pages and who finds it quicker to scan when each page has a color. It is
@@ -5287,11 +5307,8 @@ by default without any user-facing Labs toggle (Principles 1, 2, 3, 4, 6, and 7;
     **Send**, with Send disabled when the text is unchanged):
     - Agent session: sending replaces this message and folds N later turns into a historical branch without restoring
       code files on the computer.
-    - Assistant conversation (Track A baseline, when `capabilities.rewind_impact` is absent/`false`): sending replaces
-      this message and folds N later turns into a historical branch, and explicitly states that tasks, messages, or
-      settings already issued will not be automatically undone.
-    - Track B reservation: when `capabilities.rewind_impact == true`, sending opens the lazy-loaded side-effect
-      confirmation sheet before mutating.
+    - Assistant conversation: sending replaces this message and folds N later turns into a historical branch, and
+      explicitly states that tasks, messages, or settings already issued will not be automatically undone.
   - Pressing **Cancel** or `Esc` restores the original bubble immediately with **zero network requests**.
 - **Optimistic feedback and two-phase failure recovery (Super Rule 5 / Principle 7)**:
   - Submitting immediately updates the bubble locally with a clear updating state and collapses superseded turns.
@@ -5311,7 +5328,7 @@ by default without any user-facing Labs toggle (Principles 1, 2, 3, 4, 6, and 7;
   - While viewing history, show a calm read-only bar above the branch ("Viewing version 1/2 · Read-only" + "Return to
     current (2/2)") and replace the bottom composer with a read-only prompt bar ("Return to the current version to keep
     chatting"). Copying and quoting historical messages remain available; continuing a chat from an old branch is not
-    offered in Track A.
+    offered.
   - After a pure **Rewind to here** with no replacement message yet, show a single quiet disclosure row at the bottom
     ("1 rewound history · View") that opens the detached tail branch read-only on tap.
 - **Cross-platform parity and Web budget**:
