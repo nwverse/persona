@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 // A decision in the Needs you tray is answered on its row (#3804): the question, the background, what each option
-// leads to, the options as buttons with the recommended one first, what happens by default, "Other…", and the answers
-// that are no option in the ⋯ menu. An ask without options keeps the row it had.
+// leads to, the options as buttons with the recommended one first, what happens by default, an inline custom-reply
+// input under the options, and the answers that are no option in the ⋯ menu. An ask without options keeps the row it had.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -237,7 +237,16 @@ describe("a decision in the Needs you tray", () => {
     expect(buttons[0].className).toContain("bg-ink"); // the one solid button
     expect(buttons[1].className).not.toContain("bg-ink");
     for (const b of row().querySelectorAll("button")) expect(b.className).not.toMatch(/whitespace-normal|flex-wrap/);
-    expect(row().textContent).toContain(t("assistant-decisionrow.another"));
+    expect([...row().querySelectorAll("button")].some((b) => b.textContent === t("assistant-decisionrow.another"))).toBe(false);
+    const replyInput = row().querySelector<HTMLTextAreaElement>("[data-decision-reply] textarea")!;
+    expect(replyInput).not.toBeNull();
+    expect(replyInput.placeholder).toBe(t("assistant-decisionrow.reply_placeholder"));
+    expect(replyInput.getAttribute("aria-label")).toBe(t("assistant-decisionrow.another_row", { title: todo.title }));
+    expect(document.activeElement).not.toBe(replyInput);
+    const replySend = row().querySelector<HTMLButtonElement>('[data-decision-reply] button[type="submit"]')!;
+    expect(replySend.textContent).toBe(t("assistant-decisionrow.reply_send"));
+    expect(replySend.disabled).toBe(true);
+    expect(replySend.className).not.toContain("bg-ink"); // recommended option remains the only solid button while draft is empty
     // the fixed answers are in the menu, not buttons on the row
     expect(row().textContent).not.toContain(t("assistant-decisionrow.decide_yourself"));
     openMenu();
@@ -353,17 +362,15 @@ describe("a decision in the Needs you tray", () => {
     expect(row().querySelector("[data-decision-done]")).toBeNull();
   });
 
-  it("answers Other in place, keeping an unrelated conversation draft route intact", async () => {
+  it("answers in own words directly inline, keeping an unrelated conversation draft route intact", async () => {
     await mount();
     history.replaceState(null, "", "/todos");
     setRoute(conversation, "another-task");
     let release!: () => void;
     postGate = new Promise<void>((done) => { release = done; });
-    const other = [...row().querySelectorAll("button")].find((b) => b.textContent === t("assistant-decisionrow.another"))!;
-    act(() => other.click());
     const input = row().querySelector<HTMLTextAreaElement>("[data-decision-reply] textarea")!;
-    expect(document.activeElement).toBe(input);
-    expect(other.getAttribute("aria-expanded")).toBe("true");
+    expect(input).not.toBeNull();
+    expect(document.activeElement).not.toBe(input);
     expect(posts).toEqual([]);
     const send = row().querySelector<HTMLButtonElement>('[data-decision-reply] button[type="submit"]')!;
     expect(send.disabled).toBe(true);
@@ -371,14 +378,19 @@ describe("a decision in the Needs you tray", () => {
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(input, "  Roll out on Thursday instead.  ");
       input.dispatchEvent(new Event("input", { bubbles: true }));
     });
-    act(() => { send.click(); send.click(); });
+    expect(send.disabled).toBe(false);
+    expect(send.className).toContain("bg-ink");
+    const firstOption = optionButtons()[0];
+    act(() => { send.click(); send.click(); firstOption.click(); });
     expect(row().querySelector("[role=status]")?.textContent).toBe(t("assistant-decisionrow.reply_sending"));
+    expect(optionButtons().every((button) => button.disabled)).toBe(true);
     expect(posts).toEqual([{
       path: `/api/v1/assistant/conversations/${conversation}/route`,
       body: { todo_id: todo.id, asked_at: at, text: "Roll out on Thursday instead." },
     }]);
     await act(async () => release());
     expect(row().querySelector("[data-decision-done]")?.textContent).toBe(t("assistant-decisionrow.answer_recorded"));
+    expect(optionButtons()).toEqual([]);
     expect(opened()).toBe("/todos");
     expect(getFeedState().routes[conversation]).toBe("another-task");
     expect(getPanel()).toBeNull();
@@ -389,8 +401,6 @@ describe("a decision in the Needs you tray", () => {
     await mount();
     status = 502;
     refusal = { code: "node_unreachable", delivered: "none", error: "The computer is offline" };
-    const other = [...row().querySelectorAll("button")].find((b) => b.textContent === t("assistant-decisionrow.another"))!;
-    act(() => other.click());
     const input = row().querySelector<HTMLTextAreaElement>("[data-decision-reply] textarea")!;
     act(() => {
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(input, "Pause the rollout.");
@@ -400,6 +410,7 @@ describe("a decision in the Needs you tray", () => {
     await act(async () => send.click());
     expect(input.value).toBe("Pause the rollout.");
     expect(send.disabled).toBe(false);
+    expect(optionButtons().every((button) => !button.disabled)).toBe(true);
     expect(row().querySelector("[role=alert]")?.textContent).toBe(t("assistant-decisionrow.failed", { error: t("lib-api.computer_offline") }));
     expect(opened()).toBe("/");
     expect(getPanel()).toBeNull();
@@ -411,8 +422,6 @@ describe("a decision in the Needs you tray", () => {
     await act(async () => putTodo({ ...todo, origin: undefined, view: { ...todo.view, asks: [own] } as Todo["view"] }));
     history.replaceState(null, "", "/todos");
     refusal = { outcome: "answered", ask: own.id, delivered: "none" };
-    const other = [...row().querySelectorAll("button")].find((b) => b.textContent === t("assistant-decisionrow.another"))!;
-    act(() => other.click());
     const input = row().querySelector<HTMLTextAreaElement>("[data-decision-reply] textarea")!;
     act(() => {
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(input, "Try again tomorrow.");
@@ -421,9 +430,97 @@ describe("a decision in the Needs you tray", () => {
     await act(async () => row().querySelector<HTMLButtonElement>('[data-decision-reply] button[type="submit"]')!.click());
     expect(posts).toEqual([{ path: `/api/v1/todos/${todo.id}/asks/${encodeURIComponent(own.id)}/answer`, body: { text: "Try again tomorrow." } }]);
     expect(row().querySelector("[data-decision-done]")?.textContent).toBe(t("assistant-brief.recorded_not_delivered"));
+    expect(optionButtons()).toEqual([]);
     expect(getPanel()).toBeNull();
     expect(opened()).toBe("/todos");
     expect(getFeedState().routes[conversation]).toBeUndefined();
+  });
+
+  it("blocks inline reply while an option answer is in flight and hides it once the option settles", async () => {
+    await mount();
+    let release!: () => void;
+    postGate = new Promise<void>((done) => { release = done; });
+    const input = row().querySelector<HTMLTextAreaElement>("[data-decision-reply] textarea")!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(input, "Custom instruction");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const send = row().querySelector<HTMLButtonElement>('[data-decision-reply] button[type="submit"]')!;
+    act(() => { optionButtons()[0].click(); send.click(); });
+    expect(input.disabled).toBe(true);
+    expect(send.disabled).toBe(true);
+    expect(posts).toEqual([{ path: expect.stringContaining("/todos/decision-task/accept"), body: { asked_at: at, option: "10% first" } }]);
+    await act(async () => release());
+    expect(row().querySelector("[data-decision-reply]")).toBeNull();
+    expect(row().querySelector("[data-decision-done]")?.textContent).toBe(t("assistant-decisionrow.chosen", { option: "10% first" }));
+  });
+
+  it("disables options and locks the composer when delivery is uncertain (send_in_doubt)", async () => {
+    await mount();
+    status = 502;
+    refusal = { code: "send_in_doubt", delivered: "unknown", error: "Delivery uncertain" };
+    const input = row().querySelector<HTMLTextAreaElement>("[data-decision-reply] textarea")!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(input, "Check staging first.");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => row().querySelector<HTMLButtonElement>('[data-decision-reply] button[type="submit"]')!.click());
+    expect(row().querySelector("[role=alert]")?.textContent).toBe("Delivery uncertain");
+    expect(input.readOnly).toBe(true);
+    expect(row().querySelector<HTMLButtonElement>('[data-decision-reply] button[type="submit"]')!.disabled).toBe(true);
+    expect(optionButtons().every((button) => button.disabled)).toBe(true);
+    expect(row().querySelector<HTMLButtonElement>(`button[aria-label="${t("assistant-decisionrow.more")}"]`)!.disabled).toBe(true);
+  });
+
+  it("settles the row as already handled when the custom reply returns 409 ask_stale", async () => {
+    await mount();
+    const own = { id: `todo:decision@${at}`, kind: "decision", home: "todo", round: at } as const;
+    await act(async () => putTodo({ ...todo, origin: undefined, view: { ...todo.view, asks: [own] } as Todo["view"] }));
+    status = 409;
+    refusal = { code: "ask_stale", error: "Already handled" };
+    const input = row().querySelector<HTMLTextAreaElement>("[data-decision-reply] textarea")!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(input, "Skip this round.");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => row().querySelector<HTMLButtonElement>('[data-decision-reply] button[type="submit"]')!.click());
+    expect(row().querySelector("[data-decision-done]")?.textContent).toBe(t("assistant-brief.handled"));
+    expect(optionButtons()).toEqual([]);
+  });
+
+  it("releases the sticky footer wrapper while the inline composer is active", async () => {
+    await mount();
+    const input = row().querySelector<HTMLTextAreaElement>("[data-decision-reply] textarea")!;
+    const wrapper = input.closest("[data-decision-reply]")!.parentElement!;
+    expect(wrapper.className).toContain("sticky");
+    act(() => {
+      input.focus();
+      input.dispatchEvent(new FocusEvent("focus", { bubbles: true }));
+    });
+    expect(wrapper.className).not.toContain("sticky");
+    act(() => {
+      input.blur();
+      input.dispatchEvent(new FocusEvent("blur", { bubbles: true }));
+    });
+    expect(wrapper.className).toContain("sticky");
+  });
+
+  it("falls back to todo:decision@<asked_at> when origin and view are absent on a todo_asks-capable hub", async () => {
+    await mount();
+    Object.assign(getState() as unknown as Record<string, unknown>, { features: ["todo_asks"] });
+    await act(async () => putTodo({ ...todo, origin: undefined, view: undefined }));
+    const input = row().querySelector<HTMLTextAreaElement>("[data-decision-reply] textarea")!;
+    expect(input).not.toBeNull();
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(input, "Use the fallback route.");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => row().querySelector<HTMLButtonElement>('[data-decision-reply] button[type="submit"]')!.click());
+    expect(posts).toEqual([{
+      path: `/api/v1/todos/${todo.id}/asks/${encodeURIComponent(`todo:decision@${at}`)}/answer`,
+      body: { text: "Use the fallback route." },
+    }]);
+    expect(row().querySelector("[data-decision-done]")?.textContent).toBe(t("assistant-decisionrow.answer_recorded"));
   });
 
   it("says it went back to Persona while a decision answered with a fixed response still waits", async () => {
