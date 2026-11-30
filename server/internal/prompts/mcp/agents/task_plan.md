@@ -44,12 +44,6 @@ Workspace new isolates and can name a branch (default task/<todo id>). Existing 
           "user_requested",
           "why"
         ],
-        "anyOf": [
-          {"required": ["cwd"]},
-          {"type": "object", "required": ["workspace"], "properties": {"workspace": {"type": "string", "enum": ["scratch"]}}},
-          {"type": "object", "required": ["workspace", "todo_id"], "properties": {"workspace": {"type": "object", "required": ["backend"]}}},
-          {"type": "object", "required": ["workspace"], "properties": {"workspace": {"type": "object", "required": ["container"]}}}
-        ],
         "properties": {
           "title": {
             "type": "string",

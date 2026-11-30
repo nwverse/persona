@@ -67,30 +67,39 @@ internal fun MessageContent(item: Item, user: Boolean, update: ChatTextUpdate? =
     val target = MessageTarget(item.id, model.plain, user, model.editText(), raw = text,
         from = item.from?.takeIf { it.isNotBlank() } ?: (model.parts.singleOrNull() as? MessagePart.Source)?.name?.takeIf { it.isNotBlank() },
         time = item.ts, cut = item.id.takeIf { cut }, starItem = item)
+    val ownReply = item.role == "assistant" && item.from.isNullOrBlank() && item.source == null
+    val preparedImages = if (user) PreparedReplyImages(null, model.files)
+        else rememberPreparedReplyImages(model, ownReply, LocalChatRowActions.current)
     val body: @Composable () -> Unit = {
-        PickableMessageColumn(target, Modifier.fillMaxWidth().messageMenu(target)) {
-            MessageForwardContexts(model.contexts, "${item.id}/contexts", uri::openUri, alignEnd = user)
-            AttachedFileCards(model.attached, alignEnd = user)
-            // a reply still being written: its quotes do not fold yet (#2984)
-            CompositionLocalProvider(LocalReplyStreaming provides (update?.streaming == true)) {
-                // "Select" selects these words where they are
-                SelectableWords(target) {
-                    Column(Modifier.fillMaxWidth()) {
-                        MessageParts(model.parts, user, item.id, boxed = boxed, streaming = update?.streaming == true,
-                            ancillaryCards = ancillary?.cards, ownReply = item.role == "assistant" && item.from.isNullOrBlank() && item.source == null)
+        CompositionLocalProvider(LocalMessageImageGallery provides preparedImages.gallery) {
+            PickableMessageColumn(target, Modifier.fillMaxWidth().messageMenu(target)) {
+                MessageForwardContexts(model.contexts, "${item.id}/contexts", uri::openUri, alignEnd = user)
+                AttachedFileCards(model.attached, alignEnd = user)
+                // a reply still being written: its quotes do not fold yet (#2984)
+                CompositionLocalProvider(LocalReplyStreaming provides (update?.streaming == true)) {
+                    // "Select" selects these words where they are
+                    SelectableWords(target) {
+                        Column(Modifier.fillMaxWidth()) {
+                            MessageParts(model.parts, user, item.id, boxed = boxed, streaming = update?.streaming == true,
+                                ancillaryCards = ancillary?.cards, ownReply = ownReply)
+                        }
                     }
                 }
+                StarredChatMark(item)
+                if (cut) FullTextButton(item) { whole = it } else ReadingContent { ReaderEntry(text) }
+                if (update?.streaming == true) StreamingCursor()
+                // An answer's documents as cards with their first page (iOS #1543), the rest as chips.
+                if (user) FileChips(model.files, alignEnd = true)
+                else {
+                    FileChips(
+                        preparedImages.bottomFiles.filterNot(FileThumbnails::isDocument),
+                        alignEnd = false,
+                        onOpenImage = preparedImages.gallery?.let { it::openLocalPath },
+                    )
+                    DocumentCards(preparedImages.bottomFiles.filter(FileThumbnails::isDocument))
+                }
+                if (!user) PortBadges(text, ancillary?.ports)
             }
-            StarredChatMark(item)
-            if (cut) FullTextButton(item) { whole = it } else ReadingContent { ReaderEntry(text) }
-            if (update?.streaming == true) StreamingCursor()
-            // An answer's documents as cards with their first page (iOS #1543), the rest as chips.
-            if (user) FileChips(model.files, alignEnd = true)
-            else {
-                FileChips(model.files.filterNot(FileThumbnails::isDocument), alignEnd = false)
-                DocumentCards(model.files.filter(FileThumbnails::isDocument))
-            }
-            if (!user) PortBadges(text, ancillary?.ports)
         }
     }
     if (footer == null) body()

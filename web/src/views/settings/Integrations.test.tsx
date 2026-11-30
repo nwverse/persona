@@ -59,6 +59,7 @@ vi.mock("./IntegrationDetail", () => ({
     prefill,
     onBack,
     onClose,
+    onSwitchAssistant,
     onUpgrade,
     onPage,
     onSettings,
@@ -68,6 +69,7 @@ vi.mock("./IntegrationDetail", () => ({
     prefill?: Record<string, unknown>;
     onBack?: () => void;
     onClose?: () => void;
+    onSwitchAssistant?: () => void;
     onUpgrade?: (market: string, id: string, manager?: string) => void;
     onPage?: (extId: string, uiId: string, manager?: string) => void;
     onSettings?: (url: string) => void;
@@ -90,6 +92,11 @@ vi.mock("./IntegrationDetail", () => ({
       {onClose && (
         <button type="button" data-mock-detail-close onClick={onClose}>
           Close
+        </button>
+      )}
+      {onSwitchAssistant && (
+        <button type="button" data-mock-detail-switch onClick={onSwitchAssistant}>
+          Switch
         </button>
       )}
       {onUpgrade && (
@@ -2271,22 +2278,25 @@ describe("assistant isolation across integration routes", () => {
     await act(async () => root.render(<Settings onToggleSidebar={() => {}} />));
     await flush();
 
-    // Ambiguous "Integrations | Data flow" segmented toggle is hidden on cross-assistant deep links.
+    // Ambiguous "Integrations | Data flow" segmented toggle and foreign marketplace button are hidden on cross-assistant deep links.
     expect(host.querySelector("[data-integrations-view-switch]")).toBeNull();
+    expect(host.querySelector('[data-testid="integrations-market-entry"]')).toBeNull();
     const crossNav = host.querySelector<HTMLElement>("[data-integrations-cross-assistant-nav]")!;
     expect(crossNav).not.toBeNull();
+    expect(crossNav.querySelector('[data-owner-mark="work"]')).not.toBeNull();
     const backBtn = crossNav.querySelector<HTMLButtonElement>('[data-testid="integrations-cross-assistant-back"]')!;
     const switchBtn = crossNav.querySelector<HTMLButtonElement>('[data-testid="integrations-switch-assistant"]')!;
     expect(backBtn).not.toBeNull();
     expect(switchBtn).not.toBeNull();
     expect(switchBtn.textContent).toContain(t("settings-integrations.switch_assistant_integrations", { name: "Work" }));
 
-    // Back opens the linked assistant’s directory while the sidebar keeps its selection.
+    // Back returns to the current assistant's directory while the sidebar keeps its selection.
     await act(async () => backBtn.click());
     await flush();
     expect(chosenManager()).toBeNull();
     expect(host.querySelector("[data-integrations-list]")).not.toBeNull();
-    expect(new URLSearchParams(location.search).get("manager")).toBe("work");
+    expect(new URLSearchParams(location.search).get("manager")).toBeNull();
+    expect(new URLSearchParams(location.search).get("integration")).toBeNull();
 
     // Re-open -sources@work and explicitly click "Switch to Work": now global assistant switches intentionally.
     await act(async () => root.render(null));
@@ -2781,5 +2791,194 @@ describe("Track 1 PR 1 homepage redesign & navigation closure (#18332)", () => {
     await flush();
     expect(currentRoute.view).toEqual({ kind: "data-flow", tab: "rules" });
     expect(host.querySelector('[data-flow-panel="rules"]')).not.toBeNull();
+  });
+});
+
+describe("cross-assistant deep-link single-pane boundary (#18622)", () => {
+  beforeEach(() => {
+    state.features.push("source_subscriptions", "inbox_sources", "inbox_sources_graph");
+    stubFullHubFetch();
+  });
+
+  it("renders wide desktop cross-assistant detail as a focused single pane without the other assistant's list or toolbar", async () => {
+    chooseManager("work");
+    state.assistant = "work";
+    const [asunaExt, workExt] = SAMPLE_EXTENSIONS;
+    stubFullHubFetch({
+      extensions: [
+        { ...asunaExt!, id: "steam", name: "Steam", manager: "assistant" },
+        { ...workExt!, id: "wechat", name: "WeChat Bot", manager: "work" },
+      ],
+      channels: [],
+      connectors: [],
+    });
+    const measure = vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(1100);
+    await act(async () => loadRoster());
+
+    try {
+      history.replaceState(null, "", "/settings?tab=integrations&integration=ext%3Asteam%40assistant");
+      await act(async () => root.render(<Settings onToggleSidebar={() => {}} />));
+      await flush();
+
+      // Never renders split-pane list, toolbar, or foreign marketplace beside Work's Settings sidebar.
+      const region = host.querySelector<HTMLElement>('[role="region"]')!;
+      expect(region.hasAttribute("data-integrations-split-host")).toBe(false);
+      expect(region.classList.contains("overflow-y-auto")).toBe(true);
+      expect(host.querySelector("[data-integrations-split]")).toBeNull();
+      expect(host.querySelector("[data-integrations-list]")).toBeNull();
+      expect(host.querySelector("[data-integrations-toolbar]")).toBeNull();
+      expect(host.querySelector('[data-testid="integrations-market-entry"]')).toBeNull();
+
+      const singlePane = host.querySelector<HTMLElement>('[data-integrations-cross-assistant-detail="assistant"]')!;
+      expect(singlePane).not.toBeNull();
+      expect(singlePane.innerHTML).toContain("max-w-[820px]");
+
+      const detail = host.querySelector<HTMLElement>('[data-mock-integration-detail][data-id="steam"]')!;
+      expect(detail).not.toBeNull();
+      expect(detail.getAttribute("data-manager")).toBe("assistant");
+      expect(detail.querySelector("[data-mock-detail-close]")).toBeNull();
+      expect(detail.querySelector("[data-mock-detail-back]")).not.toBeNull();
+      expect(detail.querySelector("[data-mock-detail-switch]")).not.toBeNull();
+
+      // Clicking Back returns to Work's own Integrations list (scope: current) without switching assistant.
+      await act(async () => detail.querySelector<HTMLButtonElement>("[data-mock-detail-back]")!.click());
+      await flush();
+      expect(chosenManager()).toBe("work");
+      expect(location.search).toBe("?tab=integrations");
+      expect(host.querySelector("[data-integrations-list]")).not.toBeNull();
+      expect(host.querySelector('[data-integration-id="wechat"]')).not.toBeNull();
+      expect(host.querySelector('[data-integration-id="steam"]')).toBeNull();
+
+      // Re-open cross-assistant deep link and verify Escape returns to Work's list (while respecting inputs/dialogs).
+      await act(async () => root.render(null));
+      history.replaceState(null, "", "/settings?tab=integrations&integration=ext%3Asteam%40assistant");
+      await act(async () => root.render(<Settings onToggleSidebar={() => {}} />));
+      await flush();
+      expect(host.querySelector('[data-mock-integration-detail][data-id="steam"]')).not.toBeNull();
+
+      const input = document.createElement("input");
+      host.append(input);
+      input.focus();
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+      });
+      expect(host.querySelector('[data-mock-integration-detail][data-id="steam"]')).not.toBeNull();
+      input.blur();
+      input.remove();
+
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+      });
+      await flush();
+      expect(location.search).toBe("?tab=integrations");
+      expect(chosenManager()).toBe("work");
+      expect(host.querySelector('[data-integration-id="wechat"]')).not.toBeNull();
+
+      // Re-open cross-assistant deep link and click Switch to Asuna -> switches global assistant and restores normal split-pane browsing.
+      await act(async () => root.render(null));
+      history.replaceState(null, "", "/settings?tab=integrations&integration=ext%3Asteam%40assistant");
+      await act(async () => root.render(<Settings onToggleSidebar={() => {}} />));
+      await flush();
+      await act(async () => host.querySelector<HTMLButtonElement>("[data-mock-detail-switch]")!.click());
+      await flush();
+      expect(chosenManager()).toBeNull();
+      expect(location.search).toBe("?tab=integrations");
+
+      state.assistant = "assistant";
+      await act(async () => root.render(<Settings onToggleSidebar={() => {}} />));
+      await flush();
+      await act(async () => host.querySelector<HTMLButtonElement>('[data-integration-id="steam"]')!.click());
+      await flush();
+      expect(host.querySelector("[data-integrations-split]")).not.toBeNull();
+      expect(host.querySelector("[data-integrations-list]")).not.toBeNull();
+      expect(host.querySelector('[data-mock-integration-detail][data-id="steam"]')).not.toBeNull();
+    } finally {
+      measure.mockRestore();
+    }
+  });
+
+  it("frames direct cross-assistant list URLs consistently on desktop and phone and returns cleanly to the current assistant", async () => {
+    chooseManager("work");
+    state.assistant = "work";
+    const [asunaExt, workExt] = SAMPLE_EXTENSIONS;
+    stubFullHubFetch({
+      extensions: [
+        { ...asunaExt!, id: "steam", name: "Steam", manager: "assistant" },
+        { ...workExt!, id: "wechat", name: "WeChat Bot", manager: "work" },
+      ],
+      channels: [],
+      connectors: [],
+    });
+    await act(async () => loadRoster());
+
+    // Desktop direct cross-assistant list URL (?tab=integrations&manager=assistant while Work is selected).
+    history.replaceState(null, "", "/settings?tab=integrations&manager=assistant");
+    await act(async () => root.render(<Settings onToggleSidebar={() => {}} />));
+    await flush();
+
+    expect(host.querySelector("[data-integrations-view-switch]")).toBeNull();
+    expect(host.querySelector('[data-testid="integrations-market-entry"]')).toBeNull();
+    const nav = host.querySelector<HTMLElement>("[data-integrations-cross-assistant-nav]")!;
+    expect(nav).not.toBeNull();
+    expect(nav.querySelector('[data-owner-mark="assistant"]')).not.toBeNull();
+    const backBtn = nav.querySelector<HTMLButtonElement>('[data-testid="integrations-cross-assistant-back"]')!;
+    expect(backBtn.textContent).toContain(t("settings-integrations.back_to_assistant", { name: "Work" }));
+    expect(nav.querySelector<HTMLButtonElement>('[data-testid="integrations-switch-assistant"]')).not.toBeNull();
+
+    await act(async () => backBtn.click());
+    await flush();
+    expect(location.search).toBe("?tab=integrations");
+    expect(chosenManager()).toBe("work");
+    expect(host.querySelector("[data-integrations-cross-assistant-nav]")).toBeNull();
+    expect(host.querySelector('[data-integration-id="wechat"]')).not.toBeNull();
+    expect(host.querySelector('[data-integration-id="steam"]')).toBeNull();
+
+    // Phone cross-assistant list URL keeps CrossAssistantBanner visible, avoids duplicate Back, and header Back returns to Work's list.
+    state.phone = true;
+    state.twoCol = false;
+    await act(async () => root.render(null));
+    history.replaceState(null, "", "/settings?tab=integrations&manager=assistant");
+    await act(async () => root.render(<Settings onToggleSidebar={() => {}} />));
+    await flush();
+
+    const phoneNav = host.querySelector<HTMLElement>("[data-integrations-cross-assistant-nav]")!;
+    expect(phoneNav).not.toBeNull();
+    expect(phoneNav.querySelector('[data-owner-mark="assistant"]')).not.toBeNull();
+    expect(phoneNav.querySelector('[data-testid="integrations-cross-assistant-back"]')).toBeNull();
+    const headerBackBtn = host.querySelector<HTMLButtonElement>("header button")!;
+    await act(async () => headerBackBtn.click());
+    await flush();
+    expect(location.search).toBe("?tab=integrations");
+    expect(chosenManager()).toBe("work");
+    expect(host.querySelector("[data-integrations-cross-assistant-nav]")).toBeNull();
+  });
+
+  it("keeps same-assistant @current links on normal desktop split-pane without cross-assistant chrome", async () => {
+    chooseManager("work");
+    state.assistant = "work";
+    const [asunaExt, workExt] = SAMPLE_EXTENSIONS;
+    stubFullHubFetch({
+      extensions: [
+        { ...asunaExt!, id: "steam", name: "Steam", manager: "assistant" },
+        { ...workExt!, id: "wechat", name: "WeChat Bot", manager: "work" },
+      ],
+      channels: [],
+      connectors: [],
+    });
+    const measure = vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(1100);
+    await act(async () => loadRoster());
+
+    try {
+      history.replaceState(null, "", "/settings?tab=integrations&integration=ext%3Awechat%40work");
+      await act(async () => root.render(<Settings onToggleSidebar={() => {}} />));
+      await flush();
+
+      expect(host.querySelector("[data-integrations-split]")).not.toBeNull();
+      expect(host.querySelector("[data-integrations-list]")).not.toBeNull();
+      expect(host.querySelector("[data-integrations-cross-assistant-detail]")).toBeNull();
+      expect(host.querySelector('[data-mock-integration-detail][data-id="wechat"] [data-mock-detail-close]')).not.toBeNull();
+    } finally {
+      measure.mockRestore();
+    }
   });
 });
