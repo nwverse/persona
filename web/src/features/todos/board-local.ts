@@ -4,18 +4,19 @@ import { defaultManager } from "../../lib/manager-choice";
 import type { State } from "../../lib/store";
 import { seenCanFile } from "../../lib/todo-details";
 import { hubNeedsYou, openByView } from "../../lib/todo-triage";
-import { isCancelled, isClosedForHistory, type Todo, type TodoBoardProjection } from "../../lib/todos";
+import { isCancelled, isClosedForHistory, type Todo, type TodoBoardProjection, type TodoBoardSectionKey } from "../../lib/todos";
 
 type Boards = Pick<State, "todoBoard" | "boardsByManager" | "scopedTodoBoard">;
 
-function projectedSection(todo: Todo) {
+function projectedSection(todo: Todo): TodoBoardSectionKey | undefined {
   const view = todo.view;
+  const section = view?.section;
   if (isCancelled(todo) || view?.reason === "canceled") return "cancelled";
-  if (isClosedForHistory(todo) || view?.phase === "done" || view?.section === "done") return "done";
-  switch (view?.section) {
+  if (isClosedForHistory(todo) || view?.phase === "done" || section === "done") return "done";
+  switch (section) {
     case "working": return "in_progress";
     case "just_finished": return "pending_review";
-    default: return view?.section;
+    default: return section;
   }
 }
 
@@ -48,7 +49,7 @@ function updateBoard(
   const attention = (row: Todo | undefined, section: string | undefined) =>
     needsYou(row, section) && (hubNeedsYou(row!, open) ?? !carried);
 
-  let to = next ? from ?? projectedSection(next) ?? "todo" : undefined;
+  let to: TodoBoardSectionKey | undefined = next ? from ?? projectedSection(next) ?? "todo" : undefined;
   if (before && next) {
     if (next.view && before.view !== next.view) to = projectedSection(next) ?? to;
     else if (isClosedForHistory(before) !== isClosedForHistory(next)) {
