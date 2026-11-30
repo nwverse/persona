@@ -464,6 +464,14 @@ struct PendingBubble: View {
         state == .sending && sendPhase != .processing && elapsedMS >= sendMarkDelayMS
     }
 
+    nonisolated static func scopedSendPhase(
+        for messageID: UUID,
+        feedbackID: UUID?,
+        phase: ChatSendFeedback.Phase?
+    ) -> ChatSendFeedback.Phase? {
+        feedbackID == messageID ? phase : nil
+    }
+
     var msg: PendingMessage
     var sendPhase: ChatSendFeedback.Phase? = nil
     var retry: () -> Void

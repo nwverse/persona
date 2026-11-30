@@ -439,11 +439,9 @@ private fun ChatPage(
     val assistantFooterStatus = if (renderStyle == ChatRenderStyle.Assistant) {
         assistantChatFooterStatus(status, messages, composerDeliveries, sendReceipts, keptMessages, glass)
     } else null
-    val footerShowsSendProgress = if (renderStyle == ChatRenderStyle.Assistant) {
-        assistantFooterStatus != null
-    } else {
-        status.submitting || status.processing
-    }
+    // Only Assistant renders a footer StatusLine with sayState = true; Agent chat passes sayState = false
+    // to ChatSessionStatusLine, so its inline readyLine remains the single message-stream progress row.
+    val footerShowsSendProgress = assistantFooterStatus != null
     // Persona's conversation says it too, by Persona's name (#4339 C18): a new conversation's first message waits there,
     // except while footer send progress already holds the single active status slot.
     val personaName = persona.core.designsystem.LocalPersonaName.current

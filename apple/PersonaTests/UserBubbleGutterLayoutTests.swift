@@ -64,4 +64,16 @@ struct UserBubbleGutterLayoutTests {
         #expect(!PendingBubble.shouldShowSendingClock(state: .waiting, sendPhase: nil, elapsedMS: 0))
         #expect(!PendingBubble.shouldShowSendingClock(state: .failed, sendPhase: nil, elapsedMS: 0))
     }
+
+    @Test func sendPhaseIsScopedToMatchingPendingMessageID() {
+        let activeID = UUID()
+        let otherID = UUID()
+        let activePhase = PendingBubble.scopedSendPhase(for: activeID, feedbackID: activeID, phase: .processing)
+        let unrelatedPhase = PendingBubble.scopedSendPhase(for: otherID, feedbackID: activeID, phase: .processing)
+
+        #expect(activePhase == .processing)
+        #expect(unrelatedPhase == nil)
+        #expect(!PendingBubble.shouldShowSendingClock(state: .sending, sendPhase: activePhase, elapsedMS: 500))
+        #expect(PendingBubble.shouldShowSendingClock(state: .sending, sendPhase: unrelatedPhase, elapsedMS: 500))
+    }
 }

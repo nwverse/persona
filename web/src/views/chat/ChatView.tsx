@@ -2955,7 +2955,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
               <div key={p.id} className="flex flex-col gap-3">
                 <UserBubble msg={p.msg} mid={mid} sid={sid} pending={Boolean(p.posting)} sendState={p.posting ? "sending" : "sent"}
                   dimmed={Boolean((p.posting && !online) || p.waits)}
-                  gutterState={p.posting ? (online ? "sending" : "waiting") : p.waits ? "waiting" : undefined} />
+                  gutterState={p.waits ? "waiting" : p.posting ? (online ? "sending" : "waiting") : undefined} />
               </div>
             ) })), ...placed.rest.map((e) => ({ at: e.at, el: <OutboxBubbles key={`outbox:${e.id}`} mid={mid} sid={sid} entries={[e]} canRetry={!refusedNoRow} hasCurrentTerminal={hasCurrentTerminal} online={online} /> })),
               ...keptUndelivered.map((m) => ({ at: Date.parse(m.at) || 0, el: (

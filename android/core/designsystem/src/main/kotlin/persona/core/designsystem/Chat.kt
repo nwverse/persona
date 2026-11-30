@@ -180,9 +180,10 @@ fun UserBubbleFrame(modifier: Modifier = Modifier, footer: (@Composable () -> Un
     }
     val density = LocalDensity.current
     val lastLineAnchorPx = with(density) { (Tokens.Space.l + Tokens.Space.s).roundToPx() }
+    val minGutterPx = with(density) { Tokens.MinTouch.android.roundToPx() }
     Column(modifier.fillMaxWidth().padding(vertical = Tokens.Space.sm), horizontalAlignment = Alignment.End) {
-        // Measure the bubble first at a fixed 86% max width, then place any leading mark in the outer gutter so
-        // state transitions never alter bubble width, line wrapping, or row height.
+        // Measure the bubble first at a fixed max width leaving at least one touch-target gutter, then place any
+        // leading mark in the outer gutter so state transitions never alter bubble width, line wrapping, or row height.
         Layout(
             content = {
                 Column(bubble(Modifier.stableAlpha(if (faded) UnsentBubbleAlpha else 1f))) { content() }
@@ -192,7 +193,10 @@ fun UserBubbleFrame(modifier: Modifier = Modifier, footer: (@Composable () -> Un
             },
         ) { measurables, constraints ->
             val maxBubbleWidth = if (constraints.hasBoundedWidth) {
-                (constraints.maxWidth * 0.86f).roundToInt().coerceAtLeast(0)
+                minOf(
+                    (constraints.maxWidth * 0.86f).roundToInt(),
+                    (constraints.maxWidth - minGutterPx).coerceAtLeast(0),
+                ).coerceAtLeast(0)
             } else {
                 constraints.maxWidth
             }
@@ -201,7 +205,8 @@ fun UserBubbleFrame(modifier: Modifier = Modifier, footer: (@Composable () -> Un
             val leadingPlaceable = measurables.getOrNull(1)?.measure(
                 Constraints(minWidth = 0, maxWidth = constraints.maxWidth, minHeight = 0, maxHeight = constraints.maxHeight),
             )
-            val rowWidth = if (constraints.hasBoundedWidth) constraints.maxWidth else bubblePlaceable.width
+            val rowWidth = if (constraints.hasBoundedWidth) constraints.maxWidth
+                else bubblePlaceable.width + (leadingPlaceable?.width ?: 0)
             val bubbleX = (rowWidth - bubblePlaceable.width).coerceAtLeast(0)
             layout(rowWidth, bubblePlaceable.height) {
                 if (leadingPlaceable != null) {

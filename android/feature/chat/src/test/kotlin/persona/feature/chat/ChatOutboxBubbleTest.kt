@@ -167,6 +167,74 @@ class ChatOutboxBubbleTest {
         assertEquals(baseline, rule.onNodeWithTag("invariant-bubble").getBoundsInRoot())
     }
 
+    /** On a compact 320dp phone, the 48dp outer gutter never overlaps the bubble and bubble bounds stay invariant across states. */
+    @Test fun narrowPhoneOutboxMarkNeverOverlapsBubbleAndKeepsInvariantBounds() {
+        var state by mutableStateOf(DeliveryState.Sent)
+        rule.mainClock.autoAdvance = false
+        rule.setContent {
+            PersonaTheme(darkTheme = false, reduceMotion = true, style = AppStyle.Glass) {
+                Box(Modifier.width(320.dp)) {
+                    OutboxBubble(
+                        text = "Long narrow-screen message that fills the maximum bubble width without colliding with its 48dp outer gutter mark.",
+                        id = "m-narrow",
+                        state = state,
+                        busy = false,
+                        bubbleModifier = Modifier.testTag("narrow-bubble"),
+                        onAction = {},
+                    )
+                }
+            }
+        }
+        fun advanceFrames() {
+            Snapshot.sendApplyNotifications()
+            repeat(3) { rule.mainClock.advanceTimeByFrame() }
+        }
+        advanceFrames()
+        val baseline = rule.onNodeWithTag("narrow-bubble").getBoundsInRoot()
+
+        state = DeliveryState.Sending
+        advanceFrames()
+        assertEquals(baseline, rule.onNodeWithTag("narrow-bubble").getBoundsInRoot())
+
+        state = DeliveryState.Refused
+        advanceFrames()
+        val bubbleBounds = rule.onNodeWithTag("narrow-bubble").getBoundsInRoot()
+        val markBounds = rule.onNodeWithContentDescription("Failed to send. Resend or delete.").getBoundsInRoot()
+        assertEquals(baseline, bubbleBounds)
+        assertTrue("Expected mark right (${markBounds.right}) <= bubble left (${bubbleBounds.left})", markBounds.right <= bubbleBounds.left)
+    }
+
+    /** Context-only and file-only outbox messages (which render no text bubble) still expose Waiting/Failed marks and menu actions. */
+    @Test fun blockOnlyOutboxMessagesExposeWaitingAndFailedMarksWithActions() {
+        val contextOnly = "<persona-context kind=\"context\" title=\"Build plan\" url=\"\">\nDetails\n</persona-context>"
+        val fileOnly = "<persona-file kind=\"file\" path=\"/up/spec.pdf\" name=\"spec.pdf\" size=\"2048\"/>"
+        val actions = mutableListOf<DeliveryAction>()
+        var state by mutableStateOf(DeliveryState.WaitingForNetwork)
+        var text by mutableStateOf(contextOnly)
+        rule.setContent {
+            PersonaTheme(darkTheme = false, reduceMotion = true, style = AppStyle.Glass) {
+                OutboxBubble(text, "m-block-only", state, busy = false) { actions += it }
+            }
+        }
+
+        // Context-only WaitingForNetwork exposes outer mark and Retry now action.
+        rule.onNodeWithContentDescription("Waiting for network, will send once connected").performClick()
+        rule.onNodeWithText("Retry now").performClick()
+        assertEquals(listOf(DeliveryAction.RetryNow), actions)
+
+        // File-only Refused exposes outer failed mark and Delete action.
+        rule.runOnIdle {
+            actions.clear()
+            text = fileOnly
+            state = DeliveryState.Refused
+        }
+        rule.waitForIdle()
+        rule.onAllNodesWithText("spec.pdf", substring = true).onFirst().assertExists()
+        rule.onNodeWithContentDescription("Failed to send. Resend or delete.").performClick()
+        rule.onNodeWithText("Delete").performClick()
+        assertEquals(listOf(DeliveryAction.Delete), actions)
+    }
+
     /** The waiting mark's menu: Retry now, then Don't send; also TalkBack's actions on the mark. */
     @Test fun theMarksMenuActs() {
         val done = mutableListOf<DeliveryAction>()

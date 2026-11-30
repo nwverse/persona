@@ -145,4 +145,20 @@ describe("UserBubble and OutboxBubbles send UX", () => {
     expect(host.querySelector('[data-outbox="e-fail"] [data-send-gutter="failed"]')).not.toBeNull();
     expect(host.querySelector('[data-outbox="e-doubt"] [data-send-gutter="inDoubt"]')).not.toBeNull();
   });
+
+  it("dims online waiting pending bubbles and shows the waiting gutter mark at 0ms", () => {
+    const id = "client-waits";
+    const msg = { id: `pending:${id}`, client_msg_id: id, text: "Queued after ultracode", images: [], contexts: [], ts: "2026-11-30T10:00:00Z" };
+    act(() => {
+      root.render(
+        <ChatActionsContext.Provider value={chatActions}>
+          <UserBubble msg={msg} mid="m" sid="s" pending sendState="sending" dimmed gutterState="waiting" />
+        </ChatActionsContext.Provider>,
+      );
+    });
+
+    expect(host.querySelector("[data-hit-target]")?.className).toContain("opacity-60");
+    expect(host.querySelector('[data-send-gutter="waiting"]')).not.toBeNull();
+    expect(host.querySelector('[data-send-gutter="sending"]')).toBeNull();
+  });
 });
