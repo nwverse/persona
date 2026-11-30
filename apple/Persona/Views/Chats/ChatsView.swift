@@ -1362,6 +1362,7 @@ private struct AgentsList: View {
                                    },
                                    onMachines: { openFromList(MachineListRoute()) },
                                    onTerminals: { openFromList(TerminalsRoute()) },
+                                   onArchived: { openFromList(ArchivedAgentsRoute()) },
                                    showingHidden: showHiddenDirectories,
                                    toggleHidden: { showHiddenDirectories.toggle() })
         let _ = rowActions.update(rename: { renamingSession = $0 }, close: { closingSession = $0 }, linkTodo: { linkingSession = $0 },
@@ -5856,6 +5857,7 @@ private struct AgentsDestinations: ViewModifier {
             .navigationDestination(for: MachineRoute.self) { r in MachineSpacesView(ref: r.ref).splitDetailPage() }
             .navigationDestination(for: MachineListRoute.self) { _ in MachinesView().splitDetailPage() }
             .navigationDestination(for: TerminalsRoute.self) { r in TerminalsView(only: r.machine).splitDetailPage() }
+            .navigationDestination(for: ArchivedAgentsRoute.self) { _ in ArchivedAgentsView(deps: .shared).splitDetailPage() }
             .navigationDestination(for: MachineDetailRoute.self) { r in MachineDetailView(ref: r.ref).splitDetailPage() }
             .navigationDestination(for: MachineUsageMapRoute.self) { r in UsageMapView(route: r).splitDetailPage() }
             .navigationDestination(for: PersonalAgentsRoute.self) { _ in PersonalAgentListView().splitDetailPage() }

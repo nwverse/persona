@@ -318,6 +318,10 @@ final class NodeActions {
     var runningHere: SpaceGroup?
     /// The space whose New Worktree… sheet is open.
     var newWorktree: SpaceGroup?
+    /// The space whose Close Space… sheet is open (#19202): its Agents as the list has them when it is asked.
+    var closingSpace: CloseSpaceTarget?
+
+    func askCloseSpace(_ g: SpaceGroup) { closingSpace = .of(g, all: model.allSessions) }
 
     private var model: AppModel { AppModel.shared }
 
@@ -450,6 +454,10 @@ private struct NodeActionPrompts: ViewModifier {
             }
             .sheet(item: Binding(get: { actions.newWorktree }, set: { actions.newWorktree = $0 })) { g in
                 NewWorktreeSheet(group: g)
+            }
+            .sheet(item: Binding(get: { actions.closingSpace }, set: { actions.closingSpace = $0 })) { target in
+                CloseSpaceSheet(target: target, deps: .init(api: { AppModel.shared.api($0) }, refresh: { await AppModel.shared.refresh() },
+                                                            toast: { AppModel.shared.toast = $0 }))
             }
     }
 }
