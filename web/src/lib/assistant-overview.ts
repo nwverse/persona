@@ -348,7 +348,9 @@ export function isQueuedTodo(todo: Todo, { runningItem, byId, lookup, plans }: Q
   if (unmetPrerequisiteTitles(todo, byId).length > 0) return true;
   if (todo.view?.reason === "queued") return true;
   if (plans && startInFlight(todo, plans)) return false;
-  return status === "not_started" || status === "waiting";
+  // A bare not_started is a to-do nobody dispatched (todo_create, a leader's piece, one made by hand): it says Not
+  // started, not Queued, since nothing will start it (#7552, docs/assistant/unified-entry.md).
+  return status === "waiting";
 }
 
 function activeActivitySummary(
