@@ -142,14 +142,16 @@ func ownerQuoteTime(msg relayMsg) time.Time {
 	return msg.QueuedAt
 }
 
-// newestOwnerQuote returns the fresh verified quote with the latest event time. On equal timestamps the later
-// element of the queue slice wins, so the choice is deterministic for identical clocks and preserves arrival order
-// in the common case where At is monotonic.
+// newestOwnerQuote returns the fresh verified quote with the latest event time.
+// The scan walks the slice from the tail and replaces the current choice on a
+// strictly later timestamp only; an equal timestamp keeps the already-selected
+// (later-in-slice) element, so identical clocks tie-break to the later slice
+// position deterministically and the common monotonic case matches arrival order.
 func newestOwnerQuote(msgs []relayMsg) relayMsg {
 	latest := msgs[len(msgs)-1]
 	latestAt := ownerQuoteTime(latest)
 	for i := len(msgs) - 2; i >= 0; i-- {
-		if at := ownerQuoteTime(msgs[i]); !at.Before(latestAt) {
+		if at := ownerQuoteTime(msgs[i]); at.After(latestAt) {
 			latest = msgs[i]
 			latestAt = at
 		}
