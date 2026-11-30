@@ -19,13 +19,18 @@ const ownerNoticePrefix = "[persona:owner-message-waiting]"
 // budget are byte/count sensitive), and clipping is rune-safe so a multibyte quote never produces invalid UTF-8.
 const ownerNoticeBlockMaxBytes = 500
 
-// ownerNoticeFromMaxRunes caps the sender title before the quote budget is computed.
+// ownerNoticeFromMaxRunes is the preferred rune cap for the sender title; the hard byte cap below can cut it shorter
+// when the title uses 4-byte UTF-8 runes or %q escaping.
 const ownerNoticeFromMaxRunes = 48
+
+// ownerNoticeEllipsis is the marker appended when a field is clipped. It is one rune but three UTF-8 bytes.
+const ownerNoticeEllipsis = "…"
 
 // ownerNoticeFormat is the single rendering template. Its eight arguments are, in order: prefix, count, noun
 // ("correction"/"corrections"), verb ("is"/"are"), newest lead (""/"newest "), sender title, age, clipped quote.
-// Keeping the template in one constant lets the renderer compute the fixed skeleton length and spend the remaining
-// byte budget on the quote, so the 500-byte guarantee holds by construction.
+// The title and quote pass through the template's %q verbs, which expand bytes for quotes, backslashes and control
+// characters; every byte budget is therefore checked on the FINAL rendered string, and the renderer shrinks the
+// fields rune-safe until len(block) <= ownerNoticeBlockMaxBytes for any input.
 const ownerNoticeFormat = "%s %d verified owner %s %s waiting in this conversation's relay queue (%sfrom %q, %s ago): %q. " +
 	"It has not been delivered into your turn yet. Do not start further irreversible external writes; end or yield " +
 	"this turn to receive the full message, then follow the newer instruction."
@@ -125,8 +130,13 @@ func (b *relayBook) ownerNoticeTextLocked(sessionID string, now time.Time) strin
 	return renderOwnerWaitingNotice(notice, now)
 }
 
-// renderOwnerWaitingNotice builds the ≤500-byte block. The quote receives whatever byte budget remains after the
-// fixed skeleton (including the capped sender title), and clipping is rune-safe with an ellipsis marker.
+// renderOwnerWaitingNotice builds the block with a hard byte cap on the FINAL rendered string. Both variable fields
+// (sender title and quote) pass through the template's %q verbs, which expand bytes for double quotes, backslashes
+// and control characters (multibyte runes are unchanged by %q). The renderer starts from rune-capped fields, renders,
+// and if the block exceeds the cap shrinks the quote then the title rune-by-rune with an ellipsis, re-rendering after
+// each cut until len(block) <= ownerNoticeBlockMaxBytes. Every cut is on a rune boundary and the template adds only
+// ASCII escaping, so the result is always valid UTF-8. The fixed English skeleton with empty fields is well under 500
+// bytes, so the loop always terminates.
 func renderOwnerWaitingNotice(n ownerWaitingNotice, now time.Time) string {
 	count := n.Count
 	if count < 1 {
@@ -136,14 +146,49 @@ func renderOwnerWaitingNotice(n ownerWaitingNotice, now time.Time) string {
 	if count != 1 {
 		noun, verb, newestLead = "corrections", "are", "newest "
 	}
-	from := clipOwnerNoticeRunes(strings.TrimSpace(n.FromTitle), ownerNoticeFromMaxRunes)
 	age := formatOwnerNoticeAge(now.Sub(n.At))
+	title := clipOwnerNoticeRunes(strings.TrimSpace(n.FromTitle), ownerNoticeFromMaxRunes)
+	quote := strings.TrimSpace(n.QuoteText)
 
-	// Skeleton with an empty quote fixes every byte except the quote itself.
-	skeleton := fmt.Sprintf(ownerNoticeFormat, ownerNoticePrefix, count, noun, verb, newestLead, from, age, "")
-	quoteBudget := ownerNoticeBlockMaxBytes - len(skeleton)
-	quote := clipOwnerNoticeBytes(strings.TrimSpace(n.QuoteText), quoteBudget)
-	return fmt.Sprintf(ownerNoticeFormat, ownerNoticePrefix, count, noun, verb, newestLead, from, age, quote)
+	render := func(title, quote string) string {
+		return fmt.Sprintf(ownerNoticeFormat, ownerNoticePrefix, count, noun, verb, newestLead, title, age, quote)
+	}
+
+	if block := render(title, quote); len(block) <= ownerNoticeBlockMaxBytes {
+		return block
+	}
+
+	// Shrink the quote first (it is the variable the notice exists to carry), accounting for %q expansion via the
+	// actual render length. Each step removes one source rune from the candidate and keeps a trailing ellipsis.
+	for len(render(title, quote)) > ownerNoticeBlockMaxBytes {
+		runes := []rune(quote)
+		if len(runes) <= 1 {
+			quote = ""
+			break
+		}
+		if strings.HasSuffix(quote, ownerNoticeEllipsis) {
+			runes = runes[:len(runes)-len([]rune(ownerNoticeEllipsis))]
+		}
+		quote = string(runes[:len(runes)-1]) + ownerNoticeEllipsis
+	}
+	if block := render(title, quote); len(block) <= ownerNoticeBlockMaxBytes {
+		return block
+	}
+
+	// The quote is already empty/minimal and the block still overflows: the title (e.g. 48 four-byte runes plus
+	// %q escaping) is too wide. Shrink the title the same way.
+	for len(render(title, quote)) > ownerNoticeBlockMaxBytes {
+		runes := []rune(title)
+		if len(runes) <= 1 {
+			title = ""
+			break
+		}
+		if strings.HasSuffix(title, ownerNoticeEllipsis) {
+			runes = runes[:len(runes)-len([]rune(ownerNoticeEllipsis))]
+		}
+		title = string(runes[:len(runes)-1]) + ownerNoticeEllipsis
+	}
+	return render(title, quote)
 }
 
 // clipOwnerNoticeRunes truncates s to at most max runes, adding a single ellipsis when something was removed.
@@ -152,39 +197,7 @@ func clipOwnerNoticeRunes(s string, max int) string {
 		return s
 	}
 	runes := []rune(s)
-	return string(runes[:max]) + "…"
-}
-
-// clipOwnerNoticeBytes truncates s to at most max bytes while keeping valid UTF-8 and reserving room for an
-// ellipsis when clipping happens. When max is too small even for the marker, it returns a rune-safe hard prefix.
-func clipOwnerNoticeBytes(s string, max int) string {
-	if max <= 0 {
-		return ""
-	}
-	if len(s) <= max {
-		return s
-	}
-	marker := "…"
-	cut := max - len(marker)
-	if cut < 0 {
-		var b strings.Builder
-		for _, r := range s {
-			if b.Len()+utf8.RuneLen(r) > max {
-				break
-			}
-			b.WriteRune(r)
-		}
-		return b.String()
-	}
-	var b strings.Builder
-	for _, r := range s {
-		if b.Len()+utf8.RuneLen(r) > cut {
-			break
-		}
-		b.WriteRune(r)
-	}
-	b.WriteString(marker)
-	return b.String()
+	return string(runes[:max]) + ownerNoticeEllipsis
 }
 
 // formatOwnerNoticeAge renders a compact, honest wait age. Negative or sub-minute durations read "just now".
