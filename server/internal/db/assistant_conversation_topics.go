@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -181,7 +182,7 @@ func assistantConversationTopicTransaction(ctx context.Context, d *DB, key Assis
 
 func validAssistantConversationTopicBoard(board AssistantConversationTopicBoardRow, key AssistantConversationTopicKey) error {
 	if board.UpdatedAt.IsZero() || board.CoveredThroughSeq < 0 || board.Epoch < 0 || board.ProjectionVersion < 0 ||
-		len(board.Goal) > 500 || len(board.CoveredThroughItemID) > 512 || len(board.LastError) > 2000 {
+		utf8.RuneCountInString(board.Goal) > 500 || len(board.CoveredThroughItemID) > 512 || utf8.RuneCountInString(board.LastError) > 2000 {
 		return errors.New("invalid assistant conversation topic board")
 	}
 	switch board.Freshness {

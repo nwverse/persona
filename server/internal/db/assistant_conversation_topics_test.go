@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -63,6 +64,21 @@ func TestAssistantConversationTopicsRealPostgresMigrationAndIncrementalLifecycle
 		if err := d.pool.QueryRow(ctx, `SELECT to_regclass($1)`, table).Scan(&name); err != nil || name == "" {
 			t.Fatalf("migration did not create %s: %q %v", table, name, err)
 		}
+	}
+}
+
+func TestAssistantConversationTopicsRealPostgresMultibyteBoardMetadata(t *testing.T) {
+	d, ctx := openConversationTopicDB(t), context.Background()
+	board := conversationTopicTestBoard(1, "item-1", "error")
+	board.Goal = strings.Repeat("界", 500)
+	board.LastError = strings.Repeat("é", 2000)
+	created, err := d.ApplyAssistantConversationTopicsAutomatic(ctx, conversationTopicTestKey(), 0, board,
+		[]AssistantConversationTopicRow{conversationTopicTestTopic("topic-a")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if created.Board.Goal != board.Goal || created.Board.LastError != board.LastError {
+		t.Fatal("valid multibyte board metadata did not survive the rune-limited columns")
 	}
 }
 
