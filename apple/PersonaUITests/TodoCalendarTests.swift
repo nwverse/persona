@@ -559,15 +559,18 @@ final class TodoCalendarTests: XCTestCase {
         }
     }
 
-    /// The block put an hour under the All Day row, whatever the time: the axis opens on the hour it is now, so a
-    /// 10:00 block can be above or below the part in sight (and swipes fling on). The axis is dragged by its hours'
-    /// column (under All Day's label) and held at the end, so it stops where it was let go; long ways take a few drags.
+    /// The block put two hours under the All Day row, whatever the time: the axis opens on the hour it is now, so a
+    /// 10:00 block can be above or below the part in sight (and swipes fling on). Two, not one: held within a finger of
+    /// the axis's top a carried block scrolls the axis up (#2045), which an hour under the row could be once it stopped
+    /// half an hour short (after midnight the axis opens at 0:00 and the block comes a long way). The axis is dragged by
+    /// its hours' column (under All Day's label) and held at the end, so it stops where it was let go; long ways take a
+    /// few drags.
     @MainActor private func bringIntoView(_ element: XCUIElement) {
         let allDay = app.staticTexts["全天"].firstMatch
         let bar = app.descendants(matching: .any)["todo.calendar.undated"]
         guard allDay.waitForExistence(timeout: 10), bar.exists else { return }
         let top = allDay.frame.maxY, bottom = bar.frame.minY
-        let target = top + Self.hour, room = bottom - top - Self.hour
+        let target = top + 2 * Self.hour, room = bottom - top - 2 * Self.hour
         // frames are the screen's; an iPad's app can sit in a window away from its corner
         let origin = app.coordinate(withNormalizedOffset: .zero), window = app.frame
         var last = CGFloat.nan
