@@ -512,6 +512,10 @@ data class ErrorBody(
     @SerialName("user_message") val userMessage: String? = null,
     /** Target computer display name reported by the hub error body, when known. */
     @SerialName("machine_name") val machineName: String? = null,
+    /** Existing to-do referenced by a `plan_overlap` refusal when starting an open task plan. */
+    @SerialName("todo_id") val todoId: String? = null,
+    @SerialName("todo_title") val todoTitle: String? = null,
+    @SerialName("todo_url") val todoUrl: String? = null,
 )
 
 object MachineSystemSerializer : WireSerializer<MachineSystem>(MachineSystem.generatedSerializer())

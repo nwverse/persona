@@ -211,9 +211,9 @@ extension TodoCalendarMode {
 }
 
 /// The to-dos as a calendar (#2029, docs/assistant/todos.md "Calendar"): a day, a week or a month of those with a due
-/// date, drawn as the list draws them (state, overdue, done, priority, reminder). Tapping one opens it, tapping the
-/// empty axis makes a new one due there; those without a due date are counted under it, a tap from the list. On iOS a
-/// to-do is moved by dragging it to another time or day (#2045, `TodoCalendarDrag.swift`).
+/// date, drawn as the list draws them (state, overdue, done, priority, reminder). Tapping one opens it, a finger held
+/// on the empty axis makes a new one due there (#18857); those without a due date are counted under it, a tap from the
+/// list. On iOS a to-do is moved by dragging it to another time or day (#2045, `TodoCalendarDrag.swift`).
 struct TodoCalendarView: View {
     @Environment(\.tabIsActive) private var inFront
     @Environment(\.locale) private var locale
@@ -231,8 +231,8 @@ struct TodoCalendarView: View {
     /// Where each to-do stands, for its colour: given by the V1 list from the hub's view (#10465, Upcoming's calendar);
     /// nil works it out from its Agents' sessions, as the to-dos page always has.
     var state: ((TodoItem) -> TaskState)? = nil
-    /// A tap on an empty slot: given by the V1 list, whose New To-Do saves on the device first (#10465); nil opens the
-    /// calendar's own sheet (`TodoQuickAddSheet`), as the to-dos page always has.
+    /// A finger held on an empty slot (#18857): given by the V1 list, whose New To-Do saves on the device first (#10465);
+    /// nil opens the calendar's own sheet (`TodoQuickAddSheet`), as the to-dos page always has.
     var add: ((TodoCalendarSlot) -> Void)? = nil
     /// A to-do's tick (#18857): given by the V1 list, whose tick has its own Undo and asks before stopping an Agent;
     /// nil marks it done or open again here with Undo in the toast, as the to-dos list's swipe does.
@@ -247,6 +247,11 @@ struct TodoCalendarView: View {
     @State private var rescheduling: TodoItem?
     /// A to-do is being dragged: a sideways move carries it, it doesn't turn the page.
     @State private var carrying = false
+    /// A new to-do is being placed or the axis pinched: the pages hold still too.
+    @State private var pageHeld = false
+    /// The levels' zoom (#18857): where the level below sits in the one above, and which way the change goes.
+    @State private var zoom = CalendarZoom()
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// Today's taps: the axis scrolls back to the moment even when today is already shown.
     @State private var todayTaps = 0
     /// Where the day's or the week's axis is scrolled, shared by its pages (#18857): a day turned in keeps the hours.
@@ -267,8 +272,14 @@ struct TodoCalendarView: View {
             let wide = geo.size.width >= Theme.CalendarGrid.wide
             VStack(spacing: Theme.Space.flush) {
                 header(wide: wide)
-                content(wide: wide)
-                    .frame(maxHeight: .infinity)
+                // one level at a time, each zooming out of or into its place in the other (`CalendarZoom`)
+                ZStack {
+                    content(wide: wide)
+                        .id(mode)
+                        .transition(.calendarZoom(zoom))
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .clipped()
                     .background(Theme.CalendarGrid.ground)
                     .overlay(alignment: .top) {
                         Rectangle().fill(Theme.CalendarGrid.line).frame(height: pixel)
@@ -346,7 +357,7 @@ struct TodoCalendarView: View {
         return source.entries(in: DateInterval(start: before.start, end: after.end), calendar: calendar, now: .now)
     }
 
-    /// What an empty slot's tap does: the caller's New To-Do, else the calendar's own sheet.
+    /// What a finger held on an empty slot makes: the caller's New To-Do, else the calendar's own sheet.
     private func addAt(_ slot: TodoCalendarSlot) {
         if let add { add(slot) } else { adding = slot }
     }
@@ -367,12 +378,13 @@ struct TodoCalendarView: View {
                                       turn: { turn(weeks: $0) })
                     .padding(.top, Theme.Space.s)
                 CalendarDateLine(day: anchor)
-                CalendarPager(enabled: !carrying, turn: { turn(by: $0, compact: compact) }) { i in
+                CalendarPager(enabled: !carrying && !pageHeld, turn: { turn(by: $0, compact: compact) }) { i in
                     let day = calendar.startOfDay(for: TodoCalendar.step(anchor, mode: .day, by: i, calendar: calendar))
                     TodoCalendarTimeline(
                         days: [day], entries: TodoCalendar.on(day, entries, calendar: calendar),
                         narrow: false, showsDayHeader: false, open: openEntry, pickDay: { go(to: $0) }, add: addAt,
-                        moves: moves, tick: tickEntry, refocus: todayTaps, axisY: $axisY, leads: i == 0)
+                        moves: moves, tick: tickEntry, refocus: todayTaps, axisY: $axisY, leads: i == 0,
+                        holdPage: { pageHeld = $0 })
                 }
             }
         case .week:
@@ -383,23 +395,24 @@ struct TodoCalendarView: View {
                                           shown: TodoCalendar.days(.week, anchor: anchor, calendar: calendar, compact: true),
                                           pick: { go(to: $0) }, turn: { turn(weeks: $0) })
                 }
-                CalendarPager(enabled: !carrying, turn: { turn(by: $0, compact: compact) }) { i in
+                CalendarPager(enabled: !carrying && !pageHeld, turn: { turn(by: $0, compact: compact) }) { i in
                     let around = TodoCalendar.step(anchor, mode: .week, by: i, calendar: calendar, compact: compact)
                     TodoCalendarTimeline(
                         days: TodoCalendar.days(.week, anchor: around, calendar: calendar, compact: compact), entries: entries,
                         narrow: false, showsDayHeader: true, open: openEntry, pickDay: { show(.day, $0) }, add: addAt,
-                        moves: moves, tick: tickEntry, refocus: todayTaps, axisY: $axisY, leads: i == 0)
+                        moves: moves, tick: tickEntry, refocus: todayTaps, axisY: $axisY, leads: i == 0,
+                        holdPage: { pageHeld = $0 })
                 }
             }
             .padding(.top, Theme.Space.s)
         case .month:
             TodoCalendarMonth(anchor: anchor, entries: entries, wide: wide, style: monthStyle, refocus: todayTaps,
-                              open: openEntry, pickDay: { day in
-                                  if monthStyle == .list { go(to: day) } else { show(dayLevel, day) }
+                              open: openEntry, pickDay: { day, place in
+                                  if monthStyle == .list { go(to: day) } else { zoomIn(dayLevel, day, from: place) }
                               }, shown: { monthInSight = $0 }, tick: tickEntry, moves: moves)
                 .padding(.top, Theme.Space.s)
         case .year:
-            TodoCalendarYear(anchor: anchor, entries: entries, refocus: todayTaps) { month in show(.month, month) }
+            TodoCalendarYear(anchor: anchor, entries: entries, refocus: todayTaps) { month, place in zoomIn(.month, month, from: place) }
         }
     }
 
@@ -506,13 +519,32 @@ struct TodoCalendarView: View {
         .padding(.vertical, Theme.Space.xs)
     }
 
-    /// Up a level: a day's or a few days' month, a month's year (the year of the month in sight).
+    /// Up a level: a day's or a few days' month, a month's year (the year of the month in sight), closing into its
+    /// place there.
     private func goUp() {
         guard let up = mode.up else { return }
+        let from = mode == .month ? monthInSight ?? anchor : anchor
+        zoom.anchor = up == .year ? zoom.place(ofMonth: from, calendar: calendar)
+            : zoom.place(of: from, inMonthStyle: monthStyle, calendar: calendar)
+        zoom.way = reduceMotion ? 0 : -1
         withAnimation(Theme.Motion.layout) {
             if mode == .month, let month = monthInSight { anchor = month }
             monthInSight = nil
             mode = up
+        } completion: {
+            zoom.way = 0
+        }
+    }
+
+    /// Down a level from the place tapped in the one shown: a year's month, a month's day.
+    private func zoomIn(_ level: TodoCalendarMode, _ day: Date, from place: UnitPoint) {
+        zoom.anchor = place
+        zoom.way = reduceMotion ? 0 : 1
+        withAnimation(Theme.Motion.layout) {
+            anchor = day
+            mode = level
+        } completion: {
+            zoom.way = 0
         }
     }
 
