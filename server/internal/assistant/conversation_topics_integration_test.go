@@ -80,7 +80,7 @@ func conversationTopicReadHTTP(t *testing.T, s *Service) assistantwire.Conversat
 }
 
 func TestConversationTopicsRealPostgresManagerEndToEnd(t *testing.T) {
-	s, _, d, runtime, model := conversationTopicIntegrationFixture(t)
+	s, f, d, runtime, model := conversationTopicIntegrationFixture(t)
 	ctx := t.Context()
 	model.results = []conversationTopicModelResult{
 		{Goal: "Plan the release", Topics: []conversationTopicModelTopic{{ID: "topic-a", Title: "Choose the release date", Status: "needs_action", SourceItemID: "item-1"}}},
@@ -103,6 +103,15 @@ func TestConversationTopicsRealPostgresManagerEndToEnd(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	revision := int64(100)
+	appendHistory := func(item proto.Item) {
+		revision++
+		runtime.mu.Lock()
+		runtime.items = append(runtime.items, item)
+		runtime.mu.Unlock()
+		// A new source revision makes the durable page cache ask the runtime for the appended item.
+		f.setSessions("server", proto.Session{SessionID: "side-chat", Assistant: true, Archived: true, Rev: revision})
+	}
 	organize()
 	read := conversationTopicReadHTTP(t, s)
 	if read.Capability != assistantwire.ConversationTopicsAvailable || read.Board == nil || read.Board.Version != 1 || read.Board.Freshness != "fresh" ||
@@ -114,17 +123,17 @@ func TestConversationTopicsRealPostgresManagerEndToEnd(t *testing.T) {
 		t.Fatalf("unchanged refresh changed the board: %+v, calls=%d", read.Board, model.Calls())
 	}
 
-	runtime.mu.Lock()
-	runtime.items = append(runtime.items, proto.Item{ID: "item-2", Seq: 2, TS: time.Now().UTC(), Role: "assistant", Kind: proto.KindText, Text: "We still need a release owner"})
-	runtime.mu.Unlock()
+	appendHistory(proto.Item{ID: "item-2", Seq: 2, TS: time.Now().UTC(), Role: "assistant", Kind: proto.KindText, Text: "We still need a release owner"})
 	organize()
 	if read = conversationTopicReadHTTP(t, s); read.Board.Version != 2 || len(read.Board.Topics) != 2 || read.Board.Topics[0].Status != "needs_action" {
-		t.Fatalf("incremental organization read = %+v", read)
+		raw, _ := json.Marshal(read.Board)
+		runtime.mu.Lock()
+		reads, after := runtime.reads, append([]int(nil), runtime.after...)
+		runtime.mu.Unlock()
+		t.Fatalf("incremental organization: version=%d topics=%d calls=%d reads=%d after=%v board=%s", read.Board.Version, len(read.Board.Topics), model.Calls(), reads, after, raw)
 	}
 
-	runtime.mu.Lock()
-	runtime.items = append(runtime.items, proto.Item{ID: "item-3", Seq: 3, TS: time.Now().UTC(), Role: "user", Kind: proto.KindText, Text: "The owner corrected the decision"})
-	runtime.mu.Unlock()
+	appendHistory(proto.Item{ID: "item-3", Seq: 3, TS: time.Now().UTC(), Role: "user", Kind: proto.KindText, Text: "The owner corrected the decision"})
 	w := conversationTopicHTTP(t, s, http.MethodPatch, "/api/v1/assistant/conversations/side-chat/topics/items/topic-a",
 		`{"expected_version":2,"status":"resolved","title":"Owner wording","resolution":"The owner decided not to proceed."}`)
 	if w.Code != http.StatusOK {
@@ -139,9 +148,7 @@ func TestConversationTopicsRealPostgresManagerEndToEnd(t *testing.T) {
 		t.Fatalf("late model write replaced the owner correction: %+v", snapshot.Topics[0])
 	}
 
-	runtime.mu.Lock()
-	runtime.items = append(runtime.items, proto.Item{ID: "item-4", Seq: 4, TS: time.Now().UTC(), Role: "assistant", Kind: proto.KindText, Text: "The deleted topic must stay deleted"})
-	runtime.mu.Unlock()
+	appendHistory(proto.Item{ID: "item-4", Seq: 4, TS: time.Now().UTC(), Role: "assistant", Kind: proto.KindText, Text: "The deleted topic must stay deleted"})
 	w = conversationTopicHTTP(t, s, http.MethodPatch, "/api/v1/assistant/conversations/side-chat/topics/items/topic-a", `{"expected_version":4,"deleted":true}`)
 	if w.Code != http.StatusOK {
 		t.Fatalf("owner deletion: %d %s", w.Code, w.Body)
@@ -152,10 +159,8 @@ func TestConversationTopicsRealPostgresManagerEndToEnd(t *testing.T) {
 		t.Fatalf("late model write revived the tombstone: %+v, %v", snapshot, err)
 	}
 
-	runtime.mu.Lock()
-	runtime.items = append(runtime.items, proto.Item{ID: "call-1", Seq: 5, TS: time.Now().UTC(), Role: "assistant", Kind: proto.KindToolUse,
+	appendHistory(proto.Item{ID: "call-1", Seq: 5, TS: time.Now().UTC(), Role: "assistant", Kind: proto.KindToolUse,
 		ToolName: "mcp__persona__conversation_send", ToolInput: json.RawMessage(`{"id":"target-chat","text":"Please own the release","wake":false}`)})
-	runtime.mu.Unlock()
 	organize()
 	snapshot, err = d.AssistantConversationTopics(ctx, resolved.key)
 	if err != nil {
