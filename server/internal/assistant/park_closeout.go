@@ -32,6 +32,7 @@ type automaticPark struct {
 var closeoutDate = lazyre.New(`\b\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:Z|[+-]\d{2}:\d{2}))?\b`)
 var closeoutSource = lazyre.New(`https?://[^\s<>"]+`)
 var closeoutPRWait = lazyre.New(`(?i)\b(review|reviews|re-review|merge|merging)\b`)
+var closeoutPRMerge = lazyre.New(`(?i)\b(merge|merged|merging|land|landed|landing)\b`)
 var closeoutOwnPRWork = lazyre.New(`(?i)\b(?:my|our|own)\s+(?:(?:final|upstream)\s+)*(?:review|merge|merging)\b|\b(?:i|we)\s+(?:(?:will|must|need to|have to)\s+)?(?:review|merge|finish|complete|fix|test|verify)\b|\b(?:review|merge|merging)\s+by\s+(?:me|us)\b`)
 
 // The optional park line uses task_review's existing evidence contract, not another waiting schema.
@@ -157,6 +158,11 @@ func closeoutPark(reply string, previous *TaskReview, now time.Time, loc *time.L
 		return Parked{}, false
 	}
 	return p, true
+}
+
+func mergeCloseout(waiting string) bool {
+	// i18n-ignore: literal Agent wait inputs, only used with a recorded exact PR source.
+	return closeoutPRMerge.MatchString(waiting) || containsAny(waiting, []string{"合并", "合入", "マージ"})
 }
 
 func upstreamCloseout(waiting string) bool {
@@ -415,7 +421,7 @@ func (s *Service) parkCloseout(ctx context.Context, t Todo, c proto.Session, now
 	prWait := p.Evidence.Kind == "merge_review" ||
 		p.Evidence.Kind == "external_event" && parkReviewURL(p.Evidence.URL)
 	if prWait {
-		if t.PRURL != p.Evidence.URL && !slices.Contains(t.PRs, p.Evidence.URL) {
+		if (t.PRURL != p.Evidence.URL && !slices.Contains(t.PRs, p.Evidence.URL)) || !s.stagePRDelivers(ctx, t.ID, p.Evidence.URL) {
 			return false
 		}
 		fact := prFacts(t, p.Evidence.URL)
@@ -426,6 +432,9 @@ func (s *Service) parkCloseout(ctx context.Context, t Todo, c proto.Session, now
 		if fact.State != "open" || fact.HeadOID == "" || fact.Draft || fact.Conflicts || fact.Review == "changes_requested" ||
 			fact.Checks == "failure" || fact.Checks == "failing" {
 			return false
+		}
+		if p.Evidence.Kind == parkExternalEvent && p.Evidence.PREvent == "" && githubParkPRURL(p.Evidence.URL) != "" && mergeCloseout(p.Reason) {
+			p.Evidence.PREvent = prEventMerged
 		}
 		dependency += "|" + fact.HeadOID + "|" + fact.Review + "|" + fact.Checks
 	}

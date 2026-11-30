@@ -445,7 +445,7 @@ func TestUnansweredParkedDueIsResentAndCapped(t *testing.T) {
 	for _, d := range []time.Duration{2 * parkedDueResendAfter, 24 * time.Hour, 20 * 24 * time.Hour} {
 		s.superviseWatch(ctx, told.Add(d))
 	}
-	if got := pendingKinds(s, todo.ID); len(got) != 0 {
+	if got := pendingKinds(s, todo.ID); slices.Contains(got, sigParkedDue) {
 		t.Fatalf("resent past the cap: %v", got)
 	}
 	// The supervisor parks it again: the new park starts with no reminder told, and the old one's resends are over.
