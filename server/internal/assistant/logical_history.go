@@ -32,7 +32,7 @@ func (s *Service) physicalHistoryCall(ctx context.Context, machine, method strin
 	}
 	data, handled, err := s.historyCall(ctx, machine, method, raw)
 	if !handled {
-		data, err = s.logicalPhysical(ctx, machine, method, p)
+		data, err = s.logicalPhysical(readOnlyPhysical(ctx), machine, method, p)
 	}
 	if err != nil {
 		return err

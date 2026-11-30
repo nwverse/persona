@@ -34,6 +34,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import persona.core.contracts.SessionKey
 import persona.core.contracts.Todo
+import persona.core.contracts.generated.TodoReason
 import persona.core.designsystem.AssistantTrayMark
 import persona.core.designsystem.AssistantTrayTone
 import persona.core.designsystem.JButton
@@ -56,6 +57,10 @@ import persona.core.domain.tasks.OverviewStep
 import persona.core.domain.tasks.OverviewSummary
 import persona.core.domain.tasks.TodoRestStatus
 import persona.core.domain.tasks.TriageStatus
+
+internal fun Todo.isUndispatchedRunningTodo(status: TriageStatus): Boolean =
+    status == TriageStatus.NotStarted && agents.isEmpty() && planId.isNullOrBlank() &&
+        startError.isNullOrBlank() && orphaned == null && view?.reason != TodoReason.StepsProposed
 
 internal enum class RunningTrayMode(val wire: String) {
     Overview("overview"),
@@ -154,6 +159,10 @@ internal fun OverviewItemCard(
 ) {
     val palette = PersonaTheme.palette
     val summaryText = formatOverviewSummary(item.summary)
+    val singleNotStarted = !item.active && !item.queued && !item.passiveExternal && item.steps.singleOrNull()?.let { step ->
+        step.todo.id == item.id && !step.waiting && step.restStatus == null &&
+            step.todo.isUndispatchedRunningTodo(step.status)
+    } == true
     Column(
         modifier = modifier
             .fillMaxWidth()
@@ -199,10 +208,10 @@ internal fun OverviewItemCard(
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                        text = if (item.queued && item.totalCount <= 1) {
-                            stringResource(R.string.chat_tray_queued)
-                        } else {
-                            stringResource(R.string.chat_tray_overview_progress, item.doneCount, item.totalCount)
+                        text = when {
+                            item.queued && item.totalCount <= 1 -> stringResource(R.string.chat_tray_queued)
+                            singleNotStarted -> stringResource(persona.core.designsystem.R.string.designsystem_core_todo_not_started)
+                            else -> stringResource(R.string.chat_tray_overview_progress, item.doneCount, item.totalCount)
                         },
                         style = PersonaTheme.type.micro,
                         color = palette.ink3,
@@ -395,6 +404,7 @@ private fun formatOverviewStepStatus(step: OverviewStep): String = when {
     step.waiting -> stringResource(R.string.chat_tray_waiting)
     step.status == TriageStatus.Working -> stringResource(R.string.chat_tray_working)
     step.restStatus != null -> step.restStatus?.let { formatPrRestStatus(it) }.orEmpty()
+    step.todo.isUndispatchedRunningTodo(step.status) -> stringResource(persona.core.designsystem.R.string.designsystem_core_todo_not_started)
     else -> stringResource(R.string.chat_tray_in_progress)
 }
 
