@@ -227,7 +227,7 @@ function ModelRow({ name, detail, note, badge, selected, onPick, mono }: { name:
         <span
           data-current-default-badge=""
           className={cx(
-            "shrink-0 whitespace-nowrap rounded-full px-1.5 py-0.5 text-[10.5px] font-medium",
+            "shrink-0 whitespace-nowrap rounded-full px-1.5 py-0.5 text-submeta font-medium",
             selected ? "bg-surface text-accent-ink" : "bg-inset text-ink-3 shadow-hairline",
           )}
         >

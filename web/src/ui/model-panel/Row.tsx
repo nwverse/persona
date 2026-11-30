@@ -174,7 +174,7 @@ export function Row({ row, second, describes, keepSecond, asButton, dense, route
           <span
             data-current-default-badge=""
             className={cx(
-              "shrink-0 whitespace-nowrap rounded-full px-1.5 py-0.5 text-[10.5px] font-medium shadow-hairline",
+              "shrink-0 whitespace-nowrap rounded-full px-1.5 py-0.5 text-submeta font-medium shadow-hairline",
               row.current ? "bg-surface text-ink-2" : "bg-inset text-ink-3",
             )}
           >
