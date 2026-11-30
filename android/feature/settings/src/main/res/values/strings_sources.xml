@@ -502,4 +502,15 @@
     <string name="settings_src_model_follow_scheme">Follow scheme</string>
     <string name="settings_src_model_pinned_badge">Pinned</string>
     <string name="settings_src_model_pinned_reset_done">%1$s now follows defaults</string>
+    <string name="settings_src_orch_planner">Planner model</string>
+    <string name="settings_src_orch_executor">Executor model</string>
+    <string name="settings_src_orch_planner_short">Planner</string>
+    <string name="settings_src_orch_executor_short">Executor</string>
+    <string name="settings_src_orch_role_effort">Thinking depth</string>
+    <string name="settings_src_orch_hint">Choose which models handle planning and execution for this Orchestrator model. Selecting a model with multiple reasoning variants lets you pick its thinking depth.</string>
+    <string name="settings_src_orch_custom_action">Custom model ID…</string>
+    <string name="settings_src_orch_custom_placeholder">Model ID (optional)</string>
+    <string name="settings_src_orch_err_recursive">Planner and Executor cannot use an Orchestrator model.</string>
+    <string name="settings_src_orch_err_model_id">Orchestrator role model ID is invalid.</string>
+    <string name="settings_src_orch_follow_resolved">Follow default (%1$s)</string>
 </resources>

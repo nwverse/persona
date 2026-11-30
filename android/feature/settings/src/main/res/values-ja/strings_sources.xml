@@ -482,4 +482,15 @@
     <string name="settings_src_model_follow_scheme">スキームに従う</string>
     <string name="settings_src_model_pinned_badge">個別固定</string>
     <string name="settings_src_model_pinned_reset_done">「%1$s」を既定追従に戻しました</string>
+    <string name="settings_src_orch_planner">プランナーモデル</string>
+    <string name="settings_src_orch_executor">実行モデル</string>
+    <string name="settings_src_orch_planner_short">Planner</string>
+    <string name="settings_src_orch_executor_short">Executor</string>
+    <string name="settings_src_orch_role_effort">思考の深さ</string>
+    <string name="settings_src_orch_hint">この Orchestrator モデルで計画と実行に使うモデルを個別に選びます。推論の深さが複数あるモデルでは段階も選べます。</string>
+    <string name="settings_src_orch_custom_action">カスタムモデル ID を入力…</string>
+    <string name="settings_src_orch_custom_placeholder">モデル ID（省略可）</string>
+    <string name="settings_src_orch_err_recursive">Planner と Executor に Orchestrator モデルは指定できません。</string>
+    <string name="settings_src_orch_err_model_id">Orchestrator ロールモデル ID が無効です。</string>
+    <string name="settings_src_orch_follow_resolved">既定（%1$s）</string>
 </resources>

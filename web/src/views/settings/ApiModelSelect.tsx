@@ -1,7 +1,6 @@
 import { useState } from "react";
 import { t } from "../../i18n";
-import { suggestModelId, type ModelIdSuggestionCandidate } from "../../lib/model-id";
-import { typedModelProblem } from "../../lib/model-id-input";
+import { suggestModelId, typedModelProblem, type ModelIdSuggestionCandidate } from "../../lib/model-id-input";
 import type { ProviderModel } from "../../lib/providers";
 import { Icon } from "../../ui/icons";
 

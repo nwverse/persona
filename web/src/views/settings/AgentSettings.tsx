@@ -24,8 +24,7 @@ import {
 import { api, enc, errorText } from "../../lib/api";
 import { t } from "../../i18n";
 import { machineWithHub } from "../../lib/mesh";
-import { suggestModelId } from "../../lib/model-id";
-import { typedModelProblem } from "../../lib/model-id-input";
+import { suggestModelId, typedModelProblem } from "../../lib/model-id-input";
 import { composing } from "../../lib/send-history";
 import { Button, copyText, cx, EASE, IconButton, Loading, Menu, Spinner, toast, useMenu } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";

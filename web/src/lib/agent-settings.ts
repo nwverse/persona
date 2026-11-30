@@ -1,7 +1,7 @@
 // Settings › Claude Code / Codex settings (the node's whitelist of ~/.claude/settings.json and ~/.codex/config.toml keys,
 // iOS ClaudeSettingsView) and Settings › Connectors › Mail's add form (iOS MailAccountForm, docs/extensions/mail.md): the pure part.
 import { hasKey, t } from "../i18n";
-import { suggestModelId } from "./model-id";
+import { suggestModelId } from "./model-id-input";
 import { effortTitle } from "./session-actions";
 import type { Machine } from "./types";
 

@@ -171,6 +171,7 @@ data class LocalCLIDefault(
     val warning: String? = null,
     @SerialName("ignored_model") val ignoredModel: String? = null,
     @SerialName("suggested_model") val suggestedModel: String? = null,
+    @SerialName("orchestrator") val orchestrator: OrchestratorConfig? = null,
 )
 
 /** What a launcher's agent lists in its /model menu (`GET …/launchers/{name}/models`). No [models]: it has no list. */
@@ -206,6 +207,8 @@ data class AgentModel(
     @SerialName("service_tiers") val serviceTiers: List<ServiceTier> = emptyList(),
     /** An id the user typed for this launcher before (feature `typed_models`, #1644): listed after its own models. */
     val custom: Boolean = false,
+    @SerialName("effort_models") val effortModels: Map<String, String>? = null,
+    @SerialName("orchestrator") val orchestrator: OrchestratorSpec? = null,
 ) {
     val label: String get() = modelName(id, name)
 }
@@ -323,6 +326,7 @@ data class PickerTier(
     val model: String? = null,
     val effort: String? = null,
     val description: String? = null,
+    val orchestrator: OrchestratorConfig? = null,
 )
 
 /** The model profile whose Agent presets a computer's launcher list offers. */
@@ -340,7 +344,12 @@ fun launcherModel(launcher: AgentLauncher): String? = launcherExplicitModel(laun
 
 /** A purpose's effective setup ([provider] is a launcher's name). */
 @Serializable
-data class LauncherDefault(val provider: String = "", val model: String? = null, val effort: String? = null)
+data class LauncherDefault(
+    val provider: String = "",
+    val model: String? = null,
+    val effort: String? = null,
+    val orchestrator: OrchestratorConfig? = null,
+)
 
 /**
  * A launcher or provider that can't run Persona chats on that computer (#5033), or, for New Agent, can't start Agents
@@ -441,6 +450,7 @@ data class AgentStartRequest(
     @SerialName("todo_id") val todoId: String? = null,
     /** The engine whose workspace [workspaceId] is (a catalog row's `source`, #7259); null: the computer's default. */
     val host: String? = null,
+    val orchestrator: OrchestratorConfig? = null,
 )
 
 sealed interface AgentStartResult {

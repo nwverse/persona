@@ -125,4 +125,6 @@
     <string name="settings_model_profiles_saved_and_applied">Saved and applied \"%1$s\"</string>
     <string name="settings_model_profiles_apply_failed_after_save">Saved changes, but applying failed: %1$s</string>
     <string name="settings_model_profiles_apply_pinned_notice">Separately pinned (unchanged on switch): %1$s</string>
+    <string name="settings_model_profiles_err_orchestrator_model">Orchestrator planner/executor settings in %1$s require an Orchestrator model.</string>
+    <string name="settings_model_profiles_err_orchestrator_role">Invalid or recursive Orchestrator role model \"%2$s\" in %1$s.</string>
 </resources>

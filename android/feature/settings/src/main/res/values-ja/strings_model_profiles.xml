@@ -125,4 +125,6 @@
     <string name="settings_model_profiles_saved_and_applied">「%1$s」を保存して適用しました</string>
     <string name="settings_model_profiles_apply_failed_after_save">保存しましたが適用に失敗しました：%1$s</string>
     <string name="settings_model_profiles_apply_pinned_notice">個別固定中（切り替え対象外）：%1$s</string>
+    <string name="settings_model_profiles_err_orchestrator_model">「%1$s」の Planner / Executor 設定は Orchestrator モデルでのみ指定できます。</string>
+    <string name="settings_model_profiles_err_orchestrator_role">「%1$s」の Orchestrator ロールモデル「%2$s」が無効か自己参照しています。</string>
 </resources>

@@ -125,4 +125,6 @@
     <string name="settings_model_profiles_saved_and_applied">已保存并应用「%1$s」</string>
     <string name="settings_model_profiles_apply_failed_after_save">已保存改动，但应用失败：%1$s</string>
     <string name="settings_model_profiles_apply_pinned_notice">已单独固定（切换时保持不变）：%1$s</string>
+    <string name="settings_model_profiles_err_orchestrator_model">「%1$s」中的 Planner / Executor 配置仅适用于 Orchestrator 模型。</string>
+    <string name="settings_model_profiles_err_orchestrator_role">「%1$s」中的 Orchestrator 角色模型「%2$s」无效或存在嵌套循环。</string>
 </resources>

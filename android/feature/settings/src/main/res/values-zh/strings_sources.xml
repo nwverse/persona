@@ -482,4 +482,15 @@
     <string name="settings_src_model_follow_scheme">跟随当前方案</string>
     <string name="settings_src_model_pinned_badge">已固定</string>
     <string name="settings_src_model_pinned_reset_done">已将「%1$s」恢复为跟随默认</string>
+    <string name="settings_src_orch_planner">思考模型 (Planner)</string>
+    <string name="settings_src_orch_executor">执行模型 (Executor)</string>
+    <string name="settings_src_orch_planner_short">Planner</string>
+    <string name="settings_src_orch_executor_short">Executor</string>
+    <string name="settings_src_orch_role_effort">思考深度</string>
+    <string name="settings_src_orch_hint">为当前 Orchestrator 混合模型分别选择思考模型与执行模型；若模型包含多个思考深度档位，可单独选择对应深度。</string>
+    <string name="settings_src_orch_custom_action">输入自定义模型 ID…</string>
+    <string name="settings_src_orch_custom_placeholder">模型 ID（留空跟随默认）</string>
+    <string name="settings_src_orch_err_recursive">Planner 与 Executor 不能再选择 Orchestrator 模型。</string>
+    <string name="settings_src_orch_err_model_id">Orchestrator 角色模型 ID 格式无效。</string>
+    <string name="settings_src_orch_follow_resolved">跟随默认（%1$s）</string>
 </resources>

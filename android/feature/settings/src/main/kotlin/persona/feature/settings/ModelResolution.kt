@@ -8,6 +8,7 @@ import persona.core.contracts.api.ModelPurpose
 import persona.core.contracts.api.ProviderModels
 import persona.core.contracts.api.ResolvedBinding
 import persona.core.domain.models.ModelPanel
+import persona.core.domain.models.OrchestratorModelLogic
 
 internal sealed interface OriginJumpTarget {
     data class Purpose(val id: String) : OriginJumpTarget
@@ -125,11 +126,33 @@ internal fun followDefaultEffortLabel(
     return res.getString(formattedResId, formatted)
 }
 
+internal fun isAgyProvider(provider: ModelProvider?): Boolean =
+    provider != null && (provider.agent == "agy" || provider.id == "launcher.agy")
+
+internal fun isAgyProviderId(providerId: String?, providers: List<ModelProvider>): Boolean {
+    val clean = providerId?.trim().orEmpty()
+    if (clean.isEmpty()) return false
+    val found = providers.firstOrNull { it.id == clean }
+    if (found != null) return isAgyProvider(found)
+    return clean == "launcher.agy" || clean.startsWith("launcher.agy")
+}
+
+internal fun isOrchestratorModelForProvider(
+    modelId: String?,
+    providerId: String?,
+    providers: List<ModelProvider>,
+): Boolean {
+    if (!OrchestratorModelLogic.isOrchestratorModelId(modelId)) return false
+    val cleanProvider = providerId?.trim().orEmpty()
+    return cleanProvider.isEmpty() || isAgyProviderId(cleanProvider, providers)
+}
+
 internal fun hasChildOverride(purpose: ModelPurpose): Boolean {
     if (purpose.parent.isNullOrBlank()) return false
     if (purpose.fields != null && purpose.fields.orEmpty().isEmpty()) return false
     val o = purpose.override
-    return listOf(o.provider, o.model, o.effort, o.permissionMode).any { !it.isNullOrBlank() }
+    return listOf(o.provider, o.model, o.effort, o.permissionMode).any { !it.isNullOrBlank() } ||
+        o.orchestrator?.isEmpty == false
 }
 
 internal fun pinnedChildOverrides(purposes: List<ModelPurpose>): List<ModelPurpose> =
@@ -157,14 +180,28 @@ internal fun effectiveOverviewSummary(
 ): String {
     if (purpose == null) return ""
     val er = purpose.effectiveResolved
+    val resolvedProviderId = er?.provider?.takeIf(String::isNotBlank)
+        ?: purpose.effective.provider?.takeIf(String::isNotBlank)
     val resolvedProvider = er?.providerName?.takeIf(String::isNotBlank)
-        ?: (er?.provider ?: purpose.effective.provider)?.takeIf(String::isNotBlank)?.let { id ->
-            providers.firstOrNull { it.id == id }?.displayName ?: id
-        }
+        ?: resolvedProviderId?.let { id -> providers.firstOrNull { it.id == id }?.displayName ?: id }
     val resolvedModel = resolvedModelDisplay(er) ?: purpose.effective.model?.takeIf(String::isNotBlank)
-    val resolvedEffort = (er?.effort?.takeIf(String::isNotBlank) ?: purpose.effective.effort?.takeIf(String::isNotBlank))
-        ?.let { effortDisplayLabel(res, it) }
-    val detail = listOfNotNull(resolvedProvider, resolvedModel, resolvedEffort).joinToString(" · ")
+    val rawModelId = er?.model?.takeIf(String::isNotBlank) ?: purpose.effective.model?.takeIf(String::isNotBlank)
+    val isOrch = isOrchestratorModelForProvider(rawModelId, resolvedProviderId, providers)
+    val resolvedOrch = if (isOrch) {
+        OrchestratorModelLogic.formatSummary(
+            config = er?.orchestrator ?: purpose.effective.orchestrator,
+            models = emptyList(),
+            plannerLabel = res.getString(R.string.settings_src_orch_planner_short),
+            executorLabel = res.getString(R.string.settings_src_orch_executor_short),
+        ).takeIf(String::isNotEmpty)
+    } else null
+    val resolvedEffort = if (isOrch) {
+        null
+    } else {
+        (er?.effort?.takeIf(String::isNotBlank) ?: purpose.effective.effort?.takeIf(String::isNotBlank))
+            ?.let { effortDisplayLabel(res, it) }
+    }
+    val detail = listOfNotNull(resolvedProvider, resolvedModel, resolvedOrch, resolvedEffort).joinToString(" · ")
     if (detail.isNotEmpty()) return detail
     return if (purpose.effective.provider.isNullOrBlank()) {
         res.getString(R.string.settings_src_state_not_configured)

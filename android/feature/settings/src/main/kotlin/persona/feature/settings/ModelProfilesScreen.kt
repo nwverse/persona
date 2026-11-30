@@ -18,6 +18,7 @@ import persona.core.contracts.api.*
 import persona.core.designsystem.*
 import persona.core.designsystem.icons.PersonaIcons
 import persona.core.domain.models.ModelPanel
+import persona.core.domain.models.OrchestratorModelLogic
 
 /**
  * Model profiles section rendered inside Settings › Model configuration (aligned with Web's `ModelProfiles`).
@@ -363,11 +364,22 @@ internal fun ModelProfileDetailPage(
                     ?: providers.firstOrNull { it.id == "launcher.${tier.launcher}" }?.displayName
                     ?: tier.launcher
                 val modelShown = resolvedModelDisplay(resolved) ?: tier.model?.takeIf(String::isNotBlank)
-                val effortShown = (resolved?.effort?.takeIf(String::isNotBlank) ?: tier.effort?.takeIf(String::isNotBlank))
+                val rawModelId = resolved?.model?.takeIf(String::isNotBlank) ?: tier.model?.takeIf(String::isNotBlank)
+                val isOrch = isOrchestratorModelForProvider(rawModelId, resolved?.provider ?: "launcher.${tier.launcher}", providers)
+                val orchShown = if (isOrch) {
+                    OrchestratorModelLogic.formatSummary(
+                        config = resolved?.orchestrator ?: tier.orchestrator,
+                        models = emptyList(),
+                        plannerLabel = res.getString(R.string.settings_src_orch_planner_short),
+                        executorLabel = res.getString(R.string.settings_src_orch_executor_short),
+                    ).takeIf(String::isNotEmpty)
+                } else null
+                val effortShown = if (isOrch) null else (resolved?.effort?.takeIf(String::isNotBlank) ?: tier.effort?.takeIf(String::isNotBlank))
                     ?.let { effortDisplayLabel(res, it) }
                 val runs = listOfNotNull(
                     launcherLabel.takeIf(String::isNotBlank),
                     modelShown,
+                    orchShown,
                     effortShown,
                     tier.permissionMode?.takeIf(String::isNotBlank)?.let { permissionModeDisplayLabel(res, it) },
                     tier.speed?.takeIf { it == "fast" || it == "ultrafast" }?.let { tierSpeedDisplayLabel(res, it) },
@@ -405,11 +417,22 @@ internal fun ModelProfileDetailPage(
                     }
                     ?: res.getString(R.string.settings_model_profiles_purpose_follow_default)
                 val modelShown = resolvedModelDisplay(resolved) ?: binding.model?.takeIf(String::isNotBlank)
-                val effortShown = (resolved?.effort?.takeIf(String::isNotBlank) ?: binding.effort?.takeIf(String::isNotBlank))
+                val rawModelId = resolved?.model?.takeIf(String::isNotBlank) ?: binding.model?.takeIf(String::isNotBlank)
+                val isOrch = isOrchestratorModelForProvider(rawModelId, resolved?.provider ?: binding.provider, providers)
+                val orchShown = if (isOrch) {
+                    OrchestratorModelLogic.formatSummary(
+                        config = resolved?.orchestrator ?: binding.orchestrator,
+                        models = emptyList(),
+                        plannerLabel = res.getString(R.string.settings_src_orch_planner_short),
+                        executorLabel = res.getString(R.string.settings_src_orch_executor_short),
+                    ).takeIf(String::isNotEmpty)
+                } else null
+                val effortShown = if (isOrch) null else (resolved?.effort?.takeIf(String::isNotBlank) ?: binding.effort?.takeIf(String::isNotBlank))
                     ?.let { effortDisplayLabel(res, it) }
                 val runs = listOfNotNull(
                     providerLabel,
                     modelShown,
+                    orchShown,
                     effortShown,
                     binding.permissionMode?.takeIf(String::isNotBlank)?.let { permissionModeDisplayLabel(res, it) },
                 ).joinToString(" · ")
@@ -822,7 +845,7 @@ internal fun ModelProfileEditorPage(
         neededRequests.forEach { req -> launch { modelState.load(req, models, providersApi) } }
     }
 
-    val problems = remember(draft) { profileDraftProblems(draft) }
+    val problems = remember(draft, providers) { profileDraftProblems(draft, providers) }
     val hasInvalidPurposeModel = remember(draft, initialDraft) {
         draft.purposes.any { (id, entry) ->
             if (!entry.included) return@any false
@@ -940,76 +963,31 @@ internal fun ModelProfileEditorPage(
                     if (catalogPurpose?.fields != null) catalogPurpose.supports("permission_mode")
                     else hubSupportsPermissionMode
             )
-            Column(Modifier.padding(top = Tokens.Space.s), verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
-                JGroupItem(GroupPosition.Single) {
-                    JSwitchRow(
-                        title = title,
-                        checked = entry.included,
-                        onCheckedChange = { checked -> updatePurpose(id) { it.copy(included = checked) } },
-                        subtitle = if (entry.included) stringResource(R.string.settings_model_profiles_purpose_included)
-                        else stringResource(R.string.settings_model_profiles_purpose_unchanged),
-                        enabled = !busy,
-                    )
-                }
-                if (entry.included) {
-                    val providerLabel = entry.provider.takeIf(String::isNotBlank)?.let { pid ->
-                        providers.firstOrNull { it.id == pid }?.displayName ?: pid
-                    } ?: stringResource(R.string.settings_model_profiles_purpose_follow_default)
-                    val effortLabel = entry.effort.takeIf(String::isNotBlank)?.let { effortDisplayLabel(res, it) }
-                        ?: stringResource(R.string.settings_model_profiles_purpose_follow_default)
-                    val modeLabel = entry.permissionMode.takeIf(String::isNotBlank)?.let { permissionModeDisplayLabel(res, it) }
-                        ?: stringResource(R.string.settings_model_profiles_purpose_follow_default)
-                    val rowCount = if (showPermissionMode) 3 else 2
-                    JGroupItem(GroupPosition.of(0, rowCount)) {
-                        JRow(
-                            title = stringResource(R.string.settings_src_model_provider),
-                            value = providerLabel,
-                            enabled = !busy,
-                            onClick = { picker = ProfilePicker.PurposeProvider(id) },
-                        )
-                    }
-                    JGroupItem(GroupPosition.of(1, rowCount)) {
-                        JRow(
-                            title = stringResource(R.string.settings_src_model_effort),
-                            value = effortLabel,
-                            enabled = !busy,
-                            onClick = { picker = ProfilePicker.PurposeEffort(id) },
-                        )
-                    }
-                    if (showPermissionMode) {
-                        JGroupItem(GroupPosition.of(2, rowCount)) {
-                            JRow(
-                                title = stringResource(R.string.settings_model_profiles_permission_mode),
-                                value = modeLabel,
-                                modifier = Modifier.testTag("purpose-permission-mode-$id"),
-                                enabled = !busy,
-                                onClick = { picker = ProfilePicker.PurposePermissionMode(id) },
-                            )
-                        }
-                    }
-                    val modelReq = profilePurposeModelRequest(id, entry, catalogPurposes, providers, models, providersApi)
-                    val providerId = entry.provider.trim().ifEmpty { catalogPurpose?.effective?.provider.orEmpty() }
-                    val providerObj = providers.firstOrNull { it.id == providerId }
-                    val inheritedModel = if (entry.provider.isEmpty()) catalogPurpose?.effective?.model.orEmpty()
-                    else providerObj?.model.orEmpty()
-                    ProfileModelField(
-                        value = entry.model,
-                        inheritedModel = inheritedModel,
-                        defaultLabel = stringResource(R.string.settings_model_profiles_purpose_follow_default),
-                        providerName = providerObj?.displayName ?: providerId,
-                        list = modelReq?.let { modelState.lists[it.key] },
-                        loading = modelReq?.let { modelState.loading[it.key] == true } == true,
-                        error = modelReq?.let { modelState.errors[it.key] },
-                        enabled = !busy,
-                        testTagPrefix = "purpose-model-$id",
-                        onPickSheet = { picker = ProfilePicker.PurposeModel(id) },
-                        onChange = { value -> updatePurpose(id) { it.copy(model = value) } },
-                        onRetry = if (modelReq != null) {
-                            { val _ = scope.launch { modelState.load(modelReq, models, providersApi, refresh = true) } }
-                        } else null,
-                    )
-                }
-            }
+            val modelReq = if (entry.included) {
+                profilePurposeModelRequest(id, entry, catalogPurposes, providers, models, providersApi)
+            } else null
+            ProfilePurposeEditorCard(
+                res = res,
+                id = id,
+                title = title,
+                entry = entry,
+                catalogPurpose = catalogPurpose,
+                providers = providers,
+                profile = profile,
+                list = modelReq?.let { modelState.lists[it.key] },
+                loading = modelReq?.let { modelState.loading[it.key] == true } == true,
+                error = modelReq?.let { modelState.errors[it.key] },
+                showPermissionMode = showPermissionMode,
+                busy = busy,
+                onPickProvider = { picker = ProfilePicker.PurposeProvider(id) },
+                onPickEffort = { picker = ProfilePicker.PurposeEffort(id) },
+                onPickPermissionMode = { picker = ProfilePicker.PurposePermissionMode(id) },
+                onPickModelSheet = { picker = ProfilePicker.PurposeModel(id) },
+                onRetryModels = modelReq?.let { req ->
+                    { val _ = scope.launch { modelState.load(req, models, providersApi, refresh = true) } }
+                },
+                onUpdate = { transform -> updatePurpose(id, transform) },
+            )
         }
 
         // Agent presets (tiers)
@@ -1033,96 +1011,27 @@ internal fun ModelProfileEditorPage(
             }
         } else {
             itemsIndexed(draft.tiers, key = { _, tier -> "editor-tier-${tier.key}" }) { _, tier ->
-                val launcherLabel = tier.launcher.takeIf(String::isNotBlank)?.let { l ->
-                    providers.firstOrNull { it.id == "launcher.$l" }?.displayName ?: l
-                } ?: stringResource(R.string.settings_model_profiles_tier_launcher_placeholder)
-                val effortLabel = tier.effort.takeIf(String::isNotBlank)?.let { effortDisplayLabel(res, it) }
-                    ?: stringResource(R.string.settings_model_profiles_purpose_follow_default)
-                val speedLabel = tierSpeedDisplayLabel(res, tier.speed)
-                val modeLabel = tier.permissionMode.takeIf(String::isNotBlank)?.let { permissionModeDisplayLabel(res, it) }
-                    ?: stringResource(R.string.settings_model_profiles_purpose_follow_default)
-                val showTierPermissionMode = hubSupportsPermissionMode || tier.permissionMode.isNotBlank()
-                val tierRowCount = if (showTierPermissionMode) 4 else 3
-                Column(Modifier.padding(top = Tokens.Space.m), verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
-                    JTextField(
-                        value = tier.name,
-                        onValueChange = { value -> updateTier(tier.key) { it.copy(name = value) } },
-                        modifier = Modifier.fillMaxWidth().testTag("tier-name-${tier.key}"),
-                        label = stringResource(R.string.settings_model_profiles_tier_name),
-                        placeholder = stringResource(R.string.settings_model_profiles_tier_name_placeholder),
-                        singleLine = true,
-                        enabled = !busy,
-                    )
-                    JGroupItem(GroupPosition.of(0, tierRowCount)) {
-                        JRow(
-                            title = stringResource(R.string.settings_model_profiles_tier_launcher),
-                            value = launcherLabel,
-                            enabled = !busy,
-                            onClick = { picker = ProfilePicker.TierLauncher(tier.key) },
-                        )
-                    }
-                    JGroupItem(GroupPosition.of(1, tierRowCount)) {
-                        JRow(
-                            title = stringResource(R.string.settings_src_model_effort),
-                            value = effortLabel,
-                            enabled = !busy,
-                            onClick = { picker = ProfilePicker.TierEffort(tier.key) },
-                        )
-                    }
-                    JGroupItem(GroupPosition.of(2, tierRowCount)) {
-                        JRow(
-                            title = stringResource(R.string.settings_model_profiles_tier_speed),
-                            value = speedLabel,
-                            enabled = !busy,
-                            onClick = { picker = ProfilePicker.TierSpeed(tier.key) },
-                        )
-                    }
-                    if (showTierPermissionMode) {
-                        JGroupItem(GroupPosition.of(3, tierRowCount)) {
-                            JRow(
-                                title = stringResource(R.string.settings_model_profiles_permission_mode),
-                                value = modeLabel,
-                                modifier = Modifier.testTag("tier-permission-mode-${tier.key}"),
-                                enabled = !busy,
-                                onClick = { picker = ProfilePicker.TierPermissionMode(tier.key) },
-                            )
-                        }
-                    }
-                    val tierReq = profileTierModelRequest(tier.launcher, catalogPurposes, providers, models, providersApi)
-                    val tierProvider = providers.firstOrNull { it.id == "launcher.${tier.launcher.trim()}" }
-                    ProfileModelField(
-                        value = tier.model,
-                        inheritedModel = tierProvider?.model.orEmpty(),
-                        defaultLabel = stringResource(R.string.settings_src_model_provider_default),
-                        providerName = tierProvider?.displayName ?: tier.launcher,
-                        list = tierReq?.let { modelState.lists[it.key] },
-                        loading = tierReq?.let { modelState.loading[it.key] == true } == true,
-                        error = tierReq?.let { modelState.errors[it.key] },
-                        enabled = !busy,
-                        testTagPrefix = "tier-model-${tier.key}",
-                        onPickSheet = { picker = ProfilePicker.TierModel(tier.key) },
-                        onChange = { value -> updateTier(tier.key) { it.copy(model = value) } },
-                        onRetry = if (tierReq != null) {
-                            { val _ = scope.launch { modelState.load(tierReq, models, providersApi, refresh = true) } }
-                        } else null,
-                    )
-                    JTextField(
-                        value = tier.description,
-                        onValueChange = { value -> updateTier(tier.key) { it.copy(description = value) } },
-                        modifier = Modifier.fillMaxWidth(),
-                        label = stringResource(R.string.settings_model_profiles_tier_description),
-                        placeholder = stringResource(R.string.settings_model_profiles_tier_description_placeholder),
-                        singleLine = true,
-                        enabled = !busy,
-                    )
-                    JButton(
-                        text = stringResource(R.string.settings_model_profiles_remove),
-                        onClick = { draft = draft.copy(tiers = draft.tiers.filterNot { it.key == tier.key }) },
-                        kind = JButtonKind.Secondary,
-                        size = JButtonSize.Small,
-                        enabled = !busy,
-                    )
-                }
+                val tierReq = profileTierModelRequest(tier.launcher, catalogPurposes, providers, models, providersApi)
+                ProfileTierEditorCard(
+                    res = res,
+                    tier = tier,
+                    providers = providers,
+                    list = tierReq?.let { modelState.lists[it.key] },
+                    loading = tierReq?.let { modelState.loading[it.key] == true } == true,
+                    error = tierReq?.let { modelState.errors[it.key] },
+                    showPermissionMode = hubSupportsPermissionMode || tier.permissionMode.isNotBlank(),
+                    busy = busy,
+                    onPickLauncher = { picker = ProfilePicker.TierLauncher(tier.key) },
+                    onPickEffort = { picker = ProfilePicker.TierEffort(tier.key) },
+                    onPickSpeed = { picker = ProfilePicker.TierSpeed(tier.key) },
+                    onPickPermissionMode = { picker = ProfilePicker.TierPermissionMode(tier.key) },
+                    onPickModelSheet = { picker = ProfilePicker.TierModel(tier.key) },
+                    onRetryModels = tierReq?.let { req ->
+                        { val _ = scope.launch { modelState.load(req, models, providersApi, refresh = true) } }
+                    },
+                    onUpdate = { transform -> updateTier(tier.key, transform) },
+                    onRemove = { draft = draft.copy(tiers = draft.tiers.filterNot { it.key == tier.key }) },
+                )
             }
         }
         item("editor-add-tier") {
@@ -1188,7 +1097,7 @@ private fun ModelProfilePickerSheets(
                 JAction(
                     stringResource(R.string.settings_model_profiles_purpose_follow_default),
                     checked = current.provider.isEmpty(),
-                    onClick = { onUpdatePurpose(purposeId) { it.copy(provider = "", model = "", effort = "", permissionMode = "") } },
+                    onClick = { onUpdatePurpose(purposeId) { it.copy(provider = "", model = "", effort = "", permissionMode = "", orchestrator = null) } },
                 )
             ) + candidates.map { p ->
                 JAction(
@@ -1196,7 +1105,7 @@ private fun ModelProfilePickerSheets(
                     checked = current.provider == p.id,
                     onClick = {
                         onUpdatePurpose(purposeId) {
-                            if (it.provider == p.id) it else it.copy(provider = p.id, model = "", effort = "", permissionMode = "")
+                            if (it.provider == p.id) it else it.copy(provider = p.id, model = "", effort = "", permissionMode = "", orchestrator = null)
                         }
                     },
                 )
@@ -1285,7 +1194,7 @@ private fun ModelProfilePickerSheets(
                     checked = current?.launcher == id,
                     onClick = {
                         onUpdateTier(tierKey) {
-                            if (it.launcher == id) it else it.copy(launcher = id, model = "", effort = "", permissionMode = "")
+                            if (it.launcher == id) it else it.copy(launcher = id, model = "", effort = "", permissionMode = "", orchestrator = null)
                         }
                     },
                 )
@@ -1383,7 +1292,24 @@ private fun ModelProfilePickerSheets(
                     inherit = current.provider.isEmpty(),
                     loading = modelState.loading[req.key] == true,
                     error = modelState.errors[req.key],
-                    onPick = { picked -> onUpdatePurpose(purposeId) { it.copy(model = picked) } },
+                    onPick = { picked ->
+                        onUpdatePurpose(purposeId) { prev ->
+                            val fallbackModel = inherited.ifEmpty {
+                                list.localDefault?.model ?: list.models.firstOrNull { it.isDefault }?.id.orEmpty()
+                            }
+                            val effectiveModel = picked.ifEmpty { fallbackModel }
+                            val isOrch = isOrchestratorModelForProvider(
+                                effectiveModel,
+                                prev.provider.ifEmpty { catalogPurpose?.effective?.provider },
+                                providers,
+                            )
+                            prev.copy(
+                                model = picked,
+                                effort = if (isOrch) "" else prev.effort,
+                                orchestrator = if (isOrch) prev.orchestrator else null,
+                            )
+                        }
+                    },
                     onRefresh = { onRefreshModels(req) },
                     onDismiss = onDismiss,
                 )
@@ -1395,22 +1321,266 @@ private fun ModelProfilePickerSheets(
             val req = current?.let { profileTierModelRequest(it.launcher, catalogPurposes, providers, models, providersApi) }
             val list = req?.let { modelState.lists[it.key] }
             if (current != null && req != null && list != null && list.locked == null) {
+                val inherited = providers.firstOrNull { it.id == req.providerId }?.model.orEmpty()
                 ProfileModelSheet(
                     req = req,
                     providerName = providers.firstOrNull { it.id == req.providerId }?.displayName ?: current.launcher,
                     list = list,
                     selected = current.model,
-                    inheritedModel = providers.firstOrNull { it.id == req.providerId }?.model.orEmpty(),
+                    inheritedModel = inherited,
                     inherit = false,
                     loading = modelState.loading[req.key] == true,
                     error = modelState.errors[req.key],
-                    onPick = { picked -> onUpdateTier(tierKey) { it.copy(model = picked) } },
+                    onPick = { picked ->
+                        onUpdateTier(tierKey) { prev ->
+                            val fallbackModel = inherited.ifEmpty {
+                                list.localDefault?.model ?: list.models.firstOrNull { it.isDefault }?.id.orEmpty()
+                            }
+                            val effectiveModel = picked.ifEmpty { fallbackModel }
+                            val isOrch = isOrchestratorModelForProvider(effectiveModel, "launcher.${prev.launcher}", providers)
+                            prev.copy(
+                                model = picked,
+                                effort = if (isOrch) "" else prev.effort,
+                                orchestrator = if (isOrch) prev.orchestrator else null,
+                            )
+                        }
+                    },
                     onRefresh = { onRefreshModels(req) },
                     onDismiss = onDismiss,
                 )
             }
         }
         null -> Unit
+    }
+}
+
+@Composable
+private fun ProfilePurposeEditorCard(
+    res: Resources,
+    id: String,
+    title: String,
+    entry: ModelProfilePurposeDraft,
+    catalogPurpose: ModelPurpose?,
+    providers: List<ModelProvider>,
+    profile: ModelProfile,
+    list: ProviderModels?,
+    loading: Boolean,
+    error: UiText?,
+    showPermissionMode: Boolean,
+    busy: Boolean,
+    onPickProvider: () -> Unit,
+    onPickEffort: () -> Unit,
+    onPickPermissionMode: () -> Unit,
+    onPickModelSheet: () -> Unit,
+    onRetryModels: (() -> Unit)?,
+    onUpdate: ((ModelProfilePurposeDraft) -> ModelProfilePurposeDraft) -> Unit,
+) {
+    Column(Modifier.padding(top = Tokens.Space.s), verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
+        JGroupItem(GroupPosition.Single) {
+            JSwitchRow(
+                title = title,
+                checked = entry.included,
+                onCheckedChange = { checked -> onUpdate { it.copy(included = checked) } },
+                subtitle = if (entry.included) stringResource(R.string.settings_model_profiles_purpose_included)
+                else stringResource(R.string.settings_model_profiles_purpose_unchanged),
+                enabled = !busy,
+            )
+        }
+        if (entry.included) {
+            val providerId = entry.provider.trim().ifEmpty { catalogPurpose?.effective?.provider.orEmpty() }
+            val providerObj = providers.firstOrNull { it.id == providerId }
+            val inheritedModel = if (entry.provider.isEmpty()) catalogPurpose?.effective?.model.orEmpty()
+            else providerObj?.model.orEmpty()
+            val resolvedInherited = if (entry.provider.isEmpty()) {
+                catalogPurpose?.effectiveResolved?.model?.takeIf(String::isNotBlank) ?: inheritedModel
+            } else inheritedModel
+            val activeModelId = entry.model.trim().ifEmpty {
+                resolvedInherited.ifEmpty { list?.localDefault?.model ?: list?.models?.firstOrNull { it.isDefault }?.id.orEmpty() }
+            }
+            val isOrch = isAgyProviderId(providerId, providers) && (
+                OrchestratorModelLogic.isOrchestratorModelId(activeModelId) ||
+                    OrchestratorModelLogic.isOrchestratorModelRow(findAgentModel(activeModelId, list?.models.orEmpty()))
+                )
+            val providerLabel = entry.provider.takeIf(String::isNotBlank)?.let { pid ->
+                providers.firstOrNull { it.id == pid }?.displayName ?: pid
+            } ?: stringResource(R.string.settings_model_profiles_purpose_follow_default)
+            val effortLabel = entry.effort.takeIf(String::isNotBlank)?.let { effortDisplayLabel(res, it) }
+                ?: stringResource(R.string.settings_model_profiles_purpose_follow_default)
+            val modeLabel = entry.permissionMode.takeIf(String::isNotBlank)?.let { permissionModeDisplayLabel(res, it) }
+                ?: stringResource(R.string.settings_model_profiles_purpose_follow_default)
+            data class ActionRow(val title: String, val value: String, val tag: String? = null, val onClick: () -> Unit)
+            val rows = buildList {
+                add(ActionRow(stringResource(R.string.settings_src_model_provider), providerLabel, null, onPickProvider))
+                if (!isOrch) add(ActionRow(stringResource(R.string.settings_src_model_effort), effortLabel, null, onPickEffort))
+                if (showPermissionMode) {
+                    add(ActionRow(stringResource(R.string.settings_model_profiles_permission_mode), modeLabel, "purpose-permission-mode-$id", onPickPermissionMode))
+                }
+            }
+            rows.forEachIndexed { index, row ->
+                JGroupItem(GroupPosition.of(index, rows.size)) {
+                    JRow(
+                        title = row.title,
+                        value = row.value,
+                        modifier = row.tag?.let { Modifier.testTag(it) } ?: Modifier,
+                        enabled = !busy,
+                        onClick = row.onClick,
+                    )
+                }
+            }
+            ProfileModelField(
+                value = entry.model,
+                inheritedModel = inheritedModel,
+                defaultLabel = stringResource(R.string.settings_model_profiles_purpose_follow_default),
+                providerName = providerObj?.displayName ?: providerId,
+                list = list,
+                loading = loading,
+                error = error,
+                enabled = !busy,
+                testTagPrefix = "purpose-model-$id",
+                onPickSheet = onPickModelSheet,
+                onChange = { value -> onUpdate { it.copy(model = value) } },
+                onRetry = onRetryModels,
+            )
+            if (isOrch) {
+                val profileResolved = profile.purposesResolved[id]
+                val inheritedOrch = if (entry.model.trim().isEmpty()) {
+                    profileResolved?.orchestrator ?: catalogPurpose?.effectiveResolved?.orchestrator ?: catalogPurpose?.effective?.orchestrator
+                } else null
+                val defaults = OrchestratorModelLogic.resolveRoleDefaults(
+                    modelId = activeModelId,
+                    models = list?.models.orEmpty(),
+                    inherited = inheritedOrch,
+                    localDefault = list?.localDefault?.takeIf { entry.model.trim().isEmpty() },
+                )
+                OrchestratorPickerSection(
+                    config = entry.orchestrator,
+                    models = list?.models.orEmpty(),
+                    modifier = Modifier.padding(top = Tokens.Space.xs),
+                    defaultPlanner = defaults?.planner,
+                    defaultExecutor = defaults?.executor,
+                    enabled = !busy,
+                    testTagPrefix = "purpose-orchestrator-$id",
+                    onChange = { next -> onUpdate { it.copy(orchestrator = next) } },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ProfileTierEditorCard(
+    res: Resources,
+    tier: ModelProfileTierDraft,
+    providers: List<ModelProvider>,
+    list: ProviderModels?,
+    loading: Boolean,
+    error: UiText?,
+    showPermissionMode: Boolean,
+    busy: Boolean,
+    onPickLauncher: () -> Unit,
+    onPickEffort: () -> Unit,
+    onPickSpeed: () -> Unit,
+    onPickPermissionMode: () -> Unit,
+    onPickModelSheet: () -> Unit,
+    onRetryModels: (() -> Unit)?,
+    onUpdate: ((ModelProfileTierDraft) -> ModelProfileTierDraft) -> Unit,
+    onRemove: () -> Unit,
+) {
+    val tierProviderId = "launcher.${tier.launcher.trim()}"
+    val tierProvider = providers.firstOrNull { it.id == tierProviderId }
+    val inheritedModel = tierProvider?.model.orEmpty()
+    val activeModelId = tier.model.trim().ifEmpty {
+        list?.localDefault?.model ?: list?.models?.firstOrNull { it.isDefault }?.id ?: inheritedModel
+    }
+    val isOrch = isAgyProviderId(tierProviderId, providers) && (
+        OrchestratorModelLogic.isOrchestratorModelId(activeModelId) ||
+            OrchestratorModelLogic.isOrchestratorModelRow(findAgentModel(activeModelId, list?.models.orEmpty()))
+        )
+    val launcherLabel = tier.launcher.takeIf(String::isNotBlank)?.let { l ->
+        providers.firstOrNull { it.id == "launcher.$l" }?.displayName ?: l
+    } ?: stringResource(R.string.settings_model_profiles_tier_launcher_placeholder)
+    val effortLabel = tier.effort.takeIf(String::isNotBlank)?.let { effortDisplayLabel(res, it) }
+        ?: stringResource(R.string.settings_model_profiles_purpose_follow_default)
+    val speedLabel = tierSpeedDisplayLabel(res, tier.speed)
+    val modeLabel = tier.permissionMode.takeIf(String::isNotBlank)?.let { permissionModeDisplayLabel(res, it) }
+        ?: stringResource(R.string.settings_model_profiles_purpose_follow_default)
+    data class TierActionRow(val title: String, val value: String, val tag: String? = null, val onClick: () -> Unit)
+    val rows = buildList {
+        add(TierActionRow(stringResource(R.string.settings_model_profiles_tier_launcher), launcherLabel, null, onPickLauncher))
+        if (!isOrch) add(TierActionRow(stringResource(R.string.settings_src_model_effort), effortLabel, null, onPickEffort))
+        add(TierActionRow(stringResource(R.string.settings_model_profiles_tier_speed), speedLabel, null, onPickSpeed))
+        if (showPermissionMode) {
+            add(TierActionRow(stringResource(R.string.settings_model_profiles_permission_mode), modeLabel, "tier-permission-mode-${tier.key}", onPickPermissionMode))
+        }
+    }
+    Column(Modifier.padding(top = Tokens.Space.m), verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
+        JTextField(
+            value = tier.name,
+            onValueChange = { value -> onUpdate { it.copy(name = value) } },
+            modifier = Modifier.fillMaxWidth().testTag("tier-name-${tier.key}"),
+            label = stringResource(R.string.settings_model_profiles_tier_name),
+            placeholder = stringResource(R.string.settings_model_profiles_tier_name_placeholder),
+            singleLine = true,
+            enabled = !busy,
+        )
+        rows.forEachIndexed { index, row ->
+            JGroupItem(GroupPosition.of(index, rows.size)) {
+                JRow(
+                    title = row.title,
+                    value = row.value,
+                    modifier = row.tag?.let { Modifier.testTag(it) } ?: Modifier,
+                    enabled = !busy,
+                    onClick = row.onClick,
+                )
+            }
+        }
+        ProfileModelField(
+            value = tier.model,
+            inheritedModel = inheritedModel,
+            defaultLabel = stringResource(R.string.settings_src_model_provider_default),
+            providerName = tierProvider?.displayName ?: tier.launcher,
+            list = list,
+            loading = loading,
+            error = error,
+            enabled = !busy,
+            testTagPrefix = "tier-model-${tier.key}",
+            onPickSheet = onPickModelSheet,
+            onChange = { value -> onUpdate { it.copy(model = value) } },
+            onRetry = onRetryModels,
+        )
+        if (isOrch) {
+            val defaults = OrchestratorModelLogic.resolveRoleDefaults(
+                modelId = activeModelId,
+                models = list?.models.orEmpty(),
+                localDefault = list?.localDefault?.takeIf { tier.model.trim().isEmpty() },
+            )
+            OrchestratorPickerSection(
+                config = tier.orchestrator,
+                models = list?.models.orEmpty(),
+                modifier = Modifier.padding(top = Tokens.Space.xs),
+                defaultPlanner = defaults?.planner,
+                defaultExecutor = defaults?.executor,
+                enabled = !busy,
+                testTagPrefix = "tier-orchestrator-${tier.key}",
+                onChange = { next -> onUpdate { it.copy(orchestrator = next) } },
+            )
+        }
+        JTextField(
+            value = tier.description,
+            onValueChange = { value -> onUpdate { it.copy(description = value) } },
+            modifier = Modifier.fillMaxWidth(),
+            label = stringResource(R.string.settings_model_profiles_tier_description),
+            placeholder = stringResource(R.string.settings_model_profiles_tier_description_placeholder),
+            singleLine = true,
+            enabled = !busy,
+        )
+        JButton(
+            text = stringResource(R.string.settings_model_profiles_remove),
+            onClick = onRemove,
+            kind = JButtonKind.Secondary,
+            size = JButtonSize.Small,
+            enabled = !busy,
+        )
     }
 }
 

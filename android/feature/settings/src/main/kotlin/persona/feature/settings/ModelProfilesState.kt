@@ -16,8 +16,10 @@ import persona.core.contracts.api.ModelProfileTier
 import persona.core.contracts.api.ModelProfilesView
 import persona.core.contracts.api.ModelProvider
 import persona.core.contracts.api.ModelPurpose
+import persona.core.contracts.api.OrchestratorConfig
 import persona.core.designsystem.failureReasonText
 import persona.core.domain.models.ModelPanel
+import persona.core.domain.models.OrchestratorModelLogic
 import persona.core.hub.HubFailure
 
 internal object ModelProfileRules {
@@ -50,6 +52,7 @@ internal data class ModelProfilePurposeDraft(
     val model: String = "",
     val effort: String = "",
     val permissionMode: String = "",
+    val orchestrator: OrchestratorConfig? = null,
 )
 
 internal data class ModelProfileTierDraft(
@@ -63,6 +66,7 @@ internal data class ModelProfileTierDraft(
     val permissionMode: String = "",
     val speed: String = "",
     val description: String = "",
+    val orchestrator: OrchestratorConfig? = null,
 )
 
 internal data class ModelProfileDraft(
@@ -95,6 +99,7 @@ internal fun profileToDraft(profile: ModelProfile, catalogPurposeIds: List<Strin
             model = b?.model.orEmpty(),
             effort = b?.effort.orEmpty(),
             permissionMode = b?.permissionMode.orEmpty(),
+            orchestrator = b?.orchestrator?.normalized(),
         )
     }
     val tiers = profile.tiers.entries
@@ -111,6 +116,7 @@ internal fun profileToDraft(profile: ModelProfile, catalogPurposeIds: List<Strin
                 permissionMode = tier.permissionMode.orEmpty(),
                 speed = tier.speed.orEmpty(),
                 description = tier.description.orEmpty(),
+                orchestrator = tier.orchestrator?.normalized(),
             )
         }
     return ModelProfileDraft(
@@ -129,7 +135,10 @@ private fun isValidProfileValue(value: String): Boolean =
         value.none { it == '\r' || it == '\n' || it == '\t' || it == '\u0000' } &&
         value.toByteArray(Charsets.UTF_8).size <= ModelProfileRules.MAX_PROFILE_VALUE_BYTES
 
-internal fun profileDraftProblems(draft: ModelProfileDraft): List<ResText> {
+internal fun profileDraftProblems(
+    draft: ModelProfileDraft,
+    providers: List<ModelProvider> = emptyList(),
+): List<ResText> {
     val problems = mutableListOf<ResText>()
     val name = draft.name.trim()
     if (name.isEmpty() || codePointCount(name) > ModelProfileRules.MAX_PROFILE_NAME ||
@@ -148,13 +157,31 @@ internal fun profileDraftProblems(draft: ModelProfileDraft): List<ResText> {
                 problems += ResText.of(R.string.settings_model_profiles_err_value, id, field)
             }
         }
+        val provider = entry.provider.trim()
+        val model = entry.model.trim()
+        val isOrchModel = OrchestratorModelLogic.isOrchestratorModelId(model)
+        val isAgy = provider.isEmpty() || isAgyProviderId(provider, providers)
         val effort = entry.effort.trim()
-        if (effort.isNotEmpty() && effort !in ModelProfileRules.EFFORT_LEVELS) {
-            problems += ResText.of(R.string.settings_model_profiles_err_effort, id, effort)
+        if (effort.isNotEmpty()) {
+            if ((isOrchModel && isAgy) || effort !in ModelProfileRules.EFFORT_LEVELS) {
+                problems += ResText.of(R.string.settings_model_profiles_err_effort, id, effort)
+            }
         }
         val mode = entry.permissionMode.trim()
         if (mode.isNotEmpty() && (!isValidProfileValue(mode) || mode !in ModelProfileRules.VALID_PERMISSION_MODES)) {
             problems += ResText.of(R.string.settings_model_profiles_err_value, id, "permission_mode")
+        }
+        val orch = entry.orchestrator?.normalized()
+        if (orch != null) {
+            if ((provider.isNotEmpty() && !isAgy) || (model.isNotEmpty() && !isOrchModel)) {
+                problems += ResText.of(R.string.settings_model_profiles_err_orchestrator_model, id)
+            } else {
+                listOfNotNull(orch.planner, orch.executor).forEach { roleId ->
+                    if (!isValidProfileValue(roleId) || OrchestratorModelLogic.validateRole(roleId).problem != null) {
+                        problems += ResText.of(R.string.settings_model_profiles_err_orchestrator_role, id, roleId)
+                    }
+                }
+            }
         }
     }
     if (draft.tiers.size > ModelProfileRules.MAX_MODEL_TIERS) {
@@ -182,13 +209,29 @@ internal fun profileDraftProblems(draft: ModelProfileDraft): List<ResText> {
                 problems += ResText.of(R.string.settings_model_profiles_err_tier_model, label, model)
             }
         }
+        val launcherIsAgy = launcher.isNotEmpty() && isAgyProviderId("launcher.$launcher", providers)
+        val tierIsOrchModel = OrchestratorModelLogic.isOrchestratorModelId(model)
         val effort = tier.effort.trim()
-        if (effort.isNotEmpty() && effort !in ModelProfileRules.EFFORT_LEVELS) {
-            problems += ResText.of(R.string.settings_model_profiles_err_effort, label, effort)
+        if (effort.isNotEmpty()) {
+            if ((tierIsOrchModel && (launcher.isEmpty() || launcherIsAgy)) || effort !in ModelProfileRules.EFFORT_LEVELS) {
+                problems += ResText.of(R.string.settings_model_profiles_err_effort, label, effort)
+            }
         }
         val mode = tier.permissionMode.trim()
         if (mode.isNotEmpty() && (!isValidProfileValue(mode) || mode !in ModelProfileRules.VALID_PERMISSION_MODES)) {
             problems += ResText.of(R.string.settings_model_profiles_err_value, label, "permission_mode")
+        }
+        val orch = tier.orchestrator?.normalized()
+        if (orch != null) {
+            if ((launcher.isNotEmpty() && !launcherIsAgy) || (model.isNotEmpty() && !tierIsOrchModel)) {
+                problems += ResText.of(R.string.settings_model_profiles_err_orchestrator_model, label)
+            } else {
+                listOfNotNull(orch.planner, orch.executor).forEach { roleId ->
+                    if (!isValidProfileValue(roleId) || OrchestratorModelLogic.validateRole(roleId).problem != null) {
+                        problems += ResText.of(R.string.settings_model_profiles_err_orchestrator_role, label, roleId)
+                    }
+                }
+            }
         }
         val speed = tier.speed.trim()
         if (speed !in ModelProfileRules.VALID_SPEEDS) {
@@ -207,11 +250,14 @@ internal fun draftToProfileInput(draft: ModelProfileDraft, revision: Long): Mode
     val purposes = LinkedHashMap<String, ModelBinding>()
     for ((id, entry) in draft.purposes) {
         if (!entry.included) continue
+        val modelId = entry.model.trim()
+        val isOrchModel = OrchestratorModelLogic.isOrchestratorModelId(modelId)
         purposes[id] = ModelBinding(
             provider = entry.provider.trim().takeIf(String::isNotEmpty),
-            model = entry.model.trim().takeIf(String::isNotEmpty),
-            effort = entry.effort.trim().takeIf(String::isNotEmpty),
+            model = modelId.takeIf(String::isNotEmpty),
+            effort = if (isOrchModel) null else entry.effort.trim().takeIf(String::isNotEmpty),
             permissionMode = entry.permissionMode.trim().takeIf(String::isNotEmpty),
+            orchestrator = if (modelId.isEmpty() || isOrchModel) entry.orchestrator?.normalized() else null,
         )
     }
     val launchers = draft.launchers.filterValues { !it.isEmpty() }
@@ -219,14 +265,17 @@ internal fun draftToProfileInput(draft: ModelProfileDraft, revision: Long): Mode
     for (entry in draft.tiers) {
         val tierName = entry.name.trim()
         if (tierName.isEmpty()) continue
+        val modelId = entry.model.trim()
+        val isOrchModel = OrchestratorModelLogic.isOrchestratorModelId(modelId)
         tiers[tierName] = ModelProfileTier(
             launcher = entry.launcher.trim(),
-            model = entry.model.trim().takeIf(String::isNotEmpty),
-            effort = entry.effort.trim().takeIf(String::isNotEmpty),
+            model = modelId.takeIf(String::isNotEmpty),
+            effort = if (isOrchModel) null else entry.effort.trim().takeIf(String::isNotEmpty),
             // Omit default/standard speed so older hubs using strict JSON decoding accept saves cleanly.
             speed = entry.speed.trim().takeIf { it.isNotEmpty() && it != "standard" },
             permissionMode = entry.permissionMode.trim().takeIf(String::isNotEmpty),
             description = entry.description.trim().takeIf(String::isNotEmpty),
+            orchestrator = if (modelId.isEmpty() || isOrchModel) entry.orchestrator?.normalized() else null,
         )
     }
     return ModelProfileSaveInput(
@@ -382,10 +431,20 @@ internal fun describeProfileChange(
                 val providerLabel = binding.provider?.takeIf(String::isNotBlank)?.let { pid ->
                     providers.firstOrNull { it.id == pid }?.displayName ?: pid
                 } ?: res.getString(R.string.settings_model_profiles_purpose_follow_default)
+                val isOrch = isOrchestratorModelForProvider(binding.model, binding.provider, providers)
+                val orchSummary = if (isOrch) {
+                    OrchestratorModelLogic.formatSummary(
+                        config = binding.orchestrator,
+                        models = emptyList(),
+                        plannerLabel = res.getString(R.string.settings_src_orch_planner_short),
+                        executorLabel = res.getString(R.string.settings_src_orch_executor_short),
+                    ).takeIf(String::isNotEmpty)
+                } else null
                 listOfNotNull(
                     providerLabel,
                     binding.model?.takeIf(String::isNotBlank),
-                    binding.effort?.takeIf(String::isNotBlank)?.let { effortDisplayLabel(res, it) },
+                    orchSummary,
+                    if (isOrch) null else binding.effort?.takeIf(String::isNotBlank)?.let { effortDisplayLabel(res, it) },
                     binding.permissionMode?.takeIf(String::isNotBlank)?.let { permissionModeDisplayLabel(res, it) },
                 ).joinToString(" · ")
             } else {

@@ -22,6 +22,8 @@ import persona.core.contracts.api.SessionsRepository
 import persona.core.designsystem.*
 import persona.core.designsystem.icons.PhIcons
 import persona.core.domain.models.ModelPanel
+import persona.core.domain.models.OrchestratorModelLogic
+import persona.core.domain.models.OrchestratorRoleProblem
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -115,6 +117,8 @@ internal fun ClaudeSettingsPage(sessions: SessionsRepository, management: Machin
                         SettingTitle(setting)
                         val focus = LocalFocusManager.current
                         val draftText = drafts[setting.key] ?: setting.stringValue
+                        val isOrchRole = setting.isOrchestratorRoleSetting()
+                        val orchValidation = if (isOrchRole) OrchestratorModelLogic.validateRole(draftText) else null
                         val invalidModel = setting.key == "model" && draftText.trim().let { it.isNotEmpty() && ModelPanel.typedModelId(it) == null }
                         val suggestion = if (invalidModel) {
                             ModelPanel.suggestModelId(draftText, setting.options.orEmpty().map { AgentModel(it, it) })
@@ -123,6 +127,7 @@ internal fun ClaudeSettingsPage(sessions: SessionsRepository, management: Machin
                             focus.clearFocus()
                             val value = drafts[setting.key]?.trim() ?: return
                             if (setting.key == "model" && value.isNotEmpty() && ModelPanel.typedModelId(value) == null) return
+                            if (isOrchRole && OrchestratorModelLogic.validateRole(value).problem != null) return
                             drafts.remove(setting.key)
                             // Emptied: back to the agent's default (the node removes the key).
                             if (value != setting.stringValue) set(setting.key, if (value.isEmpty()) JsonNull else JsonPrimitive(value))
@@ -138,6 +143,11 @@ internal fun ClaudeSettingsPage(sessions: SessionsRepository, management: Machin
                                     set(setting.key, JsonPrimitive(slug))
                                 },
                             )
+                        }
+                        when (orchValidation?.problem) {
+                            OrchestratorRoleProblem.Recursive -> JInlineStatus(stringResource(R.string.settings_src_orch_err_recursive), tone = InlineTone.Failed)
+                            OrchestratorRoleProblem.Invalid -> JInlineStatus(stringResource(R.string.settings_src_orch_err_model_id), tone = InlineTone.Failed)
+                            null -> Unit
                         }
                         if (!setting.ignoredValue.isNullOrBlank()) {
                             IgnoredSettingActions(setting = setting, onPick = { set(setting.key, it) })
@@ -186,7 +196,7 @@ internal fun ClaudeSettingsPage(sessions: SessionsRepository, management: Machin
                     if (!setting.isDefault) set(setting.key, JsonNull)
                 }))
             }
-            setting.options.orEmpty().forEach { option ->
+            setting.visibleEnumOptions().forEach { option ->
                 add(JAction(option, checked = !setting.isDefault && option == setting.stringValue, onClick = {
                     if (setting.isDefault || option != setting.stringValue) set(setting.key, JsonPrimitive(option))
                 }))
@@ -195,6 +205,13 @@ internal fun ClaudeSettingsPage(sessions: SessionsRepository, management: Machin
         JActionSheet(actions, { choosing = null }, title = setting.title.ifBlank { setting.key })
     }
 }
+
+internal fun ClaudeSetting.isOrchestratorRoleSetting(): Boolean =
+    key == "orchestrator.planner" || key == "orchestrator.executor"
+
+internal fun ClaudeSetting.visibleEnumOptions(): List<String> =
+    if (isOrchestratorRoleSetting()) options.orEmpty().filterNot(OrchestratorModelLogic::isOrchestratorModelId)
+    else options.orEmpty()
 
 private fun ClaudeSetting.allowsDefaultEnum(): Boolean =
     key == "model" || default == null || default is JsonNull || (default as? JsonPrimitive)?.contentOrNull == ""

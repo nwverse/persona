@@ -151,7 +151,6 @@ func (n *Node) launcherModels(ctx context.Context, name, agentType string, refre
 		if listErr != nil {
 			return nil, listErr
 		}
-		_, managed := n.managedLauncher(name)
 		if agent == "codex" && name == "codex" && len(models) == 0 {
 			models = readCodexHomeModels(cmp.Or(codexHome, n.codexHome()))
 		}

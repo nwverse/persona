@@ -207,13 +207,13 @@ struct OrchestratorModelLogicTests {
             title: "Planner",
             detail: "Default planner",
             type: "enum",
-            value: .string("custom-planner-v1"),
-            default: nil,
             options: ["gemini-4-neon-high", "gemini-pro-orchestrator-neon"],
+            default: nil,
+            value: .string("custom-planner-v1"),
             ignoredValue: nil
         )
         let options = AgentSettingOptions.enumOptions(for: setting, currentValue: setting.value?.string)
-        #expect(options.map(\.value) == ["gemini-4-neon-high", "custom-planner-v1"])
+        #expect(options.map { $0.value } == ["gemini-4-neon-high", "custom-planner-v1"])
     }
 
     private func decodeDict(_ data: Data) throws -> [String: Any] {

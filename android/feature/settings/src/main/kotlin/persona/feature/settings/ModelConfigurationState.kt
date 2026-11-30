@@ -5,6 +5,7 @@ import persona.core.contracts.api.*
 import persona.core.designsystem.UiText
 import persona.core.designsystem.failureReasonText
 import persona.core.domain.models.ModelPanel
+import persona.core.domain.models.OrchestratorModelLogic
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -22,29 +23,55 @@ internal fun modelPurposeGroups(res: Resources, purposes: List<ModelPurpose>, pr
 internal fun summaryWords(res: Resources, purpose: ModelPurpose, providers: List<ModelProvider>): List<String> {
     val resolved = purpose.effectiveResolved
     if (resolved != null) {
+        val providerId = resolved.provider?.takeIf(String::isNotBlank)
+            ?: purpose.effective.provider?.takeIf(String::isNotBlank)
         val provider = resolved.providerName?.takeIf(String::isNotBlank)
-            ?: resolved.provider?.takeIf(String::isNotBlank)?.let { id -> providers.firstOrNull { it.id == id }?.displayName ?: id }
+            ?: providerId?.let { id -> providers.firstOrNull { it.id == id }?.displayName ?: id }
         val model = resolvedModelDisplay(resolved)
-        val effort = resolved.effort?.takeIf(String::isNotBlank)?.let { res.getString(R.string.settings_src_model_effort_summary, it) }
-        val words = listOfNotNull(provider, model, effort)
+        val isOrch = isOrchestratorModelForProvider(resolved.model ?: purpose.effective.model, providerId, providers)
+        val orch = if (isOrch) {
+            OrchestratorModelLogic.formatSummary(
+                config = resolved.orchestrator ?: purpose.effective.orchestrator,
+                models = emptyList(),
+                plannerLabel = res.getString(R.string.settings_src_orch_planner_short),
+                executorLabel = res.getString(R.string.settings_src_orch_executor_short),
+            ).takeIf(String::isNotEmpty)
+        } else null
+        val effort = if (isOrch) null else resolved.effort?.takeIf(String::isNotBlank)?.let { res.getString(R.string.settings_src_model_effort_summary, it) }
+        val words = listOfNotNull(provider, model, orch, effort)
         if (words.isNotEmpty()) return words
     }
+    val effProviderId = purpose.effective.provider
+    val isOrch = isOrchestratorModelForProvider(purpose.effective.model, effProviderId, providers)
+    val orch = if (isOrch) {
+        OrchestratorModelLogic.formatSummary(
+            config = purpose.effective.orchestrator,
+            models = emptyList(),
+            plannerLabel = res.getString(R.string.settings_src_orch_planner_short),
+            executorLabel = res.getString(R.string.settings_src_orch_executor_short),
+        ).takeIf(String::isNotEmpty)
+    } else null
+    val effort = if (isOrch) null else purpose.effective.effort?.takeIf { it.isNotBlank() }?.let { res.getString(R.string.settings_src_model_effort_summary, it) }
     return listOfNotNull(
-        purpose.effective.provider?.takeIf { it.isNotBlank() }?.let { id -> providers.firstOrNull { it.id == id }?.displayName ?: id },
+        effProviderId?.takeIf { it.isNotBlank() }?.let { id -> providers.firstOrNull { it.id == id }?.displayName ?: id },
         purpose.effective.model?.takeIf { it.isNotBlank() },
-        purpose.effective.effort?.takeIf { it.isNotBlank() }?.let { res.getString(R.string.settings_src_model_effort_summary, it) },
+        orch,
+        effort,
     )
 }
 
 /** A use of Agents the hub lets the user set apart (Lark /agent, the AI twin): it has fields of its own and follows
  *  Agents while they are empty. Other uses of a category have no fields and stay read-only. */
 internal fun agentsOverride(purpose: ModelPurpose): Boolean =
-    purpose.parent == "agent.new" && purpose.fields.orEmpty().any { it == "provider" || it == "model" || it == "effort" }
+    purpose.parent == "agent.new" && purpose.fields.orEmpty().any {
+        it == "provider" || it == "model" || it == "effort" || it == "orchestrator"
+    }
 
 /** A model-only or effort-only selection is also an explicit override, even when its provider is inherited. */
 internal fun agentsOverrideMode(res: Resources, purpose: ModelPurpose): String? =
     if (!agentsOverride(purpose)) null else res.getString(
-        if (listOf(purpose.override.provider, purpose.override.model, purpose.override.effort).any { !it.isNullOrBlank() })
+        if (listOf(purpose.override.provider, purpose.override.model, purpose.override.effort).any { !it.isNullOrBlank() } ||
+            purpose.override.orchestrator?.isEmpty == false)
             R.string.settings_src_model_agents_separate else R.string.settings_src_model_agents_follow
     )
 
@@ -87,9 +114,9 @@ internal fun providerOptions(res: Resources, purpose: ModelPurpose, providers: L
             .takeIf { chosen.isNotEmpty() && candidates.none { it.id == chosen } })
 }
 
-/** Effort is a field of launchers, Responses APIs, and Chat APIs marked chat_effort; a Messages API provider has none to set. */
-internal fun showsEffort(purpose: ModelPurpose, provider: ModelProvider?): Boolean =
-    purpose.supports("effort") && (
+/** Effort is a field of launchers, Responses APIs, and Chat APIs marked chat_effort; a Messages API provider or Orchestrator model has none to set. */
+internal fun showsEffort(purpose: ModelPurpose, provider: ModelProvider?, isOrchestrator: Boolean = false): Boolean =
+    !isOrchestrator && purpose.supports("effort") && (
         agentsOverride(purpose) ||
             !(provider?.kind == "api" && provider.api != "responses" && !(provider.api == "chat" && provider.chatEffort))
         )
@@ -212,6 +239,65 @@ internal data class ModelPurposeState(
 
     val invalidModelDraft: Boolean get() =
         purpose?.supports("model") == true && draft.model.trim().let { it.isNotEmpty() && ModelPanel.typedModelId(it) == null }
+
+    /** The effective model ID evaluated for effort/Orchestrator UI (explicit draft or inherited/provider default). */
+    val activeModelIdForDraft: String get() = resolveEffectiveModelId(draft.model)
+
+    val isOrchestratorActive: Boolean get() = isOrchestratorModel(draft.model)
+
+    val resolvedOrchestratorDefaults: OrchestratorConfig? get() {
+        if (!isOrchestratorActive) return null
+        val purp = purpose
+        val sameProvider = draft.provider.isEmpty() || draft.provider == purp?.effectiveResolved?.provider
+        val sameModel = sameProvider && draft.model.isBlank() &&
+            (purp?.override?.orchestrator?.normalized() == null)
+        val inherited = if (sameModel) {
+            purp?.effectiveResolved?.orchestrator ?: purp?.effective?.orchestrator
+        } else null
+        val useLocalDefault = (sameProvider || draft.provider.isNotEmpty()) && draft.model.isBlank()
+        val localDefault = modelList?.localDefault?.takeIf { useLocalDefault }
+        return OrchestratorModelLogic.resolveRoleDefaults(
+            modelId = activeModelIdForDraft,
+            models = modelList?.models.orEmpty(),
+            inherited = inherited,
+            localDefault = localDefault,
+        )
+    }
+
+    val orchestratorProblem: Boolean get() =
+        isOrchestratorActive && OrchestratorModelLogic.hasProblems(draft.orchestrator, modelList?.models.orEmpty())
+
+    fun isOrchestratorModel(modelId: String): Boolean {
+        val purp = purpose ?: return false
+        if (!isAgyProvider(provider) || purp.kind == "plugin" || !purp.supports("model")) return false
+        val effectiveId = resolveEffectiveModelId(modelId)
+        val row = findAgentModel(effectiveId, modelList?.models.orEmpty())
+        return OrchestratorModelLogic.isOrchestratorModelId(effectiveId) ||
+            OrchestratorModelLogic.isOrchestratorModelRow(row)
+    }
+
+    fun draftPickingModel(nextModel: String): ModelConfigurationDraft {
+        val nextIsOrch = isOrchestratorModel(nextModel)
+        return draft.copy(
+            model = nextModel,
+            effort = if (nextIsOrch) "" else draft.effort,
+            orchestrator = if (nextIsOrch) draft.orchestrator else null,
+        )
+    }
+
+    private fun resolveEffectiveModelId(modelId: String): String {
+        val explicit = modelId.trim()
+        if (explicit.isNotEmpty()) return explicit
+        val purp = purpose
+        val resolvedSameProvider = draft.provider.isEmpty() || draft.provider == purp?.effectiveResolved?.provider
+        val effSameProvider = draft.provider.isEmpty() || draft.provider == purp?.effective?.provider
+        val followed = (if (resolvedSameProvider) purp?.effectiveResolved?.model else null)?.takeIf(String::isNotBlank)
+            ?: (if (effSameProvider) purp?.effective?.model else null)?.takeIf(String::isNotBlank)
+        if (!followed.isNullOrEmpty()) return followed
+        modelList?.localDefault?.model?.trim()?.takeIf(String::isNotEmpty)?.let { return it }
+        modelList?.models?.firstOrNull { it.isDefault }?.id?.trim()?.takeIf(String::isNotEmpty)?.let { return it }
+        return provider?.model?.trim().orEmpty()
+    }
 
     /** The launcher or Direct API provider whose model list "Model" picks from; "": an extension's, unmanaged, none. */
     val listProvider: String get() = provider?.takeIf {
@@ -354,10 +440,18 @@ internal class ModelPurposeModel(
     suspend fun save(restore: Boolean = false): ResText? {
         val current = state.value
         val purpose = current.purpose ?: return null
-        if (current.busy || current.conflict || (!restore && current.invalidModelDraft) || current.candidateChanged && (restore || current.candidateProblem != null)) return null
+        if (current.busy || current.conflict || (!restore && (current.invalidModelDraft || current.orchestratorProblem)) || current.candidateChanged && (restore || current.candidateProblem != null)) return null
+        val draftToSave = when {
+            restore -> ModelConfigurationDraft.Restore
+            current.isOrchestratorActive -> current.draft.copy(
+                effort = "",
+                orchestrator = OrchestratorModelLogic.normalize(current.draft.orchestrator),
+            )
+            else -> current.draft.copy(orchestrator = null)
+        }
         mutable.update { it.copy(busy = true, error = null) }
         return try {
-            when (val result = api.save(purpose, if (restore) ModelConfigurationDraft.Restore else current.draft)) {
+            when (val result = api.save(purpose, draftToSave)) {
                 is ModelPurposeSave.Saved -> {
                     mutable.update { it.copy(detail = result.detail, draft = ModelConfigurationDraft.from(result.detail.purpose)) }
                     ResText.of(if (restore) R.string.settings_src_model_restored else R.string.settings_src_model_saved)

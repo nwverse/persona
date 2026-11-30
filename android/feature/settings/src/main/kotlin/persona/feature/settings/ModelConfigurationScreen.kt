@@ -20,6 +20,7 @@ import persona.core.designsystem.*
 import persona.core.designsystem.icons.PersonaIcons
 import persona.core.designsystem.icons.PhIcons
 import persona.core.domain.models.ModelPanel
+import persona.core.domain.models.OrchestratorModelLogic
 import persona.core.navigation.LocalDetailKey
 import persona.core.navigation.ModelPurposeRoute
 import kotlinx.coroutines.launch
@@ -293,7 +294,7 @@ private fun ModelPurposeDetails(models: ModelConfiguration?, purposeId: String, 
     JListPage(title = purpose?.displayName ?: stringResource(R.string.settings_src_model_title), onBack = onBack, largeTitle = false, bottomBar = if (purpose == null) null else ({
         Row(Modifier.fillMaxWidth().padding(horizontal = pagePadding, vertical = Tokens.Space.s)) {
             JButton(stringResource(R.string.settings_src_save), { save(false) }, Modifier.fillMaxWidth(), loading = state.busy,
-                enabled = !state.busy && !state.conflict && !state.invalidModelDraft && !(state.candidateChanged && state.candidateProblem != null))
+                enabled = !state.busy && !state.conflict && !state.invalidModelDraft && !state.orchestratorProblem && !(state.candidateChanged && state.candidateProblem != null))
         }
     })) {
         item("manager") { ModelConfigurationOwner(owner) }
@@ -337,7 +338,7 @@ private fun ModelPurposeDetails(models: ModelConfiguration?, purposeId: String, 
             },
             models = modelList.models, selected = state.draft.model, defaultDetail = state.defaultModelDetail,
             loading = state.models.loading, error = state.models.error?.text(),
-            onPick = { model.edit(state.draft.copy(model = it)) }, onRefresh = { scope.launch { model.loadModels(refresh = true) } },
+            onPick = { model.edit(state.draftPickingModel(it)) }, onRefresh = { scope.launch { model.loadModels(refresh = true) } },
             onDismiss = { pickingModel = false }, custom = true,
             acceptsCustomId = { ModelPanel.typedModelId(it) != null },
             suggestCustomId = { ModelPanel.suggestModelId(it, modelList.models) },
@@ -348,7 +349,7 @@ private fun ModelPurposeDetails(models: ModelConfiguration?, purposeId: String, 
     } + listOfNotNull(providers?.let {
         JAction(stringResource(R.string.settings_src_provider_new_more), icon = PhIcons.Plus, separatorBefore = true, onClick = { adding = true })
     }), { choosingProvider = false }, title = stringResource(R.string.settings_src_model_provider))
-    if (choosingEffort && purpose != null) {
+    if (choosingEffort && purpose != null && showsEffort(purpose, state.provider, isOrchestrator = state.isOrchestratorActive)) {
         val effectiveModelId = state.draft.model.trim().ifEmpty {
             if (state.draft.provider.isEmpty() || state.draft.provider == purpose.effectiveResolved?.provider) {
                 purpose.effectiveResolved?.model ?: purpose.effective.model.orEmpty()
@@ -402,16 +403,29 @@ private fun androidx.compose.foundation.lazy.LazyListScope.effective(
 ) {
     val providers = state.detail?.providers.orEmpty()
     val resolved = purpose.effectiveResolved
+    val resolvedProviderId = resolved?.provider?.takeIf(String::isNotBlank)
+        ?: purpose.effective.provider?.takeIf(String::isNotBlank)
     val providerValue = resolved?.providerName?.takeIf(String::isNotBlank)
-        ?: (resolved?.provider ?: purpose.effective.provider)?.let { id ->
+        ?: resolvedProviderId?.let { id ->
             providers.firstOrNull { it.id == id }?.displayName ?: id
         }
         ?: res.getString(R.string.settings_src_state_not_configured)
     val modelValue = resolvedModelDisplay(resolved)
         ?: purpose.effective.model?.takeIf { it.isNotBlank() }
         ?: res.getString(R.string.settings_src_model_provider_default)
-    val effortRaw = resolved?.effort?.takeIf(String::isNotBlank)
-        ?: purpose.effective.effort?.takeIf { it.isNotBlank() }
+    val rawModelId = resolved?.model?.takeIf(String::isNotBlank)
+        ?: purpose.effective.model?.takeIf(String::isNotBlank)
+    val effectiveIsOrch = isOrchestratorModelForProvider(rawModelId, resolvedProviderId, providers)
+    val effectiveOrch = if (effectiveIsOrch) {
+        OrchestratorModelLogic.normalize(resolved?.orchestrator ?: purpose.effective.orchestrator)
+    } else null
+    val effortRaw = if (effectiveIsOrch) {
+        null
+    } else {
+        resolved?.effort?.takeIf(String::isNotBlank)
+            ?: purpose.effective.effort?.takeIf { it.isNotBlank() }
+    }
+    val catalogModels = state.modelList?.models.orEmpty()
     val originLabel = resolved?.originLabel?.takeIf(String::isNotBlank)
     val jumpAction = resolved?.jumpTarget?.let { target ->
         onOpenOrigin?.takeIf { parseOriginJumpTarget(target) != null }?.let { cb -> { cb(target) } }
@@ -427,6 +441,12 @@ private fun androidx.compose.foundation.lazy.LazyListScope.effective(
     val rows = listOfNotNull(
         EffectiveRow("provider", R.string.settings_src_model_effective_provider, providerValue),
         EffectiveRow("model", R.string.settings_src_model_effective_model, modelValue),
+        effectiveOrch?.planner?.let { planner ->
+            EffectiveRow("orch-planner", R.string.settings_src_orch_planner, OrchestratorModelLogic.roleDisplayName(planner, catalogModels))
+        },
+        effectiveOrch?.executor?.let { executor ->
+            EffectiveRow("orch-executor", R.string.settings_src_orch_executor, OrchestratorModelLogic.roleDisplayName(executor, catalogModels))
+        },
         effortRaw?.let { EffectiveRow("effort", R.string.settings_src_model_effort, effortDisplayLabel(res, it)) },
         purpose.effective.permissionMode?.takeIf { it.isNotBlank() }?.let {
             EffectiveRow("permission", R.string.settings_model_profiles_permission_mode, permissionModeDisplayLabel(res, it))
@@ -522,7 +542,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.form(
                     suggestion = ModelPanel.suggestModelId(draft.model, state.modelList?.models.orEmpty()),
                     modifier = Modifier.padding(top = Tokens.Space.xs),
                     enabled = editable,
-                    onUseSuggestion = { onEdit(draft.copy(model = it)) },
+                    onUseSuggestion = { onEdit(state.draftPickingModel(it)) },
                 )
             }
             state.models.error?.takeIf { state.models.provider == state.listProvider && state.listProvider.isNotEmpty() }?.let { error ->
@@ -552,7 +572,20 @@ private fun androidx.compose.foundation.lazy.LazyListScope.form(
             }
         }
     }
-    if (showsEffort(purpose, state.provider)) item("effort") {
+    if (state.isOrchestratorActive) item("orchestrator") {
+        val defaults = state.resolvedOrchestratorDefaults
+        OrchestratorPickerSection(
+            config = draft.orchestrator,
+            models = state.modelList?.models.orEmpty(),
+            modifier = Modifier.padding(top = Tokens.Space.m),
+            defaultPlanner = defaults?.planner,
+            defaultExecutor = defaults?.executor,
+            enabled = editable,
+            testTagPrefix = "model-config-orchestrator",
+            onChange = { next -> onEdit(draft.copy(orchestrator = next)) },
+        )
+    }
+    if (showsEffort(purpose, state.provider, isOrchestrator = state.isOrchestratorActive)) item("effort") {
         val defaultEffort = purposeDefaultEffort(purpose, draft.provider, draft.model, state.modelList)
         val effortLabel = draft.effort.takeIf(String::isNotBlank)?.let { effortDisplayLabel(res, it) }
             ?: followDefaultEffortLabel(res, defaultEffort)
