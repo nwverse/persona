@@ -64,8 +64,13 @@ saturated plan tasks until a slot frees up. The launcher a pool chose is never s
 (`require_launcher`, also sent to the node): a computer without it refuses the start. The assistant's pool starts hold a
 launcher the caller named the same way; `POST /api/v1/sessions` keeps its older rule for one the caller names (a missing
 default-kind launcher gives way to one of the same kind there).
-`POST /api/v1/sessions` with `pool` answers `409 pool_saturated` for a full pool, but checks without reserving a slot,
-so starts that race for the last one can both pass (#18495). Tasks that omit `pool` behave unchanged.
+`POST /api/v1/sessions` with `pool` atomically resolves and reserves a slot through `execution.pool_reserve`
+(gated on manager capability `execution_pool_reserve`), sharing the pool's `admission.groupClaims` counter with
+assistant starts so concurrent HTTP and assistant starts cannot oversubscribe `max_concurrent_tasks`; full pools answer
+`409 pool_saturated`. The hub releases the reservation via `execution.pool_release` on any early error, when the session
+is linked/listed (or once an async start leaves `Starting`), and the manager automatically reclaims unreturned
+reservations after their TTL (4 minutes) if the hub is lost. Older managers without `execution_pool_reserve` keep the
+previous check-only `execution.pool_resolve` behaviour. Tasks that omit `pool` behave unchanged.
 
 ## Default pool slots
 

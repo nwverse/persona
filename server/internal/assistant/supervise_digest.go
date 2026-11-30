@@ -891,9 +891,18 @@ func (s *Service) replaceQueuedSupervise(to string, msg relayMsg) bool {
 	return false
 }
 
-// digestEntryChecked is digestEntry, additionally reporting retry=true when delivery-time revalidation hit a
-// transient store failure so callers restore the signal instead of treating it as permanently moot.
+// digestEntryChecked revalidates a signal before delivery. A paused follow-up can leave the digest because
+// its durable outbox retains it for replay.
 func (s *Service) digestEntryChecked(ctx context.Context, g superviseSignal, web string) (prompts.SuperviseEntry, bool, bool) {
+	if s.externalRunFollowUpPaused(ctx, g) {
+		return prompts.SuperviseEntry{}, false, false
+	}
+	return s.digestEntryForCurrentSignal(ctx, g, web)
+}
+
+// digestEntryForCurrentSignal checks whether a signal still applies independently of a delivery pause.
+// A transient store failure returns retry=true so the signal is retained.
+func (s *Service) digestEntryForCurrentSignal(ctx context.Context, g superviseSignal, web string) (prompts.SuperviseEntry, bool, bool) {
 	if live, err := s.todoSignalLive(ctx, g); !live || err != nil {
 		return prompts.SuperviseEntry{}, false, err != nil
 	}
