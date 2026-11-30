@@ -1082,6 +1082,13 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 	}
 	requirePoolLauncher := false
 	var poolOwner string
+	var poolReservation assistantwire.ExecutionPoolReservationID
+	releasePoolNow := true
+	defer func() {
+		if releasePoolNow && poolReservation != "" {
+			h.releaseExecutionPoolSlot(poolOwner, poolReservation)
+		}
+	}()
 	// Resolve an optional Execution Pool before machine lookup so callers can omit machine_id and let Core route.
 	if poolName := strings.TrimSpace(p.Pool); poolName != "" && p.ResumeSessionID == "" {
 		explicitMachine := strings.TrimSpace(p.MachineID)
@@ -1108,7 +1115,7 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 		if !h.requireStartCapability(w, r.Context(), poolOwner, assistantwire.CapabilityExecutionPools) {
 			return
 		}
-		resolved, rerr := h.resolveExecutionPool(r.Context(), poolOwner, proto.ExecutionPoolResolveRequest{
+		resolved, reservationID, rerr := h.reserveExecutionPool(r.Context(), poolOwner, proto.ExecutionPoolResolveRequest{
 			Pool:            poolName,
 			StickyMachine:   cmp.Or(strings.TrimSpace(p.StickyMachine), explicitMachine),
 			AllowedMachines: allowed,
@@ -1118,6 +1125,7 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 				Effort: strings.TrimSpace(p.Effort),
 			},
 		})
+		poolReservation = reservationID
 		if rerr != nil {
 			var refused *startRefused
 			if errors.As(rerr, &refused) {
@@ -1449,9 +1457,11 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 		}
 	}
 	namingSession := res.Session
+	listed := false
 	if shown, ok := h.awaitListed(ctx, m, res.Session.SessionID); ok {
 		res.Session.State = shown.State // as the manager works it out (fleet_link.go)
 		namingSession = shown
+		listed = true
 	}
 	if p.TodoID != "" && p.ResumeSessionID == "" && strings.TrimSpace(p.Prompt) == "" && len(p.Images) == 0 {
 		cwd := res.Session.Cwd
@@ -1472,6 +1482,15 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 		if firstInput {
 			// After the link, so the manager finds the task when the relay delivers it.
 			recordFirstInput()
+		}
+	}
+	if poolReservation != "" {
+		if async && res.Session.SessionID != "" && res.Session.Starting && (!listed || namingSession.Starting) {
+			releasePoolNow = false
+			go h.releasePoolSlotOnceSettled(poolOwner, m.cfg.ID, res.Session.SessionID, poolReservation)
+		} else {
+			h.releaseExecutionPoolSlot(poolOwner, poolReservation)
+			releasePoolNow = false
 		}
 	}
 	m.mu.Lock()
