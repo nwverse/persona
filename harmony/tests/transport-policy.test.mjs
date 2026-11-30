@@ -79,3 +79,25 @@ test('hubUserMessage prefers localized hub explanations and attaches HTTP status
   }
   assert.equal(transport.hubUserMessage(200,JSON.stringify({user_message:'ignored'}),'req-1'),'');
 });
+
+test('plan start 409 plan_overlap exposes user message and existing to-do link metadata', () => {
+  const path = '/api/v1/task-plans/plan_1/start';
+  const msg = 'This work is already covered by “Fix parser edge cases”.';
+  const body = JSON.stringify({
+    code: 'plan_overlap',
+    error: msg,
+    retryable: false,
+    todo_id: 'todo_existing_1',
+    todo_title: 'Fix parser edge cases',
+    todo_url: 'https://hub.example.com/todos/todo_existing_1',
+  });
+  assert.equal(transport.publicMutationError('POST', path, 409, body), msg);
+  assert.deepEqual(transport.planOverlapRef('POST', path, 409, body), {
+    todoId: 'todo_existing_1',
+    todoTitle: 'Fix parser edge cases',
+    todoUrl: 'https://hub.example.com/todos/todo_existing_1',
+  });
+  assert.equal(transport.publicMutationError('POST', path, 409, JSON.stringify({ code: 'conflict', error: 'internal' })), '');
+  assert.equal(transport.planOverlapRef('POST', path, 400, body), undefined);
+  assert.equal(transport.planOverlapRef('GET', path, 409, body), undefined);
+});

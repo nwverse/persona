@@ -44,6 +44,9 @@ class HubFailure(
     val userMessage: String? = null,
     /** Target computer display name reported by the hub error body, when known. */
     val machineName: String? = null,
+    override val todoId: String? = null,
+    override val todoTitle: String? = null,
+    override val todoUrl: String? = null,
 ) : IOException(message, cause), persona.core.contracts.api.HubCodedFailure {
     companion object {
         fun from(error: Throwable): HubFailure {
@@ -110,6 +113,9 @@ class HubFailure(
                 dialog = body?.dialog?.trim()?.takeIf { it.isNotEmpty() },
                 userMessage = body?.userMessage?.trim()?.takeIf { it.isNotEmpty() },
                 machineName = body?.machineName?.trim()?.takeIf { it.isNotEmpty() },
+                todoId = body?.todoId?.trim()?.takeIf { it.isNotEmpty() },
+                todoTitle = body?.todoTitle?.trim()?.takeIf { it.isNotEmpty() },
+                todoUrl = body?.todoUrl?.trim()?.takeIf { it.isNotEmpty() },
             )
         }
     }

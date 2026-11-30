@@ -16,6 +16,29 @@ export function heldReceipt202(body: string, operation: string): string {
   return "pending";
 }
 
+export interface PlanOverlapRef {
+  readonly todoId: string;
+  readonly todoTitle: string;
+  readonly todoUrl: string;
+}
+
+/** Extracts existing task link metadata from a 409 `plan_overlap` refusal on task-plan start. */
+export function planOverlapRef(method: string, path: string, status: number, body: string): PlanOverlapRef | undefined {
+  if (!body || body.length >= 65536 || method !== "POST" || status !== 409) return undefined;
+  if (!/^\/api\/v1\/task-plans\/[^/?]+\/start(?:\?manager=[^&#]+)?$/.test(path)) return undefined;
+  try {
+    const response = JSON.parse(body) as Record<string, Object>;
+    if (response["code"] !== "plan_overlap") return undefined;
+    const todoId = typeof response["todo_id"] === "string" ? (response["todo_id"] as string).trim() : "";
+    const todoTitle = typeof response["todo_title"] === "string" ? (response["todo_title"] as string).trim() : "";
+    const todoUrl = typeof response["todo_url"] === "string" ? (response["todo_url"] as string).trim() : "";
+    if (!todoId && !todoUrl) return undefined;
+    return { todoId, todoTitle, todoUrl };
+  } catch {
+    return undefined;
+  }
+}
+
 /** Only these authenticated mutations use the Hub's public error text in their row. */
 export function publicMutationError(method: string, path: string, status: number, body: string): string {
   if (!body || body.length >= 65536) return "";
@@ -23,9 +46,12 @@ export function publicMutationError(method: string, path: string, status: number
     /^\/api\/v1\/assistant\/sessions\/[^/]+\/[^/]+\/direction$/.test(path);
   const brief = method === "POST" && [400, 403, 409, 423, 502, 503].includes(status) &&
     /^\/api\/v1\/(?:todos\/[^/?]+\/accept|later\/[^/?]+\/handled)(?:\?manager=[^&#]+)?$/.test(path);
-  if (!direction && !brief) return "";
+  const planOverlap = method === "POST" && status === 409 &&
+    /^\/api\/v1\/task-plans\/[^/?]+\/start(?:\?manager=[^&#]+)?$/.test(path);
+  if (!direction && !brief && !planOverlap) return "";
   try {
     const response = JSON.parse(body) as Record<string, Object>;
+    if (planOverlap && response["code"] !== "plan_overlap") return "";
     const explanation = response["error"];
     return typeof explanation === "string" ? explanation.trim().slice(0, 512) : "";
   } catch {

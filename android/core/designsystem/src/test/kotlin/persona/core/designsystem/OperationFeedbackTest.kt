@@ -139,4 +139,21 @@ class OperationFeedbackTest {
             operationFeedback(mode409).text,
         )
     }
+
+    @Test fun planOverlapKeepsLocalizedHubWords() {
+        val words = "This work is already covered by “Fix parser edge cases”."
+        val failure = HubFailure(
+            HubError.Server,
+            words,
+            status = 409,
+            code = "plan_overlap",
+            retryable = false,
+            todoId = "todo_existing_1",
+            todoTitle = "Fix parser edge cases",
+            todoUrl = "https://hub.example.com/todos/todo_existing_1",
+        )
+        val feedback = operationFeedback(failure)
+        assertEquals(UiText.Plain(words), feedback.text)
+        assertEquals(FailureAction.None, feedback.action)
+    }
 }
