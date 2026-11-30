@@ -3,6 +3,7 @@
 import { t } from "../../i18n";
 import { splitAgentSessions, type AgentMutes } from "../../lib/agent-groups";
 import { activityOf, stateOf } from "../../lib/format";
+import type { TodoBoardProjection, TodoBoardSectionKey } from "../../lib/todo-board-wire";
 import {
   agentGroupLabel,
   agentTreeState,
@@ -23,11 +24,9 @@ import {
   openAsk,
   todoStatus,
   type Todo,
-  type TodoBoardProjection,
-  type TodoBoardSectionKey,
-  type TodoStatus,
 } from "../../lib/todos";
 import type { Machine, Session } from "../../lib/types";
+import { boardRowStatus, boardSectionToTriageSection } from "./board-consumer";
 import { repoGatePRLook } from "./repo-gate";
 
 function defaultSessionCompare(mutes: AgentMutes) {
@@ -153,10 +152,11 @@ export function consumeBoardSidebarTree(
     for (const key of seenKeys) assignedSessionKeys.add(key);
     nodeSessions.sort(byRank);
 
-    const status: TodoStatus = todoStatus(todo, lookup);
-    const wait = waitOf(todo, status, lookup);
+    const row = todo.primary_wait ? { ...todo, wait: todo.primary_wait } : todo;
+    const status = boardRowStatus(row, boardSectionToTriageSection(node.section)) ?? todoStatus(row, lookup);
+    const wait = waitOf(row, status, lookup);
     const state = sidebarNodeState(node.section, node.needs_you_count, nodeSessions);
-    const statusLabel = todoLook(todo, status, wait, undefined, now, repoGatePRLook).label;
+    const statusLabel = todoLook(row, status, wait, status, now, repoGatePRLook).label;
 
     const allChildIds = [...(node.child_ids ?? []), ...(node.surfaced_child_ids ?? [])];
     const total = Math.max(allChildIds.length, node.folded_count + (node.surfaced_child_ids?.length ?? 0));

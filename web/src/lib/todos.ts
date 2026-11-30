@@ -1143,18 +1143,10 @@ export async function submitTodoDecisionsBatch(
 
 /** Fetch server-computed same-cause decision groups; only call when todos_v2 === true (#16433). */
 export async function fetchTodoDecisionGroups(signal?: AbortSignal): Promise<TodoDecisionGroupsResponse> {
-  const res = await api<TodoDecisionGroupsResponse>("/todos/decisions/groups", {
+  return api<TodoDecisionGroupsResponse>("/todos/decisions/groups", {
     headers: currentHeaders(),
     signal,
   });
-  const groups = Array.isArray(res?.groups) ? res.groups : [];
-  return {
-    groups,
-    total_pending:
-      typeof res?.total_pending === "number"
-        ? res.total_pending
-        : groups.reduce((acc, g) => acc + (g.count || g.todo_ids?.length || 0), 0),
-  };
 }
 
 /** One queued PR entry in GET /api/v1/todos/mergetrain (#16432, #16433). */

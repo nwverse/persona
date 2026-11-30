@@ -131,12 +131,13 @@ export const TodoListItem = memo(function TodoListItem({
   const effectiveSection = section ?? view.section;
   const parkedRow = effectiveSection === "parked";
   // the PR it waits on: its current one, or an earlier one still open (#7935)
-  const legacyMerges = todo.wait == null && parkedRow ? openMergePRs(todo, Date.now()) : [];
-  const openPR = todo.wait?.kind === "pr_merge" || legacyMerges.length > 0;
+  const wait = (slim ? todo.primary_wait : undefined) ?? todo.wait;
+  const legacyMerges = wait == null && parkedRow ? openMergePRs(todo, Date.now()) : [];
+  const openPR = wait?.kind === "pr_merge" || legacyMerges.length > 0;
   // its state word and tone; a waiting one's say what it waits on, attention only on the owner (#11090)
   const repoGateLook = slim ? repoGatePRLook : undefined;
   const look = todoLook(todo, status, view.wait, undefined, undefined, repoGateLook);
-  const hasRestStatus = todo.wait != null || Boolean(todoRestLook(todo, status, undefined, repoGateLook));
+  const hasRestStatus = wait != null || Boolean(todoRestLook(todo, status, undefined, repoGateLook));
   // its steps as the hub counts them (#11858, lib/todo-steps.ts): in place of Not started, or after its Agent count
   const steps = goalSummary ? undefined : stepsWords(todo, status);
   const held = heldDelivery(todo);
@@ -329,7 +330,7 @@ export const TodoListItem = memo(function TodoListItem({
       due,
       overdue,
       hideOverdueDue: showLine1Overdue,
-      line1PrText: hasLine1PR ? pr?.text : undefined,
+      line1PrURL: hasLine1PR ? pr?.url : undefined,
       todosById,
     });
     const rowRepoGate = shouldShowRowRepoGate(todo.repo_gate, {

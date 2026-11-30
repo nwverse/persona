@@ -310,9 +310,8 @@ function TodosWorkspace({
 
   const dialogs = useTodoDialogs({
     todos, owner, activeTodo, todosV2, boardOn, calendarOn, requestMode,
-    projectedNeeds: projection.projectedNeeds,
+    pendingDecisions: serverBoard?.pending_decisions,
     todosById: projection.todosById,
-    waiting: list.triageAll.sections.waiting,
     onDeleted: (id) => {
       // A row's menu can delete a different to-do while the open detail stays in view.
       if (id === activeTodo?.id || id === selectedId) {
@@ -347,6 +346,7 @@ function TodosWorkspace({
         onOpenTodo={onOpenTodo}
         onDeleteClick={() => dialogs.askDelete(todo.id)}
         todosV2={todosV2}
+        section={serverBoard ? sectionOf.get(todo.id) : undefined}
         allTodos={todosV2 ? todos : undefined}
         parentTodo={todosV2 && todo.part_of ? todosById.get(todo.part_of) : undefined}
         childTodos={todosV2 ? todos.filter((td) => td.part_of === todo.id) : undefined}
