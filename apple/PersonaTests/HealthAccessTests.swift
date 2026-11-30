@@ -4,6 +4,30 @@ import os
 import Testing
 @testable import Persona
 
+/// Serializes async test sections across suites that mutate the shared `phoneAuth.health.asked` UserDefaults key
+/// (`HealthAccessTests`, `HealthSnapshotTests`).
+@MainActor
+enum HealthAccessTestLock {
+    private static var locked = false
+    private static var waiters: [CheckedContinuation<Void, Never>] = []
+
+    static func withLock<T>(_ body: () async throws -> T) async rethrows -> T {
+        if locked {
+            await withCheckedContinuation { waiters.append($0) }
+        }
+        locked = true
+        defer {
+            if waiters.isEmpty {
+                locked = false
+            } else {
+                let next = waiters.removeFirst()
+                next.resume()
+            }
+        }
+        return try await body()
+    }
+}
+
 /// Whether the Health tools are offered to the hub. The "asked" flag lives in UserDefaults, which a reinstall or a
 /// restore empties; HealthKit keeps its own answers. `cachedStatus()` reads only the cached UserDefaults flag so
 /// `@MainActor` callers never block on synchronous HealthKit XPC; lost-flag recovery runs off `@MainActor` and posts
@@ -20,20 +44,22 @@ struct HealthAccessTests {
     }
 
     private func withLostFlag(probe: @escaping @Sendable () -> Bool, _ body: () async -> Void) async {
-        let flag = UserDefaults.standard.object(forKey: askedKey)
-        let savedProbe = HealthAccess.askedByHealthKit
-        let enabled = PhoneDataSource.health.isEnabled
-        HealthAccess.resetRecoveryForTesting()
-        UserDefaults.standard.removeObject(forKey: askedKey)
-        HealthAccess.askedByHealthKit = probe
-        PhoneDataSource.health.isEnabled = true
-        defer {
+        await HealthAccessTestLock.withLock {
+            let flag = UserDefaults.standard.object(forKey: askedKey)
+            let savedProbe = HealthAccess.askedByHealthKit
+            let enabled = PhoneDataSource.health.isEnabled
             HealthAccess.resetRecoveryForTesting()
-            if let flag { UserDefaults.standard.set(flag, forKey: askedKey) } else { UserDefaults.standard.removeObject(forKey: askedKey) }
-            HealthAccess.askedByHealthKit = savedProbe
-            PhoneDataSource.health.isEnabled = enabled
+            UserDefaults.standard.removeObject(forKey: askedKey)
+            HealthAccess.askedByHealthKit = probe
+            PhoneDataSource.health.isEnabled = true
+            defer {
+                HealthAccess.resetRecoveryForTesting()
+                if let flag { UserDefaults.standard.set(flag, forKey: askedKey) } else { UserDefaults.standard.removeObject(forKey: askedKey) }
+                HealthAccess.askedByHealthKit = savedProbe
+                PhoneDataSource.health.isEnabled = enabled
+            }
+            await body()
         }
-        await body()
     }
 
     @Test func healthKitsAnswerRestoresALostFlagAsync() async {
