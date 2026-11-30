@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/kbwire"
@@ -68,6 +69,24 @@ func ScopesFor(tier string) []string {
 		out = append(out, ScopesFullExtra...)
 	}
 	return out
+}
+
+// MissingScopes returns the scopes required by tier (ScopesFor) that are absent from granted, preserving
+// ScopesFor's order. It returns nil when every required scope is granted.
+func MissingScopes(tier string, granted []string) []string {
+	have := make(map[string]struct{}, len(granted))
+	for _, s := range granted {
+		if s = strings.TrimSpace(s); s != "" {
+			have[s] = struct{}{}
+		}
+	}
+	var missing []string
+	for _, s := range ScopesFor(tier) {
+		if _, ok := have[s]; !ok {
+			missing = append(missing, s)
+		}
+	}
+	return missing
 }
 
 // ValidTier reports whether tier is one of the tiers.
