@@ -50,10 +50,15 @@ struct MenuView: View {
                         Task { await model.installNode() }
                     }
                 }
-                ForEach([model.serviceNote, model.nodeNote].compactMap { $0 }, id: \.self) { note in
+                ForEach([model.serviceNote, model.nodeNote, model.updateNote].compactMap { $0 }, id: \.self) { note in
                     Text(note).font(.caption).foregroundStyle(.secondary).padding(.leading, 32).padding(.trailing, 8)
                         .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
+                }
+                if model.updaterConfigured {
+                    MenuRow(title: linkText("Check for Updates…"), symbol: "arrow.down.circle", disabled: !model.canCheckForUpdates) {
+                        model.checkForUpdates()
+                    }
                 }
                 MenuRow(title: linkText("Open Log Folder"), symbol: "folder") { model.openLogs() }
                 LoginRow(model: model)

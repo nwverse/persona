@@ -312,6 +312,13 @@ enum LinkText {
     @ObservationIgnored private let monitor = NWPathMonitor()
     @ObservationIgnored private var sawFirstPath = false
     @ObservationIgnored nonisolated let serviceManager: ServiceManager = ServiceManager()
+    @ObservationIgnored private let updater: AppUpdater = AppUpdater()
+    @ObservationIgnored private var openPairWindowHandler: (() -> Void)?
+    @ObservationIgnored private var pendingOpenPairWindow = false
+
+    var updaterConfigured: Bool { updater.isConfigured }
+    var canCheckForUpdates: Bool { updater.canCheckForUpdates }
+    var updateNote: String? { updater.note }
 
     /// The programs the App carries: persona-link, to install the background service, and persona-node, the resident
     /// node it sets up with it (docs/operations/link.md "The device's program").
@@ -397,12 +404,17 @@ enum LinkText {
     func start() {
         let manager = serviceManager
         Task.detached(priority: .utility) { [weak self] in
-            guard manager.supportsBundledAgents, !manager.snapshot().anyRegistered else { return }
-            let migration = LegacyMigration(serviceManager: manager)
-            guard migration.hasLegacyPlists() else { return }
-            let outcome = migration.migrate()
-            let note = Self.migrationNote(for: outcome)
-            await self?.applyMigrationOutcome(note: note)
+            if manager.supportsBundledAgents && !manager.snapshot().anyRegistered {
+                let migration = LegacyMigration(serviceManager: manager)
+                if migration.hasLegacyPlists() {
+                    let outcome = migration.migrate()
+                    let note = Self.migrationNote(for: outcome)
+                    await self?.applyMigrationOutcome(note: note)
+                }
+            }
+            let coordinator = BundleUpdateCoordinator(serviceManager: manager)
+            let postLaunch = coordinator.reconcileAfterLaunch()
+            await self?.applyPostLaunchOutcome(postLaunch)
         }
         // Every 1.5 s, off the main actor: two small files and a kill(pid, 0) (docs/apple/performance.md P1).
         poller = Task.detached(priority: .utility) { [weak self] in
@@ -425,6 +437,40 @@ enum LinkText {
         }
         refresh()
         Task { await refreshNodeService() }
+    }
+
+    private func applyPostLaunchOutcome(_ outcome: BundleUpdateCoordinator.PostLaunchOutcome) {
+        switch outcome {
+        case .noAction:
+            return
+        case .reconciled, .requiresApproval:
+            refresh()
+            Task { await refreshNodeService() }
+        case .verificationTimedOut:
+            serviceNote = linkText("The background node did not finish restarting after update; check logs if offline.")
+            refresh()
+            Task { await refreshNodeService() }
+        }
+    }
+
+    func checkForUpdates(channel: String? = nil, userInitiated: Bool = true) {
+        updater.checkForUpdates(channel: channel, userInitiated: userInitiated)
+    }
+
+    func registerOpenPairWindow(_ handler: @escaping () -> Void) {
+        openPairWindowHandler = handler
+        if pendingOpenPairWindow {
+            pendingOpenPairWindow = false
+            handler()
+        }
+    }
+
+    func requestOpenPairWindow() {
+        if let openPairWindowHandler {
+            openPairWindowHandler()
+        } else {
+            pendingOpenPairWindow = true
+        }
     }
 
     /// Read now rather than at the next tick (after a command changed something).
@@ -677,6 +723,11 @@ enum LinkText {
     /// A `persona://` link opened from outside: the pairing window fills in a link for this app and says what a link
     /// for another one is. Nothing is sent to any hub here.
     func openLink(_ url: URL) {
+        let check = PairLink.parseUpdateCheck(url)
+        if check.isUpdateCheck {
+            checkForUpdates(channel: check.channel, userInitiated: false)
+            return
+        }
         let parsed = PairLink.parse(url)
         if case .link(let l) = parsed {
             incoming = l

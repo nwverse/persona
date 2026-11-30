@@ -145,6 +145,12 @@ nonisolated struct ServiceManager: Sendable {
         if current == .enabled {
             return .enabled
         }
+        return try reregister(agent)
+    }
+
+    /// Unconditionally registers `agent` so LaunchAgent plist changes take effect across bundle updates.
+    @discardableResult
+    func reregister(_ agent: BundledAgent) throws -> AgentRegistrationStatus {
         do {
             try controller.register(agent)
             return controller.status(for: agent)
