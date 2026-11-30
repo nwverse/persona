@@ -27,6 +27,7 @@ import (
 // todosList is GET /api/v1/todos's answer: the rows, each with its view, the list's counts, optional todos_v2 shared
 // blockers and board projection, and the cursor for closed rows beyond the bounded default window.
 type todosList struct {
+	assistantwire.TodoReadMetadata
 	Todos          []listedTodo                      `json:"todos"`
 	Counts         assistantwire.TodoCounts          `json:"counts"`
 	SharedBlockers []assistantwire.TodoSharedBlocker `json:"shared_blockers,omitempty"`
@@ -148,6 +149,7 @@ func applyTodoProjection(list []listedTodo, p todoProjection) {
 		list[i].View = &p.views[i]
 		list[i].Wait = p.waits[i]
 		list[i].stateSection = p.sections[i]
+		list[i].PrimaryWait = p.primaryWaits[i]
 	}
 }
 

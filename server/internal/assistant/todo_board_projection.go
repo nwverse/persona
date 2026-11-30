@@ -42,10 +42,12 @@ var boardSectionOrder = [...]string{
 }
 
 type todoBoardProjection struct {
-	StatusGroups    []todoBoardStatusGroup    `json:"status_groups"`
-	DirectionGroups []todoBoardDirectionGroup `json:"direction_groups"`
-	SidebarTree     []todoBoardSidebarNode    `json:"sidebar_tree"`
-	Counts          todoBoardCounts           `json:"counts"`
+	StatusGroups     []todoBoardStatusGroup    `json:"status_groups"`
+	DirectionGroups  []todoBoardDirectionGroup `json:"direction_groups"`
+	ProjectGroups    []todoBoardProjectGroup   `json:"project_groups"`
+	PendingDecisions []todoPendingDecision     `json:"pending_decisions"`
+	SidebarTree      []todoBoardSidebarNode    `json:"sidebar_tree"`
+	Counts           todoBoardCounts           `json:"counts"`
 }
 
 type todoBoardStatusGroup struct {

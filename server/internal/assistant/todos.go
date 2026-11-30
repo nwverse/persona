@@ -1192,7 +1192,9 @@ func (s *Service) todoRoutes() {
 		}
 		var sharedBlockers []assistantwire.TodoSharedBlocker
 		var board *todoBoardProjection
+		var metadata assistantwire.TodoReadMetadata
 		if !isExtension {
+			metadata = todoReadMetadataOf(cfg)
 			sharedBlockers = p.sharedBlockers()
 			prefs := todoRevisionPrefsOf(cfg)
 			var directions map[string]string
@@ -1206,6 +1208,8 @@ func (s *Service) todoRoutes() {
 					// The board is the same complete projection as Counts. The closed_limit option bounds the rows a list
 					// client has to parse; it does not silently create a second, smaller set of board totals.
 					board = buildTodoBoardProjectionWithOptions(list, directions, prefs.FoldChildren, counts)
+					board.ProjectGroups = boardProjectGroups(list, p.repos, s.todoProjectTitles(ctx, p.facts))
+					board.PendingDecisions = s.pendingBoardDecisions(ctx, list)
 				}
 			}
 			if !paged {
@@ -1222,6 +1226,7 @@ func (s *Service) todoRoutes() {
 			return
 		}
 		apierr.WriteJSON(w, todosList{
+			TodoReadMetadata: metadata,
 			Todos:            list,
 			Counts:           counts,
 			SharedBlockers:   sharedBlockers,

@@ -30,11 +30,13 @@ import (
 // todoProjection is a list's facts and their views, each ranked within its section; facts[i] and views[i] are the
 // list's i-th row.
 type todoProjection struct {
-	facts    []projection.Facts
-	views    []assistantwire.TodoSummary
-	waits    []*assistantwire.TodoWait
-	sections []string
-	err      error
+	facts        []projection.Facts
+	views        []assistantwire.TodoSummary
+	waits        []*assistantwire.TodoWait
+	sections     []string
+	primaryWaits []*assistantwire.TodoPrimaryWait
+	repos        map[string][]repository.TaskRepository
+	err          error
 }
 
 // todoProjectionOf works out the view of every to-do of list at now. list holds the rows as GET /api/v1/todos lists
@@ -89,11 +91,14 @@ func (s *Service) projectTodoRows(ctx context.Context, list []listedTodo, now ti
 		}
 	}
 	b.mu.Unlock()
-	p := todoProjection{facts: facts,
+	p := todoProjection{facts: facts, repos: reposByTodo,
 		views: make([]assistantwire.TodoSummary, len(list)), waits: make([]*assistantwire.TodoWait, len(list)),
-		sections: make([]string, len(list))}
-	projection.VisitRows(facts, now, func(i int, view assistantwire.TodoSummary, wait *assistantwire.TodoWait, section string, _ assistantwire.TodoBlockerID) {
+		sections: make([]string, len(list)), primaryWaits: make([]*assistantwire.TodoPrimaryWait, len(list))}
+	projection.VisitRows(facts, now, func(i int, view assistantwire.TodoSummary, wait *assistantwire.TodoWait, section string, blocker assistantwire.TodoBlockerID) {
 		p.views[i], p.waits[i], p.sections[i] = view, wait, section
+		if v2 {
+			p.primaryWaits[i] = todoPrimaryWait(wait, blocker, reposByTodo[list[i].ID])
+		}
 	})
 	if v2 {
 		for i := range p.views {
