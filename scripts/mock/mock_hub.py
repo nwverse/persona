@@ -1759,9 +1759,10 @@ if os.environ.get("MOCK_TERMINAL_ONLY") == "1":
     SESSIONS.append(sess("macbook", TERMINAL_ONLY, "kiro-demo", "/Users/me/code/kiro-demo", "idle", "idle", "kiro-demo", 8, "kiro", 1, 1,
                          "", agent="kiro", launcher="kiro", read_only_reason="Persona 还不能读 kiro 的对话：手机上只能看终端、按键盘"))  # i18n-ignore
 
-# MOCK_OMP=1 (docs/integrations/omp.md): every computer lists the omp launcher, which takes no model, mode, effort or
-# ultracode (omp's own config decides) and starts with its first message, as the node does (control.go): a start that
-# is async or sets any of those is refused (omp_options), else it answers with omp's session, the first message in it.
+# MOCK_OMP=1 (docs/integrations/omp.md): every computer lists the omp launcher, which takes no mode, effort or ultracode
+# (omp's own config decides; a model picked for it goes, #11964) and starts with its first message, as the node does
+# (control.go): a start that is async or sets any of those is refused (omp_options), else it answers with omp's session,
+# the first message in it.
 MOCK_OMP = os.environ.get("MOCK_OMP") == "1"
 OMP_LAUNCHER = {"name": "omp", "model": "", "agent": "omp", "agent_type": "omp"}
 
@@ -30152,7 +30153,7 @@ class H(BaseHTTPRequestHandler):
                 push_machine(w["machine_id"])
                 return self.send_json({"session": decorated_session(w)})
             omp = MOCK_OMP and body.get("launcher") == "omp"
-            if omp and (body.get("async") or any(body.get(k) for k in ("model", "permission_mode", "effort", "ultracode"))):
+            if omp and (body.get("async") or any(body.get(k) for k in ("permission_mode", "effort", "ultracode"))):
                 return self.send_json({"error": "omp 的模型和思考强度由 omp 自己的配置决定，这次没有启动。", "code": "omp_options"}, 400)
             n = len(STARTED)
             START_IDS[0] += 1
