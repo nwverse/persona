@@ -265,7 +265,8 @@ function failureDetails(err: unknown): FailureDetails {
 
 /** A failed entry's fields for the error its send ended with. */
 function failedWith(err: unknown): FailureDetails & Pick<OutboxEntry, "state" | "clearable" | "newId" | "inDoubt" | "relay"> {
-  const inDoubt = err instanceof ApiError && err.body.delivered === "unknown";
+  // A retry whose ID is already reserved must check that operation before another send can use a fresh ID.
+  const inDoubt = err instanceof ApiError && (err.body.delivered === "unknown" || err.code === "op_id_reused");
   const relay = err instanceof ApiError && typeof err.body.relay_reason === "string" ? err.body.relay_reason : undefined;
   return {
     ...failureDetails(err),
