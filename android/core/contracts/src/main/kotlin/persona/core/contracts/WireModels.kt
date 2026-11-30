@@ -129,6 +129,8 @@ data class ItemsResponse(
     @SerialName("to_seq") val toSeq: Int? = null,
     @SerialName("more_after") val moreAfter: Boolean = false,
     val more: Boolean = false,
+    /** Detached read-only branches from pure rewinds with no replacement message yet (#18238); empty on older hubs. */
+    @SerialName("tail_branches") val tailBranches: List<TailBranch> = emptyList(),
 )
 
 @KeepGeneratedSerializer
