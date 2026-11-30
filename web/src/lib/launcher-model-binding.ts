@@ -20,7 +20,14 @@ export function foldLauncherModels(models: AgentModel[]): LauncherModelOption[] 
     const base = baseOf(group[0])!;
     const name = variantName(group.map((model) => model.name), base);
     const aliases = group.flatMap((model) => [model.id, ...(model.aliases ?? [])]);
-    return { id, name: modelName({ id: base, name }), resolved: base, aliases, variants: true };
+    return {
+      id,
+      name: modelName({ id: base, name }),
+      resolved: base,
+      aliases,
+      variants: true,
+      ...(group.some((model) => model.default) ? { default: true } : {}),
+    };
   });
 }
 
