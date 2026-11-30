@@ -883,8 +883,12 @@ final class TodoStore {
                                    show: @MainActor (Error) -> Void = { AppModel.shared.show($0) },
                                    toast: @MainActor (Toast) -> Void = { AppModel.shared.toast = $0 }) {
         if error.isTimeout {
-            let message = (error as? APIError)?.businessMessage
-                ?? String(localized: "The request timed out. Try again later.")
+            let message = if let api = error as? APIError, api.userMessage != nil {
+                api.localizedDescription
+            } else {
+                (error as? APIError)?.businessMessage
+                    ?? String(localized: "The request timed out. Try again later.")
+            }
             toast(Toast(message, style: .error))
             Haptics.error()
             return
