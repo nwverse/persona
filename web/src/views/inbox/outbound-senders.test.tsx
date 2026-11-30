@@ -3,13 +3,15 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const apiMock = vi.hoisted(() => vi.fn<(path: string, init?: { headers?: Record<string, string> }) => Promise<unknown>>());
+const apiMock = vi.hoisted(() => vi.fn<(path: string, init?: { headers?: Record<string, string>; dedupe?: boolean }) => Promise<unknown>>());
 vi.mock("../../lib/api", async (orig) => ({
   ...(await orig<typeof import("../../lib/api")>()),
   api: apiMock,
 }));
 
+import { setToken } from "../../lib/api";
 import type { InboxItem } from "../../lib/inbox";
+import { MANAGER_HEADER, resetManagerChoice, setRosterDefault } from "../../lib/manager-choice";
 import type { SenderOption } from "../../lib/types";
 import {
   fetchInboxSenders,
@@ -69,6 +71,7 @@ describe("outbound-senders eligibility, cache, dedup, invalidation, and hook rac
   let root: Root;
 
   beforeEach(() => {
+    resetManagerChoice();
     resetInboxSendersCacheForTests();
     apiMock.mockReset();
     host = document.createElement("div");
@@ -80,6 +83,7 @@ describe("outbound-senders eligibility, cache, dedup, invalidation, and hook rac
     act(() => root.unmount());
     host.remove();
     resetInboxSendersCacheForTests();
+    resetManagerChoice();
     vi.useRealTimers();
   });
 
@@ -127,6 +131,7 @@ describe("outbound-senders eligibility, cache, dedup, invalidation, and hook rac
     expect(apiMock).toHaveBeenCalledTimes(1);
     expect(apiMock).toHaveBeenCalledWith("/inbox/lark:7001:10/senders?version=3", {
       headers: { "X-Persona-Manager": "team-a" },
+      dedupe: false,
     });
 
     pending.resolve({ options: [botOpt, userOpt], default_sender: botOpt.key });
@@ -246,5 +251,106 @@ describe("outbound-senders eligibility, cache, dedup, invalidation, and hook rac
       await Promise.resolve();
     });
     expect(latest.options[0].disabled).toBe(true);
+  });
+
+  it("shares one fresh request across sibling mounted hooks on invalidation and focus", async () => {
+    let first!: UseInboxSendersResult;
+    let second!: UseInboxSendersResult;
+    function Sibling({ slot }: { slot: 1 | 2 }) {
+      const res = useInboxSenders({ itemId: "lark:shared:1", version: 2, enabled: true });
+      if (slot === 1) first = res;
+      else second = res;
+      return null;
+    }
+
+    apiMock.mockResolvedValueOnce({ options: [botOpt], default_sender: botOpt.key });
+    await act(async () => {
+      root.render(<><Sibling slot={1} /><Sibling slot={2} /></>);
+      await Promise.resolve();
+    });
+    expect(apiMock).toHaveBeenCalledTimes(1);
+    expect(apiMock.mock.calls[0][1]).toMatchObject({ dedupe: false });
+    expect(first.options).toEqual([botOpt]);
+    expect(second.options).toEqual([botOpt]);
+
+    // Invalidation clears cache once and both siblings attach to ONE shared fresh request.
+    const nextReq = deferred<{ options: SenderOption[]; default_sender: string }>();
+    apiMock.mockReturnValueOnce(nextReq.promise);
+    await act(async () => {
+      invalidateInboxSenders("lark:shared:1");
+      await Promise.resolve();
+    });
+    expect(apiMock).toHaveBeenCalledTimes(2);
+    expect(first.loading).toBe(true);
+    expect(second.loading).toBe(true);
+    await act(async () => {
+      nextReq.resolve({ options: [userOpt], default_sender: userOpt.key });
+      await Promise.resolve();
+    });
+    expect(first.options).toEqual([userOpt]);
+    expect(second.options).toEqual([userOpt]);
+
+    // Window focus also issues ONE shared fresh request for sibling hooks on the same key.
+    const focusReq = deferred<{ options: SenderOption[]; default_sender: string }>();
+    apiMock.mockReturnValueOnce(focusReq.promise);
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+      await Promise.resolve();
+    });
+    expect(apiMock).toHaveBeenCalledTimes(3);
+    await act(async () => {
+      focusReq.resolve({ options: [botOpt, userOpt], default_sender: botOpt.key });
+      await Promise.resolve();
+    });
+    expect(first.options).toEqual([botOpt, userOpt]);
+    expect(second.options).toEqual([botOpt, userOpt]);
+  });
+
+  it("normalizes default-manager and header scopes and clears cache on credential or default-manager change", async () => {
+    const sendersCalls = () => apiMock.mock.calls.filter(([p]) => p.includes("/senders"));
+    setRosterDefault("assistant");
+    apiMock.mockImplementation(async (path) => {
+      if (path.includes("/senders")) return { options: [botOpt], default_sender: botOpt.key };
+      return {};
+    });
+
+    // Implicit default manager and explicit default header share one cache entry.
+    const r1 = await fetchInboxSenders({ itemId: "lark:scope:1" });
+    const r2 = await fetchInboxSenders({
+      itemId: "lark:scope:1",
+      headers: { [MANAGER_HEADER]: "assistant" },
+    });
+    expect(sendersCalls()).toHaveLength(1);
+    expect(r2).toEqual(r1);
+
+    // Explicit non-default X-Persona-Manager header gets its own cache scope and invalidation matches it.
+    apiMock.mockImplementation(async (path) => {
+      if (path.includes("/senders")) return { options: [userOpt], default_sender: userOpt.key };
+      return {};
+    });
+    const rMgrB = await fetchInboxSenders({
+      itemId: "lark:scope:1",
+      headers: { [MANAGER_HEADER]: "mgr-b" },
+    });
+    expect(sendersCalls()).toHaveLength(2);
+    expect(rMgrB).toEqual({ options: [userOpt], defaultSender: userOpt.key });
+
+    // Invalidating default scope does not evict mgr-b; invalidating mgr-b evicts only mgr-b.
+    invalidateInboxSenders("lark:scope:1", "assistant");
+    await fetchInboxSenders({ itemId: "lark:scope:1", headers: { [MANAGER_HEADER]: "mgr-b" } });
+    expect(sendersCalls()).toHaveLength(2);
+    invalidateInboxSenders("lark:scope:1", "mgr-b");
+    await fetchInboxSenders({ itemId: "lark:scope:1", headers: { [MANAGER_HEADER]: "mgr-b" } });
+    expect(sendersCalls()).toHaveLength(3);
+
+    // Credential change clears cache (and drops stale in-flight entries).
+    setToken("tok-new-session");
+    await fetchInboxSenders({ itemId: "lark:scope:1", headers: { [MANAGER_HEADER]: "mgr-b" } });
+    expect(sendersCalls()).toHaveLength(4);
+
+    // Default manager change clears cache too.
+    setRosterDefault("mgr-b");
+    await fetchInboxSenders({ itemId: "lark:scope:1", headers: { [MANAGER_HEADER]: "mgr-b" } });
+    expect(sendersCalls()).toHaveLength(5);
   });
 });

@@ -509,6 +509,7 @@ function TextSuggestion({ item, suggestion: s }: { item: InboxItem; suggestion: 
     options: senders.options,
     defaultSender: senders.defaultSender,
     busy: busy || lockedAttempt,
+    loading: showSenderPicker && senders.loading,
   });
   const [editing, setEditing] = useState(false);
   const [text, setText] = useState(s.text);

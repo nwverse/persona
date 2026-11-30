@@ -56,14 +56,14 @@ import { t } from "../../i18n";
 import { ApiError } from "../../lib/api";
 import { getFeedState, type FeedItem } from "../../lib/feed";
 import { getInbox, reloadInbox, resetInboxForTests, type InboxItem } from "../../lib/inbox";
-import { resetManagerChoice, settleRosterDefault } from "../../lib/manager-choice";
+import { noteConversation, noteRoutedConversation, resetManagerChoice, settleRosterDefault } from "../../lib/manager-choice";
 import { getState } from "../../lib/store";
 import type { SenderOption } from "../../lib/types";
 import { HandoffCard } from "../assistant/HandoffCard";
 import MessageDraft, { type DraftTaskHelpers } from "../assistant/MessageDraft";
 import { DraftDialog } from "./InboxDialogs";
 import { SuggestionCard } from "./InboxEvent";
-import { resetInboxSendersCacheForTests } from "./outbound-senders";
+import { invalidateInboxSenders, resetInboxSendersCacheForTests } from "./outbound-senders";
 
 settleRosterDefault();
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -599,5 +599,249 @@ describe("Surface 3b: MessageDraft task draft card outbound sender picker", () =
     await act(async () => root.render(<MessageDraft item={draftCard({ dismissed_at: "2026-11-30T10:02:00Z", dismissal_id: "d1" })} tasks={stubTasks} />));
     await flush();
     expect(apiMock.calls.some((c) => c.path.includes("/senders"))).toBe(false);
+  });
+
+  it("routes MessageDraft /senders and /reply to the same manager and never cross-matches another manager's item", async () => {
+    // Seed a done item with the same id under mgr-a; card belongs to mgr-b via routedConversationManager.
+    const otherMgrDone = imItem({
+      id: "lark:7001:100",
+      manager: "mgr-a",
+      done_at: "2026-11-30T09:00:00Z",
+      done_by: "user",
+    });
+    await seedInbox([otherMgrDone]);
+    noteRoutedConversation("conv-mgr-b", "mgr-b");
+
+    apiMock.fn.mockImplementation(async (path, init) => {
+      apiMock.calls.push({ path, method: init?.method, json: init?.json, headers: init?.headers });
+      if (path === "/inbox/lark:7001:100/senders") {
+        return { options: [botOpt, userOpt], default_sender: botOpt.key };
+      }
+      if (path === "/inbox/lark:7001:100/reply") {
+        return { id: "lark:7001:100", done_by: "replied" };
+      }
+      return {};
+    });
+
+    const card: FeedItem = { ...draftCard(), id: "card-mgr-b", conversation: "conv-mgr-b" };
+    Object.assign(getFeedState(), { feeds: { "conv-mgr-b": [card] } });
+    await act(async () => root.render(<MessageDraft item={card} tasks={stubTasks} />));
+    await flush();
+
+    // Must NOT have matched mgr-a's done item (which would have skipped /senders).
+    const sendersCall = apiMock.calls.find((c) => c.path === "/inbox/lark:7001:100/senders");
+    expect(sendersCall?.headers).toEqual({ "X-Persona-Manager": "mgr-b" });
+
+    await act(async () => radioByKey(userOpt.key, host)!.click());
+    await flush();
+    await act(async () => buttonByText(t("assistant-task-actions.send"), host)!.click());
+    await flush();
+
+    const replyCall = apiMock.calls.find((c) => c.path === "/inbox/lark:7001:100/reply");
+    expect(replyCall?.headers).toEqual({ "X-Persona-Manager": "mgr-b" });
+    expect(replyCall?.json).toMatchObject({ selected_sender: userOpt.key });
+
+    // Also verify noteConversation takes precedence over another manager's listed item.
+    noteConversation("conv-mgr-b", "mgr-b");
+    expect(sendersCall?.headers).toEqual(replyCall?.headers);
+  });
+});
+
+describe("C1: All 4 surfaces gate Send/Retry while /senders is loading or refreshing", () => {
+  function deferred<T>() {
+    let resolve!: (v: T) => void;
+    let reject!: (e: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  }
+
+  it("blocks Send on InboxEvent (Surface 1) during initial load and focus refresh, and unlocks after 404", async () => {
+    const item = imItem();
+    await seedInbox([item]);
+    const initial = deferred<{ options: SenderOption[]; default_sender: string }>();
+    const refresh = deferred<{ options: SenderOption[]; default_sender: string }>();
+    let count = 0;
+    apiMock.fn.mockImplementation((path, init) => {
+      apiMock.calls.push({ path, method: init?.method, json: init?.json, headers: init?.headers });
+      if (path.includes("/senders")) {
+        count++;
+        return count === 1 ? initial.promise : refresh.promise;
+      }
+      return Promise.resolve({});
+    });
+
+    await act(async () => root.render(<SuggestionCard item={item} suggestion={item.suggestion!} />));
+    const sendBtn = buttonByText(t("lib-inbox-events.send"), host)!;
+    expect(sendBtn.disabled).toBe(true);
+    await act(async () => sendBtn.click());
+    expect(apiMock.calls.some((c) => c.path.endsWith("/suggestion"))).toBe(false);
+
+    // Resolve initial with options -> unlocks Send.
+    await act(async () => {
+      initial.resolve({ options: [botOpt, userOpt], default_sender: botOpt.key });
+      await Promise.resolve();
+    });
+    await flush();
+    expect(buttonByText(t("lib-inbox-events.send"), host)?.disabled).toBe(false);
+
+    // Trigger focus refresh -> disables Send & picker until refresh settles.
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+      await Promise.resolve();
+    });
+    expect(buttonByText(t("lib-inbox-events.send"), host)?.disabled).toBe(true);
+    expect(host.querySelector<HTMLFieldSetElement>('[data-outbound-sender="cards"]')?.disabled).toBe(true);
+
+    // Resolve refresh with disabled default -> stays disabled.
+    await act(async () => {
+      refresh.resolve({ options: [disabledBotOpt, userOpt], default_sender: disabledBotOpt.key });
+      await Promise.resolve();
+    });
+    await flush();
+    expect(buttonByText(t("lib-inbox-events.send"), host)?.disabled).toBe(true);
+
+    // Legacy 404 on a fresh item -> unlocks default Send once request fails.
+    resetInboxSendersCacheForTests();
+    const legacyItem = imItem({ id: "lark:7001:404" });
+    await seedInbox([legacyItem]);
+    const legacyPending = deferred<Record<string, unknown>>();
+    apiMock.fn.mockImplementation((path, init) => {
+      apiMock.calls.push({ path, method: init?.method, json: init?.json, headers: init?.headers });
+      if (path.includes("/senders")) return legacyPending.promise;
+      return Promise.resolve({});
+    });
+    await act(async () => root.render(<SuggestionCard item={legacyItem} suggestion={legacyItem.suggestion!} />));
+    expect(buttonByText(t("lib-inbox-events.send"), host)?.disabled).toBe(true);
+    await act(async () => {
+      legacyPending.reject(new ApiError(404, "Not found", {}));
+      await Promise.resolve();
+    });
+    await flush();
+    expect(buttonByText(t("lib-inbox-events.send"), host)?.disabled).toBe(false);
+  });
+
+  it("blocks Send on DraftDialog (Surface 2) during initial /senders load and invalidation refresh, unlocking on empty options", async () => {
+    const item = imItem();
+    const initial = deferred<{ options: SenderOption[]; default_sender: string }>();
+    const refresh = deferred<{ options: SenderOption[]; default_sender: string }>();
+    let count = 0;
+    apiMock.fn.mockImplementation((path, init) => {
+      apiMock.calls.push({ path, method: init?.method, json: init?.json, headers: init?.headers });
+      if (path.includes("/senders")) {
+        count++;
+        return count === 1 ? initial.promise : refresh.promise;
+      }
+      return Promise.resolve({});
+    });
+
+    await act(async () => root.render(<DraftDialog item={item} onClose={() => {}} />));
+    const dialog = document.body.querySelector("[role=dialog]")!;
+    expect(buttonByText(t("inbox-inboxdialogs.send"), dialog)?.disabled).toBe(true);
+
+    await act(async () => {
+      initial.resolve({ options: [botOpt, userOpt], default_sender: botOpt.key });
+      await Promise.resolve();
+    });
+    await flush();
+    expect(buttonByText(t("inbox-inboxdialogs.send"), dialog)?.disabled).toBe(false);
+
+    await act(async () => {
+      invalidateInboxSenders(item.id, item.manager);
+      await Promise.resolve();
+    });
+    expect(buttonByText(t("inbox-inboxdialogs.send"), dialog)?.disabled).toBe(true);
+
+    // Resolving with empty options [] unlocks legacy send.
+    await act(async () => {
+      refresh.resolve({ options: [], default_sender: "" });
+      await Promise.resolve();
+    });
+    await flush();
+    expect(buttonByText(t("inbox-inboxdialogs.send"), dialog)?.disabled).toBe(false);
+  });
+
+  it("blocks Confirm/Retry on HandoffCard (Surface 3a) and Send on MessageDraft (Surface 3b) while /senders is pending", async () => {
+    // Surface 3a: HandoffCard live & retryable
+    const liveItem = imItem({
+      suggestion: { version: 2, kind: "reply", text: "Ship today.", conversation: { machine_id: "srv", session_id: "m-main" } },
+      handoffs: [{ machine_id: "srv", session_id: "m-main", at: "2026-11-30T10:00:00Z" }],
+    });
+    const handoffFeed: FeedItem = {
+      id: "hf-load",
+      conversation: "m-main",
+      at: "2026-11-30T10:00:00Z",
+      kind: "inbox_suggestion",
+      ref: liveItem.id,
+      body: { version: 2, kind: "reply", text: "Ship today.", recap: "Recap", title: "Example Team", source: "lark", account: "Lark" },
+    };
+    await seedInbox([liveItem]);
+    const hPending = deferred<{ options: SenderOption[]; default_sender: string }>();
+    apiMock.fn.mockImplementation((path, init) => {
+      apiMock.calls.push({ path, method: init?.method, json: init?.json, headers: init?.headers });
+      if (path.startsWith("/inbox?")) return Promise.resolve({ items: seededItems });
+      if (path.includes("/senders")) return hPending.promise;
+      return Promise.resolve({});
+    });
+
+    await act(async () => root.render(<HandoffCard item={handoffFeed} />));
+    expect(host.querySelector<HTMLButtonElement>('[data-testid="handoff-card-confirm"]')?.disabled).toBe(true);
+    await act(async () => {
+      hPending.resolve({ options: [botOpt], default_sender: botOpt.key });
+      await Promise.resolve();
+    });
+    await flush();
+    expect(host.querySelector<HTMLButtonElement>('[data-testid="handoff-card-confirm"]')?.disabled).toBe(false);
+
+    // Retryable failed HandoffCard also gates Retry while refresh is in flight.
+    const retryRefresh = deferred<{ options: SenderOption[]; default_sender: string }>();
+    const failedItem = {
+      ...liveItem,
+      suggestion_attempts: [{ version: 2, status: "failed" as const, retryable: true, text: "Ship today.", at: "2026-11-30T10:00:00Z", conversation: { machine_id: "srv", session_id: "m-main" } }],
+    };
+    apiMock.fn.mockImplementation((path, init) => {
+      apiMock.calls.push({ path, method: init?.method, json: init?.json, headers: init?.headers });
+      if (path.startsWith("/inbox?")) return Promise.resolve({ items: [failedItem] });
+      if (path.includes("/senders")) return retryRefresh.promise;
+      return Promise.resolve({});
+    });
+    await act(async () => {
+      await reloadInbox();
+    });
+    expect(host.querySelector<HTMLButtonElement>('[data-testid="handoff-card-retry"]')?.disabled).toBe(true);
+    await act(async () => {
+      retryRefresh.resolve({ options: [botOpt, userOpt], default_sender: botOpt.key });
+      await Promise.resolve();
+    });
+    await flush();
+    expect(host.querySelector<HTMLButtonElement>('[data-testid="handoff-card-retry"]')?.disabled).toBe(false);
+
+    // Surface 3b: MessageDraft
+    resetInboxSendersCacheForTests();
+    const mPending = deferred<{ options: SenderOption[]; default_sender: string }>();
+    apiMock.fn.mockImplementation((path, init) => {
+      apiMock.calls.push({ path, method: init?.method, json: init?.json, headers: init?.headers });
+      if (path.includes("/senders")) return mPending.promise;
+      return Promise.resolve({});
+    });
+    const card: FeedItem = {
+      id: "card-load",
+      conversation: "conv-load",
+      at: "2026-11-30T10:00:00Z",
+      kind: "message",
+      ref: "lark:7001:555",
+      body: { source: "lark", sender: "Peer", chat: "Team", text: "Ping?", draft: "Pong." },
+    };
+    Object.assign(getFeedState(), { feeds: { "conv-load": [card] } });
+    await act(async () => root.render(<MessageDraft item={card} tasks={stubTasks} />));
+    expect(buttonByText(t("assistant-task-actions.send"), host)?.disabled).toBe(true);
+    await act(async () => {
+      mPending.reject(new ApiError(404, "Not found", {}));
+      await Promise.resolve();
+    });
+    await flush();
+    expect(buttonByText(t("assistant-task-actions.send"), host)?.disabled).toBe(false);
   });
 });

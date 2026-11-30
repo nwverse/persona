@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { act } from "react";
+import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { t } from "../../i18n";
@@ -45,6 +46,7 @@ function Harness({
   options,
   defaultSender,
   busy = false,
+  loading = false,
   compactSingle = true,
   actionTone = "send",
 }: {
@@ -52,10 +54,11 @@ function Harness({
   options?: readonly SenderOption[];
   defaultSender?: string;
   busy?: boolean;
+  loading?: boolean;
   compactSingle?: boolean;
   actionTone?: "allow" | "send";
 }) {
-  const selection = useOutboundSenderSelection({ scopeKey, options, defaultSender, busy });
+  const selection = useOutboundSenderSelection({ scopeKey, options, defaultSender, busy, loading });
   latest = selection;
   return (
     <OutboundSenderPicker
@@ -231,5 +234,68 @@ describe("OutboundSenderPicker and useOutboundSenderSelection", () => {
     await flush();
     expect(latest.selectedKey).toBe("");
     expect(latest.canSend).toBe(false);
+  });
+
+  it("blocks send and locks picker while loading during initial fetch and refresh, then unlocks cleanly", async () => {
+    // Initial load (options empty, loading true) -> cannot bypass enforcement.
+    act(() => root.render(<Harness options={[]} defaultSender="" loading />));
+    expect(latest.loading).toBe(true);
+    expect(latest.canSend).toBe(false);
+    expect(latest.effectiveSelected).toBeUndefined();
+    expect(latest.payload()).toBeNull();
+
+    // Resolves with legacy empty options -> unlocks default send.
+    act(() => root.render(<Harness options={[]} defaultSender="" loading={false} />));
+    expect(latest.canSend).toBe(true);
+    expect(latest.payload()).toEqual({});
+
+    // Refresh while existing options remain visible -> disables fieldset, blocks send and clicks.
+    const opts = [botOption, userOption];
+    act(() => root.render(<Harness options={opts} defaultSender={botOption.key} loading />));
+    expect(latest.canSend).toBe(false);
+    expect(latest.effectiveSelected).toBeUndefined();
+    expect(latest.payload()).toBeNull();
+    expect(host.querySelector<HTMLFieldSetElement>('[data-outbound-sender="cards"]')?.disabled).toBe(true);
+    act(() => radioByKey(userOption.key).click());
+    await flush();
+    expect(latest.selectedKey).toBe(botOption.key);
+
+    // Refresh completes -> unlocks with valid enabled selection.
+    act(() => root.render(<Harness options={opts} defaultSender={botOption.key} loading={false} />));
+    expect(latest.canSend).toBe(true);
+    expect(latest.effectiveSelected).toBe(botOption.key);
+    expect(latest.payload()).toEqual({ selected_sender: botOption.key });
+  });
+
+  it("keeps the radiogroup mounted and preserves focus when picking a single option whose defaultSender is empty", async () => {
+    act(() => root.render(<Harness options={[userOption]} defaultSender="" compactSingle />));
+    const radio = radioByKey(userOption.key);
+    act(() => {
+      radio.focus();
+      radio.click();
+    });
+    await flush();
+    expect(host.querySelector('[role="radiogroup"]')).not.toBeNull();
+    expect(host.querySelector('[data-outbound-sender="compact"]')).toBeNull();
+    expect(radioByKey(userOption.key).getAttribute("aria-checked")).toBe("true");
+    expect(document.activeElement).toBe(radioByKey(userOption.key));
+    expect(latest.canSend).toBe(true);
+    expect(latest.effectiveSelected).toBe(userOption.key);
+  });
+
+  it("resets explicit selection synchronously across R1 -> R2 -> R1 without relying on passive effects", () => {
+    const r1 = [botOption, userOption];
+    const r2 = [botOption, { ...userOption, disabled: true, unavailable_reason: "Signed out" }];
+    act(() => root.render(<Harness options={r1} defaultSender={botOption.key} />));
+    act(() => radioByKey(userOption.key).click());
+    expect(latest.selectedKey).toBe(userOption.key);
+
+    // Synchronous R2 commit followed immediately by R1 commit without flushing passive effects between them.
+    act(() => {
+      flushSync(() => root.render(<Harness options={r2} defaultSender={botOption.key} />));
+      flushSync(() => root.render(<Harness options={r1} defaultSender={botOption.key} />));
+    });
+    expect(latest.selectedKey).toBe(botOption.key);
+    expect(radioByKey(userOption.key).getAttribute("aria-checked")).toBe("false");
   });
 });

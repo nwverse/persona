@@ -944,11 +944,19 @@ export async function sendMessage(card: FeedItem, text: string, selectedSender?:
   }
 }
 
-function draftHeaders(card: FeedItem, fallback?: string): Record<string, string> {
-  const owner = draftOwners.get(currentCard(card)) ?? draftOwners.get(card) ?? conversationManager(card.conversation)
-    ?? Object.values(getState().sessions).flat().find((s) => s.session_id === card.conversation)?.manager ?? fallback ?? defaultManager();
+export function draftManager(card: FeedItem, fallback?: string): string {
+  return draftOwners.get(currentCard(card))
+    ?? draftOwners.get(card)
+    ?? conversationManager(card.conversation)
+    ?? Object.values(getState().sessions).flat().find((s) => s.session_id === card.conversation)?.manager
+    ?? routedConversationManager(card.conversation)
+    ?? fallback
+    ?? defaultManager();
+}
+
+export function draftHeaders(card: FeedItem, fallback?: string): Record<string, string> {
   // Include the default explicitly: otherwise api() inserts a later assistant selection.
-  return { [MANAGER_HEADER]: owner };
+  return { [MANAGER_HEADER]: draftManager(card, fallback) };
 }
 
 function applyDraftReceipt(card: FeedItem, beforeBody: string | undefined, item: FeedItem, owner: string) {

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { api } from "../../lib/api";
+import { api, onCredentialChange } from "../../lib/api";
 import { isDone, itemPath, type InboxItem } from "../../lib/inbox";
-import { itemHeaders } from "../../lib/manager-choice";
+import { itemHeaders, MANAGER_HEADER, onDefaultManager, otherManager } from "../../lib/manager-choice";
 import type { SenderOption } from "../../lib/types";
 
 export const SENDERS_TTL_MS = 30_000;
@@ -32,14 +32,37 @@ interface InFlightEntry {
 const cache = new Map<string, CacheEntry>();
 const inFlight = new Map<string, InFlightEntry>();
 const invalidationListeners = new Map<string, Set<() => void>>();
+const focusCleared = new WeakMap<Event, Set<string>>();
 let nextToken = 0;
 
-function itemScopeKey(itemId: string, manager?: string): string {
-  return `${manager ?? ""}\0${itemId}`;
+function clearSendersCache(): void {
+  cache.clear();
+  inFlight.clear();
 }
 
-function cacheKeyOf(itemId: string, manager?: string, version?: number): string {
-  return `${itemScopeKey(itemId, manager)}\0${version === undefined ? "" : String(version)}`;
+if (typeof onCredentialChange === "function") {
+  onCredentialChange(() => {
+    clearSendersCache();
+  });
+}
+
+if (typeof onDefaultManager === "function") {
+  onDefaultManager(() => {
+    clearSendersCache();
+  });
+}
+
+function normalizedManager(manager?: string, headers?: Record<string, string>): string {
+  const raw = headers?.[MANAGER_HEADER] ?? manager;
+  return (typeof otherManager === "function" ? otherManager(raw) : raw) ?? "";
+}
+
+function itemScopeKey(itemId: string, manager?: string, headers?: Record<string, string>): string {
+  return `${normalizedManager(manager, headers)}\0${itemId}`;
+}
+
+function cacheKeyOf(itemId: string, manager?: string, version?: number, headers?: Record<string, string>): string {
+  return `${itemScopeKey(itemId, manager, headers)}\0${version === undefined ? "" : String(version)}`;
 }
 
 function sanitizeSendersResponse(raw: unknown): InboxSendersSnapshot {
@@ -114,7 +137,7 @@ export function fetchInboxSenders({
   headers,
   force = false,
 }: FetchInboxSendersParams): Promise<InboxSendersSnapshot | null> {
-  const key = cacheKeyOf(itemId, manager, version);
+  const key = cacheKeyOf(itemId, manager, version, headers);
   if (!force) {
     const cached = readFreshCache(key);
     if (cached) return Promise.resolve(cached);
@@ -130,7 +153,7 @@ export function fetchInboxSenders({
     ? `?version=${version}`
     : "";
   const reqHeaders = headers ?? itemHeaders(manager);
-  const promise = api<InboxSendersResponse>(`${itemPath(itemId)}/senders${query}`, { headers: reqHeaders })
+  const promise = api<InboxSendersResponse>(`${itemPath(itemId)}/senders${query}`, { headers: reqHeaders, dedupe: false })
     .then((res) => {
       const data = sanitizeSendersResponse(res);
       if (inFlight.get(key)?.token === token) {
@@ -192,8 +215,8 @@ export interface UseInboxSendersResult {
 }
 
 /** React hook that lazily loads GET /api/v1/inbox/{id}/senders only when `enabled` is true.
- *  Ignores stale responses across item/manager/version changes or unmount, keeps default send unbroken while
- *  loading or against older hubs, and refreshes on window focus or explicit invalidation. */
+ *  Ignores stale responses across item/manager/version changes or unmount, keeps callers gated while
+ *  loading and unlocks default send after older-hub 404 or empty options, and refreshes on focus or invalidation. */
 export function useInboxSenders({
   itemId,
   manager,
@@ -202,7 +225,8 @@ export function useInboxSenders({
   enabled,
   refreshOnFocus = true,
 }: UseInboxSendersParams): UseInboxSendersResult {
-  const activeKey = enabled && itemId ? cacheKeyOf(itemId, manager, version) : "";
+  const effectiveManager = normalizedManager(manager, headers);
+  const activeKey = enabled && itemId ? cacheKeyOf(itemId, effectiveManager, version) : "";
   const [state, setState] = useState<{ key: string; data: InboxSendersSnapshot; loading: boolean }>(() => {
     if (!activeKey) return { key: "", data: EMPTY_SENDERS, loading: false };
     const cached = readFreshCache(activeKey);
@@ -232,7 +256,7 @@ export function useInboxSenders({
     }));
     void fetchInboxSenders({
       itemId,
-      manager,
+      manager: effectiveManager || undefined,
       version,
       headers: headersRef.current,
       force,
@@ -251,7 +275,7 @@ export function useInboxSenders({
         return { key: activeKey, data, loading: false };
       });
     });
-  }, [activeKey, enabled, itemId, manager, version]);
+  }, [activeKey, effectiveManager, enabled, itemId, version]);
 
   useEffect(() => {
     if (!enabled || !itemId || !activeKey) {
@@ -260,15 +284,28 @@ export function useInboxSenders({
       return;
     }
     load(false);
-    const scope = itemScopeKey(itemId, manager);
-    const onInvalidate = () => load(true);
+    const scope = itemScopeKey(itemId, effectiveManager);
+    // invalidateInboxSenders already evicted cache & inFlight before notifying; share one fresh request across siblings.
+    const onInvalidate = () => load(false);
     let set = invalidationListeners.get(scope);
     if (!set) {
       set = new Set();
       invalidationListeners.set(scope, set);
     }
     set.add(onInvalidate);
-    const onFocus = () => load(true);
+    const onFocus = (e: Event) => {
+      let cleared = focusCleared.get(e);
+      if (!cleared) {
+        cleared = new Set();
+        focusCleared.set(e, cleared);
+      }
+      if (!cleared.has(activeKey)) {
+        cleared.add(activeKey);
+        cache.delete(activeKey);
+        inFlight.delete(activeKey);
+      }
+      load(false);
+    };
     if (refreshOnFocus && typeof window !== "undefined") {
       window.addEventListener("focus", onFocus);
     }
@@ -280,7 +317,7 @@ export function useInboxSenders({
         window.removeEventListener("focus", onFocus);
       }
     };
-  }, [activeKey, enabled, itemId, load, manager, refreshOnFocus]);
+  }, [activeKey, effectiveManager, enabled, itemId, load, refreshOnFocus]);
 
   const refresh = useCallback(() => {
     load(true);

@@ -1,8 +1,8 @@
 import { useId, useRef, useState } from "react";
 import { ApiError } from "../../lib/api";
-import { cardDismissed, cardFiled, cardSent, dismissMessage, draftPlaceholder, field, later, sendMessage, undoDismissMessage, useFeed, type FeedItem } from "../../lib/feed";
+import { cardDismissed, cardFiled, cardSent, dismissMessage, draftHeaders, draftPlaceholder, field, later, sendMessage, undoDismissMessage, useFeed, type FeedItem } from "../../lib/feed";
 import { getInbox } from "../../lib/inbox";
-import { conversationManager, sameManager } from "../../lib/manager-choice";
+import { MANAGER_HEADER, sameManager } from "../../lib/manager-choice";
 import { useStore } from "../../lib/store";
 import { statusWord, type WaitReason } from "../../lib/todo-wait-reason";
 import { clock, uuid } from "../../lib/format";
@@ -35,33 +35,32 @@ export default function MessageDraft({ item, tasks }: { item: FeedItem; tasks: D
   const resolved = !!(sent || filed || dismissed);
   const busy = useFeed((s) => !!s.busy[item.id]);
   const inboxItems = getInbox().items;
-  const sessions = useStore((s) => s.sessions);
+  const sessionManager = useStore((s) => {
+    for (const list of Object.values(s.sessions)) {
+      const match = list.find((x) => x.session_id === item.conversation);
+      if (match) return match.manager;
+    }
+    return undefined;
+  });
   const [text, setText] = useState<string | null>(null);
   const attemptRef = useRef<{ cardId: string; draft: string; clientId: string } | null>(null);
   const headingId = useId();
   const itemId = item.ref;
   const source = field(item, "source");
-  const notedManager = conversationManager(item.conversation);
-  let sessionManager: string | undefined;
-  if (!notedManager) {
-    for (const list of Object.values(sessions)) {
-      const match = list.find((x) => x.session_id === item.conversation);
-      if (match) {
-        sessionManager = match.manager;
-        break;
-      }
-    }
-  }
   const inboxMatches = itemId ? inboxItems.filter((x) => x.id === itemId) : [];
-  const manager = notedManager ?? sessionManager ?? (inboxMatches.length === 1 ? inboxMatches[0].manager : undefined);
-  const inboxItem = inboxMatches.find((x) => !manager || sameManager(x.manager, manager))
-    ?? (inboxMatches.length === 1 ? inboxMatches[0] : undefined);
+  const fallbackManager = sessionManager ?? (inboxMatches.length === 1 ? inboxMatches[0].manager : undefined);
+  const senderHeaders = draftHeaders(item, fallbackManager);
+  const manager = senderHeaders[MANAGER_HEADER];
+  const inboxItem = manager
+    ? inboxMatches.find((x) => sameManager(x.manager, manager))
+    : (inboxMatches.length === 1 ? inboxMatches[0] : undefined);
   const eligibleSenders = !resolved && Boolean(itemId) && (
     inboxItem ? isEligibleInboxSenderItem(inboxItem) : isEligibleSenderSource(source)
   );
   const senders = useInboxSenders({
     itemId,
     manager,
+    headers: senderHeaders,
     enabled: eligibleSenders,
   });
   const sender = useOutboundSenderSelection({
@@ -69,6 +68,7 @@ export default function MessageDraft({ item, tasks }: { item: FeedItem; tasks: D
     options: senders.options,
     defaultSender: senders.defaultSender,
     busy,
+    loading: eligibleSenders && senders.loading,
   });
   const draft = text ?? field(item, "draft") ?? "";
   const displayed = sent?.text ?? draft;

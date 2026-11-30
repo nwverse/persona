@@ -98,6 +98,7 @@ export const HandoffCard = memo(function HandoffCard({ item: feed }: { item: Fee
     options: senders.options,
     defaultSender: senders.defaultSender,
     busy: sending || lockedAttempt,
+    loading: showSenderPicker && senders.loading,
   });
   if (!card || !id || !st) return null;
   const attempt = "attempt" in st ? st.attempt : undefined;

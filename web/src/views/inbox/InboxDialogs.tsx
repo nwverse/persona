@@ -81,6 +81,7 @@ function DraftEditor({ item, onClose }: { item: InboxItem; onClose: () => void }
     scopeKey: key,
     options: senders.options,
     defaultSender: senders.defaultSender,
+    loading: eligibleSenders && senders.loading,
   });
   const generation = useRef(0);
   const agent = item.agent;

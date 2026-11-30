@@ -1,4 +1,4 @@
-import { useEffect, useId, useState, type KeyboardEvent } from "react";
+import { useId, useState, type KeyboardEvent } from "react";
 import { t } from "../../i18n";
 import type { SenderOption } from "../../lib/types";
 import { cx } from "../../ui/atoms";
@@ -9,6 +9,8 @@ export interface OutboundSenderSelectionParams {
   options?: readonly SenderOption[];
   defaultSender?: string;
   busy?: boolean;
+  /** True while `/senders` is initially loading or refreshing; locks picker and disables send until resolved. */
+  loading?: boolean;
 }
 
 export interface OutboundSenderSelection {
@@ -19,12 +21,13 @@ export interface OutboundSenderSelection {
   selectedIndex: number;
   selected: SenderOption | undefined;
   hasEnabled: boolean;
-  /** True when there are no prepared options (legacy/non-IM) or an enabled option with a non-empty key is selected. */
+  /** True when not loading and either there are no prepared options (legacy/non-IM) or an enabled option with a non-empty key is selected. */
   canSend: boolean;
-  /** Non-empty selected sender key when options exist and the selection is enabled; undefined otherwise. */
+  /** Non-empty selected sender key when not loading, options exist, and the selection is enabled; undefined otherwise. */
   effectiveSelected: string | undefined;
   focusIndex: number;
   busy: boolean;
+  loading: boolean;
   hintText: string;
   unavailableReason: string;
   reviewToken: string;
@@ -79,6 +82,7 @@ export function useOutboundSenderSelection({
   options,
   defaultSender,
   busy = false,
+  loading = false,
 }: OutboundSenderSelectionParams): OutboundSenderSelection {
   const list = options ?? [];
   const hasOptions = list.length > 0;
@@ -89,10 +93,9 @@ export function useOutboundSenderSelection({
     ? `${scopeKey}\0${defaultKey}\0${senderOptionsSignature(list)}`
     : "";
   const [picked, setPicked] = useState<{ resetKey: string; key: string; version: number } | null>(null);
-
-  useEffect(() => {
-    if (picked && picked.resetKey !== resetKey) setPicked(null);
-  }, [picked, resetKey]);
+  if (picked && picked.resetKey !== resetKey) {
+    setPicked(null);
+  }
 
   const activePick = picked && picked.resetKey === resetKey ? picked : null;
   const selectedKey = !hasOptions
@@ -103,12 +106,13 @@ export function useOutboundSenderSelection({
   const selectedIndex = hasOptions && selectedKey ? list.findIndex((o) => o.key === selectedKey) : -1;
   const selected = selectedIndex >= 0 ? list[selectedIndex] : undefined;
   const hasEnabled = hasOptions && list.some((o) => Boolean(o.key) && !o.disabled);
-  const canSend = !hasOptions || Boolean(selected && selected.key && !selected.disabled);
-  const effectiveSelected = hasOptions && canSend && selected?.key ? selected.key : undefined;
+  const locked = busy || loading;
+  const canSend = !loading && (!hasOptions || Boolean(selected && selected.key && !selected.disabled));
+  const effectiveSelected = !loading && hasOptions && canSend && selected?.key ? selected.key : undefined;
   const focusIndex = selectedIndex >= 0 ? selectedIndex : 0;
 
   const select = (key: string) => {
-    if (busy || !hasOptions || !key || !list.some((o) => Boolean(o.key) && o.key === key)) return;
+    if (locked || !hasOptions || !key || !list.some((o) => Boolean(o.key) && o.key === key)) return;
     if (key === selectedKey) return;
     setPicked((prev) => ({
       resetKey,
@@ -118,7 +122,7 @@ export function useOutboundSenderSelection({
   };
 
   const onGroupKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
-    if (busy || !hasOptions || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
+    if (locked || !hasOptions || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
     if (e.currentTarget.closest("fieldset[disabled]")) return;
     const count = list.length;
     const focusedAttr = (e.target instanceof Element ? e.target.closest<HTMLElement>("[data-sender-option]") : null)?.getAttribute("data-sender-option");
@@ -144,6 +148,7 @@ export function useOutboundSenderSelection({
   };
 
   const payload = (): { selected_sender?: string } | null => {
+    if (loading) return null;
     if (!hasOptions) return {};
     if (!canSend || !selected || !selected.key) return null;
     return { selected_sender: selected.key };
@@ -164,6 +169,7 @@ export function useOutboundSenderSelection({
     effectiveSelected,
     focusIndex,
     busy,
+    loading,
     hintText,
     unavailableReason,
     reviewToken: hasOptions ? `${selectedKey}\0${activePick?.version ?? 0}` : "",
@@ -190,11 +196,13 @@ export function OutboundSenderPicker({
 
   const {
     options: list,
+    defaultKey,
     selectedKey,
     selected,
     hasEnabled,
     focusIndex,
     busy,
+    loading,
     hintText,
     unavailableReason,
     select,
@@ -204,7 +212,7 @@ export function OutboundSenderPicker({
   const singleCompact = compactSingle
     && variant === "cards"
     && list.length === 1
-    && Boolean(selected && selected.key && !selected.disabled && !hintText);
+    && Boolean(selected && selected.key && selected.key === defaultKey && !selected.disabled && !hintText);
 
   if (singleCompact && selected) {
     const scopeCue = scopeCueLabel(selected.chat_scope);
@@ -248,7 +256,7 @@ export function OutboundSenderPicker({
 
   return (
     <fieldset
-      disabled={busy}
+      disabled={busy || loading}
       className={cx("flex min-w-0 flex-col gap-1.5", className)}
       data-outbound-sender="cards"
       data-permission-sender={permissionMarker ? "" : undefined}
