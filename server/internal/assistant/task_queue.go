@@ -1,8 +1,10 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
@@ -26,7 +28,24 @@ const (
 	admissionQueueMaxWait = 30 * time.Minute
 	// admissionQueueLookback bounds the recent-update side of the database scan; a serialized queue survives downtime.
 	admissionQueueLookback = time.Hour
+	// blockerWaitQueueKey marks an approved task waiting for prerequisites.
+	blockerWaitQueueKey = "todo_blockers"
 )
+
+func (s *Service) blockerWaitQueue(ctx context.Context, refs []string) *TaskQueue {
+	now := time.Now().UTC()
+	reason := i18n.T(s.lang(ctx), "assistant-tasks.checking_prerequisites")
+	if len(refs) > 0 {
+		reason = i18n.T(s.lang(ctx), "assistant-tasks.waiting_for_prerequisites", i18n.Args{"blockers": strings.Join(refs, ", ")})
+	}
+	return &TaskQueue{
+		Key:      blockerWaitQueueKey,
+		Reason:   reason,
+		QueuedAt: now,
+		NextAt:   now,
+		Blockers: append([]string(nil), refs...),
+	}
+}
 
 // TaskQueue records a plan task waiting for an admission-gate retry. It is serialized inside the plan's task blob, so
 // a hub restart resumes the wait: the loop reads NextAt back and retries when it is due.
@@ -49,6 +68,7 @@ type TaskQueue struct {
 	Blockers  []string           `json:"blockers,omitempty"`
 	Gateway   *taskGatewayWait   `json:"gateway_wait,omitempty"`
 	Workspace *taskWorkspaceWait `json:"workspace_wait,omitempty"`
+	Placement *taskPlacementWait `json:"placement_wait,omitempty"`
 }
 
 // queueAdmissionRefusal parks a task the admission gate refused instead of failing it. The claim held by the start
@@ -75,8 +95,11 @@ func (s *Service) queueAdmissionRefusal(planID string, i int, t PlanTask, err er
 		}
 		return
 	}
+	attempt := 1
 	if perr := s.patchPlanTask(ctx, planID, i, func(pt *PlanTask) {
 		q := admissionQueueEntry(now, reason, key, retry, pt.Queue)
+		attempt = q.Attempt
+		pt.run = t.run
 		pt.Queue = &q
 		pt.Placement = queuedPlacement(t, &q)
 		pt.Error = ""
@@ -84,12 +107,12 @@ func (s *Service) queueAdmissionRefusal(planID string, i int, t PlanTask, err er
 	}); perr != nil {
 		s.logf("task %s: admission queue: persist: %v", t.TodoID, perr)
 	}
-	s.logf("task %s: admission queued (attempt %d): %s", t.TodoID, queueAttempt(t), reason)
+	s.logf("task %s: admission queued (attempt %d): %s", t.TodoID, attempt, reason)
 }
 
 func admissionQueueEntry(now time.Time, reason, key string, retry bool, before *TaskQueue) TaskQueue {
 	q := TaskQueue{Reason: reason, Key: key, Attempt: 1, QueuedAt: now, NextAt: now.Add(admissionQueueInterval), Retry: retry}
-	if before != nil && before.Key != requestGateKey && before.Key != workspaceQueueKey {
+	if before != nil && before.Key != requestGateKey && before.Key != workspaceQueueKey && before.Key != pendingPlacementQueueKey && before.Key != blockerWaitQueueKey {
 		q.QueuedAt, q.Attempt, q.Retry, q.Gateway = before.QueuedAt, before.Attempt+1, before.Retry, before.Gateway
 		// Group and quota waits have separate budgets. A new resource refusal starts a new stretch.
 		if before.Key == gatewayQuotaWaitKey || before.Key == admissionGroupFullKey && key != admissionGroupFullKey {
@@ -97,13 +120,6 @@ func admissionQueueEntry(now time.Time, reason, key string, retry bool, before *
 		}
 	}
 	return q
-}
-
-func queueAttempt(t PlanTask) int {
-	if t.Queue != nil {
-		return t.Queue.Attempt
-	}
-	return 1
 }
 
 // admissionQueueLoop retries queued starts until they pass the gate or exceed the queue bounds.
@@ -140,7 +156,7 @@ func (s *Service) sweepAdmissionQueue(ctx context.Context) {
 			if q == nil {
 				continue
 			}
-			if q.Key == workspaceQueueKey {
+			if q.Key == workspaceQueueKey || q.Key == pendingPlacementQueueKey {
 				continue
 			}
 			if q.Gateway != nil {
@@ -157,8 +173,16 @@ func (s *Service) sweepAdmissionQueue(ctx context.Context) {
 				}
 				continue
 			}
+			readiness, err := s.taskTodoReadiness(cctx, todo, pt)
+			if err != nil {
+				s.logf("task %s: admission queue: read prerequisites: %v", pt.TodoID, err)
+				continue
+			}
 			if pt.RequestGate != "" {
 				s.startPlanTaskAsync(p.ID, p.Conversation, i, pt, q.Retry, nil)
+				continue
+			}
+			if !readiness.ready() {
 				continue
 			}
 			if queueExpired(q, now) {
@@ -171,9 +195,9 @@ func (s *Service) sweepAdmissionQueue(ctx context.Context) {
 	s.sweepWorkspaceQueues(cctx)
 }
 
-// queueBounded says the generic attempt and time bounds apply. Group, prerequisite, quota and workspace waits manage their own.
+// queueBounded says the generic attempt and time bounds apply. Group, prerequisite, quota, workspace, placement and blocker waits manage their own.
 func queueBounded(q *TaskQueue) bool {
-	return q.Key != admissionGroupFullKey && q.Key != requestGateKey && q.Key != gatewayQuotaWaitKey && q.Key != workspaceQueueKey
+	return q.Key != admissionGroupFullKey && q.Key != requestGateKey && q.Key != gatewayQuotaWaitKey && q.Key != workspaceQueueKey && q.Key != pendingPlacementQueueKey && q.Key != blockerWaitQueueKey
 }
 
 func queueExpired(q *TaskQueue, now time.Time) bool {
@@ -185,14 +209,13 @@ func queueExpired(q *TaskQueue, now time.Time) bool {
 // so the sweep cannot start it twice while this attempt is in flight: success clears it in runPlanTaskStart, another
 // refusal parks it again with the attempt counted on.
 func (s *Service) retryQueuedStart(ctx context.Context, p *TaskPlan, i int, pt PlanTask) {
-	if err := s.patchPlanTask(ctx, p.ID, i, func(t *PlanTask) {
-		if t.Queue != nil {
-			t.Queue.NextAt = time.Now().Add(admissionQueueMaxWait)
-		}
-	}); err != nil {
-		s.logf("task %s: admission queue: mark retry in flight: %v", pt.TodoID, err)
+	pt.planID, pt.planIndex = p.ID, i
+	next := *pt.Queue
+	next.NextAt = time.Now().Add(admissionQueueMaxWait)
+	if !s.replaceTaskQueue(ctx, pt, &next, queueCAS) {
 		return
 	}
+	pt.Queue = &next
 	s.logf("task %s: admission queue: retrying start on %s", pt.TodoID, pt.Machine)
 	// The same kind of start the gate refused: a first start that now fails past the gate is told as one (#8092).
 	s.startPlanTaskAsync(p.ID, p.Conversation, i, pt, pt.Queue != nil && pt.Queue.Retry, nil)
@@ -217,8 +240,19 @@ func (s *Service) failQueuedStart(ctx context.Context, p *TaskPlan, i int, pt Pl
 	reason := i18n.T(s.lang(ctx), "assistant-tasks.admission_queue_timeout", i18n.Args{
 		"limit": admissionQueueMaxWait.Round(time.Minute).String(), "reason": q.Reason})
 	remedied := pt.Start != nil && pt.Start.State == remedying
-	if err := s.failTodo(ctx, pt.TodoID, reason); err != nil {
+	observed := pt.run
+	err := s.queuePlanTodo(ctx, &pt)
+	if err == nil {
+		err = s.failTodo(ctx, pt.TodoID, reason, pt.run)
+	}
+	if err != nil {
+		if errors.Is(err, db.ErrTodoRunChanged) {
+			pt.planID, pt.planIndex = p.ID, i
+			pt.run = observed
+			s.replaceTaskQueue(ctx, pt, nil, queueCAS)
+		}
 		s.logf("task %s: admission queue: fail: %v", pt.TodoID, err)
+		return
 	}
 	if err := s.patchPlanTask(ctx, p.ID, i, func(t *PlanTask) {
 		t.Queue = nil
@@ -243,7 +277,7 @@ func (s *Service) failQueuedStart(ctx context.Context, p *TaskPlan, i int, pt Pl
 		s.taskStartFailed(ctx, todo, pt.Machine, pt.Start, reason) // a retry's timeout is news even with the same reason (#6027)
 		s.taskReport(todo, reportFailed, pt.Machine, [2]string{}, reason, nil)
 	}
-	s.logf("task %s: admission queue: gave up after %d attempt(s)", pt.TodoID, q.Attempt)
+	s.logf("task %s: admission queue: gave up after %d attempt(s) (queue=%s): %s", pt.TodoID, q.Attempt, cmp.Or(q.Key, "admission"), q.Reason)
 }
 
 // taskQueueStore lists recently updated or durably queued plans whose task blobs may hold admission queue records.
@@ -256,6 +290,14 @@ var _ taskQueueStore = (*db.DB)(nil)
 // queueCandidatePlans returns recently updated or durably queued started plans, from the database or the in-memory
 // store, without returning unrelated historical plans. Queue writes refresh updated_at; created_at may be older.
 func (s *Service) queueCandidatePlans(ctx context.Context) []*TaskPlan {
+	plans, err := s.readQueueCandidatePlans(ctx)
+	if err != nil {
+		s.logf("admission queue: list plans: %v", err)
+	}
+	return plans
+}
+
+func (s *Service) readQueueCandidatePlans(ctx context.Context) ([]*TaskPlan, error) {
 	st := s.store()
 	if st == nil {
 		s.tasks.mu.Lock()
@@ -266,20 +308,46 @@ func (s *Service) queueCandidatePlans(ctx context.Context) []*TaskPlan {
 			out = append(out, &cp)
 		}
 		s.tasks.mu.Unlock()
-		return out
+		return out, nil
 	}
 	ev, ok := st.(taskQueueStore)
 	if !ok {
-		return nil
+		return nil, nil
 	}
 	rows, err := ev.TaskPlansQueued(ctx, time.Now().Add(-admissionQueueLookback))
 	if err != nil {
-		s.logf("admission queue: list plans: %v", err)
-		return nil
+		return nil, err
 	}
 	plans := make([]*TaskPlan, 0, len(rows))
 	for _, row := range rows {
 		plans = append(plans, planFromRow(row))
 	}
-	return plans
+	return plans, nil
+}
+
+// queuedTodoTasks uses the execution binding, including reused to-dos whose PlanID is empty
+// or historical. A to-do with ambiguous bindings has no unique queued assignment.
+func (s *Service) queuedTodoTasks(ctx context.Context) (map[string]*PlanTask, error) {
+	plans, err := s.readQueueCandidatePlans(ctx)
+	if err != nil {
+		return nil, err
+	}
+	tasks := make(map[string]*PlanTask)
+	for _, plan := range plans {
+		if plan.State != planStarted {
+			continue
+		}
+		for i := range plan.Tasks {
+			task := &plan.Tasks[i]
+			if task.TodoID == "" || task.Queue == nil {
+				continue
+			}
+			if _, found := tasks[task.TodoID]; found {
+				tasks[task.TodoID] = nil
+			} else {
+				tasks[task.TodoID] = task
+			}
+		}
+	}
+	return tasks, nil
 }

@@ -2,11 +2,14 @@ package persona.core.domain.tasks
 
 import java.time.ZoneId
 import persona.core.contracts.AgentState
+import persona.core.contracts.Interaction
 import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
 import persona.core.contracts.Todo
 import persona.core.contracts.TodoAsk
 import persona.core.contracts.TodoPRStatus
+import persona.core.contracts.generated.TodoWaitKind
+import persona.core.contracts.generated.TodoWaitPRBlocker
 import persona.core.contracts.parseTime
 import persona.core.domain.lines.ApiErrorInfo
 
@@ -46,11 +49,16 @@ enum class TriageStatus { Failed, Done, NotStarted, NeedsYou, Interrupted, Usage
  * [Session.interrupted], which stays the shared flag the capsule and the Agents list already use. [now] is epoch
  * millis, so a limit past its grace reads as interrupted on the next tick.
  */
-fun Todo.triageStatus(lookup: (SessionKey) -> Session?, now: Long = System.currentTimeMillis()): TriageStatus {
+fun Todo.triageStatus(
+    lookup: (SessionKey) -> Session?,
+    now: Long = System.currentTimeMillis(),
+    pendingCards: Map<SessionKey, List<Interaction>> = emptyMap(),
+): TriageStatus {
     if (!startError.isNullOrEmpty()) return TriageStatus.Failed
     if (isDone) return TriageStatus.Done
     val active = currentAgents
     if (active.isEmpty()) return TriageStatus.NotStarted
+    var hasSupervisorWork = false
     var interrupted = false
     var limit = false
     var unread = false
@@ -59,6 +67,14 @@ fun Todo.triageStatus(lookup: (SessionKey) -> Session?, now: Long = System.curre
     for (a in active) {
         if (!a.startError.isNullOrEmpty()) continue // a failed start counts as stopped
         val s = lookup(a.key)
+        when (cardOwner(a.key, pendingCards)) {
+            CardOwner.User -> return TriageStatus.NeedsYou
+            CardOwner.Supervisor -> {
+                hasSupervisorWork = true
+                continue
+            }
+            CardOwner.Assistant, null -> Unit
+        }
         val st = s?.agentState ?: AgentState.Offline
         if (st == AgentState.NeedsYou || s != null && (s.pendingInteractions > 0 || s.status == "blocked")) return TriageStatus.NeedsYou
         when {
@@ -74,6 +90,7 @@ fun Todo.triageStatus(lookup: (SessionKey) -> Session?, now: Long = System.curre
         }
     }
     return when {
+        hasSupervisorWork -> TriageStatus.Working
         interrupted && !working && !waiting && supervision?.state != "parked" -> TriageStatus.Interrupted
         limit -> TriageStatus.UsageLimit
         unread -> TriageStatus.Unread
@@ -109,7 +126,7 @@ private fun normalizedPR(url: String?): String =
     url.orEmpty().trim().replace(Regex("[#?].*$"), "").trimEnd('/').lowercase()
 
 /** Its PRs with fresh facts saying open and non-draft: the current one first, then earlier ones (#7935). */
-private fun Todo.openMergePRs(now: Long): List<TodoPRStatus> {
+fun Todo.openMergePRs(now: Long): List<TodoPRStatus> {
     fun fresh(facts: TodoPRStatus): Boolean {
         val checked = ms(facts.checkedAt)
         return checked > 0 && now - checked >= 0 && now - checked <= PR_STATUS_FRESH_MS && facts.state == "open" && !facts.draft
@@ -126,6 +143,69 @@ private fun Todo.openMergePRs(now: Long): List<TodoPRStatus> {
 
 /** Fresh facts are required: stale, absent, mismatched, draft, merged or closed facts do not imply waiting for merge. */
 fun Todo.hasOpenPR(now: Long): Boolean = openMergePRs(now).isNotEmpty()
+
+/** Accurate display status when an open to-do has no active agent handling it: open non-draft PR state, parked hold,
+ *  or an open main-chat concern ("Tracking") instead of a misleading "Not started". */
+enum class TodoRestStatus {
+    PrConflicts,
+    PrChangesRequested,
+    PrChecksFailed,
+    PrInReview,
+    PrChecksPending,
+    PrWaitingMerge,
+    ParkedMergeReview,
+    Parked,
+    ConcernTracking,
+}
+
+private fun openPRFactsStatus(prs: List<TodoPRStatus>): TodoRestStatus? {
+    if (prs.isEmpty()) return null
+    return when {
+        prs.any { it.conflicts } -> TodoRestStatus.PrConflicts
+        prs.any { it.review == "changes_requested" } -> TodoRestStatus.PrChangesRequested
+        prs.any { it.checks == "failure" || it.checks == "failing" } -> TodoRestStatus.PrChecksFailed
+        prs.any { it.review == "required" || it.review == "review_required" } -> TodoRestStatus.PrInReview
+        prs.any { it.checks == "pending" } -> TodoRestStatus.PrChecksPending
+        else -> TodoRestStatus.PrWaitingMerge
+    }
+}
+
+private fun Todo.openPRRestStatus(now: Long): TodoRestStatus? {
+    if (wait?.kind == TodoWaitKind.PrMerge) {
+        val blockers = wait?.prBlockers.orEmpty()
+        return when {
+            TodoWaitPRBlocker.Conflicts in blockers -> TodoRestStatus.PrConflicts
+            TodoWaitPRBlocker.ChangesRequested in blockers -> TodoRestStatus.PrChangesRequested
+            TodoWaitPRBlocker.ChecksFailing in blockers -> TodoRestStatus.PrChecksFailed
+            TodoWaitPRBlocker.ReviewRequired in blockers -> TodoRestStatus.PrInReview
+            TodoWaitPRBlocker.ChecksPending in blockers -> TodoRestStatus.PrChecksPending
+            else -> openPRFactsStatus(openMergePRs(now)) ?: TodoRestStatus.PrWaitingMerge
+        }
+    }
+    return openPRFactsStatus(openMergePRs(now))
+}
+
+/** Resolves a non-misleading display status when an open to-do is at rest without active agent work; null keeps the standard [TodoState]. */
+fun Todo.restStatus(
+    lookup: (SessionKey) -> Session?,
+    now: Long = System.currentTimeMillis(),
+    pendingCards: Map<SessionKey, List<Interaction>> = emptyMap(),
+): TodoRestStatus? {
+    if (isDone || isCancelled || !startError.isNullOrEmpty()) return null
+    if (supervision?.state == "user_check" || acceptedAtRest(lookup, now, pendingCards) || waitsForOwner() || deliveredAwaitingReview(lookup, now, pendingCards)) return null
+    val st = triageStatus(lookup, now, pendingCards)
+    if (st != TriageStatus.NotStarted && st != TriageStatus.FollowUp) return null
+    openPRRestStatus(now)?.let { return it }
+    if (st == TriageStatus.NotStarted) {
+        return when {
+            wait?.kind == TodoWaitKind.MergeReview -> TodoRestStatus.ParkedMergeReview
+            wait != null || supervision?.state == "parked" -> TodoRestStatus.Parked
+            kind == "concern" -> TodoRestStatus.ConcernTracking
+            else -> null
+        }
+    }
+    return null
+}
 
 /** A task (an agent was linked, or a conversation handed it out) with no due date ahead: the user's own reminders never shelve. */
 private fun Todo.shelvable(now: Long, zone: ZoneId): Boolean {
@@ -166,9 +246,10 @@ fun Todo.triage(
     restoredAt: Long = 0,
     zone: ZoneId = ZoneId.systemDefault(),
     superseded: Boolean = false,
+    pendingCards: Map<SessionKey, List<Interaction>> = emptyMap(),
 ): Triage {
     val last = lastActivity(lookup, restoredAt)
-    val status = triageStatus(lookup, now)
+    val status = triageStatus(lookup, now, pendingCards)
     // Seen files an unsupervised finished turn (#5707), never a task that still needs acceptance (#5732).
     // Explicit closure and acceptance are already Done; Seen does not move them through awaiting review.
     val seenMs = ms(this.seenAt)
@@ -275,8 +356,12 @@ fun Todo.checksAsOpen(t: Triage?): Boolean =
 
 /** An accepted task its hub reopened with more work, with nothing of it running or asking: it reads Accepted, not Follow up.
  * An open concern still waits for its report, so neither Accepted nor its done styling applies (#3582). */
-fun Todo.acceptedAtRest(lookup: (SessionKey) -> Session?, now: Long = System.currentTimeMillis()): Boolean =
-    kind != "concern" && !isDone && (!waitsForOwner() || decisionDismissed()) && acceptanceStands && triageStatus(lookup, now).let {
+fun Todo.acceptedAtRest(
+    lookup: (SessionKey) -> Session?,
+    now: Long = System.currentTimeMillis(),
+    pendingCards: Map<SessionKey, List<Interaction>> = emptyMap(),
+): Boolean =
+    kind != "concern" && !isDone && (!waitsForOwner() || decisionDismissed()) && acceptanceStands && triageStatus(lookup, now, pendingCards).let {
         it == TriageStatus.FollowUp || it == TriageStatus.Unread || it == TriageStatus.NotStarted || it == TriageStatus.UsageLimit
     }
 
@@ -405,10 +490,11 @@ fun triageTodos(
     zone: ZoneId = ZoneId.systemDefault(),
     // a caller that narrows the list (search, a filter) passes the set decided on every to-do (#3713)
     known: Set<String>? = null,
+    pendingCards: Map<SessionKey, List<Interaction>> = emptyMap(),
 ): TriageResult {
     val list = if (quiet) todos else todos.filter { !it.quiet }
     val superseded = known ?: supersededFailedStarts(list)
-    val placed = list.associate { it.id to it.triage(lookup, now, restored[it.id] ?: 0, zone, superseded = it.id in superseded) }
+    val placed = list.associate { it.id to it.triage(lookup, now, restored[it.id] ?: 0, zone, superseded = it.id in superseded, pendingCards = pendingCards) }
 
     val roots = relatedRoots(list)
     val byRoot = LinkedHashMap<String, MutableList<Todo>>()

@@ -127,6 +127,15 @@ Pitfalls, odd behavior, and the tradeoffs made at the time (originally in `CLAUD
 
 - `synctest.Wait` is not a general goroutine barrier (#1836): mutex contention and real socket I/O, including an `httptest` server's accept loop, do not count as durably blocked. A test waiting for quiescence can hang even though its target operation is waiting as intended. For these integration tests, use explicit entered/release/completed channels and bounded waits; reserve `synctest` for fixtures whose blocking operations it can track.
 
+- A channel created in a `synctest` bubble belongs to that bubble: closing it, sending on it or waiting on it from
+  another bubble is a runtime fatal that stops the whole test binary (#18498, #18525). Process-wide state a test reaches
+  from a bubble must not keep such a channel after the bubble ends. The ai rate-limit gates (`server/internal/ai/limit.go`,
+  one per HTTP connection or CLI machine, launcher and model) used to remake their wake channel on every change, so any
+  test that ran a request through a shared gate crashed the next bubble on that gate, as `go test -count=2` did. A gate
+  now holds a wake channel only while a request waits for it. Make a channel in shared state exist only while someone
+  waits on it, or clear the state between tests; running the same body in two `synctest.Test` calls in one test
+  (`TestASharedGateServesOneBubbleAfterAnother`) catches a leak without `-count`.
+
 - A count that must not grow after a call waits for the pushes the call set off, not for a fixed while (2026-11-14, #7419). The manager hands each push to the hub on a goroutine (`deliver`), and a card's push first waits up to `linkRangWait` for Persona Link on another (`notifyInteraction`), so a count read when the call returns misses them, and a 50 ms sleep is both a guess at the scheduler and shorter than that wait, and waiting for the count to reach the expected number stops at the first push and passes over a later one (a mutant that pushed the card again on detach passed 33 times in 40 that way). The ask rig hangs in a `synctest` bubble (its fake model is an `httptest` server, as in #1836 above), so `pushesUnderWay` in `server/internal/assistant/ask_release_test.go`, taken just before the call, reads the goroutine list for the goroutines those two functions started and the ones the calling goroutine started since: without the latter, a mutant that pushed from a goroutine of its own passed 28 times in 100. A "created by" line names the function with the go statement, which the compiler never inlines, and the two are named through method expressions, so a rename fails to compile instead of counting nothing. A push armed on a timer is not a goroutine yet and is not seen.
 
 - Test authoring realm comparisons as a matrix, not just default-export shape (#1200). `structuredClone`, Response JSON, iterators, streams and WebCrypto can return host objects during initialization; compare Object/Array, containers, regexps, dates and binary families in both native ESM and the probe. Preserve cycles, transfers, real subclass negatives and native null-prototype records. State the supported `instanceof` contract separately from exact cross-realm prototype identity. EventTarget listener methods must be synchronous and return undefined: observe nonconforming ordinary promise/thenable rejections before returning OPTIONS, and keep secondary cleanup errors alongside the primary failure. If caller constructor/species machinery prevents handler installation, report the observation error and attempt owned-worker cleanup, but do not claim that the original rejection was handled or alter caller promises/global rejection policy. Ready must precede `module.evaluate()`, which can block synchronously forever; recorded SIGINT/SIGTERM exit priority survives a late or failed cleanup without inventing reaping evidence.
@@ -526,11 +535,22 @@ The `scripts/ci/` lanes are written for the hosted runners; on a Mac developer m
 
 - A test that needs Postgres skips without `PERSONA_TEST_DATABASE_URL`, and a plain `go test` prints `ok` for its package. #5031 changed what `task_plan` answers and checked `internal/hub` without a database, so `TestSupervisedTaskOverTheBus`, which drives that answer end to end, never ran and went red on `main` (#5182). Before a change that touches what a database test covers, run its package with `scripts/test/test-server.sh <package>`, or `go test -v` and check for `SKIP` lines.
 - Allocation budgets are set from numbers measured on the hub machine (linux/amd64). The same tests read about 2 KB lower on an arm64 Mac, so #5150 passed `TestReindexOneRevAllocation` and `TestIndexWholeListAllocation` there and failed them on the hub (#5188). Judge a budget only from a `test-server.sh` run. To find where a regression comes from, compare `allocated(...)` in a probe at both commits; the Mac shows the same difference, so a `pprof -sample_index=alloc_space` profile of the measured call can be taken there.
+- A test that re-executes its own binary as a fake child and parks that child in `select {}` behaves differently by OS. On Linux, once nothing else in the child is live (no timer, no network waiter), the runtime ends it with `fatal error: all goroutines are asleep - deadlock!`, about 70 ms after it starts; on macOS it stays parked until killed. `TestModelRunAgyWarmWriteBlockedNoDeadlock` meant its fake agy to stall a write, passed on the Mac and failed every run on the hub, where the node rightly reported a dead worker instead (#17725). Park such a child on something the runtime never calls a deadlock, such as `signal.Notify` for the signal its parent's teardown sends (#17740). To check a Linux-only red quickly, cross-compile the test binary (`CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go test -c`) and run it on the hub machine with `-test.count`.
 
 ## Settle task outcomes and query review history by ref in Postgres tests (#13231)
 
 - Accepting a task review starts `goRecordTaskOutcome`, which asynchronously writes a `DecisionOutcome` receipt. Call `s.tasks.outcomeRuns.Wait()` before inspecting the task's decisions, then keep rejecting every non-outcome row; neither deleting the assertion nor treating that receipt as an owner click tests supersession. Cancelling a review does not start this writer.
 - `DB.Feed` returns a bounded, oldest-first conversation page. In a shared Postgres shard, older rows can fill all 500 entries and push the review written by the current test out of that page. For a to-do's review audit, query `FeedByRef` with `feedReview` and retain the conversation and `superseded_reason` assertions; increasing the page size only moves the intermittent failure.
+
+## Retirement tests must pass the first-sight floor (2026-11-18, #6819, #10311)
+
+When merging the finished-task pass's resume history with owner-activity protection, keep one `doneSeen` across passes.
+Tests that age a task to exercise the stop RPC must also seed that completion's earlier running observation; otherwise
+the first-sight floor skips the RPC and can hide a broken activity or post-stop guard. Keep the first-sight and resume
+regressions too, rather than shortening the production inactivity window to make the older tests reach their barrier.
+
+When an upstream result accessor is renamed, keep refused-review assertions on the same stored result
+(`resultOfTodo(id)`). Dropping the no-result assertion would hide review effects published before a refused commit.
 
 ## "Not listed" holds for a transcript the list never shows (2026-11-12, #5054)
 
@@ -607,6 +627,10 @@ link's first event can read that finished turn before the call has heard the fir
 answer is then rightly said at once: nobody was talking yet. It failed about one run in 25 on two loaded cores, and on
 the gate. Make the premise true first and wait on something observable (here: the service got the user's audio, which
 the call weighs before it sends it on), then trigger what it races with. A longer sleep only makes the race rarer.
+- The same holds for stubs: install them before any setup that may already run the code under test. The agy root tests
+seeded their agent (which lists the sessions, and listing scans for the pane's data directory) and only then stubbed
+the clock and the scan, so the real scan recorded the real time and the earlier stubbed time never passed the rescan
+limit; both failed on every run (#17724, fixed by #17739).
 
 ## A moved file or block needs a test that fails when the old copy comes back (2026-11-20, #11476, #11543)
 
@@ -719,6 +743,11 @@ first, and the old copy's state goes its own way.
   Test scripts also verify listening ports with `lsof` after starting mock and fail immediately if absent.
 
 ## New UI tests
+
+- An intentional UI removal also changes dependent integration assertions. After the meeting header became hidden,
+  the photo test still expected a `joined` row and stopped before checking image credentials and deletion. Compare an
+  untouched upstream snapshot, keep the intended rendering and all photo checks, and correct the stale expected rows;
+  do not restore removed UI or loosen timeouts to make the integration test pass.
 
 - File-preview mock has two entry points (2026-11-03, #796): `MOCK_TREE` for the tree, `FILES` for full text/pagination. Update both for new Markdown fixtures, or names/sizes show new content but opening still loads the old long text and tests cannot find new links.
 - `socket.create_connection(timeout=3)` leaves the timeout on the returned socket too. Forwarding mocks must call `settimeout(None)` after connection, letting WebSocket disconnection end the stream. If the simulator pauses over 3 seconds before WebView creation / HTTP requests, the old mock closes TCP while waiting for responses, leaving a correctly opened drawer white. Do not loosen page-load assertions because of it.
@@ -1396,6 +1425,13 @@ the suite with `GIT_CONFIG_GLOBAL` pointing at a file that sets `init.defaultBra
   with SIGINT, SIGHUP and SIGTERM at their defaults (`preexec_fn`, as a terminal would), and one test runs them with the
   runner ignoring the signals (#11250). Do the same in a new signal test before blaming the change.
 
+- A readiness marker's path exists before its write completes. `test_heavy_slot.py`'s synthetic command created
+  `<ready>` with `open(..., "w").write("ready")`; when the test signaled as soon as the path appeared, the Python
+  handler could run inside that write, and CPython discarded the handler's `SystemExit` and caught-file write, leaving
+  the command asleep while the helper was correctly waiting (#14464). Publish such a marker with the tested signal
+  blocked, restore the mask after the write, and keep a held variant in the regression to prove the signal stays
+  pending. A delay after the marker hides the race; it does not fix it.
+
 ## A script started with its stderr closed (2026-11-20, #11250)
 
 A caller can close a script's stderr (`2>&-`, some service managers). Every later redirection that copies it (`4>&2`)
@@ -1419,3 +1455,10 @@ release it. No sleep is needed, and the refresh meant to be stale always is.
   ran this Swift Testing suite once ("Test run with 9 tests in 1 suite"). Repeat a Swift Testing suite by looping
   `xcodebuild … test-without-building` (about 20 s a run once built), and accept its `TEST EXECUTE SUCCEEDED`, not
   `TEST SUCCEEDED`.
+
+## Hot-update reconnects must keep the watchdog armed
+
+A reconnect handler can run before the deployment worker resumes. Never send an eager update
+confirmation before reading the persisted hot-update intent: a replacement that omits its capability
+must not fall through to legacy confirmation. Let the active worker own confirmation; after a hub
+restart, resume the saved transaction and check its instance and complete Runner counts first.

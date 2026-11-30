@@ -47,6 +47,8 @@ data class SettingsServices(
     val machines: MachineManagement? = null,
     /** Settings › Model configuration on the paired hub; null in demo mode. */
     val models: ModelConfiguration? = null,
+    /** Settings › Models › Engines & Channels (`/api/v1/execution/...`) on the paired hub; null in demo mode. */
+    val execution: ExecutionConfig? = null,
     /** "New model provider" (from "Model configuration") on the paired hub; null in demo mode. */
     val providers: ProviderSetup? = null,
     /** Settings › Extensions on the paired hub; null in demo mode. */
@@ -76,6 +78,8 @@ data class SettingsServices(
     /** Settings › Session triage on the paired hub (docs/assistant/agent-work.md "Switches"); null in demo mode. */
     val triage: AgentTriage? = null,
     val capsule: FloatingCapsuleSettings? = null,
+    /** Local model choice for Android's Default Digital Assistant floating overlay; null where unavailable. */
+    val digitalAssistantModel: DigitalAssistantModelSettings? = null,
     /** The last pairing attempt (recorded by the pairing page, shown in "Connection diagnostics"); null in demo mode. */
     val pairingAttempts: PairingAttempts? = null,
     /** The main conversation's steps on "Checklist" (docs/assistant/onboarding.md 4.5); null or unavailable: the phone's items only. */
@@ -133,6 +137,7 @@ internal fun SettingsServices.forAssistant(assistant: persona.core.contracts.api
     return copy(
         providers = providers?.forManager(id),
         models = models?.forManager(id),
+        execution = execution?.forManager(id),
         triage = triage?.forManager(id),
         knowledgeSelection = knowledgeSelection?.forManager(id),
         connectors = connectors?.forManager(id),

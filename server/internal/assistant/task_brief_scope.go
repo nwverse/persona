@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
@@ -53,6 +54,26 @@ func scopeRisk(text, known string) []string {
 		out = append(out, w)
 	}
 	return out
+}
+
+// addedDeliverySteps lets scopeRisk see new merge or deploy obligations even if the change summary names only a mode.
+func (s *Service) addedDeliverySteps(ctx context.Context, before, after assistantwire.CompletionMode) string {
+	if after == "" {
+		return ""
+	}
+	next := s.deliveryGateForMode(ctx, after)
+	if next == deliveryGateOff {
+		return ""
+	}
+	previous := s.deliveryGateForMode(ctx, before)
+	var steps string
+	if before == "" || previous == deliveryGateOff {
+		steps += "\nmerge 合并 合入" // i18n-ignore: input for scopeRisk
+	}
+	if next == deliveryGateLive && (before == "" || previous != deliveryGateLive) {
+		steps += "\ndeploy 部署 上线" // i18n-ignore: input for scopeRisk
+	}
+	return steps
 }
 
 // ownerOnlyWords are the risky words (riskyWords) naming a step only the owner decides (decision rights,
@@ -102,9 +123,9 @@ func (s *Service) ownerStepRoute(ctx context.Context, by string) string {
 		"new and what you recommend; do not ask the owner yourself"
 }
 
-// scopeChange is one change to a task's scope, as applyScope takes it. DoneWhen nil keeps the criteria, Expect 0 the
-// expected time. Approval: the owner's message that started the turn making the change, nil when there is none.
+// scopeChange changes the fields it supplies. Approval is the owner's message that started the turn making the change.
 type scopeChange struct {
+	taskContract
 	By, Change, Why string
 	DoneWhen        []string
 	Expect          int
@@ -134,6 +155,10 @@ func (s *Service) applyScope(ctx context.Context, t Todo, c scopeChange) (TaskBr
 	if brief.ID == "" {
 		return TaskBrief{}, fmt.Errorf("task %s has no brief", t.ID)
 	}
+	contract := c.taskContract.changesFrom(brief)
+	if c.WorkMode.Valid() && !brief.workModeDeclared() {
+		contract.WorkMode = c.WorkMode // a declaration also makes an already-effective default explicit
+	}
 	next := brief.Criteria
 	if c.DoneWhen != nil {
 		next = cleanDoneWhen(c.DoneWhen)
@@ -150,7 +175,9 @@ func (s *Service) applyScope(ctx context.Context, t Todo, c scopeChange) (TaskBr
 			dropped = append(dropped, x)
 		}
 	}
-	if len(added)+len(dropped) == 0 && (expect == 0 || expect == brief.ExpectNow) && strings.TrimSpace(c.Change) == "" {
+	criteriaChanged := len(added)+len(dropped) > 0
+	contractChanged := contract != (taskContract{})
+	if !criteriaChanged && !contractChanged && (expect == 0 || expect == brief.ExpectNow) && strings.TrimSpace(c.Change) == "" {
 		return brief, errScopeNothing
 	}
 	known := strings.Join(append(append([]string{brief.Goal, t.Title, brief.Handover}, brief.DoneWhen...), brief.Criteria...), "\n")
@@ -160,11 +187,12 @@ func (s *Service) applyScope(ctx context.Context, t Todo, c scopeChange) (TaskBr
 	known += s.ownerOnRecord(ctx, t)
 	kind := briefEventScope
 	var risk []string
-	if expect > 0 && c.DoneWhen == nil {
+	if expect > 0 && c.DoneWhen == nil && !contractChanged {
 		// Estimate explanations are audit data and never extend the authorized work.
 		kind = briefEventEstimate
 	} else {
-		risk = scopeRisk(c.Change+"\n"+strings.Join(added, "\n"), known)
+		steps := s.addedDeliverySteps(ctx, brief.CompletionModeNow, contract.CompletionMode)
+		risk = scopeRisk(c.Change+"\n"+strings.Join(added, "\n")+steps, known)
 	}
 	if words := risk; len(words) > 0 && c.Approval == nil {
 		return TaskBrief{}, fmt.Errorf("this change adds a step only the owner may allow (%s: speaking for them to others, "+
@@ -177,16 +205,20 @@ func (s *Service) applyScope(ctx context.Context, t Todo, c scopeChange) (TaskBr
 			scopes++
 		}
 	}
-	if scopes >= briefLogMax {
+	scopeLimit := briefLogMax
+	if s.modelLedOrchestration(ctx) {
+		scopeLimit = briefLogMaxModelLed
+	}
+	if scopes >= scopeLimit {
 		return TaskBrief{}, fmt.Errorf("task %s's scope changed %d times already: this is other work by now; close it (task_review) and hand out a new task", t.ID, scopes)
 	}
 	estimateSource := ""
 	if expect > 0 && brief.EstimateSourceNow != "" {
 		estimateSource = briefEstimateOverride
 	}
-	ev := BriefEvent{At: time.Now().UTC(), Kind: kind, Todo: t.ID, By: c.By, Change: clip(oneLine(c.Change), 300),
+	ev := BriefEvent{taskContract: contract, At: time.Now().UTC(), Kind: kind, Todo: t.ID, By: c.By, Change: clip(oneLine(c.Change), 300),
 		Why: clip(oneLine(c.Why), 300), Added: added, Dropped: dropped, ExpectMinutes: expect, EstimateSource: estimateSource, eventID: c.eventID}
-	if len(added)+len(dropped) > 0 {
+	if criteriaChanged {
 		ev.DoneWhen = next
 		if ev.DoneWhen == nil {
 			ev.DoneWhen = []string{}
@@ -202,19 +234,34 @@ func (s *Service) applyScope(ctx context.Context, t Todo, c scopeChange) (TaskBr
 	if err != nil {
 		return TaskBrief{}, err
 	}
+	// Invalidate the previous personal-verification round and its stale Pass card.
+	if criteriaChanged || contractChanged || c.DoneWhen != nil && t.Supervision.state(t) == reviewUserCheck {
+		if err := s.reopenTodo(ctx, t.ID); err != nil {
+			return TaskBrief{}, fmt.Errorf("scope saved, but restarting personal verification failed: %w; retry task_scope", err)
+		}
+	}
 	if c.afterCommit != nil {
 		c.afterCommit()
 	}
 	for _, id := range s.briefTodos(brief.ID) {
 		o, ok := s.todoNow(id)
+		if !ok || o.DoneAt != nil {
+			continue
+		}
+		if ev.WorkMode != "" {
+			s.restage(ctx, id, nil)
+		}
 		// A task with no ledger gets none here: a ledger moves its notices into supervision messages (#4101).
-		if !ok || o.DoneAt != nil || o.Supervision == nil {
+		if o.Supervision == nil {
 			continue
 		}
 		if _, _, err := s.updateSupervision(ctx, id, func(v *Supervision) bool {
 			v.DoneWhen, v.ExpectMinutes = slices.Clone(brief.Criteria), brief.ExpectNow
-			if len(added)+len(dropped) > 0 && (v.State == reviewAccepted || v.State == reviewCancelled) {
-				// The terminal review covered the old criteria, not this new scope (#6880).
+			if criteriaChanged {
+				v.recordAssignments(o.Agents, ev.At)
+			}
+			if (criteriaChanged || contractChanged) && (v.State == reviewAccepted || v.State == reviewCancelled) {
+				// The terminal review covered the old scope (#6880).
 				v.State = ""
 				if v.Round > 0 {
 					v.State = reviewRework
@@ -270,16 +317,22 @@ func (s *Service) rescopeWithEvent(ctx context.Context, t Todo, self, supervisor
 
 // toolTaskScope is the assistant's task_scope: the supervisor of a task changes what it is to do or what done means,
 // as an entry in its brief's log.
-func (s *Service) toolTaskScope(ctx context.Context, self string, args json.RawMessage) (string, error) {
+func (s *Service) toolTaskScope(ctx context.Context, machine, self string, args json.RawMessage) (string, error) {
 	var a struct {
+		taskContractInput
 		TodoID        string    `json:"todo_id"`
 		Change        string    `json:"change"`
 		Why           string    `json:"why"`
 		DoneWhen      *[]string `json:"done_when"`
 		ExpectMinutes int       `json:"expect_minutes"`
+		InboxItem     string    `json:"inbox_item"`
 	}
 	if err := json.Unmarshal(args, &a); err != nil {
 		return "", fmt.Errorf("arguments: %v", err)
+	}
+	contract, err := a.validatedContract()
+	if err != nil {
+		return "", err
 	}
 	a.Change, a.Why = strings.TrimSpace(a.Change), strings.TrimSpace(a.Why)
 	if a.Change == "" || a.Why == "" {
@@ -309,7 +362,11 @@ func (s *Service) toolTaskScope(ctx context.Context, self string, args json.RawM
 	if err := s.cardlessOwnerWaitGuard(ctx, t); err != nil {
 		return "", err
 	}
-	c := scopeChange{By: self, Change: a.Change, Why: a.Why, Expect: a.ExpectMinutes}
+	source := PlanTask{InboxItem: a.InboxItem}
+	if err := s.planExistingTaskInbox(ctx, machine, self, &source, t); err != nil {
+		return "", err
+	}
+	c := scopeChange{taskContract: contract, By: self, Change: a.Change, Why: a.Why, Expect: a.ExpectMinutes}
 	if a.DoneWhen != nil {
 		c.DoneWhen = cleanDoneWhen(*a.DoneWhen)
 		if len(c.DoneWhen) == 0 {
@@ -325,6 +382,17 @@ func (s *Service) toolTaskScope(ctx context.Context, self string, args json.RawM
 	}
 	if err != nil {
 		return "", err
+	}
+	if source.InboxItem != "" {
+		var agents []SessionRef
+		for _, a := range t.Agents {
+			if a.ReleasedAt == nil && a.DismissedAt == nil {
+				agents = append(agents, SessionRef{MachineID: a.MachineID, SessionID: a.SessionID})
+			}
+		}
+		if err := s.linkExistingTaskInbox(ctx, self, source, t.ID, t.ID, agents); err != nil {
+			return "", fmt.Errorf("scope updated on task %s, but its Inbox link was not saved: %w", t.ID, err)
+		}
 	}
 	s.clearOverdue(t.ID)
 	var b strings.Builder
@@ -343,6 +411,23 @@ func (s *Service) toolTaskScope(ctx context.Context, self string, args json.RawM
 	}
 	fmt.Fprintf(&b, ". expect_minutes %d; the clock restarts and runs to %s.", brief.ExpectNow,
 		brief.DueAt.In(s.location(ctx)).Format("2006-01-02 15:04"))
+	if contract.WorkMode != "" {
+		fmt.Fprintf(&b, " Effective work_mode is %s.", brief.WorkModeNow)
+	}
+	if s.modelLedOrchestration(ctx) {
+		scopes := 0
+		for _, e := range brief.Log {
+			if e.Kind == briefEventScope || e.Kind == briefEventEstimate {
+				scopes++
+			}
+		}
+		if scopes > briefLogMax {
+			fmt.Fprintf(&b, " Note: this task has %d scope updates (hard limit %d); consider splitting into a new task if goals diverged.", scopes, briefLogMaxModelLed)
+		}
+	}
+	if contract.CompletionMode != "" {
+		fmt.Fprintf(&b, " Effective completion_mode is %s.", brief.CompletionModeNow)
+	}
 	b.WriteString(" To replace the agent against this scope, pass scope_revision to task_plan with continues. To notify the same live agent, send the change with agent_send.")
 	return b.String(), nil
 }
@@ -434,6 +519,9 @@ func (s *Service) estimateDueSignal(ctx context.Context, t Todo, now time.Time) 
 	if t.Supervision == nil || t.DoneAt != nil {
 		return
 	}
+	if st := t.Supervision.state(t); st == reviewUserCheck {
+		return // accepted by the supervisor and with the owner for their own check: no estimate review cue
+	}
 	brief, ok := s.briefOfTodo(t.ID)
 	if !ok || now.Before(brief.EstimateDueAt) {
 		return
@@ -507,7 +595,7 @@ func (s *Service) briefClock(ctx context.Context, t Todo, now time.Time) {
 	if v == nil || t.DoneAt != nil {
 		return
 	}
-	if st := v.state(t); st == reviewNeedsUser || st == reviewPending || st == reviewParked || st == reviewTimedOut || st == reviewClosing {
+	if st := v.state(t); st == reviewNeedsUser || st == reviewPending || st == reviewParked || st == reviewTimedOut || st == reviewClosing || st == reviewUserCheck {
 		return
 	}
 	brief, ok := s.briefOfTodo(t.ID)

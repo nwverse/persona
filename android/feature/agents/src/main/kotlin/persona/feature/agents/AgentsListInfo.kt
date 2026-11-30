@@ -79,7 +79,7 @@ internal fun visibleAgentRequests(
     return pending.filter { request ->
         val session = rows[request.sessionKey]
         val row = session?.let { AgentSession(it) }
-        session?.assistant != true && !mutes.mutes(request.sessionKey.path, row?.spacePreferenceKey) &&
+        session?.assistant != true && !request.isDisplayMirror && !mutes.mutes(request.sessionKey.path, row?.spacePreferenceKey) &&
             (settings.machineFilter.isEmpty() || request.machineId == settings.machineFilter) &&
             (settings.quick == AgentQuickFilter.All || (row?.let { settings.quick.matches(it) || it.id in settings.kept }
                 ?: (settings.quick == AgentQuickFilter.NeedsYou))) &&
@@ -99,6 +99,7 @@ internal fun Interaction.cardTitle(res: Resources): String {
         "question" -> when {
             who != null -> res.getString(R.string.agents_card_question_by, who)
             fromOtherAgent -> CoreText.of(CoreText.Key.AskQuestion).resolve(res)
+            agent == "claude" -> res.getString(R.string.agents_card_question_claude)
             else -> res.getString(R.string.agents_card_question)
         }
         // A password card names the computer it runs on (#1137).

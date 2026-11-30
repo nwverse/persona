@@ -74,10 +74,13 @@ func (n *Node) assistantInterrupt(id string) error {
 	n.mu.Lock()
 	p := n.procs[id]
 	n.mu.Unlock()
-	if p != nil && p.agent == "codex" && p.alive() {
+	if p != nil && p.cx != nil && p.alive() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		if err := p.cx.interrupt(ctx); err == nil {
+			p.mu.Lock()
+			p.turnInterrupted = true
+			p.mu.Unlock()
 			return nil
 		}
 	}
@@ -182,6 +185,19 @@ func (p *assistantProc) stop() {
 	if p.stopped.Swap(true) {
 		return
 	}
+	if p.runner != nil {
+		_ = p.runner.signal(false)
+		go func() {
+			timer := time.NewTimer(5 * time.Second)
+			defer timer.Stop()
+			select {
+			case <-p.exited:
+			case <-timer.C:
+				_ = p.runner.signal(true)
+			}
+		}()
+		return
+	}
 	if p.stdin != nil {
 		_ = p.stdin.Close()
 	}
@@ -266,6 +282,10 @@ func (n *Node) compactIdle(p *assistantProc) {
 	if !same || !idle || state.SegmentRetired {
 		return
 	}
+	if p.cacheWarmTripped() {
+		n.recycleTrippedCacheWarm(p, false)
+		return
+	}
 	n.forgetCacheWarm(p.id)
 	line, _ := json.Marshal(map[string]any{"type": "user", "message": map[string]any{"role": "user", "content": n.assistantCompactCommand(p.id)}})
 	if n.reload.Preparing() {
@@ -335,6 +355,7 @@ func (n *Node) reapAssistants(ctx context.Context) {
 		case <-t.C:
 		}
 		n.sweepAssistants()
+		n.sweepAgyIdleCompactions(ctx, n.agyNow())
 		n.sweepCacheWarm(ctx, time.Now())
 	}
 }

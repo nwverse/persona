@@ -3,7 +3,9 @@ package hub
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
+	"net/url"
 	"slices"
 	"time"
 
@@ -15,7 +17,27 @@ import (
 // developmentBackupRetainMax bounds the snapshot count a Web UI choice may set.
 const developmentBackupRetainMax = 50
 
+func (u *updater) writeDevelopmentBackupTree(w http.ResponseWriter, r *http.Request, operation string, out any) {
+	if err := u.load(r.Context()); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, i18n.Err("http-status.unavailable"))
+		return
+	}
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil || len(query["path"]) > 1 {
+		writeErr(w, http.StatusBadRequest, i18n.Err("http-status.bad_request"))
+		return
+	}
+	if err := u.browseDevelopmentBackup(r.Context(), operation, query.Get("path"), r.PathValue("id"), out); err != nil {
+		writeErr(w, http.StatusConflict, err)
+		return
+	}
+	writeJSON(w, out)
+}
+
 func (u *updater) routes(api *http.ServeMux) {
+	api.HandleFunc("GET /api/v1/hub/update/backup-scope", func(w http.ResponseWriter, r *http.Request) {
+		u.writeDevelopmentBackupTree(w, r, "backup_scope", &developmentBackupScope{})
+	})
 	api.HandleFunc("GET /api/v1/hub/update/backups", func(w http.ResponseWriter, r *http.Request) {
 		if err := u.load(r.Context()); err != nil {
 			writeErr(w, http.StatusServiceUnavailable, i18n.Err("http-status.unavailable"))
@@ -27,6 +49,9 @@ func (u *updater) routes(api *http.ServeMux) {
 			return
 		}
 		writeJSON(w, map[string]any{"backups": backups})
+	})
+	api.HandleFunc("GET /api/v1/hub/update/backups/{id}/entries", func(w http.ResponseWriter, r *http.Request) {
+		u.writeDevelopmentBackupTree(w, r, "backup_entries", &developmentBackupEntries{})
 	})
 	api.HandleFunc("POST /api/v1/hub/update/backups/{id}/apply", func(w http.ResponseWriter, r *http.Request) {
 		if err := u.load(r.Context()); err != nil {
@@ -46,19 +71,36 @@ func (u *updater) routes(api *http.ServeMux) {
 		}
 		writeJSON(w, u.viewIn(u.h.requestLang(r)))
 	})
+	api.HandleFunc("POST /api/v1/hub/update/cancel", func(w http.ResponseWriter, r *http.Request) {
+		if err := u.requestCancel(); err != nil {
+			writeErr(w, http.StatusConflict, err)
+			return
+		}
+		u.broadcastStatus()
+		writeJSON(w, u.viewIn(u.h.requestLang(r)))
+	})
 	api.HandleFunc("POST /api/v1/hub/update/check", func(w http.ResponseWriter, r *http.Request) {
 		if err := u.load(r.Context()); err != nil {
 			writeErr(w, http.StatusServiceUnavailable, i18n.Err("http-status.unavailable"))
 			return
 		}
-		if _, err := u.check(r.Context()); err != nil && !errors.Is(err, errNotRelease) {
+		var body struct {
+			Preview bool `json:"preview"`
+		}
+		if err := decodeJSONBody(w, r, &body, 4<<10); err != nil && !errors.Is(err, io.EOF) {
+			writeBodyErr(w, err, err)
+			return
+		}
+		if _, err := u.checkMode(r.Context(), body.Preview); err != nil && !errors.Is(err, errNotRelease) {
 			writeErr(w, http.StatusBadGateway, err)
 			return
 		}
-		if u.wantsAuto() {
-			go u.install(context.WithoutCancel(r.Context()), true)
-		} else {
-			u.noteHeld(r.Context())
+		if !body.Preview {
+			if u.wantsAuto() {
+				go u.install(context.WithoutCancel(r.Context()), true)
+			} else {
+				u.noteHeld(r.Context())
+			}
 		}
 		writeJSON(w, u.viewIn(u.h.requestLang(r)))
 	})
@@ -68,7 +110,8 @@ func (u *updater) routes(api *http.ServeMux) {
 			return
 		}
 		var body struct {
-			Now bool `json:"now"`
+			Now    bool   `json:"now"`
+			Target string `json:"target"`
 		}
 		// No body (or one that does not decode) is an ordinary update; only an oversized one is refused.
 		if err := decodeJSONBody(w, r, &body, 4<<10); bodyTooLarge(err) {
@@ -76,7 +119,7 @@ func (u *updater) routes(api *http.ServeMux) {
 			return
 		}
 		// The update outlives this request: it runs on the hub's own context.
-		if err := u.begin(context.WithoutCancel(r.Context()), body.Now); err != nil {
+		if err := u.beginTarget(context.WithoutCancel(r.Context()), body.Now, body.Target); err != nil {
 			writeErr(w, http.StatusConflict, err)
 			return
 		}

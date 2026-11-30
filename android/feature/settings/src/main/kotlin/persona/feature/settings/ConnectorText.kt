@@ -11,6 +11,7 @@ import persona.core.contracts.api.ManagerRoster
 import persona.core.contracts.api.HubConnector
 import persona.core.contracts.api.LarkStatus
 import persona.core.contracts.api.MailAccount
+import persona.core.designsystem.MailAccess
 import persona.core.designsystem.Status
 import persona.core.designsystem.failureReasonText
 import android.content.res.Resources
@@ -38,6 +39,7 @@ object ConnectorText {
 
     fun state(res: Resources, c: HubConnector): String = res.getString(when (c.status) {
         "ok" -> R.string.settings_src_state_connected
+        "starting" -> R.string.settings_src_state_starting
         "not_configured" -> R.string.settings_src_state_not_configured
         "not_signed_in" -> R.string.settings_src_state_signed_out
         "no_permission" -> R.string.settings_src_state_no_permission
@@ -70,6 +72,24 @@ object ConnectorText {
 
     /** Signed in as far as the hub knows (a rate limit is still signed in). */
     fun isSignedIn(c: HubConnector): Boolean = c.status == "ok" || c.status == "rate_limited"
+
+    /** True when `c.error` is a calm startup/wait notice rather than a failure alert. */
+    fun isCalmNotice(c: HubConnector): Boolean = c.status == "starting" || c.status == "rate_limited"
+
+    fun noticeStatus(c: HubConnector): Status = if (isCalmNotice(c)) Status.Unknown else Status.NeedsYou
+
+    fun startPollIntervalMs(c: HubConnector?): Long? {
+        if (c == null || c.enabled == false) return null
+        if (c.capabilities?.isEmpty() == true) return 1_000L
+        if (c.status == "starting") return 3_000L
+        return null
+    }
+
+    fun startPollMaxTicks(c: HubConnector?): Int = when (startPollIntervalMs(c)) {
+        1_000L -> 15
+        3_000L -> 60
+        else -> 0
+    }
 }
 
 /** Signing in to a connector: the step on screen ([bind]), and who signed in once it finished (said once). */
@@ -105,6 +125,25 @@ internal class ConnectorSignInModel(
 
     /** "Cancel": the step goes away. */
     fun cancel() = update { BindState() }
+
+    /** Marks an externally orchestrated sign-in (such as loopback OAuth) as starting. */
+    fun beginExternal(): Boolean {
+        if (state.value.bind.sending) return false
+        update { it.copy(sending = true, error = null) }
+        return true
+    }
+
+    /** Publishes a prompt produced by an externally orchestrated sign-in step. */
+    fun applyPrompt(prompt: BindPrompt) {
+        if (prompt.done) mutable.update { ConnectorSignIn(signedInAs = prompt.account.orEmpty()) }
+        else update { BindState(prompt, if (it.prompt?.step == prompt.step) it.values else emptyMap()) }
+    }
+
+    /** Records an error from an externally orchestrated sign-in step and clears any active loopback sheet prompt. */
+    fun failExternal(error: ResText) = update {
+        val keepPrompt = it.prompt?.takeUnless { p -> p.kind == persona.core.contracts.api.ExtensionAuth.FlowLoopbackOAuth }
+        it.copy(prompt = keepPrompt, sending = false, error = error)
+    }
 
     /**
      * While a code is on screen, asks the hub again every interval until the answer is another step or done; a failed
@@ -177,11 +216,11 @@ internal sealed interface ConnectorRow {
 }
 
 /**
- * Settings › Connectors' rows: this phone, mail, Lark while the hub has Feishu chats ([lark], `LarkFeatures.chats`), then the
- * hub's other connectors (mail and Feishu have rows of their own).
+ * Settings › Connectors' rows: this phone, mail unless the hub's mail module is off ([mail], #15995), Lark while the hub
+ * has Feishu chats ([lark], `LarkFeatures.chats`), then the hub's other connectors (mail and Feishu have rows of their own).
  */
-internal fun connectorRows(hubConnectors: List<HubConnector>, lark: Boolean): List<ConnectorRow> =
-    listOfNotNull(ConnectorRow.Phone, ConnectorRow.Mail, ConnectorRow.Lark.takeIf { lark }) +
+internal fun connectorRows(hubConnectors: List<HubConnector>, lark: Boolean, mail: MailAccess = MailAccess.Live): List<ConnectorRow> =
+    listOfNotNull(ConnectorRow.Phone, ConnectorRow.Mail.takeIf { mail == MailAccess.Live }, ConnectorRow.Lark.takeIf { lark }) +
         hubConnectors.filter { it.id != "mail" && it.id != "lark" }.map(ConnectorRow::Hub)
 
 /** A merged list can contain the same provider under independent managers; name the owner when they collide. */

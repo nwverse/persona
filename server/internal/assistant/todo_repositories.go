@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/apierr"
@@ -23,14 +24,13 @@ type todoRepositoryStore interface {
 	SetTodoRepositoryLinks(context.Context, string, string, repository.LinksInput) (repository.TaskSet, error)
 }
 
-var _ todoRepositoryStore = (*repositorystore.Store)(nil)
-
-// todoRepositoryRoleStore persists a single link role rewrite the manager classified, bumping the revision.
-type todoRepositoryRoleStore interface {
-	SetTodoRepositoryLinkRole(ctx context.Context, id, canonicalURL, role string) (repository.TaskSet, error)
+// todoRepositoryLinkReceiptStore reads the URLs previously imported or edited on a to-do. Production keeps these
+// receipts to prevent replay from restoring removed links; older test adapters simply have no removal evidence.
+type todoRepositoryLinkReceiptStore interface {
+	TodoRepositoryLinkReceipts(context.Context, string) ([]string, error)
 }
 
-var _ todoRepositoryRoleStore = (*repositorystore.Store)(nil)
+var _ todoRepositoryStore = (*repositorystore.Store)(nil)
 
 type todoPRLinkTitleStore interface {
 	SetTodoPRLinkTitle(ctx context.Context, id, canonicalURL, title string) error
@@ -167,9 +167,17 @@ func (s *Service) describeTodoRepositories(ctx context.Context, set repository.T
 		return set, err
 	}
 	catalog := doc.taskCatalog()
+	set.Repositories = slices.Clone(set.Repositories)
 	for i, row := range set.Repositories {
-		set.Repositories[i].CatalogState = repository.CatalogState(row, catalog)
-		s.describeProviderRow(&set.Repositories[i])
+		row.CatalogState = repository.CatalogState(row, catalog)
+		row.Links = slices.Clone(row.Links)
+		for j := range row.Links {
+			if row.Links[j].Role == "" {
+				row.Links[j].Role = repository.LinkRoleDelivery
+			}
+		}
+		s.describeProviderRow(&row)
+		set.Repositories[i] = row
 	}
 	return set, nil
 }
@@ -177,6 +185,10 @@ func (s *Service) setTodoRepositories(ctx context.Context, id string, in reposit
 	st, ok := s.store().(todoRepositoryStore)
 	if !ok {
 		return repository.TaskSet{}, repository.Problem("store_unavailable")
+	}
+	before, err := st.TodoRepositories(ctx, id)
+	if err != nil {
+		return repository.TaskSet{}, err
 	}
 	if err := s.importLegacyTodoRepositoryLinks(ctx, id); err != nil {
 		return repository.TaskSet{}, err
@@ -188,7 +200,11 @@ func (s *Service) setTodoRepositories(ctx context.Context, id string, in reposit
 	if err != nil {
 		return set, err
 	}
-	// Associations carry no task progress and need no in-memory Todo projection.
+	var explicit []prLinkEditInput
+	for _, row := range in.Repositories {
+		explicit = append(explicit, prLinkEditInputs(row.RepoID, row.Links)...)
+	}
+	s.reconcilePRLinkEdit(ctx, id, before, set, explicit)
 	s.todosChanged(ctx)
 	return s.describeTodoRepositories(ctx, set)
 }
@@ -196,6 +212,10 @@ func (s *Service) setTodoRepositoryLinks(ctx context.Context, id, repoID string,
 	st, ok := s.store().(todoRepositoryStore)
 	if !ok {
 		return repository.TaskSet{}, repository.Problem("store_unavailable")
+	}
+	before, err := st.TodoRepositories(ctx, id)
+	if err != nil {
+		return repository.TaskSet{}, err
 	}
 	if err := s.importLegacyTodoRepositoryLinks(ctx, id); err != nil {
 		return repository.TaskSet{}, err
@@ -207,6 +227,7 @@ func (s *Service) setTodoRepositoryLinks(ctx context.Context, id, repoID string,
 	if err != nil {
 		return set, err
 	}
+	s.reconcilePRLinkEdit(ctx, id, before, set, prLinkEditInputs(repoID, in.Links))
 	s.todosChanged(ctx)
 	return s.describeTodoRepositories(ctx, set)
 }

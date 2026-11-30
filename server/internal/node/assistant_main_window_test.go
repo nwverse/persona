@@ -12,10 +12,8 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// The main conversation on a managed launcher is held to the window the manager sends with it (#7314) when the
-// launcher declares a larger one: Claude's compact window and Codex's limit, with the idle /compact at 75% of it. A
-// smaller declared window, another conversation, a launcher Persona does not manage, nothing declared and a window of
-// 0 (an older manager, or the setting at 0) keep what the launcher declares, as before.
+// The manager's window caps managed launches (#7314), including when the launcher declares none. The idle threshold
+// follows the smaller window even when Claude reports 1M. A zero manager window leaves the launcher's policy in effect.
 func TestAssistantMainCompactWindow(t *testing.T) {
 	fakeClaudeHome(t, "exit 0\n")
 	t.Setenv("CODEX_HOME", t.TempDir())
@@ -42,11 +40,12 @@ func TestAssistantMainCompactWindow(t *testing.T) {
 	}{
 		{"main, managed 1M", "gw1m", true, 400_000, "CLAUDE_CODE_AUTO_COMPACT_WINDOW=400000 CLAUDE_CODE_MAX_CONTEXT_TOKENS=1000000", 400_000, 300_000, 300_000},
 		{"main, managed 1M, window 0", "gw1m", true, 0, "CLAUDE_CODE_AUTO_COMPACT_WINDOW=1000000 CLAUDE_CODE_MAX_CONTEXT_TOKENS=1000000", 1_000_000, 750_000, 750_000},
-		{"another conversation", "gw1m", false, 400_000, "CLAUDE_CODE_AUTO_COMPACT_WINDOW=1000000 CLAUDE_CODE_MAX_CONTEXT_TOKENS=1000000", 1_000_000, 750_000, 750_000},
+		{"another conversation", "gw1m", false, 0, "CLAUDE_CODE_AUTO_COMPACT_WINDOW=1000000 CLAUDE_CODE_MAX_CONTEXT_TOKENS=1000000", 1_000_000, 750_000, 750_000},
 		{"declared window below it", "gw200", true, 400_000, "CLAUDE_CODE_AUTO_COMPACT_WINDOW=200000 CLAUDE_CODE_MAX_CONTEXT_TOKENS=1000000", 200_000, 150_000, 150_000},
-		{"nothing declared", "gwbare", true, 400_000, "", 0, 150_000, 750_000},
+		{"nothing declared", "gwbare", true, 400_000, "CLAUDE_CODE_AUTO_COMPACT_WINDOW=400000", 400_000, 300_000, 300_000},
+		{"nothing declared, window 0", "gwbare", true, 0, "", 0, 150_000, 750_000},
 		{"main, managed Codex with a 1M model", "codex1m", true, 400_000, "CLAUDE_CODE_AUTO_COMPACT_WINDOW=400000 CLAUDE_CODE_MAX_CONTEXT_TOKENS=1000000", 400_000, 300_000, 300_000},
-		{"another Codex conversation", "codex1m", false, 400_000, "CLAUDE_CODE_MAX_CONTEXT_TOKENS=1000000", 0, 750_000, 750_000},
+		{"another Codex conversation", "codex1m", false, 0, "CLAUDE_CODE_MAX_CONTEXT_TOKENS=1000000", 0, 750_000, 750_000},
 		{"shell launcher declaring 1M", "testbig", true, 400_000, "", 0, 750_000, 750_000},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -201,7 +200,7 @@ func TestAssistantMainCompactWindowWarmSpare(t *testing.T) {
 			}
 			t.Cleanup(spare.stop)
 			// What assistantSend runs a new main conversation's first message with.
-			start := modelExecution{IsMain: true, MainCompactWindow: n.mainWindowOn(tt.launcher, true, 400_000), ConfigDir: spare.model.ConfigDir}
+			start := modelExecution{IsMain: true, MainCompactWindow: n.mainWindowOn(tt.launcher, 400_000), ConfigDir: spare.model.ConfigDir}
 			if n.adoptSpare(cwd, tt.launcher, start) != spare {
 				t.Fatal("the main conversation's start did not adopt the spare warmed for it")
 			}

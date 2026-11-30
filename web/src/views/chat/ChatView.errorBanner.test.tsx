@@ -114,6 +114,14 @@ const draw = async (assistant = false) => {
   act(() => root.render(<ChatView mid="hub" sid="c1" assistant={assistant} />));
   await flush();
 };
+const waitFor = async (check: () => void) => {
+  const deadline = Date.now() + 5_000;
+  while (Date.now() < deadline) {
+    try { check(); return; } catch { /* the lazy chat is still loading */ }
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)); });
+  }
+  check();
+};
 const banner = () => host.querySelector<HTMLElement>("[data-chat-dock] [data-error-banner]");
 const inChat = () => host.querySelector<HTMLElement>("[data-chat-content] [data-error-notice]");
 const button = (scope: Element | null, label: string) => [...(scope?.querySelectorAll("button") ?? [])].find((b) => b.textContent === label);
@@ -230,6 +238,7 @@ describe("the error an Agent's chat stopped on", () => {
   it("leaves the host's failure note to say why the turn stopped: one card over the composer", async () => {
     captured.session = { ...IDLE, failure_reason: "⚠️ API Error: 529 overloaded" };
     await draw();
+    await act(async () => { await import("./BotmuxMessages"); });
     expect(host.querySelector('[data-chat-dock] [data-testid="chat-failure"]')).not.toBeNull();
     expect(banner()).toBeNull();
     expect(inChat()).not.toBeNull();
@@ -238,6 +247,7 @@ describe("the error an Agent's chat stopped on", () => {
   it("stays away after the failure note's Retry: the note goes, 继续 is sent, and no banner takes its place", async () => {
     captured.session = { ...IDLE, failure_reason: "⚠️ API Error: 529 overloaded" };
     await draw();
+    await act(async () => { await import("./BotmuxMessages"); });
     await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="chat-failure-retry"]')!.click());
     await flush();
     expect(bodies.map((b) => b.text)).toEqual(["继续"]);
@@ -270,12 +280,12 @@ describe("the error the Persona conversation stopped on", () => {
     captured.session = { ...IDLE, turn_error_code: "auth_failed" };
     transcript.items = [msg("u1", 1, "user", "帮我看看今天的会"), msg("e1", 2, "assistant", "API Error: 401 authentication_error")];
     await draw(true);
-    expect(banner()!.textContent).toContain("模型没接好：Key 不对");
-    expect(banner()!.textContent).toContain("去修");
+    expect(banner()!.textContent).toContain("模型未连接：Key 无效");
+    expect(banner()!.textContent).toContain("修复");
     act(() => banner()!.querySelector<HTMLButtonElement>('[aria-label="关闭错误提示"]')!.click());
     await flush();
-    expect(inChat()!.textContent).toContain("模型没接好：Key 不对");
-    expect(inChat()!.textContent).toContain("去修");
+    expect(inChat()!.textContent).toContain("模型未连接：Key 无效");
+    expect(inChat()!.textContent).toContain("修复");
     expect(button(inChat(), "重试")).toBeUndefined();
   });
 
@@ -306,7 +316,7 @@ describe("image-limit Compact and send again (#13045)", () => {
     captured.session = { ...IDLE, assistant: true, turn_error_code: "images_too_large" };
     transcript.items = [msg("u1", 1, "user", "帮我对比这几张截图"), msg("e1", 2, "assistant", TOO_LARGE)];
     await draw(true);
-    expect(banner()!.textContent).toContain("这个对话里的图片太多或太大，超出了模型限制。");
+    expect(banner()!.textContent).toContain("该对话中的图片数量过多或体积过大，超出了模型限制。");
     const btn = banner()!.querySelector<HTMLButtonElement>('[data-testid="compact-and-resend"]');
     expect(btn?.textContent).toBe("压缩并重发");
     expect(button(banner(), "重试")).toBeUndefined();
@@ -371,13 +381,13 @@ describe("image-limit Compact and send again (#13045)", () => {
     captured.session = { ...IDLE, assistant: true, turn_error_code: "images_too_large" };
     transcript.items = [msg("u1", 1, "user", "看看图"), msg("e1", 2, "assistant", TOO_LARGE)];
     await draw(true);
-    expect(banner()!.textContent).toContain("这个对话里的图片太多或太大，超出了模型限制。");
+    expect(banner()!.textContent).toContain("该对话中的图片数量过多或体积过大，超出了模型限制。");
     expect(banner()!.querySelector('[data-testid="compact-and-resend"]')).toBeNull();
 
     // Non-Claude agent session (Codex).
     captured.session = { ...IDLE, agent: "codex", turn_error_code: "images_too_large" };
     await draw(false);
-    expect(banner()!.textContent).toContain("这个对话里的图片太多或太大，超出了模型限制。");
+    expect(banner()!.textContent).toContain("该对话中的图片数量过多或体积过大，超出了模型限制。");
     expect(banner()!.querySelector('[data-testid="compact-and-resend"]')).toBeNull();
     expect(button(banner(), "重试")).toBeUndefined();
   });
@@ -539,7 +549,7 @@ describe("image-limit Compact and send again (#13045)", () => {
     captured.session = { ...IDLE, assistant: true, manager: "m2", turn_error_code: "images_too_large" };
     transcript.items = [msg("u1", 1, "user", "帮我看看这张图"), msg("e1", 2, "assistant", TOO_LARGE)];
     await draw(true);
-    expect(banner()!.textContent).toContain("这个对话里的图片太多或太大，超出了模型限制。");
+    expect(banner()!.textContent).toContain("该对话中的图片数量过多或体积过大，超出了模型限制。");
     expect(banner()!.querySelector('[data-testid="compact-and-resend"]')).toBeNull();
   });
 
@@ -615,5 +625,48 @@ describe("image-limit Compact and send again (#13045)", () => {
     act(() => upsertSession(captured.session!));
     await draw(false);
     expect(bodies.map((b) => b.text)).toEqual(["/compact", "/model"]);
+  });
+
+  it("surfaces session.turn_error as ErrorBanner instead of No response returned when transcript has no error line", async () => {
+    captured.session = {
+      ...IDLE,
+      assistant: true,
+      turn_error: "Assistant process exited unexpectedly: exit status 1",
+      turn_error_kind: "transient",
+    };
+    transcript.items = [msg("u1", 1, "user", "帮我看下这个报错")];
+    await draw(true);
+    expect(banner()).not.toBeNull();
+    expect(button(banner(), "重试")).toBeDefined();
+    expect(host.textContent).not.toContain("未返回正文");
+
+    // Non-transient user errors keep Retry hidden on the banner.
+    captured.session = {
+      ...IDLE,
+      assistant: true,
+      turn_error: "Assistant process stopped: unreadable output",
+      turn_error_kind: "user",
+    };
+    await draw(true);
+    expect(banner()).not.toBeNull();
+    expect(button(banner(), "重试")).toBeUndefined();
+    expect(host.textContent).not.toContain("未返回正文");
+  });
+
+  it("renders Retry and empty-turn explanation only on the latest blank turn, not historical ones", async () => {
+    captured.session = { ...IDLE, assistant: true };
+    transcript.items = [
+      msg("u1", 1, "user", "第一条问题"),
+      msg("u2", 2, "user", "第二条问题"),
+    ];
+    await draw(true);
+    await waitFor(() => {
+      const retries = [...host.querySelectorAll("button")].filter((b) => b.textContent === "重试");
+      expect(retries).toHaveLength(1);
+      const statuses = [...host.querySelectorAll('[data-chat-content] span[role="status"]')].filter((s) => s.textContent === "未返回正文");
+      expect(statuses).toHaveLength(2);
+      const hintCount = (host.querySelector("[data-chat-content]")?.textContent ?? "").split("助手本次结束了，但没有发回文字回复。可以重试一次。").length - 1;
+      expect(hintCount).toBe(1);
+    });
   });
 });

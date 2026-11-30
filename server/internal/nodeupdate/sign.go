@@ -64,7 +64,7 @@ func (m *Manager) signedStage(ctx context.Context, u *upload) (string, string) {
 func (m *Manager) SignInstalled(ctx context.Context) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.signer == nil || m.exe == "" || m.closed || updatePending(m.exe) || m.signer.Meets(ctx, m.exe) {
+	if m.signer == nil || m.exe == "" || m.closed.Load() || (m.launchd && inAppBundle(m.exe)) || updatePending(m.exe) || m.signer.Meets(ctx, m.exe) {
 		return false
 	}
 	signed, err := m.signInstalledLocked(ctx)
@@ -111,8 +111,8 @@ func (m *Manager) signInstalledLocked(ctx context.Context) (string, error) {
 		_ = os.Remove(signed)
 		return "", err
 	}
-	// The file is another one now: a later Commit compares the program with this one (errSuperseded).
-	if st, err := os.Stat(m.exe); err == nil {
+	// Keep the installed identity after signing so a later Commit can detect external replacements.
+	if st, err := executableInfo(m.exe); err == nil {
 		m.identity = st
 	}
 	return "sha256 " + newSum, nil

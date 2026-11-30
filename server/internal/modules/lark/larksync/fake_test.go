@@ -66,7 +66,16 @@ func newFakeOpen(t *testing.T, clk *fakeClock) *fakeOpen {
 		}
 		f.mu.Lock()
 		custom := f.handlers[r.URL.Path] != nil
-		if !custom && strings.HasPrefix(r.URL.Path, "/open-apis/contact/v3/users/") {
+		defaultContact := !custom && strings.HasPrefix(r.URL.Path, "/open-apis/contact/v3/users/")
+		defaultMembers := !custom && strings.HasPrefix(r.URL.Path, "/open-apis/im/v1/chats/") && strings.HasSuffix(r.URL.Path, "/members")
+		// Document and minutes search answer nothing unless a test sets them, and are not counted then: most tests
+		// are about other readers.
+		if !custom && (r.URL.Path == docSearchPath || r.URL.Path == minuteSearchPath) {
+			f.mu.Unlock()
+			writeData(w, map[string]any{"res_units": []any{}, "items": []any{}})
+			return
+		}
+		if defaultContact || defaultMembers {
 			f.calls = append(f.calls, r.Method+" "+r.URL.Path)
 			f.auths = append(f.auths, r.Header.Get("Authorization"))
 		}
@@ -74,6 +83,10 @@ func newFakeOpen(t *testing.T, clk *fakeClock) *fakeOpen {
 		if name, ok := strings.CutPrefix(r.URL.Path, "/open-apis/contact/v3/users/"); ok && !custom {
 			// Senders' names (run.senderName): every user is "Name <open id>" unless a test answers otherwise.
 			writeData(w, map[string]any{"user": map[string]any{"name": "Name " + name}})
+			return
+		}
+		if defaultMembers {
+			writeData(w, map[string]any{"items": []any{}})
 			return
 		}
 		f.mu.Lock()
@@ -278,6 +291,12 @@ func emptyDocs(f *fakeOpen) {
 	f.data("/open-apis/drive/v1/files", map[string]any{"files": []any{}})
 	f.data("/open-apis/wiki/v2/spaces", map[string]any{"items": []any{}})
 }
+
+// The search paths the fake answers with nothing by default.
+const (
+	docSearchPath    = "/open-apis/search/v2/doc_wiki/search"
+	minuteSearchPath = "/open-apis/minutes/v1/minutes/search"
+)
 
 // emptySearch answers message search with nothing.
 func emptySearch(f *fakeOpen) {

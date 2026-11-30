@@ -5,7 +5,7 @@
 // (`assistant_readiness`) nothing here shows and the page behaves as before.
 import { useEffect, useSyncExternalStore } from "react";
 import { t } from "../i18n";
-import { api, ApiError, errorText, isAbort, pastHub } from "./api";
+import { api, ApiError, errorText, invalidateInFlightGets, isAbort, pastHub } from "./api";
 import { navigate } from "./router";
 import { getState, hubHas, useStore } from "./store";
 
@@ -161,6 +161,13 @@ export function providersPath(launcher?: string): string {
   return launcher ? `/settings?tab=models&launcher=${encodeURIComponent(launcher)}` : "/settings?tab=models&add=1";
 }
 
+// Settings › Models is pages (views/settings/models-pages.ts): a link says which section it means, so it opens the
+// page that holds it, on a hub with execution pools (whose first page is Pools) as on one without.
+/** Settings › Models › Connections, at the model providers. */
+export const PROVIDERS_PATH = "/settings?tab=models#settings-providers";
+/** Settings › Models › By use, at the model configuration (the main chat's use is its first row). */
+export const MODEL_CONFIG_PATH = "/settings?tab=models#settings-model-config";
+
 /**
  * What a button does: a help topic to open in place (add_computer too: the page that owns `onHelp` opens the add flow
  * instead where the hub has it), or done here (a page opened, a check run). `launcher` is the step's, for "Change the key";
@@ -179,11 +186,11 @@ export function runAction(id: string, o: { launcher?: string; onHelp: (topic: He
     case "connect_model":
       return navigate(providersPath(o.launcher?.trim() || undefined));
     case "edit_provider":
-      return navigate(o.launcher ? providersPath(o.launcher) : "/settings?tab=models");
+      return navigate(o.launcher ? providersPath(o.launcher) : PROVIDERS_PATH);
     case "main_chat_model": // the Main chat purpose of the model configuration: pick one of the machine's launchers
-      return navigate("/settings?tab=models");
+      return navigate(MODEL_CONFIG_PATH);
     case "pick_model": // a model the chat can't run (turnErrorFix): another one in its own panel, never a new provider
-      if (!o.onPickModel?.()) navigate("/settings?tab=models");
+      if (!o.onPickModel?.()) navigate(MODEL_CONFIG_PATH);
       return;
     case "test_assistant":
       void refreshReadiness({ probe: true });
@@ -242,6 +249,8 @@ export interface TurnFix {
   launcher?: string;
   onPickModel?: () => boolean;
   back?: { label: string; run: () => void };
+  /** Back to the last setup the chat finished a turn on (…/model/restore): a Persona chat whose pick the hub keeps. */
+  restore?: { label: string; run: () => void };
 }
 
 /** A turn that ended on a model error the user must fix: the card's title and its button (4.4 "Model error"). A model
@@ -328,7 +337,7 @@ export function refreshReadiness(o: { force?: boolean; probe?: boolean; changed?
   const mine = ++asked;
   // a probe always lands: it is the only answer that carries "Try it"'s result, however long it took
   const lands = () => (o.probe || mine > answered) && ((answered = Math.max(answered, mine)), true);
-  const p = (o.probe ? api<Readiness>(`${READINESS_PATH}?probe=1`, { timeout: pastHub(PROBE_HUB_MS) }) : api<Readiness>(READINESS_PATH))
+  const p = (o.probe ? api<Readiness>(`${READINESS_PATH}?probe=1`, { timeout: pastHub(PROBE_HUB_MS) }) : api<Readiness>(READINESS_PATH, { dedupe: !o.force && !o.changed }))
     .then((r) => {
       // a newer answer replaces a failed try's words, as it replaces a try's result
       if (!lands()) return;
@@ -419,6 +428,7 @@ export function claudeMissing(r: Readiness | null | undefined): boolean {
 
 /** For tests: forget everything. */
 export function resetReadiness(r: Readiness | null = null) {
+  invalidateInFlightGets(READINESS_PATH);
   rs = { readiness: r, unsupported: false, probing: false, probeError: "", at: r ? Date.now() : 0, tried: !!r };
   inflight = null;
   listeners.forEach((l) => l());

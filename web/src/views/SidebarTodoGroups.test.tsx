@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { todoID } from "../lib/ids-wire";
 // "By to-do" (#6458): the to-dos and the group of agents on no to-do are one kind of row at the top level, each a sticky
 // group heading with its chevron, mark, title, count and state; the group's explanation is behind its ⓘ and is what it
 // says when open and empty; the rows that fold groups select no text. Agents opened by hand in a terminal are in the
@@ -11,7 +12,8 @@ vi.hoisted(() => {
   window.matchMedia ??= ((query: string) => ({ matches: false, media: query, onchange: null, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent: () => false })) as typeof window.matchMedia;
 });
 import { buildTodoTree } from "../lib/todo-tree";
-import type { Todo } from "../lib/todos";
+import { buildV2SidebarTree, consumeBoardSidebarTree } from "../features/todos/board-sidebar-tree";
+import type { Todo, TodoBoardProjection } from "../lib/todos";
 import type { Machine, Session } from "../lib/types";
 import { GroupBranch, TodoTreeView } from "./SidebarTree";
 import { Section } from "./SidebarParts";
@@ -82,18 +84,18 @@ describe("By to-do's rows (#6458)", () => {
     // a waiting one says what it waits on, in the neutral tone: nothing is the owner's (#11090)
     expect(row("todo:ci").textContent).toMatch(/1 个 Agent等外部$/);
     expect(row("todo:ci").querySelector("[data-tree-state]")!.className).toContain("text-ink-2");
-    expect(row("todo:none").textContent).toMatch(/^没挂待办的.*2 个 Agent需要你$/);
+    expect(row("todo:none").textContent).toMatch(/^未关联待办.*2 个 Agent需要你$/);
   });
 
   it("an empty group says 0 and no state", () => {
     show(<TodoTreeView tree={buildTodoTree(onTodos, machines, todos, { spaces: [], sessions: [] }, Date.now(), { keepEmpty: true })} activeKey="" {...stable} />);
-    expect(row("todo:none").textContent).toMatch(/^没挂待办的.*0 个 Agent$/);
+    expect(row("todo:none").textContent).toMatch(/^未关联待办.*0 个 Agent$/);
   });
 
   it("says 完成未看 over a finished agent not looked at yet, as its row and By status do, not 已完成", () => {
     const unseen = [...onTodos, s("done", "unread", "/code/notes"), s("seen", "idle", "/code/notes")];
     show(<TodoTreeView tree={buildTodoTree(unseen, machines, todos, { spaces: [], sessions: [] }, Date.now())} activeKey="" {...stable} />);
-    expect(row("todo:none").textContent).toMatch(/^没挂待办的.*2 个 Agent完成未看$/);
+    expect(row("todo:none").textContent).toMatch(/^未关联待办.*2 个 Agent完成未看$/);
     // Recent (not running) as the sidebar draws it under By to-do: its agents stopped
     act(() => root.unmount());
     root = createRoot(host);
@@ -104,7 +106,7 @@ describe("By to-do's rows (#6458)", () => {
   it("puts the agents opened in a terminal in the same group, each row ending with the Terminal source mark (#6591)", () => {
     show(<TodoTreeView tree={buildTodoTree(sessions, machines, todos, { spaces: [], sessions: [] }, Date.now())} activeKey="" {...stable} />);
     const marks = [...branch("todo:none").querySelectorAll("[data-tree-branch-list] [data-source]")].map((el) => [el.getAttribute("data-source"), el.getAttribute("aria-label")]);
-    expect(marks).toEqual([["feishu", "飞书群"], ["terminal", "终端"]]);
+    expect(marks).toEqual([["feishu", "飞书群"], ["terminal", "在标签页中"]]);
   });
 
   it("folds the group by default, except when it holds an agent that needs you", () => {
@@ -128,7 +130,7 @@ describe("By to-do's rows (#6458)", () => {
     show(<TodoTreeView tree={tree} activeKey="" {...stable} />);
     // folded: nothing under it at all, so nothing for a reader to land on (a folded group mounts no rows)
     expect(branch("todo:none").querySelector("[data-tree-branch-list]")).toBeNull();
-    const info = row("todo:none").querySelector<HTMLButtonElement>('button[aria-label="关于「没挂待办的」"]')!;
+    const info = row("todo:none").querySelector<HTMLButtonElement>('button[aria-label="关于「未关联待办」"]')!;
     expect(info.hasAttribute("aria-expanded")).toBe(false);
     // the tip's words load the first time an ⓘ is asked (InfoTipPanel)
     await act(async () => info.click());
@@ -152,6 +154,33 @@ describe("By to-do's rows (#6458)", () => {
     expect(heading.textContent).toMatch(/^没挂待办的.*0 个 Agent$/);
     expect(heading.querySelector('button[aria-label="关于「没挂待办的」"]')).not.toBeNull();
     expect(host.textContent).toContain("why");
+  });
+
+  it("renders By-to-do branches directly from server board.sidebar_tree order and folded progress (#15800)", () => {
+    const goalTodos: Todo[] = [
+      { id: "goal_a", title: "Ship release", created_at: at, updated_at: at, agents: [link("a")] },
+      { id: "sub_b", title: "Subtask B", part_of: "goal_a", created_at: at, updated_at: at, agents: [link("b")] },
+      { id: "sub_urgent", title: "Blocked child", part_of: "goal_a", created_at: at, updated_at: at, agents: [link("c")] },
+    ];
+    const goalSessions: Session[] = [
+      s("a", "working", "/code/persona"),
+      s("b", "working", "/code/persona"),
+      s("c", "needs_you", "/code/persona"),
+    ];
+    const board: TodoBoardProjection = {
+      status_groups: [],
+      direction_groups: [],
+      sidebar_tree: [
+        { todo_id: todoID("sub_urgent"), section: "needs_you", item_type: "task", folded_count: 0, needs_you_count: 1, active_count: 0 },
+        { todo_id: todoID("goal_a"), section: "in_progress", item_type: "task", child_ids: [todoID("sub_b")], surfaced_child_ids: [todoID("sub_urgent")], folded_count: 1, needs_you_count: 0, active_count: 2 },
+      ],
+      counts: { can_wait: 0, todo: 0, cancelled: 0, needs_you: 1, in_progress: 2, pending_review: 0, waiting: 0, someday: 0, done: 0, open_total: 3 },
+    };
+    const tree = consumeBoardSidebarTree(goalSessions, machines, goalTodos, board, { spaces: [], sessions: [] }, Date.now(), { keepEmpty: true });
+    show(<TodoTreeView tree={tree} activeKey="" {...stable} />);
+    const keys = [...host.querySelectorAll("[data-tree-branch]")].map((el) => el.getAttribute("data-tree-branch"));
+    expect(keys).toEqual(["todo:sub_urgent", "todo:goal_a", "todo:none"]);
+    expect(row("todo:goal_a").querySelector("[data-goal-progress]")?.getAttribute("data-goal-progress")).toBe("0/2");
   });
 });
 
@@ -179,14 +208,14 @@ describe("By to-do under todos_v2 (#14831)", () => {
 
   it("folds non-urgent subtasks under their parent goal with compact progress and surfaces needs_you blockers at the top, reverting losslessly when off", () => {
     // todos_v2 = false (default): flat branches, no goal progress badge
-    const flatTree = buildTodoTree(goalSessions, machines, goalTodos, { spaces: [], sessions: [] }, Date.now(), { todosV2: false });
+    const flatTree = buildTodoTree(goalSessions, machines, goalTodos, { spaces: [], sessions: [] }, Date.now());
     show(<TodoTreeView tree={flatTree} activeKey="" {...stable} />);
     const flatKeys = [...host.querySelectorAll("[data-tree-branch]")].map((el) => el.getAttribute("data-tree-branch"));
     expect(flatKeys).toEqual(["todo:sub-block", "todo:sub-work"]);
     expect(host.querySelector("[data-goal-progress]")).toBeNull();
 
     // todos_v2 = true: needs_you child surfaces first, non-urgent child folds under parent goal with 1/3 progress
-    const v2Tree = buildTodoTree(goalSessions, machines, goalTodos, { spaces: [], sessions: [] }, Date.now(), { todosV2: true });
+    const v2Tree = buildV2SidebarTree(goalSessions, machines, goalTodos, { spaces: [], sessions: [] }, Date.now(), { board: null, foldChildren: true });
     show(<TodoTreeView tree={v2Tree} activeKey="" {...stable} />);
     const v2Keys = [...host.querySelectorAll("[data-tree-branch]")].map((el) => el.getAttribute("data-tree-branch"));
     expect(v2Keys).toEqual(["todo:sub-block", "todo:goal"]);

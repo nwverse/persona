@@ -7,12 +7,15 @@
 // extension; extension_ui {invalidate} draws the view on screen again (one off screen when it comes back). A view with
 // refresh_after is drawn again while it is on screen. Logic in lib/extension-ui.ts.
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
-import { ApiError, credentialOwner, errorText, getToken, onCredentialChange } from "../../lib/api";
+import { ApiError, credentialOwner, errorText, getToken, onCredentialChange, subscribeCredentialOwner } from "../../lib/api";
+import { BASE } from "../../lib/base";
+import type { ScopedAssistantClient } from "../../lib/scoped-assistant-api";
 import { extIdOf } from "../../lib/extension-api";
 import { openLink } from "../../lib/links";
+import { openTargetOf } from "../../ui/AssistantCard";
 import {
   actUI, fieldValues, httpOnlyUI, isUnsupported, numberProblem, outcome, pushPage, refreshDelay, renderUI, submitValues, uiPlaces, UI_VERSION,
-  type UIAction, type UIContext, type UIFilter, type UIItem, type UIMore, type UIPage, type UIPlace, type UIPush, type UISearch, type UITabs, type UIView,
+  type ExtensionSettingsIntent, type UIAction, type UIContext, type UIFilter, type UIItem, type UIMore, type UIPage, type UIPlace, type UIPush, type UISearch, type UITabs, type UIView,
 } from "../../lib/extension-ui";
 import { takeOverlayEntry, withoutOverlayState } from "../../lib/back-close";
 import { navigate } from "../../lib/router";
@@ -25,13 +28,18 @@ import { NATIVE, NativeTabs } from "../../ui/ExtensionNative";
 import { keepLoaded, patchView } from "../../lib/code-review";
 import { KeysHelp, ReviewBar, ReviewKeys, ReviewProvider, ReviewToolbar, reviewing } from "../extensions/DiffReview";
 import { Icon } from "../../ui/icons";
-import { useStore } from "../../lib/store";
+import { getState, useStore } from "../../lib/store";
 import { canTryUIStream } from "../../lib/extension-ui-stream-gate";
 import { lazyPage } from "../../lib/lazy-page";
 import { PageBoundary } from "../PageBoundary";
-import { defaultKnown, defaultManager, otherManager, useKnownDefault, useLinkManager } from "../../lib/manager-choice";
+import { sendDraft } from "../../lib/drafts";
+import { conversationPage } from "../../lib/conversation-page";
+import { feedCacheScope, mainConversationMachine } from "../../lib/feed-cache";
+import { chosenManager, defaultKnown, defaultManager, messageManager, otherManager, useKnownDefault, useLinkManager } from "../../lib/manager-choice";
 import { keepView, NATIVE_UI_VERSION, readKeptView } from "../../lib/extension-view-cache";
 import type { UIRowControl } from "../../lib/extension-ui-v6";
+import { ExtensionSetupNotice } from "./ExtensionSetupNotice";
+import { settingsHref } from "../../lib/settings-href";
 import { currentLanguage, t } from "../../i18n";
 import { HEALTH_INTAKE_UI, STRENGTH_EVENT } from "../../lib/health-intake-ui";
 import { SUBSCRIPTIONS_UI } from "../../lib/subscriptions-ui";
@@ -68,10 +76,10 @@ function useRefresh(delay: number, drawnAt: number, draw: () => void) {
 
 
 /**
- * extension_ui {invalidate} for this extension (and this ui, or all of its): `draw` now when the page is visible, else
+ * extension_ui {invalidate} from this manager for this extension and UI: `draw` now when the page is visible, else
  * once it is visible again. At most once a second.
  */
-function useInvalidate(extension: string, ui: string, draw: () => void, skipHello?: () => boolean) {
+function useInvalidate(manager: string | undefined, extension: string, ui: string, draw: () => void, skipHello?: () => boolean) {
   const drawRef = useRef(draw);
   drawRef.current = draw;
   const skipHelloRef = useRef(skipHello);
@@ -96,7 +104,7 @@ function useInvalidate(extension: string, ui: string, draw: () => void, skipHell
       else timer = setTimeout(fire, wait);
     };
     const off = onHubEvent("extension_ui", (msg) => {
-      if (msg.invalidate !== true || extIdOf(msg) !== extension) return;
+      if (msg.invalidate !== true || messageManager(msg) !== manager || extIdOf(msg) !== extension) return;
       const id = typeof msg.id === "string" ? msg.id : "";
       if (id && id !== ui) return;
       now();
@@ -122,7 +130,7 @@ function useInvalidate(extension: string, ui: string, draw: () => void, skipHell
       clearTimeout(timer);
       document.removeEventListener("visibilitychange", shown);
     };
-  }, [extension, ui]);
+  }, [manager, extension, ui]);
 }
 
 /** An object without one key (the same object when it does not have it). */
@@ -142,6 +150,11 @@ function keepFlying(c: Record<string, string>, flying: Map<string, unknown>): Re
 /** Where a pushed page opens when the view cannot hold a stack (a card, a section on another page): the full page. */
 export function pageHref(extension: string, ui: string, state?: string): string {
   return `/extension/${encodeURIComponent(extension)}/${encodeURIComponent(ui)}${state ? `?state=${encodeURIComponent(state)}` : ""}`;
+}
+
+export function openOwnExtensionSettings(extension: string, manager: string, { prefill }: ExtensionSettingsIntent, client?: ScopedAssistantClient) {
+  const href = client?.settingsUrl("extensions", extension) ?? settingsHref("extensions", extension, false, manager);
+  navigate(prefill === undefined ? href : `${href}&set=${encodeURIComponent(prefill)}`);
 }
 
 /**
@@ -168,16 +181,35 @@ function wireFallbackReset() {
 }
 // The native stream page and its schema validator are a chunk of their own: most pages are drawn over HTTP and never need it.
 const NativeExtensionUI = lazyPage(() => import("./NativeExtensionUI").then((m) => m.NativeExtensionUI));
-export function ExtensionUI({ remember, ...props }: Parameters<typeof LegacyExtensionUI>[0] & {
+type ExtensionUIProps = Parameters<typeof LegacyExtensionUI>[0] & {
   /** A full page, or a card on Overview (`compact`, #11091): drawn at once from its last view while the extension draws
    *  it again (lib/extension-view-cache.ts). */
   remember?: boolean;
-}) {
+};
+
+export function ExtensionUI({ client, manager, ...props }: ExtensionUIProps) {
+  const defaultId = useKnownDefault();
+  const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, () => "offline");
+  const explicit = client?.managerId ?? manager;
+  const target = explicit ?? (defaultId || undefined);
+  const firstDefault = useRef(defaultId);
+  if (!firstDefault.current) firstDefault.current = defaultId;
+  // The first roster can name the default after an implicit HTTP page was already edited.
+  const mountManager = explicit ?? (defaultId === firstDefault.current ? "" : defaultId);
+  const hub = globalThis.location?.origin + BASE;
+  const partition = JSON.stringify([hub, owner, target]);
+  const key = JSON.stringify([hub, owner, mountManager, client?.key, props.extension, props.ui, props.state ?? ""]);
+  return (
+    <ExtensionOwnerScope owner={props.extension} partition={partition}>
+      <ExtensionView key={key} {...props} client={client} manager={explicit} target={target} partition={partition} />
+    </ExtensionOwnerScope>
+  );
+}
+
+function ExtensionView({ remember, target, partition, ...props }: ExtensionUIProps & { target?: string; partition: string }) {
   const supported = useStore((s) => canTryUIStream(s.features));
   const known = useStore((s) => s.features.length > 0);
-  const defaultId = useKnownDefault();
   const group = useStore((s) => s.mesh?.find((h) => h.self)?.hub_id) ?? (typeof location !== "undefined" ? location.origin : "offline");
-  const owner = typeof localStorage !== "undefined" ? credentialOwner() : "offline";
   const ready = useSyncExternalStore(onAppSocket, appSocketReady, appSocketReady);
   const negotiated = useRef(false);
   const [legacyNegotiation, setLegacyNegotiation] = useState(false);
@@ -187,25 +219,21 @@ export function ExtensionUI({ remember, ...props }: Parameters<typeof LegacyExte
   // The manager's own pages (an id starting with "-": the subscription pages #2041, Dashboards #15017) are drawn over HTTP
   // only, so they have nothing to wait for the hello for either.
   const managerPage = httpOnlyUI(props.extension);
-  const baseHttp = legacyNegotiation || !supported || props.embedded || props.compact || otherManager(props.manager) || managerPage;
-  // The page's last view, until it is drawn again: one drawn with a UI version it may be drawn with now (before the hello
-  // either; over the socket also HTTP's, which a page the socket cannot draw falls back to) by the default's extension
-  // (before the roster, the last one drawn).
-  const page = remember ? JSON.stringify([props.extension, props.ui, props.state ?? "", currentLanguage()]) : "";
-  const httpOnly = known && baseHttp;
-  const kept = useMemo(() => {
-    if (!page) return null;
-    const [extension, ui, state, language] = JSON.parse(page) as string[];
-    return readKeptView({ extension, ui, state, language }, httpOnly ? [UI_VERSION] : [NATIVE_UI_VERSION, UI_VERSION], defaultId || undefined);
-  }, [page, httpOnly, defaultId]);
+  const httpOnly = !!(props.embedded || props.compact || otherManager(props.manager) || managerPage || legacyNegotiation || (known && !supported));
+  const language = currentLanguage();
+  const page = useMemo(() => remember ? { extension: props.extension, ui: props.ui, state: props.state ?? "", language } : null,
+    [remember, props.extension, props.ui, props.state, language]);
+  const scope = useMemo(() => remember ? feedCacheScope() : null, [remember]);
+  const kept = useMemo(() => page && target
+    ? readKeptView(page, httpOnly ? [UI_VERSION] : [NATIVE_UI_VERSION, UI_VERSION], target, scope)
+    : null, [page, httpOnly, target, scope]);
   // Pages whose last render used HTTP (cached with UI_VERSION) or that already fell back to HTTP in this session start
   // their HTTP render immediately instead of waiting for WebSocket hello, GET /managers, and a failing stream probe.
-  const fallbackKey = JSON.stringify([owner, group, props.extension, props.ui]);
+  const fallbackKey = JSON.stringify([partition, group, props.extension, props.ui]);
   const knownHttp = kept?.key.version === UI_VERSION || httpFallbacks.has(fallbackKey);
-  const mountKey = JSON.stringify([owner, group, props.extension, props.ui, props.state ?? "", props.manager ?? ""]);
-  const httpLocked = useRef("");
-  const lockedHttp = httpLocked.current === mountKey;
-  const http = lockedHttp || baseHttp || knownHttp;
+  const httpLocked = useRef(false);
+  const lockedHttp = httpLocked.current;
+  const http = lockedHttp || !supported || httpOnly || knownHttp;
   const waitingHello = !lockedHttp && !knownHttp && !managerPage && !props.embedded && !props.compact && typeof localStorage !== "undefined" && !!getToken() && !ready && !negotiated.current;
   useEffect(() => {
     if (!waitingHello || legacyNegotiation) return;
@@ -213,11 +241,9 @@ export function ExtensionUI({ remember, ...props }: Parameters<typeof LegacyExte
     return () => clearTimeout(timer);
   }, [waitingHello, legacyNegotiation]);
   const placeholder = kept ? <KeptView view={kept.view} native={kept.key.version === NATIVE_UI_VERSION} compact={props.compact} bare={props.bare} title={props.title} onWide={props.onWide} onTitle={props.onTitle} /> : undefined;
-  const onView = useCallback((view: UIView, version: number, manager = defaultId || (defaultKnown() ? defaultManager() : "")) => {
-    if (!page || !manager) return;
-    const [extension, ui, state, language] = JSON.parse(page) as string[];
-    keepView({ extension, ui, state, language, version, manager }, view);
-  }, [page, defaultId]);
+  const onView = useCallback((view: UIView, version: number, manager?: string) => {
+    if (page && manager) keepView({ ...page, version, manager }, view, scope);
+  }, [page, scope]);
   const onLegacyFallback = useCallback(() => {
     wireFallbackReset();
     httpFallbacks.add(fallbackKey);
@@ -227,13 +253,13 @@ export function ExtensionUI({ remember, ...props }: Parameters<typeof LegacyExte
   // mounts, retain it even if a late hello arrives: never allocate a second source page.
   if (waitingHello && !legacyNegotiation) return placeholder ?? <Loading />;
   if (http) {
-    httpLocked.current = mountKey;
+    httpLocked.current = true;
     return <LegacyExtensionUI {...props} {...keeps} />;
   }
   return (
     <PageBoundary page={`extension:${props.extension}/${props.ui}`}>
       <Suspense fallback={placeholder ?? <Loading />}>
-        <NativeExtensionUI key={JSON.stringify([owner, group, props.extension, props.ui, props.state ?? ""])} {...props} {...keeps} onLegacyFallback={onLegacyFallback} legacy={(page) => <LegacyExtensionUI {...page} />} />
+        <NativeExtensionUI key={group} {...props} {...keeps} manager={target} onLegacyFallback={onLegacyFallback} legacy={(page) => <LegacyExtensionUI {...page} />} />
       </Suspense>
     </PageBoundary>
   );
@@ -321,24 +347,29 @@ function KeptView({ view, native, compact, bare, title, onWide, onTitle }: { vie
   );
 }
 export function LegacyExtensionUI({
-  extension, ui, context, embedded, compact, bare, title, onUnsupported, onMissing, onFailed, revision, onOpenSource, pages, history: withHistory, state: firstState, onWide, onDepth, navigation, active = true, manager,
-  placeholder, onView, onTitle, openPage, onClose,
+  extension, ui, context, embedded, compact, bare, title, onUnsupported, onMissing, onFailed, revision, onOpenSource, pages, history: withHistory, state: firstState, onWide, onDepth, navigation, active = true, manager, client,
+  placeholder, onView, onTitle, openPage, onClose, setupOwner, missingView,
 }: {
   extension: string; ui: string; context?: UIContext; embedded?: boolean; compact?: boolean; bare?: boolean; title?: string;
-  /** Whose extension it is (another manager's inbox item or computer, docs/assistant/managers.md "Clients"); none: the default's. */
+  /** Whose extension it is (for example, an inbox item's or computer's manager). Omit to follow the default. */
   manager?: string;
+  client?: ScopedAssistantClient;
+  /** A direct page can recover from its first 404 by opening the owning installation's settings. */
+  setupOwner?: string; // empty until the direct page's default manager is known
+  /** Shown instead of the generic error card when the first draw returns 404 and the extension is not awaiting setup. */
+  missingView?: ReactNode;
   onUnsupported?: () => void; onMissing?: () => void; onFailed?: (e: unknown) => void; revision?: string; onOpenSource?: () => void;
   pages?: "stack" | "open"; history?: boolean; state?: string;
   /** A native/legacy mixed stack has one history owner; HTTP entries delegate navigation. */
   navigation?: { push: (page: UIPush) => void; pop: () => void };
   active?: boolean;
-  /** The view drawn needs a wide page (UI version 4: split, code, diffs) or not. */
+  /** The view drawn needs a wide page (split, columns, code, diffs, or canvas components such as graph, scene, map) or not. */
   onWide?: (wide: boolean) => void;
   /** How many pages deep its stack is, whenever that changes (Inbox Sources keeps its List / Relationships switch on the first). */
   onDepth?: (depth: number) => void;
   /** Drawn instead of the loading state until the first view is (the page's last view, ExtensionUI's `remember`). */
   placeholder?: ReactNode;
-  /** The first page drew a view not typed into, asked with UI `version` (by `manager`'s extension; none: the default's). */
+  /** The first page drew a view with UI `version`. An unscoped HTTP draw has no manager to cache it under. */
   onView?: (view: UIView, version: number, manager?: string) => void;
   /** The first page's title as its view (or the kept one) says it, each time it is drawn: the page around it titles its
    *  header with it (a Dashboards page, whose place is not listed unless pinned, #15017). */
@@ -348,17 +379,46 @@ export function LegacyExtensionUI({
   /** The first page asked to be taken off (a pop with nothing under it): the page around it closes. Without it, ignored. */
   onClose?: () => void;
 }) {
-  const [stack, setStack] = useState<UIPage[]>(() => [{ ui, ...(firstState ? { state: firstState } : {}) }]);
-  const linkManager = useLinkManager();
+  type StackEntry = UIPage & { id: number; initialState?: string };
+  const nextEntryId = useRef(1);
+  const [stack, setStack] = useState<StackEntry[]>(() => [
+    { id: 1, ui, ...(firstState ? { state: firstState, initialState: firstState } : {}) },
+  ]);
+  const stackRef = useRef(stack);
+  stackRef.current = stack;
+  const poppingRef = useRef<number | null>(null);
+  const linkOwner = useLinkManager();
+  const defaultId = useKnownDefault();
+  const owner = typeof localStorage === "undefined" ? "offline" : credentialOwner();
   const top = stack[stack.length - 1];
-  const [view, setView] = useState<UIView | null>(null);
-  const [error, setError] = useState("");
+  const depth = stack.length;
+  const pageKey = `${top.id}\n${depth}\n${top.ui}`;
+  const pageKeyRef = useRef(pageKey);
+  pageKeyRef.current = pageKey;
+  const ctxKey = `${context?.launcher ?? ""}\n${context?.machine ?? ""}\n${context?.item ?? ""}\n${context?.size ?? ""}`;
+  const targetKey = `${extension}\0${pageKey}\0${ctxKey}\0${client?.key ?? manager ?? ""}`;
+  const targetKeyRef = useRef(targetKey);
+  targetKeyRef.current = targetKey;
+  const [shownView, setShownView] = useState<{ key: string; view: UIView; manager?: string } | null>(null);
+  const shown = shownView?.key === targetKey ? shownView : null;
+  const view = shown?.view ?? null;
+  const viewManager = shown ? shown.manager : manager;
+  const linkManager = linkOwner ?? viewManager;
+  const patchItems = (items: UIItem[]) => {
+    setShownView((cur) => cur?.key === targetKey ? { ...cur, view: patchView(cur.view, items) } : cur);
+  };
+  const [failure, setFailure] = useState<{ message: string; checkSetup: boolean; notFound: boolean; attempt: number }>();
+  const error = failure?.message;
   const [unsupported, setUnsupported] = useState(false);
   const [loading, setLoading] = useState(false);
   const [values, setValues] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState("");
+  const busyReqRef = useRef(0);
+  const loadReqRef = useRef(0);
   // `done`: told whether the action asked about was done (a code component's act waits for it)
   const [confirming, setConfirming] = useState<{ action: UIAction; destructive: boolean; values?: Record<string, string>; control?: { c: UIRowControl; value: string }; done?: (ok: boolean) => void } | null>(null);
+  const confirmingRef = useRef(confirming);
+  confirmingRef.current = confirming;
   // UI version 6: a control's value the user chose, by its name, shown until the extension's answer is drawn; the ones on
   // their way more than a second (a small spinner); each control's request on its way and the latest change made meanwhile
   const [controls, setControls] = useState<Record<string, string>>({});
@@ -368,65 +428,153 @@ export function LegacyExtensionUI({
   const [query, setQuery] = useState(""); // the search box as typed
   const stateRef = useRef<string | undefined>(top.state);
   const drawnRef = useRef(false); // a view has been drawn
-  const ctxKey = `${context?.launcher ?? ""}\n${context?.machine ?? ""}\n${context?.item ?? ""}\n${context?.size ?? ""}`;
+  const asked = useRef(0);
+  const visitRef = useRef(0);
+  const inFlightRef = useRef(false);
+  const mountedRef = useRef(true);
+  const isCurrentPage = (
+    expectedKey: string,
+    expectedId: number | undefined,
+    expectedVisit: number,
+    expectedTarget: string,
+  ) =>
+    mountedRef.current
+    && owner === credentialOwner()
+    && visitRef.current === expectedVisit
+    && targetKeyRef.current === expectedTarget
+    && pageKeyRef.current === expectedKey
+    && stackRef.current.at(-1)?.id === expectedId;
   const mode = pages ?? (compact || embedded ? "open" : "stack");
-  const depth = stack.length;
-  const pageKey = `${depth}\n${top.ui}`;
+  useEffect(() => {
+    mountedRef.current = true;
+    const live = flight.current;
+    return () => {
+      mountedRef.current = false;
+      visitRef.current += 1;
+      asked.current += 1;
+      loadReqRef.current += 1;
+      inFlightRef.current = false;
+      live.forEach((f) => clearTimeout(f.timer));
+      live.clear();
+      if (confirmingRef.current) {
+        const pending = confirmingRef.current;
+        confirmingRef.current = null;
+        pending.done?.(false);
+      }
+    };
+  }, []);
   useEffect(() => onDepth?.(depth), [depth, onDepth]);
 
   // the first page follows the props (a different extension or page opened in the same place)
+  const propKey = `${extension}\0${ui}\0${firstState ?? ""}`;
+  const lastPropKey = useRef(propKey);
   useEffect(() => {
-    setStack([{ ui, ...(firstState ? { state: firstState } : {}) }]);
-  }, [extension, ui, firstState]);
+    if (lastPropKey.current === propKey) return;
+    lastPropKey.current = propKey;
+    visitRef.current += 1;
+    asked.current += 1;
+    poppingRef.current = null;
+    const entry: StackEntry = { id: ++nextEntryId.current, ui, ...(firstState ? { state: firstState, initialState: firstState } : {}) };
+    const next = [entry];
+    stackRef.current = next;
+    pageKeyRef.current = `${entry.id}\n1\n${entry.ui}`;
+    setStack(next);
+  }, [propKey, ui, firstState]);
 
   // keep: drawn again for the same thing, the fields typed into stay as typed
-  const show = (v: UIView, keep = false) => {
+  const show = (
+    v: UIView,
+    manager: string | undefined,
+    keep = false,
+    expectedKey = pageKeyRef.current,
+    expectedId = stackRef.current.at(-1)?.id,
+    expectedVisit = visitRef.current,
+    expectedTarget = targetKeyRef.current,
+  ) => {
+    const current = stackRef.current;
+    const lastIdx = current.length - 1;
+    const curTop = current[lastIdx];
+    if (!curTop || !isCurrentPage(expectedKey, expectedId, expectedVisit, expectedTarget)) return;
     // drawn again for the same page: the diffs loaded since stay (UI version 5)
-    setView((before) => (keep ? keepLoaded(before, v) : v));
+    setShownView((cur) => ({
+      key: expectedTarget, manager, view: keep ? keepLoaded(cur?.key === expectedTarget ? cur.view : null, v) : v,
+    }));
     const start = fieldValues(v);
     setValues((old) => (keep ? Object.fromEntries(Object.entries(start).map(([k, x]) => [k, old[k] ?? x])) : start));
-    stateRef.current = v.state;
+    const nextState = v.state ?? curTop.initialState;
+    stateRef.current = nextState;
+    const nextTitle = v.title || curTop.title;
+    if (curTop.state !== nextState || curTop.title !== nextTitle) {
+      const updated: StackEntry = { id: curTop.id, ui: curTop.ui };
+      if (curTop.initialState !== undefined) updated.initialState = curTop.initialState;
+      if (nextState !== undefined) updated.state = nextState;
+      if (nextTitle !== undefined) updated.title = nextTitle;
+      const nextStack = [...current.slice(0, lastIdx), updated];
+      stackRef.current = nextStack;
+      setStack(nextStack);
+    }
     drawnRef.current = true;
     // a control's choice stays only while its request is on its way: once answered, what the extension draws is shown
     setControls((c) => keepFlying(c, flight.current));
     if (!keep) setQuery(v.search?.value ?? "");
-    setError("");
+    setFailure(undefined);
     setUnsupported(false); // a view drawn is something here
     setDrawnAt(Date.now());
   };
   // Every request that draws the whole view (a draw, a press, a search) takes the next number when it leaves: an answer
   // whose number is not the latest any more is older than what was asked since (a press, another page, the next search)
   // and is not drawn, nor its error shown (#4931).
-  const asked = useRef(0);
-  const inFlightRef = useRef(false);
   const load = useCallback((keep?: boolean) => {
     const mine = ++asked.current;
+    const loadMine = ++loadReqRef.current;
+    const expectedKey = pageKey;
+    const expectedId = top.id;
+    const expectedVisit = visitRef.current;
+    const expectedTarget = targetKey;
+    const drawManager = manager ?? (defaultKnown() ? defaultManager() : undefined);
     inFlightRef.current = true;
     setLoading(true);
-    renderUI(extension, top.ui, context, stateRef.current, manager)
-      .then((v) => mine === asked.current && show(v, keep === true))
+    renderUI(extension, top.ui, context, stateRef.current, drawManager, client)
+      .then((v) => mine === asked.current && isCurrentPage(expectedKey, expectedId, expectedVisit, expectedTarget)
+        && show(v, drawManager, keep === true, expectedKey, expectedId, expectedVisit, expectedTarget))
       .catch((e) => {
-        if (mine !== asked.current) return;
+        if (mine !== asked.current || !isCurrentPage(expectedKey, expectedId, expectedVisit, expectedTarget)) return;
         if (isUnsupported(e)) (setUnsupported(true), onUnsupported?.());
         else if (onMissing && e instanceof ApiError && e.status === 404 && depth === 1) onMissing();
         else if (onFailed && !drawnRef.current) onFailed(e);
         else {
-          setError(errorText(e));
+          const notFound = !drawnRef.current && depth === 1 && e instanceof ApiError && e.status === 404;
+          setFailure({ message: errorText(e), attempt: mine, notFound, checkSetup: notFound && setupOwner !== undefined && !httpOnlyUI(extension) });
           setDrawnAt(Date.now()); // a failed refresh waits a whole interval too
         }
       })
       .finally(() => {
-        if (mine === asked.current) inFlightRef.current = false;
-        setLoading(false);
+        if (loadMine === loadReqRef.current) {
+          inFlightRef.current = false;
+          if (mountedRef.current) setLoading(false);
+        }
       });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [extension, pageKey, ctxKey, manager]);
+  }, [extension, pageKey, ctxKey, manager, client, owner]);
   // a new page (pushed, popped, another one): its own state, a fresh view
   useEffect(() => {
+    visitRef.current += 1;
     stateRef.current = top.state;
     drawnRef.current = false;
-    setView(null);
-    setError("");
+    flight.current.forEach((f) => clearTimeout(f.timer));
+    flight.current.clear();
+    if (confirmingRef.current) {
+      const pending = confirmingRef.current;
+      confirmingRef.current = null;
+      pending.done?.(false);
+      setConfirming(null);
+    }
+    busyReqRef.current = 0;
+    setBusy("");
+    setControls({});
+    setSlow({});
+    setShownView(null);
+    setFailure(undefined);
     setUnsupported(false); // "nothing here" was the page before's answer
     load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -444,12 +592,13 @@ export function LegacyExtensionUI({
   valuesNow.current = values;
   useEffect(() => {
     const start = fieldValues(view);
-    if (view && depth === 1 && Object.entries(start).every(([k, v]) => (valuesNow.current[k] ?? v) === v)) onView?.(view, UI_VERSION, manager);
-  }, [view, depth, onView, manager]);
-  useRefresh(active ? refreshDelay(view) : 0, drawnAt, () => {
-    if (!busy) load(true);
+    if (view && depth === 1 && Object.entries(start).every(([k, v]) => (valuesNow.current[k] ?? v) === v)) onView?.(view, UI_VERSION, viewManager);
+  }, [view, depth, onView, viewManager]);
+  useRefresh(active && !busy ? refreshDelay(view) : 0, drawnAt, () => {
+    if (!busy && !inFlightRef.current) load(true);
   });
   useInvalidate(
+    viewManager ?? (defaultId || undefined),
     extension,
     top.ui,
     () => {
@@ -470,42 +619,85 @@ export function LegacyExtensionUI({
   useEffect(() => {
     if (!historied) return;
     const onPop = (e: PopStateEvent) => {
+      poppingRef.current = null;
       const at = typeof (e.state as { extPage?: unknown } | null)?.extPage === "number" ? (e.state as { extPage: number }).extPage : 1;
-      setStack((s) => (at < s.length ? s.slice(0, Math.max(1, at)) : s));
+      const current = stackRef.current;
+      if (at >= current.length) return;
+      const next = current.slice(0, Math.max(1, at));
+      const nextTop = next[next.length - 1];
+      visitRef.current += 1;
+      asked.current += 1;
+      stackRef.current = next;
+      pageKeyRef.current = `${nextTop.id}\n${next.length}\n${nextTop.ui}`;
+      setStack(next);
     };
     addEventListener("popstate", onPop);
-    return () => removeEventListener("popstate", onPop);
+    return () => {
+      poppingRef.current = null;
+      removeEventListener("popstate", onPop);
+    };
   }, [historied]);
 
   const push = (p: UIPush) => {
     if (openPage?.(p)) return;
     if (navigation) { navigation.push(p); return; }
+    const current = stackRef.current;
+    const curTop = current[current.length - 1];
     if (mode === "open") {
-      navigate(pageHref(extension, p.ui || top.ui, p.state));
+      navigate(pageHref(extension, p.ui || curTop.ui, p.state));
       return;
     }
-    const next = pushPage(stack, p, top.ui);
-    if (historied && next.length > stack.length) {
+    const pushed = pushPage(current, p, curTop.ui);
+    const next: StackEntry[] = pushed.map((entry, idx) =>
+      idx === pushed.length - 1
+        ? { ...entry, id: ++nextEntryId.current, ...(entry.state !== undefined ? { initialState: entry.state } : {}) }
+        : current[idx] ?? { ...entry, id: ++nextEntryId.current, ...(entry.state !== undefined ? { initialState: entry.state } : {}) },
+    );
+    const nextTop = next[next.length - 1];
+    visitRef.current += 1;
+    asked.current += 1;
+    poppingRef.current = null;
+    if (historied && next.length > current.length) {
       // Pushing onto this stack from inside an open overlay (e.g. a Full screen map/graph stop) replaces the
       // overlay's entry without its markers so closing the overlay does not immediately history.back() off the new page.
       const nextState = { ...(withoutOverlayState(history.state) ?? {}), extPage: next.length };
       if (takeOverlayEntry()) history.replaceState(nextState, "", location.href);
       else history.pushState(nextState, "", location.href);
     }
+    stackRef.current = next;
+    pageKeyRef.current = `${nextTop.id}\n${next.length}\n${nextTop.ui}`;
     setStack(next);
   };
   const pop = () => {
     if (navigation) { navigation.pop(); return; }
-    if (stack.length <= 1) {
+    const current = stackRef.current;
+    if (current.length <= 1) {
       onClose?.();
       return;
     }
-    if (historied) history.back(); // the popstate above takes the page off
-    else setStack((s) => s.slice(0, -1));
+    if (historied) {
+      if (poppingRef.current === current.length) return;
+      poppingRef.current = current.length;
+      history.back(); // the popstate above takes the page off
+    } else {
+      const next = current.slice(0, -1);
+      const nextTop = next[next.length - 1];
+      visitRef.current += 1;
+      asked.current += 1;
+      stackRef.current = next;
+      pageKeyRef.current = `${nextTop.id}\n${next.length}\n${nextTop.ui}`;
+      setStack(next);
+    }
   };
 
   // resolves to whether the action was done: false when it did not go (a field not a number) or failed
   const run = async (action: UIAction, extra?: Record<string, string>): Promise<boolean> => {
+    // A full page may open an existing Persona session or to-do (#14617): route locally, like an assistant card.
+    // The hub only keeps session and task targets on extension pages; other forms still go through ui.action.
+    if (action.open) {
+      openTargetOf(action.open, linkManager);
+      return true;
+    }
     if (action.push) {
       push(action.push);
       return true;
@@ -520,34 +712,50 @@ export function LegacyExtensionUI({
         return false;
       }
     }
-    setBusy(action.id);
     const mine = ++asked.current;
+    if (inFlightRef.current) {
+      loadReqRef.current += 1;
+      inFlightRef.current = false;
+      setLoading(false);
+    }
+    busyReqRef.current = mine;
+    setBusy(action.id);
+    const actionOwner = viewManager ?? defaultManager();
+    const expectedKey = pageKey;
+    const expectedId = top.id;
+    const expectedVisit = visitRef.current;
+    const expectedTarget = targetKey;
     try {
-      const r = outcome(await actUI(extension, top.ui, action.id, { context, state: stateRef.current, values: sent, manager }), context?.item, extension);
+      const r = outcome(await actUI(extension, top.ui, action.id, { context, state: stateRef.current, values: sent, manager: viewManager, client }), context?.item, extension);
+      // Do not apply view updates or trigger navigation/open/pop/reload side effects after unmount or page switch.
+      const sameEntry = isCurrentPage(expectedKey, expectedId, expectedVisit, expectedTarget);
+      if (!sameEntry) return false;
       // what it says to do is still done; the view it answers only while nothing was asked since
       const latest = mine === asked.current;
-      if (r.view && latest) show(r.view, !!(extra && "q" in extra)); // a search keeps what is typed
-      if (r.items && latest) setView((v) => (v ? patchView(v, r.items) : v));
+      if (r.view && latest) show(r.view, viewManager, !!(extra && "q" in extra), expectedKey, expectedId, expectedVisit, expectedTarget); // a search keeps what is typed
+      if (r.items && latest) patchItems(r.items);
       if (r.toast) toast(r.toast, "ok");
       if (r.url) openLink(r.url, undefined, linkManager);
       if (r.track) navigate(r.track);
       if (r.source) onOpenSource?.();
-      // an extension's own settings (persona://settings/extensions/<id>) open in the app
-      if (r.settings) navigate(r.settings);
+      if (r.settings) openOwnExtensionSettings(extension, actionOwner, r.settings, client);
       // the subscription pages' Set Up with … (persona://ask): the text to the assistant's main conversation, which opens
-      if (r.ask) askAssistant(r.ask);
+      if (r.ask) askAssistant(r.ask, actionOwner);
+      // an extension's own quick prompt (persona://compose?prompt=<id>&text=<text>): into the main composer, not sent
+      if (r.compose) composeAssistant(r.compose);
       if (r.push) push(r.push);
       if (r.pop) pop();
-      if (r.reload) load();
+      if (r.reload && !r.push && !r.pop && isCurrentPage(expectedKey, expectedId, expectedVisit, expectedTarget)) load();
       return true;
     } catch (e) {
+      if (!isCurrentPage(expectedKey, expectedId, expectedVisit, expectedTarget)) return false;
       // an older one's "unsupported" does not take away a view drawn since; a press that failed still says so
       if (isUnsupported(e)) {
         if (mine === asked.current) (setUnsupported(true), onUnsupported?.());
       } else toast(t("settings-extensionview.action_failed", { error: errorText(e) }), "error");
       return false;
     } finally {
-      setBusy("");
+      if (mountedRef.current && busyReqRef.current === mine) setBusy("");
     }
   };
   // an action that does not hold the page (UI version 5: a diff's lines, a viewed mark, a diff loaded as it comes near):
@@ -556,19 +764,24 @@ export function LegacyExtensionUI({
     async (action: UIAction, extra?: Record<string, string>) => {
       // it does not take a number (it does not make a draw on its way older), but its view is not drawn over a newer one
       const at = asked.current;
+      const expectedKey = pageKey;
+      const expectedId = top.id;
+      const expectedVisit = visitRef.current;
+      const expectedTarget = targetKey;
       try {
-        const r = await actUI(extension, top.ui, action.id, { context, state: stateRef.current, values: { ...extra, ...action.values }, manager });
-        if (r.items?.length) setView((v) => (v ? patchView(v, r.items) : v));
-        if (r.view && at === asked.current) show(r.view, true);
+        const r = await actUI(extension, top.ui, action.id, { context, state: stateRef.current, values: { ...extra, ...action.values }, manager: viewManager, client });
+        if (!isCurrentPage(expectedKey, expectedId, expectedVisit, expectedTarget)) return null;
+        if (r.items?.length) patchItems(r.items);
+        if (r.view && at === asked.current) show(r.view, viewManager, true, expectedKey, expectedId, expectedVisit, expectedTarget);
         if (r.toast) toast(r.toast, "ok");
         return r;
       } catch (e) {
-        toast(t("settings-extensionview.action_failed", { error: errorText(e) }), "error");
+        if (isCurrentPage(expectedKey, expectedId, expectedVisit, expectedTarget)) toast(t("settings-extensionview.action_failed", { error: errorText(e) }), "error");
         return null;
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [extension, pageKey, ctxKey, manager],
+    [extension, pageKey, ctxKey, viewManager, client, owner],
   );
   // UI version 6: a control changed (docs/extensions/extensions.md "UI version 6" "Controls"). The new value shows at once; one
   // request per control is on its way at a time, a change made meanwhile goes after it (the latest only). The answer's
@@ -576,32 +789,41 @@ export function LegacyExtensionUI({
   // last value back and says why. A redraw meanwhile (invalidate, refresh) keeps the user's value until its own answer.
   const sendControl = async (c: UIRowControl, value: string) => {
     const entry: { timer: ReturnType<typeof setTimeout>; queued?: { c: UIRowControl; value: string } } = {
-      timer: setTimeout(() => setSlow((x) => ({ ...x, [c.name]: true })), 1000),
+      timer: setTimeout(() => {
+        if (mountedRef.current && flight.current.get(c.name) === entry) setSlow((x) => ({ ...x, [c.name]: true }));
+      }, 1000),
     };
     flight.current.set(c.name, entry);
     const at = asked.current;
+    const expectedKey = pageKey;
+    const expectedId = top.id;
+    const expectedVisit = visitRef.current;
+    const expectedTarget = targetKey;
     let r: ReturnType<typeof outcome> | null = null;
+    let failed: unknown = null;
     try {
-      r = outcome(await actUI(extension, top.ui, c.action.id, { context, state: stateRef.current, values: { ...c.action.values, [c.name]: value }, manager }), context?.item, extension);
+      r = outcome(await actUI(extension, top.ui, c.action.id, { context, state: stateRef.current, values: { ...c.action.values, [c.name]: value }, manager: viewManager, client }), context?.item, extension);
     } catch (e) {
-      toast(t("settings-extensionview.action_failed", { error: errorText(e) }), "error");
+      failed = e;
     }
     clearTimeout(entry.timer);
+    if (flight.current.get(c.name) === entry) flight.current.delete(c.name);
+    if (!isCurrentPage(expectedKey, expectedId, expectedVisit, expectedTarget)) return;
     setSlow((x) => without(x, c.name));
-    flight.current.delete(c.name);
-    // changed again while this one was on its way: the latest goes now, and stays shown
-    if (entry.queued) void sendControl(entry.queued.c, entry.queued.value);
+    if (failed !== null) toast(t("settings-extensionview.action_failed", { error: errorText(failed) }), "error");
+    // changed again while this one was on its way: the latest goes now, and stays shown (unless leaving this page)
+    if (entry.queued && !r?.push && !r?.pop) void sendControl(entry.queued.c, entry.queued.value);
     else if (!r) setControls((x) => without(x, c.name)); // failed: the extension's last value again
     if (!r) return;
     const applied = (!!r.view && at === asked.current) || !!r.items;
-    if (r.view && at === asked.current) show(r.view, true);
-    if (r.items) setView((v) => (v ? patchView(v, r.items) : v));
+    if (r.view && at === asked.current) show(r.view, viewManager, true, expectedKey, expectedId, expectedVisit, expectedTarget);
+    if (r.items) patchItems(r.items);
     if (applied && !entry.queued) setControls((x) => without(x, c.name));
     if (r.toast) toast(r.toast, "ok");
     if (r.url) openLink(r.url, undefined, linkManager);
     if (r.push) push(r.push);
     if (r.pop) pop();
-    if (r.reload || (r.view && at !== asked.current && !inFlightRef.current)) load(true);
+    if (!r.push && !r.pop && isCurrentPage(expectedKey, expectedId, expectedVisit, expectedTarget) && (r.reload || (r.view && at !== asked.current && !inFlightRef.current))) load(true);
   };
   const applyControl = (c: UIRowControl, value: string) => {
     setControls((x) => ({ ...x, [c.name]: value }));
@@ -615,10 +837,6 @@ export function LegacyExtensionUI({
     if (c.action.confirm?.trim()) setConfirming({ action: c.action, destructive: false, control: { c, value } });
     else applyControl(c, value);
   };
-  useEffect(() => {
-    const live = flight.current;
-    return () => live.forEach((f) => clearTimeout(f.timer));
-  }, []);
   // a hub picture that does not load may have outlived its token (15 minutes): the page is drawn again, which signs
   // anew; at most once a minute, so a picture that is gone for good does not keep drawing the page
   const imageRedraw = useRef(0);
@@ -643,7 +861,10 @@ export function LegacyExtensionUI({
     return run(action, extra);
   };
   const cancelConfirm = () => {
-    confirming?.done?.(false);
+    const pending = confirmingRef.current;
+    if (!pending) return;
+    confirmingRef.current = null;
+    pending.done?.(false);
     setConfirming(null);
   };
   // a segmented acts as soon as another choice is made: its own value goes along (the rest only when it submits)
@@ -754,16 +975,20 @@ export function LegacyExtensionUI({
         </div>
       )}
       {error && !compact && (
-        <div className={cx("flex flex-col items-center gap-2 px-6 text-center", embedded ? "rounded-control bg-inset py-4 shadow-hairline" : "rounded-card bg-surface py-8 shadow-card")}>
-          <span className="flex size-9 items-center justify-center rounded-[10px] bg-red-tint text-red">
-            <Icon name="extension" size={16} />
-          </span>
-          <p className="text-meta font-medium text-ink">{view ? t("settings-extensionview.update_failed") : t("settings-extensionview.draw_failed")}</p>
-          <p className="max-w-[420px] text-label leading-relaxed break-words text-ink-3 select-text">{error}</p>
-          <Button tone="secondary" icon="retry" busy={loading} onClick={() => load()}>
-            {t("settings-extensionview.retry")}
-          </Button>
-        </div>
+        <ExtensionSetupNotice key={JSON.stringify([failure.attempt, setupOwner])} check={failure.checkSetup} extension={extension} manager={setupOwner || undefined}>
+          {failure.notFound && missingView ? missingView : (
+            <div className={cx("flex flex-col items-center gap-2 px-6 text-center", embedded ? "rounded-control bg-inset py-4 shadow-hairline" : "rounded-card bg-surface py-8 shadow-card")}>
+              <span className="flex size-9 items-center justify-center rounded-[10px] bg-red-tint text-red">
+                <Icon name="extension" size={16} />
+              </span>
+              <p className="text-meta font-medium text-ink">{view ? t("settings-extensionview.update_failed") : t("settings-extensionview.draw_failed")}</p>
+              <p className="max-w-[420px] text-label leading-relaxed break-words text-ink-3 select-text">{error}</p>
+              <Button tone="secondary" icon="retry" busy={loading} onClick={() => load()}>
+                {t("settings-extensionview.retry")}
+              </Button>
+            </div>
+          )}
+        </ExtensionSetupNotice>
       )}
       {view && (
         <ReviewProvider view={isReview ? view : null} page={pageKey} fetch={fetchQuiet}>
@@ -807,8 +1032,11 @@ export function LegacyExtensionUI({
               <Button
                 tone={confirming.destructive ? "danger" : "primary"}
                 onClick={() => {
-                  const { action: a, values: v, control, done } = confirming;
+                  const pending = confirmingRef.current;
+                  if (!pending) return;
+                  confirmingRef.current = null;
                   setConfirming(null);
+                  const { action: a, values: v, control, done } = pending;
                   if (control) applyControl(control.c, control.value);
                   else void run(a, v).then((ok) => done?.(ok));
                 }}
@@ -945,8 +1173,24 @@ function LauncherSection({ place, launcher, machine }: { place: UIPlace; launche
 
 /** Sends the subscription pages' Set Up with … text to the assistant's main conversation (Ask Persona), loading the
  *  outbox only then; a conversation that can't start says so. Inbox Sources' relationship view sends the same. */
-export function askAssistant(text: string) {
+export function askAssistant(text: string, assistantId: string) {
   void import("../../lib/outbox")
-    .then((m) => m.askPersona(text))
+    .then((m) => m.askPersonaOf(assistantId, text))
     .catch((e: unknown) => toast(t("settings-extensionview.action_failed", { error: errorText(e) }), "error"));
+}
+
+/** Puts one of an extension's quick prompts in the assistant's main composer, without sending it: the main
+ *  conversation opens on the computer it really runs on (main_machine_id, lib/feed-cache.ts), or the
+ *  new-conversation page when there is none yet, and the owner sends when ready. */
+export function composeAssistant(text: string) {
+  const a = getState().assistant;
+  const machine = mainConversationMachine(a);
+  if (a?.main && machine) {
+    sendDraft(`${machine}/${a.main}`, { type: "replace", text });
+    navigate(conversationPage(a.main, machine, chosenManager() ?? undefined));
+    return;
+  }
+  sendDraft("persona-new", { type: "replace", text });
+  const onStarter = typeof location !== "undefined" && (location.pathname === "/persona/new" || (location.pathname === "/persona" && !a?.main));
+  if (!onStarter) navigate("/persona/new");
 }

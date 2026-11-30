@@ -18,12 +18,13 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// herdrCoreHost is herdr-core (hc), the runtime behind the Herdr desktop app (docs/plans/plan-orca-support.md "herdr-core
+// herdrCoreHost is herdr-core (hc), the runtime behind the Herdr desktop app (docs/integrations/herdr-core.md "herdr-core
 // host"). A pane is a terminal, its id the terminal's address ("t7"), which a core never gives to another terminal.
 // Listing, state, plain-text reads, prompts and keys, process → session, events, closing; starting and renaming through
 // the app's layout document (hostherdrcore_launch.go). No colors, no typing without submitting, no live stream.
 type herdrCoreHost struct {
-	c *herdrcore.Client
+	c         *herdrcore.Client
+	listProcs func(context.Context) (map[int]proc, error) // nil uses listProcs; overridden in tests
 
 	mu       sync.Mutex
 	failedAt time.Time // when the last terminal.list failed (failErr), for Agents right after a failed Snapshot
@@ -99,7 +100,7 @@ func (h *herdrCoreHost) terminals(ctx context.Context) ([]herdrcore.Terminal, er
 			out = append(out, t)
 		}
 	}
-	agentForegrounds(out)
+	agentForegrounds(ctx, out, h.listProcs)
 	return out, nil
 }
 
@@ -110,7 +111,7 @@ func (h *herdrCoreHost) get(ctx context.Context, terminal string) (*herdrcore.Te
 		return nil, err
 	}
 	one := []herdrcore.Terminal{*t}
-	agentForegrounds(one)
+	agentForegrounds(ctx, one, h.listProcs)
 	return &one[0], nil
 }
 
@@ -287,21 +288,26 @@ func (h *herdrCoreHost) Prompt(ctx context.Context, pane host.PaneRef, text stri
 		return inputErr(err)
 	}
 	if fromTerminal(*t).Agent == "" {
-		return host.Mark(fmt.Errorf("herdr-core: no agent runs in %s any more", pane.ID), host.ErrNotDelivered)
+		err := host.Mark(fmt.Errorf("herdr-core: no agent runs in %s any more", pane.ID), host.ErrNotDelivered)
+		if t.State != "live" || (t.Foreground != nil && isShell(t.Foreground)) {
+			return host.Mark(err, errTerminalFinished)
+		}
+		return err
 	}
 	return inputErr(h.c.Send(ctx, pane.ID, text))
 }
 
 // inputErr marks the herdr-core refusals that typed nothing (host.ErrNotDelivered): a program reporting a dialog
-// (blocked, also host.ErrDialogOpen), a status that changed, a terminal not ready, finished or gone.
+// (blocked, also host.ErrDialogOpen), a finished or missing terminal (also errTerminalFinished), or a transient refusal.
 func inputErr(err error) error {
 	switch {
 	case err == nil:
 		return nil
 	case herdrcore.IsKind(err, "blocked"):
 		return host.Mark(host.Mark(err, host.ErrNotDelivered), host.ErrDialogOpen)
-	case herdrcore.IsKind(err, "status_mismatch"), herdrcore.IsKind(err, "unavailable"), herdrcore.IsKind(err, "finished"),
-		herdrcore.IsKind(err, "not_found"), errors.Is(err, herdrcore.ErrNoSocket):
+	case herdrcore.IsKind(err, "finished"), herdrcore.IsKind(err, "not_found"):
+		return host.Mark(host.Mark(hcErr(err), host.ErrNotDelivered), errTerminalFinished)
+	case herdrcore.IsKind(err, "status_mismatch"), herdrcore.IsKind(err, "unavailable"), errors.Is(err, herdrcore.ErrNoSocket):
 		return host.Mark(hcErr(err), host.ErrNotDelivered)
 	}
 	return err

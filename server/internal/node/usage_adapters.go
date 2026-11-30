@@ -24,6 +24,9 @@ type usageAdapter interface {
 	session(path string) string
 	// parser reads one file's lines.
 	parser() tokenuse.Parser
+	// startDir is the directory the session of the file at path started in, as its records say ("" when they do
+	// not): the first one they name (usage_dirs.go).
+	startDir(path string) string
 }
 
 // usageAdapters are the agents whose usage this node meters from files, in the order their files are read (a request
@@ -31,7 +34,7 @@ type usageAdapter interface {
 func (n *Node) usageAdapters() []usageAdapter {
 	return []usageAdapter{claudeUsage{}, codexUsage{tokenuse.Codex, (*Node).meteredCodexHomes},
 		codexUsage{tokenuse.Traex, func(n *Node) []string { return []string{n.traexHome()} }},
-		piUsageFiles{tokenuse.Pi, piAgentDir}, piUsageFiles{tokenuse.Omp, ompAgentDir}}
+		piUsageFiles{tokenuse.Pi, piAgentDir}, piUsageFiles{tokenuse.Omp, ompAgentDir}, agyUsage{}}
 }
 
 // usageAgents are the agents this node meters, by file and by query.
@@ -55,6 +58,21 @@ func (claudeUsage) paths(n *Node, _ time.Time) []string { return n.projectTransc
 func (claudeUsage) parser() tokenuse.Parser             { return tokenuse.ClaudeParser() }
 func (claudeUsage) session(path string) string          { return claudeUsageSession(path) }
 
+// startDir: the session's own transcript's first directory for a subagent's or a workflow agent's file too (theirs
+// is where the session was when it started them); the file's own when that transcript is gone.
+func (claudeUsage) startDir(path string) string {
+	session := claudeUsageSession(path)
+	for dir := filepath.Dir(path); dir != filepath.Dir(dir); dir = filepath.Dir(dir) {
+		if filepath.Base(dir) == session {
+			if cwd := headCwd(filepath.Join(filepath.Dir(dir), session+".jsonl")); cwd != "" {
+				return cwd
+			}
+			break
+		}
+	}
+	return headCwd(path)
+}
+
 // claudeUsageSession is a Claude Code transcript's session: its name (<id>.jsonl), the session folder over a
 // subagent's (<id>/subagents/agent-….jsonl) or a workflow run's agent's (<id>/subagents/workflows/<run>/agent-….jsonl).
 func claudeUsageSession(path string) string {
@@ -77,6 +95,9 @@ type codexUsage struct {
 
 func (c codexUsage) agent() string           { return c.name }
 func (c codexUsage) parser() tokenuse.Parser { return tokenuse.CodexParser(c.name) }
+
+// startDir: the rollout's session_meta's cwd.
+func (codexUsage) startDir(path string) string { return headCwd(path) }
 
 func (c codexUsage) paths(n *Node, since time.Time) []string {
 	var out []string
@@ -134,6 +155,9 @@ type piUsageFiles struct {
 func (p piUsageFiles) agent() string           { return p.name }
 func (p piUsageFiles) parser() tokenuse.Parser { return tokenuse.PiParser(p.name) }
 
+// startDir: the session header's cwd.
+func (piUsageFiles) startDir(path string) string { return headCwd(path) }
+
 func (p piUsageFiles) paths(n *Node, _ time.Time) []string {
 	if n.sessionScope != nil {
 		return nil
@@ -158,4 +182,108 @@ func piAgentDir(home string) string {
 		return d
 	}
 	return filepath.Join(home, ".pi", "agent")
+}
+
+// agyUsage: Antigravity (agy) conversation transcripts under each known data root
+// (<root>/brain/<conversation>/.system_generated/logs/transcript.jsonl, falling back to transcript_full.jsonl).
+// A node bound to a session scope reads none.
+type agyUsage struct{}
+
+func (agyUsage) agent() string           { return agyAgent }
+func (agyUsage) parser() tokenuse.Parser { return tokenuse.NewAgyParser() }
+
+// agyUsageRoots returns the default agy data root plus any extra multi-account roots discovered by the node.
+func (n *Node) agyUsageRoots() []string {
+	def := n.agyDataRoot()
+	n.agyRoots.mu.Lock()
+	extra := append([]string(nil), n.agyRoots.extra...)
+	n.agyRoots.mu.Unlock()
+	var out []string
+	seen := map[string]bool{}
+	for _, root := range append([]string{def}, extra...) {
+		if root == "" {
+			continue
+		}
+		key := root
+		if real, err := filepath.EvalSymlinks(root); err == nil {
+			key = real
+		}
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, root)
+	}
+	return out
+}
+
+func (agyUsage) paths(n *Node, _ time.Time) []string {
+	if n.sessionScope != nil {
+		return nil
+	}
+	var out []string
+	seen := map[string]bool{}
+	compactRel := filepath.FromSlash(agyTranscriptPath)
+	fullRel := filepath.FromSlash(agyFullTranscriptPath)
+	for _, root := range n.agyUsageRoots() {
+		brainDir := filepath.Join(root, "brain")
+		entries, err := os.ReadDir(brainDir)
+		if err != nil {
+			continue
+		}
+		for _, entry := range entries {
+			name := entry.Name()
+			if !entry.IsDir() || strings.HasPrefix(name, ".") {
+				continue
+			}
+			convDir := filepath.Join(brainDir, name)
+			candidate := filepath.Join(convDir, compactRel)
+			if st, err := os.Stat(candidate); err != nil || !st.Mode().IsRegular() {
+				candidate = filepath.Join(convDir, fullRel)
+				if st, err := os.Stat(candidate); err != nil || !st.Mode().IsRegular() {
+					continue
+				}
+			}
+			if !seen[candidate] {
+				seen[candidate] = true
+				out = append(out, candidate)
+			}
+		}
+	}
+	return out
+}
+
+// agyUsageConvDir returns the conversation directory (<root>/brain/<id>) for a transcript path.
+func agyUsageConvDir(path string) string {
+	logs := filepath.Dir(path)
+	if filepath.Base(logs) != "logs" {
+		return ""
+	}
+	sysgen := filepath.Dir(logs)
+	if filepath.Base(sysgen) != ".system_generated" {
+		return ""
+	}
+	convDir := filepath.Dir(sysgen)
+	if filepath.Base(filepath.Dir(convDir)) != "brain" {
+		return ""
+	}
+	return convDir
+}
+
+// session returns the Persona session id ("agy-<conversation>") so launcher and start-dir state lookups match.
+func (agyUsage) session(path string) string {
+	convDir := agyUsageConvDir(path)
+	if convDir == "" {
+		return ""
+	}
+	return agyAgent + "-" + filepath.Base(convDir)
+}
+
+// startDir reads the conversation's .persona-session.json cwd when present.
+func (agyUsage) startDir(path string) string {
+	convDir := agyUsageConvDir(path)
+	if convDir == "" {
+		return ""
+	}
+	return headCwd(filepath.Join(convDir, ".persona-session.json"))
 }

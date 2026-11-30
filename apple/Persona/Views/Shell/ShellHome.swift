@@ -235,6 +235,9 @@ struct ShellNeedsYou: View {
         #endif
         // The current assistant's, as its Agents and Inbox pages list them.
         let agents = model.scopedInteractions.filter { !model.isMuted($0.sessionKey) }.map(Line.agent)
+        #if os(iOS)
+        if model.hiddenNavigationPages.contains(.inbox) { return agents }
+        #endif
         let inbox = InboxStore.shared.scopedItems
             .filter { !$0.isDone && $0.triage == .action }
             .sorted { ($0.updatedAt ?? .distantPast) > ($1.updatedAt ?? .distantPast) }
@@ -462,6 +465,7 @@ struct ShellDestinations: ViewModifier {
                     // Last: in the shell this must override a split page's `navigationBarBackButtonHidden(false)`.
                     routed(place(route).modifier(FirstPage(on: !agentRoutes)).modifier(ShellPlaceRoot()))
                 }
+                .navigationDestination(for: AssistantProfileRoute.self) { routed($0.destination) }
                 .modifier(InboxDestinations(accounts: accounts.accounts, inboxChat: routeChat, openFeishu: { path.append($0) }))
                 .modifier(AgentRoutes(path: $path, on: agentRoutes, chat: routeChat, openFeishu: { path.append($0) }))
                 .navigationDestination(for: InboxChatRoute.self) { r in routed(ChatView(key: r.key, itemManager: r.manager).id(r.key)) }

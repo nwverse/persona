@@ -61,6 +61,7 @@ func (f *fakeDevices) MachineResources(string) (*proto.Machine, *proto.MetricSam
 }
 func (f *fakeDevices) List() []devices.Summary                 { return nil }
 func (f *fakeDevices) Summary(string) (devices.Summary, bool)  { return devices.Summary{}, false }
+func (f *fakeDevices) ConnectedNodeIDs() []string              { return nil }
 func (f *fakeDevices) Canonical(id string) string              { return id }
 func (f *fakeDevices) Sessions(string) ([]proto.Session, bool) { return nil, false }
 func (f *fakeDevices) AppendSessions(dst []proto.Session, _ string) ([]proto.Session, bool) {
@@ -81,6 +82,8 @@ func (f *fakeDevices) CapacitySnapshot(context.Context) proto.CapacitySnapshot {
 func (f *fakeDevices) UsageAccounts(context.Context) []proto.UsageAccount { return nil }
 
 func (f *fakeDevices) GatewayRetryAt(string, string, time.Time) time.Time { return time.Time{} }
+
+func (f *fakeDevices) UsageGatewayAccounts() proto.GatewayAccounts { return proto.GatewayAccounts{} }
 
 func (f *fakeDevices) Follow(context.Context, string, string, bool) error   { return nil }
 func (f *fakeDevices) SetAttention(link.Attention)                          {}

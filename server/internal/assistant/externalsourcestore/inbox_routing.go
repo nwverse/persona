@@ -1,9 +1,11 @@
 package externalsourcestore
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -79,25 +81,72 @@ func (s *Store) SaveExternalInboxItems(ctx context.Context, rows []db.InboxRow, 
 		}
 		var batch pgx.Batch
 		for _, event := range events {
+			// The ID derives from (ref, event_id), so either conflict is a duplicate. The composite target can miss concurrent primary-key conflicts.
 			batch.Queue(`
 				INSERT INTO assistant_external_inbox_events (id, external_ref, event_id, input, received_at, ready_at)
 				VALUES ($1, $2, $3, $4, $5, $5)
-				ON CONFLICT (external_ref, event_id) DO NOTHING`, event.Key, event.Ref, event.EventID, event, now)
+				ON CONFLICT DO NOTHING`, event.Key, event.Ref, event.EventID, event, now)
 		}
 		return tx.SendBatch(ctx, &batch).Close()
 	})
 }
 
-// WithExternalInboxSweep serializes planning and delivery across overlapping manager
-// processes. The lock's transaction holds no rows while the worker calls a model or node.
-func (s *Store) WithExternalInboxSweep(ctx context.Context, run func() error) error {
-	return s.database.Transaction(ctx, func(tx pgx.Tx) error {
-		var locked bool
-		if err := tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock(15517, 0)`).Scan(&locked); err != nil || !locked {
-			return err
+var errReceiptTaken = errors.New("another route owns the Inbox event")
+
+// ClaimLegacyExternalInbox uses the same receipt key as scoped routing. A legacy
+// receipt is complete from the scoped worker's point of view. Only the original
+// Inbox version and recipient can retry it, through the legacy delivery path.
+func (s *Store) ClaimLegacyExternalInbox(ctx context.Context, events []assistantwire.ExternalInboxEvent, owner string, now time.Time) (bool, error) {
+	ordered := slices.Clone(events)
+	slices.SortFunc(ordered, func(a, b assistantwire.ExternalInboxEvent) int { return cmp.Compare(a.Key, b.Key) })
+	err := s.database.Transaction(ctx, func(tx pgx.Tx) error {
+		for _, event := range ordered {
+			tag, err := tx.Exec(ctx, `
+				INSERT INTO assistant_external_inbox_events (id, external_ref, event_id, input, received_at, ready_at, completed)
+				VALUES ($1, $2, $3, jsonb_build_object('legacy_forward_claim', $4::text), $5, $5, TRUE)
+				ON CONFLICT DO NOTHING`, event.Key, event.Ref, event.EventID, owner, now)
+			if err != nil {
+				return err
+			}
+			if tag.RowsAffected() != 0 {
+				continue
+			}
+			var owns bool
+			err = tx.QueryRow(ctx, `
+				SELECT COALESCE(input->>'legacy_forward_claim' = $3, FALSE)
+				FROM assistant_external_inbox_events WHERE external_ref = $1 AND event_id = $2`,
+				event.Ref, event.EventID, owner).Scan(&owns)
+			if err != nil {
+				return err
+			}
+			if !owns {
+				return errReceiptTaken
+			}
 		}
-		return run()
+		return nil
 	})
+	if errors.Is(err, errReceiptTaken) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+const externalInboxSweepLeaseName = "persona.external_inbox_sweep"
+
+// AcquireExternalInboxSweepLease claims the named background lease that serializes external inbox
+// planning and delivery across overlapping manager processes without holding a DB transaction (#18578).
+func (s *Store) AcquireExternalInboxSweepLease(ctx context.Context, holder string, ttl time.Duration) (*db.ManagerBackgroundLease, error) {
+	return s.database.AcquireManagerBackgroundLease(ctx, externalInboxSweepLeaseName, holder, ttl)
+}
+
+// RenewExternalInboxSweepLease extends the active external inbox sweep lease between checkpoints.
+func (s *Store) RenewExternalInboxSweepLease(ctx context.Context, lease *db.ManagerBackgroundLease, ttl time.Duration) error {
+	return s.database.RenewManagerBackgroundLease(ctx, lease, ttl)
+}
+
+// ReleaseExternalInboxSweepLease releases the external inbox sweep lease held by this sweep.
+func (s *Store) ReleaseExternalInboxSweepLease(ctx context.Context, lease *db.ManagerBackgroundLease) error {
+	return s.database.ReleaseManagerBackgroundLease(ctx, lease)
 }
 
 func (s *Store) ReadyExternalInboxEvents(ctx context.Context, now time.Time, limit int) ([]assistantwire.ExternalInboxWork, error) {

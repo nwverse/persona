@@ -6,8 +6,9 @@ import { join } from "node:path";
 import { createHash } from "node:crypto";
 import { brotliCompressSync, brotliDecompressSync, constants, gzipSync } from "node:zlib";
 import { LANG_MATCHES, LANGS, preferredLanguage } from "./i18n";
+import { rememberHubModules } from "./core/module-hub-storage";
 import {
-  brotliCopies, BROTLI_MIN_SIZE, EXPORT_NAME_PLACEHOLDER, FIRST_SCREEN_LOW_ROOM, firstScreenBytes, firstScreenOverBudget, firstScreenRoom, gzipBytes,
+  brotliCopies, BROTLI_MIN_SIZE, EXPORT_NAME_PLACEHOLDER, FIRST_SCREEN_LOW_ROOM, firstScreenBytes, firstScreenOverBudget, firstScreenRoom, fontStartupScript, gzipBytes,
   HASH_PLACEHOLDER, idleImports, localeDirs, nameHashes, placeholderExportNames, placeholderHashes, preloadScript, standalonePages, startupGaps,
 } from "./startup-preload";
 
@@ -89,6 +90,46 @@ describe("startup preload script", () => {
       window.history.pushState(null, "", "/");
     }
   });
+
+  it("follows the hub's remembered module flags before a fresh hello", () => {
+    const key = `persona.modules.hub:${location.origin}`;
+    const app = [files.catalogs[preferredLanguage()], ...files.shared, ...files.app];
+    const screen = [files.catalogs[preferredLanguage()], ...files.shared, ...files.standalone.screen.files];
+    window.history.pushState(null, "", "/screen/mac");
+    try {
+      localStorage.setItem(key, JSON.stringify([]));
+      expect(run()).toEqual(app);
+      localStorage.setItem(key, JSON.stringify(["module.screen-share"]));
+      expect(run()).toEqual(screen);
+      localStorage.removeItem(key);
+      expect(run()).toEqual(screen);
+      localStorage.setItem(key, JSON.stringify(["modules"]));
+      expect(run()).toEqual(screen);
+      localStorage.setItem(key, "not json");
+      expect(run()).toEqual(screen);
+      vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => { throw new DOMException("Storage access denied", "SecurityError"); });
+      expect(run()).toEqual(screen);
+    } finally {
+      window.history.pushState(null, "", "/");
+    }
+  });
+
+  it("keeps remembered hub flags separate by origin and reverse-proxy base", () => {
+    const app = [files.catalogs[preferredLanguage()], ...files.shared, ...files.app];
+    const screen = [files.catalogs[preferredLanguage()], ...files.shared, ...files.standalone.screen.files];
+    window.history.pushState(null, "", "/persona/screen/mac");
+    try {
+      rememberHubModules(["modules"], location.origin, "/persona");
+      expect(localStorage.getItem(`persona.modules.hub:${location.origin}/persona`)).toBe("[]");
+      expect(run("/persona/")).toEqual(app);
+      rememberHubModules(["modules", "module.screen-share"], location.origin, "/persona");
+      expect(run("/persona/")).toEqual(screen);
+      rememberHubModules(["modules"], location.origin, "/other");
+      expect(run("/persona/")).toEqual(screen);
+    } finally {
+      window.history.pushState(null, "", "/");
+    }
+  });
 });
 
 describe("modules' pages of their own", () => {
@@ -104,6 +145,24 @@ describe("modules' pages of their own", () => {
     expect(standalonePages(dir)).toEqual([{ base: "live", module: "garden" }, { base: "yard", module: "garden" }]);
     rmSync(dir, { recursive: true });
   });
+});
+
+it("defers the font startup module until the app has committed and had a frame to paint", async () => {
+  const frame = vi.spyOn(window, "requestAnimationFrame").mockReturnValue(1);
+  const root = document.createElement("div");
+  root.id = "root";
+  document.body.appendChild(root);
+  try {
+    new Function(fontStartupScript("assets/fonts.js"))();
+    expect(frame).not.toHaveBeenCalled();
+    root.appendChild(document.createElement("main"));
+    await Promise.resolve();
+    expect(frame).toHaveBeenCalledTimes(1);
+    frame.mock.calls[0]![0](0);
+    expect(frame).toHaveBeenCalledTimes(2);
+  } finally {
+    root.remove();
+  }
 });
 
 describe("brotli copies", () => {
@@ -373,6 +432,13 @@ describe("idle tier", () => {
     expect(idleImports(host)).toEqual([]);
   });
 
+  it("loads AssistantCardBody and LiveCardBody only when a card mounts, outside the idle tier", () => {
+    const card = readFileSync(join(__dirname, "ui/AssistantCard.tsx"), "utf8");
+    expect(card).toContain('lazyPage(() => import("./AssistantCardBody").then((m) => m.AssistantCardBody))');
+    expect(card).toContain('lazyPage(() => import("./AssistantCardBody").then((m) => m.LiveCardBody))');
+    expect(idleImports(card)).toEqual([]);
+  });
+
   it("counts each file gzipped at the best level, or as it is under 1 KB", async () => {
     const dir = mkdtempSync(join(tmpdir(), "idle-gz-"));
     mkdirSync(join(dir, "assets"));
@@ -411,8 +477,8 @@ describe("startup catalog check", () => {
 
 describe("first-screen room", () => {
   it("says each language's count and the room left in the fullest", () => {
-    expect(firstScreenRoom([["en", 1000], ["ja", 1500], ["zh-Hans", 1200]], 4000)).toEqual({
-      line: "startup-preload: first screen en 1,000 B, ja 1,500 B, zh-Hans 1,200 B; 2,500 B left under FIRST_SCREEN_BUDGET (ja)",
+    expect(firstScreenRoom([["en", 1000], ["ja", 1500], ["zh-Hans", 1200]], 7000)).toEqual({
+      line: "startup-preload: first screen en 1,000 B, ja 1,500 B, zh-Hans 1,200 B; 5,500 B left under FIRST_SCREEN_BUDGET (ja)",
       low: false,
     });
   });
@@ -421,5 +487,15 @@ describe("first-screen room", () => {
     const room = firstScreenRoom([["en", 3000], ["ja", 3100]], 3100 + FIRST_SCREEN_LOW_ROOM - 1);
     expect(room.low).toBe(true);
     expect(room.line).toContain(`${(FIRST_SCREEN_LOW_ROOM - 1).toLocaleString("en-US")} B left under FIRST_SCREEN_BUDGET (ja), under FIRST_SCREEN_LOW_ROOM`);
+  });
+
+  it("uses a 3,000 B advisory and does not warn at or above it", () => {
+    expect(FIRST_SCREEN_LOW_ROOM).toBe(3000);
+    for (const room of [3000, 3001, 5000]) {
+      const result = firstScreenRoom([["en", 1000], ["ja", 2000]], 2000 + room);
+      expect(result.low).toBe(false);
+      expect(result.line).not.toContain("under FIRST_SCREEN_LOW_ROOM");
+    }
+    expect(firstScreenRoom([["en", 1000], ["ja", 2000]], 4999).line).toContain("under FIRST_SCREEN_LOW_ROOM (3,000 B)");
   });
 });

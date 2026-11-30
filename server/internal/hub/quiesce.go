@@ -132,7 +132,8 @@ func isWriteRequest(r *http.Request) bool {
 // authentication (a stranger is not told about the hub's state).
 func (h *Hub) quiesceGate(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !isWriteRequest(r) {
+		// Cancellation only registers intent in memory. The installer owns all writes.
+		if !isWriteRequest(r) || (r.Method == http.MethodPost && r.URL.Path == "/api/v1/hub/update/cancel") {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -194,6 +195,20 @@ func (g *assistantGate) unregister() (paused bool) {
 	}
 	g.running, g.exit, g.cancel = false, nil, nil
 	return g.paused
+}
+
+// restartIfRunning signals the running child assistant process to stop gracefully so
+// superviseAssistant restarts it. Returns false when paused or not running (#18578 PR-3).
+func (g *assistantGate) restartIfRunning() bool {
+	g.mu.Lock()
+	cancel := g.cancel
+	canRestart := g.running && !g.paused && cancel != nil
+	g.mu.Unlock()
+	if !canRestart {
+		return false
+	}
+	cancel()
+	return true
 }
 
 // pause stops the running child and keeps it stopped until resume.
@@ -270,6 +285,7 @@ func (h *Hub) resumeDevelopmentWriters() {
 	h.live.resumeWrites()
 	h.wakeClientOps()
 	h.push.resumeWrites()
+	h.resumePushGradingLayerReconcile()
 	h.resumePersonaTiers()
 	h.resumeMeshPersist()
 	h.resumeAssistantProfile()

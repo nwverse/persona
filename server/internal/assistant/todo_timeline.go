@@ -51,6 +51,9 @@ func (s *Service) todoTimelineRoutes() {
 	s.handle("GET /api/v1/todos/{id}/timeline", func(w http.ResponseWriter, r *http.Request) {
 		ctx, id, q := r.Context(), r.PathValue("id"), r.URL.Query()
 		ext := r.Header.Get(RoleHeader) == roleExtension
+		if f := s.todoItemCopyHook; f != nil {
+			f(id)
+		}
 		list, err := s.listedTodosOf(ctx, false, map[string]bool{id: true}) // loads the to-dos first
 		if err != nil {
 			apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)
@@ -60,7 +63,7 @@ func (s *Service) todoTimelineRoutes() {
 			apierr.WriteCode(w, http.StatusNotFound, "todo_not_found", i18n.Err("assistant-todos.not_found"))
 			return
 		}
-		sessions := s.todoFactsOf(ctx, list)[0].Sessions
+		sessions := s.todoFactsOf(ctx, list, s.location(ctx))[0].Sessions
 		list[0].Todo = s.withBrief(list[0].Todo) // as the item route lists it
 		raw, err := json.Marshal(list[0])
 		if err != nil {
@@ -71,6 +74,9 @@ func (s *Service) todoTimelineRoutes() {
 		if err != nil {
 			s.logf("todo %s: timeline: %v", id, err)
 			apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)
+			return
+		}
+		if ext && !s.extensionTodoAllowed(ctx, w, id, &list[0].Todo, sessionsReadMap(sessions)) {
 			return
 		}
 		limit, _ := strconv.Atoi(q.Get("limit"))
@@ -236,7 +242,7 @@ func (s *Service) todoFeed(ctx context.Context, id string, ext bool) ([]timeline
 			return nil, err
 		}
 		for _, r := range rows {
-			items = append(items, FeedItem{ID: r.ID, Conversation: r.Conversation, At: r.At, Kind: r.Kind, Body: r.Body})
+			items = append(items, FeedItem{ID: r.ID, Conversation: r.Conversation, At: r.At, Kind: r.Kind, Ref: cmp.Or(r.Ref, id), Body: r.Body})
 		}
 	} else {
 		s.tasks.mu.Lock()
@@ -251,9 +257,11 @@ func (s *Service) todoFeed(ctx context.Context, id string, ext bool) ([]timeline
 		slices.SortFunc(items, func(a, b FeedItem) int { return cmp.Or(b.At.Compare(a.At), strings.Compare(b.ID, a.ID)) })
 		items = items[:min(len(items), todoTimelineFeedCap)]
 	}
-	out := make([]timeline.FeedItem, len(items))
-	for i, it := range items {
-		out[i] = timeline.FeedItem{ID: it.ID, At: it.At, Kind: it.Kind, Body: it.Body}
+	out := make([]timeline.FeedItem, 0, len(items))
+	for _, it := range items {
+		if readTaskNotice(it).Kind != feedNotice {
+			out = append(out, timeline.FeedItem{ID: it.ID, At: it.At, Kind: it.Kind, Body: it.Body})
+		}
 	}
 	return out, nil
 }

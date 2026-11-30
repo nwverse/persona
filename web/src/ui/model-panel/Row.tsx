@@ -1,17 +1,19 @@
 // One row of the model panel's list (#5032, after Cindy's UnifiedModelRow), two lines. The first: the Agent's mark (#5497),
 // the model's name, a star and Customize that show under the pointer (or on keyboard focus, or always on a touch screen),
-// and on the right what a pick applies: the effort, ⚡ for Fast. The second: where it comes from (All,
+// and on the right what a pick applies: the effort and speed. The second: where it comes from (All,
 // Recent, Favorites) or what the model is (a provider's own view). The model that runs now has a whole-row fill and no
 // check mark. Enter or Space picks it, ← or a right-click opens its setup flyout. A name cut short shows the model's whole
 // ID as its second line (a touch screen has no tooltip), and a touch screen adds the full ID to the provider's line.
 import { useLayoutEffect, useRef, useState, type ButtonHTMLAttributes, type KeyboardEvent, type MouseEvent } from "react";
 import { t } from "../../i18n";
-import { priceTier, shownEffort, type PanelRow } from "../../lib/model-panel";
+import { priceTier, shownEffort, speedLabel, type PanelRow } from "../../lib/model-panel";
+import type { QuotaTone } from "../../lib/quota";
 import { effortTitle } from "../../lib/session-actions";
 import { agentName } from "../../lib/agent-kind";
 import { cx } from "../atoms";
 import { Icon, type IconName } from "../icons";
 import { ProviderMark } from "./ProviderMark";
+import { SpeedMark } from "./SpeedMark";
 
 // the row's small square buttons, shown under the pointer, on keyboard focus and always without hover
 const REVEAL = "opacity-0 group-hover/row:opacity-100 group-focus-visible/row:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100";
@@ -35,6 +37,12 @@ function RowButton({ icon, label, onClick, className, filled, disabled, ...rest 
   );
 }
 
+export interface RowRouteTag {
+  label: string;
+  quota?: { remaining: number; tone: QuotaTone };
+  title?: string;
+}
+
 interface RowProps {
   row: PanelRow;
   /** The second line ("" for none) and whether it is the model's description (capped at about 30 characters). */
@@ -47,6 +55,8 @@ interface RowProps {
   /** The panel's middle column (#12315): one tighter line, the effort and Fast left to the columns beside it, a check on
    *  the model that runs, a description kept for the tooltip. */
   dense?: boolean;
+  /** Compact right-aligned engine/quota cue shown in model-first view alongside dense rows. */
+  routeTag?: RowRouteTag;
   /** Why it can't be picked (its tooltip); undefined while it can. */
   blocked?: { reason: string };
   customizable: boolean;
@@ -65,7 +75,7 @@ interface RowProps {
   onForget?: () => void;
 }
 
-export function Row({ row, second, describes, keepSecond, asButton, dense, blocked, customizable, flyoutOpen, starred, starRemoves, frozen, onPick, onStar, onCustomize, onCustomizeKey, onForget }: RowProps) {
+export function Row({ row, second, describes, keepSecond, asButton, dense, routeTag, blocked, customizable, flyoutOpen, starred, starRemoves, frozen, onPick, onStar, onCustomize, onCustomizeKey, onForget }: RowProps) {
   const { model, provider } = row;
   const saved = row.kind === "favorite" || row.kind === "recent";
   const name = row.kind === "typed" ? t("ui-modelpanel.use_typed", { id: model.id }) : row.preset ? row.preset.name : row.kind === "favorite" || row.kind === "recent" ? `${provider.name} · ${model.name}` : model.name;
@@ -74,7 +84,15 @@ export function Row({ row, second, describes, keepSecond, asButton, dense, block
   const effort = shownEffort(row.setup, model);
   const tier = priceTier(model.price);
   // what the right side says, in words: "Claude Code · High · Fast"
-  const setupTitle = [agentName(provider.engine, provider.engineLabel), effort && effortTitle(effort), row.setup.fast && t("ui-modelpanel.fast_short")].filter(Boolean).join(" · ");
+  const speed = row.setup.speed && row.setup.speed !== "standard" ? row.setup.speed : undefined;
+  const speedName = speed && speedLabel(model.speeds?.find((choice) => choice.id === speed) ?? { id: speed });
+  const speedMark = speedName && (
+    <span data-row-speed title={speedName} aria-label={speedName} role="img" className="flex shrink-0 items-center gap-1 text-label text-ink-3">
+      <SpeedMark speed={speed} size={11} />
+      {speed !== "fast" && speedName}
+    </span>
+  );
+  const setupTitle = [agentName(provider.engine, provider.engineLabel), effort && effortTitle(effort), speedName].filter(Boolean).join(" · ");
   const off = Boolean(blocked) || Boolean(frozen);
   // the running model's row stays reachable while picks are off: its Customize still opens the flyout (effort, Fast), so it
   // is not announced as disabled (its pick is a no-op anyway, and Enter does nothing while blocked)
@@ -96,8 +114,8 @@ export function Row({ row, second, describes, keepSecond, asButton, dense, block
     ro.observe(el);
     return () => ro.disconnect();
   }, [name]);
-  // a typed ID's row is its ID already; a preset's second line describes it
-  const hasId = row.kind !== "typed" && row.kind !== "preset";
+  // a typed ID's row is its ID already; a preset's second line describes it; a provider-default row uses synthetic "default"
+  const hasId = row.kind !== "typed" && row.kind !== "preset" && !model.providerDefault;
   const idLine = hasId && cut ? "always" : hasId && !describes && model.id !== name ? "touch" : null;
   const idContext = describes ? provider.name : second || provider.name;
   const key = (e: KeyboardEvent<HTMLDivElement>) => {
@@ -152,6 +170,17 @@ export function Row({ row, second, describes, keepSecond, asButton, dense, block
         </span>
         <span ref={nameEl} title={row.kind === "typed" ? model.id : cut ? name : undefined} className={cx("min-w-0 truncate leading-5 font-medium", model.custom && stars && "font-mono")}>{name}</span>
         {row.latest && <span data-row-latest className="shrink-0 text-submeta leading-5 text-ink-3">{t("ui-modelpanel.latest")}</span>}
+        {row.kind === "model" && model.currentDefault && !model.providerDefault && (
+          <span
+            data-current-default-badge=""
+            className={cx(
+              "shrink-0 whitespace-nowrap rounded-full px-1.5 py-0.5 text-submeta font-medium shadow-hairline",
+              row.current ? "bg-surface text-ink-2" : "bg-inset text-ink-3",
+            )}
+          >
+            {t("ui-modelpanel.current_default")}
+          </span>
+        )}
         {tier && (
           <span data-price-tier={tier} aria-label={t("ui-modelpanel.price_tier", { tier })} title={t("ui-modelpanel.price_tier", { tier })} className="shrink-0 text-[11px] leading-none font-semibold tracking-[0.5px] text-ink-2">
             {"$".repeat(tier)}
@@ -186,12 +215,25 @@ export function Row({ row, second, describes, keepSecond, asButton, dense, block
           <RowButton icon="x" disabled={frozen} label={t("ui-modelpanel.forget", { id: model.id })} onClick={onForget} className={cx("text-ink-3 hover:text-ink-2", REVEAL)} />
         )}
         {dense ? (
-          row.current && <Icon name="check" size={14} stroke={2.5} className="ml-auto shrink-0 text-ink" />
+          <span className="ml-auto flex shrink-0 items-center gap-1.5">
+            {routeTag && (
+              <span data-row-route title={routeTag.title ?? routeTag.label} className="flex max-w-[120px] shrink items-center gap-1 truncate text-submeta text-ink-3">
+                <span className="truncate">{routeTag.label}</span>
+                {routeTag.quota && (
+                  <span className={cx("shrink-0 tabular-nums", routeTag.quota.tone === "red" ? "text-red" : routeTag.quota.tone === "orange" ? "text-orange" : "text-ink-3")}>
+                    {routeTag.quota.remaining}%
+                  </span>
+                )}
+              </span>
+            )}
+            {speedMark}
+            {row.current && <Icon name="check" size={14} stroke={2.5} className="shrink-0 text-ink" />}
+          </span>
         ) : (
           <span className="ml-auto flex shrink-0 items-center">
             <span title={setupTitle} data-row-setup className="flex max-w-[118px] shrink-0 items-center gap-1 truncate text-[12px] text-ink-3">
               {effort && <span className="truncate">{effortTitle(effort)}</span>}
-              {row.setup.fast && <Icon name="bolt" size={11} className="shrink-0 fill-current" />}
+              {speedMark}
             </span>
           </span>
         )}

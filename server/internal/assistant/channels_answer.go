@@ -26,17 +26,17 @@ func (s *Service) hasPending(ctx context.Context, machine, session string) bool 
 	})
 }
 
-// pendingIDs are the cards waiting for an answer now (nil when the hub could not be asked).
-func (s *Service) pendingIDs(ctx context.Context) map[string]bool {
+// pendingIDs maps each waiting card's ID to its occurrence timestamp (nil when the hub could not be asked).
+func (s *Service) pendingIDs(ctx context.Context) map[string]time.Time {
 	var res struct {
 		Interactions []proto.Interaction `json:"interactions"`
 	}
 	if err := s.call(ctx, DeviceAll, DeviceInteractionsList, map[string]any{}, &res); err != nil {
 		return nil
 	}
-	out := make(map[string]bool, len(res.Interactions))
+	out := make(map[string]time.Time, len(res.Interactions))
 	for _, ix := range res.Interactions {
-		out[ix.ID] = true
+		out[ix.ID] = ix.CreatedAt
 	}
 	return out
 }
@@ -155,7 +155,7 @@ func (s *Service) checkChannelRun(id string) (unrelated bool) {
 			return
 		}
 		if empty && res.Stopped == "" {
-			if !snap.Asked() && s.askAgain(ctx, r, prog, rd.Last) {
+			if !snap.Asked() && s.askAgain(ctx, r, prog, rd.Last, rd.History, rd.Rescanned) {
 				return
 			}
 			reason := s.noAnswerReason(look.Lang, res.Answer)
@@ -169,7 +169,7 @@ func (s *Service) checkChannelRun(id string) (unrelated bool) {
 // askAgain sends the conversation of a turn that ended without an answer (nothing, or a placeholder like "No
 // response requested.") a message asking for it, once; the run then waits for that turn. False when it was not
 // sent (a coding agent's conversation is not asked: the message would land in its work).
-func (s *Service) askAgain(ctx context.Context, r *channel.Run, prog *chanLive, last int) bool {
+func (s *Service) askAgain(ctx context.Context, r *channel.Run, prog *chanLive, last int, history string, renumbered bool) bool {
 	if r.TargetKind == channel.TargetAgent {
 		return false
 	}
@@ -199,7 +199,7 @@ func (s *Service) askAgain(ctx context.Context, r *channel.Run, prog *chanLive, 
 	s.logf("channels: %s: no answer this turn; asked the conversation again", r.ID)
 	c := &s.chans
 	c.mu.Lock()
-	r.AskAgain(last, id, channel.Probe(body), c.clock().UTC())
+	r.AskAgainIn(last, history, renumbered, id, channel.Probe(body), c.clock().UTC())
 	prog.unsettled, prog.checked, prog.notFound = time.Time{}, time.Time{}, false
 	s.saveChannelStateLocked()
 	c.mu.Unlock()
@@ -220,14 +220,15 @@ type busTranscript struct {
 	machine, session string
 }
 
-func (b busTranscript) ItemsAfter(ctx context.Context, after int) ([]proto.Item, bool, int, error) {
+func (b busTranscript) ItemsAfter(ctx context.Context, after int) ([]proto.Item, bool, int, string, error) {
 	var res struct {
 		Items     []proto.Item `json:"items"`
 		MoreAfter bool         `json:"more_after"`
 		ToSeq     int          `json:"to_seq"`
+		History   string       `json:"history"`
 	}
 	err := b.s.call(ctx, b.machine, DeviceSessionItems, map[string]any{"session_id": b.session, "after_seq": after, "lazy_images": true}, &res)
-	return res.Items, res.MoreAfter, res.ToSeq, err
+	return res.Items, res.MoreAfter, res.ToSeq, res.History, err
 }
 
 func (b busTranscript) Full(ctx context.Context, id string) (proto.Item, error) {
@@ -311,10 +312,10 @@ func (s *Service) finishChannelRun(r *channel.Run, res *channel.Result) (unrelat
 	c.mu.Lock()
 	prog.failing = time.Time{}
 	if res.Held {
-		r.Hold(res.Last, now.UTC())
+		r.HoldIn(res.Last, res.History, res.Rescanned, now.UTC())
 		prog.unsettled = time.Time{}
 		delete(r.Ext, "card") // the next turn gets its own progress message
-		for _, k := range []string{"cot", "cot_msg", "cot_para", "cot_calls", "cot_done", "cot_off"} {
+		for _, k := range []string{"cot", "cot_msg", "cot_para", "cot_calls", "cot_done", "cot_off", "cot_answer"} {
 			delete(r.Ext, k) // the next turn gets its own agent message (and asks for one again)
 		}
 		prog.steps, prog.live, prog.dirty = nil, "", false

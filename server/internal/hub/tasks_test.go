@@ -34,6 +34,8 @@ type taskNode struct {
 	gate chan struct{}
 	// items: what session.items answers (the agent's latest turn).
 	items []proto.Item
+	// prOwnership answers an independent GitHub ownership readback for a test PR.
+	prOwnership json.RawMessage
 }
 
 func (tn *taskNode) calls() (starts, sends []map[string]any) {
@@ -77,6 +79,10 @@ func connectTaskNode(t *testing.T, h *Hub, id string) *taskNode {
 			tn.sends = append(tn.sends, p)
 		case "session.items":
 			return map[string]any{"items": tn.items}, nil
+		case "git.pr":
+			if p["ownership"] == true && tn.prOwnership != nil {
+				return tn.prOwnership, nil
+			}
 		case "launchers.check":
 			return proto.LauncherCheck{OK: true, Agent: "claude", Answer: "ok"}, nil
 		}
@@ -574,8 +580,22 @@ func TestTaskPlanWaitsForTheUser(t *testing.T) {
 	if ts := taskTodos(h); len(ts) != 1 || ts[0].Title != "修 iPad 横屏崩溃" {
 		t.Fatalf("todos = %+v", ts)
 	}
-	if w := start(""); w.Code != http.StatusConflict {
-		t.Fatalf("second start: %d", w.Code)
+	retry := start("")
+	if retry.Code != http.StatusOK {
+		t.Fatalf("second start: %d %s", retry.Code, retry.Body)
+	}
+	var started struct{ Plan *assistant.TaskPlan }
+	if err := json.Unmarshal(retry.Body.Bytes(), &started); err != nil {
+		t.Fatal(err)
+	}
+	if started.Plan == nil || started.Plan.ID != id || started.Plan.State != "started" {
+		t.Fatalf("second start must return the started plan: %+v", started.Plan)
+	}
+	if starts, _ := tn.calls(); len(starts) != 1 {
+		t.Fatalf("session.start calls after second start = %d, want 1", len(starts))
+	}
+	if ts := taskTodos(h); len(ts) != 1 {
+		t.Fatalf("todos after second start = %+v, want 1", ts)
 	}
 	r := todoRequest("POST", "/api/v1/task-plans/"+id+"/dismiss", nil)
 	r.Header.Set("Authorization", "Bearer "+h.cfg.Token)

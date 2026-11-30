@@ -22,6 +22,8 @@ import (
 )
 
 type Hub struct {
+	// projectReview: wakes the owner-input relay (project_review.go).
+	projectReview projectReviewRelay
 	passwordLogin passwordLoginState
 	browserLogin  browserLoginState
 	// errs: the hub's own error reports on their way to the managers (error_reports.go).
@@ -48,14 +50,16 @@ type Hub struct {
 	// tests: replaces os.Hostname
 	hostname func() (string, error)
 
-	cfg     *Config
-	version string
-	build   update.Build // channel, build number, where updates come from (docs/operations/hub-update.md)
-	upd     *updater     // updating itself to the publisher's release (selfupdate.go)
+	cfg      *Config
+	version  string
+	build    update.Build    // channel, build number, where updates come from (docs/operations/hub-update.md)
+	upd      *updater        // updating itself to the publisher's release (selfupdate.go)
+	recovery recoveryService // read-only whole-install Recovery inventory (recovery_routes.go)
 	// quiesce and assistantProc pause the hub's own writers for a Web
 	// development snapshot (quiesce.go).
 	quiesce       writeQuiescer
 	assistantProc assistantGate
+	healthMon     healthMonitor // readiness & four-threshold self-heal circuit (#18578 PR-3)
 	// deviceFinishes: device sessions that ended while a snapshot paused
 	// writes, written on resume (devicesessions.go).
 	deviceFinishesMu      sync.Mutex
@@ -82,6 +86,7 @@ type Hub struct {
 	fsWatchForceMu       sync.Mutex
 	fsWatchForceByID     map[string]bool
 	push                 *Pusher
+	gradingReconcile     pushGradingLayerReconciler
 	agentWork            agentWork    // whether the manager is there to ask (agents_link.go)
 	store                Store        // nil in unit tests: nothing is persisted
 	lockTests            lockTestWake // wakes the lock test dispatcher when a test is scheduled (locktest.go)
@@ -103,6 +108,9 @@ type Hub struct {
 	mutesMu   sync.Mutex
 	mutesSend sync.Mutex // one send of the mutes to the managers at a time (fleet_link.go)
 	mutes     *Pins      // muted spaces / agents (no pushes); loaded from settings on first use
+	pinsMu    sync.Mutex
+	pinsSend  sync.Mutex // one send of the pins to the managers at a time (fleet_link.go)
+	pins      *Pins      // pinned spaces / agents; loaded from settings on first use
 
 	todoOwnersMu sync.RWMutex
 	todoOwners   map[string]string // todo id -> manager id
@@ -118,6 +126,9 @@ type Hub struct {
 	sessionsMu   sync.Mutex
 	sessionsSent map[string][]sentSession
 	listCache    runtimeList // opt-in indexed transport rows; initialized by the first paginated reader
+	// agentChanges: what each listed session's state was in that list, and the agent.changed events still to send the
+	// extensions (agent_changed.go); has its own lock, taken inside sessionsMu.
+	agentChanges agentChanges
 	// origins: what repository each listed directory holds, as its computer said when a catalog asked
 	// (sessions_catalog.go); has its own lock.
 	origins placeOrigins
@@ -143,6 +154,7 @@ type Hub struct {
 	deltas     map[[2]string]string
 	ttft       hubTTFTTracker
 	phoneTools map[string]db.PhoneToolRegistration
+	clientOS   map[string]string // credential -> latest client_hello.os.name ("iOS", "iPadOS", …); guarded by mu
 	calls      map[string]chan proto.ToolResult
 	wokeAt     map[string]time.Time // device -> last silent push to wake it for a tool call
 	live       *liveActivities      // the lock screen / Dynamic Island activity (liveactivity.go)
@@ -167,7 +179,8 @@ type Hub struct {
 	// reported is what the manager told of the nodes' interactions and the fleet (fleet_link.go).
 	reported fleetCache
 
-	ports portOpens // ports the user opened in the app (ports.go)
+	ports         portOpens          // ports the user opened in the app (ports.go)
+	previewOrigin previewOriginState // isolated wildcard-subdomain preview proxy (preview_origin.go)
 	// assistant: what the assistant (internal/assistant, its own process on the bus) last reported (assistant_link.go).
 	assistant assistantState
 	owners    ownerCache    // the default manager, kept a moment (ownership.go)
@@ -183,6 +196,7 @@ type Hub struct {
 
 	secret       secretState  // secretkey.go
 	devtok       devTokens    // device token lookups (devicetokens.go)
+	readonlyMu   sync.Mutex   // serializes active-cap checks on read-only session issuance (readonly_sessions.go)
 	shareIngress shareIngress // anonymous admission limits; no sharing business state
 	public       publicState  // TLS identity, listener and advertised addresses (public.go)
 	sends        sendLog      // messages being / just sent, by client_msg_id (send.go)
@@ -346,8 +360,10 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	}
 	h.push = newPusher(cfg.dir, h.store, h.logf)
 	h.push.quiesce = &h.quiesce
+	h.push.revoked = h.isDeviceRevoked
 	h.push.web = newWebPusher(h.store, h.logf) // browsers' subscriptions and the VAPID key, in the hub's settings (#7459)
 	h.push.web.quiesce = &h.quiesce
+	h.push.web.revoked = h.isDeviceRevoked
 	h.push.traffic = h.recordTraffic
 	h.push.desktopOnline = h.desktopOnline
 	h.push.desktopOpen = h.desktopOpen
@@ -357,6 +373,7 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	h.push.attention = h.attentionMode
 	h.push.privateOnly = cfg.Security.PrivateNetworkOnly          // own APNs key only, sealed (push.go relayed, push_send.go)
 	h.push.devicesChanged = func() { go h.fleetClientsChanged() } // a phone that takes MCP forms by push (fleet_link.go)
+	go h.projectReviewOwnerLoop(ctx)
 	go h.push.maintenanceLoop(ctx)
 	// The machines are the manager's to connect (devices_link.go); until it reports them they show as before a
 	// restart (what it handed over), before the assistant's process starts and takes that hand-over.
@@ -376,6 +393,7 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 		defer h.nodeWorkers.Done()
 		h.superviseAssistant(ctx)
 	}()
+	go h.healthMonitorLoop(ctx)
 	h.loadAssistantProfile(ctx) // the user's zone and the main conversation before the assistant reports (assistant_profile.go)
 	h.loadExtReport(ctx)        // what the apps saw of the extensions, until the manager reports (extensions_link.go)
 	go h.personaTiersLoop(ctx)
@@ -415,7 +433,7 @@ func (h *Hub) broadcastMachines() {
 		h.broadcastSessionListNotice()
 	}
 	h.machineEventsMu.Lock()
-	h.broadcast(map[string]any{"type": "machines", "machines": h.machineList()})
+	h.broadcast(proto.NewMachinesEvent(h.machineList()))
 	h.machineEventsMu.Unlock()
 	h.meshTouch() // a member's record says which of its computers the center can reach through it
 	h.assistantUpdated()
@@ -538,11 +556,29 @@ func (h *Hub) writePhoneTools(registration db.PhoneToolRegistration) {
 	}
 	registration.UpdatedAt = time.Now()
 	h.phoneTools[registration.DeviceID] = registration
+	dropReplacedPhoneToolsLocked(h.phoneTools, registration)
+}
+
+// dropReplacedPhoneToolsLocked forgets the registrations a device's newer one replaces: the same credential under
+// another device id. A reinstall keeps the credential (the keychain) but starts a new push id (UserDefaults), so the
+// old id's tools stayed listed for the model and drew its wakes, though no app offered them any more: a phone_* call
+// then answered that the iPhone was not connected while it was (ReplacePhoneTools deletes the same rows). The caller
+// holds h.mu.
+func dropReplacedPhoneToolsLocked(registrations map[string]db.PhoneToolRegistration, newer db.PhoneToolRegistration) {
+	if newer.CredentialID == "" {
+		return
+	}
+	for id, r := range registrations {
+		if id != newer.DeviceID && r.CredentialID == newer.CredentialID {
+			delete(registrations, id)
+		}
+	}
 }
 
 // phoneToolList is the phones' tools, one of each name (the longest description wins): what the manager lists
 // first for every conversation and agent (app.call phone, fleet_link.go).
 func (h *Hub) phoneToolList() []proto.Tool {
+	hints := h.phoneDeviceHints()
 	h.mu.Lock()
 	ids := make([]string, 0, len(h.phoneTools))
 	for id := range h.phoneTools {
@@ -552,7 +588,12 @@ func (h *Hub) phoneToolList() []proto.Tool {
 	var tools []proto.Tool
 	byName := map[string]int{}
 	for _, id := range ids {
-		for _, tool := range h.phoneTools[id].Tools {
+		reg := h.phoneTools[id]
+		isIPad := h.isRegIPadLocked(reg, hints)
+		for _, tool := range reg.Tools {
+			if isIPad && isPhoneHealthTool(tool.Name) {
+				continue
+			}
 			if i, ok := byName[tool.Name]; ok {
 				if len([]rune(tool.Description)) > len([]rune(tools[i].Description)) ||
 					(tool.Description == tools[i].Description && len(tool.InputSchema) > len(tools[i].InputSchema)) {
@@ -598,24 +639,34 @@ func (h *Hub) callPhoneWithWait(ctx context.Context, name string, args json.RawM
 		}
 	}
 	// Which device takes it (docs/apple/phone-tools.md "Which device takes a call"): the primary device the owner chose
-	// while it offers the tool, else the automatic order (phone_primary.go).
-	primary, primaryName, offers := h.primaryPhoneFor(name)
+	// while it offers the tool, else the automatic order (phone_primary.go). Health and workout tools skip iPadOS and
+	// prefer iOS (phone_health_route.go).
+	hints := h.phoneDeviceHints()
+	primary, primaryName, offers := h.primaryPhoneForWithHints(name, hints)
 	wakeFor := ""
 	if offers {
 		wakeFor = primary
 	}
-	c := h.phoneClientPreferring(name, wakeFor)
+	c := h.phoneClientPreferringWithHints(name, wakeFor, hints)
+	attemptedWake := false
 	if c == nil || (offers && c.device != primary) { // nobody connected takes it, or the primary device is not connected
 		switch {
 		case queue: // waits for the phone: with a primary device, for that one, even while another is connected
 			return h.enqueuePhoneWrite(ctx, name, args)
 		case phoneOnScreenTools[name]: // never woken for (#4192); a connected device stands in
 			if c == nil {
+				if isPhoneHealthTool(name) {
+					if ipadName, onlyIPad := h.onlyIPadConnectedForHealth(); onlyIPad {
+						return proto.TextResult(prompts.RenderPhoneHealthNoIOSDevice(prompts.PhoneHealthNoIOSDevice{Device: ipadName, Tool: name}), true)
+					}
+				}
 				return proto.TextResult(phoneNotOnScreen, true)
 			}
 		default:
 			c = nil
-			if woken := h.wakePhone(ctx, name, wakeFor); woken != nil {
+			var woken *client
+			woken, attemptedWake = h.wakePhone(ctx, name, wakeFor)
+			if woken != nil {
 				c = woken
 			} else if offers && ctx.Err() == nil {
 				// The primary device did not come: another connected device answers, unless the caller has gone
@@ -628,7 +679,19 @@ func (h *Hub) callPhoneWithWait(ctx context.Context, name string, args json.RawM
 		return proto.TextResult(prompts.RenderPhonePrimaryOffline(prompts.PhonePrimaryOffline{Primary: primaryName}), true)
 	}
 	if c == nil {
-		return proto.TextResult("The user's iPhone is not connected and did not wake up in the background: ask them to open the Persona app, then retry.", true)
+		if !attemptedWake {
+			if device, connected := h.connectedPhoneWithout(name); connected {
+				// A phone is connected and answers its other tools, but its app does not offer this one: the data source
+				// is off or not allowed there. "Not connected" sent the user to open an app that was already open.
+				return proto.TextResult(prompts.RenderPhoneToolNotOffered(prompts.PhoneToolNotOffered{Device: device, Tool: name}), true)
+			}
+			if isPhoneHealthTool(name) {
+				if ipadName, onlyIPad := h.onlyIPadConnectedForHealth(); onlyIPad {
+					return proto.TextResult(prompts.RenderPhoneHealthNoIOSDevice(prompts.PhoneHealthNoIOSDevice{Device: ipadName, Tool: name}), true)
+				}
+			}
+		}
+		return proto.TextResult(phoneNotConnected, true)
 	}
 	standIn := primary != "" && c.device != primary // a primary device is chosen, and another one answers
 	id := randomHex(8)
@@ -728,18 +791,67 @@ var phoneOnScreenTools = map[string]bool{
 const phoneNotOnScreen = "Persona is not open on the user's phone, and the phone lets only the app on screen use the " +
 	"clipboard or ask for Health access: ask the user to open Persona, then retry."
 
+// phoneNotConnected is a phone call's answer when no phone is connected and none woke up in the background.
+const phoneNotConnected = "The user's iPhone is not connected and did not wake up in the background: ask them to open the Persona app, then retry."
+
+// connectedPhoneWithout is the connected phone a call would pick were it not for the tool (real devices before
+// simulators, skipping iPadOS and preferring iOS for Health/workout tools, then the one active last): its name ("" when
+// it gave none), and whether it is connected without tool.
+func (h *Hub) connectedPhoneWithout(tool string) (string, bool) {
+	hints := h.phoneDeviceHints()
+	health := isPhoneHealthTool(tool)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	c := h.phoneClientMatchingLocked("", "", hints, health, health)
+	if c == nil || c.phoneToolNames[tool] {
+		return "", false
+	}
+	return c.name, true
+}
+
+// connectedPhoneIDsLocked are the push ids and credentials of the phones connected now. Waking one of them would
+// bring nothing: its app is already here, with the tools it offers. The caller holds h.mu.
+func (h *Hub) connectedPhoneIDsLocked() map[string]bool {
+	ids := map[string]bool{}
+	for c := range h.clients {
+		select {
+		case <-c.done:
+			continue
+		default:
+		}
+		if !c.phone {
+			continue
+		}
+		for _, id := range []string{c.phoneID, c.pushDevice, c.device} {
+			if id != "" {
+				ids[id] = true
+			}
+		}
+	}
+	return ids
+}
+
 // requestPhoneWake selects a provider and asks iOS to wake it without waiting for a connection.
 // It reports whether a provider can be woken, including when a recent request throttles this push.
 func (h *Hub) requestPhoneWake(name string) bool {
 	if !h.push.ready() {
 		return false
 	}
+	hints := h.phoneDeviceHints()
+	health := isPhoneHealthTool(name)
 	h.mu.Lock()
-	primary, offers := h.primaryPhoneLocked(name)
+	primary, offers := h.primaryPhoneLocked(name, hints)
+	connected := h.connectedPhoneIDsLocked()
 	var candidates []db.PhoneToolRegistration
 	for _, r := range h.phoneTools {
 		if r.Platform != "" && r.Platform != "ios" {
 			continue
+		}
+		if health && h.isRegIPadLocked(r, hints) {
+			continue // never wake an iPadOS device for Health/workout tools
+		}
+		if connected[r.DeviceID] || (r.CredentialID != "" && connected[r.CredentialID]) {
+			continue // already connected without the tool: a wake changes nothing, and the call would wait 20 s for it
 		}
 		if offers && r.CredentialID != primary { // with a primary device chosen, that one is woken (phone_primary.go)
 			continue
@@ -752,6 +864,12 @@ func (h *Hub) requestPhoneWake(name string) bool {
 		}
 	}
 	sort.Slice(candidates, func(i, j int) bool {
+		if health {
+			iosI, iosJ := h.isRegIOSPhoneLocked(candidates[i], hints), h.isRegIOSPhoneLocked(candidates[j], hints)
+			if iosI != iosJ {
+				return iosI
+			}
+		}
 		if candidates[i].UpdatedAt.Equal(candidates[j].UpdatedAt) {
 			return candidates[i].DeviceID < candidates[j].DeviceID
 		}
@@ -787,10 +905,11 @@ func (h *Hub) requestPhoneWake(name string) bool {
 }
 
 // wakePhone asks iOS to wake the app in the background (silent push) and waits briefly for it to connect: with primary
-// not empty, for the primary device's app (another device connecting does not end the wait), else for any phone's.
-func (h *Hub) wakePhone(ctx context.Context, name, primary string) *client {
+// not empty, for the primary device's app (another device connecting does not end the wait), else for any eligible
+// phone's. It also reports whether an offline provider wake was attempted.
+func (h *Hub) wakePhone(ctx context.Context, name, primary string) (*client, bool) {
 	if !h.requestPhoneWake(name) {
-		return nil
+		return nil, false
 	}
 	start := time.Now()
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
@@ -800,12 +919,12 @@ func (h *Hub) wakePhone(ctx context.Context, name, primary string) *client {
 	for {
 		if c := h.phoneClientOf(name, primary); c != nil {
 			h.logf("phone woke up for a tool call in %d ms", time.Since(start).Milliseconds())
-			return c
+			return c, true
 		}
 		select {
 		case <-ctx.Done():
 			h.logf("phone did not wake up for a tool call within 20 s")
-			return nil
+			return nil, true
 		case <-t.C:
 		}
 	}

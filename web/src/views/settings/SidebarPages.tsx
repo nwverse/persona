@@ -7,12 +7,13 @@ import { useState } from "react";
 import { t } from "../../i18n";
 import {
   addPageGroup, arrangeSections, EXTENSION_CAP, getSidebarPrefs, inList, LOCKED, movePageGroup, ordered, pageGroups, removePageGroup, renamePageGroup,
-  resetSidebarPrefs, restoreSidebarPrefs, setPageGroup, setPageOrder, setPageShown, setMoreShown, useSidebarPrefs, chosen, moreShown,
+  resetSidebarPrefs, restoreSidebarPrefs, setPageGroup, setPageOrder, setPageShown, useSidebarPrefs, chosen,
 } from "../../lib/sidebar-pages";
 import { useStartPageSynced } from "../../lib/start-page";
 import { Button, cx, IconButton, toast } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { useNavPages } from "../Sidebar";
+import { NavPageIcon } from "../extensions/NavPageIcon";
 import { Group, Switch } from "./SettingsParts";
 
 const FIELD = "h-8 min-w-0 rounded-control bg-field px-2.5 text-meta text-ink shadow-inset-field outline-none focus:shadow-[inset_0_0_0_1px_var(--accent)]";
@@ -143,7 +144,7 @@ export function SidebarPagesGroup() {
                       <Icon name="menu" size={14} />
                     </span>
                     <span className="flex size-7 shrink-0 items-center justify-center rounded-control bg-inset text-ink-2 shadow-hairline">
-                      <Icon name={p.icon} size={14} />
+                      <NavPageIcon icon={p.icon} navIconUrl={p.navIconUrl} manager={p.manager} size={14} templateSize={15} />
                     </span>
                     {/* the page's name and where it is wrap on a phone, beside the row's controls, rather than being cut */}
                     {/* at least a name's width: on a phone the controls go under it rather than squeezing it */}
@@ -173,14 +174,6 @@ export function SidebarPagesGroup() {
           </div>
         );
       })}
-      <div data-sidebar-more className="flex min-h-11 items-center gap-3 border-t border-line px-3 py-2">
-        <span className="flex size-7 shrink-0 items-center justify-center rounded-control bg-inset text-ink-2 shadow-hairline"><Icon name="more" size={14} /></span>
-        <div className="min-w-0 flex-1">
-          <div className="text-meta text-ink">{t("settings.sidebar_more_show")}</div>
-          <div className="mt-0.5 break-words text-submeta text-ink-3">{t(moreShown(prefs) ? "settings.sidebar_more_hint_on" : "settings.sidebar_more_hint_off")}</div>
-        </div>
-        <Switch on={moreShown(prefs)} onChange={setMoreShown} label={t("settings.sidebar_more_show")} />
-      </div>
       <div className="flex min-h-11 items-center px-3 py-1.5">
         {editing === "+" ? (
           <NameField initial="" label={t("settings.sidebar_groups_name")} onCancel={() => setEditing(null)} onDone={(v) => (v.trim() && addPageGroup(ids, v), setEditing(null))} />

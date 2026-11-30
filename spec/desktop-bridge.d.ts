@@ -54,7 +54,33 @@ export interface DesktopIslandState {
   readonly summary: string;
 }
 
+/** Window frame state for the macOS unified titlebar (#16607). */
+export interface DesktopWindowChrome {
+  readonly unifiedTitlebar: boolean;
+  readonly fullScreen: boolean;
+  readonly focused: boolean;
+}
+
+/** Optional macOS window surface style synced with Settings › Advanced › Appearance. */
+export type DesktopSurfaceStyle = "default" | "liquid-glass";
+
+/** Web appearance choice synced with Electron nativeTheme.themeSource so macOS vibrancy matches the page (#16776). */
+export type DesktopThemeSource = "system" | "light" | "dark";
+
+export type DesktopDictationErrorCode = "not-allowed" | "speech-denied" | "audio-capture" | "unavailable" | "failed";
+export type DesktopDictationEvent =
+  | { readonly type: "ready" }
+  | { readonly type: "level"; readonly rms: number }
+  | { readonly type: "transcript"; readonly text: string; readonly final: boolean }
+  | { readonly type: "done"; readonly text: string }
+  | { readonly type: "error"; readonly code: DesktopDictationErrorCode; readonly message?: string };
+
 export interface DesktopBridge {
+  dictationSupported?(): boolean;
+  startDictation?(options?: { readonly lang?: string }): Promise<{ readonly ok: boolean; readonly error?: DesktopDictationErrorCode }>;
+  stopDictation?(): void;
+  cancelDictation?(): void;
+  onDictationEvent?(callback: (event: DesktopDictationEvent) => void): () => void;
   readonly version: 1;
   readonly platform: string;
   readonly deviceName: string;
@@ -82,4 +108,11 @@ export interface DesktopBridge {
   /** What the shell kept, as JSON lines of code-chosen words and numbers, and how many crash dumps it has kept on this
    *  computer since (counted, never read). */
   readDevDiagnostics?(): Promise<{ lines: string[]; crashDumps: number }>;
+  /** Unified macOS titlebar window state (#16607); absent in older shells. */
+  windowChrome?(): DesktopWindowChrome;
+  onWindowChromeChange?(callback: (chrome: DesktopWindowChrome) => void): () => void;
+  /** Syncs the optional macOS Liquid Glass vibrancy with Settings › Advanced › Appearance (#16607). */
+  setSurfaceStyle?(style: DesktopSurfaceStyle): void;
+  /** Syncs Electron nativeTheme.themeSource with the web theme so macOS vibrancy and window backing match (#16776). */
+  setThemeSource?(theme: DesktopThemeSource): void;
 }

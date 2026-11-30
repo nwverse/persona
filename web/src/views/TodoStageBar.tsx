@@ -4,6 +4,7 @@
 // Work closed with nothing left to deploy (`stage_done`, #11590) ends with Done after the steps it went through, all
 // passed: no current step is left behind, and no step it never took is ticked.
 import { t } from "../i18n";
+import { safeWebURL } from "../lib/format";
 import { TODO_STAGES, todoStageIndex, todoStageState, type TodoStage, type TodoStageState } from "../lib/todo-stage";
 import { cx } from "../ui/atoms";
 import { Icon } from "../ui/icons";
@@ -11,19 +12,19 @@ import { Icon } from "../ui/icons";
 /** A step of the bar: one of the six, or Done, which ends a finished bar. */
 type Step = TodoStage | "done";
 
-const STAGE_LABEL: Record<Step, string> = {
-  plan: t("todos.stage_plan"),
-  develop: t("todos.stage_develop"),
-  review: t("todos.stage_review"),
-  merge: t("todos.stage_merge"),
-  deploy: t("todos.stage_deploy"),
-  verify: t("todos.stage_verify"),
-  done: t("todos.stage_done"),
-};
+const STAGE_KEY = {
+  plan: "todos.stage_plan",
+  develop: "todos.stage_develop",
+  review: "todos.stage_review",
+  merge: "todos.stage_merge",
+  deploy: "todos.stage_deploy",
+  verify: "todos.stage_verify",
+  done: "todos.stage_done",
+} as const satisfies Record<Step, string>;
 
 const DOT: Record<TodoStageState, string> = {
   done: "bg-green-tint text-green",
-  current: "bg-accent text-white ring-2 ring-accent-tint",
+  current: "bg-accent-ink text-surface ring-2 ring-accent-tint",
   ahead: "border border-line-strong bg-surface",
 };
 
@@ -41,14 +42,9 @@ function connector(state: TodoStageState, side: "before" | "after") {
 
 /** PR/MR links allow only http(s); merge_requests paths use MR !N, while other labels keep their existing form. */
 export function prLink(raw?: string): { url: string; text: string; label: string } | null {
-  const url = raw?.trim() ?? "";
-  let u: URL;
-  try {
-    u = new URL(url);
-  } catch {
-    return null;
-  }
-  if (u.protocol !== "https:" && u.protocol !== "http:") return null;
+  const url = safeWebURL(raw);
+  if (!url) return null;
+  const u = new URL(url);
   const mr = /\/merge_requests\/(\d+)\/?$/.exec(u.pathname)?.[1];
   const n = /\/(\d+)\/?$/.exec(u.pathname)?.[1];
   const text = mr ? t("todos.stage_mr_n", { n: mr }) : n ? t("todos.stage_pr_n", { n }) : t("todos.stage_pr");
@@ -87,13 +83,13 @@ export function TodoStageBar({ stage, stageKind, prURL, done = false, className 
                     {state === "done" ? (
                       <Icon name="check" size={9} stroke={3.2} />
                     ) : state === "current" ? (
-                      <span aria-hidden className="size-1.5 rounded-full bg-white" />
+                      <span aria-hidden className="size-1.5 rounded-full bg-surface" />
                     ) : null}
                   </span>
                   <span aria-hidden className={cx(i === steps.length - 1 && "opacity-0", connector(state, "after"))} />
                 </span>
                 <span className={cx("max-w-full truncate text-[11px] leading-4 whitespace-nowrap", LABEL[state])}>
-                  {STAGE_LABEL[s]}
+                  {t(STAGE_KEY[s])}
                 </span>
               </li>
             );

@@ -3,6 +3,8 @@ package assistantwire
 import (
 	"encoding/json"
 	"fmt"
+
+	"github.com/nwverse/persona/server/internal/buswire"
 )
 
 // Events an extension tells the assistant's main conversation (docs/extensions/extensions.md "Assistant events"). The
@@ -15,6 +17,9 @@ const (
 	// MethodExtensionEvent is manager → assistant: ExtensionEvent → wire.AssistantEventResult.
 	MethodExtensionEvent = "assistant.extension_event"
 )
+
+// ExtensionEventMethod binds the manager's extension event to the assistant's delivery result.
+var ExtensionEventMethod = buswire.Method[ExtensionEvent, AssistantEventResult]{Name: MethodExtensionEvent}
 
 // ExtensionEvent is MethodExtensionEvent's params: the event as the extension sent it, and who sent it.
 type ExtensionEvent struct {
@@ -48,7 +53,7 @@ const (
 )
 
 // AssistantEventParams is assistant.event's params (schema/extension/assistant.schema.json, which the conformance test
-// holds this to). Lengths are in characters: key 128, title 200, body 4000, action_hint 500, state 64.
+// holds this to). Lengths are in characters: key 128, title 200, body 4000, action_hint 500, state 64, conversation_id 128.
 type AssistantEventParams struct {
 	Key        string              `json:"key"`
 	Severity   string              `json:"severity,omitempty"` // info (the default) | warning | critical
@@ -58,7 +63,15 @@ type AssistantEventParams struct {
 	State      AssistantEventState `json:"state,omitempty"`
 	// Replace false keeps an earlier event with the same key as a message of its own; absent is true.
 	Replace EventReplace `json:"replace,omitzero"`
+	// ConversationID optionally targets an active owner assistant conversation; empty delivers to the main conversation.
+	ConversationID AssistantConversationID `json:"conversation_id,omitempty"`
 }
+
+// AssistantConversationID is the canonical logical id of an assistant conversation targeted by assistant.event.
+type AssistantConversationID string
+
+// String returns the conversation id as it is on the wire.
+func (v AssistantConversationID) String() string { return string(v) }
 
 // AssistantEventState is where the thing an event's key names is now, in the extension's own words ("firing",
 // "resolved", ...). It is a label, not a closed set: each extension chooses its words, and the assistant only shows

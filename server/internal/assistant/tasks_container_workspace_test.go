@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -276,7 +277,7 @@ func (m *containerWorkspaceMemStore) TaskWorkspace(_ context.Context, todo, op s
 	return cloneWorkspaceRecord(r), nil
 }
 
-func (m *containerWorkspaceMemStore) BeginTaskWorkspace(ctx context.Context, todo, op, manager string) (*taskworkspace.Record, error) {
+func (m *containerWorkspaceMemStore) BeginTaskWorkspace(ctx context.Context, todo, op, manager string, replacing ...*taskworkspace.Record) (*taskworkspace.Record, error) {
 	if !workspacenaming.ValidOperationID(op) {
 		return nil, taskworkspace.Failure("invalid_input", "manager", op, "", "")
 	}
@@ -296,7 +297,7 @@ func (m *containerWorkspaceMemStore) BeginTaskWorkspace(ctx context.Context, tod
 	if !ok || plan.Source.TodoID != todo {
 		return nil, taskworkspace.Failure("not_found", "manager", op, "", "")
 	}
-	if plan.Source.Manager != manager || len(plan.Repositories) == 0 {
+	if plan.Source.Manager != manager {
 		return nil, taskworkspace.Failure("invalid_input", "manager", op, "", "")
 	}
 	ids := make([]string, 0, len(plan.Source.Repositories.Repositories))
@@ -312,10 +313,15 @@ func (m *containerWorkspaceMemStore) BeginTaskWorkspace(ctx context.Context, tod
 	}
 	if head := m.heads[todo]; head != "" {
 		if cur := m.workspaces[head]; cur != nil && cur.State != "cancelled" && cur.State != "removed" {
-			if cur.InputDigest == taskworkspace.InputKey(plan) {
+			switch {
+			case len(replacing) > 0 && replacing[0].OperationID == head && replacing[0].Revision == cur.Revision &&
+				len(cur.Uses) == 0 && cur.Plan.RootPath != plan.RootPath:
+				cur.State, cur.Revision = "cancelled", cur.Revision+1
+			case cur.InputDigest == taskworkspace.InputKey(plan):
 				return cloneWorkspaceRecord(cur), nil
+			default:
+				return nil, taskworkspace.Failure("operation_conflict", "manager", op, "", "")
 			}
-			return nil, taskworkspace.Failure("operation_conflict", "manager", op, "", "")
 		}
 	}
 	r := &taskworkspace.Record{
@@ -328,6 +334,17 @@ func (m *containerWorkspaceMemStore) BeginTaskWorkspace(ctx context.Context, tod
 		Repositories:  []taskworkspace.Instance{},
 		Revision:      1,
 		Uses:          []string{},
+	}
+	// As repositorystore: a cancelled head hands its Node receipt to the new operation.
+	if cur := m.workspaces[m.heads[todo]]; cur != nil && cur.State == "cancelled" && len(replacing) == 0 {
+		if cur.Plan.Source.MachineID != plan.Source.MachineID || cur.Cleanup != nil {
+			return nil, taskworkspace.Failure("resource_conflict", "manager", op, "", "")
+		}
+		if len(cur.Uses) > 0 {
+			return nil, taskworkspace.Failure("worktree_in_use", "manager", op, "", "")
+		}
+		r.WorkspaceID = cur.WorkspaceID
+		r.PreviousOperationID = cmp.Or(cur.NodeOperationID, cur.OperationID)
 	}
 	m.workspaces[op] = r
 	m.heads[todo] = op
@@ -418,25 +435,36 @@ func seedContainerCatalog(t *testing.T, st Store, repos ...struct{ id, url strin
 type containerTestHarness struct {
 	s            *Service
 	f            *fakeHub
-	st           *containerWorkspaceMemStore
+	st           workspaceFixtureStore
 	mu           sync.Mutex
 	prepareCalls int
 	resolveCalls int
 	startCalls   int
 	lastPrepare  taskworkspace.Request
 	lastStart    struct {
-		cwd       string
-		host      string
-		prompt    string
-		workspace taskworkspace.Request
+		cwd         string
+		host        string
+		prompt      string
+		workspace   taskworkspace.Request
+		workspaceID string
 	}
 	physical map[string]*taskworkspace.Record
 	failNext error
 }
 
+type workspaceFixtureStore interface {
+	Store
+	workspaceNamingStore
+	todoRepositoryStore
+}
+
 func newContainerTestHarness(t *testing.T) *containerTestHarness {
 	t.Helper()
-	st := newContainerWorkspaceMemStore()
+	return newWorkspaceTestHarness(t, newContainerWorkspaceMemStore())
+}
+
+func newWorkspaceTestHarness(t *testing.T, st workspaceFixtureStore) *containerTestHarness {
+	t.Helper()
 	seedContainerCatalog(t, st,
 		struct{ id, url string }{"repo_web", "https://github.com/example/web"},
 		struct{ id, url string }{"repo_api", "https://github.com/example/api"},
@@ -491,12 +519,17 @@ func newContainerTestHarness(t *testing.T) *containerTestHarness {
 			}
 			for i, p := range req.Plan.Repositories {
 				commit := strings.Repeat(fmt.Sprintf("%x", i+1), 40)
+				input := req.Plan.Source.Repositories.Repositories[i]
+				common := "/home/example/.persona/task-workspaces/" + p.RepoID + ".git"
+				if input.Local != nil {
+					commit, common = input.Local.Commit, input.Local.CommonDir
+				}
 				r.Repositories = append(r.Repositories, taskworkspace.Instance{
 					RepoID:         p.RepoID,
-					Input:          req.Plan.Source.Repositories.Repositories[i],
+					Input:          input,
 					RelativePath:   p.RelativePath,
 					Path:           p.AbsolutePath,
-					CommonDir:      "/home/example/.persona/task-workspaces/" + p.RepoID + ".git",
+					CommonDir:      common,
 					TaskBranch:     p.TaskBranch,
 					ResolvedRef:    "refs/heads/main",
 					ResolvedCommit: commit,
@@ -540,10 +573,11 @@ func newContainerTestHarness(t *testing.T) *containerTestHarness {
 		},
 		devicewire.MethodStartBackendSession: func(machine string, raw json.RawMessage) (any, error) {
 			var in struct {
-				Cwd       string                `json:"cwd"`
-				Host      string                `json:"host"`
-				Prompt    string                `json:"prompt"`
-				Workspace taskworkspace.Request `json:"backend_workspace"`
+				Cwd         string                `json:"cwd"`
+				Host        string                `json:"host"`
+				Prompt      string                `json:"prompt"`
+				WorkspaceID string                `json:"workspace_id"`
+				Workspace   taskworkspace.Request `json:"backend_workspace"`
 			}
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
@@ -554,6 +588,7 @@ func newContainerTestHarness(t *testing.T) *containerTestHarness {
 			h.lastStart.host = in.Host
 			h.lastStart.prompt = in.Prompt
 			h.lastStart.workspace = in.Workspace
+			h.lastStart.workspaceID = in.WorkspaceID
 			fail := h.failNext
 			h.failNext = nil
 			sid := fmt.Sprintf("sess_container_%d", h.startCalls)
@@ -1065,7 +1100,7 @@ func TestTaskPlanContainerLegacyModesUnchanged(t *testing.T) {
 }
 
 func TestTaskPlanContainerWorkspaceRealPostgres(t *testing.T) {
-	database, err := db.Open(t.Context(), newDatabase(t), db.ManagerSet)
+	database, err := db.Open(t.Context(), newMigratedDatabase(t, db.ManagerSet), db.ManagerSet)
 	if err != nil {
 		t.Fatal(err)
 	}

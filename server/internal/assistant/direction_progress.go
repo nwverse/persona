@@ -34,6 +34,15 @@ const (
 	progressLinksMost = 5
 )
 
+const (
+	// briefLeaderProgressFresh is how long a leader_progress reads as the current summary in the
+	// Leaders line; an older one only contributes its last-update timestamp and stale marker.
+	briefLeaderProgressFresh = 24 * time.Hour
+	// briefLeaderParkLong is the park age at which an explicit external wait earns a compact mention
+	// in the Leaders line (the same "over a day" bar as the inbox's long-wait list).
+	briefLeaderParkLong = 24 * time.Hour
+)
+
 // leaderProgress is a leader's summary of its direction.
 type leaderProgress struct {
 	Reached  string    `json:"reached,omitempty"`
@@ -48,6 +57,9 @@ var errNoDirection = errors.New("no such direction: GET /api/v1/assistant/leader
 // setDirectionName names direction id (a leader now or before) as by chose; "" clears it (the fallbacks show again).
 func (s *Service) setDirectionName(ctx context.Context, id, name, by string) error {
 	name = clip(oneLine(name), directionNameMost)
+	if name == "" {
+		by = ""
+	}
 	b := &s.directions
 	b.mu.Lock()
 	if !s.directionsLocked(ctx) {
@@ -59,12 +71,21 @@ func (s *Service) setDirectionName(ctx context.Context, id, name, by string) err
 		b.mu.Unlock()
 		return errNoDirection
 	}
-	d.Name, d.NameBy = name, by
-	if name == "" {
-		d.NameBy = ""
+	oldName, oldBy := d.Name, d.NameBy
+	if name == oldName && by == oldBy {
+		b.mu.Unlock()
+		return nil
 	}
-	s.saveDirectionsLocked(ctx)
+	d.Name, d.NameBy = name, by
+	if err := s.saveDirectionsCheckedLocked(ctx); err != nil {
+		d.Name, d.NameBy = oldName, oldBy
+		b.mu.Unlock()
+		return err
+	}
 	b.mu.Unlock()
+	if name != oldName {
+		s.todoRevisionChanged()
+	}
 	s.publish(ctx) // session titles update now; the existing direction/name events follow
 	return nil
 }
@@ -221,29 +242,57 @@ func (s *Service) directionOf(id string) *direction {
 // the knowledge base while publish holds pubMu. directionsSync publishes refreshed
 // project fallbacks once the knowledge base is available; explicit names are immediate.
 func (s *Service) directionSessionNames(ctx context.Context, cfg Settings, titles map[string]shownTitle) map[string]string {
-	projects, available := map[string]string{}, false
-	if opened := s.kb.cur.Load(); opened != nil && s.kbOn(ctx) {
-		available = true
-		for _, project := range opened.eng.Store.Projects() {
-			projects[project.Slug] = project.Name
-		}
-	}
+	return s.directionNames(ctx, cfg, titles, false)
+}
+
+// todoDirectionLabels includes recorded directions even after they stop receiving new work.
+func (s *Service) todoDirectionLabels(ctx context.Context, cfg Settings) map[string]string {
+	titles, _ := s.conversationTitles()
+	return s.directionNames(ctx, cfg, titles, true)
+}
+
+// directionNames can include ended directions for to-do attribution. Only cfg.Leaders are current leaders.
+func (s *Service) directionNames(ctx context.Context, cfg Settings, titles map[string]shownTitle, includeEnded bool) map[string]string {
 	b := &s.directions
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !s.directionsLocked(ctx) {
+	loaded := s.directionsLocked(ctx)
+	if !loaded && !includeEnded {
+		b.mu.Unlock()
 		return nil
 	}
-	names := make(map[string]string, len(cfg.Leaders))
+	records := make(map[string]direction, len(cfg.Leaders))
 	for _, id := range cfg.Leaders {
 		if id == "" || id == cfg.Main {
 			continue
 		}
-		name := directionName(nil, titles[id].title, "")
-		if d := b.m[id]; d != nil {
-			name = nameOf(d, titles[id].title, projects, available)
+		if d := b.m[id]; loaded && d != nil {
+			records[id] = *d
+		} else {
+			records[id] = direction{} // the title is the only available fallback
 		}
-		names[id] = name
+	}
+	if includeEnded && loaded {
+		for id, d := range b.m {
+			if id != "" && id != cfg.Main && d != nil {
+				records[id] = *d
+			}
+		}
+	}
+	b.mu.Unlock()
+
+	// A list validator needs only projects that supply a direction's fallback name.
+	opened := s.kb.cur.Load()
+	available := opened != nil && s.kbOn(ctx)
+	projects := map[string]string{}
+	names := make(map[string]string, len(records))
+	for id, d := range records {
+		if _, known := projects[d.Project]; available && d.Name == "" && d.Project != "" && !known {
+			projects[d.Project] = ""
+			if project, ok := opened.eng.Store.Project(d.Project); ok {
+				projects[d.Project] = project.Name
+			}
+		}
+		names[id] = nameOf(&d, titles[id].title, projects, available)
 	}
 	return names
 }
@@ -268,9 +317,13 @@ func (s *Service) leaderNames(ctx context.Context, ids []string) map[string]stri
 
 // briefLeaders are the current leaders as the briefings list them, one line each (#3609): the direction's name, its
 // open tasks, how many wait for the owner (a review that needs the owner's decision, a plan waiting for Start counts
-// with the plans) and how many were reported stuck in the last day, and its leader's latest summary of the day.
+// with the plans) and how many were reported stuck in the last day, with the longest current inactivity, plus tasks
+// parked for over a day, and its leader's latest summary. The summary keeps its owner-zone timestamp: a fresh one
+// shows its parts, an older one only the stale marker with that timestamp, so last night's closeout is never called
+// today's missing summary.
 func (s *Service) briefLeaders(ctx context.Context, now time.Time) []prompts.BriefLeader {
 	cfg := s.settings(ctx)
+	l, loc := s.lang(ctx), s.location(ctx)
 	var out []prompts.BriefLeader
 	stuck := map[string]time.Time{}
 	b := &s.lreports
@@ -293,6 +346,7 @@ func (s *Service) briefLeaders(ctx context.Context, now time.Time) []prompts.Bri
 			continue
 		}
 		bl := prompts.BriefLeader{Name: names[id]}
+		var stuckOldest, parkOldest time.Time
 		for _, t := range todos {
 			if t.DoneAt != nil || t.Supervision == nil || t.Supervision.Supervisor != id {
 				continue
@@ -303,11 +357,34 @@ func (s *Service) briefLeaders(ctx context.Context, now time.Time) []prompts.Bri
 				bl.Waiting++ // counted once: waiting on the owner, whether or not it was also reported stuck
 			case ok && now.Sub(at) < 24*time.Hour:
 				bl.Stuck++
+				// The stall clock is the same last-activity source taskStuck uses, without live
+				// session lookups: the compact line names the longest inactivity, not a reason.
+				if last := triageLastActivity(listedTodo{Todo: t}, triageLookup(nil), time.Time{}, false); !last.IsZero() &&
+					(stuckOldest.IsZero() || last.Before(stuckOldest)) {
+					stuckOldest = last
+				}
+			}
+			if r := t.Supervision.parking(); r != nil && !r.At.IsZero() && now.Sub(r.At) >= briefLeaderParkLong {
+				bl.ParkedLong++
+				if parkOldest.IsZero() || r.At.Before(parkOldest) {
+					parkOldest = r.At
+				}
 			}
 		}
-		if d := s.directionOf(id); d != nil && d.Progress != nil && now.Sub(d.Progress.At) < 24*time.Hour {
+		if bl.Stuck > 0 && !stuckOldest.IsZero() {
+			bl.StuckWait = boardWait(l, boardWaited(now, stuckOldest))
+		}
+		if bl.ParkedLong > 0 {
+			bl.ParkedWait = boardWait(l, boardWaited(now, parkOldest))
+		}
+		if d := s.directionOf(id); d != nil && d.Progress != nil {
 			p := d.Progress
-			bl.Reached, bl.Doing, bl.NeedsYou = clip(p.Reached, 120), clip(p.Doing, 120), clip(p.NeedsYou, 120)
+			bl.UpdatedAt = p.At.In(loc).Format("01-02 15:04")
+			if now.Sub(p.At) < briefLeaderProgressFresh {
+				bl.Reached, bl.Doing, bl.NeedsYou = clip(p.Reached, 120), clip(p.Doing, 120), clip(p.NeedsYou, 120)
+			} else {
+				bl.Stale = true
+			}
 		}
 		out = append(out, bl)
 	}

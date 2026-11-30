@@ -5,13 +5,17 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // These tests pin the way out of a batch switch that never activates its target (#15317): its retries are bounded
@@ -88,6 +92,77 @@ func conversationSwitchTestOnSource(t *testing.T, r *conversationSwitchTestRig, 
 	}
 }
 
+func TestConversationSwitchReceiptRetriesAfterDisconnect(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		err  error
+	}{
+		{"offline", apierr.ErrOffline},
+		{"request_not_sent", rpc.NotSent(rpc.ErrClosed)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r := newConversationSwitchTestRig(t)
+			lostReply := errors.New("fake link reset after preparation")
+			var receipt any // Both handlers access the receipt under the fake hub's lock.
+			r.f.mu.Lock()
+			prepare := r.f.nodes["assistant.segment.prepare"]
+			r.f.mu.Unlock()
+			r.f.answerNode("assistant.segment.prepare", func(machine string, raw json.RawMessage) (any, error) {
+				var err error
+				receipt, err = prepare(machine, raw)
+				if err != nil {
+					return nil, err
+				}
+				return nil, lostReply
+			})
+			r.f.answerNode("assistant.segment.receipt", func(string, json.RawMessage) (any, error) {
+				return map[string]bool{"unknown": true}, nil
+			})
+			started, item := conversationSwitchTestStart(t, r)
+			conversationSwitchTestWaitSwitch(t, r, item, "in_doubt", lostReply.Error())
+			preparation := conversationSwitchTestPreparationFor(t, r, item)
+
+			r.f.answerNode("assistant.segment.receipt", func(string, json.RawMessage) (any, error) { return nil, tt.err })
+			var op *db.ConversationSwitch
+			waitFor(t, "failed receipt check to be recorded", func() bool {
+				r.s.logicalSweep(t.Context())
+				var err error
+				op, err = r.d.ConversationSwitch(t.Context(), item.Machine, item.ConversationID, item.OperationID)
+				return err == nil && op != nil && (op.Phase == "rejected" || op.Error == tt.err.Error())
+			})
+			if op.Phase != "in_doubt" {
+				t.Fatalf("receipt error %v left switch %q (%q), want in_doubt", tt.err, op.Phase, op.Error)
+			}
+
+			r.f.answerNode("assistant.segment.receipt", func(_ string, raw json.RawMessage) (any, error) {
+				var params struct {
+					OperationID string `json:"operation_id"`
+				}
+				if err := json.Unmarshal(raw, &params); err != nil {
+					return nil, err
+				}
+				if params.OperationID != preparation["operation_id"] {
+					return nil, errors.New("receipt queried a different preparation")
+				}
+				return receipt, nil
+			})
+			conversationSwitchTestDrive(t, r.s, started.BatchID, map[string]string{"fresh-chat": "switched"})
+			conversationSwitchTestPreparationFor(t, r, item)
+		})
+	}
+}
+
+func TestConversationSwitchInitialPrepareOfflineIsRefused(t *testing.T) {
+	r := newConversationSwitchTestRig(t)
+	r.f.answerNode("assistant.segment.prepare", func(string, json.RawMessage) (any, error) {
+		return nil, apierr.ErrOffline
+	})
+	started, item := conversationSwitchTestStart(t, r)
+	conversationSwitchTestWaitSwitch(t, r, item, "rejected", "preparation refused")
+	conversationSwitchTestDrive(t, r.s, started.BatchID, map[string]string{"fresh-chat": "refused"})
+	conversationSwitchTestOnSource(t, r, item, 1)
+}
+
 // A preparation whose receipt stays unknown keeps retrying within the limit, keeping its latest error; past the limit,
 // counted from the switch's start, it ends refused with that error and the conversation stays on its source.
 func TestConversationSwitchUnknownReceiptEndsRefusedWithItsReason(t *testing.T) {
@@ -116,6 +191,62 @@ func TestConversationSwitchUnknownReceiptEndsRefusedWithItsReason(t *testing.T) 
 	}
 	conversationSwitchTestOnSource(t, r, item, 1)
 	conversationSwitchTestNoSyntheticMessage(t, r)
+}
+
+// conversationSwitchTestNotices counts the rolled-back switch notices in conversation's feed.
+func conversationSwitchTestNotices(t *testing.T, r *conversationSwitchTestRig, conversation string) []string {
+	t.Helper()
+	items, err := r.s.feedItems(context.Background(), conversation, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, it := range items {
+		var body noticeBody
+		if it.Kind == feedNotice && json.Unmarshal(it.Body, &body) == nil && strings.HasPrefix(it.ID, "switch-expired-") {
+			out = append(out, body.Text)
+		}
+	}
+	return out
+}
+
+// A switch stuck before activation past its limit is rolled back to its source launcher, which takes messages
+// again, and the main conversation and the conversation itself are told once: a conversation that cannot take
+// messages is never left unnoticed (the switch that stayed preparing for hours, 2026-11-28).
+func TestConversationSwitchPastItsLimitRollsBackAndTellsTheMainConversation(t *testing.T) {
+	r := newConversationSwitchTestRig(t)
+	setSettings(t, r.s, func(cfg *Settings) { cfg.Main = "main-chat" })
+	conversationSwitchTestUnknownReceipt(r)
+	started, item := conversationSwitchTestStart(t, r)
+	conversationSwitchTestWaitSwitch(t, r, item, "in_doubt", "fake receipt unavailable")
+	if got := conversationSwitchTestNotices(t, r, "main-chat"); len(got) != 0 {
+		t.Fatalf("told before the limit: %q", got)
+	}
+
+	conversationSwitchTestLimit(t, r.s, time.Nanosecond)
+	conversationSwitchTestDrive(t, r.s, started.BatchID, map[string]string{"fresh-chat": "refused"})
+	conversationSwitchTestOnSource(t, r, item, 1)
+	for range 3 {
+		r.s.logicalSweep(context.Background())
+		conversationSwitchTestSettle(t, r.s)
+	}
+	for _, conversation := range []string{"main-chat", "fresh-chat"} {
+		got := conversationSwitchTestNotices(t, r, conversation)
+		if len(got) != 1 || !strings.Contains(got[0], "fallback") {
+			t.Fatalf("%s must be told once that the switch was rolled back: %q", conversation, got)
+		}
+	}
+	conversationSwitchTestNoSyntheticMessage(t, r)
+}
+
+// The default limit is minutes, not the half hour a stuck switch used to keep its conversation unreachable for.
+func TestConversationSwitchPrepareLimitIsMinutes(t *testing.T) {
+	if logicalSwitchPrepareLimit > 10*time.Minute || logicalSwitchPrepareLimit < time.Minute {
+		t.Fatalf("prepare limit %s", logicalSwitchPrepareLimit)
+	}
+	if logicalSummaryTimeout > time.Minute || logicalSummaryTimeout*4 > logicalSwitchPrepareLimit {
+		t.Fatalf("summary timeout %s must leave the switch room within its limit %s", logicalSummaryTimeout, logicalSwitchPrepareLimit)
+	}
 }
 
 // A prepared target that cannot take over (its source cannot be retired) ends the same way: the target is abandoned
@@ -325,13 +456,21 @@ func TestConversationSwitchRestoreCancelSurvivesACrash(t *testing.T) {
 	conversationSwitchTestWaitSwitch(t, r, item, "in_doubt", "fake receipt unavailable")
 	conversationSwitchTestSettle(t, r.s)
 
-	// Before the cancel: a receipt check holds the conversation's lock, so the saved cancel cannot run yet.
-	hold := conversationSwitchTestHoldOn(r, "assistant.segment.receipt")
-	go r.s.logicalSweep(context.Background())
-	select {
-	case <-hold.entered:
-	case <-time.After(5 * time.Second):
-		t.Fatal("no receipt check started")
+	// A concurrent action holds the epoch lock, so the saved cancel cannot run yet.
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	lock, err := pgx.Connect(ctx, os.Getenv("PERSONA_TEST_DATABASE_URL"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close(context.Background())
+	tx, err := lock.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(context.Background())
+	if _, err := tx.Exec(ctx, `SELECT epoch FROM logical_conversations WHERE machine_id=$1 AND session_id=$2 FOR SHARE`, item.Machine, item.ConversationID); err != nil {
+		t.Fatal(err)
 	}
 	code, raw := conversationSwitchTestCall(t, r.s, http.MethodPost, "/api/v1/assistant/conversation-switches", "", `{"restore_batch_id":"`+started.BatchID+`"}`)
 	restoring := conversationSwitchTestDecode(t, code, raw)
@@ -341,8 +480,9 @@ func TestConversationSwitchRestoreCancelSurvivesACrash(t *testing.T) {
 	if op, _ := r.d.ConversationSwitch(context.Background(), item.Machine, item.ConversationID, item.OperationID); op.Phase != "in_doubt" {
 		t.Fatalf("cancelled under the lock: %+v", op)
 	}
-	close(hold.release)
-	conversationSwitchTestSettle(t, r.s)
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
 
 	restarted := withSettings(t, r.f, New(Options{Hub: r.f, Store: func() Store { return r.d }, Logf: testLogf(t)}))
 	conversationSwitchTestDrive(t, restarted, restoring.BatchID, map[string]string{"fresh-chat": "switched"})

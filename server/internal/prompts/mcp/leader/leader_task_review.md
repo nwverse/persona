@@ -15,7 +15,31 @@ Close, send back or hand up one of the worker tasks you handed out with task_pla
     },
     "verdict": {
       "type": "string",
-      "enum": ["accepted", "rework", "needs_user", "cancelled"]
+      "enum": ["accepted", "rework", "needs_user", "cancelled", "findings"]
+    },
+    "findings_review": {
+      "type": "object",
+      "description": "verdict=findings: omit to read; supply the displayed version to confirm and record dispositions without moving task state.",
+      "required": ["version"],
+      "properties": {
+        "version": {"type":"integer","minimum":1},
+        "dispositions": {
+          "type":"array",
+          "items": {
+            "type":"object",
+            "required":["id"],
+            "properties": {
+              "id":{"type":"string"},
+              "follow_up_todo_id":{"type":"string","description":"Single supervised to-do for the exact next action in done_when (legacy)."},
+              "follow_up_todo_ids":{"type":"array","items":{"type":"string"},"description":"Supervised to-dos splitting the next action; bind via part_of, done_when, or explicit next-action reference in title/notes. Exclusive with follow_up_todo_id."},
+              "needs_user_todo_id":{"type":"string","description":"Child to-do whose needs_user card reason is the exact next action."},
+              "wait_target":{"type":"string","description":"May match one park evidence target."},
+              "done_evidence":{"type":"string","description":"Resolution evidence; the exact next action must be in done_when or a completed bound follow-up. Becomes the supervisor check."},
+              "owner_drop_decision_id":{"type":"string","description":"Owner's manual 'Drop investigation finding <id>?' decision with reason."}
+            }
+          }
+        }
+      }
     },
     "rework_kind": {
       "type": "string",

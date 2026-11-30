@@ -1,11 +1,75 @@
 # Lessons: Claude Code, Codex, and herdr
 
+## Assistant does not mean the owner is present (#18619)
+
+The scheduled runner, inbox worker and an interactive side chat all have `Assistant=true`. A routing exception for
+the owner's side chat must check current-turn provenance after selecting candidates from persisted origin/run bindings.
+A user can later speak in the same scheduled conversation, or join a scheduled round; historical membership alone
+never proves the owner is absent.
+Keep routing and `interaction_answer` admission aligned: a zero-push test alone misses a reviewer that cannot answer.
+Exercise the actual answer, its assistant attribution, origin reload and expiry, with the interactive side chat as a
+negative control. Bypass still permits a conservative command gate to ask about an unresolved executable expansion;
+that card's recipient is a separate decision from whether the shell command was classified.
+
+## A stopped Agent's row is a contract beyond the node (#17809)
+
+- `send` missing from a stopped row is what the assistant's `stoppedAgent` reads. Making stopped Codex rows sendable,
+  so that a message resumes them, also let a plain `agent_send` and automatic relays wake them past the explicit
+  resume (#8099, #8214). A stopped Agent stays read-only on every engine (#4754); changing that rule takes the owner's
+  decision and every gate changing with it, not one runtime's send path.
+- Widening a glob (`rollout-*.jsonl*` for compressed rollouts, #17768) breaks tests that match the old pattern by
+  string, and turns misses into hits: check that the hit cache survives the minute listing as the miss cache does.
+
+## Codex dialog hints do not identify the active dialog (#17406)
+
+Codex 0.172 shares submit/cancel hints between approvals and questions; match the active title and options, and
+ignore approval titles above a composer or a newer question. PlainScreen drops dim styling: compare complete known
+placeholders after joining wrapped rows, and preserve text that only starts with a placeholder.
+
+## A missing queue receipt leaves delivery unknown (#17444)
+
+Fall back to steering after an explicit queue rejection. A lost or incomplete receipt may follow a persisted submission, so steering then can deliver a duplicate.
+
+## A held Codex rollout needs its engine's pane identity (#17406)
+
+- A no-daemon Codex in herdr-core, Tern or Orca holds its own rollout. Resolve the process's engine-specific pane
+  through `host.PaneRef` before recording ownership; an empty owner rejects even the waiting pane's own thread as
+  another writer's. Exercise both direct held-rollout selection and new-thread filtering, including a different pane
+  that must still be refused. Open-file fixture paths may be canonicalized by the OS; resolve symlinks in assertions.
+
+## Shared Codex app-server snapshots can lag events (#17428)
+
+Keep pending requests and same-turn blocked state across metadata refreshes. When waiting for an interrupt, read the current thread on each poll.
+## A delivery label does not prove a disabled feature (#16936)
+
+- A structured closeout can mistakenly say `delivery: off` while its missing work is unrelated data backfill. Require
+  an explicit default-off statement in its missing or waiting gate before presenting that claim to the owner.
+- Apply the same guard to historical acceptance cards and model judgments. Preserve a deployed report when it gives
+  deployment evidence; without that evidence, keep an unverified delivery hold instead of inventing a disabled switch.
+- Exercise the closeout-to-title path and the judge's criterion checks together; a second assignment of the raw model
+  delivery can otherwise restore the unsupported state after normalization.
+
+## Inbox handoffs are not task ownership (#17119)
+
+- A conversation's historical handoff does not identify the source of every later task. Omitted sources must not
+  claim unrelated handoffs, and continuations skip source inference. A strongly matching handoff is still inferred:
+  retain its matching snapshot and recheck competing task ownership before admission. Explicit source selection is
+  a separate contract.
+
 ## Persona's own agy hooks: report only, own one key, prove the pane (#13729)
 
 - agy's global `hooks.json` is shared: herdr, Moshi and Orca each own a top-level group. Write only the `persona` key through the ordered-object editor (`editSettings`), never rewrite the others, and treat a changed command (moved binary) as stale, not as foreign.
 - agy runs the hook with the terminal's environment, which has no `PERSONA_HOME`: a node with a non-default directory must put `--persona-home <dir>` in the command, or the hook dials the default node's socket.
 - The hook must print `{}` and exit fast on every path (no node, unknown pane, bad input), or agy waits on it. Subagent conversations inherit the pane's environment and report too, so the node still has to prove the conversation is not a subagent's (#13336) before it reads or resumes.
 - herdr's own report and Persona's can disagree for a moment after a new conversation; the node treats a disagreement as unknown instead of picking one.
+
+## What the node starts is told the node's program, never left to find it by name (#14582)
+
+- The node's program has more than one name: `personad`, `persona-node` in a Persona Link install, either with `.exe` on
+  Windows. The Antigravity companion looked only for `<state>/bin/personad`, found nothing on a Link install and attached
+  no MCP server, so its chats had no Persona tools and nothing said why. Hand a process the node starts the node's own
+  spelling of its program (`selfProgram`'s `bin`, as the generated hooks and MCP configs have it), keep a lookup by name
+  only for a process started some other way, and log when it finds nothing.
 
 ## Visibility-only `TurnErrorCode` values must not trip `readinessBlocks` or `CutOff` on node `TurnError` (#13372)
 
@@ -35,6 +99,9 @@
 
 ## A one-start speed must not become a resume default (#11141)
 
+- A terminal Codex speed switch uses `/model --speed=standard` to reset the speed on Codex 0.172. The native setting
+  records `default`. Confirm the switch from a new `thread_settings_applied` record because an already-running turn
+  can still write its previous speed.
 - Codex's per-start `service_tier` belongs only in the initial argv; validate it against the selected model's catalog rather than trusting Codex to refuse an unadvertised tier.
 - Claude Code fast mode needs `"fastMode": true` in the effective single `--settings` file. Give the initial command a merged copy and keep the base `claudeLaunch` spec for herdr's `resume_argv`, or an automatic resume silently inherits the billable choice. A shell function that supplies its own `--settings` cannot be merged: refuse fast mode rather than appending a fast-only file that would discard the function's credentials and model.
 - A new `session.start` field needs its own node capability: older nodes otherwise accept it and start at the launcher's speed. Faster speed on a resume or another runtime is a coded refusal before approval or launch.
@@ -62,6 +129,13 @@
 - A session id outlives its Claude Code process: the owner quits and resumes, Persona's Resume starts a new one, a crash is resumed. A queued restart into Full access, keyed by session id alone for a day, quit a claude that resumed the conversation later in Default and restarted it in Full access.
 - Bind anything that waits to act on "the agent" to the process it was decided for: pid plus start mark (`hookTurns.process`, else `sessions/<pid>.json` via `liveClaudes`), checked with `processAlive` at every look and again right before acting. Drop it once that process is gone or the hooks report another one; refuse it where the process cannot be told.
 - Keep the wait short. "Once this turn ends" is not "whenever this conversation next runs".
+
+## Approval occurrences must survive every asynchronous handoff (#11310)
+
+- A runtime interaction ID is not an occurrence. Carry its creation time (and the exact-call fingerprint for detached commands) through live announcements, delayed terminal events (including the public `interaction_resolved.created_at`), reconnect catch-up, text asks, Feishu posting placeholders and persisted ledgers, callbacks, and finalization. A stale A event must neither close nor suppress same-ID B; zero-time legacy records keep their ID-only behavior. Clients compare the original RFC3339 text or an exact instant, not a millisecond `Date`.
+- Restart-generated delivery text is not execution truth. If a live owner claim wins, its honest outcome replaces the unfinalized recovery result. Recovery must not write a competing terminal status while that claim runs; reload the journal after finalization before revoking a grant or delivering a result, and reconcile an already-durable terminal record rather than retrying a conflicting cancellation forever. An interrupted apply is different: its execution-uncertain `failed` outcome must not become a confident `cancelled` / "not started" when the restored owner claim reaches the journal's terminal-result guard.
+- A fresh retry interaction is not the original approval. Keep `ApprovalID` when retiring an edited command's original grant and when reporting the edited execution. Generate fallback delivery IDs from the durable operation identity: random per-attempt clarification IDs defeat receipt retry, while a pre-upgrade continuation's legacy queue identity must still deduplicate its journal redelivery after text rewriting.
+- A journal's terminal `Result` is complete delivery text, but `finishPrepared` accepts a detail and adds the standard prefix. Strip exactly that entry's own prefix when closing a restored live card, or recovery delivers the prefix twice. When a test backdates an occurrence, update the SQL `created_at`, JSON payload, owner book and Feishu ledger to the same instant and precision; otherwise the occurrence guards correctly reject the fixture as different operations.
 
 ## Create an agy ACP session before its role-scoped MCP (#15327)
 
@@ -134,6 +208,26 @@ App for a turn, look whether one runs (rollout tail, or the history database for
 message on the node until it ends; count a turn the node just started as running until the App writes it down, or two
 sends in a row steer the second into the first's turn. On Codex's own app-server, steer with `turn/steer` and the
 observed turn id instead; never send both a steer and a start for one message.
+
+## Task workspace sources and ownership (#16161)
+
+For a local linked checkout, keep the source Git directory's identity separate from the
+owned task path. Otherwise a generic delete guard can claim the user's source repository.
+Save the chosen commit and operation before dispatching a side effect. A missing capability
+can select the older checkout path. An uncertain prepare or start must retain the same operation.
+Use the same path check at preview and prepare so existing symlinks cannot pass one check
+and fail the other.
+
+On hosts with a symlinked home, Git records physical worktree paths (#16305).
+Resolve the configured home prefix before deriving the task and repository paths, and
+resolve the configured state prefix before appending control directories. Checking the
+remaining components as written preserves the distinction between host aliases and
+links inside the workspace.
+
+The Manager's call deadline does not travel with the Node RPC (#17773). Bound
+workspace preparation on the Node as well, so waiting for a network Git slot
+and running the command share a finite budget. Start the command timeout
+after admission to keep queue time out of that smaller budget.
 
 ## Task branch reuse is not forced worktree creation (#8357)
 
@@ -366,6 +460,8 @@ may legitimately repeat an earlier answer, so retirement follows the landed stre
   Drop the reported id only when the index knows that thread under a different name, and never under a name it gave the thread before (a rename leaves the earlier line in the index, and the node keeps only the latest); a remembered pane binding is still dropped.
   Check the name of the thread herdr reported, not of the main chat a sub-Agent id was replaced with: that name says nothing about the reported thread.
   Claude panes likewise: pane bindings for Persona-started sessions live in hub's database and reload after node restart, but can be stale; `sessions/<pid>.json` takes priority.
+  Pane ids are reused too: herdr numbers its workspaces again after its server restarts, so a new tab can get the id (`wD:p1`) of a tab that closed days
+  ago, and the binding of the session that ran there comes back on every hub connection. A tab Persona opens forgets every binding of its id first (#14682).
   After changing pane identification logic, rerun verification after deployment (restart); pre- and post-restart results may differ.
 - herdr `agent.prompt` pastes, then waits about 300 ms before Enter: serialize sends to the same session, or the second screen read mistakes the first message for an input draft. Sending deduplication lives in hub Postgres (`sent_messages`):
   node's in-memory deduplication disappears on reconnect / hub restart, exactly when the App auto-retries. Full session-reading and sending verification, with per-hop timings: `docs/archive/integrations/session-verify.md`.
@@ -445,17 +541,18 @@ may legitimately repeat an earlier answer, so retirement follows the landed stre
 - Codex image generation (`scripts/assets/make_persona.py generate`): `codex exec`'s built-in `image_gen` can create transparent PNGs using Codex's own ChatGPT login,
   but its HTTP client doesn't accept `socks5h://` proxies (chat requests do); use an HTTP CONNECT proxy. `-i` takes multiple values, prompts come from stdin; ChatGPT login supports only some models.
   If generation hangs (over ten minutes per image, all parallel work stopped), measure proxy tunnel throughput before blaming rate limits: on 2026-10-31 the hub machine's outbound bandwidth was only 11 KB/s; opening `ssh -D` on a faster internet machine produced four avatars in 6 minutes (`docs/apple/persona.md`).
-- Orca host (`docs/plans/plan-orca-support.md` ("Orca source")): `terminal.send`'s `client` requires `id`; providing only `type` returns `invalid_argument` on every send
+- Orca host (`docs/integrations/orca.md` ("Orca source")): `terminal.send`'s `client` requires `id`; providing only `type` returns `invalid_argument` on every send
   (the first version did this; fake runtime didn't validate parameters, so all tests passed; `orcarttest` now validates Orca's schema). If Orca can't recognize the foreground Agent, it types the "prompt" straight into
   the shell and presses Enter; `accepted:false` exists only with `requireAgentStatus`. Before sending, verify the Agent is foreground using the process table + `terminal.agentStatus`;
   Orca's `agentPrompt` pastes only for Agents it has seen working; newly started claude receives raw text, and multiline input submits at the first newline. Persona sends bracketed paste itself, then Enter separately;
   `worktree.ps` row `state` includes sub-Agents (working when the main turn has ended but background sub-Agents run); pane-local state is `mainAgent.state`;
   `agentIdentity` may remain after the Agent exits; decide "is an Agent" from claude / codex processes matching `ORCA_PANE_KEY`. node tests point `ORCA_USER_DATA_PATH`
   to an empty directory; never touch the live Orca (its socket fully controls Orca).
-  New Orca terminals (#924): omit `presentation: "background"` in `terminal.create` to avoid an orphan PTY; after creation, check identity and generation via `terminal.list` using the exact handle; ordinary creation explicitly `cd`s to the target directory. Permission to create sessions isn't permission to resume ones still open elsewhere: since #5548 Orca resumes an exited Claude session like herdr, after `openElsewhereRefusal` (a live claude on the session, including a suspended one) and a check that its last pane is closed; `orca_resume` (which also kept `openElsewhereRefusal` from ever running on Orca) now refuses only non-Claude agents. Send and retire share `orcaContinues`: retire must not close what a message cannot bring back. Orca's `terminal create --agent --resume` is a CLI of some builds only and drops the session's launcher.
+  New Orca terminals (#924): omit `presentation: "background"` in `terminal.create` to avoid an orphan PTY; after creation, check identity and generation via `terminal.list` using the exact handle; ordinary creation explicitly `cd`s to the target directory. Permission to create sessions isn't permission to resume ones still open elsewhere: since #5548 Orca resumes an exited Claude session like herdr, after `openElsewhereRefusal` (a live claude on the session, including a suspended one), and since #17044 Codex, TRAE CLI and pi sessions too, each kept from a second writer by its own check (a Codex holding the rollout, a TRAE CLI a pane still runs, the pi runtime); `orca_resume` refuses only omp. A stopped Agent leaves its shell in its last pane (`docs/integrations/engines.md`, "Agents run in a terminal"), so a resume must not take an open last pane for a suspended agent: only a message still checks it (`notRunningRefusal`), a resume checks the engine (`resumeEngineRefusal`). A bare Resume (the web sends only the id) of a TRAE CLI session needs its launcher from the node's record, or it starts Claude Code on that id (`traexResumeWith`). Orca's `terminal create --agent --resume` is a CLI of some builds only and drops the session's launcher.
   An Orca pane key is not a terminal's identity (#5547): a terminal made in a worktree Orca's window is not showing is not adopted by the UI, and about 2 s after `terminal.create` it turns `orphaned` with `tabId` / `leafId` rewritten to `pty:<worktreeId>@@…`, the same handle and incarnation. Starts from a directory in no worktree went to the first worktree listed, so the node lost the pane it had just typed into: `Run` said "replaced", the readiness wait said "is the machine busy?" for 3 minutes while claude had started in 2 s, and the empty tab was never closed. Fall back to the active worktree, and find a terminal the host made by handle + incarnation under the key creation gave (`orcaHost.made`); the opposite case, a new handle under the same key (#972), stays refused. `orcarttest.Fake.Orphan` reproduces it.
   Claude with background tasks (#5463): Orca's `terminal.agentStatus` says `isRunningAgent: false` while Claude Code has background Bash tasks, though its input box takes text; requiring it refused every send to such a session with nothing logged. The process scan is the foreground gate. A `tmux new-session -d` an agent runs inherits the pane's `ORCA_PANE_KEY`, and each process in it is "in front" of tmux's own pty: a `claude -p` worker with a lower pid took the pane and its manager dropped to interrupted. Without Orca's check, "in front" must mean in front of the pane's own pty: a candidate whose pty owner (first ancestor on another terminal) carries the same pane key is nested (tmux, zellij, script…) and not the pane's. Not by `TMUX=`: Orca's agent teams set it in a real pane. A refusal and a pane changing sessions are logged since.
   A pane variable is not ownership (2026-11-08): a claude whose environment carried `ORCA_PANE_KEY` was skipped as "its engine lists it" even on a node that did not enable Orca, or when the macOS scan missed it, so every running claude in Orca's terminals showed as offline. The outside-claude list now defers to an engine only when an engine in use lists that pane with a claude in it.
+  An agent Orca finds installed is not a chat it can open (#17684): on a fresh Orca 1.4.277 `preflight.installedAgents` named Claude Code and Codex, yet `agent.launch` refused both chats (`agent_launch_surface_unavailable`, "its chat runtime isn't installed on this host"), while `agentSession.create` took the chat and it failed at its first turn ("Claude wasn't found on the computer running this chat"). Orca resolves a chat's program apart from the installed-agent scan (its own runtime under its data folder, or the CLI where it launches chats), and reports the result only on streaming methods the local socket refuses (`agentSession.subscribeAvailability`); `agentSession.agents`' `managedRuntime` reads the same before and after the install. Learn it from the launch refusal and stop offering that chat; never retry through `agentSession.create`. An isolated runtime (empty HOME) reproduces it, and `managedRuntime.install {agent: "claude"}` there (a 400 MB download) makes the launch succeed.
 - Launchers (`docs/integrations/launchers.md`, 2026-11-01): discovery once only read `_claude_launchers` helper output; a machine with all aliases in `~/.zshrc` (41 for one user)
   listed only `claude`. Let zsh tokenize aliases (`${(@Q)${(z)value}}`), not Go quote parsing. Aliases defined by a script in `zsh -c` don't expand within that
   script (it is parsed all at once); tests must use `zsh -ic` like node and write definitions to temporary `$ZDOTDIR/.zshrc`. With `alias claude=…` in `~/.zshrc`,
@@ -512,7 +609,7 @@ may legitimately repeat an earlier answer, so retirement follows the landed stre
   alongside `herdr remote-client-bridge` and `peers.json`; terminal tabs live in `doc.get("herdr-app")`. It and terminal `herdr server`
   (`~/.config/herdr/herdr.sock`) can't see each other. If "sessions opened locally through App remote aren't found", check herdr-core `terminal.list` first, not only the classic socket.
   When using both on a computer, select engine `herdr-both`: node refreshes both hosts in parallel, isolates events per host (`watcherSignals`), and always creates / resumes sessions through classic herdr
-  (`docs/integrations/engines.md` ("Host sets"), `docs/plans/plan-orca-support.md` ("Combined engine")). Don't return to "refresh asks every host sequentially": a 2-second herdr-core delay slows herdr too.
+  (`docs/integrations/engines.md` ("Host sets"), `docs/integrations/herdr-core.md` ("Combined engine")). Don't return to "refresh asks every host sequentially": a 2-second herdr-core delay slows herdr too.
 
 ## Starting a headless conversation clean without changing its id (2026-11-14, #7315, Claude Code 2.1.322)
 
@@ -694,7 +791,7 @@ The pre-effort-change check read only plain text, mistook suggestions for drafts
 
 A new herdr tab's tty is in canonical mode until zsh's line editor takes it, and macOS limits a canonical line to 1024 bytes (`getconf MAX_CANON /`). herdr 0.9.5 refuses a longer `pane run` up front with `pane_send_failed`. The node types its start about 300 ms after creating the tab, so the shell is rarely at its prompt yet. After #1055 added the `unset` of the assistant's environment (about 460 bytes), every managed-launcher start or resume was over the limit and failed every time. Before that, it only failed when the shell happened to be slow. A retry that seemed to work had a shorter line.
 
-In a herdr pane whose shell sources a file (sh family, fish), a start now writes its whole command to a 0600 `agent-start-*.sh` in the node's directory and types only `. '<file>'`. The shell sources the file, so aliases and functions used as launchers still work, and the file deletes itself first. When the pane refuses the line, the start closes the tab it made and returns `terminal_not_ready` (503, `retryable: true`, `delivered: none`). `TestHerdrStartTypesAShortLine` checks the worst case. Not covered: herdr's restore (`claudeResumeArgv`) still types the full command. Orca panes were left out until #5450 (below).
+In a herdr pane whose shell sources a file (sh family, fish), a start now writes its whole command to a 0600 `agent-start-*.sh` in the node's directory and types only `. '<file>'` (`source` in fish). The shell sources the file, so aliases and functions used as launchers still work, and the file deletes itself first. When the pane refuses the line, the start closes the tab it made and returns `terminal_not_ready` (503, `retryable: true`, `delivered: none`). `TestHerdrStartTypesAShortLine` checks the worst case. Not covered: herdr's restore (`claudeResumeArgv`) still types the full command. Orca panes were left out until #5450 (below).
 
 ## A startup question eats a typed start's head (2026-11-10, #2570)
 
@@ -733,6 +830,10 @@ A start in an Orca tab now needs evidence of its own before Orca's word counts (
 ## A pane's shell may be fish: quote for it too (2026-11-10, #2867)
 
 What the node quotes for a pane is parsed by the user's own shell: the start file runs through `source` in fish, and Orca types `cd -- <cwd>` and the command into the terminal. fish still takes `\'` and `\\` as escapes inside single quotes, so the POSIX quoting of the first message `a\';touch PWNED;#` kept the quotes open in fish and ran `touch`. `shellQuote` (`server/internal/node/node.go`) now puts each backslash outside the quotes (`'\\'`), where the sh family and fish read it alike, as the SSH deploy already did after the same finding (`docs/lessons/server.md`). `TestShellQuoteReadsBackInRealShells` reads such words back in every installed shell, fish included. No quoting makes a control character safe on a typed line (a tab completes and closes the quoted word): a first message gets its controls made inert (`typedArg`, "Text an agent is sent can press keys in its terminal" below), but a directory can't be rewritten, so Orca refuses one whose name holds a control character before it opens a terminal.
+
+## The pane's shell, not the node's login shell, chooses the start syntax (#18019)
+
+A node running under bash can start a classic herdr pane whose configured `default_shell` is fish. Choosing the start syntax from the login shell wrote a bash `unset` prefix and a `. <file>` line; fish exited 127 before the Agent ran. `freshPaneShells` resolves a new classic pane in this order: the host's report, the innermost foreground shell, herdr's `default_shell`, then the inherited login shell. Other hosts never inherit herdr's configuration. Pass that one result to both `agentStartCommand` and `typeStart`; `TestHerdrFishPaneStartFile` runs their actual output through real fish, while `TestHerdrFreshPaneShellOnUnix` covers the fallbacks.
 
 ## Allowing one command for an Agent (2026-11-04, #1300)
 
@@ -773,6 +874,11 @@ an input box but herdr doesn't know claude is present (`agent_not_found` or empt
 then explain process-name / `HERDR_AGENT=claude` recognition and cases where the prefix doesn't reach claude. Foreground process name comes from herdr `pane.process_info`. With no input box, retain the shell-not-started error;
 other engines' panes (Orca) keep their original error.
 
+`pane.process_info` in herdr 0.9.5 names each foreground process by `name`, `argv` and `cmdline`, with no `argv0`, and Claude Code's `name` is its version
+(`2.1.330`). Its list starts with the foreground group's leader: a launcher's wrapper when claude runs under one. Code that takes the first process for
+claude itself must pick Claude Code out first (`herdr.Client.PaneProcesses`): matching `argv0` found nothing, and the port scan reported Claude Code's own
+loopback listener as a server the Agent runs, which kept every idle Agent behind a wrapper from Close (#14681).
+
 - A Claude Code turn ending with a model API error ("API Error: Connection lost mid-response…", overload, rate limit, expired login) is done in herdr just like normal completion, so hub counts it unread:
   task_plan tasks once showed green "Done" cards with the raw error as summary and "finished" in snapshots (#1516). Only the last text distinguishes this: when a session is stopped and `last_text` begins with these errors, hub sets `turn_error` (prefix only;
   mentioning "API Error" in an answer doesn't count), marks the task interrupted, doesn't auto-close it, and writes an `interrupted` receipt. Ordinary Agent pushes also stop using a success marker.
@@ -797,6 +903,15 @@ other engines' panes (Orca) keep their original error.
   Manually adding `enableArtifact: false` to `launcher-settings/<name>-env-settings.json` seems ineffective: node rewrites that file at every launch, losing the edit before the next Agent starts.
   Both `enableArtifact: false` in `--settings` and environment `CLAUDE_CODE_DISABLE_ARTIFACT=1` worked in tests (interactive claude in tmux, three configs compared);
   Persona-managed launchers now carry both (`docs/integrations/launchers.md` ("Running Persona-managed launchers")).
+
+## A launchd node has no `$SHELL`, and macOS's `/etc/passwd` has no users (2026-11-26, #16217)
+
+The model list failed on a Mac with `claude did not provide a model list: unexpected EOF (zsh:1: command not found: claude)` while sessions started fine.
+- A launchd agent's environment has no `SHELL` and `PATH=/usr/bin:/bin:/usr/sbin:/sbin`. The `/etc/passwd` fallback that works under systemd finds nothing on macOS, which keeps accounts in Directory Services: the node guessed zsh for a bash user.
+- Even bash would not have helped: `bash -ic` reads `~/.bashrc`, but Terminal opens login shells, so Mac setups (nvm's installer, `brew shellenv`) live in `~/.bash_profile` / `~/.zprofile`. The session worked only because herdr's tab is a login shell.
+- On macOS read the shell with `dscl . -read /Users/<user> UserShell` (the node builds with `CGO_ENABLED=0`, so no `getpwuid`; `os/user` has no shell field) and run it as `-lic`; a bash with no `~/.bash_profile`, `~/.bash_login` or `~/.profile` stays `-ic`, since a login bash would read none of the user's files.
+- `zsh -l` runs `/etc/zprofile`'s `path_helper`, which moves the system directories ahead of the inherited PATH: a test that checks an exact PATH through the login shell expects `path_helper -s`'s order. Check with the node's own environment, not your terminal's: `env -i HOME=$HOME PATH=/usr/bin:/bin:/usr/sbin:/sbin bash -lic 'command -v claude'`.
+- A test that the node "runs the user's shell" must unset `SHELL`; a developer's terminal always has it, which hid this. The other way round, the node package's `TestMain` pins `SHELL` to zsh on macOS (`pinTestLoginShell`), so a developer whose login shell is bash runs the `~/.zshrc` fixtures in zsh.
 
 ## "the tab's shell had not run it yet (is the machine busy?)" when the launcher isn't there at all (#1642)
 
@@ -846,7 +961,7 @@ Quota can recover before the reported reset. Skipping every on-demand probe unti
   In tests, attach with a PTY via `script -q /dev/null herdr`.
 - Claude restore uses built-in bare `claude --resume <id>`, losing launchers, `--settings`, and `--mcp-config` (2026-11-04: after the user opened herdr, 8 Persona sessions switched to their own subscription,
   lost MCP and hooks, and the transcript-less one showed Login). No per-pane disable-restore switch exists, but a per-pane restore command does: `resume_argv` in `pane.report_agent_session`.
-  - When herdr already detects the Agent process in the pane (Claude, Codex, pi…), `pane.report_agent_session` accepts and persists `resume_argv` directly without `pane.report_agent`. Do **not** claim detected panes with a one-shot `pane.report_agent {state: "idle"}`: in herdr 0.9.x a custom reporter's `hook_authority` overrides screen and OSC state detection in `recompute_effective_state`, locking `agent_status` to `idle` for the lifetime of the Agent (#4657). Clear any stale `custom:persona` authority with `pane.clear_agent_authority {source}` (never without `source`, which would also drop `herdr:pi`'s full-lifecycle authority), and fall back to `pane.report_agent` only when `pane.report_agent_session` returns `resume_not_accepted` (an Agent process herdr doesn't detect natively, such as a compatible CLI, where `traexAgents` reads state itself and must still merge session-less entries in `snap.Agents`). Releasing authority via CLI (`herdr pane release-agent`) also requires `--seq` greater than the last reported `seq`, or `accept_hook_report` drops the release.
+  - When herdr already detects the Agent process in the pane (Claude, Codex, pi…), `pane.report_agent_session` accepts and persists `resume_argv` directly without `pane.report_agent`. Do **not** claim detected panes with a one-shot `pane.report_agent {state: "idle"}`: in herdr 0.9.x a custom reporter's `hook_authority` overrides screen and OSC state detection in `recompute_effective_state`, locking `agent_status` to `idle` for the lifetime of the Agent (#4657). Clear any stale `custom:persona` authority with `pane.clear_agent_authority {source}` (never without `source`, which would also drop `herdr:pi`'s full-lifecycle authority), and fall back to `pane.report_agent` only when `pane.report_agent_session` returns `resume_not_accepted` (an Agent process herdr doesn't detect natively, such as a compatible CLI, where `traexSnapshotAgents` reads state itself and must still merge session-less entries in `snap.Agents`). Releasing authority via CLI (`herdr pane release-agent`) also requires `--seq` greater than the last reported `seq`, or `accept_hook_report` drops the release.
   - herdr types argv into the pane shell: quote only necessary elements (an alias as the first element still expands); elements must not contain single quotes.
   - If official integration later reports the same or another session id, herdr retains the original `resume_argv`: after a session id change, explicitly report again or it restores the old session.
   - herdr before 0.9.2 answers `ok` to `resume_argv` and drops it (2026-11-13: a dev machine ran 0.9.0 for days; the upgrade to 0.9.5 by live handoff carried nothing over, the node believed it had reported, and the next restart resumed Persona's Agents bare). A report holds only for the server that took it: the node records the server instance (`herdr.Client.ServerID`, the socket's mtime, new on every restart, handoff and upgrade) and `backfillResume` reports again when a Persona pane's server changed.
@@ -898,6 +1013,10 @@ Quota can recover before the reported reset. Skipping every on-demand probe unti
   start then runs on fallback metadata with no list at all. A 200 whose body does not arrive whole says nothing about
   the catalog. `$CODEX_HOME/models_cache.json` is one file for every provider in that home, used only for its writer,
   the same version and 5 minutes (#8814).
+- `model/list` can mark a catalog recommendation as `isDefault` while a fresh conversation uses the launcher's
+  configured model. Read the effective `CODEX_HOME` and command-line overrides before looking up the cached list.
+  Project the configured default only onto a unique catalog match, and use the configured effort only if that entry
+  supports it.
 - Observe Codex against a local fake gateway with a temporary `CODEX_HOME`: the requests it makes (path, query,
   `Authorization`), what `model/list` returns and whether `codex exec` warns about fallback metadata. Never point the
   experiment at a real gateway with the user's key. See `docs/integrations/codex.md` ("Gateway model catalog").
@@ -935,6 +1054,19 @@ grouping looks fine and the bug shows only in the other one. Hosts set it (herdr
 need the node to set one: the Codex App's always had one, the Claude desktop app's had none until #8521. A new source of
 sessions outside the engines should set a space too. On the list path, take the repository from the list's Git places
 (`fillGitPlace`, read in the background) rather than running git per row: it runs every second.
+
+## One folder was a project for each way its Agents ran (2026-11-23, #13533)
+
+Every way an Agent runs names its space its own way: herdr by its workspace id (`w1`), the desktop apps by
+`codex-project:<root>`, a runtime without workspaces by its directory. A folder worked in more than one way was a project
+for each in every client's **Project** list, all with the folder's name, and one CLI split too: Claude Code in herdr
+against the Claude desktop app, an agy pane in herdr against an agy runtime conversation. Pins, mutes and to-do space
+links go by `machine/space name`, so nothing there showed it. The node's last pass now gives every session whose space
+only stands for a folder that folder's space (`server/internal/node/folderspace.go`); a new source that names its space by
+a folder needs nothing more, and should not invent another path-keyed id. Compare folders by their physical paths: the
+same folder reaches the list as written by a runtime and resolved by herdr or a desktop app, and a home directory on
+Linux is often a link to another volume. A joined space holds several `space_kind`s, and a client may name its host by
+any of its sessions' kinds, so a space action takes a kind that is no host's to mean the workspace's host.
 
 ## The session list runs every second: per-row lookups add up (2026-11-09, #2538)
 
@@ -1377,6 +1509,13 @@ Apply that native activity before internal-metadata filtering and history limits
 before a brain directory or transcript is exported. Read titles, workspaces and update times from the native summary when
 the legacy JSON cache is incomplete. Cover these cases through the runtime inventory protocol.
 
+## Antigravity compaction recovery follows checkpoint identities (#18823)
+
+The first readable transcript seeds the node's checkpoint cursor. Later refreshes look for new checkpoint identities so
+replaying a checkpoint cannot arm recovery again. An accepted `/compact` already arms recovery, and its checkpoint can
+reach the export after a later input uses that recovery. Match it to the explicit command. Check the transcript under
+the typing lock before rendering input so delayed row updates cannot leave the next message on the old snapshot baseline.
+
 ## Antigravity model directories and ACP acknowledgements (#3716)
 
 Native model availability changes independently of Persona releases. Discover the authenticated CLI catalog and use its
@@ -1408,8 +1547,12 @@ workspace sharing the probe prefix while it still exists.
 ## AGY ACP can ignore the configured initial model (#3817)
 
 Native settings and `session/new` can disagree even when the configured model is valid. Resolve native display names or
-IDs against the catalog and apply the configured default explicitly to new sessions and availability checks. Preserve
-explicit caller choices and the native state of resumed conversations. Announce a model only after ACP accepts it.
+IDs against the catalog and apply the configured default explicitly to new sessions and availability checks. ACP can
+also discard the selected model when a process restarts (#15537, #16458). Before the first prompt on the new connection,
+prefer the caller's model and then the remembered selection. An older idle session can recover a model from its last
+recorded turn when the catalog still advertises it. Use the configured default when there is no remembered selection.
+Retry persisting the accepted model after the turn because the native brain directory can appear after `session/new`.
+Leave history reads passive and announce a model only after ACP accepts it.
 
 ## A long-running agy acp keeps the account it saw (#10368)
 
@@ -1421,6 +1564,13 @@ between two requests, or a native read over HTTP, has none. Hold a lease for eac
 no other lease is held, with no await between that check and the replacement, and make new users wait for it. Retry once,
 and test with a fake whose ACP side reads the account once at startup.
 
+Signals that only cover a sign-out or a missing model miss the common case (#17860): the user signs in with a second
+account because the first one ran out of quota, discovery never fails, and every turn fails with `RESOURCE_EXHAUSTED`.
+A caller that retries every few minutes keeps the stale process from ever idling out. On macOS the sign-in lives in the
+login keychain, so a check on `antigravity-oauth-token` never fires there. Stamp where the CLI keeps its sign-in by
+metadata only (file stat, keychain item dates), compare it per process, treat quota and sign-in errors as a reason to
+replace, rate-limit that, and remember that terminal `agy` sessions on the old account write it back too.
+
 ## Codex speed has separate native metadata (#3865)
 
 Reasoning effort and speed are independent. Read `serviceTiers` rather than deriving Fast support from a model name,
@@ -1430,6 +1580,9 @@ node RPC so an older node cannot silently ignore a billable setting in `session.
 
 Persona-owned Codex conversations use a separate stdio connection. Share catalog parsing across both transports and
 include the owned connection in session projection, setting routing and native notifications.
+
+The web composer keeps the tier ID through live updates and the new-conversation draft. A Fast boolean drops
+Ultrafast from the pill and loses the tier needed by the first request.
 
 ## Runtime assistant identity comes from persisted state (#4202)
 
@@ -1535,6 +1688,38 @@ Nanosecond stat fields can repeat across same-size writes within one filesystem 
 cache for recently modified exports, and cache settled histories after a quiet window. Run rewrite regressions on
 the deployment filesystem as well as the development machine, including a settled cache hit and atomic replacement.
 
+## Task closure is not user inactivity
+
+Closing a task must not interrupt its conversation (#6819). A quiet transcript does not prove the owner is away:
+a connected app may still be reading it, or a user message may be ahead of the next inventory update. Check live app
+subscriptions and durable owner activity before automatic closure/retirement; re-check task ownership after asynchronous
+lookups. Cancellation must use the same idle-only retirement as completion, not a forced stop or terminal-close fallback.
+Keep historical ownership and an explicit stop reason so the remaining transcript explains what happened.
+Input and view-exit activity are not read receipts: writing them as seen can suppress the reply the owner is waiting
+for (`TestQuietPatrolAbsorbedUserQuestionPushes`). Persist them separately and keep notification regressions in the check.
+The manager sees the owner's message on an Agent's own page only as a new turn. "Any turn of a planned task's Agent
+reopens its accepted task" therefore undid every review-accepted plan task the moment the owner kept chatting, and its
+Agent was never retired (#6819). Attribute such a turn with the owner's presence (`ownerOnSession`: viewing, or active
+within the idle window) and keep an explicit task send (`noteAgentSend`) as the only override; test the direct-chat
+turn, not just `agent_send`.
+
+An owner-activity hold must leave the completion turn unjudged and retryable, including unsupervised tasks and saved
+judgments replayed after a later start. Do not spend failed-judgment retries while waiting for the owner to leave.
+A terminal review can encounter activity after the judge already published `pending_review`. Both conversation and
+leader reviews must retract that turn's judgment, review state and queued review signal, including a refusal at the
+final write boundary. Clear the saved signal too, or the sweep can replay it while the owner is still present. Keep
+the turn and rework history so inactivity alone restores review without another Agent turn.
+Recheck task ownership, its closure timestamp and owner activity after a stop RPC too: a check before that call
+cannot protect a session linked or reopened while it is in flight. Ended terminal relays must remove their clients'
+terminal viewer entries and publish the departure without clearing independent chat subscriptions.
+
+The retirement inventory row predates the stop. Read the node's saved stop cause before native archival can remove its
+live row, then retain that observed evidence in the archive. Never copy the requested cause or retain a stale positive
+cause after a failed read. Recheck ownership and activity after this additional RPC too, and test the native
+stop/archive/resume chain with no live inventory row; an isolated snapshot-copy test misses this handoff.
+For a still-listed row, preserve its current stop provenance and terminal viewability when stripping live controls;
+do not fill a missing, unknown or user cause from the archive's older positive cause.
+
 ## Stopped-session ownership is not recovery permission (#8214)
 
 A `codex_history` source can be node-resumable while still rejecting ordinary messages. Keep the generic source-owned read-only guard; admit only the node-qualified terminal row to the explicit supervised Resume path. Persist user stops and fail closed on missing provenance instead of interpreting an old start time or a localized reason string as permission. A cached eligible row also needs a node-side recheck serialized with closes, and a new running observation must clear old eligibility. Keep this metadata in capabilities rather than enlarging the frequently copied Session row past its allocation size class.
@@ -1559,6 +1744,12 @@ parsing it. Once the card worked, the prompt went back to asking with AskUserQue
 workaround that outlives the fix it stood in for is wrong advice to the model.
 
 ## Peer attestation needs the receiver's live permission mode (#9672)
+
+Manager-created triage cards are a different route from native question cards (#18151). The latter use
+`codex.answer`; the former used a snapshot waiter calling `Action(context.Background())`, losing authenticated
+owner provenance before `session.send`. Test the real resolution boundary for both choices and typed answers,
+not only the node's native-card handler. Record success after delivery, keep a failed card's identity, and never
+turn a missing source observation into a bypass declaration.
 
 Claude Code 2.1.326's `sessions/<pid>.json` names the live process, session and tmux pane, but not its permission mode or
 bypass availability. A transcript's standalone `permission-mode` row is not rewritten on shift+tab; the next prompt records
@@ -1622,6 +1813,39 @@ old sessions even if pin and unpin happen before the coalesced catalog push: a s
 pin while the final catalog bytes equal the earlier unpinned snapshot.
 
 - **Separate assignment data from framework policy (#10200).** Let the manager supply matching project background once; callers add only facts it cannot resolve. Preserve attachment suffixes when a launcher falls back to first-message rules. A dedicated instruction channel must survive resume and must suppress duplicate SessionStart closeout guidance. Never replace a configured Codex developer policy to obtain a cleaner transcript: fall back conservatively. Herdr refuses apostrophes even inside quoted restore arguments; encode them as TOML Unicode escapes, and use a persistent file for Claude's multiline policy. One new closeout can carry delivery, gate and responsible party while both historical formats remain readable.
+
+## Check owner activity at the closure commit boundary (#6819)
+
+Checking before a write lock does not protect a slow write: messages and viewers update independently of task writes.
+Automatic closure needs the same transaction-final activity guard as a reviewed closure, and an activity hold must
+leave the turn unjudged so the sweep can retry. A memory-only review checks under the todo lock immediately before
+changing either the closure or its review ledger, not only before assembling the replacement row.
+
+Delivery of `fleet.clients` belongs to each manager connection, not to a shared success bit. Retain only successful
+recipients, retry failed ones even when the global viewer snapshot is unchanged, and send again after reconnection.
+Serialize ownership-refresh invalidation with sends so an in-flight report cannot hide the refresh.
+
+The post-stop archive guard cannot undo an interrupt. Register an in-flight retirement before its final activity read,
+cancel it on input, viewing or a read receipt, and propagate that cancellation across every RPC hop. Use the separate
+`session.stop_if_idle` route: an older peer must refuse, never fall back to an unconditional stop. Refresh the node's
+runtime and check cancellation and pending/recent input under its typing lock before each Ctrl+C.
+Input recorded between keys prevents the second interrupt. A cancelled or refused stop grants no recovery.
+Reload the stop observation for the current task completion after a manager restart. A live row from a resumed
+Agent then keeps the ordinary idle window, even though its first-seen clock starts over.
+Match the completion at Postgres microsecond precision. A manual edit and older JSON stop records can carry
+the original nanoseconds.
+Keep the new preflight on that guarded RPC: applying it to legacy stop/retire can rediscover a different engine and
+erase a retained session row before its established stop/recovery path runs. Verify those full-package regressions too.
+Install a test transport gate before linking or closing a task: both start background token/outcome work, so replacing
+the service's hub afterwards races that work even if the stop itself is synchronized.
+
+A deferred unsupervised judgment can outlive its inventory row or its manager. Retry its durable session/turn identity,
+but verify the same closed transcript again before applying a judgment. A new/open turn, a released/relinked Agent,
+reopening, an unreachable node or another working Agent is not completion evidence. Absence alone proves nothing.
+
+Polling-only native terminal pages still need a read-only hub subscription, including when the first hello has no
+`terminal_stream`. Keep page presence separate from the stream's success: retain it on unsupported, release it on page
+exit, and restore it after reconnect or page return. Never request a grid or takeover for polling presence.
 
 ## A transcript directory is not the selected launcher's sign-in
 
@@ -1691,8 +1915,12 @@ running. When the node had no pane row to merge it into (herdr-core terminals we
 terminal never saw it, and the companion's turn overwrote the stored steps from where it had last loaded them. The terminal agy holds an exclusive flock on `presence/<conversation>.lock` and leaves the file after agy exits; never
 probe it by taking even a shared `flock` (`LOCK_SH|LOCK_NB`), because a starting `agy` tries `LOCK_EX|LOCK_NB` once and
 runs its whole session without a lock if that fails (#14561). On Linux, read `/proc/locks` for the file's device and
-inode; where no lock table can be read, fall back to the presence file plus recent transcript writes by another process.
-Calls that drive the conversation go to the pane, or are refused (`agy_in_terminal`) while held.
+inode; on macOS, ask `fcntl(F_GETLK)`, which reports another process's flock as a conflicting write lock and takes
+none (#18988: the fallback missed a terminal agy idle for over a minute); elsewhere fall back to the presence file plus
+recent transcript writes by another process.
+Calls that drive the conversation go to the pane, or are refused (`agy_in_terminal`) while held. So every engine that can
+run agy must list it as a pane and learn the pane's conversation: Orca did neither, and every message to an agy open in
+an Orca terminal was refused (#16531).
 
 ## First tool discovery can precede the session list (#14855)
 
@@ -1702,3 +1930,31 @@ never a model argument or a claimed session's directory. An existing session row
 evidence to its node machine and caller, and use one session snapshot for both a discovery list and its revision;
 otherwise a row arriving between those reads can leave an incomplete list cached as current. Test the order with real
 `Service.Start`, returning the requested prepare directory and delaying only the node reply and session publication.
+
+## Isolating a real agy, and when its language server starts (#16311)
+
+`ANTIGRAVITY_CLI_CONFIG_DIR` does not isolate agy 1.5.18: an agy started with it set to an empty directory still
+wrote `log/cli-*.log` into `~/.gemini/antigravity-cli` and answered `session/list` with the real conversations. To
+run a real agy without touching its data, give it a disposable `HOME` (and `XDG_*`), which also signs it out. Signed out, every
+session method answers `Authentication required` (-32000) while an unknown one answers -32601. That difference shows
+a method is still routed without creating anything. The language server starts lazily: its `random port at N for
+HTTP` line appears only after an ACP call such as `session/list`, which still starts it when the call is refused.
+Waiting for the line after `initialize` alone timed out, so a probe has to make that call, as `nativeRequest` does.
+
+## Another agy process can cancel a running turn's queued tool steps (#18233)
+
+With agy 1.5.19 every agy process start "resumes conversations interrupted by server restart", including one another
+`agy acp` process is executing: the parallel tool batch's `PENDING` steps become `CORTEX_STEP_STATUS_CANCELED` and the
+executor ends the turn with `expected pending tool step at index N, got status CORTEX_STEP_STATUS_CANCELED`. The
+companion's own `agy models` catalog refresh was one such start. While any turn is open, refreshes answer from the
+cached catalog and run once every turn is idle; only a cold start with no catalog still discovers. Other agy processes
+(a terminal agy, another companion) can still trigger it, so the hub also needs a recovery path.
+
+## A cold-start courtesy window is not an upstream process lock
+
+Antigravity cold starts can revive another process's running conversation. Keep idle Assistant workers warm with
+a separate idle-count cap, and apply the bounded gate at the shared ACP client startup hook, including stale-model
+and credential replacements. Exclude the requesting turn and other waiting startups from activity checks, or the
+request delays itself and concurrent cold wakes form a cycle. Stop must abort a pre-spawn wait; startup must remain
+single flight before a child exists. Native model discovery is another process start and needs the same courtesy
+window. Timeout must still admit the user's message, so upstream liveness locking remains necessary.

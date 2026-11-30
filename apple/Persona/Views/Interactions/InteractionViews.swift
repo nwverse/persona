@@ -6,10 +6,10 @@ import PersonaWire
 extension InteractionKind {
     var title: String {
         switch self {
-        case .question: String(localized: "Claude Has a Question")
+        case .question: String(localized: "Persona Has a Question")
         case .plan: String(localized: "Plan Awaiting Approval")
         case .permission: String(localized: "Waiting for Your Approval")
-        case .screen: String(localized: "Terminal Needs You")
+        case .screen: String(localized: "Needs Your Answer")
         case .elicitation: String(localized: "MCP Request")
         }
     }
@@ -45,6 +45,7 @@ extension Interaction {
             default: break
             }
         }
+        if kind == .question, agent == "claude" { return String(localized: "Claude Has a Question") }
         return kind.title
     }
 
@@ -70,8 +71,8 @@ extension Interaction {
     /// Describe the actual remembered rule, not just the command or file in this request.
     var alwaysScopeDetail: String? {
         if let alwaysLabel, !alwaysLabel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return alwaysLabel }
-        guard agentName == nil else { return nil }
         let keys = alwaysKeys ?? []
+        guard agentName == nil || !keys.isEmpty else { return nil }
         if !keys.isEmpty, keys.allSatisfy({ $0.hasPrefix("tool:Read(") && $0.hasSuffix("/**)") }) {
             return String(localized: "All reads in this directory in this conversation")
         }
@@ -551,12 +552,6 @@ struct InteractionPanel: View {
                     QuestionSkipButton(inHeader: true) { skip.action() }
                         .fixedSize()
                         .disabled(skip.sending)
-                } else if !collapsed, noSkip != nil {
-                    // In the pager a card that can't be skipped says so: Skip greyed, the reason under the title (#12831).
-                    QuestionSkipButton(inHeader: true) {}
-                        .fixedSize()
-                        .disabled(true)
-                        .accessibilityIdentifier("question-skip-unavailable")
                 }
                 if interaction.kind == .plan && !collapsed {
                     Button { showFullPlan = true } label: {
@@ -569,7 +564,7 @@ struct InteractionPanel: View {
                     .buttonStyle(.plain)
                     .accessibilityLabel("View plan full screen")
                 }
-                if interaction.toolName != "ask_user" {
+                if interaction.toolName != "ask_user" && interaction.noHandBack != true {
                     Menu {
                         Button { Task { await model.resolve(interaction, .dismissed) } } label: {
                             Label("Handle in Terminal on Computer", systemImage: Theme.Icon.machine)
@@ -635,9 +630,9 @@ struct InteractionPanel: View {
 
     static func noSkipReason(_ reason: QuestionDockLogic.NoSkip) -> String {
         switch reason {
-        case .terminal: String(localized: "This question was read off the terminal and can't be skipped yet. To leave it, tap Reply in Chat Instead.")
-        case .permission: String(localized: "This is a permission request and can't be skipped. To stop it running, tap Deny.")
-        case .plan: String(localized: "This is a plan approval and can't be skipped. To not go ahead, send it back.")
+        case .terminal: String(localized: "This request can't be skipped here. Choose Reply in Chat to answer it.")
+        case .permission: String(localized: "This request can't be skipped. Choose Deny to stop it.")
+        case .plan: String(localized: "This is a plan approval. Send it back to stop it from going ahead.")
         }
     }
 
@@ -1203,8 +1198,9 @@ struct PlanForm: View {
 
     @ViewBuilder private var answers: some View {
         if rejecting {
-            // The card's own agent: a runtime's plan (DSH…) names it, as AgentPermissionForm does; nil is Claude Code.
-            TextField(String(localized: "Tell \(agentName ?? "Claude") what to change…"), text: $feedback, axis: .vertical)
+            // The card's own agent: a runtime's plan (DSH…) names it, as AgentPermissionForm does; the default is nil.
+            TextField(agentName.map { String(localized: "Tell \($0) what to change…") }
+                      ?? String(localized: "Tell the agent what to change…"), text: $feedback, axis: .vertical)
                 .lineLimit(2...6)
                 .padding(Theme.Space.m)
                 .background(Theme.Fill.well, in: .rect(cornerRadius: Theme.Radius.card, style: .continuous))
@@ -1419,8 +1415,8 @@ struct AgentPermissionForm: View {
             Button {
                 Task { await model.resolve(interaction, Resolution(allow: true, always: true)) }
             } label: {
-                if let always = interaction.alwaysLabel, !always.isEmpty {
-                    Text("Always Approve · \(always)").lineLimit(1).minimumScaleFactor(0.8)
+                if let always = interaction.alwaysLabel, !always.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Text("Always Approve · \(always)").lineLimit(2).minimumScaleFactor(0.8)
                 } else {
                     Text("Always Approve").lineLimit(1).minimumScaleFactor(0.8)
                 }
@@ -1428,6 +1424,13 @@ struct AgentPermissionForm: View {
             .font(Theme.Font.caption)
             .frame(maxWidth: .infinity)
             .accessibilityIdentifier("codex-always")
+            if (interaction.alwaysLabel ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               let scope = interaction.alwaysScopeDetail {
+                Text(scope)
+                    .font(Theme.Font.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         reasonRow
     }
@@ -2441,8 +2444,7 @@ struct BUIPermissionForm: View {
         if interaction.agentName != nil {
             var c = [ApprovalQuestion.Choice(String(localized: "Approve [Interaction Views 905819]"))]
             if interaction.offersAlways {
-                let always = interaction.alwaysLabel.flatMap { $0.isEmpty ? nil : $0 }
-                c.append(ApprovalQuestion.Choice(String(localized: "Always Approve"), detail: always))
+                c.append(ApprovalQuestion.Choice(String(localized: "Always Approve"), detail: interaction.alwaysScopeDetail))
             }
             c.append(ApprovalQuestion.Choice(String(localized: "Deny")))
             return c

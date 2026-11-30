@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -38,6 +39,15 @@ func (e *todoEventEnv) title(id, title string) {
 
 func (e *todoEventEnv) leaders(ids ...string) {
 	setSettings(e.t, e.s, func(v *Settings) { v.Leaders = ids })
+	ctx := context.Background()
+	machine := e.s.settings(ctx).MachineID
+	var rows []db.ConversationSpace
+	for _, id := range ids {
+		if id != "" {
+			rows = append(rows, db.ConversationSpace{MachineID: machine, SessionID: id})
+		}
+	}
+	e.s.noteConversationSpaces(ctx, rows)
 }
 
 // syncLeaders compares the leaders now and returns the leader.changed events it told.

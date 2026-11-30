@@ -12,9 +12,38 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+// secretStoreErrMessage maps structured, non-secret SecretError codes from StoreSecret to clear actionable messages
+// without ever forwarding raw op/provider error text.
+func secretStoreErrMessage(err error, fallback string, committed bool) string {
+	var se *extmgr.SecretError
+	if !errors.As(err, &se) {
+		return fallback
+	}
+	suffix := "; nothing was written"
+	if committed {
+		suffix = "; check item metadata before retrying"
+	}
+	switch se.Code {
+	case "locked", "not_signed_in":
+		return "1Password on the resident computer is locked or op is not authorized; unlock 1Password and re-authorize op in Settings › Extensions › 1Password › Check again before retrying (no desktop prompt was triggered)" + suffix
+	case "op_missing":
+		return "1Password CLI (op) is not installed on the configured resident computer" + suffix
+	case "offline":
+		return "the configured 1Password computer is offline" + suffix
+	case "not_found":
+		return "the target 1Password vault or item was not found; check vault/item IDs with `personad tool onepassword_vaults` or `personad tool onepassword_search`" + suffix
+	case "rate_limited":
+		return "1Password rate limit reached; wait before retrying" + suffix
+	case "refused":
+		return "1Password refused this storage target (passkeys, attachments, unsupported section, or item changed)" + suffix
+	}
+	return fallback
+}
 
 type secretStorage interface {
 	SecretProviderOf(string) (extension.SecretProvider, bool)
@@ -83,7 +112,10 @@ func (s *Service) toolSecretStore(ctx context.Context, machine, session string, 
 		}
 		in.Phase = "describe"
 		desc, err := hs.StoreSecret(ctx, prov, in, "")
-		if err != nil || desc.Target.Validate() != nil {
+		if err != nil {
+			return bad(secretStoreErrMessage(err, "could not describe the secret storage target", false))
+		}
+		if desc.Target.Validate() != nil {
 			return bad("could not describe the secret storage target")
 		}
 		in.Target = desc.Target
@@ -161,18 +193,27 @@ func (s *Service) toolSecretStore(ctx context.Context, machine, session string, 
 		}
 		out, err := hs.StoreSecret(ctx, prov, in, p.by)
 		if err != nil {
-			return bad("secret storage failed; check item metadata before retrying")
+			return bad(secretStoreErrMessage(err, "secret storage failed; check item metadata before retrying", true))
 		}
 		// No arbitrary provider response can become a tool answer.
 		refs := map[string]string{}
+		var deleted []string
 		for _, f := range p.target.Fields {
+			if f.Delete {
+				deleted = append(deleted, f.Name)
+				continue
+			}
 			ref := out.References[f.Name]
 			if scheme, valid := extension.ReferenceScheme(ref); !valid || scheme != "op" {
 				return bad("secret storage completed without valid field references; do not retry blindly")
 			}
 			refs[f.Name] = ref
 		}
-		b, _ := json.Marshal(map[string]any{"references": refs})
+		ans := map[string]any{"references": refs}
+		if len(deleted) > 0 {
+			ans["deleted"] = deleted
+		}
+		b, _ := json.Marshal(ans)
 		return proto.TextResult(string(b), false)
 	default:
 		return bad("use personad tool secret_store --from-file; internal phase must be prepare or commit")

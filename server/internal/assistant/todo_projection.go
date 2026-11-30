@@ -3,13 +3,21 @@ package assistant
 import (
 	"cmp"
 	"context"
+	"errors"
+	"fmt"
 	"slices"
+	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
+	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // The To-dos view (#10226): what the manager works out for each to-do and for the list, by the pure projection in
@@ -22,8 +30,13 @@ import (
 // todoProjection is a list's facts and their views, each ranked within its section; facts[i] and views[i] are the
 // list's i-th row.
 type todoProjection struct {
-	facts []projection.Facts
-	views []assistantwire.TodoSummary
+	facts        []projection.Facts
+	views        []assistantwire.TodoSummary
+	waits        []*assistantwire.TodoWait
+	sections     []string
+	primaryWaits []*assistantwire.TodoPrimaryWait
+	repos        map[string][]repository.TaskRepository
+	err          error
 }
 
 // todoProjectionOf works out the view of every to-do of list at now. list holds the rows as GET /api/v1/todos lists
@@ -31,8 +44,554 @@ type todoProjection struct {
 // to-dos the projection reads as open (a failed start included, whose runs still date its last activity), each
 // computer asked once (todoRunSessions), and with them the pending cards of those runs (todoFactsOf).
 func (s *Service) todoProjectionOf(ctx context.Context, list []listedTodo, now time.Time) todoProjection {
-	facts := s.todoFactsOf(ctx, list)
-	return todoProjection{facts: facts, views: projection.Views(facts, now)}
+	cfg, _ := s.settingsLastGood(ctx)
+	return s.projectTodoRows(ctx, list, now, nil, cfg, false)
+}
+
+// projectTodoRows is shared by list reads and view rechecks. For a subset, superseded supplies failed-start
+// relationships from the whole list that the subset might not contain.
+func (s *Service) projectTodoRows(ctx context.Context, list []listedTodo, now time.Time, superseded map[string]bool, cfg Settings, bounded bool) todoProjection {
+	v2 := cfg.todosV2On()
+	var states map[string]assistantwire.TodoDisplayState
+	var reposByTodo map[string][]repository.TaskRepository
+	if v2 {
+		var err error
+		states, err = s.readTodoDisplays(ctx, list, now)
+		if err != nil {
+			return todoProjection{err: err}
+		}
+		reposByTodo = s.populateTodoRepoGates(ctx, list)
+		populateTodoItemTypes(list, reposByTodo)
+	}
+	targets := s.populateTodoReadiness(ctx, list, states, v2, bounded)
+	facts := s.todoFactsOf(ctx, list, zoneOf(cfg.Timezone))
+	b := &s.tbriefs
+	b.mu.Lock()
+	for i := range facts {
+		f := &facts[i]
+		applyTodosV2FactsConfig(f, cfg)
+		if canonical, ok := states[f.ID]; ok {
+			f.Canonical = &canonical
+			if target, ok := targets[projection.WaitTodoTarget(canonical)]; ok {
+				f.CanonicalWaitTodo = &target
+			}
+		}
+		if len(targets) > 0 {
+			if target, ok := targets[parkedBlockerTodoID(list[i].Todo)]; ok {
+				f.Supervision.Parked.TargetTodo = &target
+			}
+		}
+		f.Superseded = superseded[f.ID]
+		if brief := b.briefs[b.links[f.ID].Brief]; brief != nil {
+			contract := brief.contract()
+			f.WorkModeNow, f.CompletionModeNow = contract.WorkMode, contract.CompletionMode
+		}
+	}
+	b.mu.Unlock()
+	p := todoProjection{facts: facts, repos: reposByTodo,
+		views: make([]assistantwire.TodoSummary, len(list)), waits: make([]*assistantwire.TodoWait, len(list)),
+		sections: make([]string, len(list)), primaryWaits: make([]*assistantwire.TodoPrimaryWait, len(list))}
+	projection.VisitRows(facts, now, func(i int, view assistantwire.TodoSummary, wait *assistantwire.TodoWait, section string, blocker assistantwire.TodoBlockerID) {
+		p.views[i], p.waits[i], p.sections[i] = view, wait, section
+		if v2 {
+			p.primaryWaits[i] = todoPrimaryWait(wait, blocker, reposByTodo[list[i].ID])
+		}
+	})
+	if v2 {
+		for i := range p.views {
+			if p.views[i].Phase == assistantwire.TodoPhaseDone {
+				list[i].ActiveBlockers = nil
+			}
+		}
+		populateTodoChildSummaries(list, p.views)
+	}
+	return p
+}
+
+func (s *Service) readTodoDisplays(ctx context.Context, list []listedTodo, now time.Time) (map[string]assistantwire.TodoDisplayState, error) {
+	st, ok := s.store().(interface {
+		ListTodoStates(context.Context, []string) (map[string]db.TodoStateRow, error)
+	})
+	if !ok || len(list) == 0 {
+		return nil, nil
+	}
+	ids := make([]string, len(list))
+	for i := range list {
+		ids[i] = list[i].ID
+	}
+	states, err := st.ListTodoStates(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]assistantwire.TodoDisplayState, len(states))
+	for id, row := range states {
+		// Rows an earlier manager has yet to write still use the compatible legacy view.
+		if row.State.Lifecycle == "" && row.State.ExecutionState == "" {
+			continue
+		}
+		display, err := statestore.ReadDisplay(row, id, now)
+		if err != nil {
+			return nil, fmt.Errorf("restore todo state for %s: %w", id, err)
+		}
+		out[id] = display
+	}
+	return out, nil
+}
+
+// populateTodoActiveBlockers reads the persisted blocker edges of the projected rows.
+func (s *Service) populateTodoActiveBlockers(ctx context.Context, list []listedTodo) {
+	s.populateTodoReadiness(ctx, list, nil, true, false)
+}
+
+func (s *Service) populateTodoReadiness(ctx context.Context, list []listedTodo, states map[string]assistantwire.TodoDisplayState, v2, bounded bool) map[wireids.TodoID]projection.BlockerTodo {
+	if st := s.todoBlockerDB(); v2 && st != nil {
+		ids := make([]string, 0, len(list))
+		targets := make(map[wireids.TodoID]projection.BlockerTodo)
+		for i := range list {
+			row := &list[i]
+			row.ActiveBlockers, row.readinessWaits = []assistantwire.TodoActiveBlocker{}, nil
+			row.blockerReadFailed = false
+			if row.DoneAt != nil && row.StartError == "" {
+				continue
+			}
+			ids = append(ids, row.ID)
+			if id := parkedBlockerTodoID(row.Todo); id != "" {
+				targets[id] = projection.BlockerTodo{}
+			}
+			if id := projection.WaitTodoTarget(states[row.ID]); id != "" {
+				targets[id] = projection.BlockerTodo{}
+			}
+		}
+		if len(ids) == 0 {
+			return targets
+		}
+		edges, err := st.ListTodoReadinessBlockers(ctx, ids)
+		if err != nil {
+			s.logf("todo projection: read prerequisites: %v", err)
+			wait := s.checkingTodoPrerequisites(ctx)
+			for i := range list {
+				row := &list[i]
+				if row.DoneAt == nil || row.StartError != "" {
+					row.blockerReadFailed = true
+					row.readinessWaits = []assistantwire.TodoWait{wait}
+				}
+			}
+			s.resolveBlockerTodos(ctx, targets)
+			return targets
+		}
+		active := make(map[string][]db.TodoBlockerRow)
+		for _, edge := range edges {
+			if edge.State == db.TodoBlockerStateActive {
+				active[edge.TodoID] = append(active[edge.TodoID], edge)
+				if id := blockerTodoID(edge.Kind, edge.TargetRef); id != "" {
+					targets[id] = projection.BlockerTodo{}
+				}
+			}
+		}
+		s.resolveBlockerTodos(ctx, targets)
+		for i := range list {
+			row := &list[i]
+			if row.DoneAt == nil || row.StartError != "" {
+				s.applyTodoReadiness(ctx, row, todoReadiness{active: active[row.ID]}, targets, true)
+			}
+		}
+		return targets
+	}
+	type planRead struct {
+		plan *TaskPlan
+		err  error
+	}
+	type candidateRead struct {
+		index     int
+		task      *PlanTask
+		readiness todoReadiness
+		err       error
+	}
+	var ids []string
+	plans := make(map[string]planRead)
+	var queued map[string]*PlanTask
+	var queuedErr error
+	loadedQueued := false
+	var candidates []candidateRead
+	for i := range list {
+		row := &list[i]
+		row.ActiveBlockers, row.readinessWaits = nil, nil
+		row.blockerReadFailed = false
+		if row.DoneAt != nil && row.StartError == "" {
+			continue
+		}
+		candidate := candidateRead{index: i}
+		if !todoHasActiveAgent(row.Todo) {
+			if bounded {
+				task, err := s.readinessPlan(ctx, row.Todo)
+				candidate.task, candidate.err = &task, err
+			} else {
+				if !loadedQueued {
+					queued, queuedErr = s.queuedTodoTasks(ctx)
+					loadedQueued = true
+				}
+				candidate.task, candidate.err = queued[row.ID], queuedErr
+			}
+			if v2 && candidate.task == nil && candidate.err == nil && row.PlanID != "" {
+				r, cached := plans[row.PlanID]
+				if !cached {
+					r.plan, r.err = s.loadPlan(ctx, row.PlanID)
+					plans[row.PlanID] = r
+				}
+				switch {
+				case r.err != nil && !errors.Is(r.err, errPlanNotFound):
+					candidate.err = r.err
+				case r.plan != nil && r.plan.State == planStarted:
+					for index := range r.plan.Tasks {
+						task := &r.plan.Tasks[index]
+						if task.TodoID == row.ID {
+							candidate.task = task
+							break
+						}
+					}
+				}
+			}
+		}
+		task := candidate.task
+		if !v2 && (task == nil || task.Queue == nil || len(task.BlockedByPR) == 0 && task.Queue.Key != blockerWaitQueueKey) {
+			continue
+		}
+		ids = append(ids, row.ID)
+		candidates = append(candidates, candidate)
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	var rows []db.TodoBlockerRow
+	var readErr error
+	if st := s.todoBlockerDB(); st != nil {
+		rows, readErr = st.ListTodoReadinessBlockers(ctx, ids)
+		if readErr != nil {
+			s.logf("todo projection: read prerequisites: %v", readErr)
+		}
+	}
+	byTodo := make(map[string][]db.TodoBlockerRow)
+	for _, row := range rows {
+		byTodo[row.TodoID] = append(byTodo[row.TodoID], row)
+	}
+	var targets map[wireids.TodoID]projection.BlockerTodo
+	if v2 {
+		targets = make(map[wireids.TodoID]projection.BlockerTodo)
+	}
+	for i := range candidates {
+		candidate := &candidates[i]
+		row := &list[candidate.index]
+		candidate.err = errors.Join(candidate.err, readErr)
+		if candidate.err == nil {
+			var task PlanTask
+			if candidate.task != nil {
+				task = *candidate.task
+			}
+			candidate.readiness, candidate.err = s.evaluateTodoReadiness(ctx, row.Todo, task, byTodo[row.ID], v2)
+		}
+		if !v2 {
+			continue
+		}
+		if id := parkedBlockerTodoID(row.Todo); id != "" {
+			targets[id] = projection.BlockerTodo{}
+		}
+		for _, blocker := range candidate.readiness.active {
+			if id := blockerTodoID(blocker.Kind, blocker.TargetRef); id != "" {
+				targets[id] = projection.BlockerTodo{}
+			}
+		}
+		for _, id := range candidate.readiness.after {
+			targets[wireids.TodoID(id)] = projection.BlockerTodo{}
+		}
+	}
+	s.resolveBlockerTodos(ctx, targets)
+
+	for _, candidate := range candidates {
+		row := &list[candidate.index]
+		if candidate.err != nil {
+			row.readinessWaits = []assistantwire.TodoWait{s.checkingTodoPrerequisites(ctx)}
+			continue
+		}
+		s.applyTodoReadiness(ctx, row, candidate.readiness, targets, v2)
+	}
+	return targets
+}
+
+func (s *Service) checkingTodoPrerequisites(ctx context.Context) assistantwire.TodoWait {
+	return assistantwire.TodoWait{
+		Kind: assistantwire.TodoWaitKindExternalEvent, WaitingOn: i18n.T(s.lang(ctx), "assistant-tasks.checking_prerequisites"),
+	}
+}
+
+func (s *Service) applyTodoReadiness(ctx context.Context, row *listedTodo, readiness todoReadiness, targets map[wireids.TodoID]projection.BlockerTodo, v2 bool) {
+	slices.SortFunc(readiness.active, func(a, b db.TodoBlockerRow) int {
+		return strings.Compare(a.ID, b.ID)
+	})
+	if v2 && s.todoBlockerDB() != nil {
+		row.After = nil
+		for _, blocker := range readiness.active {
+			if blocker.Kind == todoBlockerKindTodoDone {
+				row.After = append(row.After, blocker.TargetRef)
+			}
+		}
+		row.After = cleanIDs(row.After)
+	}
+	var waitedOn map[wireids.TodoID]bool
+	for _, b := range readiness.active {
+		view := assistantwire.TodoActiveBlocker{
+			ID:        assistantwire.TodoBlockerID(b.ID),
+			Kind:      wireBlockerKind(b.Kind),
+			TargetRef: b.TargetRef,
+			State:     assistantwire.TodoBlockerState(b.State),
+			Attempts:  b.Attempts,
+		}
+		ref := b.TargetRef
+		var target projection.BlockerTodo
+		if v2 {
+			target = targets[blockerTodoID(b.Kind, ref)]
+			if target.ID != "" {
+				view.TargetTitle, view.TargetStatus = target.Title, target.Status
+				ref = target.ID.String()
+			}
+			row.ActiveBlockers = append(row.ActiveBlockers, view)
+		}
+		if slices.Contains(readiness.after, ref) {
+			continue
+		}
+		if target.ID != "" {
+			if waitedOn[target.ID] {
+				continue
+			}
+			if waitedOn == nil {
+				waitedOn = make(map[wireids.TodoID]bool)
+			}
+			waitedOn[target.ID] = true
+		}
+		row.readinessWaits = append(row.readinessWaits, projection.BlockerWait(view))
+	}
+	for _, depID := range readiness.after {
+		if v2 {
+			row.readinessWaits = append(row.readinessWaits, projection.PrerequisiteWait(targets[wireids.TodoID(depID)]))
+			continue
+		}
+		dep, _ := s.todoNow(depID)
+		title := dep.Title
+		if title == "" {
+			title = i18n.T(s.lang(ctx), "assistant-tasks.waiting_for_linked_task")
+		}
+		row.readinessWaits = append(row.readinessWaits, assistantwire.TodoWait{Kind: assistantwire.TodoWaitKindExternalEvent, WaitingOn: title})
+	}
+}
+
+func blockerTodoID(kind, ref string) wireids.TodoID {
+	ref = strings.TrimSpace(ref)
+	if kind == todoBlockerKindTodoDone ||
+		strings.HasPrefix(ref, "todo_") && len(ref) > len("todo_") && !strings.ContainsAny(ref, " \t\r\n/:\\?#") {
+		return wireids.TodoID(ref)
+	}
+	return ""
+}
+
+func parkedBlockerTodoID(t Todo) wireids.TodoID {
+	if sv := t.Supervision; sv != nil && sv.State == reviewParked && sv.Parked != nil &&
+		sv.Parked.Handoff == nil && sv.Parked.Evidence != nil {
+		return blockerTodoID("", sv.Parked.Evidence.Target)
+	}
+	return ""
+}
+
+// Resolve the labels once per read, including targets outside the current page or view recheck.
+func (s *Service) resolveBlockerTodos(ctx context.Context, targets map[wireids.TodoID]projection.BlockerTodo) {
+	if len(targets) == 0 {
+		return
+	}
+	fallback := i18n.T(s.lang(ctx), "assistant-tasks.linked_task")
+	s.todos.mu.RLock()
+	for id := range targets {
+		target := projection.BlockerTodo{ID: id, Title: fallback}
+		if todo := s.todos.todos[id.String()]; todo != nil {
+			if title := strings.TrimSpace(todo.Title); title != "" && title != id.String() {
+				target.Title = title
+			}
+			switch {
+			case todo.Cancelled():
+				target.Status = assistantwire.TodoBlockerTargetStatusCancelled
+			case todo.closedForGood():
+				target.Status = assistantwire.TodoBlockerTargetStatusDone
+			default:
+				target.Status = assistantwire.TodoBlockerTargetStatusOpen
+			}
+		}
+		targets[id] = target
+	}
+	s.todos.mu.RUnlock()
+	if _, extension := ctx.Value(extensionReaderKey{}).(extensionGrant); extension {
+		ids := make([]string, 0, len(targets))
+		for id, target := range targets {
+			if target.Status != "" {
+				ids = append(ids, id.String())
+			}
+		}
+		if len(ids) == 0 {
+			return
+		}
+		verdicts := s.todoVerdicts(ctx, ids, nil, nil)
+		for id := range targets {
+			if verdict, ok := verdicts[id.String()]; !ok || verdict != todoShown {
+				targets[id] = projection.BlockerTodo{ID: id, Title: fallback}
+			}
+		}
+	}
+}
+
+// populateTodoRepoGates computes and attaches the weakest-link Target Repo delivery gate summary
+// to each listed to-do that has bound repositories, and returns the loaded repository bindings by to-do ID.
+// Callers must invoke this only when todos_v2 is enabled.
+func (s *Service) populateTodoRepoGates(ctx context.Context, list []listedTodo) map[string][]repository.TaskRepository {
+	ids := make([]string, len(list))
+	for i := range list {
+		ids[i] = list[i].ID
+	}
+	reposByTodo := s.loadOpenTodoRepositories(ctx, ids)
+	if len(reposByTodo) == 0 {
+		return reposByTodo
+	}
+	for i := range list {
+		bound := reposByTodo[list[i].ID]
+		if len(bound) == 0 {
+			continue
+		}
+		list[i].RepoGate = projectRepoGate(list[i].Todo, bound)
+	}
+	return reposByTodo
+}
+
+func buildRepoGateInputs(t Todo, bound []repository.TaskRepository) []repoGateRepo {
+	// Closeout settles the live gate. Cached PR observations remain available as history.
+	if t.DoneAt != nil {
+		return nil
+	}
+	return linkedRepoGateInputs(bound, repoGatePRObservations(t))
+}
+
+func repoGatePRObservations(t Todo) map[string]TodoPRStatus {
+	prByURL := make(map[string]TodoPRStatus, len(t.OtherPRs)+1)
+	for _, pr := range t.OtherPRs {
+		if key := normalizeRepoGateURL(pr.URL); key != "" {
+			prByURL[key] = pr
+		}
+	}
+	if t.PRStatus != nil {
+		if key := normalizeRepoGateURL(t.PRStatus.URL); key != "" {
+			prByURL[key] = *t.PRStatus
+		}
+	} else if key := normalizeRepoGateURL(t.PRURL); key != "" {
+		if _, exists := prByURL[key]; !exists {
+			prByURL[key] = TodoPRStatus{URL: strings.TrimSpace(t.PRURL), State: "open"}
+		}
+	}
+	return prByURL
+}
+
+// linkedRepoGateInputs takes membership from repository links and status from matching observations.
+func linkedRepoGateInputs(bound []repository.TaskRepository, prByURL map[string]TodoPRStatus) []repoGateRepo {
+	out := make([]repoGateRepo, 0, len(bound))
+	for _, repo := range bound {
+		repoKey := strings.TrimSpace(repo.SourceSnapshot.Identity.CanonicalURL)
+		if repoKey == "" {
+			repoKey = strings.TrimSpace(repo.RepoID)
+		}
+		repoLabel := strings.TrimSpace(repo.SourceSnapshot.Identity.Path)
+		if repoLabel == "" {
+			repoLabel = strings.TrimSpace(repo.DirectoryAlias)
+		}
+		if repoLabel == "" {
+			repoLabel = repoKey
+		}
+
+		isTarget := len(repo.Links) == 0
+		for _, l := range repo.Links {
+			role := strings.TrimSpace(l.Role)
+			if role == "" || role == repository.LinkRoleDelivery {
+				isTarget = true
+				break
+			}
+		}
+
+		var prs []repoGatePR
+		if isTarget {
+			seenPRs := map[string]bool{}
+			for _, l := range repo.Links {
+				role := strings.TrimSpace(l.Role)
+				if role == repository.LinkRoleReference || l.Kind != "pull_request" {
+					continue
+				}
+				key := normalizeRepoGateURL(l.CanonicalURL)
+				if key == "" || seenPRs[key] {
+					continue
+				}
+				seenPRs[key] = true
+				if obs, ok := prByURL[key]; ok {
+					prs = append(prs, toRepoGatePR(l.CanonicalURL, obs))
+				} else {
+					prs = append(prs, repoGatePR{URL: l.CanonicalURL, State: "open"})
+				}
+			}
+		}
+
+		out = append(out, repoGateRepo{
+			RepoKey:   repoKey,
+			RepoLabel: repoLabel,
+			IsTarget:  isTarget,
+			PRs:       prs,
+		})
+	}
+	return out
+}
+
+func toRepoGatePR(fallbackURL string, obs TodoPRStatus) repoGatePR {
+	u := strings.TrimSpace(obs.URL)
+	if u == "" {
+		u = strings.TrimSpace(fallbackURL)
+	}
+	return repoGatePR{
+		URL:       u,
+		State:     obs.State,
+		Draft:     obs.Draft,
+		Review:    obs.Review,
+		Checks:    obs.Checks,
+		Conflicts: obs.Conflicts,
+	}
+}
+
+func normalizeRepoGateURL(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if idx := strings.IndexAny(raw, "#?"); idx >= 0 {
+		raw = raw[:idx]
+	}
+	return strings.ToLower(strings.TrimRight(raw, "/"))
+}
+
+// applyTodosV2FactsConfig copies resolved todos_v2 projection SLA preferences onto f.
+// When todos_v2 is off, f is untouched so legacy projection remains byte-for-byte identical.
+func applyTodosV2FactsConfig(f *projection.Facts, cfg Settings) {
+	if !cfg.todosV2On() {
+		return
+	}
+	f.TodosV2 = true
+	if h := cfg.todosV2PendingReviewSLAHours(); h == 0 {
+		f.PendingReviewSLADisabled = true
+	} else {
+		f.PendingReviewSLAHours = h
+	}
+	if h := cfg.todosV2CanWaitSLAHours(); h == 0 {
+		f.CanWaitSLADisabled = true
+	} else {
+		f.CanWaitSLAHours = h
+	}
 }
 
 // hasParkInteractionLink says whether this park's projection must retain its workers' pending cards, even after release.
@@ -41,9 +600,8 @@ func hasParkInteractionLink(v *Supervision) bool {
 }
 
 // todoFactsOf are the rows of list as the projection reads them, with their active runs' sessions and those runs'
-// pending cards (todoRunCards), which say what a run that asks is asking (todoProjectionOf; todo_view_push.go works
-// out the views of a part of the list from them).
-func (s *Service) todoFactsOf(ctx context.Context, list []listedTodo) []projection.Facts {
+// pending cards (todoRunCards), which say what a run that asks is asking.
+func (s *Service) todoFactsOf(ctx context.Context, list []listedTodo, loc *time.Location) []projection.Facts {
 	want := map[string]map[string]bool{} // by computer, the session ids of the open to-dos' active runs
 	for i := range list {
 		t := &list[i]
@@ -74,14 +632,11 @@ func (s *Service) todoFactsOf(ctx context.Context, list []listedTodo) []projecti
 		}
 	}
 	cards := s.todoRunCards(want)
-	loc := s.location(ctx)
-	todosV2 := s.settings(ctx).todosV2On()
 	facts := make([]projection.Facts, len(list))
 	for i := range list {
 		t := &list[i]
 		linked := hasParkInteractionLink(t.Supervision)
 		facts[i] = projectionFacts(*t, sessions, loc)
-		facts[i].TodosV2 = todosV2
 		if t.DoneAt != nil && t.StartError == "" {
 			continue
 		}
@@ -182,8 +737,8 @@ func (p todoProjection) byID() map[string]assistantwire.TodoSummary {
 // counts are the list's numbers.
 func (p todoProjection) counts() assistantwire.TodoCounts { return projection.Counts(p.facts, p.views) }
 
-// sharedBlockers are external blockers shared by two or more open to-dos when todos_v2 is enabled.
-func (p todoProjection) sharedBlockers() []projection.SharedBlocker {
+// sharedBlockers are prerequisites or external blockers shared by open to-dos when todos_v2 is enabled.
+func (p todoProjection) sharedBlockers() []assistantwire.TodoSharedBlocker {
 	return projection.SharedBlockers(p.facts, p.views)
 }
 
@@ -219,29 +774,58 @@ func projectionFacts(t listedTodo, sessions map[[2]string]proto.Session, loc *ti
 	f := projection.Facts{ID: t.ID, Title: t.Title, DoneAt: t.DoneAt, CreatedAt: t.CreatedAt, UpdatedAt: t.UpdatedAt,
 		Origin: t.Origin, PlanID: t.PlanID, StartError: t.StartError, DoneBy: t.DoneBy, ReopenedAt: t.ReopenedAt,
 		CancelledAt: t.CancelledAt, CancelledReason: t.CancelledReason, Quiet: t.Quiet, PRURL: t.PRURL,
+		Phase: t.Phase, WaitState: t.WaitState, RuntimeAt: t.runtimeAt, ObservedWait: t.runtimeObservedWait,
 		DueAt: t.DueAt, DueDate: t.DueDate, Priority: t.Priority, Project: t.Project, Kind: t.Kind, SeenAt: t.SeenAt,
-		PartOf: t.PartOf, After: slices.Clone(t.After), Loc: loc}
+		PartOf: t.PartOf, After: slices.Clone(t.After), ExternalRun: cloneExternalRun(t.ExternalRun), Loc: loc}
+	f.RepoGate = repoGateProjection(t.RepoGate)
+	f.ActiveBlockers = t.ActiveBlockers
+	f.BlockerWaits = t.readinessWaits
+	f.BlockerReadFailed = t.blockerReadFailed
+	if f.BlockerWaits == nil {
+		for _, b := range t.ActiveBlockers {
+			f.BlockerWaits = append(f.BlockerWaits, projection.BlockerWait(b))
+		}
+	}
 	f.RestoredAt, f.SomedayUntil = t.RestoredAt, t.SomedayUntil // the owner's marks on the hub (todo_marks.go)
 	if t.Agents != nil {
 		f.Agents = make([]projection.Agent, len(t.Agents))
 	}
 	for i, a := range t.Agents {
-		f.Agents[i] = projection.Agent{MachineID: a.MachineID, SessionID: a.SessionID, ReleasedAt: a.ReleasedAt,
+		f.Agents[i] = projection.Agent{MachineID: a.MachineID, SessionID: a.SessionID, LinkedAt: &a.LinkedAt, ReleasedAt: a.ReleasedAt,
 			Title: a.Title, StartError: a.StartError, DismissedAt: a.DismissedAt}
 		if c, ok := sessions[[2]string{a.MachineID, a.SessionID}]; ok && (a.ReleasedAt == nil || linked) && a.DismissedAt == nil {
 			f.Sessions = append(f.Sessions, c)
 		}
 	}
 	if v := t.Supervision; v != nil {
-		f.Supervision = &projection.Supervision{State: v.State, Supervisor: v.Supervisor, PendingSince: v.PendingSince, UpdatedAt: v.UpdatedAt}
+		f.Supervision = &projection.Supervision{State: v.State, Supervisor: v.Supervisor, PendingSince: v.PendingSince,
+			FollowedUpAt: v.FollowedUpAt, UpdatedAt: v.UpdatedAt}
 		if p := v.Parked; p != nil {
 			parked := &projection.Parked{Reason: p.Reason, Until: p.Until, WaitingOn: p.WaitingOn}
 			if p.Evidence != nil {
-				parked.Evidence = &projection.ParkEvidence{
+				ev := &projection.ParkEvidence{
 					Kind:          p.Evidence.Kind,
 					Target:        p.Evidence.Target,
 					URL:           p.Evidence.URL,
+					Wake:          p.Evidence.Wake,
 					InteractionID: p.Evidence.InteractionID,
+				}
+				if c := p.Evidence.Contact; c != nil {
+					ev.Contact = &assistantwire.TodoWaitContact{
+						Channel: c.Channel,
+						URL:     c.URL,
+						Sender:  c.Sender,
+						SentAt:  c.SentAt,
+						Request: c.Request,
+					}
+				}
+				parked.Evidence = ev
+			}
+			if h := p.Handoff; h != nil {
+				parked.Handoff = &assistantwire.TodoHandoffRef{
+					TodoID: wireids.TodoID(h.TodoID),
+					Title:  h.Title,
+					Check:  h.Check,
 				}
 			}
 			f.Supervision.Parked = parked
@@ -250,7 +834,7 @@ func projectionFacts(t listedTodo, sessions map[[2]string]proto.Session, loc *ti
 			f.Supervision.Reviews = make([]projection.Review, len(v.Reviews))
 		}
 		for i, r := range v.Reviews {
-			f.Supervision.Reviews[i] = projection.Review{At: r.At, Verdict: r.Verdict, Note: r.Note, Reason: r.Reason,
+			f.Supervision.Reviews[i] = projection.Review{At: r.At, Verdict: r.Verdict, By: r.By, Note: r.Note, Reason: r.Reason,
 				Recommend: r.Recommend}
 		}
 		if v.Progress != nil {
@@ -258,17 +842,23 @@ func projectionFacts(t listedTodo, sessions map[[2]string]proto.Session, loc *ti
 		}
 	}
 	if p := t.PRStatus; p != nil {
-		f.PRStatus = &projection.PRStatus{URL: p.URL, State: p.State, Draft: p.Draft, CheckedAt: p.CheckedAt}
+		f.PRStatus = &projection.PRStatus{URL: p.URL, Title: p.Title, State: p.State, Draft: p.Draft,
+			Review: p.Review, Checks: p.Checks, Conflicts: p.Conflicts, CheckedAt: p.CheckedAt}
 	}
 	for _, p := range t.OtherPRs {
-		f.OtherPRs = append(f.OtherPRs, projection.PRStatus{URL: p.URL, State: p.State, Draft: p.Draft, CheckedAt: p.CheckedAt})
+		f.OtherPRs = append(f.OtherPRs, projection.PRStatus{URL: p.URL, Title: p.Title, State: p.State, Draft: p.Draft,
+			Review: p.Review, Checks: p.Checks, Conflicts: p.Conflicts, CheckedAt: p.CheckedAt})
 	}
 	if d := t.Delivery; d != nil {
 		f.Delivery = &projection.Delivery{State: d.State, At: d.At, Owner: d.waitsForOwner(), Gate: d.Gate}
 	}
 	if a := t.Ask; a != nil {
 		f.Ask = &projection.Ask{Outcome: a.Outcome, Verdict: a.Verdict, Recommend: a.Recommend, AskedAt: a.AskedAt,
-			Risk: a.Risk, Question: a.Question, Deadline: a.Deadline, Default: a.Default, ForBriefing: a.ForBriefing}
+			Risk: a.Risk, Question: a.Question, Default: a.Default, ForBriefing: a.ForBriefing}
+		if !a.Deadline.IsZero() {
+			d := a.Deadline
+			f.Ask.Deadline = &d
+		}
 		for _, o := range a.Options {
 			f.Ask.Options = append(f.Ask.Options, assistantwire.OwnerAskOption{Label: o.Label, LeadsTo: o.LeadsTo})
 		}

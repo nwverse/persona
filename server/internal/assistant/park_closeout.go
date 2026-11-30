@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/closeout"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -36,16 +37,14 @@ var closeoutOwnPRWork = lazyre.New(`(?i)\b(?:my|our|own)\s+(?:(?:final|upstream)
 // The optional park line uses task_review's existing evidence contract, not another waiting schema.
 func closeoutPark(reply string, previous *TaskReview, now time.Time, loc *time.Location) (Parked, bool) {
 	c, artifacts, ok := closeout.Parse(reply)
-	if !ok && strings.Contains(reply, "<closeout") || closeoutDisproved(c) {
+	if !ok || closeoutDisproved(c) {
 		return Parked{}, false
 	}
-	delivery, marked := deliveryMark(reply)
-	if marked && (delivery.Unblock == unblockUser || delivery.Unblock == unblockAgent) {
+	if c.Unblock == unblockUser || c.Unblock == unblockAgent {
 		return Parked{}, false
 	}
-	// A turn can be done while its delivery still waits on somebody else. Read the current reply, not an old ledger gate.
-	if c.Waiting == "" && marked && delivery.held() && delivery.Unblock == unblockOther {
-		c.Waiting = delivery.Gate
+	if c.Waiting == "" && c.Unblock == unblockOther && (c.Delivery == deliveryPR || c.Delivery == deliveryMerged || c.Delivery == deliveryOff) {
+		c.Waiting = c.Missing
 	}
 	if c.Waiting == "" {
 		return Parked{}, false
@@ -60,7 +59,7 @@ func closeoutPark(reply string, previous *TaskReview, now time.Time, loc *time.L
 		return Parked{}, false
 	}
 	var body string
-	if start := strings.LastIndex(reply, "<closeout"); ok && start >= 0 {
+	if start := strings.LastIndex(reply, "<closeout"); start >= 0 {
 		var complete bool
 		body, _, complete = strings.Cut(reply[start:], "</closeout>")
 		if !complete {
@@ -95,9 +94,6 @@ func closeoutPark(reply string, previous *TaskReview, now time.Time, loc *time.L
 		prText := c.Waiting
 		for _, a := range artifacts {
 			prText += "\n" + a.Ref
-		}
-		if !ok {
-			prText = reply // Legacy delivery-only replies have no structured artifact fields.
 		}
 		prSource := closeoutPRSource(prText)
 		if prSource != "" && prSource != closeoutPRSource(reply) {
@@ -186,7 +182,8 @@ func closeoutPRSource(reply string) string {
 	return source
 }
 
-// Reconcile pre-start stops even when their idle receipt was already told. Read each ready task only once.
+// Reconcile pre-start stops even when their idle receipt was already told, and timed runtime waits without relying
+// on the outcome of a stopped-turn judgment. Read each ready task once per runtime report or manager start.
 func (s *Service) backfillCloseout(ctx context.Context, t Todo, lists machineSessions, now time.Time) (Todo, bool) {
 	if t.Supervision == nil || t.DoneAt != nil {
 		return t, false
@@ -195,6 +192,8 @@ func (s *Service) backfillCloseout(ctx context.Context, t Todo, lists machineSes
 	if st != "" && st != reviewRework {
 		return t, false
 	}
+	timedRuntimeWait := t.Phase == assistantwire.TaskPhaseWaiting && t.WaitState != nil &&
+		t.WaitState.WaitingOn == assistantwire.WaitExternal && !waitsForSupervisor(t, t.WaitState) && runtimeWaitSource(t, t.WaitState) == ""
 	agents := s.taskAgentsIn(ctx, t, lists)
 	for _, a := range t.Agents {
 		if a.ReleasedAt == nil && a.DismissedAt == nil && lists[a.MachineID].err != nil {
@@ -202,7 +201,7 @@ func (s *Service) backfillCloseout(ctx context.Context, t Todo, lists machineSes
 		}
 	}
 	agents = currentTaskAgents(agents, supersededAgents(t, agents))
-	if len(agents) != 1 || agents[0].Status != proto.StatusDone || agents[0].UpdatedAt.After(s.born) {
+	if len(agents) != 1 || agents[0].Status != proto.StatusDone || !timedRuntimeWait && agents[0].UpdatedAt.After(s.born) {
 		return t, false
 	}
 	b := &s.supervise
@@ -215,6 +214,9 @@ func (s *Service) backfillCloseout(ctx context.Context, t Todo, lists machineSes
 		switch g.Kind {
 		case sigIdle, sigStalled, sigOrphaned, sigAllStopped:
 		default:
+			if timedRuntimeWait && g.Kind == sigReport {
+				continue
+			}
 			b.mu.Unlock()
 			return t, false
 		}
@@ -224,7 +226,7 @@ func (s *Service) backfillCloseout(ctx context.Context, t Todo, lists machineSes
 		return t, false
 	}
 	agents, wake, ok := s.mechanicalAgents(ctx, t, agents, now)
-	if !ok || !wake.IsZero() || len(agents) != 1 || agents[0].UpdatedAt.After(s.born) {
+	if !ok || !wake.IsZero() || len(agents) != 1 || !timedRuntimeWait && agents[0].UpdatedAt.After(s.born) {
 		return t, false
 	}
 	b.mu.Lock()
@@ -311,6 +313,9 @@ func closeoutBinds(c proto.Closeout, artifacts []proto.WorkArtifact, e *ParkEvid
 func automaticDependency(p Parked) string {
 	e := p.Evidence
 	parts := []string{e.Kind, e.URL}
+	if e.Kind == parkExternalEvent && e.URL == "" {
+		parts = append(parts, e.Target)
+	}
 	if e.Contact != nil {
 		parts = append(parts, strings.ToLower(e.Target), e.Contact.URL)
 	}
@@ -328,32 +333,95 @@ func lastAutomatic(v *Supervision) *automaticPark {
 	return v.Reviews[len(v.Reviews)-1].Automatic
 }
 
+func runtimeCloseoutPark(t Todo, now time.Time) (Parked, bool) {
+	w := t.WaitState
+	if t.Phase != assistantwire.TaskPhaseWaiting || w == nil {
+		return Parked{}, false
+	}
+	if b := t.currentRuntimeBlock(); b != nil {
+		_, checksTab := runtimeWaitPR(w.Target.Ref)
+		if b.Recheck || checksTab {
+			return Parked{}, false // the recorded recheck covers unsupported waits and checks
+		}
+	}
+	e := &ParkEvidence{Target: w.Target.Ref, Wake: w.Reason, NextActor: nextActorExternal}
+	var until string
+	if !w.Until.IsZero() {
+		until = w.Until.UTC().Format(time.RFC3339)
+	}
+	switch w.WaitingOn {
+	case assistantwire.WaitDate:
+		e.Kind = parkDate
+	case assistantwire.WaitExternal:
+		if waitsForSupervisor(t, w) {
+			return Parked{}, false
+		}
+		e.Kind = parkExternalEvent
+		e.URL = runtimeWaitSource(t, w)
+		if e.URL == "" {
+			// The runtime report names the wait. A timer can bring it back without claiming a provider subscription.
+			deadline := w.Until
+			if deadline.IsZero() {
+				if t.runtimeAt.IsZero() {
+					return Parked{}, false
+				}
+				deadline = t.runtimeAt.Add(unobservedExternalWait)
+			}
+			return Parked{Reason: clip(oneLine(w.Reason), 200), Until: deadline,
+				WaitingOn: parkExternalEvent, Evidence: e}, true
+		}
+	default:
+		return Parked{}, false // an owner decision or an unresolved reference goes through supervision
+	}
+	p, err := readPark(w.Reason, until, e.Kind, e, now)
+	return p, err == nil
+}
+
 // A third unchanged attempt goes to the supervisor. Replaying one stopped turn never spends another attempt.
 func (s *Service) parkCloseout(ctx context.Context, t Todo, c proto.Session, now time.Time) bool {
-	if s.agentSupervised(t) || c.UpdatedAt.After(now) {
+	if cur, ok := s.todoNow(t.ID); ok {
+		t = cur
+	}
+	if t.Supervision == nil || s.agentSupervised(t) || c.UpdatedAt.After(now) {
 		return false
 	}
-	_, reply := s.triageRead(ctx, c.MachineID, c)
-	if reply == "" {
-		reply = c.LastText
+	var p Parked
+	var ok bool
+	if t.hasTaskRuntime() {
+		p, ok = runtimeCloseoutPark(t, now)
+	} else {
+		_, reply := s.triageRead(ctx, c.MachineID, c)
+		if reply == "" {
+			reply = c.LastText
+		}
+		if reply == "" {
+			s.retryCloseoutBackfill(t.ID)
+			return false
+		}
+		var previous *TaskReview
+		if n := len(t.Supervision.Reviews); n > 0 {
+			previous = &t.Supervision.Reviews[n-1]
+		}
+		p, ok = closeoutPark(reply, previous, now, s.location(ctx))
 	}
-	if reply == "" {
-		s.retryCloseoutBackfill(t.ID)
-		return false
-	}
-	var previous *TaskReview
-	if n := len(t.Supervision.Reviews); n > 0 {
-		previous = &t.Supervision.Reviews[n-1]
-	}
-	p, ok := closeoutPark(reply, previous, now, s.location(ctx))
 	if !ok {
+		return false
+	}
+	target, err := s.resolveParkTarget(ctx, t, p.Evidence)
+	if t.hasTaskRuntime() && p.WaitingOn == parkExternalEvent && p.Evidence.URL == "" && parkSourceURL(p.Evidence.Target) {
+		// Even a timed recheck must not treat a link back to the task or its supervisor as an external source.
+		source := *p.Evidence
+		source.URL = p.Evidence.Target
+		target, err = s.resolveParkTarget(ctx, t, &source)
+	}
+	if err != nil || verifyParkTarget(t, target) != nil {
 		return false
 	}
 	dependency := automaticDependency(p)
 	prWait := p.Evidence.Kind == "merge_review" ||
 		p.Evidence.Kind == "external_event" && parkReviewURL(p.Evidence.URL)
 	if prWait {
-		if t.PRURL != p.Evidence.URL && !slices.Contains(t.PRs, p.Evidence.URL) {
+		if (t.PRURL != p.Evidence.URL && !slices.Contains(t.PRs, p.Evidence.URL)) || !s.stagePRDelivers(ctx, t.ID, p.Evidence.URL) {
 			return false
 		}
 		fact := prFacts(t, p.Evidence.URL)
@@ -375,10 +443,13 @@ func (s *Service) parkCloseout(ctx context.Context, t Todo, c proto.Session, now
 		return false
 	}
 	parked := false
-	_, _, err := s.updateSupervision(ctx, t.ID, func(v *Supervision) bool {
+	_, _, err = s.updateSupervisionGuarded(ctx, t.ID, func(cur Todo) bool {
+		return verifyParkTarget(cur, target) == nil && s.investigationTransitionError(ctx, cur, cur.Supervision, p.Evidence) == nil
+	}, func(v *Supervision) bool {
 		cur, exists := s.todoNow(t.ID)
 		if !exists || cur.DoneAt != nil || v.state(cur) != "" && v.state(cur) != reviewRework || v.Waits != nil ||
 			!v.UpdatedAt.Equal(t.Supervision.UpdatedAt) ||
+			!sameTaskRuntime(cur, t) ||
 			cur.PRURL != t.PRURL || !slices.Equal(cur.PRs, t.PRs) ||
 			!slices.EqualFunc(cur.Agents, t.Agents, func(a, b TodoAgent) bool {
 				return a.MachineID == b.MachineID && a.SessionID == b.SessionID &&

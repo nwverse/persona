@@ -120,7 +120,17 @@ const (
 	ChatKindTopic  ChatKind = "topic"
 )
 
-// ThreadMode controls how a channel maps IM chats and topics to Persona conversations when integrations_v2 is enabled.
+// Known returns the supported chat kind, or empty for an unclassified message.
+func (k ChatKind) Known() ChatKind {
+	switch kind := ChatKind(strings.TrimSpace(string(k))); kind {
+	case ChatKindDirect, ChatKindGroup, ChatKindTopic:
+		return kind
+	default:
+		return ""
+	}
+}
+
+// ThreadMode is an explicit choice for mapping IM chats and topics to Persona conversations.
 type ThreadMode string
 
 const (
@@ -142,8 +152,12 @@ func (m ThreadMode) Check() error {
 	}
 }
 
-// Normalized returns m, defaulting an unset value to channel_default.
-func (m ThreadMode) Normalized() ThreadMode {
+// ForDisplay supplies a supported choice for Settings when the channel has no saved mode.
+// Thread-capable channels suggest per_topic when the unified Settings view is available.
+func (m ThreadMode) ForDisplay(suggestTopics bool) ThreadMode {
+	if m == "" && suggestTopics {
+		return ThreadModePerTopic
+	}
 	if m == "" {
 		return ThreadModeChannelDefault
 	}
@@ -246,10 +260,11 @@ type View struct {
 	Account         *Account     `json:"account,omitempty"`
 	Description     string       `json:"description,omitempty"`
 	Capabilities    Capabilities `json:"capabilities"`
-	Target          *Target      `json:"target,omitempty"`
+	Target          *Target      `json:"target,omitempty"` // saved default destination, with the channel default when unset
 	ThreadMode      ThreadMode   `json:"thread_mode,omitempty"`
 	ThreadIdleHours int          `json:"thread_idle_hours,omitempty"`
 	Features        []Feature    `json:"features,omitempty"`
+	Revision        string       `json:"revision,omitempty"` // opaque version of the committed channel settings
 	Bind            Bind         `json:"bind"`
 	// Surfaces are the app channel's ends (iOS, Mac, …), for people.
 	Surfaces    []string  `json:"surfaces,omitempty"`
@@ -262,6 +277,8 @@ type View struct {
 const (
 	// TargetOverrideTopics: group topic routing sends each topic to its own conversation.
 	TargetOverrideTopics = "topics"
+	// TargetOverrideGroupsAndTopics: each group and each topic has its own conversation.
+	TargetOverrideGroupsAndTopics = "groups_and_topics"
 	// TargetOverrideThreads: per-thread routing sends each thread to its own conversation.
 	TargetOverrideThreads = "threads"
 )

@@ -163,9 +163,17 @@ func (s *Service) fitNewLauncher(ctx context.Context, m Device, own startPick, p
 	return note, agent, err
 }
 
+func ompStartModelTaskHost(m Device, params map[string]any) bool {
+	host, _ := params["host"].(string)
+	if host == "" {
+		host = proto.EngineHostsOf(m.Engine).Default
+	}
+	return host == "" || host == proto.EngineHerdr || host == proto.EngineOrca
+}
+
 func (s *Service) applyOmpStartDefaults(ctx context.Context, m Device, own startPick, agent startAgent, params map[string]any) error {
 	declared, _ := params["agent_type"].(string)
-	if params["launcher"] != "omp" || agent.agent != "omp" || (declared != "" && declared != "omp") || !herdrTaskHost(m, params) {
+	if params["launcher"] != "omp" || agent.agent != "omp" || (declared != "" && declared != "omp") || !ompStartModelTaskHost(m, params) {
 		return nil
 	}
 	if source := compat.Source(agent.source); source != "" && source != "builtin" && !machineSource(source) {
@@ -213,7 +221,7 @@ func launcherKindSnapshot(discovered, overrides []ConfiguredLauncher, name strin
 	}
 	if kind == "" {
 		switch name {
-		case "claude", "codex", "traex":
+		case "claude", "codex", "traex", "agy":
 			kind = name
 		}
 	}
@@ -265,6 +273,14 @@ func (s *Service) fitLauncher(ctx context.Context, m Device, own startPick, para
 	if proto.IsExternalLauncher(name) {
 		return "", startAgent{}, i18n.Err("external-adapter.purpose_unsupported")
 	}
+	strict := own.explicitLauncher() || params["require_launcher"] == true
+	withoutList, scopeErr := s.launcherWithoutInventory(ctx, m.ID, name)
+	if scopeErr != nil {
+		placementOf(ctx).hit(m.ID, "launcher_missing", i18n.Args{"launcher": name})
+		if strict {
+			return "", startAgent{}, scopeErr
+		}
+	}
 	asked, _ := params["host"].(string)
 	if host := agentStartHost(m, asked); host != "" {
 		// Where the start's engine runs only its own launchers, plain claude and a managed launcher do not run either.
@@ -272,24 +288,17 @@ func (s *Service) fitLauncher(ctx context.Context, m Device, own startPick, para
 			return note, agent, err
 		}
 	}
-	if s.launcherEverywhere(ctx, name) {
-		if name == "" || name == "claude" {
-			return "", startAgent{agent: "claude", snapshot: "claude"}, nil
-		}
-		for _, l := range s.storedLaunchers(ctx) {
-			if l.Name == name {
-				return "", startAgent{agent: l.AgentType(), snapshot: l.AgentType(), source: "persona"}, nil
-			}
-		}
-		return "", startAgent{}, nil
+	if withoutList.agent != "" {
+		return "", withoutList, nil
 	}
 	// The desktop app's launcher as a default opens only a person's New Agent start in the app: any other start gives
 	// way as on a computer without it, whatever its list says (models_desktop.go).
 	appDefault := !own.explicitLauncher() && !personStart(ctx) && s.desktopAppProvider(ctx, launcherProvider(name))
 	list, known := s.launchersHere(withUnhidden(ctx, name), m.ID) // a hidden default still runs (#4659)
-	if !known && !appDefault {
+	if !known && !appDefault && scopeErr == nil {
 		return "", s.lastSeenAgent(ctx, m.ID, name), nil
 	}
+	list = s.launchersWithinScope(ctx, m.ID, list)
 	discovered := make([]ConfiguredLauncher, 0, len(list))
 	for _, l := range list {
 		discovered = append(discovered, ConfiguredLauncher{Launcher: l})
@@ -303,13 +312,13 @@ func (s *Service) fitLauncher(ctx context.Context, m Device, own startPick, para
 	if known && !here {
 		placementOf(ctx).hit(m.ID, "launcher_missing", i18n.Args{"launcher": name})
 	}
-	if own.explicitLauncher() {
+	if strict {
 		return "", startAgent{}, i18n.Err("assistant-tasks.launcher_not_on_machine", i18n.Args{
 			"machine": firstNonEmpty(m.Name, m.ID), "launcher": name, "launchers": strings.Join(launcherNamesOn(m, list), ", "),
 		})
 	}
 	to := launcherInstead(m, list)
-	for _, k := range []string{"model", "effort", "model_fingerprint", "speed", "permission_mode"} {
+	for _, k := range []string{"model", "effort", "model_fingerprint", "proc_fingerprint", "speed", "permission_mode"} {
 		delete(params, k)
 	}
 	params["launcher"] = to
@@ -373,7 +382,7 @@ func (s *Service) lastSeenAgent(ctx context.Context, machine, name string) start
 			}
 		}
 		if len(configured) == 0 {
-			return startAgent{}
+			break
 		}
 		for _, l := range sessionLaunchers(configured, overrides) {
 			if l.Name == name {
@@ -382,6 +391,9 @@ func (s *Service) lastSeenAgent(ctx context.Context, machine, name string) start
 				return a
 			}
 		}
+	}
+	if name == "agy" {
+		return startAgent{agent: "agy", snapshot: "agy"}
 	}
 	return startAgent{}
 }
@@ -409,29 +421,68 @@ func (s *Service) launchersHere(ctx context.Context, machine string) (list []pro
 	return list, true
 }
 
-// launcherEverywhere: every machine has name (plain claude; a managed launcher, which the node runs through personad
-// launch), so its list need not be asked.
-func (s *Service) launcherEverywhere(ctx context.Context, name string) bool {
-	return !proto.IsExternalLauncher(name) && (name == "" || name == "claude" || slices.ContainsFunc(s.storedLaunchers(ctx), func(l storedLauncher) bool { return l.Name == name }))
+// launcherWithoutInventory recognizes built-ins and managed launchers whose scope permits the destination.
+// Other launchers need the destination's inventory to establish what they run.
+func (s *Service) launcherWithoutInventory(ctx context.Context, machine, name string) (startAgent, error) {
+	if name == "" || name == "claude" {
+		return startAgent{agent: "claude", snapshot: "claude"}, nil
+	}
+	if proto.IsExternalLauncher(name) {
+		return startAgent{}, nil
+	}
+	l, ok := s.managedNamed(ctx, name)
+	if !ok {
+		return startAgent{}, nil
+	}
+	if err := s.managedLauncherScopeErr(ctx, machine, l); err != nil {
+		return startAgent{}, err
+	}
+	agent := l.AgentType()
+	return startAgent{agent: agent, snapshot: agent, source: "persona"}, nil
 }
 
-// launcherInstead is the launcher a default m does not have gives way to: plain claude when m has Claude Code (its
-// node said a version, or its list names claude), else the first in its list that starts an agent with a prompt (not a
-// runtime's), else claude all the same.
+// launchersWithinScope removes stale or colliding inventory names that a start would refuse.
+func (s *Service) launchersWithinScope(ctx context.Context, machine string, list []proto.Launcher) []proto.Launcher {
+	ctx = withManagedSnapshot(ctx, s.storedLaunchers(ctx))
+	return slices.DeleteFunc(list, func(l proto.Launcher) bool {
+		return s.launcherScopeErr(ctx, machine, l.Name) != nil
+	})
+}
+
+// launcherInstead is the launcher a default m does not have gives way to:
+// Antigravity (agy) first when m offers it, then Claude Code (plain claude first
+// when m has it), then other non-Codex startable launchers, with Codex as a last-resort
+// fallback, and plain claude when none is listed.
 func launcherInstead(m Device, list []proto.Launcher) string {
-	if m.ClaudeVersion != "" || slices.ContainsFunc(list, func(l proto.Launcher) bool { return l.Name == "claude" }) {
+	var candidates []proto.Launcher
+	hasPlainClaude := m.ClaudeVersion != "" || slices.ContainsFunc(list, func(l proto.Launcher) bool { return l.Name == "claude" })
+	if hasPlainClaude {
+		candidates = append(candidates, proto.Launcher{Name: "claude", Agent: "claude"})
+	}
+	for _, l := range list {
+		if !startableLauncher(l) {
+			continue
+		}
+		if l.Name == "claude" && hasPlainClaude {
+			continue
+		}
+		candidates = append(candidates, l)
+	}
+	if len(candidates) == 0 {
 		return "claude"
 	}
-	if i := slices.IndexFunc(list, startableLauncher); i >= 0 {
-		return list[i].Name
-	}
-	return "claude"
+	ordered := selectReplacementCandidates(candidates, func(l proto.Launcher) (string, string) {
+		return l.Name, l.Agent
+	}, false)
+	return ordered[0].Name
 }
 
-// startableLauncher: l starts an agent with a prompt: one of the machine's own, or a managed one (healthLaunchers).
+// startableLauncher: l starts an agent with a prompt: one of the machine's own, a managed one, or the Antigravity
+// companion (healthLaunchers). Desktop apps and external adapters stay explicit picks only.
 func startableLauncher(l proto.Launcher) bool {
+	src := compat.Source(l.Source)
 	return l.Name != "" && !proto.IsExternalLauncher(l.Name) && l.Source != proto.ExternalLauncherSource &&
-		(l.Source == "" || machineSource(l.Source) || compat.Source(l.Source) == "persona")
+		(l.Source == "" || machineSource(l.Source) || src == "persona" || src == proto.HostAgy)
 }
 
 // launcherNamesOn are the names a refusal lists: plain claude first when m has Claude Code, then its list's.

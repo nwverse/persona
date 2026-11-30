@@ -35,7 +35,7 @@ const at = (day: number, hour: number, minute = 0) => new Date(2026, 10, day, ho
 const iso = (ms: number) => new Date(ms).toISOString();
 const todo = (id: string, extra: Partial<Todo> = {}): Todo => ({ id, title: id, agents: [], ...extra }) as Todo;
 const entry = (id: string, start: number, extra: Partial<CalendarEntry> = {}): CalendarEntry => ({
-  id: `todo:${id}`, todoId: id, title: id, start, allDay: false, status: "not_started", statusLabel: "",
+  id: `todo:${id}`, todoId: id, title: id, createdAt: iso(start), updatedAt: iso(start), start, allDay: false, status: "not_started", statusLabel: "",
   done: false, overdue: false, high: false, reminding: false, ...extra,
 });
 const MON = 1, SUN = 0;
@@ -67,7 +67,16 @@ describe("to-dos on the calendar (#2029)", () => {
     const [from, to] = calendarRange("week", at(11, 12), MON);
     expect(calendarEntries(all, { showDone: true, from, to, now }).map((e) => e.todoId).sort()).toEqual(["a", "b", "d"]);
     expect(calendarEntries(all, { showDone: false, from, to, now }).map((e) => e.todoId).sort()).toEqual(["a", "b"]);
-    expect(undatedCount(all)).toBe(1);
+    expect(undatedCount(all, now)).toBe(1);
+
+    // Cancelled and shelved (someday) to-dos are excluded from the unscheduled count (#18345)
+    const withExcluded = [
+      ...all,
+      todo("g", { cancelled_at: iso(at(9, 9)) }),
+      todo("h", { someday_until: iso(at(20, 9)) }),
+      todo("i", { view: { phase: "waiting", section: "someday", reason: "someday", rank: 0 } as unknown as Todo["view"] }),
+    ];
+    expect(undatedCount(withExcluded, now)).toBe(1);
   });
 
   it("the days of a day, a week and a month", () => {
@@ -209,4 +218,21 @@ describe("a day the clocks change on (#9851)", () => {
       expect(dropOnAxis(day, minutesInto(ten, day)).at).toBe(ten);
     });
   }
+});
+
+describe("calendar ranges across a midnight DST jump", () => {
+  const saved = process.env.TZ;
+  beforeAll(() => { process.env.TZ = "America/Santiago"; });
+  afterAll(() => {
+    if (saved === undefined) delete process.env.TZ;
+    else process.env.TZ = saved;
+  });
+  it("uses local day boundaries for both ends of the day and week", () => {
+    const jump = new Date(2026, 8, 6);
+    expect(jump.getHours()).toBe(1);
+    const next = new Date(2026, 8, 7).getTime();
+    expect(calendarRange("day", +jump, SUN)).toEqual([+jump, next]);
+    expect(calendarRange("week", +jump, MON)).toEqual([+new Date(2026, 7, 31), next]);
+    expect(calendarRange("week", +jump, SUN)).toEqual([+jump, +new Date(2026, 8, 13)]);
+  });
 });

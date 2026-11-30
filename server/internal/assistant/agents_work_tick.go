@@ -228,7 +228,7 @@ func (s *Service) workWake(ctx context.Context, v *workView, k [2]string, now ti
 	default:
 		s.logf("work %s/%s: not woken: %s", k[0], short(k[1]), why)
 		before := e
-		e.WakeAt, e.Work.WakeAt = nil, nil
+		clearWorkWake(&e)
 		if before.Work.CI != nil {
 			e.Work.CI = nil
 			s.replaceCI(before, e)
@@ -238,24 +238,23 @@ func (s *Service) workWake(ctx context.Context, v *workView, k [2]string, now ti
 		return
 	}
 	sw := s.triageSwitches(ctx)
-	if e.Work.On == proto.WaitTransient && !turnErrorTransient(c) {
-		e.WakeAt, e.Work.WakeAt = nil, nil
-		s.putWork(ctx, e)
-		return
-	}
 	if e.Work.On == proto.WaitTransient {
-		budget := s.triageCfg(ctx).AccountExhaustionMaxRetries
-		if !accountExhaustionRetryAllowed(c, e.Retries, budget) {
-			e.WakeAt, e.Work.WakeAt = nil, nil
-			e.Work.Line = stoppedTransientLine(s.lang(ctx), c, c.TurnError)
-			s.logf("work %s/%s: not continued: account pool exhausted (budget %d, sent %d)", k[0], short(k[1]), budget, e.Retries)
+		if !turnErrorTransient(c) {
+			clearWorkWake(&e)
 			s.putWork(ctx, e)
+			return
+		}
+		if stopped, backup := s.stopTransientRetry(ctx, k[0], c, &e, s.triageCfg(ctx)); stopped {
+			s.putWork(ctx, e)
+			if backup && sw.transientOn() {
+				s.tryGatewayFallback(ctx, k[0], c)
+			}
 			return
 		}
 	}
 	if !sw.wakes(e.Work) && !(!sw.Enabled && sw.transientOn() && e.Work.ResetsAt != nil && s.protectedQuotaWait(ctx, k[0], c)) {
 		before := e
-		e.WakeAt, e.Work.WakeAt = nil, nil // turned off since it was set
+		clearWorkWake(&e) // turned off since it was set
 		if before.Work.CI != nil {
 			e.Work.CI = nil
 			s.replaceCI(before, e)
@@ -284,7 +283,7 @@ func (s *Service) workWake(ctx context.Context, v *workView, k [2]string, now ti
 	}
 	if e.Work.CI != nil && e.Work.CI.Message != "" {
 		_, guest, err := s.guestOf(ctx, e.MachineID, e.SessionID)
-		if err != nil || guest || s.isWorkMachine(e.MachineID) {
+		if err != nil || guest {
 			current := e
 			at := e.Work.CI.FallbackAt
 			if at.Before(now) {
@@ -325,8 +324,12 @@ func (s *Service) workWake(ctx context.Context, v *workView, k [2]string, now ti
 		e.Retries++
 		text, kind = prompts.RenderAgentLimitContinue(answerLanguage(s.hello(ctx).Locale)), "limit_continued"
 	case e.Work.On == proto.WaitTransient:
-		e.Retries = min(e.Retries+1, 1<<30)
+		e.Retries++
 		text, kind = continueText, "continued"
+		if runtimeStepDesync(c) {
+			text = prompts.RenderRuntimeStepDesyncContinue(answerLanguage(s.hello(ctx).Locale), desyncTools(c.TurnError),
+				desyncCollision(c.TurnError))
+		}
 		s.logf("work %s/%s: auto-continue: sending %q after a transient model error (attempt %d)", k[0], short(k[1]), text,
 			e.Retries)
 	case e.Work.On == proto.WaitExternal || e.Work.On == proto.WaitAgent:
@@ -386,7 +389,7 @@ func (s *Service) workWake(ctx context.Context, v *workView, k [2]string, now ti
 	if kind == "continued" {
 		current, ok := s.workEntry(k)
 		if ok && current.TurnAt.Equal(e.TurnAt) && current.Work.RetiredAt == nil {
-			e.WakeAt, e.Work.WakeAt = nil, nil
+			clearWorkWake(&e)
 			s.putWork(ctx, e)
 		}
 	}
@@ -575,7 +578,15 @@ func (s *Service) backfillWork(ctx context.Context, v *workView, now time.Time) 
 			k := [2]string{d.ID, c.SessionID}
 			s.work.mu.Lock()
 			tried, ok := s.work.tried[k]
+			e, had := s.work.entries[k]
+			retired := had && workRetiredForTurn(e.Work, c.UpdatedAt)
 			s.work.mu.Unlock()
+			if retired {
+				// A retired turn (a detached retry, retireDetachedRetry) is never triaged again. Checked here, not only in
+				// triageTurn: a goroutine that starts after a new turn ends the retirement would triage this old snapshot,
+				// hold the session's triage, skip the new turn's triage and then drop its own as stale.
+				continue
+			}
 			if ok && sameTurn(c, tried.turn) && now.Sub(tried.at) < workRetryTriage {
 				continue // tried on this turn a moment ago (a failed model call is not retried every pass)
 			}

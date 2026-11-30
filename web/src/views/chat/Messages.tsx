@@ -11,7 +11,7 @@ import type { UserMessage } from "../../lib/turns";
 import { cx } from "../../ui/atoms";
 import { Icon, type IconName } from "../../ui/icons";
 import { AttachedPhotos } from "./AttachedPhotos";
-import { FileCards } from "./FileCards";
+import { LazyFileCards } from "./LazyFileCards";
 import { MessageActions } from "./MessageActions";
 import { QuoteStack } from "./Quote";
 import { Markdown } from "../../ui/Markdown";
@@ -32,7 +32,7 @@ export function MergedBubble({ msg, mid, sid }: { msg: UserMessage; mid: string;
         </div>
       )}
       {msg.photos && <AttachedPhotos paths={msg.photos} mid={mid} sid={sid} />}
-      {msg.files && <FileCards files={msg.files} mid={mid} />}
+      {msg.files && <LazyFileCards files={msg.files} mid={mid} />}
       <MessageActions text={parts.join("\n\n")} isUser ts={msg.ts} side starSource={{ mid, sid, item: msg.id, fingerprint: msg.rawInput?.[0]?.source_fingerprint, userInputs: msg.rawInput, merged: true }} className="max-w-full">
         <div className="flex max-w-full flex-col gap-2 rounded-[14px] bg-user-bubble px-3.5 py-2 text-[length:var(--chat-secondary)] leading-[1.55] text-ink" title={clock(msg.ts)} aria-label={t("chat-messages.message_count", { count: parts.length })}>
           {parts.map((part, i) => (
@@ -112,6 +112,11 @@ function injectedIcon(n: Injected): { name: IconName; tone: string } {
     return { name: "check", tone: "text-green" };
   }
   if (n.kind === "followup") return n.state === "wake" ? { name: "bell", tone: "text-accent" } : { name: "clock", tone: "text-accent" };
+  if (n.kind === "extension_event") {
+    if (n.state === "critical") return { name: "warning", tone: "text-red" };
+    if (n.state === "warning") return { name: "warning", tone: "text-accent" };
+    return { name: "extension", tone: "text-ink-3" };
+  }
   return { name: "info", tone: "text-ink-3" };
 }
 

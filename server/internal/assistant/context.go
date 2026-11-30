@@ -3,6 +3,7 @@ package assistant
 import (
 	"cmp"
 	"context"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -36,15 +37,28 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 	snapshot := ""
 	cleanRound := s.cleanRoundSession(p.SessionID)
 	if !cleanRound { // a granted schedule's round reads nothing from outside (schedule_grant.go)
-		if track := s.contextTrack(ctx, p, background); track != "" {
+		if track, suppressMain := s.contextTrack(ctx, p, background); track != "" || suppressMain {
 			// a conversation in a track other than the main space: its own short context, not the snapshot (space_context.go)
-			return s.contextResult(ctx, p, s.spaceContext(ctx, track), "", false)
+			text := ""
+			if track != "" {
+				text = s.spaceContext(ctx, track)
+			}
+			return s.contextResult(ctx, p, text, "", false)
 		}
-		snapshot = s.contextSnapshot(ctx, s.snapshotScope(ctx, p.SessionID), background)
+		snapshot = s.contextSnapshot(ctx, s.snapshotScope(ctx, p.SessionID), background, func() string {
+			return s.tierLookup(ctx, p.MachineID, p.SessionID, background)
+		})
 		// The memory extension's standing entries this conversation may use, a section of its own (memory_extension_source.go).
 		snapshot = s.withStandingMemory(ctx, p.MachineID, p.SessionID, snapshot)
+		// Main chat: deterministically attach <=1536B of non-sensitive local memory for high-discriminability entities mentioned in this turn.
+		if section := s.mainEntityMemorySection(ctx, p.MachineID, p.SessionID, p.Query); section != "" {
+			snapshot = appendSnapshotSection(snapshot, section)
+		}
+		// Leader sessions: attach bound-project extension memory and active scoped user decisions on start/resume/compaction.
+		snapshot = s.withLeaderMemory(ctx, p.MachineID, p.SessionID, snapshot)
 	}
-	c := prompts.AssistantContext{ScheduledWorkPlan: cleanRound && s.settings(ctx).workGuideOn(), Snapshot: snapshot, Owner: s.owner(ctx),
+	modelLed := s.modelLedOrchestration(ctx)
+	c := prompts.AssistantContext{ScheduledWorkPlan: cleanRound && s.settings(ctx).workGuideOn(), ModelLed: modelLed, Snapshot: snapshot, Owner: s.owner(ctx),
 		Main: s.isMain(ctx, p.SessionID), Leader: s.isLeader(ctx, p.SessionID), Background: background}
 	switch {
 	case c.Main:
@@ -60,7 +74,13 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 		c.LeaderName = s.leaderNames(ctx, []string{p.SessionID})[p.SessionID]
 		c.LeaderStatus = s.directionStatus(ctx, p.SessionID)
 	}
-	return s.contextResult(ctx, p, prompts.RenderAssistantContext(c), c.BackgroundStarted, cleanRound)
+	text := prompts.RenderAssistantContext(c)
+	if modelLed && (cleanRound || s.runsScheduledTask(ctx, p.SessionID)) {
+		if q := s.scheduledWorkQueueBlock(ctx, p.SessionID); q != "" {
+			text = strings.TrimRight(text, "\n") + "\n\n" + q
+		}
+	}
+	return s.contextResult(ctx, p, text, c.BackgroundStarted, cleanRound)
 }
 
 // contextResult is Context's answer with text as its <persona-context> text: with the view errors to report, the
@@ -98,8 +118,10 @@ type contextState struct {
 // snapshotWait (the last one did), a message does not wait at all: the read it starts would come too late for it
 // anyway, and is there for the next message (#8948). Each source has a short deadline; a slow one is left out. The
 // sources are read once for every conversation: scope ("" for all of them, snapshotScope) picks the tasks this one's
-// lists show, and background leaves out what only the main conversation acts on (backgroundSnapshot).
-func (s *Service) contextSnapshot(ctx context.Context, scope string, background bool) string {
+// lists show, background leaves out what only the main conversation acts on (backgroundSnapshot), and lookup says
+// which tool this one reads the profile's tiers with (tierLookup; asked only when the profile in use has tiers, and
+// nil or "" keeps what each tier is for in the snapshot).
+func (s *Service) contextSnapshot(ctx context.Context, scope string, background bool, lookup func() string) string {
 	cs := &s.live
 	cs.mu.Lock()
 	snap, at, took := cs.snap, cs.at, cs.took
@@ -136,7 +158,9 @@ func (s *Service) contextSnapshot(ctx context.Context, scope string, background 
 	}
 	out := *snap
 	out.Now = time.Now().In(s.location(ctx))
-	out.ModelProfile = s.modelProfileContext(ctx)
+	if out.ModelProfile = s.modelProfileContext(ctx); out.ModelProfile != nil && len(out.ModelProfile.Tiers) > 0 && lookup != nil {
+		out.ModelProfile.Lookup = lookup()
+	}
 	out = scopeSnapshot(out, scope)
 	if background {
 		out = backgroundSnapshot(out)
@@ -151,6 +175,31 @@ func (s *Service) contextSnapshot(ctx context.Context, scope string, background 
 func backgroundSnapshot(snap prompts.Snapshot) prompts.Snapshot {
 	snap.Plans, snap.PlansTotal, snap.Chats, snap.NoPhone = nil, 0, nil, true
 	return snap
+}
+
+// tierLookupTools are the tools that tell a model profile's tiers in full (what each runs on and is for), the one
+// assistant conversations load up front (tool_loading.go coreTools) first.
+var tierLookupTools = []string{"model_profiles_list", "model_profile_get"}
+
+// tierLookup is the tool the conversation session on machine can read the tiers of the profile in use with: the first
+// of tierLookupTools in its own tool list, "" when the list has neither. With one, its snapshot names the tiers and
+// points to the tool; without one it keeps what each tier runs on and is for, since the conversation still picks a
+// tier for task_plan by that and has nowhere else to read it (#16606). The list is the one its process is given
+// (ToolsFor: the registry less what the conversation's guard and visibility rules take out), and for the background
+// supervisor whose rounds start clean the round's (roundTools: the node starts a round with that narrower set,
+// supervise_round.go; where it could not and every tool is listed, the tiers' purposes cost only their characters).
+// So the answer follows the tool lists: a round that comes to list a lookup gets the short line with no change here.
+func (s *Service) tierLookup(ctx context.Context, machine, session string, background bool) string {
+	tools := s.ToolsFor(ctx, machine, session)
+	if background && !backgroundKeepsContext(s.settings(ctx)) {
+		tools = roundTools(tools)
+	}
+	for _, name := range tierLookupTools {
+		if slices.ContainsFunc(tools, func(t proto.Tool) bool { return t.Name == name }) {
+			return name
+		}
+	}
+	return ""
 }
 
 // snapshotScope is whose tasks conversation id's snapshot lists (#8666): "" for every task in the main conversation,
@@ -245,20 +294,20 @@ const (
 )
 
 // snapshotOmits are the sections fitSnapshot leaves out, the least needed first. Never left out: the agents waiting
-// for the user (needs you, awaiting a reply), the plan cards waiting for "Start" and the failed scheduled runs (no
-// tool lists them), the calendar and the chats that @ the user.
+// for the user (needs you, awaiting a reply, unread ones stopped on the user's decision), the plan cards waiting for
+// "Start" and the failed scheduled runs (no tool lists them), the calendar and the chats that @ the user. Finished
+// agents and the other unread chats are counts with their lookup in every snapshot (#16606), so there is nothing of
+// theirs to leave out.
 var snapshotOmits = []func(*prompts.SnapshotOmit){
 	func(o *prompts.SnapshotOmit) { o.Waiting = true },
 	func(o *prompts.SnapshotOmit) { o.Routines = true },
 	func(o *prompts.SnapshotOmit) { o.Following = true },
 	func(o *prompts.SnapshotOmit) { o.Followups = true },
-	func(o *prompts.SnapshotOmit) { o.OtherChats = true },
 	func(o *prompts.SnapshotOmit) { o.KB = true },
 	func(o *prompts.SnapshotOmit) { o.Asked = true },
 	func(o *prompts.SnapshotOmit) { o.Unaccepted = true },
 	func(o *prompts.SnapshotOmit) { o.OpenTodos = true },
 	func(o *prompts.SnapshotOmit) { o.Tasks = true },
-	func(o *prompts.SnapshotOmit) { o.Unread = true },
 	func(o *prompts.SnapshotOmit) { o.Approvals = true },
 }
 
@@ -378,6 +427,7 @@ func (s *Service) ProfileChanged(context.Context) {
 	s.prefs.mu.Lock()
 	s.prefs.at = time.Time{}
 	s.prefs.mu.Unlock()
+	s.invalidateLauncherListCache("")
 	// A manager.json pin may have changed the supervision interval even though the saved settings did not.
 	s.rescheduleSupervision()
 }
@@ -403,6 +453,8 @@ func snapshotAgentGroup(c proto.Session, now time.Time) snapshotAgentGroupKind {
 	switch {
 	case c.State == proto.StateNeedsYou, silentRow(c), upstreamRow(c):
 		return snapshotAgentNeedsYou // a turn with no output or a persistent upstream stall needs visibility (#10187, #13372)
+	case unverifiedAgyTurn(c):
+		return snapshotAgentOutside
 	case c.State == proto.StateWorking:
 		return snapshotAgentWorking
 	case c.AwaitsReply && c.State == proto.StateIdle && recent:
@@ -450,6 +502,8 @@ func (s *Service) snapshotAgents(ctx context.Context, devices []Device, web stri
 				a.Line = s.upstreamSnapshotLine(lang, m.ID, c) // persistent upstream 5xx / pool outage (#13372)
 			}
 			a.Line = clip(oneLine(a.Line), 160)
+			// An unread one stopped on the user's decision keeps its row among the unread (#16606).
+			a.AsksUser = c.AwaitsReply || w != nil && w.Phase == proto.WorkBlocked && w.On == proto.WaitUser
 			group := snapshotAgentGroup(c, now)
 			if group == snapshotAgentOutside {
 				continue

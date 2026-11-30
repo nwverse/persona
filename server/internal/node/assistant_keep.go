@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/osproc"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // A resident node keeps its headless conversations when the hub's connection ends (docs/operations/hub-restart.md "Chats not interrupted: hosting by the resident node"):
@@ -163,13 +164,17 @@ func stopAndWait(procs []*assistantProc) int {
 	var running []*assistantProc
 	for _, p := range procs {
 		p.stop()
-		if p.cmd != nil && p.cmd.Process != nil && p.exited != nil { // never started: nothing to wait for
+		if p.exited != nil && (p.runner != nil || p.cmd != nil && p.cmd.Process != nil) { // never started: nothing to wait for
 			running = append(running, p)
 		}
 	}
 	left := waitExited(running, keeperStopGrace)
 	for _, p := range left {
-		_ = osproc.StopGroup(p.cmd.Process.Pid, true)
+		if p.runner != nil {
+			_ = p.runner.signal(true)
+		} else {
+			_ = osproc.StopGroup(p.cmd.Process.Pid, true)
+		}
 	}
 	return len(waitExited(left, keeperKillWait))
 }
@@ -208,6 +213,9 @@ type assistantKeeper struct {
 	unavailable    map[string]time.Time          // models a recovery found the gateway does not serve, by launcher
 	// gp is the process's gate proxy: the conversations kept hold their addresses at it (Node.gates, gateproxy.go).
 	gp *gateProxy
+	// larkCfg is deny-only command metadata handed to the next connection, never the previous connection's allow rules.
+	larkCfg     proto.AssistantLark
+	larkCfgKept bool
 }
 
 func newAssistantKeeper() *assistantKeeper {
@@ -219,8 +227,10 @@ func newAssistantKeeper() *assistantKeeper {
 func (k *assistantKeeper) keep(owner *Node, procs map[string]*assistantProc, recoveries map[string]*assistantTurnRecovery) (stop []*assistantProc) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
+	// handOverAssistants holds owner.mu. Preserve recognition of existing gate and CLI commands, but none of their allows.
+	k.larkCfg, k.larkCfgKept = denyAssistantLark(owner.larkCfg), true
 	for id, p := range procs {
-		if (p.agent == "claude" || p.agent == "codex") && p.alive() {
+		if (p.agent == "claude" || p.agent == "codex" || p.agent == traexAgent) && p.alive() {
 			k.procs[id] = p
 			if recoveries[id] != nil {
 				k.recoveryOwners[id] = owner
@@ -278,7 +288,17 @@ func (k *assistantKeeper) adopt(n *Node) []*assistantProc {
 	k.recoveryOwners = map[string]*Node{}
 	fallbacks, unavailable := k.fallbacks, k.unavailable
 	k.fallbacks, k.unavailable = nil, nil
+	larkCfg, larkCfgKept := k.larkCfg, k.larkCfgKept
+	k.larkCfg, k.larkCfgKept = proto.AssistantLark{}, false
 	k.mu.Unlock()
+	if larkCfgKept {
+		n.mu.Lock()
+		n.larkCfg = larkCfg
+		n.larkCfgAt, n.larkCfgTryAt = time.Time{}, time.Time{}
+		n.larkCfgInvalid = true
+		n.larkCfgGen++
+		n.mu.Unlock()
+	}
 	if len(unavailable) > 0 {
 		n.mu.Lock()
 		if n.unavailable == nil {

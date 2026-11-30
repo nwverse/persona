@@ -192,6 +192,8 @@ struct ExtensionMarkdown: View {
                 return .handled
             })
             .accessibilityIdentifier("plugin-ui-markdown")
+            // An extension card's words look up on a tap (#10977); never in a picture of it.
+            .textLookupSurface(picture ? "" : "card")
     }
 
     /// The subset has no pictures: whatever an image points at is not loaded.
@@ -387,7 +389,13 @@ enum ExtensionOutcome {
             app.toast = Toast(t, style: .success)
         }
         if let url = o.url, !app.openIfExtensionSettings(url, from: o.settingsOwner), !app.openIfAsk(url), !app.openIfSourcesGraph(url) {
-            link.wrappedValue = LinkTarget(url: url)
+            if let key = ExtensionConversationLink.session(url) {
+                app.extensionOpen = nil
+                link.wrappedValue = nil
+                app.openAssistantConversation(key)
+            } else {
+                link.wrappedValue = LinkTarget(url: url)
+            }
         }
     }
 }

@@ -140,6 +140,9 @@ extension AppModel {
     /// hub-level group: a link never switches the hub the app shows.
     func openHubPage(_ page: HubPage, group: String) -> HubLinkOpen? {
         let hubLevel = group == hub?.group
+        #if os(iOS)
+        if hubLevel, returnToStartIfHidden(page.navigationPage) { return .opened }
+        #endif
         switch page {
         case .agent(let machine, let session, let item):
             openLinked(linkedSession(group, machine: machine, session: session), item: item)
@@ -217,6 +220,7 @@ extension AppModel {
         case "avatar": [.persona]
         case "models": [.models]
         case "agents": [.agents]
+        case "appearance": [.appearance]
         case "channels": [.channels] + (item.map { [.channel($0)] } ?? [])
         case "connectors": item.map { [.connector($0)] } ?? []
         case "sources": [.inboxSources]

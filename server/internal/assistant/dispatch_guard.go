@@ -16,6 +16,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -212,7 +213,13 @@ func (s *Service) guardTools(ctx context.Context, machine, session string, tools
 
 // ToolsFor is the assistant's own tool list for one conversation.
 func (s *Service) ToolsFor(ctx context.Context, machine, session string) []proto.Tool {
-	return append(s.guardTools(ctx, machine, session, append(s.Tools(ctx), s.healthTools(ctx, machine, session)...)), s.spaceTools(ctx, machine, session)...)
+	visibility := s.toolVisibilityDecision(ctx, machine, session, true)
+	if visibility.Mode == assistantwire.ToolVisibilityFailClosed {
+		return []proto.Tool{}
+	}
+	tools := append(s.Tools(ctx), s.healthTools(ctx, machine, session)...)
+	tools = append(tools, s.externalSourceTools(ctx, machine, session)...)
+	return visibility.Filter(append(s.guardTools(ctx, machine, session, tools), s.spaceTools(ctx, machine, session)...), compat.MCPToolIdentity)
 }
 
 // rejectDuplicateGuardKeys validates every object occurrence before RawMessage decoding can discard an earlier
@@ -449,6 +456,9 @@ func (s *Service) guardDiscoveryCursor(ctx context.Context, machine, session str
 	}
 	if _, err := s.pageCallerOf(ctx, machine, session, true); err == nil {
 		base += ":page" // the conversation writes dashboards (pages_tool.go); one that comes to, or stops, lists again
+	}
+	if s.externalSourceToolCaller(ctx, machine, session) {
+		base += ":external-sources"
 	}
 	denied := s.guardDeniedForDiscovery(ctx, machine, session)
 	if len(denied) == 0 {

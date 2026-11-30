@@ -2,17 +2,20 @@
 // permission's "Deny" / "Allow" (not one that has fields to fill in), one single-choice question's options (four at most),
 // a terminal dialog's plain options (one to four, read by the hub too). Every other card opens its chat. The bodies
 // are the chat card's (views/chat/Interactions.tsx sends them through the same resolve).
+import { approvalReviewMayApply, approvalRules } from "./approval-impact-load";
+import { confirmationEnabled } from "./approval-confirmation";
 import { t } from "../i18n";
 import type { Resolution } from "./answered";
-import { isSecretHandoff, isSecretRun } from "./tool-detail";
+import { isCommandInput, isSecretHandoff, isSecretRun } from "./tool-detail";
 import { supervisorHeld } from "./supervisor-held";
 import type { Interaction } from "./types";
 
-/** A permission card only its own form can allow: it has fields to fill in (#4987), it is a password card (#1137),
- *  answered only with the password typed on it, or a hand-off card (#3962), approved only on the card. Its quick paths
+/** A permission card only its own form can allow: it has fields to fill in (#4987), sender choices to inspect on the
+ *  card, it is a password card (#1137), answered only with the password typed on it, a hand-off card (#3962), approved
+ *  only on the card, or a command waiting for a line (#14527), answered only with the line typed on it. Its quick paths
  *  (a row's answers, a notification's buttons) open the chat instead. */
 export function needsFieldValues(ix: Interaction): boolean {
-  return ix.kind === "permission" && (!!ix.fields?.length || isSecretRun(ix) || isSecretHandoff(ix));
+  return ix.kind === "permission" && (!!ix.fields?.length || !!ix.sender_options?.length || isSecretRun(ix) || isSecretHandoff(ix) || isCommandInput(ix));
 }
 
 /** What a permission card's "Allow" sends. */
@@ -29,16 +32,27 @@ export interface QuickChoice {
   hint?: string;
 }
 
-/** A row's one-tap answers; null when the card needs its chat (a plan, several questions, ticks, typing, a form). */
+/** The approval rules (lib/approval-impact.ts) for a card they may apply to while outward actions are confirmed: null
+ *  when they don't, undefined while they load (lib/approval-impact-load.ts). */
+function reviewRules(ix: Interaction) {
+  return confirmationEnabled() && approvalReviewMayApply(ix) ? approvalRules.now() : null;
+}
+
+/** A row's one-tap answers; null when the card needs its chat (a plan, several questions, ticks, typing, a form). None
+ *  yet while the approval rules a permission or command prompt needs are loading: no Allow they would take away. */
 export function quickAnswers(ix: Interaction): QuickChoice[] | null {
   // a card a task's supervisor holds is not the user's to answer (lib/supervisor-held.ts): no button for it anywhere
   if (supervisorHeld(ix)) return null;
   switch (ix.kind) {
     case "permission": {
       if (needsFieldValues(ix)) return null;
+      const deny = { key: "deny", label: t("chat-interactions.deny"), body: denyBody() };
+      const rules = reviewRules(ix);
+      if (rules === undefined) return [];
+      if (rules?.approvalImpact(ix)) return [deny];
       return [
         { key: "allow", label: t("chat-interactions.allow"), body: allowBody(), primary: true },
-        { key: "deny", label: t("chat-interactions.deny"), body: denyBody() },
+        deny,
       ];
     }
     case "question": {
@@ -53,7 +67,10 @@ export function quickAnswers(ix: Interaction): QuickChoice[] | null {
       const plain = (d?.options ?? []).filter((o) => !o.kind);
       // a question read off the terminal with several steps (its tab bar) or its review tab goes to the chat
       if (!d || d.multi || d.steps?.length || d.review || plain.length < 1 || plain.length > 4) return null;
-      return plain.map((o) => ({ key: o.key, label: o.label, body: { option: o.key }, hint: o.detail }));
+      const rules = reviewRules(ix);
+      if (rules === undefined) return [];
+      const choices = rules?.approvalImpact(ix) ? plain.filter(o => rules.declinesCommand(ix, o.key)) : plain;
+      return choices.map((o) => ({ key: o.key, label: o.label, body: { option: o.key }, hint: o.detail }));
     }
     default:
       return null;

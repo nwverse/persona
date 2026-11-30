@@ -268,19 +268,25 @@ func TestTransientErrorIsContinued(t *testing.T) {
 		t.Fatalf("sent %v", got)
 	}
 
-	for i := 1; i <= 10; i++ {
+	for i := 1; i <= 4; i++ {
 		s.workStarted(ctx, "box", "s1", time.Now())
 		c := apiErrorTurn("s1", errText)
 		c.UpdatedAt = turnEnd.Add(time.Duration(i) * time.Minute)
 		f.setSessions("box", c)
 		triage(t, s, "s1")
 		e = entryOf(t, s, "s1")
+		if i == 4 {
+			if e.WakeAt != nil || e.Work.WakeAt != nil || e.Work.Attempts != e.Work.Max || e.Work.Max != 4 {
+				t.Fatalf("retry limit did not stop the session: %+v", e)
+			}
+			break
+		}
 		if e.WakeAt == nil || e.Work.On != proto.WaitTransient {
-			t.Fatalf("attempt %d stopped: %+v", i, e)
+			t.Fatalf("attempt %d stopped early: %+v", i, e)
 		}
 		s.workTick(ctx, *e.WakeAt)
 	}
-	if len(f.sentToAgents()) != 11 || len(s.workCards()) != 0 {
+	if len(f.sentToAgents()) != 4 || len(s.workCards()) != 0 {
 		t.Fatalf("sent %v, cards %+v", f.sentToAgents(), s.workCards())
 	}
 }
@@ -957,30 +963,88 @@ func TestAnswerAfterARestart(t *testing.T) {
 	}
 }
 
-// The agent cannot be sent the answer (its machine just went away): the card goes up again, under a new id.
+// A failed send returns its error and preserves the original card for an explicit retry.
 func TestAnswerThatDidNotGoPutsTheCardBack(t *testing.T) {
 	s, f := workService(t)
-	f.triage = `{"phase":"blocked","on":"user","line":"选哪个","questions":[{"question":"A 还是 B？","options":[{"label":"A"},{"label":"B"}]}]}`
-	f.setSessions("box", stopped("s1", "A 还是 B？"))
+	f.triage = `{"phase":"blocked","on":"user","line":"Choose a color","questions":[{"question":"Blue or green?","options":[{"label":"Blue"},{"label":"Green"}]}]}`
+	f.setSessions("box", stopped("s1", "Blue or green?"))
 	triage(t, s, "s1")
 	first := s.workCards()[0].ID
-	f.failSend = errors.New("box: offline")
-	answerCard(t, s, first, proto.Resolution{Answers: map[string]string{"A 还是 B？": "A"}})
-	cards := s.workCards()
-	if len(cards) != 1 || cards[0].ID == first || entryOf(t, s, "s1").InteractionID != cards[0].ID {
-		t.Fatalf("cards %+v entry %+v", cards, entryOf(t, s, "s1"))
+	failure := errors.New("box: offline")
+	f.failSend = failure
+	resolution := proto.Resolution{Answers: map[string]string{"Blue or green?": "Blue"}}
+	if _, err := s.workAnswer(context.Background(), first, resolution); !errors.Is(err, failure) {
+		t.Fatalf("failure swallowed: %v", err)
 	}
-	// The old card is gone while its replacement is up.
-	raw, _ := json.Marshal(proto.Resolution{Answers: map[string]string{"A 还是 B？": "A"}})
-	if _, err := s.Action(context.Background(), Action{Op: "answer", InteractionID: first, Answer: raw}); err == nil {
-		t.Fatal("the old card could still be answered")
-	} else if re := (*rpc.Error)(nil); !errors.As(err, &re) || re.Code != CodeGone {
-		t.Fatalf("the old card: %v", err)
+	if cards := s.workCards(); len(cards) != 1 || cards[0].ID != first {
+		t.Fatalf("card identity changed: %+v", cards)
 	}
 	f.failSend = nil
-	answerCard(t, s, cards[0].ID, proto.Resolution{Answers: map[string]string{"A 还是 B？": "A"}})
+	answerCard(t, s, first, resolution)
 	if got := f.sentToAgents(); len(got) != 1 || len(s.workCards()) != 0 {
 		t.Fatalf("sent %v, cards %+v", got, s.workCards())
+	}
+}
+
+type launcherRefreshWorkHub struct {
+	*fakeHub
+	t        *testing.T
+	attempts int
+}
+
+func (h *launcherRefreshWorkHub) DeviceCall(ctx context.Context, p DeviceCall) (json.RawMessage, error) {
+	if p.Method != DeviceSessionSend {
+		return h.fakeHub.DeviceCall(ctx, p)
+	}
+	h.attempts++
+	deadline, ok := ctx.Deadline()
+	if !ok || time.Until(deadline) < 3*time.Minute {
+		h.t.Errorf("Continue's send deadline %v does not cover a launcher refresh", deadline)
+	}
+	var params map[string]any
+	if err := json.Unmarshal(p.Params, &params); err != nil {
+		h.t.Fatal(err)
+	}
+	if p.Device != "mac" || params["session_id"] != "s1" || params["text"] != continueText || params["apply_switch"] != nil {
+		h.t.Errorf("Continue did not use an ordinary send to the same session: %+v", params)
+	}
+	if h.attempts == 1 {
+		return nil, &rpc.Error{Code: "not_delivered", Message: "provider update could not be applied", Data: json.RawMessage(`{"delivered":"none"}`)}
+	}
+	return json.RawMessage(`{"ok":true}`), nil
+}
+
+func TestWorkCardContinueWaitsForManagedLauncherRefresh(t *testing.T) {
+	ft := newFleetTestNoStore(t)
+	s := ft.s
+	h := &launcherRefreshWorkHub{fakeHub: ft.f, t: t}
+	s.hub = h
+	now := time.Now().UTC()
+	row := proto.Session{SessionID: "s1", Agent: "claude", PaneID: "w1:p1", Launcher: "work", Status: proto.StatusDone, UpdatedAt: now}
+	ft.d.setSessions("mac", []proto.Session{row})
+	question, answer := "The provider refused the request. What next?", answerLabel("en", answerHandled)
+	w := proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitUser, TurnAt: now, Questions: []proto.Question{{
+		Question: question, Options: []proto.QuestionOption{{Label: answer}},
+	}}}
+	id := s.openCard("mac", row, w)
+	w.InteractionID = id
+	s.work.mu.Lock()
+	s.work.loaded = true
+	s.work.entries[[2]string{"mac", row.SessionID}] = &db.SessionWork{MachineID: "mac", SessionID: row.SessionID,
+		TurnAt: now, InteractionID: id, Work: w}
+	s.work.mu.Unlock()
+	defer s.waitWorkEvents()
+	resolution := proto.Resolution{Answers: map[string]string{question: answer}}
+	if _, err := s.workAnswer(context.Background(), id, resolution); err == nil {
+		t.Fatal("failed refresh was acknowledged")
+	}
+	cards := s.workCards()
+	if h.attempts != 1 || len(cards) != 1 || cards[0].ID != id {
+		t.Fatalf("pre-delivery failure did not restore the card, attempts=%d, cards=%+v", h.attempts, cards)
+	}
+	answerCard(t, s, cards[0].ID, resolution)
+	if h.attempts != 2 || len(s.workCards()) != 0 {
+		t.Fatalf("successful Continue did not retire the card, attempts=%d, cards=%+v", h.attempts, s.workCards())
 	}
 }
 

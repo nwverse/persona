@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // ---- the channels: the Feishu bot and the chat app bots (docs/extensions/channels.md, docs/extensions/bots.md) ----
@@ -30,6 +31,10 @@ const (
 	MethodFeishuAction = "feishu.card_action"
 	// MethodFeishuView: {} → FeishuView, what GET /api/v1/bots/feishu shows of the bot's chat.
 	MethodFeishuView = "feishu.view"
+	// MethodFeishuHandoff: FeishuHandoff → {}: a group question handed to the bot, accepted (not its run).
+	// An assistant that does not know it answers "unknown method", so an older one never treats the payload
+	// as one of the owner's messages.
+	MethodFeishuHandoff = "feishu.handoff"
 
 	// EventInteractionAnnounced: InteractionAnnounced, one way: a new card (not a quiet task's).
 	EventInteractionAnnounced = "interaction.announced"
@@ -39,7 +44,9 @@ const (
 	// EventSessionItems and EventSessionDelta: SessionItems / SessionDelta, one way: a conversation the assistant
 	// follows (DeviceSessionFollow) has new items, or is writing text.
 	EventSessionItems = "session.items"
-	EventSessionDelta = "session.delta"
+	// EventInlineViewPage carries candidate cards from a transcript page the hub read for an app (SessionItems).
+	EventInlineViewPage = "session.inline_view_page"
+	EventSessionDelta   = "session.delta"
 	// EventFeishuOwner: FeishuOwner, one way: the Feishu bot was paired with its owner, or unpaired.
 	EventFeishuOwner = "feishu.owner"
 	// EventFeishuRecalled: FeishuRecalled, one way: the owner recalled a message in the bot's private chat.
@@ -56,6 +63,11 @@ const (
 	// DeviceSessionSendOnce: the node's session.send params (with client_msg_id) → {}: sent under the apps' once-only
 	// guard — a message id already delivered is not sent again, one whose send was cut off is refused.
 	DeviceSessionSendOnce = "session.send_once"
+	// DeviceChannelStart is a node-scoped once-only guard for a plugin channel's
+	// first turn. An empty request opens a replay window before the manager pins it.
+	DeviceChannelStart     = "assistant.channel_start"
+	CodeChannelStartEpoch  = "channel_start_epoch_changed"
+	CodeChannelSendInDoubt = "channel_send_in_doubt"
 
 	// ClarificationProofParam carries an opaque, one-time hub- or extension-manager-issued proof on
 	// session.send_once. ClarificationInteractionParam binds it to the prepared card. Both are stripped
@@ -91,6 +103,12 @@ const (
 	// 2000 characters, never a detour into the chat); a send into that group, or a reply to any other message in it,
 	// is refused as ever. With full_answer, the owner must enable full replies, a parent is required, and the
 	// answer is sent as literal rich text, or as a text attachment when too large for inline delivery.
+	// A feishu.text with handoff set is a proxy reply (bots_handoff.go) and skips the usual path: handoff is the
+	// hub's id, confirmed says the owner approved the draft, and the text goes under the handoff's anchor or,
+	// with none, into its chat. The chat does not become one the bot may send into.
+	// A feishu.text with guest set is a guest's one reply (bots_guest.go) and skips the usual path too: guest is the
+	// hub's id, and the text goes under the trigger that started it, in its thread when it has one, or not at all. The
+	// chat does not become one the bot may send into.
 	FeishuText = "feishu.text"
 	// FeishuUpdateCard: {message_id, card} → {}.
 	FeishuUpdateCard = "feishu.update_card"
@@ -112,6 +130,8 @@ const (
 	FeishuRecall = "feishu.recall"
 	// FeishuCotCreate: {reply_to?, chat_id?, in_thread?} → {cot_id, message_id}: an agent message (the open
 	// platform's message_cot, a collapsible process) under the message replied to, in its topic when in_thread is set.
+	// With guest set it is the guest turn's one agent message, under its trigger (bots_guest.go); a second one, or one
+	// for a turn that has ended, is refused.
 	FeishuCotCreate = "feishu.cot_create"
 	// FeishuCotAppend: {cot_id, message_id, events: [botcard.CotEvent]} → {}.
 	FeishuCotAppend = "feishu.cot_append"
@@ -137,6 +157,16 @@ const (
 	FeishuConfigure = "feishu.configure"
 	// FeishuTest: {} → {}: the test card to the owner.
 	FeishuTest = "feishu.test"
+	// FeishuHandoffEnd: {handoff, outcome} → {}: a handoff is over without a post (declined, expired, no_reply, failed).
+	FeishuHandoffEnd = "feishu.handoff_end"
+	// MethodFeishuGuest: FeishuGuestTurn → {}: a non-owner's @bot the policy let through, accepted (not its run).
+	// An assistant that does not know it answers "unknown method", so an older one never treats the payload as one of
+	// the owner's messages.
+	MethodFeishuGuest = "feishu.guest"
+	// FeishuGuestEnd: {guest, outcome} → {}: a guest turn is over without a post (failed, no_reply, expired).
+	FeishuGuestEnd = "feishu.guest_end"
+	// CodeGuestBusy: the conversation still answers its last question.
+	CodeGuestBusy = "guest_busy"
 
 	// AppChannels is the plugins' channel programs, and the list of every channel as the transport has it.
 	AppChannels = "channels"
@@ -181,6 +211,72 @@ type ChannelReceive struct {
 	Action string `json:"action,omitempty"`
 }
 
+type ChannelStartID string
+
+type ChannelStartRequest struct {
+	Epoch  string               `json:"epoch"`
+	ID     ChannelStartID       `json:"id"`
+	Params *ChannelStartPayload `json:"params,omitempty"`
+}
+
+// ChannelStartPayload is the prepared assistant.send input for a plugin
+// channel's first turn. SessionID is checked empty before the node starts it.
+type ChannelStartPayload struct {
+	SessionID               wireids.SessionID        `json:"session_id,omitempty"`
+	NewSessionID            wireids.SessionID        `json:"new_session_id,omitempty"`
+	ClientMsgID             wireids.ClientMsgID      `json:"client_msg_id,omitempty"`
+	Cwd                     string                   `json:"cwd,omitempty"`
+	Launcher                string                   `json:"launcher,omitempty"`
+	Text                    string                   `json:"text,omitempty"`
+	Images                  []proto.Image            `json:"images,omitempty"`
+	SkillOwner              string                   `json:"skill_owner,omitempty"`
+	Model                   string                   `json:"model,omitempty"`
+	Effort                  string                   `json:"effort,omitempty"`
+	ServiceTier             string                   `json:"service_tier,omitempty"`
+	ModelFingerprint        string                   `json:"model_fingerprint,omitempty"`
+	ModelSource             ChannelStartModelSource  `json:"model_source,omitzero"`
+	ConfigDir               string                   `json:"config_dir,omitempty"`
+	Runtime                 string                   `json:"runtime,omitempty"`
+	External                *proto.ExternalExecution `json:"external,omitempty"`
+	PermissionMode          string                   `json:"permission_mode,omitempty"`
+	DefaultPermissionMode   string                   `json:"default_permission_mode,omitempty"`
+	PermissionModeExplicit  bool                     `json:"permission_mode_explicit,omitempty"`
+	Origin                  string                   `json:"origin,omitempty"`
+	OriginKnown             bool                     `json:"origin_known,omitempty"`
+	IsMain                  bool                     `json:"is_main,omitempty"`
+	MainCompactWindow       int                      `json:"main_compact_window,omitempty"`
+	FollowsSetting          bool                     `json:"follows_setting,omitempty"`
+	Public                  bool                     `json:"public,omitempty"`
+	Interactive             bool                     `json:"claude_interactive,omitempty"`
+	CacheKeepalive          *CacheKeepalive          `json:"cache_keepalive,omitempty"`
+	MessageSource           *proto.MessageSource     `json:"message_source,omitempty"`
+	SupervisionInstructions *string                  `json:"supervision_instructions,omitempty"`
+}
+
+// ChannelStartModelSource carries the model request's accounting attributes.
+// The node interprets these values in its existing assistant.send path.
+type ChannelStartModelSource struct {
+	Role    ChannelStartModelRole `json:"role"`
+	Todo    wireids.TodoID        `json:"todo,omitempty"`
+	Routine string                `json:"routine,omitempty"`
+	Session wireids.SessionID     `json:"session,omitempty"`
+}
+
+type ChannelStartModelRole string
+
+type ChannelStartResult struct {
+	Epoch string `json:"epoch"`
+}
+
+// ChannelAdmissionState is the durable handoff state of a plugin input.
+type ChannelAdmissionState string
+
+const (
+	ChannelAccepted  ChannelAdmissionState = "accepted"
+	ChannelDelivered ChannelAdmissionState = "delivered"
+	ChannelFailed    ChannelAdmissionState = "failed"
+)
+
 // ChannelUnbound is channels.unbound's params.
 type ChannelUnbound struct {
 	Channel string `json:"channel"`
@@ -207,6 +303,63 @@ type OwnerApprovalProof struct {
 	ParentID  string `json:"parent_id"`
 	ChatID    string `json:"chat_id"`
 	Text      string `json:"text"`
+}
+
+// FeishuHandoff is feishu.handoff's params: a group question an authorized caller handed to the bot. The
+// question, the context and the names are the caller's, untrusted, and are never stored with the bot's settings.
+type FeishuHandoff struct {
+	ID         FeishuHandoffID `json:"id"`
+	ChatID     FeishuChatID    `json:"chat_id"`
+	ChatName   string          `json:"chat_name,omitempty"`
+	SenderName string          `json:"sender_name,omitempty"`
+	Question   string          `json:"question"`
+	Context    string          `json:"context,omitempty"`
+	Confirm    bool            `json:"confirm"`
+	Launcher   string          `json:"launcher,omitempty"`
+	By         string          `json:"by,omitempty"`
+	ExpiresAt  time.Time       `json:"expires_at"`
+}
+
+// FeishuHandoffID names one proxy-reply handoff ("bh_" and hex), chosen by the manager.
+type FeishuHandoffID string
+
+// FeishuChatID is a Lark open-platform chat id (oc_…).
+type FeishuChatID string
+
+// FeishuThreadID is a Lark open-platform thread id (omt_…) or root message id (om_…).
+type FeishuThreadID string
+
+// FeishuHandoffState is the state of a handoff the hub answers with; it only ever answers once one is accepted.
+type FeishuHandoffState string
+
+const FeishuHandoffStateAccepted FeishuHandoffState = "accepted"
+
+func (s FeishuHandoffState) Valid() bool { return s == FeishuHandoffStateAccepted }
+
+// FeishuHandoffDelivery is how a handoff is answered: confirm (the owner approves the draft first) or direct.
+type FeishuHandoffDelivery string
+
+const (
+	FeishuHandoffDeliveryConfirm FeishuHandoffDelivery = "confirm"
+	FeishuHandoffDeliveryDirect  FeishuHandoffDelivery = "direct"
+)
+
+func (d FeishuHandoffDelivery) Valid() bool {
+	return d == FeishuHandoffDeliveryConfirm || d == FeishuHandoffDeliveryDirect
+}
+
+// FeishuHandoffAccepted is the handoff POST /api/v1/bots/feishu/handoffs took.
+type FeishuHandoffAccepted struct {
+	ID        FeishuHandoffID       `json:"id"`
+	State     FeishuHandoffState    `json:"state"`
+	Delivery  FeishuHandoffDelivery `json:"delivery"`
+	ExpiresAt string                `json:"expires_at"`
+}
+
+// FeishuHandoffResponse is the body of POST /api/v1/bots/feishu/handoffs. Replayed: a repeat of an earlier ref.
+type FeishuHandoffResponse struct {
+	Handoff  FeishuHandoffAccepted `json:"handoff"`
+	Replayed bool                  `json:"replayed"`
 }
 
 // FeishuFromElsewhere is FeishuMessage.From of a message the hub took from a group chat that is not opted in: the owner's
@@ -293,9 +446,18 @@ type FeishuFeatures struct {
 	AnswerNewCard bool `json:"answer_new_card"`
 	// TopicCot: a topic run also shows its thinking and tools in a native agent message beside the progress card.
 	TopicCot bool `json:"topic_cot"`
+	// DMCot: a private-chat run also shows its thinking and tools in a native agent message beside the progress card
+	// (#16847). Off by default.
+	DMCot bool `json:"dm_cot"`
+	// CotAnswer: a run whose agent message is allowed (dm_cot, topic_cot) gets its answer inside that message and no
+	// progress or answer card; cards take over when the message cannot carry it (#16847). Off by default.
+	CotAnswer bool `json:"cot_answer"`
 	// ReadGroup: "@bot /read <task>" from the owner in a group reads the group before the task (#11803,
 	// FeishuFromRead).
 	ReadGroup bool `json:"read_group"`
+	// ReadGroupDirect: a /read's answer goes straight into the group under the owner's message. Off: it goes to the
+	// owner's private chat first, and into the group only when the owner presses its button (#14437).
+	ReadGroupDirect bool `json:"read_group_direct"`
 }
 
 // FeishuStatus is feishu.status's answer.
@@ -317,6 +479,10 @@ type FeishuStatus struct {
 	// HomeChat is the home topic group (#6146): the opted-in group the owner marked with "/topics home", else the first
 	// one opted in; "" while none is. It is one of Chats. Where a request from a group that is not opted in opens its topic.
 	HomeChat string `json:"home_chat,omitempty"`
+	// TopicTodoModes holds the non-default to-do policies of opted-in groups, keyed by chat ID.
+	TopicTodoModes map[string]TopicTodoMode `json:"topic_todo_modes,omitempty"`
+	// TopicSpaces maps opted-in topic group chat IDs to their bound domain space slug.
+	TopicSpaces map[string]string `json:"topic_spaces,omitempty"`
 	// NudgeAfter is the bot's setting nudge_after (#6084): minutes a card waits unanswered before the one nudge under it,
 	// 0 off. nil (a status from before the setting) is NudgeAfterDefault.
 	NudgeAfter *int `json:"nudge_after,omitempty"`
@@ -324,6 +490,25 @@ type FeishuStatus struct {
 	SourceReportDelayMinutes *int `json:"source_report_delay_minutes,omitempty"`
 	// SourceReportFullReply is the owner's opt-in to posting the task's final answer in its source group.
 	SourceReportFullReply bool `json:"source_report_full_reply,omitempty"`
+}
+
+type TopicTodoMode string
+
+const (
+	TopicAnswerOnly  TopicTodoMode = "answer_only"
+	TopicMainDecides TopicTodoMode = "main_decides"
+	TopicAlwaysTodo  TopicTodoMode = "always_todo"
+)
+
+func (m TopicTodoMode) Valid() bool {
+	return m == TopicAnswerOnly || m == TopicMainDecides || m == TopicAlwaysTodo
+}
+
+func (m TopicTodoMode) Effective() TopicTodoMode {
+	if !m.Valid() {
+		return TopicAnswerOnly
+	}
+	return m
 }
 
 // NudgeAfterDefault is nudge_after when never set: minutes a card of the Lark bot waits before it is nudged.

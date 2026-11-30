@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -88,17 +89,28 @@ func (rt *historyRuntime) page(_ string, raw json.RawMessage) (any, error) {
 
 func historyFixture(t *testing.T, logs ...func(string, ...any)) (*Service, *fakeHub, *db.DB, *historyRuntime) {
 	t.Helper()
-	database := todoTestDB(t)
 	logf := testLogf(t)
 	if len(logs) > 0 {
 		logf = logs[0]
 	}
+	return historyFixtureWithHub(t, logf, nil)
+}
+
+func historyFixtureWithHub(t *testing.T, logf func(string, ...any), wrapHub func(Hub) Hub) (*Service, *fakeHub, *db.DB, *historyRuntime) {
+	t.Helper()
+	database := todoTestDB(t)
 	f := newFakeHub().withMachine()
-	s := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return database }, Logf: logf}))
+	var hub Hub = f
+	if wrapHub != nil {
+		hub = wrapHub(f)
+	}
+	s := withSettings(t, f, New(Options{Hub: hub, Store: func() Store { return database }, Logf: logf}))
 	setSettings(t, s, func(cfg *Settings) { cfg.Main = "main-chat"; cfg.Leaders = []string{"lead-chat"} })
+	f.mu.Lock()
 	for _, id := range []string{"main-chat", "lead-chat", "side-chat", "coding-agent"} {
 		f.known[id] = true
 	}
+	f.mu.Unlock()
 	f.setSessions("server",
 		proto.Session{SessionID: "main-chat", Assistant: true, Rev: 100},
 		proto.Session{SessionID: "lead-chat", Assistant: true, Rev: 100},
@@ -189,6 +201,38 @@ func TestDurableHistoryDefaultOnAssistantScopeAndOfflineRestart(t *testing.T) {
 	p := readHistory(t, restarted, "main-chat", map[string]any{"limit": 100, "lazy_images": true})
 	if len(p.Items) != 6 || p.HasMore == nil || *p.HasMore || p.Partial {
 		t.Fatalf("restart history %+v", p)
+	}
+}
+
+func TestInlineViewSourceReadBypassesDurableHistory(t *testing.T) {
+	s, _, database, rt := historyFixture(t)
+	ctx := t.Context()
+	const sid = "side-chat"
+	if err := s.historySync(ctx, database, "server", proto.Session{SessionID: sid, Assistant: true, Rev: 100}); err != nil {
+		t.Fatal(err)
+	}
+	// Native export can replace a provisional item ID without changing the session revision.
+	rt.mu.Lock()
+	rt.items[len(rt.items)-1].ID = "exported#0"
+	rt.mu.Unlock()
+	params := map[string]any{"session_id": sid, "turns": 1, "lazy_images": true}
+	for _, tt := range []struct {
+		name string
+		ctx  context.Context
+		want string
+	}{
+		{name: "normal read", ctx: ctx, want: "a3"},
+		{name: "inline view source read", ctx: context.WithValue(ctx, inlineViewSourceKey{}, true), want: "exported#0"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var page historyPage
+			if err := s.call(tt.ctx, "server", DeviceSessionItems, params, &page); err != nil {
+				t.Fatal(err)
+			}
+			if len(page.Items) != 2 || page.Items[1].ID != tt.want {
+				t.Fatalf("read returned %+v, want last item %q", page.Items, tt.want)
+			}
+		})
 	}
 }
 
@@ -503,6 +547,70 @@ func TestDurableHistoryBacksOffUnsupportedSourcesUntilNewActivity(t *testing.T) 
 	}
 }
 
+type contendedLogicalHistoryStore struct {
+	*logicalHistoryMemStore
+	revisionErr  error
+	observations int
+}
+
+func (st *contendedLogicalHistoryStore) ObserveConversationRevision(context.Context, string, string, int64) error {
+	st.observations++
+	return st.revisionErr
+}
+
+func TestDurableHistoryObservationLockContentionDoesNotBackOff(t *testing.T) {
+	active := placeholderSegment("main-segment", 0, "server", "main-chat", "", "active")
+	active.SourceHistory = "h1"
+	st := &contendedLogicalHistoryStore{
+		logicalHistoryMemStore: newLogicalHistoryMemStore(db.LogicalConversation{
+			MachineID: "server", SessionID: "main-chat", Epoch: 1, History: "h1",
+			Segments: []conversationlog.Segment{active},
+		}),
+		revisionErr: db.ErrConversationSwitchBusy,
+	}
+	logs := 0
+	f := newFakeHub().withMachine()
+	s := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, Logf: func(format string, _ ...any) {
+		if format == "assistant: synchronize durable conversation: %v" {
+			logs++
+		}
+	}}))
+	setSettings(t, s, func(cfg *Settings) { cfg.Main = "main-chat" })
+	f.known["main-chat"] = true
+	rt := &historyRuntime{history: "h1", items: []proto.Item{{ID: "a1", Seq: 1, Role: "assistant", Kind: proto.KindText, Text: "answer"}}}
+	f.answerNode(DeviceSessionItems, rt.page)
+	f.answerNode(DeviceAssistantHandoff, func(_ string, _ json.RawMessage) (any, error) {
+		return map[string]any{"summary": "summary"}, nil
+	})
+	f.setSessions("server", proto.Session{SessionID: "main-chat", Assistant: true, Rev: 100})
+	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	s.history.mu.Lock()
+	s.history.now = func() time.Time { return now }
+	s.history.mu.Unlock()
+
+	s.historySweep(t.Context(), st)
+	if st.observations != 1 {
+		t.Fatalf("fixture did not reach revision observation: %d calls", st.observations)
+	}
+	if logs != 0 {
+		t.Fatalf("transient observation lock contention logged %d synchronization errors", logs)
+	}
+	key := searchKey{"server", "main-chat"}
+	s.history.mu.Lock()
+	_, backedOff := s.history.retry[key]
+	s.history.mu.Unlock()
+	if backedOff {
+		t.Fatal("transient observation lock contention installed a retry backoff")
+	}
+
+	// Once contention clears, the ordinary next sweep retries the observation.
+	st.revisionErr = nil
+	s.historySweep(t.Context(), st)
+	if st.observations != 2 {
+		t.Fatalf("contention suppressed the next normal observation: %d calls", st.observations)
+	}
+}
+
 func TestDurableHistoryMissingGenerationKeepsLegacyRuntimeFallback(t *testing.T) {
 	s, _, database, rt := historyFixture(t)
 	rt.mu.Lock()
@@ -626,4 +734,618 @@ func TestDurableHistoryPartialHandoffPrefersSourceAndMarksOfflineFallback(t *tes
 	if err := s.call(t.Context(), "server", DeviceAssistantHandoff, params, &handoff); err != nil || !handoff.Partial || len(handoff.Recent) != 2 {
 		t.Fatalf("partial offline handoff misrepresented: %+v %v", handoff, err)
 	}
+}
+
+type memHistoryStore struct {
+	*fleetMem
+	mu      sync.Mutex
+	history map[searchKey]*db.ConversationHistory
+	items   map[searchKey]map[string]conversationlog.Item
+}
+
+func newMemHistoryStore() *memHistoryStore {
+	return &memHistoryStore{
+		fleetMem: newFleetMem(),
+		history:  map[searchKey]*db.ConversationHistory{},
+		items:    map[searchKey]map[string]conversationlog.Item{},
+	}
+}
+
+func (m *memHistoryStore) ConversationHistory(_ context.Context, machine, sid string) (*db.ConversationHistory, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	h := m.history[searchKey{machine, sid}]
+	if h == nil {
+		return nil, nil
+	}
+	cp := *h
+	cp.Coverage = append([]conversationlog.Range(nil), h.Coverage...)
+	if h.TailSeq != nil {
+		v := *h.TailSeq
+		cp.TailSeq = &v
+	}
+	return &cp, nil
+}
+
+func (m *memHistoryStore) PutConversationPage(_ context.Context, p db.ConversationPage) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k := searchKey{p.MachineID, p.SessionID}
+	h := m.history[k]
+	if h == nil || h.History != p.History {
+		if h != nil && p.ExpectedHistory != "" && p.ExpectedHistory != h.History {
+			return db.ErrConversationHistoryChanged
+		}
+		h = &db.ConversationHistory{MachineID: p.MachineID, SessionID: p.SessionID, History: p.History}
+		m.history[k] = h
+		m.items[k] = map[string]conversationlog.Item{}
+	}
+	h.Revision = p.Revision
+	h.Coverage = conversationlog.MergeRanges(h.Coverage, conversationlog.Range{From: p.FromSeq, Through: p.ThroughSeq})
+	if p.Tail {
+		v := p.ThroughSeq
+		h.TailSeq = &v
+	}
+	for _, it := range p.Items {
+		row, err := conversationlog.Bound(it)
+		if err != nil {
+			return err
+		}
+		m.items[k][it.ID] = row
+	}
+	return nil
+}
+
+func (m *memHistoryStore) ConversationItems(_ context.Context, machine, sid, history string, from, through, limit int, newest bool) ([]conversationlog.Item, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k := searchKey{machine, sid}
+	h := m.history[k]
+	if h == nil || h.History != history {
+		return nil, nil
+	}
+	out := make([]conversationlog.Item, 0, len(m.items[k]))
+	for _, row := range m.items[k] {
+		if row.Item.Seq > from && row.Item.Seq <= through {
+			out = append(out, row)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Item.Seq < out[j].Item.Seq })
+	if limit > 0 && len(out) > limit {
+		if newest {
+			out = out[len(out)-limit:]
+		} else {
+			out = out[:limit]
+		}
+	}
+	return out, nil
+}
+
+func (m *memHistoryStore) ConversationItem(_ context.Context, machine, sid, history, itemID string) (*conversationlog.Item, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k := searchKey{machine, sid}
+	h := m.history[k]
+	if h == nil || h.History != history {
+		return nil, nil
+	}
+	row, ok := m.items[k][itemID]
+	if !ok {
+		return nil, nil
+	}
+	return &row, nil
+}
+
+func (m *memHistoryStore) PutConversationSummary(_ context.Context, machine, sid, history string, revision int64, summary string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	h := m.history[searchKey{machine, sid}]
+	if h == nil || h.History != history {
+		return db.ErrConversationHistoryChanged
+	}
+	h.Revision = revision
+	h.Summary = summary
+	h.SummaryKnown = true
+	return nil
+}
+
+func (m *memHistoryStore) ConversationHistoryStats(_ context.Context) (db.ConversationHistoryStats, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var stats db.ConversationHistoryStats
+	stats.Conversations = int64(len(m.history))
+	for _, rows := range m.items {
+		stats.Items += int64(len(rows))
+	}
+	return stats, nil
+}
+
+func TestConversationHistoryOfflineIdleProbeBackoff(t *testing.T) {
+	st := newMemHistoryStore()
+	f := newFakeHub().withMachine()
+	s := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t)}))
+	setSettings(t, s, func(cfg *Settings) { cfg.Main = "main-chat"; cfg.Leaders = []string{"lead-chat"} })
+	for _, id := range []string{"main-chat", "lead-chat", "side-chat"} {
+		f.known[id] = true
+	}
+	rt := &historyRuntime{history: "h1", items: []proto.Item{
+		{ID: "u1", Seq: 1, Role: "user", Kind: proto.KindText, Text: "question one"},
+		{ID: "a1", Seq: 2, Role: "assistant", Kind: proto.KindText, Text: "answer one"},
+		{ID: "u2", Seq: 3, Role: "user", Kind: proto.KindText, Text: "question two"},
+		{ID: "a2", Seq: 4, Role: "assistant", Kind: proto.KindText, Text: "answer two"},
+		{ID: "u3", Seq: 5, Role: "user", Kind: proto.KindText, Text: "question three"},
+		{ID: "a3", Seq: 6, Role: "assistant", Kind: proto.KindText, Text: "answer three"},
+	}}
+	f.answerNode(DeviceSessionItems, rt.page)
+	f.answerNode(DeviceAssistantHandoff, func(_ string, _ json.RawMessage) (any, error) {
+		return map[string]any{"summary": "compacted summary"}, nil
+	})
+
+	now := time.Date(2026, 11, 26, 1, 0, 0, 0, time.UTC)
+	s.history.mu.Lock()
+	s.history.now = func() time.Time { return now }
+	s.history.mu.Unlock()
+
+	offlineSess := proto.Session{SessionID: "side-chat", Assistant: true, Status: proto.StatusOffline, Rev: 100}
+	activeSess := proto.Session{SessionID: "main-chat", Assistant: true, Status: proto.StatusIdle, Rev: 100}
+	partialSess := proto.Session{SessionID: "lead-chat", Assistant: true, Status: proto.StatusOffline, Rev: 100}
+	f.setSessions("server", offlineSess, activeSess)
+
+	reads := func() int {
+		rt.mu.Lock()
+		defer rt.mu.Unlock()
+		return rt.reads
+	}
+
+	// Initial sweep covers both conversations and records their first probe time.
+	s.historySweep(t.Context(), st)
+	afterInitial := reads()
+	if afterInitial == 0 {
+		t.Fatal("initial sweep did not probe sessions")
+	}
+
+	// Between 30s and 10m: fully covered idle offline conversation skips redundant forced probe,
+	// while an active conversation still re-probes at 30s.
+	now = now.Add(45 * time.Second)
+	beforeOffline := reads()
+	if err := s.historySync(t.Context(), st, "server", offlineSess); err != nil {
+		t.Fatal(err)
+	}
+	if got := reads(); got != beforeOffline {
+		t.Fatalf("idle covered offline session re-probed after 45s: reads %d -> %d", beforeOffline, got)
+	}
+	if err := s.historySync(t.Context(), st, "server", activeSess); err != nil {
+		t.Fatal(err)
+	}
+	if got := reads(); got <= beforeOffline {
+		t.Fatalf("active session did not re-probe after 45s: reads %d -> %d", beforeOffline, got)
+	}
+
+	// Just under 10m: still skips forced probe for idle covered offline session.
+	now = now.Add(9*time.Minute + 14*time.Second) // 9m59s since initial probe
+	beforeNearLimit := reads()
+	if err := s.historySync(t.Context(), st, "server", offlineSess); err != nil {
+		t.Fatal(err)
+	}
+	if got := reads(); got != beforeNearLimit {
+		t.Fatalf("idle covered offline session re-probed before 10m: reads %d -> %d", beforeNearLimit, got)
+	}
+
+	// Once 10m elapses, the periodic verification probe runs again.
+	now = now.Add(2 * time.Second) // 10m01s since initial probe
+	if err := s.historySync(t.Context(), st, "server", offlineSess); err != nil {
+		t.Fatal(err)
+	}
+	afterPeriodic := reads()
+	if afterPeriodic <= beforeNearLimit {
+		t.Fatalf("idle covered offline session did not re-probe after 10m: reads %d -> %d", beforeNearLimit, afterPeriodic)
+	}
+
+	// Within the next 10m window, a revision change still syncs immediately.
+	now = now.Add(2 * time.Minute)
+	rt.mu.Lock()
+	rt.items = append(rt.items, proto.Item{ID: "a4", Seq: 7, Role: "assistant", Kind: proto.KindText, Text: "appended"})
+	rt.mu.Unlock()
+	offlineSess.Rev = 101
+	f.setSessions("server", offlineSess, activeSess)
+	if err := s.historySync(t.Context(), st, "server", offlineSess); err != nil {
+		t.Fatal(err)
+	}
+	afterRevBump := reads()
+	if afterRevBump <= afterPeriodic {
+		t.Fatalf("offline session revision change did not sync immediately: reads %d -> %d", afterPeriodic, afterRevBump)
+	}
+	h, err := st.ConversationHistory(t.Context(), "server", offlineSess.SessionID)
+	if err != nil || h == nil || h.Revision != 101 || h.TailSeq == nil || *h.TailSeq != 7 {
+		t.Fatalf("revision change not persisted: %+v %v", h, err)
+	}
+
+	// Within the 10m window, an explicit session signal still triggers immediate sync.
+	now = now.Add(time.Minute)
+	s.NodeEvent("server", "session.items", json.RawMessage(`{"session_id":"side-chat","history":"h1","items":[]}`))
+	if err := s.historySync(t.Context(), st, "server", offlineSess); err != nil {
+		t.Fatal(err)
+	}
+	afterSignal := reads()
+	if afterSignal <= afterRevBump {
+		t.Fatalf("explicit signal did not sync offline session immediately: reads %d -> %d", afterRevBump, afterSignal)
+	}
+
+	// An offline session whose durable coverage is still partial must sync immediately
+	// even if probed recently.
+	f.setSessions("server", offlineSess, activeSess, partialSess)
+	readHistory(t, s, partialSess.SessionID, map[string]any{"turns": 1, "lazy_images": true})
+	partialBefore, err := st.ConversationHistory(t.Context(), "server", partialSess.SessionID)
+	if err != nil || partialBefore == nil || partialBefore.TailSeq == nil || conversationlog.Covers(partialBefore.Coverage, 0, *partialBefore.TailSeq) {
+		t.Fatalf("expected partial coverage seed, got %+v %v", partialBefore, err)
+	}
+	s.history.mu.Lock()
+	if s.history.probed == nil {
+		s.history.probed = map[searchKey]time.Time{}
+	}
+	s.history.probed[searchKey{"server", partialSess.SessionID}] = now.Add(-2 * time.Minute)
+	s.history.mu.Unlock()
+	beforePartial := reads()
+	if err := s.historySync(t.Context(), st, "server", partialSess); err != nil {
+		t.Fatal(err)
+	}
+	if got := reads(); got <= beforePartial {
+		t.Fatalf("uncovered offline session did not sync immediately: reads %d -> %d", beforePartial, got)
+	}
+	partialAfter, err := st.ConversationHistory(t.Context(), "server", partialSess.SessionID)
+	if err != nil || partialAfter == nil || partialAfter.TailSeq == nil || !conversationlog.Covers(partialAfter.Coverage, 0, *partialAfter.TailSeq) {
+		t.Fatalf("uncovered offline session was not fully backfilled: %+v %v", partialAfter, err)
+	}
+}
+
+type deadlineCheckingHub struct {
+	Hub
+	delayMethod string
+	delay       time.Duration
+}
+
+func (h *deadlineCheckingHub) DeviceCall(ctx context.Context, p DeviceCall) (json.RawMessage, error) {
+	if p.Method == h.delayMethod && h.delay > 0 {
+		select {
+		case <-time.After(h.delay):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return h.Hub.DeviceCall(ctx, p)
+}
+
+type deadlineHistoryStore struct {
+	mu    sync.Mutex
+	pages []db.ConversationPage
+}
+
+func (m *deadlineHistoryStore) ConversationHistory(ctx context.Context, _, _ string) (*db.ConversationHistory, error) {
+	return nil, ctx.Err()
+}
+
+func (m *deadlineHistoryStore) PutConversationPage(ctx context.Context, page db.ConversationPage) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.pages = append(m.pages, page)
+	return nil
+}
+
+func (m *deadlineHistoryStore) ConversationItems(ctx context.Context, _, _, _ string, _, _, _ int, _ bool) ([]conversationlog.Item, error) {
+	return nil, ctx.Err()
+}
+
+func (m *deadlineHistoryStore) ConversationItem(ctx context.Context, _, _, _, _ string) (*conversationlog.Item, error) {
+	return nil, ctx.Err()
+}
+
+func (m *deadlineHistoryStore) PutConversationSummary(ctx context.Context, _, _, _ string, _ int64, _ string) error {
+	return ctx.Err()
+}
+
+func (m *deadlineHistoryStore) ConversationHistoryStats(ctx context.Context) (db.ConversationHistoryStats, error) {
+	return db.ConversationHistoryStats{}, ctx.Err()
+}
+
+func TestHistoryRememberPersistsWhenCallerContextNearlyExpired(t *testing.T) {
+	var logs []string
+	var logMu sync.Mutex
+	f := newFakeHub().withMachine()
+	f.setSessions("server", proto.Session{SessionID: "main-chat", Assistant: true, Rev: 100})
+	s := New(Options{
+		Hub: &deadlineCheckingHub{Hub: f, delayMethod: "session.item", delay: 40 * time.Millisecond},
+		Logf: func(format string, args ...any) {
+			logMu.Lock()
+			defer logMu.Unlock()
+			logs = append(logs, fmt.Sprintf(format, args...))
+		},
+	})
+	st := &deadlineHistoryStore{}
+
+	fullText := strings.Repeat("recovered-full-item-", 20)
+	var itemCalls int
+	var verifyCalls int
+	var callMu sync.Mutex
+
+	f.answerNode("session.item", func(_ string, _ json.RawMessage) (any, error) {
+		callMu.Lock()
+		itemCalls++
+		callMu.Unlock()
+		return proto.Item{ID: "i1", Seq: 1, Role: "assistant", Kind: proto.KindText, Text: fullText}, nil
+	})
+	f.answerNode(DeviceSessionItems, func(_ string, _ json.RawMessage) (any, error) {
+		callMu.Lock()
+		verifyCalls++
+		callMu.Unlock()
+		return map[string]any{"items": []proto.Item{}, "history": "h1", "from_seq": 1, "to_seq": 1}, nil
+	})
+
+	fromSeq, toSeq := 0, 1
+	page := historyPage{
+		Items: []proto.Item{
+			{ID: "i1", Seq: 1, Role: "assistant", Kind: proto.KindText, Text: "truncated", FullSize: len(fullText)},
+		},
+		History: "h1",
+		FromSeq: &fromSeq,
+		ToSeq:   &toSeq,
+	}
+
+	// Simulate an HTTP request context with only 10ms left after a slow session.items call.
+	callerCtx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
+	defer cancel()
+
+	if err := s.historyRemember(callerCtx, st, "server", "main-chat", nil, historyParams{SessionID: "main-chat"}, page, 7); err != nil {
+		t.Fatalf("historyRemember failed under short caller deadline: %v", err)
+	}
+	if !errors.Is(callerCtx.Err(), context.DeadlineExceeded) {
+		t.Fatalf("expected caller context to have expired during the 40ms upgrade, got %v", callerCtx.Err())
+	}
+
+	callMu.Lock()
+	gotItemCalls, gotVerifyCalls := itemCalls, verifyCalls
+	callMu.Unlock()
+	if gotItemCalls != 1 || gotVerifyCalls != 1 {
+		t.Fatalf("expected 1 session.item upgrade and 1 history verification, got item=%d verify=%d", gotItemCalls, gotVerifyCalls)
+	}
+
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if len(st.pages) != 1 || len(st.pages[0].Items) != 1 {
+		t.Fatalf("expected 1 persisted page with 1 item, got %+v", st.pages)
+	}
+	if got := st.pages[0].Items[0]; got.ID != "i1" || got.Text != fullText {
+		t.Fatalf("expected upgraded full item to be persisted, got %+v", got)
+	}
+	logMu.Lock()
+	defer logMu.Unlock()
+	for _, line := range logs {
+		if strings.Contains(line, "persist history page") {
+			t.Fatalf("unexpected persist error log: %s", line)
+		}
+	}
+}
+
+func TestHistoryRememberHonorsServiceShutdown(t *testing.T) {
+	f := newFakeHub().withMachine()
+	s := New(Options{Hub: f, Logf: testLogf(t)})
+	st := &deadlineHistoryStore{}
+
+	runCtx, cancelRun := context.WithCancel(t.Context())
+	cancelRun()
+	s.running.Store(&runCtx)
+
+	fromSeq, toSeq := 0, 1
+	page := historyPage{
+		Items:   []proto.Item{{ID: "i1", Seq: 1, Role: "assistant", Kind: proto.KindText, Text: "ok"}},
+		History: "h1",
+		FromSeq: &fromSeq,
+		ToSeq:   &toSeq,
+	}
+	err := s.historyRemember(t.Context(), st, "server", "main-chat", nil, historyParams{SessionID: "main-chat"}, page, 1)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled when service runCtx is canceled, got %v", err)
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if len(st.pages) != 0 {
+		t.Fatalf("expected no page persisted after service shutdown, got %d", len(st.pages))
+	}
+}
+
+func TestHistoryPageOmitsFromSeqOnNewestAndBeforePages(t *testing.T) {
+	st := newMemHistoryStore()
+	f := newFakeHub().withMachine()
+	s := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t)}))
+	setSettings(t, s, func(cfg *Settings) { cfg.Main = "main-chat" })
+	f.known["main-chat"] = true
+	f.setSessions("server", proto.Session{SessionID: "main-chat", Assistant: true, Rev: 100})
+	f.answerNode(DeviceSessionItems, func(_ string, raw json.RawMessage) (any, error) {
+		return nil, fmt.Errorf("unexpected live fallback read: %s", raw)
+	})
+
+	err := st.PutConversationPage(t.Context(), db.ConversationPage{
+		MachineID: "server", SessionID: "main-chat", History: "h1", Revision: 100,
+		FromSeq: 0, ThroughSeq: 6, Tail: true,
+		Items: []proto.Item{
+			{ID: "u1", Seq: 1, Role: "user", Kind: proto.KindText, Text: "q1"},
+			{ID: "a1", Seq: 2, Role: "assistant", Kind: proto.KindText, Text: "a1"},
+			{ID: "u2", Seq: 3, Role: "user", Kind: proto.KindText, Text: "q2"},
+			{ID: "a2", Seq: 4, Role: "assistant", Kind: proto.KindText, Text: "a2"},
+			{ID: "u3", Seq: 5, Role: "user", Kind: proto.KindText, Text: "q3"},
+			{ID: "a3", Seq: 6, Role: "assistant", Kind: proto.KindText, Text: "a3"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	newest := readHistory(t, s, "main-chat", map[string]any{"turns": 2, "lazy_images": true})
+	if newest.FromSeq != nil {
+		t.Fatalf("newest page must omit from_seq, got %d", *newest.FromSeq)
+	}
+	if newest.ToSeq == nil || *newest.ToSeq != 6 || newest.HasMore == nil || !*newest.HasMore || len(newest.Items) != 4 {
+		t.Fatalf("unexpected newest page: %+v", newest)
+	}
+
+	older := readHistory(t, s, "main-chat", map[string]any{"before_seq": 3, "limit": 80, "lazy_images": true})
+	if older.FromSeq != nil {
+		t.Fatalf("before_seq page must omit from_seq, got %d", *older.FromSeq)
+	}
+	if older.ToSeq == nil || *older.ToSeq != 2 || older.HasMore == nil || *older.HasMore || len(older.Items) != 2 {
+		t.Fatalf("unexpected older page: %+v", older)
+	}
+
+	catchUp := readHistory(t, s, "main-chat", map[string]any{"after_seq": 2, "lazy_images": true})
+	if catchUp.FromSeq == nil || *catchUp.FromSeq != 2 || catchUp.ToSeq == nil || *catchUp.ToSeq != 6 || catchUp.HasMore != nil || len(catchUp.Items) != 4 {
+		t.Fatalf("unexpected after_seq page: %+v", catchUp)
+	}
+
+	foldRange := readHistory(t, s, "main-chat", map[string]any{"from_seq": 2, "through_seq": 4, "lazy_images": true})
+	if foldRange.FromSeq == nil || *foldRange.FromSeq != 1 || foldRange.ToSeq == nil || *foldRange.ToSeq != 4 || foldRange.HasMore != nil {
+		t.Fatalf("unexpected through_seq page: %+v", foldRange)
+	}
+}
+
+func TestDurableHistoryOnlineSourceFailureRejectsStaleOrDirtyFallback(t *testing.T) {
+	seedStore := func(t *testing.T, st *memHistoryStore, fromSeq, throughSeq int, revision int64, history string) {
+		t.Helper()
+		items := make([]proto.Item, 0, throughSeq-fromSeq)
+		for seq := fromSeq + 1; seq <= throughSeq; seq++ {
+			role := "assistant"
+			if seq%2 == 1 {
+				role = "user"
+			}
+			items = append(items, proto.Item{ID: fmt.Sprintf("%s-%d", history, seq), Seq: seq, Role: role, Kind: proto.KindText, Text: fmt.Sprintf("msg %d", seq)})
+		}
+		if err := st.PutConversationPage(t.Context(), db.ConversationPage{
+			MachineID: "server", SessionID: "main-chat", History: history, Revision: revision,
+			FromSeq: fromSeq, ThroughSeq: throughSeq, Tail: true, Items: items,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	setup := func(t *testing.T) (*Service, *fakeHub, *memHistoryStore) {
+		t.Helper()
+		st := newMemHistoryStore()
+		f := newFakeHub().withMachine()
+		s := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t)}))
+		setSettings(t, s, func(cfg *Settings) { cfg.Main = "main-chat" })
+		f.mu.Lock()
+		f.known["main-chat"] = true
+		f.mu.Unlock()
+		return s, f, st
+	}
+
+	t.Run("online node timeout with stale revision returns RPC error and wakes sync", func(t *testing.T) {
+		s, f, st := setup(t)
+		seedStore(t, st, 0, 4, 100, "h1")
+		f.setSessions("server", proto.Session{SessionID: "main-chat", Assistant: true, Rev: 250})
+		rpcErr := errors.New("node rpc timed out")
+		f.answerNode(DeviceSessionItems, func(_ string, _ json.RawMessage) (any, error) {
+			return nil, rpcErr
+		})
+
+		raw, handled, err := s.historyCall(t.Context(), "server", DeviceSessionItems, json.RawMessage(`{"session_id":"main-chat","turns":2,"lazy_images":true}`))
+		if !handled || err == nil || len(raw) != 0 {
+			t.Fatalf("expected RPC error instead of stale Postgres fallback: raw=%s handled=%v err=%v", raw, handled, err)
+		}
+		s.history.mu.Lock()
+		wake := s.history.wake
+		s.history.mu.Unlock()
+		if wake == nil || len(wake) == 0 {
+			t.Fatal("expected stale fallback refusal to wake background history sync")
+		}
+	})
+
+	t.Run("online node timeout with dirty history returns RPC error", func(t *testing.T) {
+		s, f, st := setup(t)
+		seedStore(t, st, 0, 4, 100, "h1")
+		f.setSessions("server", proto.Session{SessionID: "main-chat", Assistant: true, Rev: 100})
+		s.historySignal("server", "session.items", json.RawMessage(`{"session_id":"main-chat"}`))
+		f.answerNode(DeviceSessionItems, func(_ string, _ json.RawMessage) (any, error) {
+			return nil, errors.New("node rpc timed out")
+		})
+
+		raw, handled, err := s.historyCall(t.Context(), "server", DeviceSessionItems, json.RawMessage(`{"session_id":"main-chat","turns":2,"lazy_images":true}`))
+		if !handled || err == nil || len(raw) != 0 {
+			t.Fatalf("expected RPC error instead of dirty Postgres fallback: raw=%s handled=%v err=%v", raw, handled, err)
+		}
+	})
+
+	t.Run("online node timeout with fresh partial tail still degrades to partial durable page", func(t *testing.T) {
+		s, f, st := setup(t)
+		// Seed only partial tail coverage (seq 3..4, missing 0..2) at the exact live revision.
+		seedStore(t, st, 2, 4, 100, "h1")
+		f.setSessions("server", proto.Session{SessionID: "main-chat", Assistant: true, Rev: 100})
+		f.answerNode(DeviceSessionItems, func(_ string, _ json.RawMessage) (any, error) {
+			return nil, errors.New("runtime unavailable")
+		})
+
+		p := readHistory(t, s, "main-chat", map[string]any{"turns": 2, "lazy_images": true})
+		if !p.Partial || len(p.Items) != 2 || p.History != "h1" {
+			t.Fatalf("fresh partial durable fallback failed: %+v", p)
+		}
+	})
+
+	t.Run("offline machine still serves durable partial page even when revision lags or dirty", func(t *testing.T) {
+		s, f, st := setup(t)
+		seedStore(t, st, 0, 4, 100, "h1")
+		f.setSessions("server", proto.Session{SessionID: "main-chat", Assistant: true, Rev: 250})
+		s.historySignal("server", "session.items", json.RawMessage(`{"session_id":"main-chat"}`))
+		f.mu.Lock()
+		if f.down == nil {
+			f.down = map[string]bool{}
+		}
+		f.down["server"] = true
+		f.mu.Unlock()
+		f.answerNode(DeviceSessionItems, func(_ string, _ json.RawMessage) (any, error) {
+			return nil, errors.New("machine offline")
+		})
+
+		p := readHistory(t, s, "main-chat", map[string]any{"turns": 2, "lazy_images": true})
+		if !p.Partial || len(p.Items) != 4 || p.History != "h1" {
+			t.Fatalf("offline durable fallback failed: %+v", p)
+		}
+	})
+
+	t.Run("concurrent historyCall and historySignal are race-free", func(t *testing.T) {
+		s, f, st := setup(t)
+		seedStore(t, st, 0, 4, 100, "h1")
+		f.setSessions("server", proto.Session{SessionID: "main-chat", Assistant: true, Rev: 250})
+		f.answerNode(DeviceSessionItems, func(_ string, _ json.RawMessage) (any, error) {
+			return nil, errors.New("node rpc timed out")
+		})
+
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for range 4 {
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				<-start
+				for range 8 {
+					s.historySignal("server", "session.items", json.RawMessage(`{"session_id":"main-chat"}`))
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				for range 8 {
+					raw, handled, err := s.historyCall(t.Context(), "server", DeviceSessionItems, json.RawMessage(`{"session_id":"main-chat","turns":2,"lazy_images":true}`))
+					if !handled || err == nil || len(raw) != 0 {
+						t.Errorf("concurrent stale fallback escaped: raw=%s handled=%v err=%v", raw, handled, err)
+					}
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+	})
 }

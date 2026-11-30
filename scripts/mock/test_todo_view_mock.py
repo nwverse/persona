@@ -242,7 +242,8 @@ class Case(unittest.TestCase):
     def holds(self, definition, sample, where):
         schema = DOC["$defs"][definition]
         self.assertEqual(VALIDATOR.errors(schema, sample, SCHEMA), [], where)
-        self.assertEqual(wire.walk(DOC, schema, sample, "$", set()), [], "%s: fields the schema lacks" % where)
+        self.assertEqual(wire.walk(VALIDATOR, SCHEMA, schema, sample, "$", {SCHEMA: set()}),
+                         [], "%s: fields the schema lacks" % where)
         if definition == "TodoSummary":  # the validator reads no format: every time is RFC 3339 as Go writes it
             times = [sample.get(k) for k in ("since", "next_change_at", "inactive")]
             times += [a.get(k) for a in sample.get("asks", []) for k in ("default_at", "round")]
@@ -465,6 +466,17 @@ class ViewTests(Case):
         self.hub.get("/mock/reset")
         self.hub.call("/api/v1/todos/t07/seen", "PUT")
         self.assertEqual(self.row("t07")["view"]["reason"], "finished_recent")
+
+    def test_a_closed_todo_moved_back(self):
+        before = self.row("t08")["done_at"]
+        self.hub.call("/api/v1/todos/t08/seen", "PUT")
+        self.hub.get("/mock/todo-view?done_hours=t08:50")
+        t08 = self.row("t08")
+        hours = (datetime.now(timezone.utc) - datetime.fromisoformat(t08["done_at"].replace("Z", "+00:00"))).total_seconds() / 3600
+        self.assertTrue(49.9 < hours < 50.1, hours)
+        self.assertEqual(t08["view"]["section"], "done")
+        self.hub.get("/mock/reset")
+        self.assertEqual(self.row("t08")["done_at"], before)
 
     def test_a_parent_follows_its_steps(self):
         t02 = self.row("t02")["view"]

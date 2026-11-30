@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const { navigateMock } = vi.hoisted(() => ({ navigateMock: vi.fn() }));
 vi.mock("./router", async (orig) => ({ ...(await orig<typeof import("./router")>()), navigate: navigateMock }));
 
-import { useAttentionSignals } from "./attention-signals";
+import { preloadAttentionSignals, useAttentionSignals } from "./attention-signals";
 import type { DesktopBridge, DesktopPresence } from "./desktop-types";
 import type { Interaction } from "./types";
 
@@ -67,7 +67,8 @@ function Probe() {
 
 describe("desktop attention lifecycle", () => {
   let root: Root;
-  beforeEach(() => {
+  beforeEach(async () => {
+    await preloadAttentionSignals();
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
     features = ["desktop_unregister"];
     notifyOn = true;
@@ -87,6 +88,15 @@ describe("desktop attention lifecycle", () => {
     act(() => root.unmount());
     vi.unstubAllGlobals();
     vi.clearAllMocks();
+  });
+  it("clears a nonzero badge when the signed-in shell unmounts without a navigation", async () => {
+    const setBadge = vi.mocked(window.personaDesktop!.setBadge);
+    badgeCount = 4;
+    await act(async () => root.render(<Probe />));
+    badgeCount = 5;
+    await act(async () => root.render(<Probe />));
+    await act(async () => root.render(null));
+    expect(setBadge.mock.calls).toEqual([[4], [5], [0]]);
   });
   it("registers on authenticated hello, withdraws and restores on unlock on the same socket, and follows notification settings", async () => {
     await act(async () => root.render(<Probe />));

@@ -62,6 +62,26 @@ func newTaskServiceOn(t testing.TB, st Store) (*Service, *fakeHub) {
 	return newServiceOn(t, f, st), f
 }
 
+func TestStoreLessFeedKeepsAnEarlierCardAtItsPosition(t *testing.T) {
+	s := New(Options{Hub: newFakeHub()})
+	ctx := t.Context()
+	later, err := s.appendFeed(ctx, "conv1", feedTask, "task1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	earlier, err := s.appendFeedAt(ctx, "conv1", feedPlan, "plan1", nil, later.At.Add(-time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	items, err := s.feedItems(ctx, "conv1", time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 2 || items[0].ID != earlier.ID || items[1].ID != later.ID {
+		t.Fatalf("feed = %+v, want plan %s before task %s", items, earlier.ID, later.ID)
+	}
+}
+
 func planArgs(readonly bool) json.RawMessage {
 	permission := "bypassPermissions"
 	if readonly {
@@ -166,6 +186,7 @@ func TestTaskReceipt(t *testing.T) {
 	s, f := newTaskService(t)
 	todo := startedTask(t, s, f)
 	ctx := context.Background()
+	artifactNodeProof(f, "https://github.com/o/r/pull/901", "contributor", "contributor", "fix/login", "fix/login", "abc", "abc")
 	turn := func(status, text string) {
 		f.setSessions("box", proto.Session{SessionID: "s1", MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: status, LastText: text,
 			UpdatedAt: time.Now()})
@@ -619,26 +640,33 @@ func TestWhichClosedTaskReopens(t *testing.T) {
 		early bool   // that send went before the acceptance
 		// reopens: the turn opens it again
 		reopens bool
+		owner   string // "view": the owner has the agent's page open; "message": they messaged it just now (#6819)
 	}{
-		{"judged done", []Todo{task(db.DoneByAuto, s1)}, "", false, true},
-		{"accepted, its plan started the agent", []Todo{planned}, "", false, false},
-		{"accepted, its plan started the agent, its conversation sent more", []Todo{planned}, "conv1", false, true},
-		{"accepted, its plan started the agent, sent before the acceptance", []Todo{planned}, "conv1", true, false},
-		{"reviewed, other work", []Todo{task(db.DoneByReview, s1)}, "", false, false},
-		{"accepted, other work", []Todo{accepted}, "", false, false},
-		{"accepted, its conversation sent more", []Todo{accepted}, "conv1", false, true},
-		{"reviewed, its conversation sent more", []Todo{task(db.DoneByReview, s1)}, "conv1", false, true},
-		{"accepted, its supervisor sent more", []Todo{handedOn}, "conv2", false, true},
-		{"accepted, another conversation sent", []Todo{accepted}, "conv9", false, false},
-		{"accepted, sent before the acceptance", []Todo{accepted}, "conv1", true, false},
-		{"cancelled", []Todo{task(db.DoneByCancelled, s1)}, "", false, false},
-		{"legacy cancelled", []Todo{legacyCancelled}, "", false, false},
-		{"closed by the user", []Todo{task("", s1)}, "", false, false},
-		{"start failed", []Todo{failed}, "", false, false},
-		{"released", []Todo{task(db.DoneByAuto, TodoAgent{MachineID: "box", SessionID: "s1", ReleasedAt: &released})}, "", false, false},
-		{"dismissed", []Todo{task(db.DoneByAuto, TodoAgent{MachineID: "box", SessionID: "s1", DismissedAt: &released})}, "", false, false},
-		{"works for an open todo", []Todo{task(db.DoneByAuto, s1), {ID: "todo_h", Title: "自己记的事", CreatedAt: done, Agents: []TodoAgent{s1}}}, "", false, false},
-		{"another agent", []Todo{task(db.DoneByAuto, TodoAgent{MachineID: "box", SessionID: "s2"})}, "", false, false},
+		{"judged done", []Todo{task(db.DoneByAuto, s1)}, "", false, true, ""},
+		{"accepted, its plan started the agent", []Todo{planned}, "", false, false, ""},
+		{"accepted, its plan started the agent, its conversation sent more", []Todo{planned}, "conv1", false, true, ""},
+		{"accepted, its plan started the agent, sent before the acceptance", []Todo{planned}, "conv1", true, false, ""},
+		{"accepted, its plan started the agent, the owner chats on its page", []Todo{planned}, "", false, false, "view"},
+		{"accepted, its plan started the agent, the owner just messaged it", []Todo{planned}, "", false, false, "message"},
+		{"accepted, its plan started the agent, its conversation sent more while the owner looks", []Todo{planned}, "conv1", false, true, "view"},
+		{"accepted, its plan started the agent, its conversation sent more while the owner messages it", []Todo{planned}, "conv1", false, true, "message"},
+		{"accepted, the owner chats on its page", []Todo{accepted}, "", false, false, "view"},
+		{"judged done, the owner chats on its page", []Todo{task(db.DoneByAuto, s1)}, "", false, true, "view"},
+		{"reviewed, other work", []Todo{task(db.DoneByReview, s1)}, "", false, false, ""},
+		{"accepted, other work", []Todo{accepted}, "", false, false, ""},
+		{"accepted, its conversation sent more", []Todo{accepted}, "conv1", false, true, ""},
+		{"reviewed, its conversation sent more", []Todo{task(db.DoneByReview, s1)}, "conv1", false, true, ""},
+		{"accepted, its supervisor sent more", []Todo{handedOn}, "conv2", false, true, ""},
+		{"accepted, another conversation sent", []Todo{accepted}, "conv9", false, false, ""},
+		{"accepted, sent before the acceptance", []Todo{accepted}, "conv1", true, false, ""},
+		{"cancelled", []Todo{task(db.DoneByCancelled, s1)}, "", false, false, ""},
+		{"legacy cancelled", []Todo{legacyCancelled}, "", false, false, ""},
+		{"closed by the user", []Todo{task("", s1)}, "", false, false, ""},
+		{"start failed", []Todo{failed}, "", false, false, ""},
+		{"released", []Todo{task(db.DoneByAuto, TodoAgent{MachineID: "box", SessionID: "s1", ReleasedAt: &released})}, "", false, false, ""},
+		{"dismissed", []Todo{task(db.DoneByAuto, TodoAgent{MachineID: "box", SessionID: "s1", DismissedAt: &released})}, "", false, false, ""},
+		{"works for an open todo", []Todo{task(db.DoneByAuto, s1), {ID: "todo_h", Title: "自己记的事", CreatedAt: done, Agents: []TodoAgent{s1}}}, "", false, false, ""},
+		{"another agent", []Todo{task(db.DoneByAuto, TodoAgent{MachineID: "box", SessionID: "s2"})}, "", false, false, ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -658,6 +686,12 @@ func TestWhichClosedTaskReopens(t *testing.T) {
 			}
 			if c.from != "" && !c.early {
 				noted()
+			}
+			switch c.owner {
+			case "view":
+				setTaskViewer(t, s, "box", "s1", true)
+			case "message":
+				s.UserSpoke(ctx, SessionRef{MachineID: "box", SessionID: "s1"})
 			}
 			agentTurn(s, f, proto.StatusWorking, "", 0) // its turn starts before the send returns
 			if note != nil {
@@ -881,6 +915,7 @@ func TestTaskPlanStartsWhatTheUserAskedFor(t *testing.T) {
 		raw, _ := json.Marshal(map[string]any{"tasks": []map[string]any{{
 			"title": "修登录崩溃", "prompt": "iPad 横屏时登录页崩溃，修好并补测试", "machine": "box", "cwd": "/code/app",
 			"readonly": false, "permission": "bypassPermissions", "user_requested": requested, "why": "这个仓库最近在 box 上",
+			"model_aliases": map[string]string{"haiku_model": "vendor/fast"},
 		}}})
 		return raw
 	}
@@ -899,6 +934,12 @@ func TestTaskPlanStartsWhatTheUserAskedFor(t *testing.T) {
 	waitFor(t, "the agent to start", func() bool { f.mu.Lock(); defer f.mu.Unlock(); return len(f.starts) == 1 })
 
 	s2, f2 := newTaskService(t)
+	f.mu.Lock()
+	aliases, _ := json.Marshal(f.starts[0]["model_aliases"])
+	f.mu.Unlock()
+	if string(aliases) != `{"haiku_model":"vendor/fast"}` {
+		t.Fatalf("node aliases: %s", aliases)
+	}
 	if res, err := s2.toolTaskPlan(context.Background(), "conv1", plan(false)); err != nil || !strings.Contains(res, "nothing has started") {
 		t.Fatalf("an inferred task: %q %v", res, err)
 	}
@@ -1630,9 +1671,10 @@ func TestSnapshotShowsTheAgentsPlan(t *testing.T) {
 	}
 	idle := snapshotPlan(proto.Session{Plan: &proto.PlanInfo{Done: 2, Total: 2, At: planAt}})
 	golden(t, "assistant_snapshot.plan", prompts.RenderSnapshot(prompts.Snapshot{Now: now, Zone: "UTC",
-		Unread:  []prompts.SnapshotAgent{{Label: "整理文档", Machine: "mac-a", Session: "a9b8c7d6", Plan: idle}},
-		Working: []prompts.SnapshotAgent{{Label: "修横屏崩溃", Plan: planned.Plan}, {Label: "没有计划"}},
-		Tasks:   []prompts.SnapshotTask{planned, older, newer, none}}))
+		// An agent's row carries its plan; finished-unread agents have no rows (#16606), so this one awaits a reply.
+		Awaiting: []prompts.SnapshotAgent{{Label: "整理文档", Machine: "mac-a", Session: "a9b8c7d6", Plan: idle}},
+		Working:  []prompts.SnapshotAgent{{Label: "修横屏崩溃", Plan: planned.Plan}, {Label: "没有计划"}},
+		Tasks:    []prompts.SnapshotTask{planned, older, newer, none}}))
 }
 
 // Don't Start on a card that is no longer open (withdrawn by its conversation, or started meanwhile) answers 200 with

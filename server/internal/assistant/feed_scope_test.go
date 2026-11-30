@@ -64,6 +64,7 @@ func TestAssistantViewToAnExtension(t *testing.T) {
 func TestConversationFeedToAnExtension(t *testing.T) {
 	const told, summary, renew, notice = "Resting heart rate was 48 all week", "Logged the new prescription",
 		"Bring the old passport", "The morning run was skipped"
+	const providerSection = "Private notes from the briefing provider"
 	const formAnswer, clinicDraft, officeDraft = "The renewal form", "About your sleep clinic", "Thanks, see you on Monday"
 	health := identity.HealthDir("/home/owner")
 	todoStores(t, func(t *testing.T, e *todoEnv, _ *db.DB) {
@@ -100,9 +101,11 @@ func TestConversationFeedToAnExtension(t *testing.T) {
 		feed("conv1", feedRouted, hidden, map[string]string{"text": told, "machine_id": "server", "session_id": "h1"})
 		feed("conv1", feedReceipt, hidden, map[string]string{"state": "done", "summary": summary, "machine_id": "server", "session_id": "h1"})
 		feed("conv1", feedReport, hidden, map[string]string{"kind": "progress", "text": scopeReport})
+		feed("conv1", feedNotice, hidden, noticeBody{Text: "A private task's launcher changed"})
 		feed("conv1", feedAnswered, hidden, answeredBody{Question: scopeAsk, Answer: scopeAnswer})
 		feed("conv1", feedMessage, "inbox_clinic", MessageCard{TodoID: hidden, Source: "mail", Chat: "Clinic", Text: clinicDraft, Draft: clinicDraft})
 		feed("conv1", feedRouted, shown, map[string]string{"text": renew, "machine_id": "server", "session_id": "s1"})
+		feed("conv1", feedNotice, shown, noticeBody{Text: "A shared task's launcher changed"})
 		feed("conv1", feedAnswered, shown, answeredBody{Question: "Which form do you need?", Answer: formAnswer})
 		feed("conv1", feedMessage, "inbox_office", MessageCard{TodoID: shown, Source: "mail", Chat: "Passport office", Text: officeDraft, Draft: officeDraft})
 		plan("plan_shown", PlanTask{Title: "Renew the passport", TodoID: shown, Cwd: "/home/owner/forms"})
@@ -112,13 +115,17 @@ func TestConversationFeedToAnExtension(t *testing.T) {
 		feed("conv1", feedBrief, "routine_morning", map[string]any{"title": "Morning", "waiting": []map[string]string{{"id": "ix_sleep", "title": scopeAsk}}})
 		feed("conv1", feedToday, "2026-11-19", map[string]any{"date": "2026-11-19", "done": []map[string]string{{"title": "Chart the readings"}}})
 		feed("conv1", feedNotice, "", noticeBody{Text: notice})
+		// Even an otherwise visible ref must not make another provider's report readable.
+		if _, err := e.s.appendFeedOnce(ctx, routineContributionNoticePrefix+"fixture", "conv1", feedNotice, shown, noticeBody{Text: providerSection}); err != nil {
+			t.Fatal(err)
+		}
 		feed("h0", feedRouted, hidden, map[string]string{"text": told, "machine_id": "server", "session_id": "h1"})
 		if w := e.doAs(roleExtension, "GET", "/api/v1/todos/"+hidden, ""); w.Code != http.StatusNotFound {
 			t.Fatalf("the to-do is hidden from the to-do routes: %d", w.Code)
 		}
 
-		words := []string{told, summary, scopeReport, scopeAsk, scopeAnswer, formAnswer, clinicDraft, hidden, "Chart the readings",
-			health, "Sort the sleep diary", "plan_hidden", "plan_in_space", "routine_morning", `"today"`}
+		words := []string{providerSection, told, summary, scopeReport, scopeAsk, scopeAnswer, formAnswer, clinicDraft, hidden, "Chart the readings",
+			health, "Sort the sleep diary", "plan_hidden", "plan_in_space", "routine_morning", "A private task's launcher changed", `"today"`}
 		for _, q := range []string{"", "?paginate=1"} {
 			path := "/api/v1/assistant/conversations/conv1/feed" + q
 			device := e.must("GET", path, "").Body.Bytes()
@@ -132,7 +139,7 @@ func TestConversationFeedToAnExtension(t *testing.T) {
 				t.Fatalf("%s: %d %s", path, w.Code, w.Body)
 			}
 			noneOf(t, "an extension's "+path, w.Body.Bytes(), append(slices.Clone(words), "Sleep log")...)
-			for _, want := range []string{shown, renew, notice, "plan_shown"} {
+			for _, want := range []string{shown, renew, notice, "plan_shown", "A shared task's launcher changed"} {
 				if !bytes.Contains(w.Body.Bytes(), []byte(want)) {
 					t.Errorf("%s: an extension does not read %q: %s", path, want, w.Body)
 				}
@@ -203,6 +210,93 @@ func TestFeedOfAHealthChatUnderASessionStartedUnderItsID(t *testing.T) {
 		if got := extensionDo(e, "GET", "/api/v1/assistant/conversations/conv1/feed", ""); got.Code != http.StatusOK ||
 			!bytes.Contains(got.Body.Bytes(), []byte(notice)) {
 			t.Fatalf("an extension's feed of the main conversation: %d %s", got.Code, got.Body)
+		}
+	})
+}
+
+func TestFeedPlanRefreshChecksStoredVisibilityBeforeProjection(t *testing.T) {
+	e := newTodoEnv(t, nil)
+	e.sessions("server", scopeListed()...)
+	ctx := t.Context()
+	at := time.Now().UTC()
+	plan := &TaskPlan{ID: "plan_changed_scope", Conversation: "conv1", State: planOpen, CreatedAt: at, UpdatedAt: at,
+		Tasks: []PlanTask{{Title: "Check the private diary", Cwd: identity.HealthDir("/home/owner")}}}
+	if err := e.s.savePlan(ctx, plan); err != nil {
+		t.Fatal(err)
+	}
+	item, err := e.s.appendFeedAt(ctx, plan.Conversation, feedPlan, plan.ID, map[string]any{"plan": plan}, at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan.Tasks[0] = PlanTask{Title: "Check the public checklist", Cwd: "/home/owner/checklist"}
+	plan.State = planStarted
+	if moved, err := e.s.movePlan(ctx, plan, planOpen); err != nil || !moved {
+		t.Fatalf("update plan: %v %v", moved, err)
+	}
+	for _, query := range []string{"", "?paginate=1"} {
+		path := "/api/v1/assistant/conversations/conv1/feed" + query
+		device := e.must("GET", path, "").Body.Bytes()
+		if !bytes.Contains(device, []byte(item.ID)) || bytes.Contains(device, []byte("Check the private diary")) {
+			t.Fatalf("device should see the updated card: %s", device)
+		}
+		w := e.doAs(roleExtension, "GET", path, "")
+		if w.Code != http.StatusOK {
+			t.Fatalf("extension feed: %d %s", w.Code, w.Body)
+		}
+		noneOf(t, "extension feed", w.Body.Bytes(), item.ID, "Check the private diary")
+	}
+}
+
+// #12216 item 11: a never-noted conversation's feed must stay 404 to extensions even when another
+// computer lists an assistant row under its id (which conversationMachine would otherwise resolve to).
+// A conversation whose start-time origin (originSet) is on that other computer still serves its feed.
+func TestFeedOfNeverNotedChatIsNotToldByAnotherComputersAssistantRow(t *testing.T) {
+	const notice = "Follow-up blood pressure notes"
+	todoStores(t, func(t *testing.T, e *todoEnv, _ *db.DB) {
+		ctx := context.Background()
+		setSettings(t, e.s, func(v *Settings) { v.Main = "conv1" })
+		devs := newFleetDevs()
+		devs.add("other", "Other")
+		devs.add("server", "Server")
+		devs.add("studio", "Studio")
+		e.s.devs = devs
+
+		main := scopeSession("conv1", "Persona", "")
+		main.Assistant = true
+		spoof := scopeSession("h1", "Not health", "")
+		spoof.Assistant = true
+		far := scopeSession("conv_far", "Studio chat", "")
+		far.Assistant = true
+
+		e.s.originSet(ctx, "studio", "conv_far", OriginLarkAgent, "", "")
+		for _, id := range []string{"h1", "conv_far", "conv1"} {
+			if _, err := e.s.appendFeedAt(ctx, id, feedNotice, "", map[string]string{"text": notice}, time.Now().UTC()); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		devs.setSessions("server", []proto.Session{main})
+		devs.setSessions("other", []proto.Session{spoof})
+		devs.setSessions("studio", []proto.Session{far})
+		e.sessions("server", main)
+		e.sessions("other", spoof)
+		e.sessions("studio", far)
+		waitFor(t, "listed spaces settled", e.s.listedSpacesWritten)
+
+		if got := extensionDo(e, "GET", "/api/v1/assistant/conversations/h1/feed", ""); got.Code != http.StatusNotFound ||
+			bytes.Contains(got.Body.Bytes(), []byte(notice)) {
+			t.Fatalf("extension read h1 feed via unrelated computer's row: %d %s", got.Code, got.Body)
+		}
+		if got := extensionDo(e, "GET", "/api/v1/assistant/conversations/conv_far/feed", ""); got.Code != http.StatusOK ||
+			!bytes.Contains(got.Body.Bytes(), []byte(notice)) {
+			t.Fatalf("extension feed for origin-backed conv_far: %d %s", got.Code, got.Body)
+		}
+		if got := extensionDo(e, "GET", "/api/v1/assistant/conversations/conv1/feed", ""); got.Code != http.StatusOK ||
+			!bytes.Contains(got.Body.Bytes(), []byte(notice)) {
+			t.Fatalf("extension feed for main conv1: %d %s", got.Code, got.Body)
+		}
+		if device := e.must("GET", "/api/v1/assistant/conversations/h1/feed", "").Body.Bytes(); !bytes.Contains(device, []byte(notice)) {
+			t.Fatalf("device should still read h1 feed: %s", device)
 		}
 	})
 }

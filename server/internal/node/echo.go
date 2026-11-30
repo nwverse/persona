@@ -403,8 +403,7 @@ func echoLines(items []proto.Item) []echoLine {
 }
 
 var echoDropped = []*lazyre.Regexp{
-	transcript.ContextRe,
-	transcript.ViewErrorsRe, // the assistant's view feedback before the message
+	transcript.ViewErrorsRe,                                  // the assistant's view feedback before the message
 	lazyre.New(`(?s)<system-reminder>.*?</system-reminder>`), // a hook's context on the user's line
 	lazyre.New(`(?s)<attached_images>.*?</attached_images>`),
 	lazyre.New(`<[\\/]*pasted_content[^>]*>`),
@@ -421,7 +420,7 @@ func echoCap(s string) string {
 
 // echoClip is what a record keeps of a text: without the notes (a cut must not leave half of one), its start.
 func echoClip(s string) string {
-	s = transcript.StripInterject(s)
+	s = transcript.StripSnapshot(transcript.StripInterject(s))
 	for _, re := range echoDropped {
 		s = re.ReplaceAllString(s, "")
 	}
@@ -431,7 +430,7 @@ func echoClip(s string) string {
 // echoWords is the comparable form of a text: the notes Persona and the agents add removed, no whitespace, without
 // the line the page adds where it cut a long one.
 func echoWords(s string) []rune {
-	s = transcript.StripInterject(s)
+	s = transcript.StripSnapshot(transcript.StripInterject(s))
 	if i := strings.LastIndex(s, "\n…（已截断"); i >= 0 {
 		s = s[:i]
 	}
@@ -477,9 +476,27 @@ func echoLiteralFits(literal string, line []proto.Item) bool {
 	return len([]rune(literal)) == echoTextLen && len(words) >= len(sent) && string(words[:len(sent)]) == string(sent)
 }
 
+// isCompactSend reports whether s is a /compact slash command (bare or with instructions), without matching
+// unrelated commands that share the prefix (such as /compact-other).
+func isCompactSend(s string) bool {
+	s = transcript.StripInterject(s)
+	for _, re := range echoDropped {
+		s = re.ReplaceAllString(s, "")
+	}
+	f := strings.Fields(s)
+	return len(f) > 0 && f[0] == "/compact"
+}
+
+func echoWordsMatch(words, sent []rune) bool {
+	if len(sent) < echoPrefix {
+		return string(words) == string(sent)
+	}
+	return len(words) >= echoPrefix && string(words[:echoPrefix]) == string(sent[:echoPrefix])
+}
+
 // echoFits: the line's words are what was typed — the same, or for a long text the same start. A message of only
-// pictures fits a line with none; a bare command fits the command with the arguments picked for it; /compact fits the
-// notice it became.
+// pictures fits a line with none; a bare command fits the command with the arguments picked for it; /compact (with or
+// without instructions) fits the notice it became.
 func echoFits(r *echoRecord, line []proto.Item) bool {
 	if r.Literal != "" {
 		return echoLiteralFits(r.Literal, line)
@@ -503,13 +520,13 @@ func echoFits(r *echoRecord, line []proto.Item) bool {
 			words, user = append(words, echoWords(it.Text)...), true
 		case it.Role == "user" && it.Kind == proto.KindImage:
 			user = true
-		case it.Role == "system" && it.Kind == proto.KindNotice:
+		case it.Role == "system" && it.Kind == proto.KindNotice && it.Text == transcript.CompactNotice:
 			notice = true
 		}
 	}
 	sent := echoWords(r.Text)
 	if !user {
-		return notice && string(sent) == "/compact"
+		return notice && isCompactSend(r.Text)
 	}
 	if len(sent) == 0 {
 		return r.Images > 0 && len(words) == 0
@@ -517,10 +534,14 @@ func echoFits(r *echoRecord, line []proto.Item) bool {
 	if bare := strings.TrimSpace(r.Text); strings.HasPrefix(bare, "/") && !strings.ContainsFunc(bare, unicode.IsSpace) && first == bare {
 		return true // a command picked its arguments in the terminal (/model opens a picker: "/model opus")
 	}
-	if len(sent) < echoPrefix {
-		return string(words) == string(sent)
+	if echoWordsMatch(words, sent) {
+		return true
 	}
-	return len(words) >= echoPrefix && string(words[:echoPrefix]) == string(sent[:echoPrefix])
+	// Antigravity prepends "/plan " to plain user prompts submitted while in plan mode.
+	if first == "/plan" && !strings.HasPrefix(strings.TrimSpace(r.Text), "/") && strings.HasPrefix(string(words), "/plan") {
+		return echoWordsMatch(words[len("/plan"):], sent)
+	}
+	return false
 }
 
 // mayBe: ln was written after r was typed, within the time its copy can come (from echoSlack before the send to
@@ -889,6 +910,21 @@ func (l *echoLog) known(id string) bool {
 // streams (no extra call to the runtime); otherwise the send's time alone says which lines came after it. Once its
 // row names a transcript here, its records are looked for there again (movesTo).
 
+// echoedRuntimeItems ties and tags a decoded runtime item slice in place (returning a cloned slice when tagged).
+func (n *Node) echoedRuntimeItems(id string, items []proto.Item) ([]proto.Item, bool) {
+	if !n.echoes.known(id) || len(items) == 0 {
+		return items, false
+	}
+	for _, r := range n.echoes.match(id, echoInRuntime, items) {
+		n.notifyEcho(r)
+	}
+	tagged := n.echoes.tag(id, echoInRuntime, items)
+	if &tagged[0] == &items[0] {
+		return items, false
+	}
+	return tagged, true
+}
+
 // echoedRaw ties and tags the items under field of a runtime's batch; anything that does not read as one passes as
 // it came.
 func (n *Node) echoedRaw(id string, raw json.RawMessage, field string) json.RawMessage {
@@ -900,11 +936,8 @@ func (n *Node) echoedRaw(id string, raw json.RawMessage, field string) json.RawM
 	if json.Unmarshal(raw, &batch) != nil || json.Unmarshal(batch[field], &items) != nil || len(items) == 0 {
 		return raw
 	}
-	for _, r := range n.echoes.match(id, echoInRuntime, items) {
-		n.notifyEcho(r)
-	}
-	tagged := n.echoes.tag(id, echoInRuntime, items)
-	if &tagged[0] == &items[0] {
+	tagged, changed := n.echoedRuntimeItems(id, items)
+	if !changed {
 		return raw // nothing changed
 	}
 	b, err := json.Marshal(tagged)

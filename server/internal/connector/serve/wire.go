@@ -15,26 +15,28 @@ import (
 
 // Methods the hub calls.
 const (
-	MInit        = "init" // InitParams → Manifest: build the connector and start it
-	MManifest    = "manifest"
-	MStatus      = "status"
-	MLoginStep   = "login.step"
-	MLogout      = "logout"
-	MChanges     = "archive.changes"
-	MCollect     = "inbox.collect"
-	MReply       = "inbox.reply"
-	MCatalog     = "catalog.list"
-	MCatalogCall = "catalog.call"
-	MTools       = "tools.list"
-	MCall        = "tools.call"
-	MActions     = "actions.list"
-	MDescribe    = "actions.describe"
-	MDo          = "actions.do" // only once the hub's gate let it through
-	MRecall      = "recall"     // legacy recall: kept for programs and hubs before recall.can / recall.do
-	MRecallCan   = "recall.can"
-	MRecallDo    = "recall.do" // only once the user agreed on their own full device
-	MThread      = "thread.page"
-	MMedia       = "thread.media"
+	MInit            = "init" // InitParams → Manifest: build the connector and start it
+	MManifest        = "manifest"
+	MStatus          = "status"
+	MLoginStep       = "login.step"
+	MLogout          = "logout"
+	MChanges         = "archive.changes"
+	MCollect         = "inbox.collect"
+	MReply           = "inbox.reply"
+	MCatalog         = "catalog.list"
+	MCatalogCall     = "catalog.call"
+	MTools           = "tools.list"
+	MCall            = "tools.call"
+	MActions         = "actions.list"
+	MDescribe        = "actions.describe"
+	MDo              = "actions.do" // only once the hub's gate let it through
+	MRecall          = "recall"     // legacy recall: kept for programs and hubs before recall.can / recall.do
+	MRecallCan       = "recall.can"
+	MRecallDo        = "recall.do"        // only once the user agreed on their own full device
+	MOutboundPrepare = "outbound.prepare" // read-only preflight before an outbound approval card
+	MOutboundSend    = "outbound.send"    // only after explicit owner approval on the chosen option
+	MThread          = "thread.page"
+	MMedia           = "thread.media"
 	// The knowledge base's items (connector.Items) and an archived message's attachment (connector.ArchiveMedia).
 	MItems        = "items.list"
 	MDocTitle     = "items.doc_title"
@@ -185,8 +187,9 @@ type (
 		Tools []proto.Tool `json:"tools,omitempty"`
 	}
 	CallParams struct {
-		Name string          `json:"name"`
-		Args json.RawMessage `json:"args,omitempty"`
+		Name             string          `json:"name"`
+		Args             json.RawMessage `json:"args,omitempty"`
+		ApprovalProtocol string          `json:"approval_protocol,omitempty"`
 		CallFrom
 	}
 	CallResult struct {
@@ -203,8 +206,9 @@ type (
 	}
 	// DescribeResult is what the card says about a write (connector.Actions.Describe).
 	DescribeResult struct {
-		Action  connector.Action `json:"action"`
-		Summary string           `json:"summary"`
+		Action      connector.Action            `json:"action"`
+		Summary     string                      `json:"summary"`
+		AutoConfirm *connector.AutoConfirmGrant `json:"auto_confirm,omitempty"`
 	}
 	ThreadParams struct {
 		Thread string `json:"thread"`
@@ -227,9 +231,11 @@ type (
 	// DoParams is a write the gate let through: the very args the card was made from, and the hub's id for this one
 	// run, the same if the hub ever sends it again (the program runs it at most once).
 	DoParams struct {
-		Name      string          `json:"name"`
-		Args      json.RawMessage `json:"args,omitempty"`
-		RequestID string          `json:"request_id"`
+		Name          string          `json:"name"`
+		Args          json.RawMessage `json:"args,omitempty"`
+		RequestID     string          `json:"request_id"`
+		ApprovalMode  string          `json:"approval_mode,omitempty"`
+		ApprovalToken string          `json:"approval_token,omitempty"`
 		CallFrom
 	}
 	// RecallParams is a message to take back (connector.Recaller): what the ledger row of the send says, none of what the
@@ -276,8 +282,12 @@ type (
 
 // The history queries go on the wire as they are (with the contribution under the plugin protocol).
 type (
-	HistoryParams        = connectorwire.HistoryQuery        // archive.history's
-	HistoryAnchorsParams = connectorwire.HistoryAnchorsQuery // history.anchors'
+	HistoryParams         = connectorwire.HistoryQuery        // archive.history's
+	HistoryAnchorsParams  = connectorwire.HistoryAnchorsQuery // history.anchors'
+	OutboundPrepareParams = connectorwire.OutboundPrepare     // outbound.prepare's
+	OutboundPrepareResult = connectorwire.OutboundPrepareResult
+	OutboundSendParams    = connectorwire.OutboundSend // outbound.send's
+	OutboundSendResult    = connectorwire.OutboundSendResult
 )
 
 // Error codes a program answers with (rpc.Error.Code), for callers that act on the kind of failure.

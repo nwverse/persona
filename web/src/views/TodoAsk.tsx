@@ -1,19 +1,23 @@
 // What a to-do waits on from the user (#2056, docs/assistant/todos.md "Waiting for the owner"), where the to-do is shown:
 // the verdict line its Lark card says, the option a decision recommends, and one button that answers it through
 // POST /todos/{id}/accept, the route the briefing's Accept takes (Brief.tsx) — OK takes a decision's recommendation, Got it
-// acknowledges a conclusion, Accept verifies a deployed to-do. A decision that recommends nothing has no button: it is
-// answered in the conversation the task came from.
-import { useState } from "react";
+// acknowledges a conclusion, Accept verifies a deployed to-do. On the to-do's page a decision can be answered in words.
+import { VerificationFollowUp } from "./assistant/VerificationFollowUp";
+import { EvidenceLink } from "./assistant/EvidenceLink";
+import { DecisionReply, decisionReplyTarget } from "./assistant/DecisionReply";
+import { lazy, Suspense, useId, useRef, useState } from "react";
 import { t } from "../i18n";
 import { errorText } from "../lib/api";
-import { acceptBrief, setRoute } from "../lib/feed";
-import { conversationPage } from "../lib/conversation-page";
-import { navigate } from "../lib/router";
+import { acceptBrief } from "../lib/feed";
 import { stateName } from "../lib/state-labels";
-import { refreshTodos } from "../lib/store";
-import { askTake, askTone, openAsk, type AskTake, type Todo, type TodoAsk } from "../lib/todos";
-import { Button, cx, toast } from "../ui/atoms";
+import { hubHas, refreshTodos, useStore } from "../lib/store";
+import { askOptions, askTake, askTone, openAsk, type AskTake, type Todo, type TodoAsk } from "../lib/todos";
+import { Button, cx, toast, type ToastAction } from "../ui/atoms";
 import { Icon, type IconName } from "../ui/icons";
+
+const LazyDecisionRow = lazy(() =>
+  import("./assistant/DecisionRow").then((m) => ({ default: m.DecisionRow })),
+);
 
 /** Where answering one round stands: not yet, sent, the hub took it, or that round was already answered (409). */
 export type AskTaking = "idle" | "busy" | "taken" | "recorded" | "handled";
@@ -23,7 +27,10 @@ export interface TodoAskControls {
   onAccept?: (todoId: string, askedAt: string) => ReturnType<typeof acceptBrief>;
   onOpenConversation?: (todo: Todo, ask: TodoAsk) => void;
   onRefresh?: () => void | Promise<void>;
-  onNotice?: (message: string, tone: "ok" | "error") => void;
+  /** `resend`: on a failure, the action that answers the same round again (#17431). */
+  onNotice?: (message: string, tone: "ok" | "error", resend?: ToastAction) => void;
+  /** Called once this round is answered or already handled so surrounding banners (e.g. HeldForBriefing) collapse immediately. */
+  onAnswered?: (askedAt: string) => void;
 }
 
 export interface TodoAskLineProps extends TodoAskControls {
@@ -33,6 +40,8 @@ export interface TodoAskLineProps extends TodoAskControls {
 
 export interface TodoAskPanelProps extends TodoAskControls {
   todo: Todo;
+  todosV2?: boolean;
+  hideBriefingMark?: boolean;
 }
 
 const TONE: Record<ReturnType<typeof askTone>, string> = { attention: "text-attention", red: "text-red", green: "text-green" };
@@ -70,12 +79,22 @@ function takenText(what: AskTake, taking: AskTaking): string {
 export function useTakeAsk(
   todo: Pick<Todo, "id">,
   ask: TodoAsk,
-  { onAccept = acceptBrief, onRefresh = refreshTodos, onNotice = toast }: TodoAskControls = {},
+  { onAccept = acceptBrief, onRefresh = refreshTodos, onNotice = toast, onAnswered }: TodoAskControls = {},
+  admission?: { current: boolean },
 ): { taking: AskTaking; take: () => void } {
   const [state, setState] = useState<{ round: string; taking: AskTaking }>({ round: "", taking: "idle" });
   const taking = state.round === ask.asked_at ? state.taking : "idle";
   const what = askTake(ask);
-  const failed = (e: unknown) => onNotice(t("todos.ask_failed", { error: errorText(e) }), "error");
+  // One answer on its way at a time, from the button or the failure's Resend alike: never two for one round.
+  const ownRunning = useRef(false);
+  const running = admission ?? ownRunning;
+  const current = useRef(ask.asked_at);
+  current.current = ask.asked_at;
+  const failed = (e: unknown, resend?: ToastAction) => {
+    const text = t("todos.ask_failed", { error: errorText(e) });
+    if (resend) onNotice(text, "error", resend);
+    else onNotice(text, "error");
+  };
   const refresh = async () => {
     try {
       await onRefresh();
@@ -84,19 +103,28 @@ export function useTakeAsk(
     }
   };
   const take = async () => {
-    if (taking !== "idle" || !what) return;
+    if (running.current || taking !== "idle" || !what) return;
+    running.current = true;
     const round = ask.asked_at;
     setState({ round, taking: "busy" });
     try {
       const res = await onAccept(todo.id, round);
       setState({ round, taking: res === "accepted" ? "taken" : res });
+      onAnswered?.(round);
       onNotice(takenText(what, res === "accepted" ? "taken" : res), "ok");
       // Controlled callbacks own the reread; the all-default path needs one only for an earlier round.
       if (onRefresh !== refreshTodos || onAccept !== acceptBrief || res === "handled") void refresh();
     } catch (e) {
       setState({ round, taking: "idle" });
-      failed(e);
+      // the choice stays: the button works again, and the failure offers to send this round once more
+      failed(e, { label: t("todos.ask_resend"), run: () => void resend(round) });
+    } finally {
+      running.current = false;
     }
+  };
+  // Resend from the failure: the same round only, while nothing else for it is on its way.
+  const resend = (round: string) => {
+    if (round === current.current) void take();
   };
   return { taking, take };
 }
@@ -150,7 +178,7 @@ function AskLine({ todo, ask, className, ...controls }: TodoAskLineProps & { ask
               e.stopPropagation();
               take();
             }}
-            className="touch-hit inline-flex shrink-0 items-center gap-1 whitespace-nowrap font-semibold text-accent hover:underline disabled:opacity-50 disabled:hover:no-underline"
+            className="touch-hit inline-flex shrink-0 items-center gap-1 whitespace-nowrap font-semibold text-accent-ink hover:underline disabled:opacity-50 disabled:hover:no-underline"
           >
             <Icon name="check" size={11} stroke={2.4} />
             {takeLabel(what, true)}
@@ -160,23 +188,60 @@ function AskLine({ todo, ask, className, ...controls }: TodoAskLineProps & { ask
   );
 }
 
-/** The ask on a to-do's page: what it waits on in full and how to answer it — the button, and for a decision the
- *  conversation it came from, where it can be answered another way. */
-export function TodoAskPanel({ todo, ...controls }: TodoAskPanelProps) {
+/** The ask on a to-do's page: what it waits on and how to answer it in place. */
+export function TodoAskPanel({ todo, todosV2, hideBriefingMark, ...controls }: TodoAskPanelProps) {
   const ask = openAsk(todo);
-  return ask ? <AskPanel todo={todo} ask={ask} {...controls} /> : null;
+  if (!ask) return null;
+  const useDecisionRow = Boolean(
+    todosV2 && ask.outcome === "decide" && !controls.onAccept && !controls.onOpenConversation && (askOptions(ask).length > 0 || !askTake(ask)),
+  );
+  if (useDecisionRow) {
+    return (
+      <section
+        key={`${todo.id}/${ask.asked_at}`}
+        aria-label={stateName("needs_you")}
+        data-testid="todo-ask-panel"
+        data-ask="decide"
+        className="mt-4 min-w-0 rounded-control bg-inset p-3.5 shadow-hairline ring-1 ring-attention/40"
+      >
+        <div className="flex items-center gap-2">
+          <Icon name={ICON.attention} size={13} stroke={2.2} className={TONE.attention} />
+          <span className="text-submeta font-semibold text-ink-2">{stateName("needs_you")}</span>
+        </div>
+        <div className="mt-2">
+          <Suspense fallback={null}>
+            <LazyDecisionRow
+              todo={todo}
+              ask={ask}
+              hideTitle
+              hideBriefingMark={hideBriefingMark}
+              onAnswered={() => controls.onAnswered?.(ask.asked_at)}
+            />
+          </Suspense>
+        </div>
+      </section>
+    );
+  }
+  return <AskPanel key={`${todo.id}/${ask.asked_at}`} todo={todo} ask={ask} {...controls} />;
 }
 
-function openConversation(todo: Todo, ask: TodoAsk) {
-  setRoute(todo.origin!, todo.id, ask.asked_at);
-  navigate(conversationPage(todo.origin!, undefined, todo.manager));
-}
-
-function AskPanel({ todo, ask, onOpenConversation = openConversation, ...controls }: TodoAskPanelProps & { ask: TodoAsk }) {
-  const { taking, take } = useTakeAsk(todo, ask, controls);
+function AskPanel({ todo, ask, onOpenConversation, ...controls }: TodoAskPanelProps & { ask: TodoAsk }) {
+  const admission = useRef(false);
+  const { taking, take } = useTakeAsk(todo, ask, controls, admission);
+  const [replyBusyRound, setReplyBusyRound] = useState<string | null>(null);
+  const [replyUncertainRound, setReplyUncertainRound] = useState<string | null>(null);
+  const [replyDoneRound, setReplyDoneRound] = useState<string | null>(null);
+  const replyBusy = replyBusyRound === ask.asked_at;
+  const replyUncertain = replyUncertainRound === ask.asked_at;
+  const replyDone = replyDoneRound === ask.asked_at;
+  const replyId = useId();
+  const todoAsks = useStore((s) => hubHas(s.features, "todo_asks"));
   const what = askTake(ask);
   const tone = askTone(ask);
   const decide = ask.outcome === "decide";
+  const target = decide ? decisionReplyTarget(todo, ask, todoAsks) : undefined;
+  const controlledConversation = decide && todo.origin && onOpenConversation;
+  const settled = taking === "taken" || taking === "recorded" || taking === "handled";
   return (
     <section
       aria-label={stateName("needs_you")}
@@ -189,26 +254,48 @@ function AskPanel({ todo, ask, onOpenConversation = openConversation, ...control
         <span className="text-[12.5px] font-semibold text-ink-2">{stateName("needs_you")}</span>
       </div>
       <p className={cx("mt-2 text-[13.5px] font-medium leading-[1.55] select-text [overflow-wrap:anywhere]", TONE[tone])}>{ask.verdict}</p>
+      {!ask.outcome && ask.summary && <p className="mt-1 whitespace-pre-wrap text-sm leading-relaxed text-ink-2 select-text [overflow-wrap:anywhere]" title={ask.summary}>{ask.summary}</p>}
+      {!ask.outcome && <EvidenceLink verification link={ask.link} todoId={todo.id} />}
       {ask.recommend && <p className="mt-1 text-[13px] leading-[1.55] text-ink select-text [overflow-wrap:anywhere]">{t("assistant-brief.recommend", { option: ask.recommend })}</p>}
-      {!what && <p className="mt-1 text-[12.5px] leading-[1.6] text-ink-3">{t("todos.ask_answer_hint")}</p>}
-      {(what || (decide && todo.origin)) && (
+      {(what || controlledConversation) && !replyDone && (
         <div className="mt-3 flex flex-wrap items-center gap-2">
           {what &&
-            (taking === "taken" || taking === "recorded" || taking === "handled" ? (
+            (settled ? (
               <span data-ask-done={taking} className="text-[12.5px] text-ink-2">
                 {takenText(what, taking)}
               </span>
             ) : (
-              <Button tone="primary" icon="check" busy={taking === "busy"} title={takeTitle(what, todo.title)} onClick={take}>
+              <Button tone="primary" icon="check" busy={taking === "busy"} disabled={replyBusy || replyUncertain} title={takeTitle(what, todo.title)} onClick={take}>
                 {takeLabel(what, false)}
               </Button>
             ))}
-          {decide && todo.origin && (
-            // the conversation the task came from: the to-do's manager's, whichever assistant is current
-            <Button icon="chat" onClick={() => onOpenConversation(todo, ask)}>
-              {t("todos.ask_answer")}
-            </Button>
+          {taking === "idle" && <VerificationFollowUp todo={todo} />}
+          {controlledConversation && (
+            <Button icon="chat" onClick={() => controlledConversation(todo, ask)}>{t("todos.ask_answer")}</Button>
           )}
+        </div>
+      )}
+      {!controlledConversation && target && !settled && (
+        <div className="mt-2.5">
+          <DecisionReply
+            key={`${todo.id}:${ask.asked_at}`}
+            id={replyId}
+            todo={todo}
+            ask={ask}
+            target={target}
+            admission={admission}
+            disabled={taking === "busy"}
+            onBusyChange={(next) =>
+              setReplyBusyRound((prev) => (next ? ask.asked_at : prev === ask.asked_at ? null : prev))
+            }
+            onUncertainChange={(next) =>
+              setReplyUncertainRound((prev) => (next ? ask.asked_at : prev === ask.asked_at ? null : prev))
+            }
+            onAnswered={() => {
+              setReplyDoneRound(ask.asked_at);
+              controls.onAnswered?.(ask.asked_at);
+            }}
+          />
         </div>
       )}
     </section>

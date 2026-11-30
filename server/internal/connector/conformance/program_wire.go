@@ -133,7 +133,7 @@ func sameItem(a, b extension.ConnectorItem) bool {
 	return bytes.Equal(ja, jb)
 }
 
-var stateNames = []string{connector.StateOK, connector.StateNotConfigured, connector.StateNotSignedIn, connector.StateNoPermission,
+var stateNames = []string{connector.StateOK, connector.StateStarting, connector.StateNotConfigured, connector.StateNotSignedIn, connector.StateNoPermission,
 	connector.StateRateLimited, connector.StateError}
 
 func checkStatus(raw json.RawMessage) (st connector.Status, err error) {
@@ -146,7 +146,7 @@ func checkStatus(raw json.RawMessage) (st connector.Status, err error) {
 		is.add("state %q is none of %v", st.State, stateNames)
 	case st.State == connector.StateOK && st.Error != "":
 		is.add("state ok with an error")
-	case st.State != connector.StateOK && st.State != connector.StateNotConfigured && st.Error == "" && len(st.Guide) == 0:
+	case st.State != connector.StateOK && st.State != connector.StateNotConfigured && st.State != connector.StateStarting && st.Error == "" && len(st.Guide) == 0:
 		is.add("state %s, and not a word of why (error, guide)", st.State)
 	}
 	return st, is.err()
@@ -196,6 +196,15 @@ func checkDescribe(name string, raw json.RawMessage) error {
 	}
 	if res.Action.Visible == "" {
 		is.add("no action.visible (the card cannot say who will see it)")
+	}
+	if res.AutoConfirm != nil {
+		tok := res.AutoConfirm.Token
+		if strings.TrimSpace(tok) == "" || strings.TrimSpace(tok) != tok || len(tok) > connector.AutoConfirmTokenMaxLen {
+			is.add("auto_confirm.token must be a non-empty trimmed string of at most %d bytes", connector.AutoConfirmTokenMaxLen)
+		}
+		if res.AutoConfirm.ExpiresAt.IsZero() {
+			is.add("auto_confirm.expires_at is required")
+		}
 	}
 	return is.err()
 }

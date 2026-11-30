@@ -47,6 +47,13 @@ func (s *Service) applyModelBinding(ctx context.Context, id string, params map[s
 			b.Model = "" // the parent explicitly ran without a model override
 		}
 	}
+	if id == "agent.new" && b.Model != "" {
+		if _, set := params["explicit_model"]; !set {
+			// The model new Agents run on is named for this start as concretely as a tier's: a managed gateway node
+			// keeps it instead of dropping a Claude ID it only took for a default (node launcher_settings.go).
+			params["explicit_model"] = b.Model
+		}
+	}
 	if effort, _ := params["effort"].(string); effort != "" {
 		b.Effort = effort
 	} else if native, _ := params["launcher_default_effort"].(bool); id == "agent.new" && native && launcher != "" {
@@ -144,11 +151,21 @@ func (s *Service) finishModel(ctx context.Context, id string, params map[string]
 	if b.PermissionMode != "" {
 		params["permission_mode"] = b.PermissionMode
 	}
+	if _, done := params["exec"]; !done && !externalProvider(b.Provider) {
+		s.withBindingTurn(ctx, params, name, b.Model, b.Effort)
+	}
 	// The profile and permission mode new conversations start in are not what a running process runs on (#4633): choosing one restarts nothing.
 	b.ConfigDir = ""
 	b.PermissionMode = ""
 	raw, _ := json.Marshal(b)
 	sum := sha256.Sum256(append([]byte(s.modelBindingFingerprint(ctx, b)), raw...))
 	params["model_fingerprint"] = hex.EncodeToString(sum[:])
+	// proc_fingerprint is model_fingerprint as a process key (docs/assistant/execution-spec.md, "Switch levels"):
+	// without the model and effort, which a node switches in the running process, and without the launcher's model
+	// list. A node from before reads only model_fingerprint and restarts on them as it always did.
+	b.Model, b.Effort = "", ""
+	raw, _ = json.Marshal(b)
+	sum = sha256.Sum256(append([]byte(s.processBindingFingerprint(ctx, b)), raw...))
+	params["proc_fingerprint"] = hex.EncodeToString(sum[:])
 	return nil
 }

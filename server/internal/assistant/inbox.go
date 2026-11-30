@@ -117,7 +117,8 @@ type InboxItem struct {
 	PreMergeTitle   string `json:"pre_merge_title,omitempty"`
 	PreMergeTitleBy string `json:"pre_merge_title_by,omitempty"`
 	MergeTitle      string `json:"merge_title,omitempty"`
-	// Parent is what the item grew out of: another item, a todo or an agent session (inbox_parent.go, #2128).
+	// Parent is what the item grew out of: another item, a todo, an Agent session or a personal Agent session
+	// (inbox_parent.go, #2128).
 	Parent *InboxParent `json:"parent,omitempty"`
 	// Folder is the "/"-separated folder path the item is filed under ("" none); FolderBy says who filed it, "model"
 	// or "user" (inbox_folders.go, #2463).
@@ -201,10 +202,16 @@ type InboxItem struct {
 	// ChainSeq numbers the chain's entries; SuggestSeq is the last suggestion's version (a new one is the next).
 	ChainSeq   int `json:"chain_seq,omitempty"`
 	SuggestSeq int `json:"suggest_seq,omitempty"`
+	// ReplyApproval is the overdue reminder's receipt, not another owner request.
+	ReplyApproval *inboxReplyApproval `json:"reply_approval,omitempty"`
 	// ReplyPolicy is the latest server-side reply-policy classification for this item (inbox_reply_policy.go).
-	// Persisted, never listed. MailBodyTruncated distinguishes a clipped body from formatted headers.
-	ReplyPolicy       *InboxReplyPolicySnapshot `json:"reply_policy,omitempty"`
-	MailBodyTruncated *bool                     `json:"mail_body_truncated,omitempty"`
+	// Persisted, never listed.
+	ReplyPolicy *InboxReplyPolicySnapshot `json:"reply_policy,omitempty"`
+	// MailBodyTruncated says whether readMailBody clipped the newest mail's text when it wrote Context: true clipped,
+	// false whole, nil not known (a row stored before the flag, or a mail whose text was not read). It distinguishes
+	// a clipped body from formatted headers for the reply policy. Persisted; the list leaves it out, and the item's
+	// own page carries what shownMailBodyTruncated makes of it, beside the context it describes.
+	MailBodyTruncated *bool `json:"mail_body_truncated,omitempty"`
 }
 
 type InboxLark struct {
@@ -269,6 +276,29 @@ func conversationOf(it *InboxItem) *wire.MessagingConversationRef {
 	return ref
 }
 
+// shownMailBodyTruncated is mail_body_truncated as GET /api/v1/inbox/{id} carries it beside the context: whether the
+// stored text is a clipped copy of the newest mail (true), all of it (false), or not known (nil). The stored flag
+// answers only for the text readMailBody wrote: while a newer mail's body is still unread the context is the
+// mailbox's snippet, and a merged row's context also holds its members' text, so "whole" is not claimed for those.
+func (it *InboxItem) shownMailBodyTruncated() *bool {
+	if it.Mail == nil || it.MailBodyTruncated == nil || it.BodyOf != it.Last {
+		return nil
+	}
+	if !*it.MailBodyTruncated && len(it.MergedFrom) > 0 {
+		return nil
+	}
+	clipped := *it.MailBodyTruncated
+	return &clipped
+}
+
+// shown is the item as its own page shows it: the listed item with its context and, for a mail, whether that text
+// was clipped. Nothing else listed() leaves out comes back.
+func (it *InboxItem) shown() InboxItem {
+	c := it.listed()
+	c.Context, c.MailBodyTruncated = it.Context, it.shownMailBodyTruncated()
+	return c
+}
+
 // listed is the item as the list shows it (no context).
 func (it *InboxItem) listed() InboxItem {
 	c := *it
@@ -281,14 +311,24 @@ func (it *InboxItem) listed() InboxItem {
 	c.RejectedReplyDrafts = nil
 	c.ArrivedAt = time.Time{}
 	c.Meta, c.Group = nil, nil
+	if c.Connector != nil && c.Connector.OwnerPromise != nil {
+		connector := *c.Connector
+		connector.OwnerPromise = nil // scoped source receipt for server actions, not a client target
+		c.Connector = &connector
+	}
 	c.ExternalPath = slices.Clone(it.ExternalPath)
 	c.ExternalAsked, c.ExternalRouteOf, c.externalMoves, c.externalChecking = "", "", nil, false
 	c.ChainSeq, c.SuggestSeq = 0, 0
+	c.ReplyApproval = nil
 	c.ReplyPolicy = nil
 	c.ReplyContentSources, c.ReplyContextTruncated, c.MailBodyTruncated = nil, false, nil
 	c.ReplyInstruction, c.RejectedReplyDraft, c.RejectedReplyDrafts = nil, "", nil
 	c.Status = it.status()
 	c.Now, c.TitleBy = it.nowKey(), ""
+	if it.DoneBy == "replied" && it.DoneAt != nil && it.hasChainEventAt(ChainSelfReplied, *it.DoneAt) {
+		// Older clients treat "replied" as a sent receipt for every draft on the item.
+		c.done(*it.DoneAt, "source_replied")
+	}
 	c.PreMergeTitle, c.PreMergeTitleBy, c.MergeTitle = "", "", ""
 	if it.Follow != nil {
 		f := *it.Follow
@@ -303,7 +343,7 @@ func (it *InboxItem) listed() InboxItem {
 	}
 	if g := currentSuggestion(it); g != nil {
 		g := *g
-		g.Changes, g.Cwd = slices.Clone(g.Changes), ""
+		g.Mentions, g.Changes, g.Cwd = slices.Clone(g.Mentions), slices.Clone(g.Changes), ""
 		g.MailTarget = nil // the reply's internal conflict check, not a client's target to choose
 		g.Owner, g.SourceOf, g.ReplyInstruction = nil, "", ""
 		g.ReplyPublicationFailed = false
@@ -324,6 +364,7 @@ func (it *InboxItem) listed() InboxItem {
 	}
 	if it.Agent != nil { // the copy is encoded after the lock is released
 		a := *it.Agent
+		a.TaskMatchOf, a.TaskMatchHigh = "", false
 		if g := currentSuggestion(it); g != nil && suggestionAttempt(it, g.Version) != nil {
 			// Old clients send the unversioned draft through /reply. Once a version has a confirmed attempt,
 			// only its versioned retry can preserve the frozen payload and original send identity.

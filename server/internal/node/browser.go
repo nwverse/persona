@@ -8,6 +8,8 @@ package node
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,18 +19,32 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 const (
 	// egoTeam is Citro Labs' Developer ID team: an app that is not signed by it is not installed.
-	egoTeam = "JGQLC6YQYJ"
-	egoName = "ego lite"
+	egoTeam                 = "JGQLC6YQYJ"
+	egoName                 = "ego lite"
+	egoMinMacOS             = "13.0"
+	egoUnsupportedOSMessage = "当前 macOS %s 低于 ego lite 要求的 %s，无法运行" // i18n-ignore: canonical node text localized by hub-browser.rpc_unsupported_os
 )
+
+var macOSProductVersion = func(ctx context.Context) string {
+	out, err := exec.CommandContext(ctx, "/usr/bin/sw_vers", "-productVersion").Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
 
 // egoDMG is the official DMG for this Mac's chip (the download link the project's README gives).
 var egoDMG = func() string {
@@ -41,6 +57,149 @@ var egoDMG = func() string {
 
 // egoHome is where ego keeps its things; tests point it elsewhere.
 var egoHome = func() string { h, _ := os.UserHomeDir(); return h }
+
+func browserDownloadsDir() string { return filepath.Join(egoHome(), ".persona", "browser-downloads") }
+
+func ensureBrowserDownloadsDir() (string, error) {
+	dir := browserDownloadsDir()
+	if !filepath.IsAbs(dir) {
+		return "", errors.New("cannot locate Persona browser downloads: the home directory is unavailable")
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", fmt.Errorf("create Persona browser downloads directory: %w", err)
+	}
+	real, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return "", fmt.Errorf("locate Persona browser downloads: %w", err)
+	}
+	return real, nil
+}
+
+func resolveBrowserDownload(filename string) (string, os.FileInfo, error) {
+	if filename == "" || filename == "." || filename == ".." ||
+		strings.ContainsAny(filename, "/\\\x00") || filepath.Base(filename) != filename {
+		return "", nil, errors.New("give the exact filename in Persona browser downloads, without a directory")
+	}
+	dir := browserDownloadsDir()
+	if !filepath.IsAbs(dir) {
+		return "", nil, errors.New("cannot locate Persona browser downloads: the home directory is unavailable")
+	}
+	dirReal, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return "", nil, fmt.Errorf("locate Persona browser downloads: %w", err)
+	}
+	path := filepath.Join(dir, filename)
+	info, err := os.Lstat(path)
+	if err != nil {
+		return "", nil, fmt.Errorf("find %q in Persona browser downloads: %w", filename, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return "", nil, errors.New("only regular files in Persona browser downloads can be retrieved")
+	}
+	parent, err := filepath.EvalSymlinks(filepath.Dir(path))
+	if err != nil {
+		return "", nil, fmt.Errorf("check Persona browser downloads directory: %w", err)
+	}
+	if parent != dirReal {
+		return "", nil, errors.New("the Persona browser downloads directory changed")
+	}
+	if info.Size() > proto.MaxTerminalUploadBytes {
+		return "", nil, fmt.Errorf("the download is larger than %d bytes", proto.MaxTerminalUploadBytes)
+	}
+	return filepath.Join(dirReal, filename), info, nil
+}
+
+func openBrowserDownload(filename string) (*os.File, os.FileInfo, error) {
+	path, info, err := resolveBrowserDownload(filename)
+	if err != nil {
+		return nil, nil, err
+	}
+	f, err := openNoBlock(path)
+	if err != nil {
+		return nil, nil, fmt.Errorf("open %q in Persona browser downloads: %w", filename, err)
+	}
+	if err := checkBrowserDownload(f, info); err != nil {
+		f.Close()
+		return nil, nil, err
+	}
+	return f, info, nil
+}
+
+func checkBrowserDownload(f *os.File, info os.FileInfo) error {
+	current, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !sameFileRead(info, current) {
+		return errFileChanged
+	}
+	return nil
+}
+
+func browserDownloadInfo(params json.RawMessage) (proto.BrowserDownloadInfo, error) {
+	var p struct {
+		Filename string `json:"filename"`
+	}
+	if err := json.Unmarshal(params, &p); err != nil {
+		return proto.BrowserDownloadInfo{}, fmt.Errorf("bad download info params: %w", err)
+	}
+	f, info, err := openBrowserDownload(p.Filename)
+	if err != nil {
+		return proto.BrowserDownloadInfo{}, err
+	}
+	defer f.Close()
+	digest := sha256.New()
+	size, err := io.Copy(digest, io.LimitReader(f, info.Size()+1))
+	if err != nil {
+		return proto.BrowserDownloadInfo{}, fmt.Errorf("read %q in Persona browser downloads: %w", p.Filename, err)
+	}
+	if size != info.Size() {
+		return proto.BrowserDownloadInfo{}, errFileChanged
+	}
+	if err := checkBrowserDownload(f, info); err != nil {
+		return proto.BrowserDownloadInfo{}, err
+	}
+	return proto.BrowserDownloadInfo{Name: p.Filename, Path: f.Name(), Size: size, SHA256: hex.EncodeToString(digest.Sum(nil))}, nil
+}
+
+func browserDownloadChunk(params json.RawMessage) (proto.BrowserDownloadChunk, error) {
+	var p struct {
+		Filename string `json:"filename"`
+		Offset   int64  `json:"offset"`
+		Length   int    `json:"length"`
+	}
+	if err := json.Unmarshal(params, &p); err != nil {
+		return proto.BrowserDownloadChunk{}, fmt.Errorf("bad download chunk params: %w", err)
+	}
+	if p.Offset < 0 {
+		return proto.BrowserDownloadChunk{}, errors.New("download offset cannot be negative")
+	}
+	f, info, err := openBrowserDownload(p.Filename)
+	if err != nil {
+		return proto.BrowserDownloadChunk{}, err
+	}
+	defer f.Close()
+	if p.Offset > info.Size() {
+		return proto.BrowserDownloadChunk{}, errors.New("download offset is outside the file")
+	}
+	if p.Length <= 0 || p.Length > proto.FileDownloadChunkBytes {
+		p.Length = proto.FileDownloadChunkBytes
+	}
+	data := make([]byte, min(int64(p.Length), info.Size()-p.Offset))
+	n, err := f.ReadAt(data, p.Offset)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return proto.BrowserDownloadChunk{}, fmt.Errorf("read %q in Persona browser downloads: %w", p.Filename, err)
+	}
+	if n != len(data) {
+		return proto.BrowserDownloadChunk{}, errFileChanged
+	}
+	if err := checkBrowserDownload(f, info); err != nil {
+		return proto.BrowserDownloadChunk{}, err
+	}
+	return proto.BrowserDownloadChunk{
+		Name: p.Filename, Offset: p.Offset, Size: info.Size(), Data: data, EOF: p.Offset+int64(n) == info.Size(),
+	}, nil
+}
 
 // egoApp is the installed app, "" when there is none.
 var egoApp = func() string {
@@ -78,15 +237,18 @@ var egoProbe struct {
 
 func browserStatus(ctx context.Context) proto.Browser {
 	b := proto.Browser{}
-	if app := egoApp(); app != "" {
+	app := egoApp()
+	if app != "" {
 		b.Installed = true
 		b.Version = plistString(ctx, filepath.Join(app, "Contents", "Info.plist"), "CFBundleShortVersionString")
 	}
 	b.SetUp, b.Imported, b.Analytics = egoSetUp()
-	if b.Installed && b.SetUp && egoBin() != "" {
-		b.Ready, b.Note = probeEgo(ctx)
-	}
-	if !b.Ready || b.Note == "" {
+	if cur, req, bad := egoUnsupportedOS(ctx, app); bad {
+		b.Note = fmt.Sprintf(egoUnsupportedOSMessage, cur, req)
+	} else {
+		if b.Installed && b.SetUp && egoBin() != "" {
+			b.Ready, b.Note = probeEgo(ctx)
+		}
 		b.Note = browserNote(b, b.Note)
 	}
 	b.ScreenSharing = screenSharing(ctx)
@@ -162,6 +324,42 @@ func plistString(ctx context.Context, plist, key string) string {
 	return strings.TrimSpace(string(out))
 }
 
+// versionLess compares dotted numeric versions, treating omitted components as zero.
+// An unreadable version does not establish incompatibility.
+func versionLess(cur, req string) bool {
+	parse := func(version string) []uint64 {
+		parts := strings.Split(strings.TrimSpace(version), ".")
+		numbers := make([]uint64, len(parts))
+		for i, part := range parts {
+			n, err := strconv.ParseUint(part, 10, 64)
+			if err != nil {
+				return nil
+			}
+			numbers[i] = n
+		}
+		for len(numbers) > 0 && numbers[len(numbers)-1] == 0 {
+			numbers = numbers[:len(numbers)-1]
+		}
+		return numbers
+	}
+	a, b := parse(cur), parse(req)
+	return a != nil && b != nil && slices.Compare(a, b) < 0
+}
+
+func egoUnsupportedOS(ctx context.Context, app string) (cur, req string, unsupported bool) {
+	if installOS != "darwin" {
+		return "", "", false
+	}
+	if app != "" {
+		req = plistString(ctx, filepath.Join(app, "Contents", "Info.plist"), "LSMinimumSystemVersion")
+	}
+	if req == "" {
+		req = egoMinMacOS
+	}
+	cur = macOSProductVersion(ctx)
+	return cur, req, versionLess(cur, req)
+}
+
 // ---- install and open ----
 
 // installEgo downloads the official DMG, checks the app in it (signed by Citro Labs' team, notarized), copies it into
@@ -174,11 +372,17 @@ func installEgo(ctx context.Context, step func(string)) error {
 	if egoApp() != "" {
 		return errors.New("已经装好了")
 	}
+	if cur, req, bad := egoUnsupportedOS(ctx, ""); bad {
+		return fmt.Errorf(egoUnsupportedOSMessage, cur, req)
+	}
 	app, done, err := fetchEgo(ctx, step)
 	if err != nil {
 		return err
 	}
 	defer done()
+	if cur, req, bad := egoUnsupportedOS(ctx, app); bad {
+		return fmt.Errorf(egoUnsupportedOSMessage, cur, req)
+	}
 	step("装进「应用程序」")
 	dest := filepath.Join("/Applications", egoName+".app")
 	if out, err := exec.CommandContext(ctx, "/usr/bin/ditto", app, dest).CombinedOutput(); err != nil {
@@ -193,7 +397,7 @@ func installEgo(ctx context.Context, step func(string)) error {
 
 // fetchEgo downloads ego's DMG, mounts it read-only and checks the app in it (verifyEgoApp); done unmounts it and
 // removes the download.
-func fetchEgo(ctx context.Context, step func(string)) (app string, done func(), err error) {
+var fetchEgo = func(ctx context.Context, step func(string)) (app string, done func(), err error) {
 	dir, err := os.MkdirTemp("", "persona-ego-install-")
 	if err != nil {
 		return "", nil, err
@@ -268,6 +472,9 @@ func openEgo(ctx context.Context, step func(string)) error {
 	if app == "" {
 		return errors.New("这台 Mac 上没有装 ego lite")
 	}
+	if cur, req, bad := egoUnsupportedOS(ctx, app); bad {
+		return fmt.Errorf(egoUnsupportedOSMessage, cur, req)
+	}
 	step("在那台 Mac 上打开 ego lite")
 	if out, err := exec.CommandContext(ctx, "/usr/bin/open", app).CombinedOutput(); err != nil {
 		return fmt.Errorf("打不开 ego lite：%s", oneLine(string(out), 2))
@@ -291,6 +498,10 @@ func browserCall(ctx context.Context, params json.RawMessage) (*proto.ComputerRe
 		Full       bool   `json:"full"`
 		Screenshot bool   `json:"screenshot"`
 		TimeoutMS  int    `json:"timeout_ms"`
+		SitePolicy string `json:"site_policy"`
+		// AllowedSites are canonical exact HTTPS origins. They are internal to browser.call; browser.run does not
+		// expose them to an extension.
+		AllowedSites []string `json:"allowed_sites"`
 	}
 	if err := json.Unmarshal(params, &p); err != nil {
 		return nil, err
@@ -302,13 +513,42 @@ func browserCall(ctx context.Context, params json.RawMessage) (*proto.ComputerRe
 	if p.Session == "" || (!p.Look && strings.TrimSpace(p.Script) == "") {
 		return nil, errors.New("browser.call: need a session and a script")
 	}
+	switch p.SitePolicy {
+	case "", "legacy":
+	case "allowlist":
+		if len(p.AllowedSites) == 0 {
+			return nil, errors.New("browser.call: site_policy allowlist needs allowed_sites")
+		}
+		sites := make([]string, 0, len(p.AllowedSites))
+		for _, raw := range p.AllowedSites {
+			origin, err := extension.ParseBrowserOrigin(raw)
+			if err != nil {
+				return nil, fmt.Errorf("browser.call: allowed_sites %q: %w", raw, err)
+			}
+			if slices.Contains(sites, origin) {
+				continue
+			}
+			sites = append(sites, origin)
+		}
+		p.AllowedSites = sites
+	default:
+		return nil, errors.New("browser.call: site_policy must be legacy or allowlist")
+	}
+	var dlDir string
+	if !p.Look {
+		var err error
+		dlDir, err = ensureBrowserDownloadsDir()
+		if err != nil {
+			return nil, err
+		}
+	}
 	dir, err := os.MkdirTemp("", "persona-browser-")
 	if err != nil {
 		return nil, err
 	}
 	defer os.RemoveAll(dir)
 	shot := filepath.Join(dir, "page.png")
-	wrapped := browserScript(p.Session, p.Script, p.Look, p.Full, p.Screenshot || p.Look, shot)
+	wrapped := browserScript(p.Session, p.Script, p.Look, p.Full, p.Screenshot || p.Look, shot, dlDir, p.SitePolicy, p.AllowedSites)
 	timeout := time.Duration(p.TimeoutMS) * time.Millisecond
 	if timeout <= 0 || timeout > 2*time.Minute {
 		timeout = time.Minute
@@ -333,6 +573,11 @@ func browserCall(ctx context.Context, params json.RawMessage) (*proto.ComputerRe
 	}
 	if text != "" {
 		result["console"] = clipOutput(text, browserMost/4)
+	}
+	if result["code"] == extension.CodeBrowserSiteDenied {
+		origin, _ := result["origin"].(string)
+		data, _ := json.Marshal(map[string]string{"origin": origin})
+		return nil, &rpc.Error{Code: extension.CodeBrowserSiteDenied, Message: "browser_site_denied: " + origin, Data: data}
 	}
 	raw, _ := json.Marshal(result)
 	res := &proto.ComputerResult{Output: json.RawMessage(clipJSON(raw))}
@@ -407,15 +652,477 @@ func (k *keptOutput) String() string {
 // browserMark starts the line the wrapped script prints its result on.
 const browserMark = "@@persona-browser@@"
 
+// browserSiteGuardJS is prepended to every browser.call. With site_policy "allowlist" it pins page navigation and
+// top-level document loads to the declared HTTPS origins. It intercepts only Document requests, so scripts, images,
+// XHR and other subresources remain the page's own business. It is plain JS in the node's wrapper because ego exposes
+// the browser through page.goto / Page.navigate / Fetch, not through a host-side navigation hook.
+const browserSiteGuardJS = `
+function __personaBrowserSiteInit(policy, sites, session) {
+  const enabled = policy === "allowlist";
+  const nativeApply = Reflect.apply;
+  const nativeGet = Reflect.get;
+  const nativeArrayIsArray = Array.isArray;
+  const nativeError = Error;
+  const nativeMap = Map;
+  const nativeMapGet = Map.prototype.get;
+  const nativeMapHas = Map.prototype.has;
+  const nativeMapSet = Map.prototype.set;
+  const nativeObjectCreate = Object.create;
+  const nativeObjectKeys = Object.keys;
+  const nativeObjectPrototype = Object.prototype;
+  const nativePromise = Promise;
+  const nativeProxy = Proxy;
+  const nativeSet = Set;
+  const nativeSetAdd = Set.prototype.add;
+  const nativeSetHas = Set.prototype.has;
+  const nativeString = String;
+  const nativeStartsWith = String.prototype.startsWith;
+  const nativeSymbolToPrimitive = Symbol.toPrimitive;
+  const nativeTrim = String.prototype.trim;
+  const nativeURL = URL;
+  const nativeURLOrigin = Object.getOwnPropertyDescriptor(URL.prototype, "origin").get;
+  const nativeURLPassword = Object.getOwnPropertyDescriptor(URL.prototype, "password").get;
+  const nativeURLProtocol = Object.getOwnPropertyDescriptor(URL.prototype, "protocol").get;
+  const nativeURLUsername = Object.getOwnPropertyDescriptor(URL.prototype, "username").get;
+  const nativeWeakMap = WeakMap;
+  const nativeWeakMapGet = WeakMap.prototype.get;
+  const nativeWeakMapSet = WeakMap.prototype.set;
+  const nativeClearTimeout = clearTimeout;
+  const nativeSetTimeout = setTimeout;
+  const taskSpaceName = nativeString(session || "");
+  const allowed = new nativeSet(nativeArrayIsArray(sites) ? sites : []);
+  const pages = new nativeWeakMap();
+  const pageProxies = new nativeWeakMap();
+  const pageRaw = new nativeWeakMap();
+  const nestedProxies = new nativeWeakMap();
+  const taskProxies = new nativeWeakMap();
+  const states = [];
+  let denied = null;
+
+  const apply = (fn, self, args) => nativeApply(fn, self, args);
+  const mapGet = (map, key) => apply(nativeMapGet, map, [key]);
+  const mapHas = (map, key) => apply(nativeMapHas, map, [key]);
+  const mapSet = (map, key, value) => apply(nativeMapSet, map, [key, value]);
+  const setAdd = (set, value) => apply(nativeSetAdd, set, [value]);
+  const setHas = (set, value) => apply(nativeSetHas, set, [value]);
+  const weakGet = (map, key) => apply(nativeWeakMapGet, map, [key]);
+  const weakSet = (map, key, value) => apply(nativeWeakMapSet, map, [key, value]);
+  const textOf = (value) => nativeString(value || "");
+  const trimmed = (value) => apply(nativeTrim, textOf(value), []);
+  const startsWith = (value, prefix) => apply(nativeStartsWith, nativeString(value), [prefix]);
+  const urlPart = (url, getter) => apply(getter, url, []);
+  const leaksRaw = (prop) => prop === "valueOf" || prop === "toJSON" || prop === "__proto__" ||
+    prop === "__defineGetter__" || prop === "__defineSetter__" || prop === "__lookupGetter__" ||
+    prop === "__lookupSetter__" || prop === nativeSymbolToPrimitive;
+  const guardRequired = (message) => {
+    const error = new nativeError("browser_site_guard_required: " + message);
+    error.code = "browser_site_guard_required";
+    return error;
+  };
+  const ownTaskSpace = (args) => args.length === 0 || textOf(args[0]) === taskSpaceName;
+
+  function refused(value, base) {
+    let origin = textOf(value);
+    try {
+      const parsed = new nativeURL(origin, base || undefined);
+      origin = urlPart(parsed, nativeURLOrigin) === "null" ? urlPart(parsed, nativeURLProtocol) : urlPart(parsed, nativeURLOrigin);
+    } catch (_) {}
+    const error = new nativeError("browser_site_denied: " + origin);
+    error.code = "browser_site_denied";
+    error.origin = origin;
+    denied = { origin: origin, url: textOf(value) };
+    return error;
+  }
+
+  function navigationAllowed(value, base) {
+    const text = trimmed(value);
+    if (text === "about:blank") return true;
+    try {
+      const u = new nativeURL(text, base || undefined);
+      return urlPart(u, nativeURLProtocol) === "https:" && !urlPart(u, nativeURLUsername) &&
+        !urlPart(u, nativeURLPassword) && setHas(allowed, urlPart(u, nativeURLOrigin));
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function currentOriginAllowed(value) {
+    const text = trimmed(value);
+    return text === "" || text === "about:blank" || navigationAllowed(text);
+  }
+
+  async function drain(state, events) {
+    const rest = [];
+    const list = events || [];
+    for (let i = 0; i < list.length; i++) {
+      const event = list[i];
+      if (!event || event.method !== "Fetch.requestPaused") {
+        rest[rest.length] = event;
+        continue;
+      }
+      const p = event.params || {};
+      const url = p.request && p.request.url || "";
+      const key = nativeString(p.requestId || "") + " " + url;
+      if (setHas(state.seen, key)) continue;
+      setAdd(state.seen, key);
+      const topLevel = !state.mainFrameId || !p.frameId || p.frameId === state.mainFrameId;
+      if (p.resourceType !== "Document" || !topLevel) {
+        if (p.requestId) await state.rawPage.cdp("Fetch.continueRequest", { requestId: p.requestId });
+        continue;
+      }
+      if (navigationAllowed(url)) {
+        if (p.requestId) await state.rawPage.cdp("Fetch.continueRequest", { requestId: p.requestId });
+      } else {
+        refused(url);
+        if (p.requestId) await state.rawPage.cdp("Fetch.failRequest", { requestId: p.requestId, errorReason: "BlockedByClient" });
+      }
+    }
+    return rest;
+  }
+
+  async function pageState(rawPage) {
+    if (!enabled) return null;
+    const existing = weakGet(pages, rawPage);
+    if (existing) return existing;
+    const state = {
+      rawPage: rawPage,
+      mainFrameId: "",
+      enabled: false,
+      stopping: false,
+      timer: null,
+      seen: new nativeSet(),
+      ready: null,
+    };
+    weakSet(pages, rawPage, state);
+    states.push(state);
+    state.ready = (async () => {
+      const tree = await rawPage.cdp("Page.getFrameTree", {});
+      state.mainFrameId = tree && tree.frameTree && tree.frameTree.frame && tree.frameTree.frame.id || "";
+      await rawPage.cdp("Fetch.enable", { patterns: [{ urlPattern: "*", resourceType: "Document" }] });
+      state.enabled = true;
+      const current = await rawPage.url();
+      if (!currentOriginAllowed(current)) throw refused(current);
+      const poll = async () => {
+        if (state.stopping || !state.enabled) return;
+        try {
+          await drain(state, await rawPage.events());
+        } catch (_) {}
+        if (!state.stopping && state.enabled) state.timer = nativeSetTimeout(() => { void poll(); }, 20);
+      };
+      state.timer = nativeSetTimeout(() => { void poll(); }, 0);
+    })();
+    return state;
+  }
+
+  function guardNested(value, statePromise) {
+    if (!value || typeof value !== "object") return value;
+    const existing = weakGet(nestedProxies, value);
+    if (existing) return existing;
+    const proxy = new nativeProxy({}, {
+      get(_facade, prop) {
+        if (prop === "constructor" || leaksRaw(prop)) return undefined;
+        const member = nativeGet(value, prop, value);
+        if (typeof member === "function") {
+          return (...args) => (async () => {
+            const state = await statePromise;
+            await state.ready;
+            return apply(member, value, args);
+          })();
+        }
+        return guardNested(member, statePromise);
+      },
+      getPrototypeOf() { return nativeObjectPrototype; },
+    });
+    weakSet(nestedProxies, value, proxy);
+    return proxy;
+  }
+
+  function guardPage(rawPage) {
+    if (!enabled) return rawPage;
+    const existing = weakGet(pageProxies, rawPage);
+    if (existing) return existing;
+    const proxy = new nativeProxy({}, {
+      get(_facade, prop) {
+        if (prop === "constructor" || leaksRaw(prop)) return undefined;
+        if (prop === "cdp") {
+          return async (method, params = {}, options = {}) => {
+            const state = await pageState(rawPage);
+            await state.ready;
+            const name = textOf(method);
+            if (name === "Page.navigate") {
+              const base = await rawPage.url();
+              if (!navigationAllowed(params && params.url, base)) throw refused(params && params.url, base);
+            }
+            if (name === "Page.navigateToHistoryEntry") {
+              throw guardRequired("historical navigation is not available while permissions.browser.sites is declared");
+            }
+            if (startsWith(name, "Fetch.") || startsWith(name, "Target.")) {
+              throw guardRequired("Fetch and Target are reserved while permissions.browser.sites is declared");
+            }
+            return rawPage.cdp(name, params, options);
+          };
+        }
+        if (prop === "goto") {
+          return async (url, options) => {
+            const state = await pageState(rawPage);
+            await state.ready;
+            const base = await rawPage.url();
+            if (!navigationAllowed(url, base)) throw refused(url, base);
+            return rawPage.goto(url, options);
+          };
+        }
+        if (prop === "reload") {
+          return async (options) => {
+            const state = await pageState(rawPage);
+            await state.ready;
+            const base = await rawPage.url();
+            if (!navigationAllowed(base)) throw refused(base);
+            return rawPage.reload(options);
+          };
+        }
+        if (prop === "events") {
+          return async () => {
+            const state = await pageState(rawPage);
+            await state.ready;
+            return drain(state, await rawPage.events());
+          };
+        }
+        if (prop === "waitForEvent") {
+          return async (event, options) => {
+            const state = await pageState(rawPage);
+            await state.ready;
+            const result = await rawPage.waitForEvent(event, options);
+            if (event === "download") return guardResultWithPage(result);
+            if (event !== "popup") return result;
+            const popupState = await pageState(result);
+            await popupState.ready;
+            return guardPage(result);
+          };
+        }
+        const value = nativeGet(rawPage, prop, rawPage);
+        if (typeof value === "function") {
+          return (...args) => (async () => {
+            const state = await pageState(rawPage);
+            await state.ready;
+            return apply(value, rawPage, args);
+          })();
+        }
+        if (value && typeof value === "object") return guardNested(value, pageState(rawPage));
+        return value;
+      },
+      getPrototypeOf() { return nativeObjectPrototype; },
+    });
+    weakSet(pageProxies, rawPage, proxy);
+    weakSet(pageRaw, proxy, rawPage);
+    return proxy;
+  }
+
+  function guardResultWithPage(raw) {
+    return new nativeProxy({}, {
+      get(_facade, prop) {
+        if (prop === "constructor" || leaksRaw(prop)) return undefined;
+        const value = nativeGet(raw, prop, raw);
+        if (prop === "page") {
+          if (typeof value === "function") return (...args) => guardPage(apply(value, raw, args));
+          if (value && typeof value === "object") return guardPage(value);
+        }
+        return typeof value === "function" ? (...args) => apply(value, raw, args) : value;
+      },
+    });
+  }
+
+  function guardTask(rawTask) {
+    if (!enabled) return rawTask;
+    const existing = weakGet(taskProxies, rawTask);
+    if (existing) return existing;
+    const overrides = new nativeMap();
+    const proxy = new nativeProxy({}, {
+      get(_facade, prop) {
+        if (prop === "constructor" || leaksRaw(prop)) return undefined;
+        if (mapHas(overrides, prop)) return mapGet(overrides, prop);
+        if (prop === "newPage") {
+          return async () => {
+            const page = await rawTask.newPage();
+            const state = await pageState(page);
+            await state.ready;
+            return guardPage(page);
+          };
+        }
+        if (prop === "page") return (label) => guardPage(rawTask.page(label));
+        if (prop === "pages") {
+          return async () => {
+            const pages = await rawTask.pages();
+            const guarded = [];
+            for (let i = 0; i < pages.length; i++) guarded.push(guardPage(pages[i]));
+            return guarded;
+          };
+        }
+        if (prop === "tabs") {
+          return async () => {
+            const tabs = await rawTask.tabs();
+            const guarded = [];
+            for (let i = 0; i < tabs.length; i++) {
+              const tab = tabs[i];
+              const copy = nativeObjectCreate(null);
+              const keys = nativeObjectKeys(tab);
+              for (let k = 0; k < keys.length; k++) {
+                const key = keys[k];
+                if (key === "page" || leaksRaw(key)) continue;
+                const value = nativeGet(tab, key, tab);
+                if (value !== undefined) copy[key] = value;
+              }
+              const page = nativeGet(tab, "page", tab);
+              copy.page = typeof page === "function" ? () => guardPage(apply(page, tab, [])) :
+                page && typeof page === "object" ? guardPage(page) : page;
+              guarded[guarded.length] = copy;
+            }
+            return guarded;
+          };
+        }
+        if (prop === "adopt") {
+          return async (page, options) => {
+            const rawPage = weakGet(pageRaw, page) || page;
+            return guardPage(await rawTask.adopt(rawPage, options));
+          };
+        }
+        if (prop === "userPage") {
+          return () => {
+            const page = rawTask.userPage();
+            return page ? guardPage(page) : page;
+          };
+        }
+        if (prop === "cdp") {
+          return async (method, params = {}, options = {}) => {
+            const name = textOf(method);
+            if (name === "Target.sendMessageToTarget") {
+              throw guardRequired("Target.sendMessageToTarget is reserved while permissions.browser.sites is declared");
+            }
+            if (name === "Target.createTarget") {
+              const targetURL = trimmed(params && params.url);
+              if (targetURL && targetURL !== "about:blank") {
+                if (!navigationAllowed(targetURL)) throw refused(targetURL);
+                throw guardRequired("use task.newPage() and page.goto() so allowlist navigation is guarded");
+              }
+              const safe = nativeObjectCreate(null);
+              safe.url = targetURL;
+              const keys = nativeObjectKeys(params || {});
+              for (let i = 0; i < keys.length; i++) {
+                const key = keys[i];
+                if (key === "url" || leaksRaw(key)) continue;
+                const value = nativeGet(params || {}, key, params || {});
+                if (value !== undefined) safe[key] = value;
+              }
+              return rawTask.cdp(name, safe, options);
+            }
+            return rawTask.cdp(method, params, options);
+          };
+        }
+        const value = nativeGet(rawTask, prop, rawTask);
+        return typeof value === "function" ? (...args) => apply(value, rawTask, args) : value;
+      },
+      set(_facade, prop, value) {
+        mapSet(overrides, prop, value);
+        return true;
+      },
+      getPrototypeOf() { return nativeObjectPrototype; },
+    });
+    weakSet(taskProxies, rawTask, proxy);
+    return proxy;
+  }
+
+  async function openTaskSpace(rawTaskSpace, ...args) {
+    if (!ownTaskSpace(args)) throw guardRequired("the extension may only open its own task space");
+    return guardTask(await rawTaskSpace(...args));
+  }
+
+  async function flush() {
+    if (!enabled) return;
+    for (let si = 0; si < states.length; si++) {
+      const state = states[si];
+      state.stopping = true;
+      if (state.timer) nativeClearTimeout(state.timer);
+      try {
+        await state.ready;
+      } catch (_) {
+        if (state.enabled) {
+          try { await state.rawPage.cdp("Fetch.disable", {}); } catch (_) {}
+          state.enabled = false;
+        }
+        continue;
+      }
+      for (let i = 0; i < 3; i++) {
+        try {
+          await drain(state, await state.rawPage.events());
+        } catch (_) {}
+        await new nativePromise((resolve) => nativeSetTimeout(resolve, 10));
+      }
+      try {
+        await state.rawPage.cdp("Fetch.disable", {});
+      } catch (_) {}
+      state.enabled = false;
+    }
+  }
+
+  if (enabled && typeof globalThis !== "undefined") {
+    try {
+      const claim = globalThis.claimTaskSpace;
+      if (typeof claim === "function") globalThis.claimTaskSpace = async (...args) => {
+        if (!ownTaskSpace(args)) throw guardRequired("the extension may only claim its own task space");
+        return guardTask(await claim(...args));
+      };
+      const takeOver = globalThis.takeOverTaskSpace;
+      if (typeof takeOver === "function") globalThis.takeOverTaskSpace = async (...args) => {
+        if (!ownTaskSpace(args)) throw guardRequired("the extension may only take over its own task space");
+        return guardTask(await takeOver(...args));
+      };
+    } catch (_) {}
+  }
+
+  return {
+    openTaskSpace: openTaskSpace,
+    guardTask: guardTask,
+    flush: flush,
+    denied: () => denied,
+  };
+}
+`
+
 // browserScript wraps the assistant's script: the task space and its first tab, the script as the body of an async
 // function, and one last line with what it returned (or threw), the page's address and title, and the snapshot when
 // it is a look.
-func browserScript(session, script string, look, full, screenshot bool, shot string) string {
+func browserScript(session, script string, look, full, screenshot bool, shot, dlDir, sitePolicy string, allowedSites []string) string {
 	var b strings.Builder
-	b.WriteString("const task = await taskSpace(" + jsString(session) + ");\n")
+	sitesJSON, _ := json.Marshal(allowedSites)
+	if allowedSites == nil {
+		sitesJSON = []byte("[]")
+	}
+	b.WriteString(browserSiteGuardJS)
+	b.WriteString("\nconst __personaRawTaskSpace = taskSpace;\n")
+	b.WriteString("const __personaSite = __personaBrowserSiteInit(" + jsString(sitePolicy) + ", " + string(sitesJSON) + ", " + jsString(session) + ");\n")
+	b.WriteString("const __personaStringify = JSON.stringify;\n")
+	b.WriteString("const __personaLog = console.log.bind(console);\n")
+	b.WriteString("const __personaTaskSpace = (...__args) => __personaSite.openTaskSpace(__personaRawTaskSpace, ...__args);\n")
+	b.WriteString("try { globalThis.taskSpace = __personaTaskSpace; } catch (e) {}\n")
+	b.WriteString("const task = await __personaTaskSpace(" + jsString(session) + ");\n")
 	b.WriteString("const page = task.page(\"p1\");\n")
+	if !look && dlDir != "" {
+		b.WriteString("const __dlDir = " + jsString(dlDir) + ";\n")
+		b.WriteString(`const __bindDl = async (p) => { try { await p.cdp("Page.setDownloadBehavior", { behavior: "allow", downloadPath: __dlDir }); } catch (e) {} };
+await __bindDl(page);
+try {
+  const __origNewPage = task.newPage.bind(task);
+  task.newPage = async (...args) => { const p = await __origNewPage(...args); await __bindDl(p); return p; };
+} catch (e) {}
+`)
+	}
 	b.WriteString("const __r = {};\n")
+	if !look {
+		b.WriteString("const __personaRun = new (Object.getPrototypeOf(async function () {}).constructor)(" +
+			jsString("task") + ", " + jsString("page") + ", " + jsString("taskSpace") + ", " +
+			jsString("\"use strict\";\n"+script) + ");\n")
+	}
 	b.WriteString("try {\n")
+	b.WriteString("  await page.url();\n")
 	if look {
 		scope := `"only_within_viewport"`
 		if full {
@@ -423,14 +1130,17 @@ func browserScript(session, script string, look, full, screenshot bool, shot str
 		}
 		b.WriteString("  __r.snapshot = await page.snapshot({ scope: " + scope + " });\n")
 	} else {
-		b.WriteString("  __r.value = await (async () => {\n" + script + "\n  })() ?? null;\n")
+		b.WriteString("  __r.value = await __personaRun(task, page, __personaTaskSpace) ?? null;\n")
 	}
 	b.WriteString("} catch (e) { __r.error = String(e && e.message || e); __r.code = e && e.code; }\n")
+	b.WriteString("await __personaSite.flush();\n")
+	b.WriteString("const __denied = __personaSite.denied();\n")
+	b.WriteString("if (__denied) { __r.error = \"browser_site_denied: \" + __denied.origin; __r.code = \"browser_site_denied\"; __r.origin = __denied.origin; }\n")
 	b.WriteString("try { __r.url = await page.url(); __r.title = await page.title(); } catch (e) {}\n")
 	if screenshot {
 		b.WriteString("try { await page.screenshot({ path: " + jsString(shot) + " }); } catch (e) {}\n")
 	}
-	b.WriteString("console.log(" + jsString(browserMark) + " + JSON.stringify(__r));\n")
+	b.WriteString("__personaLog(" + jsString(browserMark) + " + __personaStringify(__r));\n")
 	return b.String()
 }
 

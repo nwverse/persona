@@ -1,13 +1,16 @@
 // What the agent is waiting on (questions, plans, permissions, terminal dialogs, MCP forms and links), as Beautiful UI's Approval Card.
 import { Component, createContext, Fragment, Suspense, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ErrorInfo, type ReactNode, type RefObject } from "react";
+import { api, ApiError, enc } from "../../lib/api";
 import { answerCard, usePendingLine, type AnswerFrom } from "../../lib/card-answer";
+import { isCommandPrompt } from "../../lib/command-prompt";
 import { cardKeyAction, focusComposer } from "../../lib/card-keys";
+import { composing } from "../../lib/send-history";
+import { EDITABLE } from "../../lib/shortcuts";
 import { lazyPage } from "../../lib/lazy-page";
 import { mergeRefs } from "../../lib/tap-guard";
 import { delegateLines, isDelegating, recommendedLabels, type DelegatedAnswer } from "../../lib/delegate";
 import { supervisorHeld } from "../../lib/supervisor-held";
 import { Choice, DigitHint } from "./Choice";
-import { DelegatedCard } from "./Delegated";
 import { BUSY_MOTION, spinStyle } from "../../lib/busy-motion";
 import { appArchiveDeps, archiveAgent, archiveSession } from "../../lib/agent-archives";
 import { isSessionReview } from "../../lib/types";
@@ -20,7 +23,7 @@ import { modeTitle, PERMISSION_MODES } from "../../lib/session-actions";
 import { interactionAsk } from "../../lib/inbox";
 import { plainMarkdown } from "../../lib/plain-markdown";
 import { cardToolName, mcpServerLabel } from "../../lib/turns";
-import { isSecretHandoff, isSecretRun, optionDisplay, secretHandoffInput, secretRunInput } from "../../lib/tool-detail";
+import { isCommandInput, isSecretHandoff, isSecretRun, optionDisplay, secretHandoffInput, secretRunInput } from "../../lib/tool-detail";
 import { RecommendedTag } from "../../ui/RecommendedTag";
 import { dropAnswered, getSession, useStore, type AnsweredCard as Answered } from "../../lib/store";
 import { useChildRow } from "../../lib/use-child-sessions";
@@ -32,8 +35,10 @@ import { ANSWERED_LIST_MAX, cardFold, cardLine, nextWaiting, PLAN_MAX, showsAnsw
 import { useCardCut } from "./card-cut";
 import { answeredShown, answeredTally, keptAnswers, latestAnswer, nextRun, runPosition, tallyDetail, answeredHideAt } from "./card-stack";
 import { ScrollFold } from "./fold-scroll";
-import { cardState } from "../../lib/card-focus";
-import { href, onLinkClick, type Route } from "../../lib/router";
+import { agentName, sessionAgent } from "../../lib/agent-kind";
+import { conversationRoute } from "../../lib/conversation-page";
+import { cardState, requestRoute } from "../../lib/card-focus";
+import { href, navigate, onLinkClick, type Route } from "../../lib/router";
 import { t } from "../../i18n";
 import { StatusMark } from "../../ui/StatusMark";
 import { InteractionMarks, ModuleCard, useCardRenderer } from "../../core/ChatSlots";
@@ -42,6 +47,9 @@ import { ErrorNotice } from "../../ui/ErrorNotice";
 import { reportBoundary } from "../../lib/error-reports";
 import { isChunkError } from "../PageBoundary";
 import { useChatCardTapGuard, useChatTapGuardView } from "./card-tap-guard";
+import { decisionKey } from "../../lib/decision-pager";
+import { ApprovalHostChat } from "./chat-context";
+import { DecisionCardContext } from "./decision-card";
 
 /** Answers a card: the chat's cards and the overview's quick answers (Home, #4090) send through this. */
 export async function resolve(ix: Interaction, body: Record<string, unknown>, from: AnswerFrom = {}) {
@@ -126,7 +134,7 @@ const StackCount = createContext(0);
  *  which opens them all; opened, "Show first only" in the same place, which folds them back. */
 const QueueSlot = createContext<{ position: number; total: number; open: boolean; onToggle: () => void } | null>(null);
 
-export function Card({ title, titleContent, kicker, onDismiss, busy, children, footer, looking = false, cardKeys, tapGuard }: { title: string; titleContent?: React.ReactNode; kicker: string; onDismiss?: () => void; busy?: boolean; children: React.ReactNode; footer: React.ReactNode; looking?: boolean; cardKeys?: CardKeys; tapGuard?: { ref: RefObject<HTMLDivElement | null> } }) {
+export function Card({ title, titleContent, kicker, onDismiss, skip, busy, children, footer, looking = false, cardKeys, tapGuard }: { title: string; titleContent?: React.ReactNode; kicker: string; onDismiss?: () => void; skip?: { run: () => void; error?: string }; busy?: boolean; children: React.ReactNode; footer: React.ReactNode; looking?: boolean; cardKeys?: CardKeys; tapGuard?: { ref: RefObject<HTMLDivElement | null> } }) {
   const marks = useContext(CardMarks);
   const sending = useContext(SendingAnswer);
   const from = useContext(AskedFrom);
@@ -155,6 +163,23 @@ export function Card({ title, titleContent, kicker, onDismiss, busy, children, f
     card?.focus({ preventScroll: true });
   };
   const queue = useContext(QueueSlot);
+  const decision = useContext(DecisionCardContext);
+  const noSkip = decision?.skipHint;
+  // Hand back leaves the request to the computer's terminal.
+  const handBack = onDismiss && (
+    <button
+      type="button"
+      aria-label={t("chat-interactions.hand_back")}
+      onClick={onDismiss}
+      disabled={busy}
+      data-card-answer
+      className="touch-hit -ml-1.5 rounded-[6px] px-1.5 py-0.5 text-[12px] font-medium whitespace-nowrap text-ink-3 transition-colors enabled:hover:bg-hover enabled:hover:text-ink disabled:opacity-40"
+    >
+      {t("chat-interactions.hand_back")}
+    </button>
+  );
+  const bottomHandBack = !decision || (decision.task && decision.interaction.kind === "question");
+  const decisionHandBack = Boolean(decision) && !skip && !bottomHandBack;
   return (
     <div {...(cardKeys?.root ?? { tabIndex: -1 })} ref={tapGuard ? mergeRefs(tapGuard.ref, cardKeys?.root?.ref) : cardKeys?.root?.ref} data-pending-card aria-label={title} className="shrink-0 overflow-clip rounded-card bg-surface shadow-card outline-none focus-visible:ring-2 focus-visible:ring-accent" style={{ animation: `fade-up 350ms ${EASE} both` }}>
       <div className="px-3.5 pt-3 pb-2.5">
@@ -189,25 +214,22 @@ export function Card({ title, titleContent, kicker, onDismiss, busy, children, f
             </button>
           )}
         </div>
+        {decision && (
+          <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-label text-ink-2" data-decision-actions>
+            {decision.navigation}
+            {decisionHandBack && handBack}
+            {skip && <button type="button" data-card-answer="" disabled={busy}
+              onClick={skip.run} className="touch-hit enabled:hover:text-ink disabled:opacity-45">{t(skip.error ? "assistant-tasks.retry" : "chat-interactions.decision_skip_label")}</button>}
+            {noSkip && <span className="basis-full text-ink-3">{noSkip}</span>}
+            {skip?.error && <span role="alert" className="basis-full text-attention">{skip.error}</span>}
+          </div>
+        )}
         <div className="mt-2">
           {from && <p data-permission-from title={from} className="mb-2 truncate text-[12px] leading-snug text-ink-3">{from}</p>}
           {children}
         </div>
-        {/* Hand back (dismiss) leaves the request to the computer's terminal, and the hub takes no other answer for this card
-            after it: so it says so in words on a row of its own (Android's action row), never a bare × that reads as "close" */}
-        {onDismiss && (
-          <div className="mt-2 flex">
-            <button
-              type="button"
-              aria-label={t("chat-interactions.hand_back")}
-              onClick={onDismiss}
-              disabled={busy}
-              data-card-answer
-              className="touch-hit -ml-1.5 rounded-[6px] px-1.5 py-0.5 text-[12px] font-medium whitespace-nowrap text-ink-3 transition-colors enabled:hover:bg-hover enabled:hover:text-ink disabled:opacity-40"
-            >
-              {t("chat-interactions.hand_back")}
-            </button>
-          </div>
+        {handBack && bottomHandBack && (
+          <div className="mt-2 flex">{handBack}</div>
         )}
         <div ref={end} aria-hidden className="h-0" />
       </div>
@@ -301,19 +323,32 @@ export function QuestionCard({ ix, canApprove, onAnswer }: { ix: Interaction; ca
   const ime = useComposition();
   const qs = ix.questions ?? [];
   const localOnly = ix.tool_name === "persona_triage" && !canApprove;
-  const [qi, setQi] = useState(0);
-  const [picked, setPicked] = useState<Record<number, string[]>>({});
-  const [custom, setCustom] = useState<Record<number, string>>({});
+  const decision = useContext(DecisionCardContext);
+  const draftKey = decision && decisionKey(ix);
+  const version = draftKey ? JSON.stringify(qs) : "";
+  const stored = draftKey ? decision?.drafts.get(draftKey) : undefined;
+  const draft = stored?.version === version ? stored : undefined;
+  const [qi, setQi] = useState(() => draft?.page ?? 0);
+  const [picked, setPicked] = useState<Record<number, string[]>>(() => draft?.picks ?? {});
+  const [custom, setCustom] = useState<Record<number, string>>(() => draft?.custom ?? {});
   const [busy, setBusy] = useState(false);
+  const [skipError, setSkipError] = useState<string>();
   const submitting = useRef(false);
   const q = qs[qi];
   // picking on a single-select slides to the next question by itself, a beat later; going on before that (Enter, the
   // arrow) cancels the slide, or the two would advance a question each and skip one
   const slide = useRef<number | undefined>(undefined);
-  const advance = () => {
-    clearTimeout(slide.current);
-    setQi((i) => Math.min(qs.length - 1, i + 1));
+  const drafts = decision?.drafts;
+  useLayoutEffect(() => {
+    if (draftKey) drafts?.set(draftKey, { version, page: qi, picks: picked, custom });
+  }, [drafts, draftKey, version, qi, picked, custom]);
+  const clearSlide = () => clearTimeout(slide.current);
+  useEffect(() => () => clearTimeout(slide.current), [ix.id]);
+  const goTo = (next: number | ((i: number) => number)) => {
+    clearSlide();
+    setQi(next);
   };
+  const advance = () => goTo((i) => Math.min(qs.length - 1, i + 1));
   // the card's own keys (a hook, so before the early return): digits pick this question's options, Enter is what the
   // send arrow does, Esc is the card's wherever in it focus sits
   const keys = useCardKeys({
@@ -335,20 +370,33 @@ export function QuestionCard({ ix, canApprove, onAnswer }: { ix: Interaction; ca
 
   useEffect(() => {
     if (!q || busy || (!canApprove && !localOnly)) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey) return;
-      const target = e.target as HTMLElement | null;
-      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT" || target.isContentEditable)) return;
-      if (e.key >= "1" && e.key <= "9") {
-        const opt = q.options?.[Number(e.key) - 1];
-        if (!opt || (localOnly && opt.action !== "defer")) return;
-        e.preventDefault();
-        toggleRef.current(opt.label);
+    const hidden = (el: Element): boolean => {
+      for (let c: HTMLElement | null = el as HTMLElement; c; c = c.parentElement) {
+        if (c.matches("[inert],[hidden],[aria-hidden=true],[data-chat-cards].hidden") || c.style.gridTemplateRows === "0fr") return true;
+        const cs = getComputedStyle(c);
+        if (cs.display === "none" || cs.visibility === "hidden") return true;
       }
+      return false;
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || composing(e) || e.ctrlKey || e.metaKey || e.altKey || !/^[1-9]$/.test(e.key)) return;
+      const root = keys.root.ref.current;
+      if (!root?.isConnected || root.closest("fieldset[disabled]") || hidden(root)) return;
+      for (const o of document.querySelectorAll("[role=dialog],[role=alertdialog],[role=menu],[aria-modal=true],dialog[open],aside[data-side-panel]")) {
+        if (o.contains(root) || o.closest("[data-closing]") || hidden(o)) continue;
+        if (o.tagName === "ASIDE" && (root.closest("[role=dialog],[aria-modal=true]") || getComputedStyle(o).position !== "fixed")) continue;
+        return;
+      }
+      const el = e.target instanceof Element ? e.target : null;
+      if (el && (el.closest(EDITABLE) || (el as HTMLElement).isContentEditable || (el.closest("[data-card-keys]") ?? root) !== root)) return;
+      const opt = q.options?.[Number(e.key) - 1];
+      if (!opt || (localOnly && opt.action !== "defer")) return;
+      e.preventDefault();
+      toggleRef.current(opt.label);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [q, busy, canApprove, localOnly]);
+  }, [q, busy, canApprove, localOnly, keys.root.ref]);
 
   if (!q) return null;
   const looking = isDelegating(ix);
@@ -367,7 +415,9 @@ export function QuestionCard({ ix, canApprove, onAnswer }: { ix: Interaction; ca
   const send = async (directLabel?: string) => {
     if (submitting.current || directLabel === undefined && !all) return;
     submitting.current = true;
+    clearSlide();
     setBusy(true);
+    setSkipError(undefined);
     const answers: Record<string, string> = {};
     if (directLabel === undefined) {
       qs.forEach((x, i) => {
@@ -387,9 +437,25 @@ export function QuestionCard({ ix, canApprove, onAnswer }: { ix: Interaction; ca
     }
   };
 
+  const canSkip = Boolean(decision && ix.can_cancel && canApprove && !onAnswer);
+  const skip = async () => {
+    if (!canSkip || submitting.current) return;
+    submitting.current = true;
+    clearSlide();
+    setBusy(true);
+    try {
+      const result = await answerCard(ix, { cancel: true });
+      setSkipError(result.ok ? undefined : result.error);
+    } finally {
+      submitting.current = false;
+      setBusy(false);
+    }
+  };
+
   const toggle = (label: string) => {
     if (submitting.current) return;
     if (localOnly && !q.options?.some((o) => o.label === label && o.action === "defer")) return;
+    clearSlide();
     const singleChoice = qs.length === 1 && !q.multi_select;
     const hasCustomAnswer = singleChoice && Boolean(custom[qi]?.trim());
     setCustom((c) => ({ ...c, [qi]: "" }));
@@ -410,14 +476,18 @@ export function QuestionCard({ ix, canApprove, onAnswer }: { ix: Interaction; ca
       looking={looking}
       cardKeys={keys}
       tapGuard={tapGuard}
-      onDismiss={onAnswer ? undefined : () => resolve(ix, { dismiss: true })}
+      onDismiss={onAnswer || ix.no_hand_back ? undefined : () => {
+        clearSlide();
+        void resolve(ix, { dismiss: true });
+      }}
+      skip={canSkip ? { run: skip, error: skipError } : undefined}
       busy={busy}
       footer={
         <>
           <span className="flex items-center gap-2">
             {qs.length > 1 && (
               <>
-                <button type="button" aria-label={t("chat-interactions.previous_question")} disabled={qi === 0} onClick={() => setQi(qi - 1)} className="touch-hit flex size-6 items-center justify-center rounded-[5px] text-ink-3 enabled:hover:bg-hover disabled:opacity-35">
+                <button type="button" aria-label={t("chat-interactions.previous_question")} disabled={qi === 0} onClick={() => goTo(qi - 1)} className="touch-hit flex size-6 items-center justify-center rounded-[5px] text-ink-3 enabled:hover:bg-hover disabled:opacity-35">
                   <Icon name="chevronLeft" size={14} stroke={2.2} />
                 </button>
                 <span className="flex items-center gap-1">
@@ -426,13 +496,13 @@ export function QuestionCard({ ix, canApprove, onAnswer }: { ix: Interaction; ca
                       key={i}
                       type="button"
                       aria-label={t("chat-interactions.question_n", { n: i + 1 })}
-                      onClick={() => setQi(i)}
+                      onClick={() => goTo(i)}
                       className="rounded-full transition-all duration-300"
                       style={i === qi ? { width: 9, height: 9, border: "2.5px solid var(--ink)" } : answered(i) ? { width: 7, height: 7, background: "var(--ink-3)" } : { width: 7, height: 7, border: "1.5px solid var(--ink-3)" }}
                     />
                   ))}
                 </span>
-                <button type="button" aria-label={t("chat-interactions.next_question")} disabled={last} onClick={() => setQi(qi + 1)} className="touch-hit flex size-6 items-center justify-center rounded-[5px] text-ink-3 enabled:hover:bg-hover disabled:opacity-35">
+                <button type="button" aria-label={t("chat-interactions.next_question")} disabled={last} onClick={() => goTo(qi + 1)} className="touch-hit flex size-6 items-center justify-center rounded-[5px] text-ink-3 enabled:hover:bg-hover disabled:opacity-35">
                   <Icon name="chevronRight" size={14} stroke={2.2} />
                 </button>
               </>
@@ -477,12 +547,14 @@ export function QuestionCard({ ix, canApprove, onAnswer }: { ix: Interaction; ca
           <input
             value={custom[qi] ?? ""}
             disabled={localOnly}
+            onFocus={clearSlide}
             onChange={(e) => {
+              clearSlide();
               setCustom((c) => ({ ...c, [qi]: e.target.value }));
               if (e.target.value) setPicked((p) => ({ ...p, [qi]: [] }));
             }}
             {...ime.handlers}
-            onKeyDown={(e) => e.key === "Enter" && !ime.busy(e.nativeEvent) && (last ? all && void send() : answered(qi) && setQi(qi + 1))}
+            onKeyDown={(e) => e.key === "Enter" && !ime.busy(e.nativeEvent) && (last ? all && void send() : answered(qi) && allowed(qi) && advance())}
             placeholder={t("chat-interactions.custom_placeholder")}
             aria-label={t("chat-interactions.custom_answer")}
             // focused in a box that scrolls, it lands clear of the card's sticky answer row below and of a sticky title
@@ -527,7 +599,7 @@ function PlanCard({ ix }: { ix: Interaction }) {
       title={t("chat-interactions.plan_title")}
       cardKeys={keys}
       tapGuard={tapGuard}
-      onDismiss={() => go({ dismiss: true })}
+      onDismiss={ix.no_hand_back ? undefined : () => go({ dismiss: true })}
       busy={busy}
       footer={
         rejecting ? (
@@ -578,6 +650,9 @@ function PlanCard({ ix }: { ix: Interaction }) {
 // The complete tool-approval card loads with the first permission interaction, keeping its optional clarification UI
 // and permission editor out of the first screen. Its slot stays identifiable while the chunk loads or cannot load.
 const PermissionCard = lazyPage(() => import("./PermissionCard").then((m) => m.PermissionCard));
+// A card the assistant answered for the user (its "Change answer"): drawn only after such an answer, so its chunk is off
+// the first screen and loads with the first one (the idle tier has no room for it).
+const DelegatedCard = lazyPage(() => import("./Delegated").then((m) => m.DelegatedCard));
 
 export function PermissionCardLoading({ ix }: { ix: Interaction }) {
   return (
@@ -589,8 +664,7 @@ export function PermissionCardLoading({ ix }: { ix: Interaction }) {
 
 /** A repeated cached import failure gets one full reload per card and tab session. The marker survives that reload;
  *  if the chunk is still unavailable, the card keeps its local Retry instead of entering a reload loop. */
-function reloadPermissionChunk(id: string) {
-  const key = `permission-chunk-reload:${id}`;
+function reloadCardChunk(key: string) {
   try {
     if (sessionStorage.getItem(key)) return;
     sessionStorage.setItem(key, "1");
@@ -613,7 +687,7 @@ export class PermissionCardFrame extends Component<{ ix: Interaction; children?:
   componentDidCatch(error: unknown, info: ErrorInfo) {
     const chunk = isChunkError(error);
     reportBoundary(error, "permission_card", chunk, info.componentStack);
-    if (chunk && this.failures++) reloadPermissionChunk(this.props.ix.id);
+    if (chunk && this.failures++) reloadCardChunk(`permission-chunk-reload:${this.props.ix.id}`);
   }
 
   render() {
@@ -627,12 +701,40 @@ export class PermissionCardFrame extends Component<{ ix: Interaction; children?:
         </Card>
       );
     }
-    return <Suspense fallback={<PermissionCardLoading ix={ix} />}>{children ?? <PermissionCard ix={ix} />}</Suspense>;
+    return <Suspense fallback={<PermissionCardLoading ix={ix} />}>{children ?? (ix.tool_name === "Bash" ? <BashPermissionCard ix={ix} /> : <PermissionCard ix={ix} />)}</Suspense>;
+  }
+}
+
+/** The same for a card the assistant answered for the user: its chunk loads with the first such answer, and a failed
+ *  load keeps a Retry in its slot instead of taking the chat (and the cards beside it) down to the page boundary. */
+export class DelegatedCardFrame extends Component<{ d: DelegatedAnswer; children?: ReactNode }, { error: unknown }> {
+  state = { error: null as unknown };
+  failures = 0;
+
+  static getDerivedStateFromError(error: unknown) {
+    return { error };
+  }
+
+  componentDidCatch(error: unknown, info: ErrorInfo) {
+    const chunk = isChunkError(error);
+    reportBoundary(error, "delegated_card", chunk, info.componentStack);
+    if (chunk && this.failures++) reloadCardChunk(`delegated-chunk-reload:${this.props.d.ix.id}`);
+  }
+
+  render() {
+    const { d, children } = this.props;
+    if (this.state.error) {
+      return (
+        <ErrorNotice role="alert" message={t("chat-fulltext.failed")}
+          actions={<Button size="sm" onClick={() => this.setState({ error: null })}>{t("app.retry")}</Button>} />
+      );
+    }
+    return <Suspense fallback={null}>{children ?? <DelegatedCard d={d} />}</Suspense>;
   }
 }
 
 /** A terminal dialog's words under its question (#6638): at most six lines in view, the rest a scroll inside them. */
-const DETAIL_FOLD = "mb-2 max-h-[6lh] text-[12.5px] leading-relaxed whitespace-pre-wrap text-ink-2";
+export const DETAIL_FOLD = "mb-2 max-h-[6lh] text-[12.5px] leading-relaxed whitespace-pre-wrap text-ink-2";
 
 export const CODE_BOX = "max-h-48 overflow-auto rounded-[8px] bg-inset px-2.5 py-2 font-mono text-[11.5px] leading-[1.6] whitespace-pre-wrap text-ink-2 shadow-hairline";
 
@@ -650,6 +752,44 @@ export function permissionFrom(ix: Pick<Interaction, "agent_id" | "agent_type" |
   return ix.folded_under && ix.folded_as === "worker" ? t("lib-elicitation.from_worker", { agent }) : t("lib-elicitation.from_subagent", { agent });
 }
 
+/** Link the request to the chat that displays it, including a folded child's card on its parent's page. */
+function BashPermissionCard({ ix: card }: { ix: Interaction }) {
+  // A main-chat display copy belongs to this card for answering, but its source is the original request.
+  const original = useStore((s) => card.mirror_of
+    ? s.interactions.find((other) => other.id === card.mirror_of && (other.manager ?? "") === (card.manager ?? ""))
+    : card);
+  const ix = original ?? card;
+  const host = useContext(ApprovalHostChat);
+  const child = useChildRow(ix.machine_id, ix.session_id);
+  const session = useStore(() => getSession(ix.machine_id, ix.session_id)) ?? child;
+  const machine = useStore((s) => s.machines.find((m) => m.id === ix.machine_id)?.name);
+  const home = requestRoute(ix);
+  const to = useStore((s) => {
+    if (!original || !ix.machine_id || !ix.session_id || session?.deleted || home.name !== "session") return undefined;
+    const row = home.mid === ix.machine_id && home.sid === ix.session_id ? session : getSession(home.mid, home.sid);
+    if (row?.deleted) return undefined;
+    const route = conversationRoute(home.mid, home.sid, s.sessions, s.assistant, row);
+    if (route.name === "session") return { ...route, view: "chat" } as const;
+    return route.name === "persona" && s.assistant?.machine_id !== home.mid ? { ...route, mid: home.mid } : route;
+  });
+  const reported = session && sessionAgent(session);
+  const engine = ix.agent?.trim() || reported?.agent;
+  const label = ix.agent_label?.trim() || reported?.label;
+  const agent = session?.agent_name?.trim() || (engine ? agentName(engine, label) : label);
+  const origin = [agent, machine].filter(Boolean).join(" · ") || ix.machine_id;
+  const title = ix.session_title?.trim() || (session ? sessionTitle(session) : t("lib-format.untitled_session"));
+  const sameChat = host?.mid === ix.machine_id && host?.sid === ix.session_id;
+  const childLabel = permissionFrom(ix);
+  const sessionLabel = [title, childLabel].filter(Boolean).join(" · ");
+  const sourceLabel = sameChat || ix.folded_under ? childLabel
+    : origin ? t("chat-interactions.bash_source", { origin, session: sessionLabel }) : sessionLabel;
+  const sourceHref = to && href(to);
+  return <PermissionCard ix={card} sourceLabel={original ? sourceLabel : card.session_title} sourceHref={sourceHref} onOpenSource={to && (() => {
+    const samePage = sourceHref === location.pathname + location.search;
+    navigate(to, samePage, { ...(samePage ? history.state : null), ...cardState(ix.id) });
+  })} />;
+}
+
 /**
  * The assistant's password card (#1137, #1581): what runs where, every command verbatim and read-only, the password
  * field, Decline and Run. The password lives only in this card's state and its input: emptied as Run sends it, on
@@ -659,19 +799,35 @@ export function permissionFrom(ix: Pick<Interaction, "agent_id" | "agent_type" |
  */
 const ownerCardsSeenSent = new Set<string>();
 
-/** Report once when an unseen owner-only timed card is displayed so the server can start its post-view countdown. */
-function useOwnerCardSeen(ix: Interaction) {
+/** Report once when an unseen owner-only timed card is displayed in a visible tab so the server can start its post-view countdown. */
+function useOwnerCardSeen(ix: Interaction, active: boolean) {
+  const conn = useStore((s) => s.conn);
   useEffect(() => {
-    if (!ix.seen_ttl_seconds || ix.seen_at || ownerCardsSeenSent.has(ix.id)) return;
-    ownerCardsSeenSent.add(ix.id);
-    void fetch(`/api/v1/interactions/${encodeURIComponent(ix.id)}/seen`, { method: "POST" }).catch(() => {
-      ownerCardsSeenSent.delete(ix.id);
-    });
-  }, [ix.id, ix.seen_at, ix.seen_ttl_seconds]);
+    if (!active || !ix.seen_ttl_seconds || ix.seen_at || conn === "offline" || ownerCardsSeenSent.has(ix.id)) return;
+    const send = () => {
+      if (ownerCardsSeenSent.has(ix.id)) return;
+      ownerCardsSeenSent.add(ix.id);
+      void api(`/interactions/${enc(ix.id)}/seen`, { method: "POST" }).catch((err) => {
+        if (!(err instanceof ApiError) || err.status === 401 || err.status === 408 || err.status === 429 || err.status >= 500) {
+          ownerCardsSeenSent.delete(ix.id);
+        }
+      });
+    };
+    if (typeof document === "undefined" || document.visibilityState !== "hidden") {
+      send();
+      return;
+    }
+    const onVisible = () => {
+      if (document.visibilityState === "hidden") return;
+      document.removeEventListener("visibilitychange", onVisible);
+      send();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => document.removeEventListener("visibilitychange", onVisible);
+  }, [active, ix.id, ix.seen_at, ix.seen_ttl_seconds, conn]);
 }
 
 function SecretRunCard({ ix }: { ix: Interaction }) {
-  useOwnerCardSeen(ix);
   const [busy, setBusy] = useState<"run" | "decline" | null>(null);
   const [password, setPassword] = useState("");
   const input = useRef<HTMLInputElement>(null);
@@ -773,7 +929,6 @@ function SecretRunCard({ ix }: { ix: Interaction }) {
  * each variable with the item it comes from, the Agent and its computer, where it runs and what it is asked.
  */
 function SecretHandoffCard({ ix }: { ix: Interaction }) {
-  useOwnerCardSeen(ix);
   const [busy, setBusy] = useState<"allow" | "always" | "deny" | null>(null);
   const keys = useCardKeys();
   const tapGuard = useChatCardTapGuard(ix);
@@ -782,9 +937,7 @@ function SecretHandoffCard({ ix }: { ix: Interaction }) {
   const ready = variables.length > 0;
   const go = async (body: Record<string, unknown>, key: "allow" | "always" | "deny") => {
     setBusy(key);
-    const r = await answerCard(ix, body, { handoffCard: true });
-    if (!r.ok) toast(r.error, "error");
-    else if (r.already) toast(t("chat-interactions.already_answered"), "info");
+    await resolve(ix, body, { handoffCard: true });
     setBusy(null);
   };
   const lead = agent
@@ -895,7 +1048,7 @@ function SupervisorHeldCard({ ix }: { ix: Interaction }) {
 function ScreenCard({ ix }: { ix: Interaction }) {
   // The hub sets `command` only on a shell command's permission prompt (one choice, no free-text field).
   const plain = <PlainScreenCard ix={ix} />;
-  return ix.dialog?.command ? <Suspense fallback={plain}><CommandScreenCard ix={ix} /></Suspense> : plain;
+  return isCommandPrompt(ix.dialog) ? <Suspense fallback={<fieldset disabled className="contents">{plain}</fieldset>}><CommandScreenCard ix={ix} /></Suspense> : plain;
 }
 
 function PlainScreenCard({ ix }: { ix: Interaction }) {
@@ -939,7 +1092,7 @@ function PlainScreenCard({ ix }: { ix: Interaction }) {
       title={d?.question || t("chat-interactions.screen_title")}
       cardKeys={keys}
       tapGuard={tapGuard}
-      onDismiss={() => go({ dismiss: true }, "dismiss")}
+      onDismiss={ix.no_hand_back ? undefined : () => go({ dismiss: true }, "dismiss")}
       busy={busy !== null}
       footer={<div className="flex w-full min-w-0 flex-col gap-2">
         <div className="flex min-w-0 items-center gap-2">
@@ -1059,7 +1212,7 @@ function MultiScreenCard({ ix }: { ix: Interaction }) {
       title={d.question || t("chat-interactions.multi_title")}
       cardKeys={keys}
       tapGuard={tapGuard}
-      onDismiss={() => go({ dismiss: true }, "dismiss")}
+      onDismiss={ix.no_hand_back ? undefined : () => go({ dismiss: true }, "dismiss")}
       busy={busy !== null}
       footer={
         <>
@@ -1083,7 +1236,7 @@ function MultiScreenCard({ ix }: { ix: Interaction }) {
     >
       {d.detail && <ScrollFold className={DETAIL_FOLD} data-screen-detail>{d.detail}</ScrollFold>}
       <div className="flex flex-col gap-0.5">
-        {options.filter((o) => !o.kind).map((o, i) => (
+        {plain.map((o, i) => (
           <button
             key={o.key}
             type="button"
@@ -1165,7 +1318,7 @@ function ElicitationCard({ ix }: { ix: Interaction }) {
       title={url ? t("chat-interactions.url_title") : t("chat-interactions.form_title")}
       cardKeys={keys}
       tapGuard={tapGuard}
-      onDismiss={() => go({ dismiss: true }, "dismiss")}
+      onDismiss={ix.no_hand_back ? undefined : () => go({ dismiss: true }, "dismiss")}
       busy={busy !== null}
       footer={
         <>
@@ -1461,11 +1614,13 @@ export function InteractionCard({ ix }: { ix: Interaction }) {
   const { pending, line } = usePendingLine(ix);
   // a card a task's supervisor holds is not the user's yet: what it asks, read-only, never its answers
   const held = supervisorHeld(ix);
+  useOwnerCardSeen(ix, !held);
   const renderer = useCardRenderer(ix.kind);
+  const decision = useContext(DecisionCardContext);
   const card = held ? <SupervisorHeldCard key={ix.id} ix={ix} />
     : isSessionReview(ix) ? <SessionReviewCard key={ix.id} ix={ix} />
     : ix.kind === "question" && ix.tool_name === "persona_tool_loop" ? <ToolLoopCard key={ix.id} ix={ix} />
-    : ix.kind === "question" ? <QuestionCard ix={ix} canApprove={canApprove} />
+    : ix.kind === "question" ? <QuestionCard key={decision ? JSON.stringify(ix.questions ?? []) : undefined} ix={ix} canApprove={canApprove} />
     : ix.kind === "plan" ? <PlanCard ix={ix} />
     : isSecretRun(ix) ? <SecretRunCard key={ix.id} ix={ix} />
     : isSecretHandoff(ix) ? <SecretHandoffCard key={ix.id} ix={ix} />
@@ -1474,10 +1629,13 @@ export function InteractionCard({ ix }: { ix: Interaction }) {
     // a kind the core has no card for, drawn by the module that names it (core/module-host.ts `cardRenderers`)
     : renderer ? <ModuleCard key={ix.id} module={renderer} interaction={ix} /> : <ScreenCard ix={ix} />;
   const marks = <InteractionMarks interaction={ix} />;
-  // a permission card says it in its body (PermissionBody); a secret run's or hand-off's card has none, so it says it here
-  const from = ix.folded_under && (ix.kind !== "permission" || isSecretRun(ix) || isSecretHandoff(ix)) ? permissionFrom(ix) : "";
+  // a permission card says it in its body (PermissionBody); a secret run's, hand-off's or command input's card has none,
+  // so it says it here
+  const from = ix.folded_under && (ix.kind !== "permission" || isSecretRun(ix) || isSecretHandoff(ix) || isCommandInput(ix)) ? permissionFrom(ix) : "";
   // what it asks in one line, as the folded cards' line says it (the command of a tool approval, a question)
   const about = plainMarkdown(cardLine(ix)).replace(/\s+/g, " ").trim();
+  const disabled = pending || (!canApprove && !managerWork);
+  const separateNavigation = decision && (disabled || Boolean(renderer && ix.kind === "screen"));
   // data-card: which card this is, for the sync scenarios (spec/fixtures/sync); `contents` keeps the layout as it was.
   // The fieldset is always there (switching it in would remount the card): disabled, it stops every answer and the
   // card's keys (lib/card-keys.ts) while the session can't be approved here or an answer is on its way. A manager work
@@ -1489,7 +1647,10 @@ export function InteractionCard({ ix }: { ix: Interaction }) {
           <AskedFrom.Provider value={from}>
             <CardAbout.Provider value={about}>
             {/* a question a supervisor passed up may carry a suggested rule: its line goes under the card (#5802) */}
-            <fieldset disabled={pending || (!canApprove && !managerWork)} className={canApprove ? "contents" : undefined}>{card}</fieldset>
+            {separateNavigation && <div className="mb-1 flex items-center gap-3 px-1 text-label text-ink-2">{decision.navigation}</div>}
+            <DecisionCardContext.Provider value={separateNavigation ? { ...decision, navigation: undefined } : decision}>
+              <fieldset disabled={disabled} className={canApprove ? "contents" : undefined}>{card}</fieldset>
+            </DecisionCardContext.Provider>
             {/* a manager work card still takes its local defer and dismiss here: no "can't answer here" line */}
             {block && !managerWork && !held && <Suspense fallback={null}><CardBlockedLine ix={ix} block={block} /></Suspense>}
             {!held && underCard.line?.(canApprove ? ix : { ...ix, disabled: true })}
@@ -1556,7 +1717,7 @@ export function PendingCards({ interactions, answered, delegated = [], offerNext
   if (!count && !answered.length && !delegated.length) return null;
   const shown = showsAnswered({ narrow, keyboard, open, short });
   const done = shown
-    ? [...delegated.map((d) => <DelegatedCard key={d.ix.id} d={d} />), ...(answered.length ? [<AnsweredSummary key="answered" answered={answered} />] : [])]
+    ? [...delegated.map((d) => <DelegatedCardFrame key={d.ix.id} d={d} />), ...(answered.length ? [<AnsweredSummary key="answered" answered={answered} />] : [])]
     : [];
   // the cut-off count only while all the cards are opened: a stack folded to its first says where it stands instead (the
   // position chip). Each card has its own keyed provider, so a card moving up to first as the one above it goes keeps

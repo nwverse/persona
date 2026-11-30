@@ -27,6 +27,7 @@ vi.mock("react-dom", async (original) => ({ ...(await original<typeof import("re
 const launched = vi.hoisted(() => [] as Record<string, unknown>[]);
 vi.mock("../lib/new-agent", async (original) => ({ ...(await original<typeof import("../lib/new-agent")>()), launchAgent: (input: Record<string, unknown>) => { launched.push(input); return "local-1"; } }));
 
+import { clearExecutionCatalogCache, type ExecutionCatalog } from "../lib/execution";
 import { NewAgent } from "./NewAgent";
 import { t } from "../i18n";
 import type { PickerTier } from "../lib/launcher-models";
@@ -58,6 +59,7 @@ let failList = "";
 let failLaunchersOf = "";
 let workspaceRows: HostWorkspace[] = [];
 let tiers: PickerTier[] = [];
+let executionCatalog: ExecutionCatalog | null = null;
 let wideScreen = false;
 const asked: string[] = [];
 
@@ -86,6 +88,9 @@ const key = (el: Element, k: string) => act(() => { el.dispatchEvent(new Keyboar
 
 beforeEach(() => {
   resetModelListsForTests();
+  clearExecutionCatalogCache();
+  executionCatalog = null;
+  state.features = [];
   state.machines = [{ id: "mac", name: "Mac", online: true }, { id: "studio", name: "Studio", online: true }];
   launched.length = 0;
   effective = PURPOSE.purpose.effective;
@@ -108,6 +113,8 @@ beforeEach(() => {
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
     const url = String(input);
     asked.push(url);
+    if (url.includes("/execution/catalog")) return json(executionCatalog);
+    if (url.includes("/execution/validate")) return json({ spec: {}, level: "allowed", recommended: true });
     if (url.endsWith("/workspaces")) return json({ workspaces: workspaceRows });
     if (url.includes("/model-config/purposes/")) return json({ ...PURPOSE, purpose: { ...PURPOSE.purpose, effective } });
     const list = /\/machines\/([^/]+)\/launchers\/([^/?]+)\/models/.exec(url);
@@ -172,17 +179,52 @@ async function slide(k: string) {
 const start = () => act(() => button("启动").click());
 
 describe("New agent's model panel (#5104)", () => {
+  it.each([false, true])("refreshes the open provider's catalog in place (wide: %s)", async (wide) => {
+    wideScreen = wide;
+    await open();
+    await openPanel();
+    if (wide) act(() => q<HTMLButtonElement>('[data-panel-side="agy"]')!.click());
+    const providerName = "Antigravity CLI";
+    const group = q(`[data-panel-section="provider"][aria-label="${providerName}"]`)!;
+    expect(group).not.toBeNull();
+    const refreshLabel = t("ui-modelpanel.refresh_provider_models", { provider: providerName });
+    const refresh = () => group.querySelector<HTMLButtonElement>(`button[aria-label="${refreshLabel}"]`)!;
+    const fetchBefore = vi.mocked(fetch).getMockImplementation()!;
+    let answer!: (response: Response) => void;
+    const reply = new Promise<Response>((resolve) => { answer = resolve; });
+    const forced = vi.fn(() => reply);
+    vi.mocked(fetch).mockImplementation((input, init) => {
+      const url = new URL(String(input), "http://localhost");
+      return url.pathname.endsWith("/launchers/agy/models") && url.searchParams.get("refresh") === "1"
+        ? forced() : fetchBefore(input, init);
+    });
+
+    expect(group.textContent).toContain("Example");
+    expect(asked.some((url) => url.includes("refresh=1"))).toBe(false);
+    await act(async () => refresh().click());
+    expect(forced).toHaveBeenCalledTimes(1);
+    expect(refresh().disabled).toBe(true);
+    expect(group.querySelector('[role="status"]')?.textContent).toBe(t("ui-modelpanel.loading"));
+    expect(group.textContent).toContain("Example");
+
+    await act(async () => answer(json({ agent: "agy", models: [{ id: "fresh", name: "Fresh model" }] })));
+    expect(group.textContent).toContain("Fresh model");
+    expect(group.textContent).not.toContain("Example");
+    expect(refresh().disabled).toBe(false);
+  });
+
   it("left alone, follows Model settings: nothing of the model is sent, the pill names what they run with the engine's mark", async () => {
     await open();
-    expect(pill().title).toBe("Claude Code · Opus 5.5 · claude · High");
+    expect(pill().title).toBe("Claude Code · Opus 5.5 · High");
     expect(pill().querySelector("[data-pill-engine]")!.getAttribute("data-pill-engine")).toBe("claude");
     await openPanel();
     expect(follow().getAttribute("aria-pressed")).toBe("true");
-    expect(follow().textContent).toBe("跟随模型配置claude · Opus 5.5 · High");
+    expect(follow().textContent).toBe("跟随模型配置Claude Code · Opus 5.5 · High");
     // the row lit is the launcher's Default row, named after the model the settings run
     const lit = row("model:claude\ndefault");
     expect(lit.getAttribute("aria-pressed")).toBe("true");
-    expect(lit.textContent).toContain("默认：Opus 5.5");
+    expect(lit.textContent).toContain("跟随 Agents 设置");
+    expect(lit.textContent).toContain("Opus 5.5");
     act(() => pill().click());
     start();
     expect(launched).toHaveLength(1);
@@ -200,7 +242,7 @@ describe("New agent's model panel (#5104)", () => {
     await flush();
     expect(panel()).toBeNull();
     // nothing sent for the effort: the pill says the one Model settings starts it with
-    expect(pill().title).toBe("Claude Code · Sonnet 5 · claude · High");
+    expect(pill().title).toBe("Claude Code · Sonnet 5 · High");
     await openPanel();
     expect(follow().getAttribute("aria-pressed")).toBe("false");
     expect(row("model:claude\nsonnet").getAttribute("aria-pressed")).toBe("true");
@@ -219,7 +261,7 @@ describe("New agent's model panel (#5104)", () => {
     act(() => follow().click());
     await flush();
     expect(panel()).toBeNull();
-    expect(pill().title).toBe("Claude Code · Opus 5.5 · claude · High");
+    expect(pill().title).toBe("Claude Code · Opus 5.5 · High");
     start();
     expect(launched[0]?.launcher).toBe("");
     expect(launched[0]?.model).toBeUndefined();
@@ -355,11 +397,11 @@ describe("New agent's model panel (#5104)", () => {
     await customize("model:relay\ngpt-5.5");
     const engines = [...flyout()!.querySelectorAll<HTMLButtonElement>("[data-engine-choice]")];
     expect(engines.map((b) => [b.dataset.engineChoice, b.getAttribute("aria-pressed")])).toEqual([["claude", "true"], ["codex", "false"]]);
-    expect(engines[1].title).toBe("通过 codex 运行");
+    expect(engines[1].title).toBe("通过 Codex 运行");
     act(() => engines[1].click());
     await flush();
     expect(panel()).toBeNull();
-    expect(pill().title).toBe("Codex · GPT 5.5 · codex");
+    expect(pill().title).toBe("Codex · GPT 5.5");
     expect(pill().querySelector("[data-pill-engine]")!.getAttribute("data-pill-engine")).toBe("codex");
     start();
     expect(launched[0]).toMatchObject({ launcher: "codex", model: "gpt-5.5" });
@@ -384,8 +426,8 @@ describe("New agent's model panel (#5104)", () => {
     expect(pill().title).toContain("only-mac");
     act(() => machineChip("Studio").click());
     await flush();
-    expect(q("[data-testid=new-agent-dropped]")!.textContent).toBe("Studio 上用不了 only-mac，已换回这台电脑的默认设置。");
-    expect(pill().title).toBe("Claude Code · Opus 5.5 · claude · High");
+    expect(q("[data-testid=new-agent-dropped]")!.textContent).toBe("only-mac 无法在 Studio 上运行，已改用这台电脑的默认设置。");
+    expect(pill().title).toBe("Claude Code · Opus 5.5 · High");
     // a pick on this computer takes the note away
     await pick("model:claude\nsonnet");
     expect(q("[data-testid=new-agent-dropped]")).toBeNull();
@@ -433,6 +475,25 @@ describe("New agent's model panel (#5104)", () => {
     }
   });
 
+  it.each([false, true])("submits arbitrary IDs through a passthrough channel after discovery (wide=%s)", async (wide) => {
+    wideScreen = wide;
+    executionCatalog = {
+      runtimes: [{ runtime: "claude" }], machines: [],
+      channels: [{ name: "gateway", display_name: "Team gateway", kind: "managed", runtimes: ["claude"], model_policy: { mode: "passthrough" }, models: [{ canonical: "listed-model", name: "Recommended model" }] }],
+    };
+    await open();
+    await openPanel();
+    type(panel()!.querySelector<HTMLInputElement>("input")!, "vendor/unlisted-model");
+    await flush();
+    const typed = row("typed:execution:gateway:claude\nvendor/unlisted-model");
+    expect(typed).toBeTruthy();
+    act(() => typed.click());
+    await flush();
+    if (panel()) { act(() => pill().click()); await flush(); }
+    start();
+    expect(launched[0]).toMatchObject({ launcher: "", runtime: "claude", channel: "gateway", model: "vendor/unlisted-model" });
+  });
+
   it("sends a model ID typed in the search (Enter picks its “Use …” row)", async () => {
     await open();
     await openPanel();
@@ -461,7 +522,7 @@ describe("New agent's model panel (#5104)", () => {
     failList = "claude";
     await open();
     expect(pill().dataset.modelPill).toBe("failed");
-    expect(q("[data-testid=new-agent-models-failed]")!.textContent).toBe("没读到模型列表，仍可以用默认模型启动");
+    expect(q("[data-testid=new-agent-models-failed]")!.textContent).toBe("无法加载模型列表，仍可使用默认模型启动。");
     start();
     expect(launched[0]).toMatchObject({ machineId: "mac", launcher: "" });
     expect(launched[0].model).toBeUndefined();
@@ -486,11 +547,11 @@ describe("Codex reasoning effort in New Agent (#13764)", () => {
     LISTS.codex = codexCatalog;
     localStorage.setItem("new.mode.mac", "plan");
     await open();
-    await pick("model:codex\ngpt-5.5");
-    expect(pill().title).toBe("Codex · 5.5 · codex");
+    await pick("model:codex\ndefault");
+    expect(pill().title).toBe("Codex · GPT-5.5");
     expect(radio("计划模式")).toBeUndefined();
     await openPanel();
-    await customize("model:codex\ngpt-5.5");
+    await customize("model:codex\ndefault");
     expect(flyout()!.querySelector('[role="slider"]')!.getAttribute("aria-valuetext")).toBe("模型默认");
     act(() => pill().click());
     start();
@@ -513,11 +574,11 @@ describe("Codex reasoning effort in New Agent (#13764)", () => {
     expect(slider.getAttribute("aria-valuetext")).toBe("模型默认");
     // End lands on the highest reported level ("high"), never an unreported level like "max".
     await slide("End");
-    expect(pill().title).toBe("Codex · GPT-5.5 Mini · codex · High");
+    expect(pill().title).toBe("Codex · GPT-5.5 Mini · High");
     if (reset) {
       act(() => button("恢复推荐").click());
       await flush();
-      expect(pill().title).toBe("Codex · GPT-5.5 Mini · codex");
+      expect(pill().title).toBe("Codex · GPT-5.5 Mini");
       expect(flyout()!.querySelector('[role="slider"]')!.getAttribute("aria-valuetext")).toBe("模型默认");
     }
     act(() => pill().click());
@@ -564,10 +625,10 @@ describe("Codex reasoning effort in New Agent (#13764)", () => {
     // Explicitly selecting "medium" sends effort: "medium" to override Codex's config.toml.
     act(() => levelButtons.find((b) => b.dataset.panelLevel === "medium")!.click());
     await flush();
-    expect(pill().title).toBe("Codex · 5.5 · codex · Medium");
+    expect(pill().title).toBe("Codex · GPT-5.5 · Medium");
     act(() => pill().click());
     start();
-    expect(launched[0]).toMatchObject({ launcher: "codex", agentType: "codex", inlinePrompt: true, effort: "medium" });
+    expect(launched[0]).toMatchObject({ launcher: "codex", agentType: "codex", inlinePrompt: true, model: "gpt-5.5", effort: "medium" });
   });
 
   it("preserves a Codex preset's reported effort while its model catalog loads", async () => {
@@ -575,8 +636,115 @@ describe("Codex reasoning effort in New Agent (#13764)", () => {
     tiers = [{ name: "codex-deep", launcher: "codex", model: "gpt-5.5-mini", effort: "high" }];
     await open();
     await pick("preset:codex-deep");
-    expect(pill().title).toBe("Codex · GPT-5.5 Mini · codex · High");
+    expect(pill().title).toBe("Codex · GPT-5.5 Mini · High");
     start();
     expect(launched[0]).toMatchObject({ launcher: "codex", agentType: "codex", inlinePrompt: true, model: "gpt-5.5-mini", effort: "high" });
+  });
+});
+
+describe("Codex start speed", () => {
+  const catalog = LISTS.codex;
+  const tiers = [{ id: "priority", name: "Fast" }, { id: "ultrafast", name: "Ultrafast" }];
+  const speedButton = (id: string) => q<HTMLButtonElement>(`[data-panel-speed="${id}"]`)!;
+
+  function offerSpeed(hub: boolean, node: boolean) {
+    state.features = hub ? ["session_start_service_tier"] : [];
+    LISTS.codex = {
+      agent: "codex",
+      supports_start_service_tier: node,
+      models: [
+        { id: "gpt-5.5", name: "GPT-5.5", default: true, service_tiers: tiers },
+        { id: "gpt-5.5-mini", name: "GPT-5.5 Mini" },
+      ],
+    };
+  }
+
+  afterEach(() => { LISTS.codex = catalog; });
+
+  it.each([[false, "fast", "priority"], [true, "ultrafast", "ultrafast"]] as const)(
+    "applies the selected tier in the narrow flyout or wide footer (wide=%s)", async (wide, speed, tier) => {
+      wideScreen = wide;
+      offerSpeed(true, true);
+      await open();
+      if (!wide) {
+        await pick("model:codex\ngpt-5.5");
+        await openPanel();
+        await customize("model:codex\ngpt-5.5");
+      } else {
+        await openPanel();
+        act(() => q<HTMLButtonElement>('[data-panel-side="codex"]')!.click());
+        await flush();
+        act(() => row("model:codex\ngpt-5.5").click());
+      }
+      await act(async () => vi.dynamicImportSettled());
+      await flush();
+      expect(speedButton("standard").getAttribute("aria-pressed")).toBe("true");
+      act(() => speedButton(speed).click());
+      expect(speedButton(speed).getAttribute("aria-pressed")).toBe("true");
+      if (!wide) {
+        act(() => button("恢复推荐").click());
+        expect(speedButton("standard").getAttribute("aria-pressed")).toBe("true");
+        act(() => speedButton(speed).click());
+      }
+      act(() => pill().click());
+      start();
+      expect(launched[0]).toMatchObject({ launcher: "codex", serviceTier: tier });
+    },
+  );
+
+  it.each([[false, true], [true, false]])("hides speed for older peers (hub=%s, node=%s)", async (hub, node) => {
+    offerSpeed(hub, node);
+    await open();
+    await pick("model:codex\ngpt-5.5");
+    await openPanel();
+    await customize("model:codex\ngpt-5.5");
+    expect(q("[data-panel-speed]")).toBeNull();
+    act(() => pill().click());
+    start();
+    expect(launched[0].serviceTier).toBeUndefined();
+  });
+
+  it("distinguishes Follow launcher default from pinning a concrete default model on Codex", async () => {
+    const prev = LISTS.codex;
+    LISTS.codex = {
+      agent: "codex",
+      models: [
+        { id: "gpt-6.2-sol", name: "GPT-6.2 Sol", default: true },
+        { id: "gpt-6.2-astra", name: "GPT-6.2 Astra" },
+      ],
+    };
+    try {
+      await open();
+      await openPanel();
+      const followCodex = row("model:codex\ndefault");
+      expect(followCodex.textContent).toContain("跟随启动器默认");
+      expect(followCodex.textContent).toContain("GPT-6.2 Sol");
+      expect(followCodex.textContent).not.toContain("default");
+      expect(followCodex.querySelector("[data-current-default-badge]")).toBeNull();
+      const concrete = row("model:codex\ngpt-6.2-sol");
+      expect(concrete.querySelector("[data-current-default-badge]")?.textContent).toBe("当前默认");
+      expect(row("model:codex\ngpt-6.2-astra").querySelector("[data-current-default-badge]")).toBeNull();
+      act(() => concrete.click());
+      await flush();
+      start();
+      expect(launched[0]).toMatchObject({ launcher: "codex", model: "gpt-6.2-sol" });
+    } finally {
+      LISTS.codex = prev;
+    }
+  });
+
+  it("clears a tier when the user switches to a model with no tiers", async () => {
+    offerSpeed(true, true);
+    await open();
+    await pick("model:codex\ngpt-5.5");
+    await openPanel();
+    await customize("model:codex\ngpt-5.5");
+    await act(async () => vi.dynamicImportSettled());
+    act(() => speedButton("ultrafast").click());
+    act(() => row("model:codex\ngpt-5.5-mini").click());
+    await flush();
+    start();
+    expect(launched[0]).toMatchObject({ launcher: "codex", model: "gpt-5.5-mini" });
+    expect(launched[0].serviceTier).toBeUndefined();
   });
 });

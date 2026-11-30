@@ -46,7 +46,7 @@ test('every quick filter keeps its complete localized accessible label and appli
  const labelSource=source.match(/const QUICK_LABELS: Record<string,string> = (\{[^;]+\});/)[1];
  const labels=vm.runInNewContext('('+labelSource+')');
  assert.deepEqual(Array.from(vm.runInNewContext(keys)),['all','needsYou','unread','working','backgroundWaiting','feishu','terminal']);
- assert.deepEqual({...labels},{all:'all',needsYou:'needs_you',unread:'agent_group_unread',working:'working',backgroundWaiting:'agent_group_background',feishu:'agent_source_lark_group',terminal:'terminal'});
+ assert.deepEqual({...labels},{all:'all',needsYou:'needs_you',unread:'agent_group_done',working:'working',backgroundWaiting:'agent_group_background',feishu:'agent_source_lark_group',terminal:'terminal'});
  assert.match(source,/!known \|\| key === 'all' \|\| key === this\.workspace\.quickFilter \|\| Wire.number\(counts,key\)>0/);
  assert.match(filters,/ForEach\(this.shownQuickFilters,[\s\S]*Button\(\{ type: ButtonType.Capsule \}\)[\s\S]*Text\(tr\(QUICK_LABELS\[key\]\)/);
  assert.match(filters,/accessibilityText\(tr\(QUICK_LABELS\[key\]\)\)/);
@@ -77,7 +77,7 @@ test('magnified project and Agent views keep symbols inside their slots and give
  assert.match(projects, /15\*this\.spaceCardScale\(\)\)\.maxFontScale\(Tokens\.interfaceScaleFor\(15\)\)\.fontWeight\(600\)/);
  assert.match(launch, /this\.machineChoice\(m\)[\s\S]{0,160}scrollable\(ScrollDirection\.Horizontal\)/);
  assert.match(projects, /px2vp\(width\) < 320/);
- assert.match(projects, /Text\(agent.row.title[^\n]+maxFontScale\(Tokens.interfaceScaleFor\(15\)\)/);
+ assert.match(projects, /Text\(this\.displayAgentTitle\(agent\)[^\n]+maxFontScale\(Tokens\.interfaceScaleFor\(15\)\)/);
  assert.match(picker, /Text\(o.title\)\.fontSize\(17\)\.maxFontScale\(Tokens.interfaceScaleFor\(17\)\)/);
  assert.doesNotMatch(launch.match(/TextArea\(\{text:this.newTask[\s\S]*?id\('agent.task'\)/)[0],/maxFontScale/);
  assert.match(launch, /Text\(tr\('phone_new_chat_title'\)\)\.fontSize\(17\)\.maxFontScale\(Tokens\.chromeFontMaxScale\)\.maxLines\(2\)\.fontWeight\(600\)/);

@@ -374,10 +374,12 @@ class OrdinaryWordTests(unittest.TestCase):
     WORD = "attic"  # a made-up machine id
     CODE = ['attic := os.Getenv("PERSONA_ATTIC")', "// the attic machine runs the node", "let attic_id = attic"]
 
-    def scan(self, config, words):
+    def scan(self, config, words, home_name=None):
         """pc.term_sources() with only this config and private-words.txt on the machine."""
         with tempfile.TemporaryDirectory(prefix="privacy-check-test-") as temp:
             home = Path(temp)
+            if home_name:
+                home /= home_name
             directory = home / ".config/persona"
             directory.mkdir(parents=True)
             (directory / "config.json").write_text(json.dumps(config))
@@ -443,6 +445,16 @@ class OrdinaryWordTests(unittest.TestCase):
                          "private value (5 chars) from config hub.machine, config machines.id, config machines.ssh")
         self.assertEqual(pc.private_kind("attic-team", sources), "private value (10 chars) from private-words.txt")
         self.assertEqual(pc.private_kind("other-value", sources), "private value (11 chars)")
+
+    def test_the_published_persona_service_account_home_is_not_private(self):
+        sources = self.scan({}, "", home_name="persona")[0]
+        self.assertNotIn("/home/persona", sources)
+        self.assertNotIn("/Users/persona", sources)
+
+    def test_another_users_home_is_still_private(self):
+        sources = self.scan({}, "", home_name="alice")[0]
+        self.assertEqual(sources["/home/alice"], ["the home directory"])
+        self.assertEqual(sources["/Users/alice"], ["the home directory"])
 
     def test_a_key_that_holds_a_value_is_not_printed(self):
         bundle = "com.zorblax.persona"  # a made-up bundle id
@@ -1322,6 +1334,25 @@ class PublicAdministratorTests(unittest.TestCase):
         target = self.repo / ".github/CODEOWNERS"
         target.write_text(self.REFERENCES[".github/CODEOWNERS"].rstrip("\n") + " @another-admin\n")
         self.git("-c", "core.hooksPath=", "commit", "-qam", "Test multiple owners")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        self.assert_private(self.scan())
+
+    def test_reference_line_among_the_generated_owner_block_still_authorizes(self):
+        target = self.repo / ".github/CODEOWNERS"
+        target.write_text(self.REFERENCES[".github/CODEOWNERS"]
+                          + "# BEGIN persona-core (generated from schema/core-paths.txt by scripts/hooks/codeowners.py; do not edit)\n"
+                          + "/.github/CODEOWNERS @reviewer-one\n"
+                          + "/server/ @reviewer-one @reviewer-two\n"
+                          + "# END persona-core\n")
+        self.git("-c", "core.hooksPath=", "commit", "-qam", "Test generated owner block")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        result = self.scan()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_two_published_reference_lines_authorize_nothing(self):
+        target = self.repo / ".github/CODEOWNERS"
+        target.write_text(self.REFERENCES[".github/CODEOWNERS"] + "/docs/SUPER_RULES.md @another-admin\n")
+        self.git("-c", "core.hooksPath=", "commit", "-qam", "Test conflicting reference lines")
         self.git("update-ref", "refs/remotes/origin/main", "HEAD")
         self.assert_private(self.scan())
 

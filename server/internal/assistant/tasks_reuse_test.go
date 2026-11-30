@@ -238,17 +238,17 @@ func TestTodoTakenByAStartedPlanIsNotTakenTwice(t *testing.T) {
 	needsLarkLayer(t) // the chat is the lark module's
 	e := newThreadEnv(t, nil)
 	todo := e.openedTodo()
-	if _, err := e.s.takeTodoForTask(context.Background(), "new-plan", "m1", PlanTask{ReuseTodo: todo.ID}); err != nil {
+	if _, err := e.s.takeTodoForTask(context.Background(), "new-plan", "m1", &PlanTask{ReuseTodo: todo.ID}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.s.takeTodoForTask(context.Background(), "new-plan", "m1", PlanTask{ReuseTodo: todo.ID}); err == nil || !strings.Contains(err.Error(), "another plan is starting an agent on it") {
+	if _, err := e.s.takeTodoForTask(context.Background(), "new-plan", "m1", &PlanTask{ReuseTodo: todo.ID}); err == nil || !strings.Contains(err.Error(), "another plan is starting an agent on it") {
 		t.Fatalf("a second take: %v", err)
 	}
 	if _, err := e.s.toolTaskPlan(context.Background(), "m1", reuseArgs(true, todo.ID)); err == nil || !strings.Contains(err.Error(), "another plan is starting") {
 		t.Fatalf("a plan made in the gap: %v", err)
 	}
 	e.s.releaseTakenTodo(todo.ID)
-	if _, err := e.s.takeTodoForTask(context.Background(), "new-plan", "m1", PlanTask{ReuseTodo: todo.ID}); err != nil {
+	if _, err := e.s.takeTodoForTask(context.Background(), "new-plan", "m1", &PlanTask{ReuseTodo: todo.ID}); err != nil {
 		t.Fatalf("after it was let go: %v", err)
 	}
 }
@@ -262,12 +262,12 @@ func TestTaskPlanTodoIDIsNotItsOwnDuplicate(t *testing.T) {
 	todo := onlyTodo(e.s)
 	putTodo(e.s, Todo{ID: "todo_else", Title: "也是 #1234", Origin: "c1x1x1"})
 	task := PlanTask{Title: "修 #1234", Prompt: "修好登录崩溃", Machine: "box", Cwd: "/code/app"}
-	got := e.s.planDuplicates(context.Background(), []PlanTask{task})
+	got := e.s.planDuplicates(context.Background(), []PlanTask{task}, nil)
 	if !strings.Contains(got, todo.ID) || !strings.Contains(got, "todo_else") {
 		t.Fatalf("without todo_id both todos are hinted: %q", got)
 	}
 	task.ReuseTodo = todo.ID
-	got = e.s.planDuplicates(context.Background(), []PlanTask{task})
+	got = e.s.planDuplicates(context.Background(), []PlanTask{task}, nil)
 	if strings.Contains(got, todo.ID) || !strings.Contains(got, "todo_else") {
 		t.Fatalf("with todo_id only the other todo is hinted: %q", got)
 	}

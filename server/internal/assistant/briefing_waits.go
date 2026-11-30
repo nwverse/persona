@@ -103,7 +103,7 @@ func (s *Service) briefDirections(ctx context.Context, now time.Time, l i18n.Lan
 		d := &dirs[i]
 		d.Open++
 		queue := queued[t.ID]
-		if len(t.Agents) == 0 && queue == nil {
+		if len(t.Agents) == 0 && queue == nil && !parkDueExhausted(todoParking(t), now) {
 			d.Undispatched++
 			continue
 		}
@@ -137,25 +137,9 @@ func (s *Service) briefDirections(ctx context.Context, now time.Time, l i18n.Lan
 		dirs[i].Waits = append(dirs[i].Waits, w)
 	}
 	for i := range dirs {
-		foldBriefDirection(&dirs[i], waits)
+		waits.FoldDirection(&dirs[i])
 	}
 	return dirs, s.briefDisabledRoutines(ctx, now, l, names)
-}
-
-// foldBriefDirection orders and bounds d's rows as the briefing module's wait rules say (owner waits first and never
-// folded; the others bounded, the rest counted in More).
-func foldBriefDirection(d *prompts.BriefDirection, waits modapi.WaitRules) {
-	rows := make([]modapi.WaitRow, len(d.Waits))
-	for i, w := range d.Waits {
-		rows[i] = modapi.WaitRow{Kind: w.Kind, Since: w.Since, Key: w.TodoID + w.InteractionID}
-	}
-	keep, more := waits.Fold(rows)
-	kept := make([]prompts.BriefWait, 0, len(keep))
-	for _, i := range keep {
-		kept = append(kept, d.Waits[i])
-	}
-	d.More = more
-	d.Waits = kept
 }
 
 func (s *Service) briefTaskWait(ctx context.Context, t Todo, agents []proto.Session, cards []proto.Interaction, queue *TaskQueue,
@@ -183,6 +167,14 @@ func (s *Service) briefTaskWait(ctx context.Context, t Todo, agents []proto.Sess
 		case reviewParked:
 			if p := v.parking(); p != nil {
 				base.Kind, base.WaitingOn, base.Since, base.Until, base.Reason = "parked", p.WaitingOn, p.At, p.Until, clip(oneLine(p.Reason), 120)
+				if parkDueExhausted(p, now) {
+					base.Kind, base.WaitingOn, base.Until = "park_follow_up", "supervisor", time.Time{}
+					key := "assistant-briefing.park_reminder_unconfirmed"
+					if !p.DueDeliveredAt.IsZero() {
+						key = "assistant-briefing.park_reminder_delivered"
+					}
+					base.Reason = i18n.T(s.botLang(ctx), key) + " " + base.Reason
+				}
 				return base, true
 			}
 		}

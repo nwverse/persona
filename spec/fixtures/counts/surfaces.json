@@ -4,28 +4,33 @@
     "agents_needs_you": {
       "rule": "The Agents that wait for the user: one per waiting session, folded to its parent; Persona conversations, quiet tasks' agents, muted agents, directory-hidden sessions and sessions whose only pending cards are held (delegating; a card its task's supervisor holds, a routed terminal question included, is in no row either) left out; a card on no session counts 1. The needs-you fixture's badge rule (expected.badge_rows).",
       "pinned_by": "spec/fixtures/needs-you",
+      "producer": {"file": "server/internal/assistant/fleetcount/fleetcountadapt/view.go", "symbol": "Fleet.View"},
       "waits_on": [],
       "refined_by": ["D11"]
     },
     "inbox_unread": {
       "rule": "Unread open action items, one per item: what every client's Inbox tab counts today.",
       "pinned_by": null,
+      "producer": null,
       "waits_on": ["D7"]
     },
     "inbox_action": {
       "rule": "Open action items, read or not, one per item: what the manager tells the roster as inbox_needs_you (tellInboxNeedsYou).",
       "pinned_by": null,
+      "producer": null,
       "waits_on": []
     },
     "todos_needs_you": {
       "rule": "N: the to-dos in Needs you, each once, quiet ones and Can wait left out, a step with its parent (TodoCounts.needs_you).",
       "pinned_by": "spec/fixtures/todo-counts",
-      "waits_on": ["D8"]
+      "producer": {"file": "server/internal/assistant/fleetcount/fleetcountadapt/view.go", "symbol": "Fleet.View"},
+      "waits_on": []
     },
     "persona_cards": {
-      "rule": null,
-      "pinned_by": null,
-      "waits_on": ["D9"]
+      "rule": "One per pending owner card on a Persona conversation or a quiet task's agent, by its asking session; muted, directory-hidden, delegating, supervisor-held and mirrored cards are excluded (D9 and D11).",
+      "pinned_by": "spec/fixtures/persona-cards",
+      "producer": {"file": "server/internal/assistant/fleetcount/fleetcountadapt/view.go", "symbol": "Fleet.View"},
+      "waits_on": []
     }
   },
   "replays": {
@@ -120,7 +125,7 @@
       ],
       "status": "differs",
       "decisions": ["D1", "D11"],
-      "why": "It reads no hidden_by_directory, so a directory-hidden session's cards count on every hub; on hubs with bounded lists it counts over the 50 rows it holds until the Agents page is shown; a session whose only card is held counts (the needs-you fixture's Android mark, D11)."
+      "why": "It reads no hidden_by_directory, so a directory-hidden session's cards count on every hub; on hubs with bounded lists it counts over the 50 rows it holds until the Agents page is shown. Since #15397 a session counts by the manager's view (view.counted), so a held card's session no longer does, though its rows still list a card the task's supervisor holds (the needs-you fixture's Android marks, D11)."
     },
     {
       "client": "android",
@@ -132,8 +137,8 @@
       "code": [{"file": "android/feature/agents/src/main/kotlin/persona/feature/agents/AgentsListInfo.kt", "symbol": "agentNeedsYouRows"}],
       "tests": [{"file": "android/feature/agents/src/test/kotlin/persona/feature/agents/AgentsListInfoTest.kt", "symbol": "agentNeedsYouRows"}],
       "status": "differs",
-      "decisions": ["D6", "D1", "D11"],
-      "why": "Its header and filter count every row, muted agents and quiet tasks' agents included, which the count leaves out (D6), a session whose only card is held (D11) and, reading no hidden_by_directory, a directory-hidden session that waits (D1): the needs-you fixture's Android marks."
+      "decisions": ["D1", "D11"],
+      "why": "Reading no hidden_by_directory, a directory-hidden session that waits counts (D1). Since #15397 its header and filter count the badge's rows by the manager's view (view.counted), leaving muted, quiet and held agents out as D6 decides; its rows still list a card the task's supervisor holds (the needs-you fixture's Android marks, D11)."
     },
     {
       "client": "web",

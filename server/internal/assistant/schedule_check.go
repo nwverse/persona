@@ -86,21 +86,27 @@ func (b *routineCheckApprovalBook) run(key routineCheckApprovalKey, call *routin
 	defer call.cancel()
 	allowed, err := ask(ctx)
 	b.mu.Lock()
-	delete(b.calls, key)
+	if b.calls[key] == call {
+		delete(b.calls, key)
+	}
 	call.allowed, call.err = allowed, err
 	close(call.done)
 	b.mu.Unlock()
 }
 
 func (b *routineCheckApprovalBook) leave(key routineCheckApprovalKey, call *routineCheckApproval) {
+	var cancel context.CancelFunc
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.calls[key] != call {
-		return
+	if b.calls[key] == call {
+		call.waiters--
+		if call.waiters == 0 {
+			delete(b.calls, key)
+			cancel = call.cancel
+		}
 	}
-	call.waiters--
-	if call.waiters == 0 {
-		call.cancel()
+	b.mu.Unlock()
+	if cancel != nil {
+		cancel()
 	}
 }
 
@@ -138,8 +144,9 @@ func (s *Service) approveRoutineCheck(ctx context.Context, machine, self string,
 		reply, err := s.ask(ctx, proto.Interaction{
 			ID: "ix_" + randomHex(6), MachineID: machine, SessionID: self, Kind: proto.IxPermission,
 			ToolName: "schedule_routine", ToolInput: input, SessionTitle: "Persona",
-			Summary:   i18n.T(s.lang(ctx), "assistant-schedule.run_if_approval"),
-			CreatedAt: now, ExpiresAt: now.Add(settingCardWait),
+			DecisionClass: proto.DecisionDirection,
+			Summary:       i18n.T(s.lang(ctx), "assistant-schedule.run_if_approval"),
+			CreatedAt:     now, ExpiresAt: now.Add(settingCardWait),
 		})
 		return reply.UserAllowed(), err
 	})

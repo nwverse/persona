@@ -258,10 +258,14 @@ func (n *Node) mayCall(cwd, tool string) bool {
 func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.ToolResult {
 	if slices.Contains(callerTools, req.Name) {
 		session, assistant := n.cliAgentCaller(req), false
-		if assistantwire.IsA2ATool(req.Name) || req.Name == "secret_store" || strings.HasPrefix(req.Name, "resource_") {
+		if assistantwire.IsA2ATool(req.Name) || req.Name == "secret_store" || isOnePasswordReadTool(req.Name) || strings.HasPrefix(req.Name, "resource_") {
 			session, assistant = n.a2aCaller(c, req, session)
 			if session == "" {
-				return proto.ErrorResult(proto.ToolErrorUnavailable, "A2A requires a verified local session", 0)
+				msg := "A2A requires a verified local session"
+				if isOnePasswordReadTool(req.Name) {
+					msg = req.Name + " requires a verified local Persona session"
+				}
+				return proto.ErrorResult(proto.ToolErrorUnavailable, msg, 0)
 			}
 		}
 		if session != "" {
@@ -420,15 +424,11 @@ func (n *Node) syncRuntimeSkillDir(cwd, dir string) {
 	}
 }
 
-// syncAssistantSkills provisions native skills and connector commands during prepare.
-// Before switching to the compact instructions, both runtimes must have the guide.
+// syncAssistantSkills provisions native skills and connector commands during prepare. Both runtimes need the
+// always-available views guide before the node selects compact instructions; the optional work guide follows selection.
 func (n *Node) syncAssistantSkills(cwd string) error {
 	selection := n.skillSelection(cwd)
-	dirs := []string{filepath.Join(cwd, ".claude", "skills")}
-	agentDir := filepath.Join(cwd, ".agents", "skills")
-	if st, err := os.Stat(agentDir); selection.WorkGuide || (err == nil && st.IsDir()) {
-		dirs = append(dirs, agentDir)
-	}
+	dirs := []string{filepath.Join(cwd, ".claude", "skills"), filepath.Join(cwd, ".agents", "skills")}
 	var syncErr error
 	for _, d := range dirs {
 		if err := assistantskills.Sync(d, assistantskills.UserDir(), selection, n.logger.Printf); err != nil {

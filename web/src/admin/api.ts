@@ -1,4 +1,6 @@
+import { MANAGER_HEADER } from "../lib/manager-choice";
 import { CSRF_HEADERS } from "../lib/compatibility";
+import { HubUnreachableError, isNetworkFailure } from "../lib/network-failure";
 // The admin API client (docs/operations/admin.md "API"): a session cookie, not the web client's bearer token. Writes carry the
 // session's CSRF token, which lives in memory only (GET state hands it out again after a reload).
 import { currentLanguage, t } from "../i18n";
@@ -22,7 +24,8 @@ export class AdminError extends Error {
 
 export type Transport = (url: string, init: RequestInit) => Promise<Response>;
 
-let transport: Transport = (url, init) => fetch(url, init);
+// fetch's own rejection is the one TypeError that means the hub was not reached (lib/network-failure.ts)
+let transport: Transport = (url, init) => fetch(url, init).catch((e: unknown) => { throw e instanceof TypeError ? new HubUnreachableError(e) : e; });
 let csrf = "";
 let onLoginRequired: () => void = () => {};
 
@@ -31,6 +34,7 @@ export function setTransport(t: Transport) {
 }
 
 export function setCsrf(token: string | undefined) {
+  if ((token ?? "") !== csrf) extensionRouting = undefined;
   csrf = token ?? "";
 }
 
@@ -40,9 +44,10 @@ export function handleLoginRequired(fn: () => void) {
 
 type Method = "GET" | "POST" | "PUT" | "DELETE";
 
-export async function adminApi<T>(path: string, method: Method = "GET", json?: unknown): Promise<T> {
+export async function adminApi<T>(path: string, method: Method = "GET", json?: unknown, assistantId?: string): Promise<T> {
   // the hub writes its error text in this language (docs/protocol/i18n.md "Protocol")
   const headers: Record<string, string> = { "Accept-Language": currentLanguage() };
+  if (assistantId !== undefined) headers[MANAGER_HEADER] = assistantId;
   let body: string | undefined;
   if (method !== "GET") {
     headers["Content-Type"] = "application/json";
@@ -54,9 +59,10 @@ export async function adminApi<T>(path: string, method: Method = "GET", json?: u
 
 // adminUpload posts a file as it is (application/octet-stream): the one admin write whose body is not JSON (an extension
 // package, docs/operations/admin.md "Extensions"). query carries what the body cannot.
-export async function adminUpload<T>(path: string, file: Blob, query: Record<string, string>): Promise<T> {
+export async function adminUpload<T>(path: string, file: Blob, query: Record<string, string>, assistantId?: string): Promise<T> {
   const headers: Record<string, string> = { "Content-Type": "application/octet-stream", "Accept-Language": currentLanguage() };
   if (csrf) CSRF_HEADERS.forEach(name => headers[name] = csrf);
+  if (assistantId !== undefined) headers[MANAGER_HEADER] = assistantId;
   const q = new URLSearchParams(Object.entries(query).filter(([, v]) => v)).toString();
   return answer<T>(await transport(`/api/v1/admin${path}?${q}`, { method: "POST", headers, body: file, credentials: "same-origin", cache: "no-store" }));
 }
@@ -127,7 +133,7 @@ export function errorText(e: unknown): string {
     if (e.code === "rate_limited") return e.retryAfter ? t("admin-api.rate_limited_seconds", { count: e.retryAfter }) : t("admin-api.rate_limited");
     return MESSAGES[e.code] ?? e.message;
   }
-  if (e instanceof TypeError) return t("admin-api.hub_unreachable");
+  if (isNetworkFailure(e)) return t("admin-api.hub_unreachable");
   return e instanceof Error ? e.message : String(e);
 }
 
@@ -175,15 +181,37 @@ function findRoot(): Promise<{ root: Root; list?: ListAnswer }> {
 }
 
 /** The routes' root, for the calls below. */
-const extRoot = () => findRoot().then((f) => f.root);
+const extRoot = async (assistantId?: string): Promise<Root> => {
+  if (assistantId === undefined) return (await findRoot()).root;
+  await verifyExtensionRouting();
+  return "/extensions";
+};
+
+let extensionRouting: Promise<void> | undefined;
+function verifyExtensionRouting() {
+  // Hubs with Admin extension routing reject a malformed selector before forwarding.
+  // Probe with a read before exposing controls for a specific assistant.
+  return extensionRouting ??= adminApi("/extensions", "GET", undefined, "!").then(
+    () => { throw new Error(t("admin-pages-extensions.unsupported_title")); },
+    (error: unknown) => {
+      if (error instanceof AdminError && error.status === 400 && error.code === "invalid_manager") return;
+      throw error;
+    },
+  ).catch((error) => {
+    extensionRouting = undefined;
+    throw error;
+  });
+}
 
 /** Only for tests: forget which routes the hub has. */
 export function resetExtensionRoot() {
   rootFound = null;
+  extensionRouting = undefined;
 }
 
-export async function getExtensions(): Promise<AdminExtensions> {
+export async function getExtensions(assistantId?: string): Promise<AdminExtensions> {
   const read = (r: ListAnswer): AdminExtensions => ({ ...r, extensions: r.extensions ?? r.plugins ?? [] });
+  if (assistantId !== undefined) return read(await adminApi<ListAnswer>(await extRoot(assistantId), "GET", undefined, assistantId));
   const found = await findRoot();
   // the probe's own answer serves the first call; later ones (after a change) ask again
   if (found.list) {
@@ -196,65 +224,76 @@ export async function getExtensions(): Promise<AdminExtensions> {
 
 // previewExtension stages source (dir: / file: / https://…#sha256= / remote:) on the hub: what it may do, before anything
 // installs. upgrade: the installed extension's id when this is its new version.
-export const previewExtension = async (source: string, upgrade?: string) =>
-  adminApi<ExtensionPreview>(`${await extRoot()}/preview`, "POST", { source, upgrade: upgrade || undefined });
+export const previewExtension = async (source: string, upgrade?: string, assistantId?: string) =>
+  adminApi<ExtensionPreview>(`${await extRoot(assistantId)}/preview`, "POST", { source, upgrade: upgrade || undefined }, assistantId);
 
-export const uploadExtension = async (file: File, upgrade?: string) =>
-  adminUpload<ExtensionPreview>(`${await extRoot()}/upload`, file, { name: file.name, upgrade: upgrade ?? "" });
+export const uploadExtension = async (file: File, upgrade?: string, assistantId?: string) =>
+  adminUpload<ExtensionPreview>(`${await extRoot(assistantId)}/upload`, file, { name: file.name, upgrade: upgrade ?? "" }, assistantId);
 
-export const installExtension = async (pv: ExtensionPreview) =>
-  adminApi<AdminExtension>(`${await extRoot()}/install`, "POST", previewConsent(pv));
+export const installExtension = async (pv: ExtensionPreview, assistantId?: string) =>
+  adminApi<AdminExtension>(`${await extRoot(assistantId)}/install`, "POST", previewConsent(pv), assistantId);
 
-export const upgradeExtension = async (id: string, pv: ExtensionPreview) =>
-  adminApi<AdminExtension>(`${await extRoot()}/${enc(pv.rename_from || id)}/upgrade`, "POST", previewConsent(pv));
+export const upgradeExtension = async (id: string, pv: ExtensionPreview, assistantId?: string) =>
+  adminApi<AdminExtension>(`${await extRoot(assistantId)}/${enc(pv.rename_from || id)}/upgrade`, "POST", previewConsent(pv), assistantId);
 
-export const rollbackExtension = async (id: string) => adminApi<AdminExtension>(`${await extRoot()}/${enc(id)}/rollback`, "POST");
+export const rollbackExtension = async (id: string, assistantId?: string) => adminApi<AdminExtension>(`${await extRoot(assistantId)}/${enc(id)}/rollback`, "POST", undefined, assistantId);
 
-export const setExtensionEnabled = async (id: string, enabled: boolean) => adminApi<AdminExtension>(`${await extRoot()}/${enc(id)}/enabled`, "PUT", { enabled });
+export const setExtensionEnabled = async (id: string, enabled: boolean, assistantId?: string) => adminApi<AdminExtension>(`${await extRoot(assistantId)}/${enc(id)}/enabled`, "PUT", { enabled }, assistantId);
 /** On, off, or null back to the default for its source (docs/extensions/extensions.md "Sandbox"); the answer is the extension. */
-export const setExtensionSandbox = async (id: string, enabled: boolean | null) => adminApi<AdminExtension>(`${await extRoot()}/${enc(id)}/sandbox`, "PUT", { enabled });
+export const setExtensionSandbox = async (id: string, enabled: boolean | null, assistantId?: string) => adminApi<AdminExtension>(`${await extRoot(assistantId)}/${enc(id)}/sandbox`, "PUT", { enabled }, assistantId);
 /** Let a sandboxed extension reach one more host (#5697): host, host:port or an http(s) URL; the answer is the extension. */
-export const allowExtensionHost = async (id: string, host: string) => adminApi<AdminExtension>(`${await extRoot()}/${enc(id)}/egress/allow`, "POST", { host });
-export const revokeExtensionHost = async (id: string, host: string) => adminApi<AdminExtension>(`${await extRoot()}/${enc(id)}/egress/allow?host=${enc(host)}`, "DELETE");
+export const allowExtensionHost = async (id: string, host: string, assistantId?: string) => adminApi<AdminExtension>(`${await extRoot(assistantId)}/${enc(id)}/egress/allow`, "POST", { host }, assistantId);
+export const revokeExtensionHost = async (id: string, host: string, assistantId?: string) => adminApi<AdminExtension>(`${await extRoot(assistantId)}/${enc(id)}/egress/allow?host=${enc(host)}`, "DELETE", undefined, assistantId);
 
-export const uninstallExtension = async (id: string, keepData: boolean) =>
-  adminApi<ExtensionRemovalResult>(`${await extRoot()}/${enc(id)}`, "DELETE", { keep_data: keepData });
+export const uninstallExtension = async (id: string, keepData: boolean, assistantId?: string) =>
+  adminApi<ExtensionRemovalResult>(`${await extRoot(assistantId)}/${enc(id)}`, "DELETE", { keep_data: keepData }, assistantId);
 
 // ── extension markets (docs/extensions/extensions.md "Extension marketplace"): the apps' routes under /extensions/-/, behind the admin session. Installing
 // and upgrading from a market's preview go through installExtension / upgradeExtension above (the preview's id and digest).
 
-const markets = async () => `${await extRoot()}/-/markets`;
-export const getMarkets = async () => adminApi<{ markets?: Market[] }>(await markets()).then((r) => (r.markets ?? []).map(marketView));
-export const addMarket = async (spec: string, token?: string) => adminApi<Market>(await markets(), "POST", token ? { spec, token } : { spec }).then(marketView);
-export const removeMarket = async (id: string) => adminApi<{ ok: boolean }>(`${await markets()}/${enc(id)}`, "DELETE");
-export const refreshMarket = async (id: string) => adminApi<Market>(`${await markets()}/${enc(id)}/refresh`, "POST").then(marketView);
-export const setMarketToken = async (id: string, token: string) => adminApi<Market>(`${await markets()}/${enc(id)}/token`, "PUT", { token }).then(marketView);
-export const getCatalog = async (q?: string, market?: string, refresh?: boolean) =>
-  adminApi<Catalog>(`${await extRoot()}/-/catalog${catalogQuery(q, market, refresh)}`).then(catalogOf);
+const markets = async (assistantId?: string) => `${await extRoot(assistantId)}/-/markets`;
+export const getMarkets = async (assistantId?: string) => adminApi<{ markets?: Market[] }>(await markets(assistantId), "GET", undefined, assistantId).then((r) => (r.markets ?? []).map(marketView));
+export const addMarket = async (spec: string, token?: string, keys?: string[], assistantId?: string) =>
+  adminApi<Market>(await markets(assistantId), "POST", { spec, ...(token ? { token } : {}), ...(keys?.length ? { keys } : {}) }, assistantId).then(marketView);
+/** A private market's trusted keys (docs/extensions/extensions.md "Private market keys"): add one, remove one by key id. */
+export const addMarketKey = async (id: string, key: string, assistantId?: string) => adminApi<Market>(`${await markets(assistantId)}/${enc(id)}/keys`, "POST", { key }, assistantId).then(marketView);
+export const removeMarketKey = async (id: string, keyID: string, assistantId?: string) => adminApi<Market>(`${await markets(assistantId)}/${enc(id)}/keys/${enc(keyID)}`, "DELETE", undefined, assistantId).then(marketView);
+export const removeMarket = async (id: string, assistantId?: string) => adminApi<{ ok: boolean }>(`${await markets(assistantId)}/${enc(id)}`, "DELETE", undefined, assistantId);
+export const refreshMarket = async (id: string, assistantId?: string) => adminApi<Market>(`${await markets(assistantId)}/${enc(id)}/refresh`, "POST", undefined, assistantId).then(marketView);
+export const setMarketToken = async (id: string, token: string, assistantId?: string) => adminApi<Market>(`${await markets(assistantId)}/${enc(id)}/token`, "PUT", { token }, assistantId).then(marketView);
+export const getCatalog = async (q?: string, market?: string, refresh?: boolean, assistantId?: string) =>
+  adminApi<Catalog>(`${await extRoot(assistantId)}/-/catalog${catalogQuery(q, market, refresh)}`, "GET", undefined, assistantId).then(catalogOf);
 /** Both keys: a hub from before #1844 reads `plugin`, a newer one `extension` (or `plugin`). */
-export const previewFromMarket = async (market: string, extension: string) =>
-  adminApi<ExtensionPreview>(`${await extRoot()}/-/catalog/preview`, "POST", { market, extension, plugin: extension });
+export const previewFromMarket = async (market: string, extension: string, assistantId?: string) =>
+  adminApi<ExtensionPreview>(`${await extRoot(assistantId)}/-/catalog/preview`, "POST", { market, extension, plugin: extension }, assistantId);
 
 // ── how the extensions run (docs/extensions/extensions.md "Runtime status"): counts and logs, on a hub from #1857 on (older ones 404) ──
 
-export const getMetricsOverview = (window: MetricsWindow = "24h") => adminApi<MetricsOverview>(`/extensions/-/metrics?window=${window}`);
+async function extensionMetrics<T>(path: string, assistantId?: string): Promise<T> {
+  const root = assistantId === undefined ? "/extensions" : await extRoot(assistantId);
+  return adminApi<T>(root + path, "GET", undefined, assistantId);
+}
 
-export const getExtensionMetrics = (id: string, window: MetricsWindow) => adminApi<ExtensionMetrics>(`/extensions/${enc(id)}/metrics?window=${window}`);
+export const getMetricsOverview = async (window: MetricsWindow = "24h", assistantId?: string) => extensionMetrics<MetricsOverview>(`/-/metrics?window=${window}`, assistantId);
 
-export const getExtensionLogs = (id: string, q = "", since?: number) => {
+export const getExtensionMetrics = async (id: string, window: MetricsWindow, assistantId?: string) => extensionMetrics<ExtensionMetrics>(`/${enc(id)}/metrics?window=${window}`, assistantId);
+
+export const getExtensionLogs = (id: string, q = "", since?: number, assistantId?: string) => {
   const p = new URLSearchParams();
   if (q) p.set("q", q);
   if (since !== undefined) p.set("since", String(since));
   const qs = p.toString();
-  return adminApi<LogsPage>(`/extensions/${enc(id)}/logs${qs ? `?${qs}` : ""}`);
+  return extensionMetrics<LogsPage>(`/${enc(id)}/logs${qs ? `?${qs}` : ""}`, assistantId);
 };
 
 /** Hands each new line of an extension's log (after since) to onLine until the returned stop; onError when it breaks. */
-export type LogFollower = (id: string, since: number, onLine: (l: LogLine) => void, onError: () => void) => () => void;
+export type LogFollower = (id: string, since: number, onLine: (l: LogLine) => void, onError: () => void, assistantId?: string) => () => void;
 
 // The real one is the server-sent events stream (the browser reconnects with Last-Event-ID); the mock hub sets its own.
-let follower: LogFollower = (id, since, onLine, onError) => {
-  const es = new EventSource(`/api/v1/admin/extensions/${enc(id)}/logs/stream?since=${since}`, { withCredentials: true });
+let follower: LogFollower = (id, since, onLine, onError, assistantId) => {
+  const q = new URLSearchParams({ since: String(since) });
+  if (assistantId !== undefined) q.set("manager", assistantId);
+  const es = new EventSource(`/api/v1/admin/extensions/${enc(id)}/logs/stream?${q}`, { withCredentials: true });
   es.onmessage = (ev) => {
     try {
       onLine(JSON.parse(ev.data) as LogLine);

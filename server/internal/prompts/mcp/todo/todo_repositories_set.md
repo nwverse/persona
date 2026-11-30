@@ -51,6 +51,7 @@ Replace atomically using revisions from todo_repositories_get/repositories_list.
               },
               "value": {
                 "type": "string",
+                "description": "Required when kind is not default.",
                 "minLength": 1
               }
             },
@@ -60,15 +61,28 @@ Replace atomically using revisions from todo_repositories_get/repositories_list.
             ],
             "oneOf": [
               {
-                "type": "object",
                 "properties": {
                   "kind": {
-                    "type": "string",
                     "const": "default"
                   }
+                },
+                "not": {
+                  "required": [
+                    "value"
+                  ]
                 }
               },
               {
+                "properties": {
+                  "kind": {
+                    "enum": [
+                      "branch",
+                      "tag",
+                      "commit",
+                      "ref"
+                    ]
+                  }
+                },
                 "required": [
                   "value"
                 ]
@@ -82,6 +96,7 @@ Replace atomically using revisions from todo_repositories_get/repositories_list.
               "properties": {
                 "url": {
                   "type": "string",
+                  "description": "Exact issue/PR URL; use url or kind+number, not both.",
                   "minLength": 1
                 },
                 "kind": {

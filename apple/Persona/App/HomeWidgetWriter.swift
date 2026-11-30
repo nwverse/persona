@@ -236,7 +236,7 @@ final class HomeWidgetWriter {
             .todos: data(s.todos),
             .usage: data(s.usage),
             .computers: data(s.machines),
-            .record: data(s.recording) + data(s.today),
+            .record: data(s.recording) + data(s.today) + data(s.recordingModule),
             .health: data(s.health),
             .water: intakePart(water: true),
             .protein: intakePart(water: false),
@@ -272,9 +272,11 @@ extension AppModel {
     func openWidget(_ kind: HomeKind) {
         switch kind {
         case .agents: selectedTab = .chats
-        case .inbox: selectedTab = .mail
+        case .inbox:
+            openNavigationEntry(.inbox)
         case .record: MeetingRecorder.openRecordings()
-        case .today, .todos: showShellPage(.todos)
+        case .today, .todos:
+            openNavigationEntry(.todos)
         case .usage, .computers: showShellPage(.machines)
         case .health, .water, .protein, .healthToday: showShellPage(.health)
         }
@@ -328,7 +330,7 @@ extension AppModel {
             sessions: sessions, place: place, session: { byKey[$0] }, machineName: { names[$0] },
             isTask: { tasks.task(of: $0) != nil })
         // Persona answering in one of its own conversations: the face thinks (`FleetPersona`'s `assistant`).
-        s.agents.assistantAnswering = sessions.contains { $0.assistant && $0.state == .working }
+        s.agents.assistantAnswering = sessions.contains { $0.assistant && $0.agentView.phase == .working }
         let loads = Dictionary(mergedFleet().stats?.loads.map { ($0.id, $0.percent) } ?? [], uniquingKeysWith: { a, _ in a })
         s.machines = machines.prefix(8).map { m in
             let rows = s.agents.rows.filter { $0.machine == m.id }
@@ -346,6 +348,8 @@ extension AppModel {
         s.health = data.health
         s.intake = data.intake
         s.activity = data.activity
+        // Only said when off, so the file is what it was with the module on (#15214).
+        if RecordingModule.allowance == .off { s.recordingModule = .off }
         return s
     }
 }
@@ -473,7 +477,7 @@ enum HomeAgents {
                       session: (SessionKey) -> Session?, machineName: (String) -> String?,
                       isTask: (SessionKey) -> Bool) -> HomeSnapshot.Agents {
         var rows: [HomeSnapshot.AgentRow] = []
-        for r in needsYou where place(r.key) == .agents {
+        for r in needsYou where AgentsNeedsYou.counts(r, session: session, place: place) {
             let s = session(r.key)
             rows.append(.init(id: r.key.machineID + "/" + r.key.sessionID, title: s?.displayTitle ?? r.cards.first?.title ?? "",
                               state: .needsYou, kind: isTask(r.key) ? .assistant : .coding, machine: r.key.machineID,

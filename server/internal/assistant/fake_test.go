@@ -24,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/kb"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -71,14 +72,17 @@ type fakeHub struct {
 	modelsLocked        map[string]string                  // launchers.models's locked, by launcher
 	managed             map[string][]proto.ManagedLauncher // what each node was given (launchers.managed)
 	// catalogNodes: the nodes take launchers.catalog (a node from before it answers unknown method); catalog is what each got.
-	catalogNodes   bool
-	catalog        map[string][]proto.ManagedLauncher
-	ownServices    map[string]proto.OwnServiceState // launchers.own_service by machine/agent (none: unknown method)
-	presets        []assistantwire.LauncherPreset
-	voice          []assistantwire.VoicePlugin
-	modelExts      []assistantwire.ModelExtension // plugins.models: the extensions granted models (model_rpc.go)
-	needTriage     []string
-	ownModels      bool                         // the test sets hello.Models itself: no fake model
+	catalogNodes       bool
+	catalog            map[string][]proto.ManagedLauncher
+	ownServices        map[string]proto.OwnServiceState // launchers.own_service by machine/agent (none: unknown method)
+	presets            []assistantwire.LauncherPreset
+	voice              []assistantwire.VoicePlugin
+	modelExts          []assistantwire.ModelExtension // plugins.models: the extensions granted models (model_rpc.go)
+	needTriage         []string
+	ownModels          bool // the test sets hello.Models itself: no fake model
+	dispatchSeparation string
+
+	dispatchMatch  string                       // optional response from the dispatch overlap judge
 	infoTagModel   bool                         // the service tags with information categories (Service.noInfoTag off)
 	devices        []Device                     // devices.list answers these when set (else one per machine with sessions)
 	devicesFull    bool                         // devices.list says its list is complete (a machine not in it was removed)
@@ -166,9 +170,10 @@ type fakeHub struct {
 	triage      string
 	triageAsked []modelCall
 	// infoTag answers the information tagging (info_tag.go): {"categories":[]} when empty; infoTagFails fails it.
-	infoTag      string
-	infoTagFails bool
-	infoTagAsked []modelCall
+	infoTag                   string
+	infoTagFails              bool
+	outboundPrivacyModelDelay time.Duration
+	infoTagAsked              []modelCall
 	// captureSort answers sorting a quick capture (capture_sort.go): it fails when empty.
 	captureSort      string
 	captureSortAsked []modelCall
@@ -310,6 +315,20 @@ func listHooked(ctx context.Context) context.Context {
 }
 
 func (f *fakeHub) DeviceCall(ctx context.Context, p DeviceCall) (json.RawMessage, error) {
+	if p.Method == assistantwire.DeviceChannelStart {
+		var request assistantwire.ChannelStartRequest
+		if err := json.Unmarshal(p.Params, &request); err != nil {
+			return nil, err
+		}
+		if request.ID == "" {
+			return json.RawMessage(`{"epoch":"test-node"}`), nil
+		}
+		raw, err := json.Marshal(request.Params)
+		if err != nil {
+			return nil, err
+		}
+		p.Method, p.Params = DeviceAssistantSend, raw
+	}
 	if p.Method == DeviceSessionsList {
 		f.mu.Lock()
 		check := f.sessionsContextCheck
@@ -777,7 +796,7 @@ func (f *fakeHub) deviceCall(ctx context.Context, p DeviceCall) (json.RawMessage
 		if f.onSend != nil {
 			f.onSend(f, a)
 		}
-		return json.RawMessage(`{}`), nil
+		return json.RawMessage(`{"ok":true}`), nil
 	case deviceSessionRetire:
 		if f.retireErr != nil {
 			return nil, f.retireErr
@@ -785,13 +804,22 @@ func (f *fakeHub) deviceCall(ctx context.Context, p DeviceCall) (json.RawMessage
 		f.retired = append(f.retired, a["session_id"].(string))
 		f.retireArgs = append(f.retireArgs, map[string]any{"method": p.Method, "close_terminal": a["close_terminal"]})
 		return json.RawMessage(`{"closed":true}`), nil
-	case deviceSessionStop:
+	case deviceSessionRetireGuarded:
+		if f.retireErr != nil {
+			return nil, f.retireErr
+		}
+		f.retired = append(f.retired, a["session_id"].(string))
+		f.retireArgs = append(f.retireArgs, map[string]any{"method": p.Method, "close_terminal": a["close_terminal"]})
+		return json.RawMessage(`{"closed":true,"guard_verified":true}`), nil
+	case deviceSessionStop, nodeproto.StopIfIdle:
 		if f.retireErr != nil {
 			return nil, f.retireErr
 		}
 		if retire, _ := a["retire"].(bool); retire {
 			f.retired = append(f.retired, a["session_id"].(string))
-			f.retireArgs = append(f.retireArgs, map[string]any{"method": p.Method, "retire": true})
+			f.retireArgs = append(f.retireArgs, map[string]any{
+				"method": p.Method, "retire": true, "stop_cause": a["stop_cause"], "close_terminal": a["close_terminal"],
+			})
 		} else {
 			f.stopped = append(f.stopped, a["session_id"].(string))
 		}
@@ -914,6 +942,10 @@ func (f *fakeHub) AppCall(ctx context.Context, p AppCall) (json.RawMessage, erro
 	case AppPlugins + " " + PluginsAssistant:
 		if f.apps[p.AppID+" "+p.Method] == nil { // else the test's answer (answerApp), below
 			return json.Marshal(map[string]any{"instructions": "", "skills": nil})
+		}
+	case assistantwire.AppPhone + " " + assistantwire.PhoneTools:
+		if f.apps[p.AppID+" "+p.Method] == nil {
+			return json.Marshal(map[string]any{"tools": []proto.Tool{}})
 		}
 	case AppSettings + " " + SettingsList:
 		return json.Marshal(map[string]any{"settings": []Setting{{Key: "inbox.rules", Title: "收件箱分拣规则", About: "the rules",
@@ -1148,10 +1180,11 @@ func (f *fakeHub) eventTypes() string {
 // in memory, as Service does with no store).
 type memStore struct {
 	noPlans
-	mu      sync.Mutex
-	vals    map[string][]byte
-	outside map[string]db.OutsideDirection
-	puts    int
+	mu                sync.Mutex
+	vals              map[string][]byte
+	outside           map[string]db.OutsideDirection
+	puts              int
+	channelAdmissions map[int64]db.ChannelAdmission
 	// failSetting: what reading a setting fails with (nil: it reads; set through setFailSetting).
 	failSetting error
 	// failPut: what writing settings fails with (nil: it writes; set through setFailPut); nothing is written then.
@@ -1368,6 +1401,45 @@ func (m *memStore) PutSettings(ctx context.Context, values map[string]any) error
 	return nil
 }
 
+func (m *memStore) UpdateSetting(ctx context.Context, key string, edit func(json.RawMessage) (json.RawMessage, error)) (json.RawMessage, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := cmp.Or(m.failSetting, m.failKeys[key]); err != nil {
+		return nil, err
+	}
+	current := m.vals[key]
+	next, err := edit(slices.Clone(current))
+	if err != nil || next == nil {
+		return slices.Clone(current), err
+	}
+	if m.failPut != nil {
+		return nil, m.failPut
+	}
+	if m.vals == nil {
+		m.vals = map[string][]byte{}
+	}
+	m.vals[key] = slices.Clone(next)
+	m.puts++
+	return next, nil
+}
+
+func (m *memStore) TakeSetting(_ context.Context, key string, out any) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.failPut != nil {
+		return false, m.failPut
+	}
+	raw, ok := m.vals[key]
+	if !ok {
+		return false, nil
+	}
+	delete(m.vals, key)
+	return true, json.Unmarshal(raw, out)
+}
+
 func (m *memStore) OutsideDirections(_ context.Context) (map[string]db.OutsideDirection, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1503,6 +1575,7 @@ func newServiceOn(t testing.TB, f *fakeHub, st Store) *Service {
 // withSettings saves f.settings as s's own (none: s keeps what it has), and gives the hub's hello the fake model.
 func withSettings(t testing.TB, f *fakeHub, s *Service) *Service {
 	t.Helper()
+	s.handoffs = newFailingHandoffStore(nil, nil, nil)
 	installTestTrackKinds(s)
 	f.fakeModel(t)
 	// These tests are about what a plan does once it exists; what task_plan requires of a brief is task_brief_test.go's,
@@ -1665,7 +1738,11 @@ func putTodo(s *Service, t Todo) {
 	if t.Spaces == nil {
 		t.Spaces = []TodoSpace{}
 	}
+	if previous := s.todos.todos[t.ID]; previous != nil {
+		s.todos.indexTodoLocked(previous, false)
+	}
 	s.todos.todos[t.ID] = &t
+	s.todos.indexTodoLocked(&t, true)
 	for _, a := range t.Agents {
 		if a.ReleasedAt == nil && a.DismissedAt == nil && t.DoneAt == nil {
 			s.todos.activeBySession[[2]string{a.MachineID, a.SessionID}] = t.ID
@@ -1706,7 +1783,7 @@ type told struct {
 
 // launcherAgent is the agent a launcher starts in these tests: the one its name starts with, else claude.
 func launcherAgent(name string) string {
-	for _, other := range []string{"codex", "gemini"} {
+	for _, other := range []string{"codex", "gemini", "traex"} {
 		if strings.HasPrefix(name, other) {
 			return other
 		}
@@ -1727,6 +1804,7 @@ func (f *fakeHub) fakeModel(t testing.TB) {
 	}
 	jsonOnly := strings.TrimSpace(prompts.RenderJSONOnly(""))
 	tabName := prompts.RenderTabName()
+	dispatchReuse := strings.TrimSpace(prompts.RenderDispatchReuse())
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		f.modelRequests++
@@ -1758,6 +1836,9 @@ func (f *fakeHub) fakeModel(t testing.TB) {
 		case strings.HasPrefix(in.System, "You tag a piece of text"): // information tagging (info_tag.go)
 			f.infoTagAsked = append(f.infoTagAsked, modelCall{in.System, user})
 			reply, fail = cmp.Or(f.infoTag, `{"categories":[]}`), f.infoTagFails
+			if strings.Contains(in.System, "proposed for delivery outside Persona") {
+				delay = f.outboundPrivacyModelDelay
+			}
 		case strings.HasPrefix(in.System, "You sort a note the owner jotted down"): // quick capture (capture_sort.go)
 			f.captureSortAsked = append(f.captureSortAsked, modelCall{in.System, user})
 			reply, fail = f.captureSort, f.captureSort == ""
@@ -1779,6 +1860,10 @@ func (f *fakeHub) fakeModel(t testing.TB) {
 		case strings.Contains(in.System, `{"lessons":[`): // the lessons of an accepted task (task_lessons.go), in any language
 			f.lessonsAsked = append(f.lessonsAsked, modelCall{in.System, user})
 			reply, fail = f.lessons, f.lessons == ""
+		case strings.HasPrefix(in.System, strings.TrimSpace(prompts.RenderDispatchSeparation())):
+			reply = cmp.Or(f.dispatchSeparation, `{"separate":false}`)
+		case strings.HasPrefix(in.System, dispatchReuse):
+			reply = cmp.Or(f.dispatchMatch, `{"candidate":0}`)
 		case strings.HasSuffix(strings.TrimSpace(in.System), jsonOnly):
 			f.judged++
 			f.judgeAsked = append(f.judgeAsked, user)

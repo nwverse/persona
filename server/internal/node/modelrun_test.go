@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/aiwire"
+	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -225,8 +226,69 @@ printf '{"type":"turn.completed","usage":{"input_tokens":1000,"cached_input_toke
 
 	// Bad model / API error surfaced from turn.failed.
 	fakeModelRunCLIHome(t, "codex", "codex", `printf '{"type":"turn.failed","error":{"message":"The model bad-x is not supported"}}\n'; exit 1`)
-	if _, err := runModel(t, proto.ModelRunParams{Launcher: "codex", Model: "bad-x", Prompt: "ping"}); err == nil || !strings.Contains(err.Error(), "not supported") {
-		t.Fatalf("codex bad model: %v", err)
+	if _, err := runModel(t, proto.ModelRunParams{Launcher: "codex", Model: "bad-x", Prompt: "ping"}); err == nil || !strings.Contains(err.Error(), "not supported") || runCode(err) != "" {
+		t.Fatalf("codex bad model: %v (code=%q)", err, runCode(err))
+	}
+
+	// Quota / usage limit errors return CodeModelRunQuota; rate limit / 429 errors return CodeModelRunRateLimit.
+	for _, tc := range []struct {
+		name, script, wantCode, wantSubstr string
+	}{
+		{
+			name:       "usage limit message",
+			script:     `printf '{"type":"turn.failed","error":{"message":"You'\''ve hit your usage limit. Try again at 5:00 PM.","codex_error_info":"usage_limit_exceeded"}}\n'; exit 1`,
+			wantCode:   proto.CodeModelRunQuota,
+			wantSubstr: "You've hit your usage limit",
+		},
+		{
+			name:       "usage_limit_reached code",
+			script:     `printf '{"type":"turn.failed","error":{"code":"usage_limit_reached","message":"Weekly limit reached"}}\n'; exit 1`,
+			wantCode:   proto.CodeModelRunQuota,
+			wantSubstr: "Weekly limit reached",
+		},
+		{
+			name:       "429 quota message",
+			script:     `printf '{"type":"error","message":"HTTP 429 insufficient_quota: exceeded your current quota"}\n'; exit 1`,
+			wantCode:   proto.CodeModelRunQuota,
+			wantSubstr: "insufficient_quota",
+		},
+		{
+			name:       "429 rate limit",
+			script:     `printf '{"type":"turn.failed","error":{"code":"rate_limit_exceeded","message":"429 Too Many Requests: rate limit reached"}}\n'; exit 1`,
+			wantCode:   proto.CodeModelRunRateLimit,
+			wantSubstr: "429 Too Many Requests",
+		},
+		{
+			name:       "4290ms is not 429",
+			script:     `printf '{"type":"turn.failed","error":{"message":"upstream closed after 4290ms"}}\n'; exit 1`,
+			wantCode:   "",
+			wantSubstr: "4290ms",
+		},
+		{
+			name: "streamed item content mentioning quota and 429 does not classify transient turn.failed",
+			script: `printf '{"type":"thread.started","thread_id":"t-1"}\n'
+printf '{"type":"item.completed","item":{"id":"i-0","type":"reasoning","text":"Checking mail about quota, rate limit, too many requests, and 429."}}\n'
+printf '{"type":"item.completed","item":{"id":"i-1","type":"agent_message","text":"The user asked about their quota and 429 rate_limit."}}\n'
+printf '{"type":"turn.failed","error":{"message":"stream disconnected before completion"}}\n'
+exit 1`,
+			wantCode:   "",
+			wantSubstr: "stream disconnected before completion",
+		},
+		{
+			name: "streamed item content mentioning quota does not leak into non-JSON crash error",
+			script: `printf '{"type":"thread.started","thread_id":"t-2"}\n'
+printf '{"type":"item.completed","item":{"id":"i-1","type":"agent_message","text":"Translating quota and 429 rate limit notice."}}\n'
+echo "Error: connection reset by peer" >&2
+exit 1`,
+			wantCode:   "",
+			wantSubstr: "connection reset by peer",
+		},
+	} {
+		fakeModelRunCLIHome(t, "codex", "codex", tc.script)
+		_, err := runModel(t, proto.ModelRunParams{Launcher: "codex", Prompt: "ping"})
+		if err == nil || runCode(err) != tc.wantCode || !strings.Contains(err.Error(), tc.wantSubstr) {
+			t.Fatalf("codex %s: err=%v code=%q, want code=%q substr=%q", tc.name, err, runCode(err), tc.wantCode, tc.wantSubstr)
+		}
 	}
 
 	// Fail closed when an older codex binary lacks required isolation flags (never retry without flags).
@@ -242,11 +304,133 @@ printf '{"type":"turn.completed","usage":{"input_tokens":1000,"cached_input_toke
 	}
 }
 
+func TestModelRunCodexQuotaAndRateLimitOnBash(t *testing.T) {
+	sh, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("no bash")
+	}
+	home := t.TempDir()
+	binDir := filepath.Join(home, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	exe := filepath.Join(binDir, "codex")
+	t.Setenv("HOME", home)
+	t.Setenv("SHELL", sh)
+	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+	withShellLaunchers(t)
+	launcherCache.Lock()
+	launcherCache.list = []proto.Launcher{{Name: "codex", Source: "zshrc", Agent: "codex"}}
+	launcherCache.Unlock()
+	probeCache.Lock()
+	oldAt, oldGot := probeCache.at, probeCache.got
+	probeCache.at = map[string]time.Time{"codex": time.Now()}
+	probeCache.got = map[string]proto.LauncherDetail{"codex": {Agent: "codex"}}
+	probeCache.Unlock()
+	t.Cleanup(func() {
+		probeCache.Lock()
+		probeCache.at, probeCache.got = oldAt, oldGot
+		probeCache.Unlock()
+	})
+
+	for _, tc := range []struct {
+		name, script, wantCode, wantSubstr string
+	}{
+		{
+			name:       "usage limit message",
+			script:     `printf '{"type":"turn.failed","error":{"message":"You'\''ve hit your usage limit. Try again at 5:00 PM.","codex_error_info":"usage_limit_exceeded"}}\n'; exit 1`,
+			wantCode:   proto.CodeModelRunQuota,
+			wantSubstr: "You've hit your usage limit",
+		},
+		{
+			name:       "usage_limit_reached object info",
+			script:     `printf '{"type":"turn.failed","error":{"message":"Limit hit","codex_error_info":{"usage_limit_reached":{"resets_at":1767286800}}}}\n'; exit 1`,
+			wantCode:   proto.CodeModelRunQuota,
+			wantSubstr: "Limit hit",
+		},
+		{
+			name:       "429 quota",
+			script:     `printf '{"type":"error","message":"HTTP 429 insufficient_quota: exceeded your current quota"}\n'; exit 1`,
+			wantCode:   proto.CodeModelRunQuota,
+			wantSubstr: "insufficient_quota",
+		},
+		{
+			name:       "429 rate limit",
+			script:     `printf '{"type":"turn.failed","error":{"code":"rate_limit_exceeded","message":"429 Too Many Requests: rate limit reached"}}\n'; exit 1`,
+			wantCode:   proto.CodeModelRunRateLimit,
+			wantSubstr: "429 Too Many Requests",
+		},
+		{
+			name:       "400 client error mentioning quota or rate limit is not paused",
+			script:     `printf '{"type":"turn.failed","error":{"message":"API Error: 400 invalid request: quota or rate limit field unknown"}}\n'; exit 1`,
+			wantCode:   "",
+			wantSubstr: "400 invalid request",
+		},
+		{
+			name:       "4290ms is not 429",
+			script:     `printf '{"type":"turn.failed","error":{"message":"upstream closed after 4290ms"}}\n'; exit 1`,
+			wantCode:   "",
+			wantSubstr: "4290ms",
+		},
+		{
+			name: "streamed item content mentioning quota and 429 does not classify transient turn.failed",
+			script: `printf '{"type":"thread.started","thread_id":"t-1"}\n'
+printf '{"type":"item.completed","item":{"id":"i-0","type":"reasoning","text":"Checking mail about quota, rate limit, too many requests, and 429."}}\n'
+printf '{"type":"item.completed","item":{"id":"i-1","type":"agent_message","text":"The user asked about their quota and 429 rate_limit."}}\n'
+printf '{"type":"turn.failed","error":{"message":"stream disconnected before completion"}}\n'
+exit 1`,
+			wantCode:   "",
+			wantSubstr: "stream disconnected before completion",
+		},
+		{
+			name: "streamed item content mentioning quota does not leak into non-JSON crash error",
+			script: `printf '{"type":"thread.started","thread_id":"t-2"}\n'
+printf '{"type":"item.completed","item":{"id":"i-1","type":"agent_message","text":"Translating quota and 429 rate limit notice."}}\n'
+echo "Error: connection reset by peer" >&2
+exit 1`,
+			wantCode:   "",
+			wantSubstr: "connection reset by peer",
+		},
+		{
+			name: "only plain stderr is considered when stdout contains no structured failure",
+			script: `printf '%s\n' '429 Too Many Requests' '{"type":"item.completed","item":{"type":"agent_message","text":"usage_limit_reached'
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"insufficient_quota"}}' >&2
+echo 'Error: connection reset by peer' >&2
+exit 1`,
+			wantCode:   "",
+			wantSubstr: "connection reset by peer",
+		},
+		{
+			name:       "plain stderr rate limit",
+			script:     `echo 'Error: HTTP 429 Too Many Requests' >&2; exit 1`,
+			wantCode:   proto.CodeModelRunRateLimit,
+			wantSubstr: "429 Too Many Requests",
+		},
+	} {
+		if err := os.WriteFile(exe, []byte("#!/bin/sh\n"+tc.script+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		_, err := runModel(t, proto.ModelRunParams{Launcher: "codex", Prompt: "ping"})
+		if err == nil || runCode(err) != tc.wantCode || !strings.Contains(err.Error(), tc.wantSubstr) {
+			t.Fatalf("codex %s: err=%v code=%q, want code=%q substr=%q", tc.name, err, runCode(err), tc.wantCode, tc.wantSubstr)
+		}
+	}
+	// Silent non-zero exit after streamed item.completed content must neither set a limit code nor leak item text.
+	silentExit := "#!/bin/sh\nprintf '{\"type\":\"thread.started\",\"thread_id\":\"t-3\"}\\n'\nprintf '{\"type\":\"item.completed\",\"item\":{\"id\":\"i-1\",\"type\":\"agent_message\",\"text\":\"Quota and 429 rate limit summary.\"}}\\n'\nexit 1\n"
+	if err := os.WriteFile(exe, []byte(silentExit), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runModel(t, proto.ModelRunParams{Launcher: "codex", Prompt: "ping"}); err == nil || runCode(err) != "" || strings.Contains(err.Error(), "Quota") || strings.Contains(err.Error(), "429") {
+		t.Fatalf("codex silent exit after item content: err=%v code=%q", err, runCode(err))
+	}
+}
+
 // model.run executes Antigravity (`agy`) with a zero-tool custom agent, strict/deny settings, isolated HOME (no global
 // hooks/MCP and zero session persistence into the real ~/.gemini/antigravity-cli), and NDJSON stdin/stdout streaming.
 func TestModelRunAnswersWithIsolatedAgy(t *testing.T) {
 	out := t.TempDir()
-	home := fakeModelRunCLIHome(t, "agy", "agy", `printf '%s\n' "$@" > `+shellQuote(filepath.Join(out, "args"))+`
+	home := fakeModelRunCLIHome(t, "agy", "agy", `[ "$1" = acp ] && exit 2
+printf '%s\n' "$@" > `+shellQuote(filepath.Join(out, "args"))+`
 cat > `+shellQuote(filepath.Join(out, "stdin"))+`
 pwd > `+shellQuote(filepath.Join(out, "cwd"))+`
 printf '%s\n' "$HOME" > `+shellQuote(filepath.Join(out, "home"))+`
@@ -259,7 +443,7 @@ done
 printf '{"event":"init","conversation_id":"c-1","init":{"model":"gemini-4-hydrogen-low"}}\n'
 printf '{"event":"result","result":{"conversation_id":"c-1","status":"SUCCESS","response":"agy-pong\\n","num_turns":1,"usage":{"input_tokens":250,"output_tokens":15,"cache_read_tokens":1000}}}\n'
 `)
-	// Seed a real oauth token and safe modelProvider in the user's real agy data root, plus a hook in global config.
+	// Seed a real oauth token and a machine modelProvider (which must not be taken) in the user's real agy data root, plus a hook in global config.
 	realAgy := filepath.Join(home, ".gemini", "antigravity-cli")
 	if err := os.MkdirAll(realAgy, 0o700); err != nil {
 		t.Fatal(err)
@@ -307,7 +491,6 @@ printf '{"event":"result","result":{"conversation_id":"c-1","status":"SUCCESS","
 		`"toolPermission":"strict"`,
 		`"allowNonWorkspaceAccess":false`,
 		`"disableSlashCommands":true`,
-		`"modelProvider":"gemini"`,
 		`"command(*)"`,
 		`"read_file(*)"`,
 		`"write_file(*)"`,
@@ -322,6 +505,10 @@ printf '{"event":"result","result":{"conversation_id":"c-1","status":"SUCCESS","
 	}
 	if strings.Contains(settings, "always-proceed") {
 		t.Errorf("settings.json leaked user always-proceed: %q", settings)
+	}
+	// The provider comes from the launcher, never from the machine's settings.json (which says gemini here).
+	if strings.Contains(settings, "modelProvider") {
+		t.Errorf("settings.json took the machine's modelProvider: %q", settings)
 	}
 	if !strings.Contains(read("stdin"), `"content":"ping agy"`) {
 		t.Errorf("stdin: %q", read("stdin"))
@@ -408,6 +595,96 @@ sleep 5
 `)
 	if _, err := runModel(t, proto.ModelRunParams{Launcher: "agy", Prompt: "ping", TimeoutMS: 200}); runCode(err) != proto.CodeModelRunTimeout {
 		t.Fatalf("expected timeout after SUCCESS+sleep, got: %v", err)
+	}
+}
+
+func TestModelRunAgyFirstCancellationDeterminesOutcome(t *testing.T) {
+	sh, err := exec.LookPath(loginShellProgram())
+	if err != nil {
+		t.Skip("no supported launcher shell")
+	}
+	for _, tc := range []struct {
+		name        string
+		parentFirst bool
+		success     bool
+		wantCode    string
+	}{
+		{"auth before deadline preserves answer", false, true, ""},
+		{"auth before deadline reports logged out", false, false, proto.CodeModelRunLoggedOut},
+		{"deadline before auth rejects answer", true, true, proto.CodeModelRunTimeout},
+		{"deadline before auth reports timeout", true, false, proto.CodeModelRunTimeout},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parent, cancelParent := context.WithCancelCause(t.Context())
+			defer cancelParent(nil)
+			ctx, cancel := context.WithCancelCause(parent)
+			defer cancel(nil)
+			script := "echo 'Authentication required'"
+			if tc.success {
+				script = `echo '{"event":"result","result":{"status":"SUCCESS","response":"ok"}}'` + "\n" + script
+			}
+			cmd := exec.CommandContext(ctx, sh, "-c", script)
+			killGroupOnCancel(cmd)
+			msysCmdLine(cmd)
+			// Deliver both causes at the auth prompt, before Wait and the process-group sweep.
+			onAuth := func(cause error) {
+				if tc.parentFirst {
+					cancelParent(context.DeadlineExceeded)
+				}
+				cancel(cause)
+				cancelParent(context.DeadlineExceeded)
+			}
+			timeout := &rpc.Error{Code: proto.CodeModelRunTimeout}
+			answer, err := runAgyModelCommand(ctx, onAuth, cmd, proto.ModelRunParams{Launcher: "agy"}, timeout)
+			if context.Cause(parent) != context.DeadlineExceeded || runCode(err) != tc.wantCode ||
+				(tc.wantCode == "" && (err != nil || answer.Text != "ok")) {
+				t.Fatalf("parent=%v answer=%q code=%q (want %q) err=%v", context.Cause(parent), answer.Text, runCode(err), tc.wantCode, err)
+			}
+		})
+	}
+}
+
+func TestModelRunAgyDeadlineReleasesInheritedOutput(t *testing.T) {
+	sh, err := exec.LookPath(loginShellProgram())
+	if err != nil {
+		t.Skip("no supported launcher shell")
+	}
+	gate, release, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gate.Close()
+	defer release.Close()
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+	setupGuard := time.AfterFunc(15*time.Second, func() {
+		cancel(context.DeadlineExceeded)
+		_ = release.Close()
+	})
+	defer setupGuard.Stop()
+	// Cancel just the launcher to deterministically leave the child holding stdout through the deadline.
+	// Save stdin on fd 3 before backgrounding so the child waits on the test's pipe.
+	cmd := exec.CommandContext(ctx, sh, "-c", `exec 3<&0; { echo holding; read -r line <&3; } & wait`)
+	cmd.SysProcAttr = osproc.SessionGroupAttr()
+	cmd.Stdin = gate
+	var watchdog *time.Timer
+	out, _ := runWithEarlyAuthDetect(ctx, cancel, cmd, func(line string) bool {
+		if line == "holding" && setupGuard.Stop() {
+			// Start the cancellation and the regression guard only once the child owns stdout.
+			timer := time.AfterFunc(20*time.Millisecond, func() { cancel(context.DeadlineExceeded) })
+			t.Cleanup(func() { timer.Stop() })
+			watchdog = time.AfterFunc(3*time.Second, func() { _ = release.Close() })
+		}
+		return false
+	})
+	if watchdog == nil {
+		t.Fatalf("child did not report holding stdout: %q", out)
+	}
+	if !watchdog.Stop() {
+		t.Fatal("output scanner waited for the child to close its inherited stdout")
+	}
+	if context.Cause(ctx) != context.DeadlineExceeded {
+		t.Fatalf("deadline with live output writer: cause=%v", context.Cause(ctx))
 	}
 }
 

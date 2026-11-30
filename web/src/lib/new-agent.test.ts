@@ -67,6 +67,16 @@ describe("本地优先启动", () => {
     expect(navigate).toHaveBeenCalledTimes(1);
   });
 
+  it("carries an explicit execution route to session creation without a launcher alias", async () => {
+    const fetcher = vi.fn().mockResolvedValueOnce(response({ session })).mockResolvedValueOnce(response({ ok: true }));
+    vi.stubGlobal("fetch", fetcher);
+    launchAgent({ ...input, runtime: "codex", channel: "gateway", model: "vendor/custom", effort: "high" });
+    await advanceDelivery(0);
+    const body = JSON.parse(fetcher.mock.calls[0][1].body);
+    expect(body).toMatchObject({ runtime: "codex", channel: "gateway", model: "vendor/custom", effort: "high" });
+    expect(body).not.toHaveProperty("launcher");
+  });
+
   it("sends images and uploaded file paths together after creation", async () => {
     const image = pickAttachment(new File([new Uint8Array([1, 2, 3])], "figure.png", { type: "image/png" }));
     const file = pickAttachment(new File(["report"], "report.txt", { type: "text/plain" }));
@@ -202,7 +212,7 @@ describe("本地优先启动", () => {
     const id = launchAgent({ ...input, launcher: "codex", text: "" });
     await advanceDelivery(0);
     expect(getState().launches[id]).toMatchObject({ phase: "failed" });
-    expect(getState().launches[id].error).toContain("需要第一条消息");
+    expect(getState().launches[id].error).toContain("需要输入首条消息");
     expect(fetcher).toHaveBeenCalledTimes(2);
   });
 
@@ -215,13 +225,14 @@ describe("本地优先启动", () => {
 
     const codexInline = vi.fn().mockResolvedValueOnce(response({ session: { ...session, agent: "codex" } }));
     vi.stubGlobal("fetch", codexInline);
-    launchAgent({ ...input, launcher: "codex", agentType: "codex", inlinePrompt: true, model: "gpt-5.5-mini", effort: "high" });
+    launchAgent({ ...input, launcher: "codex", agentType: "codex", inlinePrompt: true, model: "gpt-5.5-mini", effort: "high", serviceTier: "ultrafast" });
     await advanceDelivery(0);
     expect(JSON.parse(codexInline.mock.calls[0][1].body)).toMatchObject({
       launcher: "codex",
       agent_type: "codex",
       model: "gpt-5.5-mini",
       effort: "high",
+      service_tier: "ultrafast",
       prompt: input.text,
     });
 
@@ -232,6 +243,7 @@ describe("本地优先启动", () => {
     const unsetBody = JSON.parse(codexUnset.mock.calls[0][1].body);
     expect(unsetBody).toMatchObject({ launcher: "codex", agent_type: "codex", model: "gpt-5.5-mini", prompt: input.text });
     expect(unsetBody).not.toHaveProperty("effort");
+    expect(unsetBody).not.toHaveProperty("service_tier");
 
     const codexRetry = vi.fn().mockResolvedValueOnce(response({ error: "needs prompt", code: "codex_needs_prompt" }, 409)).mockResolvedValueOnce(response({ session: { ...session, agent: "codex" } }));
     vi.stubGlobal("fetch", codexRetry);
@@ -345,7 +357,7 @@ describe("本地优先启动", () => {
       const failed = getState().launches[id];
       expect(failed.phase).toBe("failed");
       expect(failed.ultracode).toBeUndefined();
-      expect(failed.error).toBe("没能带 ultracode 开始：这台电脑的 Claude Code 太旧，不能开 ultracode。重试会不带 ultracode");
+      expect(failed.error).toBe("未能以 ultracode 模式启动：这台电脑的 Claude Code 太旧，不能开 ultracode。重试时将关闭 ultracode 启动");
       await deliverLaunch(id);
       await advanceDelivery(0);
       expect(JSON.parse(fetcher.mock.calls[1][1].body)).not.toHaveProperty("ultracode");
@@ -365,7 +377,7 @@ describe("本地优先启动", () => {
     const id = launchAgent({ ...input, attachments: [pickAttachment(new File(["image"], "figure.png", { type: "image/png" }))] });
     await advanceDelivery(0);
     expect(getState().launches[id]).toMatchObject({ phase: "failed", uncertain: false });
-    expect(getState().launches[id].error).toContain("第一条消息不能带附件");
+    expect(getState().launches[id].error).toContain("首条消息不支持携带附件");
     expect(fetcher).toHaveBeenCalledTimes(1);
   });
 });
@@ -436,5 +448,82 @@ describe("work-session delivery", () => {
     expect(fetcher).toHaveBeenCalledTimes(1);
     expect(JSON.parse(fetcher.mock.calls[0][1].body)).toEqual({ ...target, prompt: work.text });
     expect(getState().launches[id]).toMatchObject({ phase: "failed", uncertain: true, repeatOnly: true, model: work.model });
+  });
+});
+
+describe("execution pool delivery", () => {
+  it("lets the pool choose machine B when no machine-specific directory was chosen", async () => {
+    const routedSession = { machine_id: "machine-b", session_id: "sess-b-1", title: "Pool Run", cwd: "/checkout/b", status: "idle" };
+    const file = pickAttachment(new File(["report"], "report.txt", { type: "text/plain" }));
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce(response({ session: routedSession }))
+      .mockResolvedValueOnce(response({ path: "/uploads/report.txt" }))
+      .mockResolvedValueOnce(response({}));
+    vi.stubGlobal("fetch", fetcher);
+
+    const id = launchAgent({
+      machineId: "machine-a",
+      cwd: "",
+      launcher: "",
+      pool: "coding-pool",
+      stickyMachine: "machine-a",
+      text: "run tests",
+      attachments: [file],
+    });
+    vi.stubGlobal("location", { pathname: `/s/machine-a/${id}` });
+
+    await advanceDelivery(0);
+    await vi.waitFor(() => expect(getState().launches[id].phase).toBe("ready"));
+
+    const startBody = JSON.parse(fetcher.mock.calls[0][1].body);
+    expect(startBody).toMatchObject({
+      pool: "coding-pool",
+      sticky_machine: "machine-a",
+      async: true,
+      name_hint: "run tests",
+    });
+    expect(startBody.machine_id).toBeUndefined();
+    expect(startBody.cwd).toBeUndefined();
+    expect(startBody.machine_dirs).toBeUndefined();
+    expect(startBody.allowed_machines).toBeUndefined();
+
+    expect(fetcher.mock.calls[1][0]).toBe("/api/v1/machines/machine-b/files?name=report.txt");
+    expect(fetcher.mock.calls[2][0]).toBe("/api/v1/sessions/machine-b/sess-b-1/messages");
+    expect(navigate).toHaveBeenLastCalledWith({ name: "session", mid: "machine-b", sid: "sess-b-1" }, true);
+
+    acknowledgeLaunch("machine-b", "sess-b-1", { id: "u1", client_msg_id: getState().launches[id].messageId, text: "run tests", images: [] });
+    expect(getState().launches[id].outgoing).toBeUndefined();
+  });
+
+  it.each([
+    { kind: "cwd", target: { cwd: "/checkout/a" } },
+    { kind: "workspace", target: { cwd: "", workspaceId: "workspace-a" } },
+    { kind: "desktop project", target: { cwd: "", desktopProjectId: "project-a" } },
+  ])("pins a pool start with a machine-specific $kind to that computer", async ({ target }) => {
+    const routedSession = { machine_id: "machine-a", session_id: "sess-a-1", title: "Pool Run", cwd: target.cwd, status: "idle" };
+    const fetcher = vi.fn().mockResolvedValueOnce(response({ session: routedSession }));
+    vi.stubGlobal("fetch", fetcher);
+
+    const id = launchAgent({
+      machineId: "machine-a",
+      launcher: "",
+      pool: "coding-pool",
+      stickyMachine: "machine-a",
+      text: "",
+      attachments: [],
+      ...target,
+    });
+    await advanceDelivery(0);
+
+    expect(getState().launches[id].phase).toBe("ready");
+    const startBody = JSON.parse(fetcher.mock.calls[0][1].body);
+    expect(startBody).toMatchObject({
+      pool: "coding-pool",
+      sticky_machine: "machine-a",
+      allowed_machines: ["machine-a"],
+    });
+    expect(startBody.machine_id).toBeUndefined();
+    expect(startBody.cwd).toBeUndefined();
+    if (target.cwd) expect(startBody.machine_dirs).toEqual({ "machine-a": target.cwd });
   });
 });

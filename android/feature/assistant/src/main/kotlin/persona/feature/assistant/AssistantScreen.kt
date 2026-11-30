@@ -62,9 +62,10 @@ import persona.core.contracts.api.DraftKey
 import persona.core.contracts.api.ChatComposerService
 import persona.core.designsystem.row
 import persona.core.domain.ConversationTitle
-import persona.feature.chat.ChatComposer
+import persona.core.domain.sort.isForegroundWorking
 import persona.feature.chat.ChatComposerState
 import persona.feature.chat.ChatDraftEditor
+import persona.feature.chat.LargeWindowComposer
 import persona.feature.chat.MentionFolders
 import persona.feature.chat.StarterQuoteCards
 import persona.feature.chat.rememberChatComposerState
@@ -204,9 +205,7 @@ fun AssistantScreen(
     // A late repository emission is never shown under another assistant.
     val snapshot = receivedSnapshot.takeIf { it.managerId == managerChoice.shown }
         ?: persona.core.contracts.api.AssistantSnapshot(manager = managerChoice.manager, managerId = managerChoice.shown)
-    val pageManagement = remember(management, managerChoice.hubId, managerChoice.shown) {
-        management?.forManager(managerChoice.shown)
-    }
+    val pageManagement = AssistantManagement(management, managerChoice.hubId, managerChoice.shown)
     val conversationArranger = remember(pageManagement, repository, demo) {
         pageManagement?.takeUnless { demo }?.let { api ->
             ConversationArranger(
@@ -256,6 +255,7 @@ fun AssistantScreen(
     val sendState = composerState.sendState
     val failedStarts = composerState.failedStarts
     val firstPage = composerState.firstPage
+    val firstMessageFlight = persona.feature.chat.rememberChatSendFlightController(firstPage)
     var sending by sendState.sending
     var firstMessage by sendState.first
     val activeMachineState = rememberSaveable(managerChoice.hubId, managerChoice.shown) { mutableStateOf<String?>(null) }
@@ -326,7 +326,7 @@ fun AssistantScreen(
     // sidebar), each space's chats as last read, and every chat known to be one's, so New on it opens its home.
     val spacesEnabled = LocalSpaceConversationsEnabled.current?.collectAsStateWithLifecycle()?.value == true
     val spaces = rememberSpaces(managerChoice.hubId, management, enabled = spacesEnabled && conversationsOf != null && !demo)
-    val spacesApi = remember(management, managerChoice.hubId) { management?.forManager(null) }
+    val spacesApi = AssistantSpacesApi(management, managerChoice.hubId)
     val spaceChatsState = remember(managerChoice.hubId) { mutableStateOf<Map<String, List<Session>>>(emptyMap()) }
     var spaceChats by spaceChatsState
     val spaceKeysState = remember(managerChoice.hubId) { mutableStateOf<Map<SessionKey, String>>(emptyMap()) }
@@ -371,7 +371,7 @@ fun AssistantScreen(
         currentReadinessAction(action, launcher)
     val shownCompaction = active?.let { key -> snapshot.conversations.firstOrNull { it.key == key }?.compaction }
     val mainConversation = rememberMainConversationController(pageManagement, repository, mainConversationSender, resources,
-        feedback, toast, managerChoice.shown, shownCompaction, rememberUpdatedState(active), rememberUpdatedState(snapshot.mainSession))
+        feedback, toast, managerChoice.shown, shownCompaction, AssistantActiveState(active), AssistantMainState(snapshot.mainSession))
     // Clear context (#5100, the web's #5095): the main conversation it cleared, while none has started since. Then the page
     // stays a conversation page: an empty middle over the composer, where the first message starts the new main
     // conversation, not the centered start page. This page and assistant only; another main conversation forgets it.
@@ -423,7 +423,23 @@ fun AssistantScreen(
     }
     fun compactConversation() = mainConversation.compact(active, snapshot, shownCompaction)
     fun newMain() = mainConversation.replace(snapshot.mainSession, ::newConversation)
-    fun clearMain(onFailed: () -> Unit = {}) = mainConversation.clear(snapshot.mainSession, active, onFailed, ::newConversation, ::openConversation)
+    var mainClearAsk by remember { mutableStateOf<(() -> Unit)?>(null) }
+    fun performClearMain(onFailed: () -> Unit = {}) =
+        mainConversation.clear(snapshot.mainSession, active, onFailed, ::newConversation, ::openConversation)
+    val latestMainClearRisk = rememberUpdatedState {
+        val row = snapshot.mainSession?.let { main -> snapshot.conversations.firstOrNull { it.key == main } }
+        row?.isForegroundWorking == true || (row?.pendingInteractions ?: 0) > 0
+    }
+    val latestClearMain = rememberUpdatedState<(onFailed: () -> Unit) -> Unit> { onFailed -> performClearMain(onFailed) }
+    val latestAskMainClear = rememberUpdatedState<(accepted: () -> Unit) -> Unit> { accepted -> mainClearAsk = accepted }
+    val mainChatClear = remember {
+        persona.feature.chat.MainChatClear(
+            needsHostConfirmation = { latestMainClearRisk.value() },
+            askConfirmation = { accepted -> latestAskMainClear.value(accepted) },
+            clear = { onFailed -> latestClearMain.value(onFailed) },
+        )
+    }
+    fun clearMain(onFailed: () -> Unit = {}) = mainChatClear.request(onFailed = onFailed)
     // Hidden at once; after the hub's list is refreshed (it leaves archived ones out) the hub's word is the one kept,
     // so a later message that brings the conversation back shows it again.
     val mutations = remember(pageManagement, repository, scope, haptics, feedback, resources, toast) {
@@ -561,7 +577,17 @@ fun AssistantScreen(
         val startsOne = (launcher != null && startWith != null || fresh != null) && active == null
         val page = firstPage
         if (startsOne) {
-            firstMessage = FirstMessage(submitted, space = fresh?.space, launcher = launcher)
+            val flightId = if (resend == null) "first-${UUID.randomUUID()}" else null
+            if (flightId != null) {
+                firstMessageFlight.beginSend(
+                    clientMessageId = flightId,
+                    displayText = sentDraft?.text.orEmpty(),
+                    wireText = submitted,
+                    hasAttachments = sentDraft?.attachments?.isNotEmpty() == true,
+                    hasLinkContexts = sentQuotes.isNotEmpty() || forwards.isNotEmpty(),
+                )
+            }
+            firstMessage = FirstMessage(submitted, space = fresh?.space, launcher = launcher, flightId = flightId)
             failedStarts.write(page, null)
             if (sentDraft != null) { composer.clearIfUnchanged(sentDraft); draftEditor?.changed(composer.draft) }
             // The pending bubble owns the forward now, as it owns the typed draft; a retry must not place it again.
@@ -710,13 +736,40 @@ fun AssistantScreen(
             // composer of the page that starts it, here.
             proactiveOpen = false; settingsOpen = false; drawerOpen = false
             if (hasChat && !demo) {
-                latestMain?.let { askMain(it); return@collect }
-                // On a cold start the conversations may still be on their way: the main one takes the cursor when it comes.
-                if (!openedMain) scope.launch {
-                    kotlinx.coroutines.withTimeoutOrNull(3_000) { snapshotFlow { latestMain }.first { it != null } }
-                        ?.let { main -> if (!openedMain || main == SessionKey(activeMachine.orEmpty(), activeSession.orEmpty())) askMain(main) }
+                latestMain?.let { main ->
+                    persona.feature.chat.AssistDraftBus.claim(persona.feature.chat.AssistDraftTarget.Session(main))
+                    askMain(main)
+                    return@collect
                 }
                 if (activeSession != null || newChat != null) newConversation()
+                val shownSession = activeSession?.let { sid ->
+                    activeMachine?.takeIf { it.isNotBlank() }?.let { mid -> SessionKey(mid, sid) }
+                }
+                if (shownSession != null) {
+                    // Active conversation remained hosted (for example while sending); keep the
+                    // pending handoff routed to it instead of parking it on the hidden starter page.
+                    persona.feature.chat.AssistDraftBus.claim(persona.feature.chat.AssistDraftTarget.Session(shownSession))
+                    return@collect
+                }
+                // On a cold start the conversations may still be on their way: wait before claiming
+                // the starter composer so a pending assist draft lands in the main chat once ready.
+                if (!openedMain) {
+                    scope.launch {
+                        val arrived = kotlinx.coroutines.withTimeoutOrNull(3_000) {
+                            snapshotFlow { latestMain }.first { it != null }
+                        }
+                        if (arrived != null && (!openedMain || arrived == SessionKey(activeMachine.orEmpty(), activeSession.orEmpty()))) {
+                            persona.feature.chat.AssistDraftBus.claim(persona.feature.chat.AssistDraftTarget.Session(arrived))
+                            askMain(arrived)
+                        } else if (latestMain == null && activeSession == null) {
+                            persona.feature.chat.AssistDraftBus.claim(persona.feature.chat.AssistDraftTarget.Starter)
+                        }
+                    }
+                } else if (latestMain == null && activeSession == null) {
+                    persona.feature.chat.AssistDraftBus.claim(persona.feature.chat.AssistDraftTarget.Starter)
+                }
+            } else {
+                persona.feature.chat.AssistDraftBus.claim(persona.feature.chat.AssistDraftTarget.Starter)
             }
             // After the tab's first layout and the saved draft: the text field has to be attached (the old app waited 300 ms).
             kotlinx.coroutines.withTimeoutOrNull(3_000) { snapshotFlow { draftEditor == null || savedComposer != null }.first { it } }
@@ -738,7 +791,7 @@ fun AssistantScreen(
             null -> Unit
         }
     }
-    val openKeys = remember(snapshot.conversations) { openKeys(snapshot.conversations) }
+    val openKeys = AssistantOpenKeys(snapshot.conversations)
     fun historyFailed(error: Throwable) {
         assistantHistoryFailed(error, feedback, toast, resources)
     }
@@ -822,7 +875,10 @@ fun AssistantScreen(
         // They step aside while the @ list is open (`NeedsStepAside`); the dock keeps the page's backdrop meanwhile, as iOS's does.
         val shellLines = if (needsOverComposer && blankPage && onOpenNeed != null) shellNeedsYou else emptyList()
         // On the cleared page /clear is listed and does nothing: there is nothing to clear, and it never starts the new chat.
-        CompositionLocalProvider(persona.feature.chat.LocalMainChatClear provides (if (clearedPage) persona.feature.chat.MainChatClear { _ -> } else null)) {
+        CompositionLocalProvider(
+            persona.feature.chat.LocalMainChatClear provides (if (clearedPage) persona.feature.chat.MainChatClear { _ -> } else null),
+            persona.feature.chat.LocalChatSendFlight provides firstMessageFlight,
+        ) {
         Box(Modifier.fillMaxSize().then(if (shellLines.isEmpty()) Modifier else Modifier.onSizeChanged { needsRoom.pageSize(it) })) {
         JPage(
             title = assistantName,
@@ -876,9 +932,9 @@ fun AssistantScreen(
                 // On Glass with lines over the composer, the dock is on the page's own backdrop (NeedsBackdrop).
                 if (shellLines.isNotEmpty()) NeedsBackdrop(NeedsFade, Modifier.matchParentSize())
                 Column {
-                    if (hasComposer && active == null && !viewingMainQueue && (sending || mainReceipts.isNotEmpty())) {
-                        StatusLine(assistantStatus(null, emptyList(),
-                            submittingId = pendingClientId.takeIf { sending }, receipts = mainReceipts))
+                    if (hasComposer) {
+                        blankPageStatusLine(active, viewingMainQueue, firstMessage, sending, pendingClientId, mainReceipts)
+                            ?.let { StatusLine(it) }
                     }
                     if (hasComposer && active == null && !viewingMainQueue) {
                         val cardModifier = (if (shellLines.isEmpty()) Modifier else Modifier.onSizeChanged { needsRoom.above = it.height })
@@ -945,7 +1001,36 @@ fun AssistantScreen(
                                 persona.feature.chat.ForwardPlacements.finishHomePhotoHandoffs(rejected.mapTo(mutableSetOf()) { it.id })
                             }
                         }
-                        ChatComposer(uploadTarget, composer, working = false, sending = sending || !draftReady,
+                        val pendingAssist by persona.feature.chat.AssistDraftBus.pending.collectAsStateWithLifecycle()
+                        LaunchedEffect(pendingAssist, active, composer, composer.draftLoaded, draftReady, assistantImageLimits) {
+                            if (active != null && hasChat && !demo) return@LaunchedEffect
+                            val draft = pendingAssist ?: return@LaunchedEffect
+                            if (draft.target != persona.feature.chat.AssistDraftTarget.Starter || !draft.hasUnappliedContent) return@LaunchedEffect
+                            if (!draftReady || !composer.draftLoaded) return@LaunchedEffect
+                            val result = persona.feature.chat.applyAssistDraft(
+                                context = context,
+                                composer = composer,
+                                draft = draft,
+                                bus = persona.feature.chat.AssistDraftBus,
+                                existingContextIds = persona.feature.chat.ForwardPlacements.home.mapTo(mutableSetOf()) { it.id },
+                                onContext = { ref ->
+                                    if (active == null) persona.feature.chat.ForwardPlacements.home =
+                                        persona.feature.chat.ForwardPlacements.home + ref
+                                },
+                                limits = assistantImageLimits,
+                                onPhotoLimit = {
+                                    val message = resources.getString(
+                                        persona.feature.chat.R.string.chat_composer_photo_limit,
+                                        assistantImageLimits.perMessage,
+                                    )
+                                    if (feedback?.notice(message) != true) toast.show(persona.core.designsystem.FeedbackNotice(message))
+                                },
+                            )
+                            if (result.screenshotAdded || result.contextAdded) {
+                                composer.focusRequest++
+                            }
+                        }
+                        LargeWindowComposer(uploadTarget, composer, working = false, sending = sending || !draftReady,
                             // The health page sends no files: an upload goes to the main chat's machine, outside the health space.
                             canClear = false, service = assistantComposerService,
                             imageLimits = assistantImageLimits,
@@ -1012,7 +1097,7 @@ fun AssistantScreen(
                             // The refusal fallback card's "New main chat" (#2528): the main conversation's own dialog.
                             CompositionLocalProvider(persona.feature.chat.LocalNewMainChat provides
                                 (if (onMain && mainActions.newMain) ({ mainConversation.newMainOpen = true }) else null),
-                                persona.feature.chat.LocalMainChatClear provides (if (onMain && mainActions.clear) persona.feature.chat.MainChatClear(::clearMain) else null),
+                                persona.feature.chat.LocalMainChatClear provides (if (onMain && mainActions.clear) mainChatClear else null),
                                 persona.feature.chat.LocalMainChatGuidance provides mainChatGuidance,
                                 persona.feature.chat.LocalComposerFocusAsk provides focusAsk) {
                                 if (assistantChatContent != null) assistantChatContent(active,
@@ -1070,8 +1155,9 @@ fun AssistantScreen(
                     onMore = onOpenInbox ?: { navigator.navigate(InboxRoute) }, room = needsRoom.takeIf { shellLines.isNotEmpty() })
             }
         }
+            persona.feature.chat.ChatSendFlightOverlay(firstMessageFlight)
             // The page's own toast (no app feedback), at the top, where the root draws the app's.
-            persona.core.designsystem.JToastHost(toast, Modifier.align(Alignment.TopCenter).statusBarsPadding())
+            persona.core.designsystem.JToastHost(toast, Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = persona.core.designsystem.ToastTopBarClearance))
         }
         }
     }
@@ -1128,113 +1214,48 @@ fun AssistantScreen(
     val openConnectionDetails = persona.core.designsystem.rememberConnectionDetails(
         connection ?: persona.core.contracts.api.ConnectionState.Online, { navigator.navigate(persona.core.navigation.ConnectionSettingsRoute) })
     if (menu) {
-        val shown = active?.let { key -> snapshot.conversations.firstOrNull { it.key == key } }
-        val copyText = AssistantCopyText(shown, active, onMain, menuConfig, assistantMachine, machines)
-        val interrupt = composerService.takeIf { !demo }
-        val sections = assistantMenu(offline = connection != null && connection != persona.core.contracts.api.ConnectionState.Online,
-            modules = moduleActions, main = snapshot.mainSession, active = active, compact = active != null && mainActions.compact,
-            newMain = onMain && mainActions.newMain, working = interrupt != null && persona.core.domain.lines.isLiveStatus(shown?.status),
-            clear = onMain && mainActions.clear,
-            knowledge = persona.core.moduleapi.LocalModulePlaces.current.serves(persona.core.navigation.KnowledgeRoute::class))
-        fun rawAction(item: AssistantMenuItem, separator: Boolean): JAction = when (item) {
-            AssistantMenuItem.ConnectionDetails -> JAction(resources.getString(item.label), separatorBefore = separator,
-                onClick = openConnectionDetails)
-            AssistantMenuItem.Knowledge -> JAction(resources.getString(item.label), separatorBefore = separator, onClick = {
-                if (onKnowledge != null) onKnowledge() else info = AssistantInfo.Knowledge
-            })
-            // iOS's Details opens Persona's profile: here the assistant's own page, its settings.
-            AssistantMenuItem.Details -> JAction(resources.getString(item.label), separatorBefore = separator, onClick = {
-                if (pageManagement != null) settingsOpen = true else info = AssistantInfo.Settings
-            })
-            // In place of the home page's Home (#4339 C11), as iOS's menu has it: off the main conversation only.
-            AssistantMenuItem.BackToMain -> JAction(resources.getString(item.label), PhIcons.House,
-                separatorBefore = separator, onClick = { snapshot.mainSession?.let(::openConversation) })
-            AssistantMenuItem.CopyDirectory -> JAction(resources.getString(item.label), separatorBefore = separator,
-                onClick = { copy(copyText.cwd, resources.getString(R.string.assistant_directory_copied)) })
-            AssistantMenuItem.CopyInfo -> JAction(resources.getString(item.label), separatorBefore = separator,
-                onClick = { copy(copyText.info(resources), resources.getString(R.string.assistant_info_copied)) })
-            AssistantMenuItem.CopySessionId -> JAction(resources.getString(item.label), separatorBefore = separator,
-                onClick = { active?.let(::copyId) })
-            AssistantMenuItem.CopyDiagnostics -> JAction(resources.getString(item.label), separatorBefore = separator,
-                onClick = { active?.let { key -> copyDiagnostics(shown ?: Session(machineId = key.machineId, sessionId = key.sessionId)) } })
-            AssistantMenuItem.Compact -> JAction(resources.getString(item.label), separatorBefore = separator,
-                enabled = !mainConversation.compacting && mainConversation.compaction.line != CompactionLine.Running, onClick = ::compactConversation)
-            AssistantMenuItem.ClearContext -> JAction(resources.getString(item.label), separatorBefore = separator,
-                enabled = !mainConversation.clearBusy, onClick = { clearMain() })
-            AssistantMenuItem.NewMain -> JAction(resources.getString(item.label), separatorBefore = separator,
-                enabled = !mainConversation.newMainBusy, onClick = { mainConversation.newMainOpen = true })
-            AssistantMenuItem.SessionInfo -> JAction(resources.getString(item.label), separatorBefore = separator,
-                onClick = { info = AssistantInfo.Session })
-            AssistantMenuItem.Interrupt -> JAction(resources.getString(item.label), separatorBefore = separator, onClick = {
-                val key = active
-                if (interrupt != null && key != null) scope.launch {
-                    try { interrupt.interrupt(key); say(resources.getString(persona.feature.chat.R.string.chat_composer_interrupt_requested)) }
-                    catch (cancelled: CancellationException) { throw cancelled }
-                    catch (_: Exception) { say(resources.getString(persona.feature.chat.R.string.chat_composer_interrupt_unknown)) }
-                }
-            })
-        }
-        // iOS's icon on every item: Glass draws them; Brief and Board keep their words (Back to main chat has had its house all along).
-        val glassIcons = PersonaTheme.style == AppStyle.Glass
-        // A module's action (Modules.kt) carries its own words, icon and click.
-        fun entryAction(item: AssistantMenuEntry, separator: Boolean): JAction = when (item) {
-            is ModuleItem -> JAction(item.action.label, separatorBefore = separator, onClick = item.action.onClick)
-            is AssistantMenuItem -> rawAction(item, separator)
-        }
-        fun action(item: AssistantMenuEntry, separator: Boolean): JAction = entryAction(item, separator)
-            .copy(icon = item.icon.takeIf { glassIcons || item == AssistantMenuItem.BackToMain })
-        // iOS's heading: which conversation and what it runs on ("Main chat · claude · Opus 4.5").
-        JActionSheet(title = copyText.menuTitle(resources, assistantName, hubGroup), onDismiss = { menu = false },
-            actions = sections.flatMapIndexed { index, items -> items.mapIndexed { i, item -> action(item, separator = index > 0 && i == 0) } })
+        AssistantTitleMenu(assistantName, hubGroup, active, onMain, snapshot, assistantMachine, machines, menuConfig,
+            composerService, demo, connection, mainActions, moduleActions, mainConversation, copy, scope,
+            onDismiss = { menu = false },
+            onKnowledge = { if (onKnowledge != null) onKnowledge() else info = AssistantInfo.Knowledge },
+            onDetails = { if (pageManagement != null) settingsOpen = true else info = AssistantInfo.Settings },
+            onInfo = { info = it }, onOpenConversation = ::openConversation, onCopyId = ::copyId,
+            onCopyDiagnostics = ::copyDiagnostics, onCompact = ::compactConversation, onClear = ::clearMain,
+            onNotice = ::say, onConnectionDetails = openConnectionDetails)
     }
-    if (mainConversation.newMainOpen) {
-        JDialog(onDismiss = { if (!mainConversation.newMainBusy) mainConversation.newMainOpen = false }, title = stringResource(R.string.assistant_new_main_title),
-            text = newMainText(resources, java.time.LocalDate.now(), locale), confirmEnabled = !mainConversation.newMainBusy,
-            confirm = stringResource(R.string.assistant_create) to ::newMain,
-            dismiss = stringResource(R.string.assistant_cancel) to { if (!mainConversation.newMainBusy) mainConversation.newMainOpen = false }) {
-            JSwitchRow(stringResource(R.string.assistant_carry_summary), mainConversation.carrySummary.value, { mainConversation.carrySummary.value = it },
-                subtitle = stringResource(R.string.assistant_carry_summary_hint),
-                enabled = !mainConversation.newMainBusy)
-        }
-    }
-    ending?.let { session ->
-        JDialog(onDismiss = { if (!endingBusy) ending = null }, title = stringResource(R.string.assistant_end_title),
-            text = stringResource(R.string.assistant_end_text, session.conversationTitle(words)),
-            destructive = true, confirmEnabled = !endingBusy,
-            confirm = stringResource(R.string.assistant_end) to {
-                endingBusy = true
-                scope.launch {
-                    try {
-                        requireNotNull(pageManagement).endConversation(session.key)
-                        ended = ended + session.key
-                        ending = null
-                        if (active == session.key) openMain()
-                        assistantAttempt { repository.refresh() }
-                    } catch (cancelled: CancellationException) { throw cancelled }
-                    catch (_: Exception) {
-                        val failed = resources.getString(R.string.assistant_end_failed)
-                        if (feedback?.notice(failed, persona.core.designsystem.FeedbackStyle.Error) != true) toast.show(persona.core.designsystem.FeedbackNotice(failed, style = persona.core.designsystem.FeedbackStyle.Error))
-                    }
-                    finally { endingBusy = false }
-                }
-            }, dismiss = stringResource(R.string.assistant_cancel) to { if (!endingBusy) ending = null })
-    }
-    leaderConfirm?.let { session ->
-        val leader = session.sessionId in snapshot.leaders
-        val title = session.conversationTitle(words)
-        JDialog(onDismiss = { leaderConfirm = null },
-            title = stringResource(if (leader) R.string.assistant_end_leader_title else R.string.assistant_make_leader_title),
-            text = if (leader) stringResource(R.string.assistant_end_leader_text, title)
-                   else stringResource(R.string.assistant_make_leader_text),
-            confirm = stringResource(if (leader) R.string.assistant_end_leader else R.string.assistant_make_leader) to {
-                // setLeader owns the hub call, the refresh and the failure notice.
-                setLeader(session)
-                leaderConfirm = null
-            }, dismiss = stringResource(R.string.assistant_cancel) to { leaderConfirm = null })
-    }
-    readinessHelp?.let { help ->
-        ReadinessHelpDialog(help, readiness?.machine?.name, onDismiss = { readinessHelp = null }, onAction = { runReadinessAction(it) })
-    }
+    AssistantPageDialogs(
+        mainConversation = mainConversation,
+        locale = locale,
+        onNewMain = ::newMain,
+        mainClearAsk = mainClearAsk,
+        onMainClearDismiss = { mainClearAsk = null },
+        ending = ending,
+        endingBusy = endingBusy,
+        pageManagement = pageManagement,
+        scope = scope,
+        onEndingBusy = { endingBusy = it },
+        onEndingDismiss = { ending = null },
+        onEnded = { ended = ended + it },
+        active = active,
+        onOpenMain = ::openMain,
+        onRefresh = { scope.launch { assistantAttempt { repository.refresh() } } },
+        onEndFailure = {
+            val failed = resources.getString(R.string.assistant_end_failed)
+            if (feedback?.notice(failed, persona.core.designsystem.FeedbackStyle.Error) != true) toast.show(persona.core.designsystem.FeedbackNotice(failed, style = persona.core.designsystem.FeedbackStyle.Error))
+        },
+        leaderConfirm = leaderConfirm,
+        leaders = snapshot.leaders.toSet(),
+        words = words,
+        onLeaderDismiss = { leaderConfirm = null },
+        onSetLeader = { setLeader(it); leaderConfirm = null },
+        readinessHelp = readinessHelp,
+        readinessMachine = readiness?.machine?.name,
+        onReadinessDismiss = { readinessHelp = null },
+        onReadinessAction = ::runReadinessAction,
+        info = info,
+        demo = demo,
+        onInfoDismiss = { info = null },
+    )
     // Domain spaces (#13500): New space, a space's SPACE.md editor, and archiving one.
     if (newSpaceOpen && spacesApi != null) NewSpaceSheet(spacesApi, taken = spaces?.tracks.orEmpty().map { it.slug },
         onDismiss = { newSpaceOpen = false }) { created ->
@@ -1252,11 +1273,118 @@ fun AssistantScreen(
             confirm = stringResource(R.string.assistant_spaces_archive) to { archiveSpace(track) },
             dismiss = stringResource(R.string.assistant_spaces_cancel) to { if (!spaceArchiveBusy) spaceArchiving = null })
     }
+}
+
+@Composable
+private fun AssistantManagement(management: AssistantManagement?, hubId: String?, manager: String?) =
+    remember(management, hubId, manager) { management?.forManager(manager.orEmpty()) }
+
+@Composable
+private fun AssistantSpacesApi(management: AssistantManagement?, hubId: String?) =
+    remember(management, hubId) { management?.forManager(null) }
+
+@Composable
+private fun AssistantOpenKeys(conversations: List<Session>) = remember(conversations) { openKeys(conversations) }
+
+@Composable
+private fun AssistantActiveState(active: SessionKey?) = rememberUpdatedState(active)
+
+@Composable
+private fun AssistantMainState(main: SessionKey?) = rememberUpdatedState(main)
+
+@Composable
+private fun AssistantPageDialogs(
+    mainConversation: MainConversationController,
+    locale: java.util.Locale,
+    onNewMain: () -> Unit,
+    mainClearAsk: (() -> Unit)?,
+    onMainClearDismiss: () -> Unit,
+    ending: Session?,
+    endingBusy: Boolean,
+    pageManagement: AssistantManagement?,
+    scope: CoroutineScope,
+    onEndingBusy: (Boolean) -> Unit,
+    onEndingDismiss: () -> Unit,
+    onEnded: (SessionKey) -> Unit,
+    active: SessionKey?,
+    onOpenMain: () -> Unit,
+    onRefresh: () -> Unit,
+    onEndFailure: () -> Unit,
+    leaderConfirm: Session?,
+    leaders: Set<String>,
+    words: ConversationWords,
+    onLeaderDismiss: () -> Unit,
+    onSetLeader: (Session) -> Unit,
+    readinessHelp: persona.core.designsystem.ReadinessHelp?,
+    readinessMachine: String?,
+    onReadinessDismiss: () -> Unit,
+    onReadinessAction: (ReadinessActionId) -> Unit,
+    info: AssistantInfo?,
+    demo: Boolean,
+    onInfoDismiss: () -> Unit,
+) {
+    if (mainConversation.newMainOpen) {
+        JDialog(onDismiss = { if (!mainConversation.newMainBusy) mainConversation.newMainOpen = false }, title = stringResource(R.string.assistant_new_main_title),
+            text = newMainText(androidx.compose.ui.platform.LocalResources.current, java.time.LocalDate.now(), locale), confirmEnabled = !mainConversation.newMainBusy,
+            confirm = stringResource(R.string.assistant_create) to onNewMain,
+            dismiss = stringResource(R.string.assistant_cancel) to { if (!mainConversation.newMainBusy) mainConversation.newMainOpen = false }) {
+            JSwitchRow(stringResource(R.string.assistant_carry_summary), mainConversation.carrySummary.value, { mainConversation.carrySummary.value = it },
+                subtitle = stringResource(R.string.assistant_carry_summary_hint),
+                enabled = !mainConversation.newMainBusy)
+        }
+    }
+    mainClearAsk?.let { accepted ->
+        JDialog(
+            onDismiss = onMainClearDismiss,
+            title = stringResource(persona.feature.chat.R.string.chat_composer_clear_title),
+            text = stringResource(R.string.assistant_clear_confirm_body),
+            confirm = stringResource(R.string.assistant_clear_context) to {
+                onMainClearDismiss()
+                accepted()
+            },
+            destructive = true,
+            confirmEnabled = !mainConversation.clearBusy,
+        )
+    }
+    ending?.let { session ->
+        JDialog(onDismiss = { if (!endingBusy) onEndingDismiss() }, title = stringResource(R.string.assistant_end_title),
+            text = stringResource(R.string.assistant_end_text, session.conversationTitle(words)),
+            destructive = true, confirmEnabled = !endingBusy,
+            confirm = stringResource(R.string.assistant_end) to {
+                onEndingBusy(true)
+                scope.launch {
+                    try {
+                        requireNotNull(pageManagement).endConversation(session.key)
+                        onEnded(session.key)
+                        onEndingDismiss()
+                        if (active == session.key) onOpenMain()
+                        onRefresh()
+                    } catch (cancelled: CancellationException) { throw cancelled }
+                    catch (_: Exception) { onEndFailure() }
+                    finally { onEndingBusy(false) }
+                }
+            }, dismiss = stringResource(R.string.assistant_cancel) to { if (!endingBusy) onEndingDismiss() })
+    }
+    leaderConfirm?.let { session ->
+        val leader = session.sessionId in leaders
+        val title = session.conversationTitle(words)
+        JDialog(onDismiss = onLeaderDismiss,
+            title = stringResource(if (leader) R.string.assistant_end_leader_title else R.string.assistant_make_leader_title),
+            text = if (leader) stringResource(R.string.assistant_end_leader_text, title)
+                   else stringResource(R.string.assistant_make_leader_text),
+            confirm = stringResource(if (leader) R.string.assistant_end_leader else R.string.assistant_make_leader) to {
+                // setLeader owns the hub call, the refresh and the failure notice.
+                onSetLeader(session)
+            }, dismiss = stringResource(R.string.assistant_cancel) to onLeaderDismiss)
+    }
+    readinessHelp?.let { help ->
+        ReadinessHelpDialog(help, readinessMachine, onDismiss = onReadinessDismiss, onAction = onReadinessAction)
+    }
     // An open conversation's "Session info" also lists what it was always allowed (#890); the rest explain in a dialog.
     val infoSession = active?.takeIf { info == AssistantInfo.Session && !demo }
-    if (infoSession != null && pageManagement != null) AssistantSessionInfoSheet(infoSession, pageManagement, onDismiss = { info = null })
+    if (infoSession != null && pageManagement != null) AssistantSessionInfoSheet(infoSession, pageManagement, onDismiss = onInfoDismiss)
     else info?.let { topic ->
-        JDialog(onDismiss = { info = null }, title = stringResource(topic.title),
+        JDialog(onDismiss = onInfoDismiss, title = stringResource(topic.title),
             text = when (topic) {
                 AssistantInfo.Schedule -> stringResource(R.string.assistant_info_schedule_text)
                 AssistantInfo.Knowledge -> stringResource(R.string.assistant_info_knowledge_text)
@@ -1264,7 +1392,7 @@ fun AssistantScreen(
                 AssistantInfo.Session -> if (active == null) stringResource(R.string.assistant_info_session_none)
                     else stringResource(R.string.assistant_info_session_text, active.sessionId)
                 AssistantInfo.Launcher -> stringResource(R.string.assistant_info_launcher_text)
-            }, confirm = stringResource(R.string.assistant_got_it) to { info = null }, dismiss = null)
+            }, confirm = stringResource(R.string.assistant_got_it) to onInfoDismiss, dismiss = null)
     }
 }
 
@@ -2029,11 +2157,12 @@ internal fun ConversationRow(
     val swipe = onArchive?.takeIf { menuEnabled }?.let {
         SwipeAction(stringResource(R.string.assistant_archive), PersonaIcons.archive, Status.Working, it)
     }
+    val deliveryHint = if (said == null) assistantDeliveryHint(session) else null
     val openMenu: (() -> Unit)? = if (menuEnabled) ({ menu = true }) else null
     if (LocalHomeDrawer.current) JSwipeActions(modifier, end = swipe) {
         Column {
             JSidebarHistoryRow(dated?.topic ?: title, ownStatus, selected, onOpen, openMenu,
-                stringResource(R.string.assistant_conversation_actions), hint = if (said == null) counts else null, hintMark = said,
+                stringResource(R.string.assistant_conversation_actions), hint = if (said == null) deliveryHint ?: counts else null, hintMark = said,
                 titleAccessory = accessory, titleLead = dated?.head, trailingAccessory = disclosure, working = leadActive)
             ConversationTagLabels(session, Modifier.padding(horizontal = Tokens.Space.l).padding(bottom = Tokens.Space.xs))
         }
@@ -2042,7 +2171,7 @@ internal fun ConversationRow(
         // characters in the wide window's 300dp list (2026-11-02), and a narrow drawer cut it short too.
         JRow(dated?.topic ?: title, onClick = onOpen, onLongClick = openMenu,
             titleAccessory = accessory, titleLead = dated?.head,
-            subtitle = if (said == null) session.lastText?.takeIf { it.isNotBlank() } else null,
+            subtitle = if (said == null) deliveryHint ?: session.lastText?.takeIf { it.isNotBlank() } else null,
             subtitleMark = said,
             leading = {
                 if (leadActive) JSpinner(Modifier.size(Tokens.Size.iconXS), color = PersonaTheme.palette.accent, stroke = SpinnerTokens.compactStroke)

@@ -43,9 +43,10 @@ const (
 )
 
 type transfers struct {
-	mu    sync.Mutex
-	byID  map[string]*transfer
-	slots chan struct{} // capacity reserved before the machines' RPCs, not only once the transfer is listed (#3599)
+	mu          sync.Mutex
+	byID        map[string]*transfer
+	slots       chan struct{} // capacity reserved before the machines' RPCs, not only once the transfer is listed (#3599)
+	afterLaunch func(*transfer)
 }
 
 type transfer struct {
@@ -159,6 +160,7 @@ func (d *Devices) startTransfer(ctx context.Context, from, to *Machine, src prot
 		Total: info.Size, StartedAt: now, UpdatedAt: now,
 	}}
 	d.transfers.mu.Lock()
+	d.pruneTransfersLocked(now)
 	if d.transfers.byID == nil {
 		d.transfers.byID = map[string]*transfer{}
 	}
@@ -166,9 +168,12 @@ func (d *Devices) startTransfer(ctx context.Context, from, to *Machine, src prot
 	d.transfers.mu.Unlock()
 	d.logf("transfer %s: %s → %s, %d bytes", t.st.ID, from.cfg.ID, to.cfg.ID, info.Size)
 	d.pushTransfer(t, true)
-	reserved = false // runTransfer releases it when the transfer ends
 	initial := t.snapshot()
+	reserved = false // runTransfer releases it when the transfer ends
 	go d.runTransfer(run, t, from, to, proto.FileChunkRequest{Path: info.Path, Cwd: src.Cwd, Revision: info.Revision}, begin.UploadID)
+	if d.transfers.afterLaunch != nil {
+		d.transfers.afterLaunch(t)
+	}
 	return initial, nil
 }
 
@@ -214,6 +219,7 @@ func (d *Devices) runTransfer(ctx context.Context, t *transfer, from, to *Machin
 	// The state is told first (a target that went away may hold the abort for its whole timeout); the transfer is over
 	// (done, what DELETE waits for) once the abort has been tried.
 	fail := func(err error) {
+		t.cancel()
 		d.finishTransfer(t, err, "")
 		abortUpload(to, uploadID)
 	}
@@ -252,9 +258,14 @@ func (d *Devices) runTransfer(ctx context.Context, t *transfer, from, to *Machin
 func streamChunks(ctx context.Context, from, to *Machine, req proto.FileChunkRequest, uploadID string, total int64,
 	h hash.Hash, check func() error, progress func(off int64)) error {
 	ctx, cancel := context.WithCancel(ctx)
-	defer cancel() // the reader stops with it
 	chunks := make(chan transferChunk, transferWindow)
+	readerDone := make(chan struct{})
+	defer func() {
+		cancel()
+		<-readerDone
+	}()
 	go func() {
+		defer close(readerDone)
 		defer close(chunks)
 		for off := int64(0); off < total; {
 			q := req
@@ -408,6 +419,10 @@ func (d *Devices) runningTransfers() int {
 func (d *Devices) pruneTransfers(now time.Time) {
 	d.transfers.mu.Lock()
 	defer d.transfers.mu.Unlock()
+	d.pruneTransfersLocked(now)
+}
+
+func (d *Devices) pruneTransfersLocked(now time.Time) {
 	for id, t := range d.transfers.byID {
 		t.mu.Lock()
 		old := t.st.State != proto.TransferRunning && now.Sub(t.st.UpdatedAt) > transferKeep
@@ -436,12 +451,16 @@ func (d *Devices) pushTransfer(t *transfer, changed bool) {
 
 // broadcast sends the apps a message through the hub (ws.broadcast); the hub decides who gets it by its type
 // (hub/bus_broadcast.go managerMessageTypes).
-func (d *Devices) broadcast(msg map[string]any) {
+func (d *Devices) broadcast(msg any) {
 	raw, err := json.Marshal(msg)
 	if err != nil || d.opts.Hub == nil {
 		return
 	}
 	if err := d.opts.Hub.Notify(assistantwire.EventBroadcast, assistantwire.Broadcast{Message: raw}); err != nil {
-		d.logf("broadcast %v: %v", msg["type"], err)
+		var head struct {
+			Type string `json:"type"`
+		}
+		_ = json.Unmarshal(raw, &head)
+		d.logf("broadcast %s: %v", head.Type, err)
 	}
 }

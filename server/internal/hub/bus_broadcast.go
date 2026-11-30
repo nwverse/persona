@@ -31,7 +31,7 @@ import (
 //   - whose it is: a message from any manager but the assistant the hub starts gets top-level "manager" (its id,
 //     replacing one it carried), so an app showing one manager's assistant page leaves the others' live updates out.
 //     The assistant's go without it, as they always did (one it carried is taken out): no "manager" is the
-//     assistant's (docs/protocol/protocol.md).
+//     assistant's (docs/protocol/protocol.md). A settings change always names its manager.
 //   - its place in the stream: a top-level "event_seq" is taken out. The apps read it from every message for their
 //     resume cursor, and only the event log numbers a message; an extension_operation, which the log does not keep,
 //     goes without one.
@@ -44,14 +44,16 @@ var managerMessageTypes = map[string]bool{
 	"assistant_view_block": true, "agents.triage": true, "direction_offer": true, "directions": true, "interaction_reanswered": true, "kb_selection": true, "launcher_health": true,
 	"model_profile": true, "navigation": true, "task_plan": true, "todos": true, "workspace_board": true, "workspace_board_settings": true,
 	"resources": true, "meeting_live": true, "urgent_call": true, "health_intake": true, "health_strength": true,
-	"health_items": true, "assistant_pages": true,
+	"health_items": true, "assistant_pages": true, "assistant_labs_seen": true, "assistant_settings": true,
 	// its extensions' manager
 	"agents": true, "agents.prefs": true, "inbox": true, "mail_accounts": true, "messaging": true,
 	"extension_auth": true, "extension_operation": true, "extension_ui": true, "plugin_ui": true,
 	"extension_upgrade": true, "plugin_upgrade": true, "subscription": true,
+	"text_lookup_changed": true,
 	// its devices
-	"file_transfer": true,
-	"held_start":    true,
+	"file_transfer":          true,
+	"held_start":             true,
+	"persona_session_filter": true, // the Persona-only session filter changed (devices persona_session_filter.go)
 }
 
 // hubMessageTypes are the messages the hub sends the apps from its own state (cards, machines, sessions and their
@@ -60,12 +62,14 @@ var managerMessageTypes = map[string]bool{
 var hubMessageTypes = map[string]bool{
 	"hello": true, "client_hello_ack": true, "pong": true, "notify": true, "push_grading": true, "lock_test": true, "error": true,
 	"interaction": true, "interaction_resolved": true,
+	"counts":   true, // a manager's counts view as it told it (counts_view.go): only the hub relays it
 	"machines": true, "sessions": true, "sessions_delta": true, "sessions_list": true, "items": true, "revs": true,
 	"conversation_deleted": true,
 	"delta":                true, "live": true, proto.FeatureMessageSendState: true, proto.FeatureTodoSendState: true,
 	"screen": true, "tool_call": true, "hook_event": true, "fs_changed": true, "desktops": true, "endpoints": true,
 	"terminal": true, "terminal_control": true, "herdr_state": true, "herdr_focus": true, "herdr_end": true, "herdr_data": true,
 	"fleet": true, "liveactivity": true, "look": true, "personas": true, "managers": true, "hub_update": true,
+	"mutes": true, "pins": true,
 	"hub_restarting":      true,
 	"extension_ui_stream": true, // reserved targeted transport; never a manager broadcast
 }
@@ -100,7 +104,7 @@ func (h *Hub) relayBroadcastFrom(from string, message json.RawMessage) error {
 	if err := h.ownRefs(from, m); err != nil {
 		return fmt.Errorf("%q: %w: dropped", clip(typ, 64), err)
 	}
-	if from == assistantwire.AssistantID {
+	if from == assistantwire.AssistantID && typ != string(assistantwire.SettingsChangedEventType) {
 		delete(m, ManagerQuery) // the hub says whose a message is, not the message
 	} else {
 		m[ManagerQuery] = from

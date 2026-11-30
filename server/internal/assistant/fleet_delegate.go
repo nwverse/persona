@@ -12,9 +12,11 @@ import (
 	"unicode"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // An agent's question goes to the assistant before the user (manager.json agents.delegate, off by default;
@@ -269,7 +271,7 @@ func (s *Service) delegateNow(ix proto.Interaction, forget func(), since time.Ti
 		} else if err == nil {
 			forget() // no longer pending: no answer from the assistant
 		}
-		if ok || err == nil {
+		if ok || err == nil || errors.Is(err, errCodexAnswerQueued) {
 			s.delegateMark(ix, "delegate_end")
 			return // answered, or no longer pending (the user answered it meanwhile)
 		}
@@ -408,7 +410,7 @@ func (s *Service) serveReanswer(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, http.StatusBadRequest, err)
 		return
 	}
-	status, err := s.reanswer(r.Context(), r.PathValue("id"), body.Answers)
+	status, err := s.reanswerFor(r.Context(), r.PathValue("id"), body.Answers, r.Header.Get(RoleHeader) == roleExtension)
 	if err != nil {
 		apierr.Write(w, status, err)
 		return
@@ -419,6 +421,10 @@ func (s *Service) serveReanswer(w http.ResponseWriter, r *http.Request) {
 // reanswer sends the user's answers to a question the assistant answered (id) to its agent, once; the HTTP status
 // goes with an error.
 func (s *Service) reanswer(ctx context.Context, id string, answers map[string]string) (int, error) {
+	return s.reanswerFor(ctx, id, answers, false)
+}
+
+func (s *Service) reanswerFor(ctx context.Context, id string, answers map[string]string, ext bool) (int, error) {
 	st, ok := s.store().(interactionRecorder)
 	if !ok {
 		return http.StatusServiceUnavailable, errors.New("no interaction history")
@@ -427,7 +433,8 @@ func (s *Service) reanswer(ctx context.Context, id string, answers map[string]st
 	if err != nil {
 		return http.StatusInternalServerError, err
 	}
-	if rec == nil || rec.Status != "resolved" || rec.Resolution == nil || rec.Resolution.AnsweredBy != proto.AnsweredByAssistant {
+	if rec == nil || (ext && s.extensionHidesInteraction(ctx, *rec)) ||
+		rec.Status != "resolved" || rec.Resolution == nil || rec.Resolution.AnsweredBy != proto.AnsweredByAssistant {
 		return http.StatusConflict, errNotDelegated
 	}
 	ix := rec.Interaction
@@ -455,7 +462,18 @@ func (s *Service) reanswer(ctx context.Context, id string, answers map[string]st
 	if sent {
 		return 0, nil // the same answer again: it went already
 	}
-	if err := s.sendToSession(ctx, ix.MachineID, ix.SessionID, text); err != nil {
+	parts := make([]string, 0, len(items))
+	for _, it := range items {
+		parts = append(parts, it.Answer)
+	}
+	if handedOff, broken := s.handoffBrokenModelAnswer(ctx, ix, strings.Join(parts, "; ")); broken {
+		if !handedOff {
+			return http.StatusConflict, errModelRouteUnavailable
+		}
+		if err := s.deferWorkCard(ctx, ix, workT(s.lang(ctx), "you_skipped")); err != nil {
+			return http.StatusInternalServerError, err
+		}
+	} else if err := s.sendToSession(ctx, ix.MachineID, ix.SessionID, text); err != nil {
 		return http.StatusBadGateway, err
 	}
 	s.fleet.mu.Lock()
@@ -465,7 +483,7 @@ func (s *Service) reanswer(ctx context.Context, id string, answers map[string]st
 	s.fleet.reanswered[key] = true
 	s.fleet.mu.Unlock()
 	res := proto.Resolution{Answers: kept}
-	s.event(ctx, map[string]any{"type": "interaction_reanswered", "id": id, "resolution": res})
-	go s.InteractionResolved(context.WithoutCancel(ctx), InteractionResolved{Interaction: ix, Resolution: res, Status: "resolved"})
+	s.broadcastEvent(ctx, assistantwire.InteractionReansweredEvent{ID: wireids.InteractionID(id), Resolution: res, Type: assistantwire.InteractionReanswered})
+	s.interactionResolvedSoon(context.WithoutCancel(ctx), InteractionResolved{Interaction: ix, Resolution: res, Status: "resolved"})
 	return 0, nil
 }

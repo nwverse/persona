@@ -33,7 +33,7 @@ Domains are examples; replace with your configuration. HTTP addresses should be 
 | --- | --- |
 | `listen` | HTTP default `:18660`, retained for LAN / VPN. The hub's own commands on its machine (`hub pair`, `hub admin`, `hub peer`, `hub setup`, `hub doctor`, `personad extension`) call it from loopback, where it takes their master token: on `127.0.0.1` when it listens on every address or `listen` names a host, at the address `listen` names when that is loopback or one of this machine's. An address the machine doesn't have (a DHCP lease that moved on) is never called, so the token stays on the machine |
 | `public_url` | Primary pairing URL (see the [local app QR exception](../protocol/protocol.md#temporary-pairing)), also added to candidates; keep an address old clients can reach |
-| `public.tls_listen` | Empty string disables TLS; setting it adds separate HTTPS / WSS listening |
+| `public.tls_listen` | Empty string disables TLS; setting it adds separate HTTPS / WSS listening. An IPv4 host, `0.0.0.0` included, binds IPv4 only; use an empty host (`:18662`) to listen on every address |
 | `public.cert_file` / `public.key_file` | Both empty means managed self-signed certificates; custom certificates require both file paths, preferably absolute |
 | `public.advertise` | Additional candidates; full HTTPS URLs recommended, also accepts domains, IPs, or hosts with ports. Missing scheme / port is filled from current listener. Advertising does not start listeners, open firewalls, or update DNS |
 | `public.advertise_ipv6` | Unset or `true` automatically advertises local global IPv6 candidates |
@@ -225,6 +225,15 @@ Hub trusts only connection source and local receiving addresses, **not `X-Forwar
 
 Local TLS-terminating reverse proxies make source loopback; remote ones make it the proxy address. This affects public plaintext / main-token restrictions, health redaction, and rate limits. Forwarded headers cannot restore these checks. A reverse proxy must handle public TLS, access control, rate limiting, and prevent public access through it to local-only pairing-code endpoints. Prefer hub's own TLS listener. TCP-only forwarding without TLS termination (port forwarding, tunneling, nginx `stream` SNI passthrough to TLS port) can use PROXY protocol to convey real sources.
 
+### Wildcard preview origins
+
+To let the web app render dev servers inside an isolated-origin `<iframe>` instead of streaming headless-browser frames ([preview.md](../web/preview.md) "Isolated preview origin"), point wildcard DNS `*.<preview.domain>` at your hub (for example `*.preview.example.com`) and set `preview.domain` in `hub.json` ([config.md](config.md)). Using a domain separate from the hub's registrable domain (or at least a dedicated subdomain with `preview.domain` distinct from `public_url`) strengthens site isolation; `preview.domain` must never overlap `public_url`, `public.advertise`, or `sharing.public_origin`. Two TLS deployments are supported:
+
+1. **Hub's own TLS listener (`public.tls_listen`) with SNI selection**: configure `preview.cert_file` and `preview.key_file` with a wildcard certificate covering `*.<preview.domain>`. On TLS handshakes whose SNI is a single-level `<label>.<preview.domain>`, the hub serves the preview certificate; all other handshakes (empty SNI, the hub hostname, Persona Link, phones, bare `<preview.domain>`, nested subdomains) keep serving the hub's identity certificate unchanged, so Persona Link and app SPKI pinning (`fp`) are completely unaffected. The preview certificate is checked and reloaded on the hub's 2-minute TLS refresh timer and, unlike the hub's pinned identity key, may rotate its private key on renewal. When `preview.port` is omitted, preview URLs use `public.tls_listen`'s port.
+2. **TLS-terminating reverse proxy in front of the hub**: omit `preview.cert_file` and `preview.key_file`, terminate TLS for `*.<preview.domain>` at the reverse proxy (Caddy, nginx, Cloudflare, etc.), and forward HTTP and WebSocket upgrades (`Upgrade` / `Connection`) to the hub's `listen` port with the original `Host` header preserved. Set `preview.port` only if the proxy serves HTTPS on a port other than `443`. As described above, the hub still classifies sources strictly by socket peer address and never trusts `X-Forwarded-For` or `X-Forwarded-Proto`; plaintext preview requests arriving directly from a public peer are rejected with `403 tls_required` (and `security.private_network_only` / `security.plaintext_loopback_only` apply identically). The preview session cookie is always emitted with `Secure`.
+
+Requests matching `<preview.domain>` or `*.<preview.domain>` are intercepted before hub routes and never reach `/api/v1/*`, `/admin`, `/s/*`, or the web app (`/api` and `/api/*` on preview hosts always return `404`). Hub APIs remain Bearer-only with no CORS headers allowing preview origins.
+
 ### PROXY protocol
 
 **Risk**: with a **same-machine** TCP-forwarding layer (for example, a public tunnel to localhost, then nginx `stream` SNI passthrough to hub TLS), every public connection appears from `127.0.0.1` and is treated as local:
@@ -251,16 +260,20 @@ TLS passthrough cannot add HTTP headers, and forwarding headers must not grant a
 | --- | --- | --- |
 | `from` | Required | Trusted upstream CIDRs or single addresses, as seen by hub (typically `127.0.0.1/32` for same-machine). Include only the proxy itself; `0.0.0.0/0` / `::/0` rejected |
 | `listeners` | `["tls"]` | Applies to `tls` (`public.tls_listen`) / `http` (`listen`). If `from` includes loopback, `http` is forbidden: local `personad hub pair`, `hub admin`, and plugins use plaintext loopback without headers and would be rejected |
+| `public` | `false` | Treats every relayed client as public, including private, ULA, and `security.trusted_cidrs` addresses. Direct connections outside `from` keep their usual classification |
+
+Set `"public": true` if the proxy serves a network you do not control, such as a shared VPN. The hub refuses the main token, counts failed API authentication by the reported client address, redacts health responses, and applies its public plaintext rules. The admin UI requires either `admin.access: any` over TLS or an explicit `admin.access: cidrs` match. The reported client address still applies to rate limits and CIDR checks. To restore address-based classification, remove `public` or set it to `false`, then restart.
 
 Without `proxy_protocol`, hub reads no PROXY headers and behaves exactly as before. Invalid configuration (empty / nonaddress `from`, unknown `listeners`, HTTP with loopback) prevents startup; `personad hub doctor` identifies the field. TLS-only without `public.tls_listen` logs a notice. Restart after changing.
 
 **Rules** (`server/internal/proxyproto`):
 
-- **Connections from `from` require valid headers**; header source becomes the peer for source classification, admin access, main-token restrictions, rate limits, and logs. Missing, invalid, or timed-out headers close without response; otherwise bypassing the proxy (or a misconfigured proxy without PROXY support) would again become loopback.
+- **Connections from `from` require valid headers**. Missing, invalid, or timed-out headers close without response. The reported client address is used for rate limits, admin address checks, logs, and, by default, source classification.
+- **Public relay mode** also rejects v2 `LOCAL` and IPv4 or IPv6 loopback sources, including IPv4-mapped IPv6. Configure upstream health checks to send a valid client address or use a separate listener.
 - **PROXY headers from other sources are not accepted**: hub does not read them; bytes remain the connection prefix, causing TLS failure or HTTP 400. Existing clients unaffected; sources outside `from` cannot impersonate addresses.
-- **v2 `LOCAL`** (proxy-originated connections, such as health checks) uses the socket's source, the upstream address, per specification.
+- **v2 `LOCAL`** (proxy-originated connections, such as health checks) uses the socket's source when `public` is off.
 - **v1 `UNKNOWN`, v2 `PROXY` with `UNSPEC` family** (upstream does not know the source, e.g. received over Unix socket) are rejected. Although the specification permits socket-address fallback, that would use upstream loopback and trust forwarded traffic as local. v2 UDP / Unix families also rejected.
-- **Loopback header source with nonloopback upstream** (another machine forwarding its local programs) uses the upstream address; that machine's "local" is not hub-local.
+- **Loopback header source with nonloopback upstream** (another machine forwarding its local programs) uses the upstream address when `public` is off.
 - **Timeout / size**: complete header within 5 seconds (unmeasured policy default); v1 at most 107 bytes (spec limit), v2 address + TLV at most 4096 bytes, TLVs discarded after reading. Read on the connection's own goroutine at first read / write / peer lookup, never in Accept, so slow / silent connections do not block others.
 - **Local address remains the socket's**, not header destination, which belongs to the upstream (proxy listener, possibly another machine). Hub uses local address to determine entry through a local VPN interface (`100.64.0.0/10` classification). Proxied shared-space sources are therefore public—stricter, never looser; add `trusted_cidrs` if needed.
 - Apply equally to systemd `personad.socket` listeners and hub-created listeners.
@@ -289,8 +302,8 @@ See the previous layer's docs for enabling PROXY (often "proxy protocol" / "send
 
 1. Restart hub; logs include `hub: PROXY protocol on the TLS listener, from 127.0.0.1/32`; `security.proxy_protocol` is "OK" in `personad hub doctor`.
 2. Connect publicly on phone cellular. Authentication-failure / admin-login source logs should no longer be `127.0.0.0/24`. With `admin.access: cidrs`, public `/admin` opens the ordinary web app.
-3. `proxy protocol: refused a connection from …` logs (at most one per minute, cumulative count) mean an upstream sent no header. Check `proxy_protocol on;` took effect, or other programs bypass the proxy to TLS.
-4. `passed on a connection from loopback` (logged once) means source remains loopback: previous hop failed to pass it through. Fix the full chain above.
+3. `proxy protocol: refused a connection from …` logs (at most one per minute, cumulative count) include the reason for refusal. If the header is missing, check `proxy_protocol on;` or whether other programs bypass the proxy to TLS.
+4. `passed on a connection from loopback` (logged once with `public` off) means a previous hop failed to preserve the source. With `public` on, the hub refuses that connection. Fix the full chain above.
 
 **Important**: once enabled, every connection from `from` to this port needs a header. Other local programs connecting directly to TLS (`https://127.0.0.1:<TLS-port>`) are rejected; use plaintext or a LAN address. In Docker with userspace docker-proxy port mapping, every mapped connection may appear from the gateway. Adding that gateway to `from` means this port is proxy-only.
 

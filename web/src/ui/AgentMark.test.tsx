@@ -3,8 +3,10 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { MARKED_AGENTS } from "../lib/agent-kind";
 import { AgentMark, SessionMark } from "./AgentMark";
 
-const draw = (agent: string | undefined, props: Partial<Parameters<typeof AgentMark>[0]> = {}) => renderToStaticMarkup(<AgentMark agent={agent} size={14} {...props} />);
-// the image's address: an <img src> or a mask's url() (Vite inlines files this small as data URIs, so it is the whole file)
+// a mark drawn as an <img> of its own file gets React's image preload ahead of it on a server render; the mark is after it
+const draw = (agent: string | undefined, props: Partial<Parameters<typeof AgentMark>[0]> = {}) =>
+  renderToStaticMarkup(<AgentMark agent={agent} size={14} {...props} />).replace(/^<link rel="preload" as="image"[^>]*\/>/, "");
+// the image's address: an <img src> or a mask's url() (each mark is a file of its own, `?no-inline`)
 const src = (html: string) => /(?:src="|url\(&quot;)(.+?)(?:"|&quot;)/.exec(html)?.[1];
 
 describe("AgentMark", () => {
@@ -16,14 +18,21 @@ describe("AgentMark", () => {
     expect(draw("gemini-cli")).toBe(draw("gemini"));
   });
 
-  it("draws the one-color marks as templates in the text color and Claude in its own color", () => {
-    for (const a of MARKED_AGENTS.filter((x) => x !== "claude")) {
+  it("draws monochrome marks in the text color, trae in brand green, and multi-color brands as original color artwork", () => {
+    const colored = new Set(["claude", "gemini", "agy", "dsh"]);
+    for (const a of MARKED_AGENTS.filter((x) => !colored.has(x) && x !== "trae")) {
       const html = draw(a);
       expect(html).toContain("bg-current");
       expect(html).toContain("mask");
       expect(html).not.toContain("<img");
     }
-    expect(draw("claude")).toContain("<img");
+    const traeHtml = draw("trae");
+    expect(traeHtml).toContain("var(--brand-trae)");
+    expect(traeHtml).toContain("mask");
+    expect(traeHtml).not.toContain("<img");
+    for (const a of colored) {
+      expect(draw(a)).toContain("<img");
+    }
     expect(draw("codex")).toContain("text-ink-2"); // read in light and dark: the text color, not a fixed one
     expect(draw("codex", { className: "text-current" })).not.toContain("text-ink-2");
   });
@@ -43,7 +52,7 @@ describe("AgentMark", () => {
   });
 
   it("draws a letter for an agent with no mark, in the same box", () => {
-    for (const [agent, label, letter] of [["traex", undefined, "T"], ["omp", "Oh My Pi", "O"], ["amp", undefined, "A"]] as const) {
+    for (const [agent, label, letter] of [["omp", "Oh My Pi", "O"], ["amp", undefined, "A"]] as const) {
       const html = draw(agent, { label });
       expect(html).toContain('data-agent-mark="letter"');
       expect(html).toContain(`>${letter}</span>`);
@@ -51,7 +60,13 @@ describe("AgentMark", () => {
       expect(html).toContain("width:14px;height:14px");
     }
     expect(draw("omp")).toContain('aria-label="Oh My Pi"');
-    expect(draw("traex")).toContain('aria-label="TRAE CLI"');
+  });
+
+  it("draws the TRAE mark for built-in traex with the TRAE CLI accessible label", () => {
+    const html = draw("traex");
+    expect(html).toContain('data-agent-mark="trae"');
+    expect(html).toContain('aria-label="TRAE CLI"');
+    expect(html).not.toContain('data-agent-mark="letter"');
   });
 
   it("keeps every mark in a box of the size asked, centred, whatever its shape", () => {

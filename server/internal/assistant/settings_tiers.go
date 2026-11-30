@@ -28,17 +28,19 @@ import (
 // flat fields then edit its first); aliases, when given, replace the older names the tier answers to. Tier may name a
 // tier by an alias.
 type tierEdit struct {
-	Tier           string           `json:"tier"`
-	Launcher       *string          `json:"launcher"`
-	Model          *string          `json:"model"`
-	Effort         *string          `json:"effort"`
-	Speed          *string          `json:"speed"`
-	PermissionMode *string          `json:"permission_mode"`
-	Description    *string          `json:"description"`
-	Candidates     *[]TierCandidate `json:"candidates"`
-	Aliases        *[]string        `json:"aliases"`
-	Profiles       []string         `json:"profiles"`
-	Remove         bool             `json:"remove"`
+	Tier            string           `json:"tier"`
+	Launcher        *string          `json:"launcher"`
+	Model           *string          `json:"model"`
+	Effort          *string          `json:"effort"`
+	Speed           *string          `json:"speed"`
+	PermissionMode  *string          `json:"permission_mode"`
+	CandidatePolicy *string          `json:"candidate_policy"`
+	Host            *string          `json:"host"`
+	Description     *string          `json:"description"`
+	Candidates      *[]TierCandidate `json:"candidates"`
+	Aliases         *[]string        `json:"aliases"`
+	Profiles        []string         `json:"profiles"`
+	Remove          bool             `json:"remove"`
 }
 
 // tierChange is what a set does to one profile: the tier (its own name, an alias resolved) before and after (nil: none).
@@ -50,6 +52,9 @@ type tierChange struct {
 // editTiers applies e to ps (fresh from the store; changed in place) and says what changed in which profile. Only the
 // tiers are checked: something else in a profile that no longer holds (a deleted provider) does not stop a tier edit.
 func editTiers(ps *modelProfiles, e tierEdit, now time.Time) ([]tierChange, error) {
+	if len(ps.Profiles) == 0 {
+		return nil, errModelProfileEmpty
+	}
 	targets := e.Profiles
 	if len(targets) == 0 {
 		for _, p := range ps.Profiles {
@@ -95,12 +100,16 @@ func editTiers(ps *modelProfiles, e tierEdit, now time.Time) ([]tierChange, erro
 			for _, f := range []struct {
 				set  *string
 				into *string
-			}{{e.Model, &first.Model}, {e.Effort, &first.Effort}, {e.Speed, &first.Speed}, {e.PermissionMode, &first.PermissionMode}, {e.Description, &t.Description}} {
+			}{{e.Model, &first.Model}, {e.Effort, &first.Effort}, {e.Speed, &first.Speed}, {e.PermissionMode, &first.PermissionMode},
+				{e.CandidatePolicy, &t.CandidatePolicy}, {e.Description, &t.Description}} {
 				if f.set != nil {
 					*f.into = strings.TrimSpace(*f.set)
 				}
 			}
 			t.setFirst(first)
+			if e.Host != nil {
+				t.Host = e.Host
+			}
 			if e.Aliases != nil {
 				t.Aliases = slices.Clone(*e.Aliases)
 			}
@@ -211,13 +220,13 @@ func (s *Service) setModelTiers(ctx context.Context, v json.RawMessage) (*ownCha
 	if !modelTierName.MatchString(e.Tier) {
 		return nil, i18n.Err("assistant-model_profiles.err_tier_name", i18n.Args{"tier": e.Tier})
 	}
-	given := e.Launcher != nil || e.Model != nil || e.Effort != nil || e.Speed != nil || e.PermissionMode != nil || e.Description != nil ||
-		e.Candidates != nil || e.Aliases != nil
+	given := e.Launcher != nil || e.Model != nil || e.Effort != nil || e.Speed != nil || e.PermissionMode != nil || e.CandidatePolicy != nil ||
+		e.Host != nil || e.Description != nil || e.Candidates != nil || e.Aliases != nil
 	switch {
 	case e.Remove && given:
 		return nil, errors.New("remove takes only tier and profiles")
 	case !e.Remove && !given:
-		return nil, errors.New("give what to set (launcher, model, effort, speed, permission_mode, description, candidates, aliases), or remove: true")
+		return nil, errors.New("give what to set (launcher, model, effort, speed, permission_mode, candidate_policy, host, description, candidates, aliases), or remove: true")
 	}
 	var launchers []string
 	if e.Candidates != nil {
@@ -228,14 +237,8 @@ func (s *Service) setModelTiers(ctx context.Context, v json.RawMessage) (*ownCha
 	if e.Launcher != nil {
 		launchers = append(launchers, strings.TrimSpace(*e.Launcher))
 	}
-	for _, l := range slices.Compact(slices.Sorted(slices.Values(launchers))) {
-		// before the card, and outside models.mu: a computer may be asked for its launchers
-		if err := s.tierLauncherCheck(ctx, l); err != nil {
-			return nil, err
-		}
-	}
 	s.models.mu.Lock()
-	ps, _, err := s.modelProfilesLocked(ctx)
+	ps, err := s.modelProfilesLocked(ctx)
 	var changes []tierChange
 	if err == nil {
 		changes, err = editTiers(&ps, e, time.Now().UTC())
@@ -243,6 +246,12 @@ func (s *Service) setModelTiers(ctx context.Context, v json.RawMessage) (*ownCha
 	s.models.mu.Unlock()
 	if err != nil {
 		return nil, err
+	}
+	for _, l := range slices.Compact(slices.Sorted(slices.Values(launchers))) {
+		// Before the card, and outside models.mu: a computer may be asked for its launchers.
+		if err := s.tierLauncherCheck(ctx, l); err != nil {
+			return nil, err
+		}
 	}
 	for _, c := range changes {
 		if c.After == nil {
@@ -288,11 +297,14 @@ func tierCardText(l i18n.Lang, t *ModelTier) string {
 	if t.Description != "" {
 		text += " — " + t.Description
 	}
+	if t.CandidatePolicy == candidatePolicyOrdered {
+		text += " — " + i18n.T(l, "assistant-model_profiles.candidate_policy_ordered")
+	}
 	return clipped(l, text)
 }
 
 // saveTierEdit makes the edit the user approved, at the revision its card was made from, and only when it still changes
-// what the card said: templates never saved are made again from the configuration, at the same revision.
+// what the card said.
 func (s *Service) saveTierEdit(ctx context.Context, revision int64, e tierEdit, card []tierChange) (string, error) {
 	s.models.mu.Lock()
 	text, active, err := s.saveTierEditLocked(ctx, revision, e, card)
@@ -304,7 +316,7 @@ func (s *Service) saveTierEdit(ctx context.Context, revision int64, e tierEdit, 
 }
 
 func (s *Service) saveTierEditLocked(ctx context.Context, revision int64, e tierEdit, card []tierChange) (string, string, error) {
-	ps, seeded, err := s.modelProfilesLocked(ctx)
+	ps, err := s.modelProfilesLocked(ctx)
 	if err != nil {
 		return "", "", err
 	}
@@ -323,9 +335,6 @@ func (s *Service) saveTierEditLocked(ctx context.Context, revision int64, e tier
 	state, err := s.readModelProfileState(ctx)
 	if err != nil {
 		return "", "", err
-	}
-	if seeded {
-		state.seed()
 	}
 	// one event for the edit, however many profiles it changed: <profile>.tiers.<name> each
 	event := ModelProfileEvent{At: now, Action: "save", By: ProfileActor{Kind: "assistant"}}
@@ -367,6 +376,9 @@ func (s *Service) getModelTiers(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if len(v.Profiles) == 0 {
+		return "", errModelProfileEmpty
+	}
 	var b strings.Builder
 	for _, p := range v.Profiles {
 		b.WriteString("- " + p.Name + " (" + p.ID + ")")
@@ -382,6 +394,9 @@ func (s *Service) getModelTiers(ctx context.Context) (string, error) {
 			b.WriteString("\n  - " + name + " = " + t.allRuns())
 			if t.Description != "" {
 				b.WriteString(" — " + t.Description)
+			}
+			if t.CandidatePolicy == candidatePolicyOrdered {
+				b.WriteString(" [ordered candidates]")
 			}
 			if len(t.Aliases) > 0 {
 				b.WriteString(" (also answers to " + strings.Join(t.Aliases, ", ") + ")")
@@ -399,7 +414,9 @@ func (s *Service) getModelTiers(ctx context.Context) (string, error) {
 // modelTiersValue is the shape of model_profiles.tiers' set value, as the setting's list entry says it.
 const modelTiersValue = `{"tier": a name (lowercase letters, digits, _ -), "launcher": a launcher name, "model": a model id ("" the launcher's default), ` +
 	`"effort": a level ("" the launcher's), "speed": standard | fast | ultrafast ("" the launcher's), ` +
+	`"host": agy or an enabled engine such as herdr ("" clears the tier host), ` +
 	`"permission_mode": default | acceptEdits | plan | auto | bypassPermissions ("" the launcher's), "description": when to use it (one line, at most 100 characters), ` +
+	`"candidate_policy": pace | ordered ("" or "pace" is the default linear pacing; "ordered" prefers the declared order while every window is above its reserve), ` +
 	`"candidates": [{"launcher", "model", "effort", "speed", "permission_mode"}, …] the ordered launchers the tier may run on, at most 6 (the hub takes the first usable one; the flat fields are the first), ` +
 	`"aliases": [older names the tier answers to], "profiles": [profile ids] (default: every profile), "remove": true to delete it}; ` +
 	`a field left out keeps the tier's own (a different launcher drops the first candidate's old model, effort, speed and permission_mode), a new tier needs its launcher`

@@ -92,6 +92,7 @@ openInboxSources
 openIslandDiagnostics
 openIslandSettings
 openKnowledgeSelection
+openLabsSettings
 openLauncherDetails
 openLauncherEditor
 openLauncherPage
@@ -233,6 +234,7 @@ showAvatarCropColor
 showAvatarCropName
 showAvatarCropPage
 showAvatarDelete
+showAvatarDropTarget
 showAvatarEdit
 showAvatarStatePicture
 showBlankLanding
@@ -296,6 +298,7 @@ showFreezeProbe
 showFromSeq
 showFullOutput
 showGitReload
+showGroupAccess
 showHandOffNewAgent
 showHealthActivityExample
 showHealthHomeTrendsExample

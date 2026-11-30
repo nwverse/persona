@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { firstAndCurrent, NAV_PAGES, extensionNavKey, sidebarActiveKey, sidebarRoute } from "./persona-nav";
-import { href, parse, routePath } from "./router";
+import { href, parse, routePath, stripExtensionState } from "./router";
 
 describe("Persona is the front door (#1239)", () => {
   it("opens the main conversation at / and at the old /persona and /persona links", () => {
@@ -44,6 +44,8 @@ describe("Persona is the front door (#1239)", () => {
     expect(sidebarActiveKey({ name: "home" }, "main")).toBe("home");
     expect(sidebarActiveKey({ name: "machine", mid: "mac" }, "main")).toBe("machines");
     expect(sidebarActiveKey({ name: "session", mid: "mac", sid: "s" }, "main")).toBe("s:mac/s");
+    expect(sidebarActiveKey({ name: "terminal" }, "main")).toBe("terminal");
+    expect(sidebarActiveKey({ name: "terminal", mid: "mac", id: "pane:w1:p2" }, "main")).toBe("term:mac/pane:w1:p2");
   });
 
   it("keeps the row of the page an Agent's page was opened from, a drill-down (#12055, #9971)", () => {
@@ -84,7 +86,7 @@ describe("Persona is the front door (#1239)", () => {
 
   it("orders the pages under Persona like the app", () => {
     // the feature modules' pages (the health module's after Inbox) are placed by the sidebar (SidebarParts.tsx)
-    expect(NAV_PAGES).toEqual(["home", "inbox", "starred", "workspace-board", "todos", "routines", "kb", "machines", "terminal", "settings"]);
+    expect(NAV_PAGES).toEqual(["home", "inbox", "messages", "starred", "workspace-board", "todos", "routines", "kb", "machines", "terminal", "settings"]);
   });
 });
 
@@ -96,5 +98,10 @@ describe("an extension's page (docs/extensions/extensions.md「UI slots」 nav_p
     expect(parse("/extension/only-one")).toEqual({ name: "not-found", path: "/extension/only-one" });
     expect(sidebarActiveKey({ name: "extension", extension: "g", ui: "usage" })).toBe(extensionNavKey("g", "usage"));
     expect(extensionNavKey("g", "usage")).toBe("p:g/usage");
+    expect(parse("/extension/example-gateway/detail", "?state=abc%201")).toEqual({ name: "extension", extension: "example-gateway", ui: "detail", state: "abc 1" });
+    expect(href({ name: "extension", extension: "example-gateway", ui: "detail", state: "abc 1" })).toBe("/extension/example-gateway/detail?state=abc%201");
+    expect(stripExtensionState("/extension/example-gateway/detail", "?state=abc")).toBe("/extension/example-gateway/detail");
+    expect(stripExtensionState("/extension/example-gateway/detail", "?state=abc&keep=1")).toBe("/extension/example-gateway/detail?keep=1");
+    expect(stripExtensionState("/extension/example-gateway/detail", "")).toBeNull();
   });
 });

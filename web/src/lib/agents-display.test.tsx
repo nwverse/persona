@@ -54,6 +54,19 @@ it("retains the legacy key on failed reads and migration writes, then retries",a
  fail="PUT";await refreshAgentsDisplay();expect(localStorage.getItem("persona.agentHideBotmux")).toBe("1");expect(saved).toBeUndefined();
  fail="";await refreshAgentsDisplay();expect(saved).toBe(false);expect(localStorage.getItem("persona.agentHideBotmux")).toBeNull();
 });
+it("migrates a locally hidden chip only when the hub has no explicit choice", async () => {
+  localStorage.setItem("persona.agentBotmuxMode", "hide");
+  await refreshAgentsDisplay();
+  expect(requests.at(-1)?.body).toEqual({ show_botmux: false, only_if_unset: true });
+  expect(localStorage.getItem("persona.agentBotmuxMode")).toBeNull();
+
+  saved = true;
+  localStorage.setItem("persona.agentBotmuxMode", "hide");
+  await refreshAgentsDisplay();
+  expect(requests.at(-1)?.method).toBe("GET");
+  expect(saved).toBe(true);
+  expect(localStorage.getItem("persona.agentBotmuxMode")).toBeNull();
+});
 it("a concurrent explicit choice wins at the conditional server boundary",async()=>{
  localStorage.setItem("persona.agentHideBotmux","1");
  const fetcher=vi.mocked(fetch);fetcher.mockImplementationOnce(async()=>{saved=true;return json({show_botmux:true,configured:false});});
@@ -163,4 +176,29 @@ it("saves the Settings › Agents sort and Filter switches, hub-synced, and hide
   expect(sw(t("settings.show_agents_filter"))).toBeUndefined();
   expect(host.querySelector("[data-probe]")!.textContent).toBe("false/false");
   await act(async () => { root.unmount(); });
+});
+
+it("bounds automatic activity reads while explicit refreshes stay immediate", async () => {
+  vi.useFakeTimers();
+  try {
+    await refreshAgentsDisplay();
+    expect(requests).toHaveLength(1);
+    await refreshAgentsDisplay(true);
+    await refreshAgentsDisplay(true);
+    expect(requests).toHaveLength(1);
+
+    await vi.advanceTimersByTimeAsync(59_999);
+    await refreshAgentsDisplay(true);
+    expect(requests).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    await refreshAgentsDisplay(true);
+    expect(requests).toHaveLength(2);
+
+    await refreshAgentsDisplay();
+    expect(requests).toHaveLength(3);
+    await refreshAgentsDisplay(true);
+    expect(requests).toHaveLength(3);
+  } finally {
+    vi.useRealTimers();
+  }
 });

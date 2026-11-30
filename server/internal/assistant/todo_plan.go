@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/todo/topology"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -41,7 +42,9 @@ func (t *Todo) setPlan(row db.TodoRow) {
 	t.RequireAcceptedAfter = row.RequireAcceptedAfter
 	t.Responsible = cloneResponsible(row.Responsible)
 	t.Audience = row.Audience
-	t.DirectionID = row.DirectionID
+	t.DirectionID, t.directionStored = row.DirectionID, row.DirectionStored
+	t.SplitFrom, t.MergedInto = row.SplitFrom, row.MergedInto
+	t.ItemType = row.ItemType
 }
 
 // keepPlan writes t's plan, project and the owner's marks (seen, restored, Someday) into row: a row made in memory for a
@@ -62,7 +65,9 @@ func (t *Todo) keepPlan(row *db.TodoRow) {
 	row.RequireAcceptedAfter = t.RequireAcceptedAfter
 	row.Responsible = cloneResponsible(t.Responsible)
 	row.Audience = t.Audience
-	row.DirectionID = t.DirectionID
+	row.DirectionID, row.DirectionStored = t.DirectionID, t.directionStored
+	row.SplitFrom, row.MergedInto = t.SplitFrom, t.MergedInto
+	row.ItemType = t.ItemType
 }
 
 // todoRowOf is todo t as a row (what memory has of it; the store-less PATCH changes it).
@@ -111,6 +116,7 @@ type todoPlanIn struct {
 	Priority    *string         `json:"priority"`
 	Audience    *string         `json:"audience"`
 	DirectionID *string         `json:"direction_id"`
+	ItemType    *string         `json:"item_type"`
 }
 
 // edit puts the plan into e; an error says which field could not be read.
@@ -222,11 +228,17 @@ func (s *Service) createTodoFrom(ctx context.Context, title, notes, inboxItem st
 }
 
 func (s *Service) createTodoFromWithImages(ctx context.Context, title, notes, inboxItem string, plan db.TodoEdit, images []db.TodoImage, bindings ...*repository.CreateBindings) (Todo, error) {
+	row := newPlannedTodo(title, notes, plan)
+	row.InboxItem, row.Images = inboxItem, images
+	return s.insertTodo(ctx, row, bindings...)
+}
+
+func newPlannedTodo(title, notes string, plan db.TodoEdit) db.TodoRow {
 	now := time.Now().UTC()
-	row := db.TodoRow{ID: "todo_" + randomHex(8), Title: title, Notes: notes, CreatedAt: now, UpdatedAt: now, InboxItem: inboxItem, Images: images}
+	row := db.TodoRow{ID: "todo_" + randomHex(8), Title: title, Notes: notes, CreatedAt: now, UpdatedAt: now}
 	plan.Title, plan.Notes, plan.Done = nil, nil, nil
 	plan.Apply(&row, now)
-	return s.insertTodo(ctx, row, bindings...)
+	return row
 }
 
 // createDirectionTodo makes a piece of leader's direction (#5846): a todo with plan's due date, reminder, priority and
@@ -234,16 +246,15 @@ func (s *Service) createTodoFromWithImages(ctx context.Context, title, notes, in
 // (the lark module's thread_open.go). So the direction tree lists it under that direction (as not started until an agent works on
 // it, direction_tree.go), and task_plan's todo_id can run an agent on it later instead of opening a second todo.
 func (s *Service) createDirectionTodo(ctx context.Context, leader, title, notes string, plan db.TodoEdit, bindings ...*repository.CreateBindings) (Todo, error) {
-	now := time.Now().UTC()
-	row := db.TodoRow{ID: "todo_" + randomHex(8), Title: title, Notes: notes, CreatedAt: now, UpdatedAt: now,
-		Origin: leader, Quiet: s.quietTask(ctx, leader)}
-	plan.Title, plan.Notes, plan.Done = nil, nil, nil
-	plan.Apply(&row, now)
-	t, err := s.insertTodo(ctx, row, bindings...)
+	t, err := s.createPieceTodo(ctx, leader, title, notes, plan, bindings...)
 	if err != nil {
 		return Todo{}, err
 	}
-	if err := s.superviseTodo(ctx, t.ID, leader, nil, 0); err != nil {
+	return s.assignNewDirectionTodo(ctx, t)
+}
+
+func (s *Service) assignNewDirectionTodo(ctx context.Context, t Todo) (Todo, error) {
+	if err := s.superviseTodo(ctx, t.ID, t.Origin, nil, 0); err != nil {
 		if rerr := s.removeTodo(context.WithoutCancel(ctx), t.ID); rerr != nil {
 			s.logf("todo %s: take back after supervision failure: %v", t.ID, rerr)
 		}
@@ -260,11 +271,8 @@ func (s *Service) createDirectionTodo(ctx context.Context, leader, title, notes 
 // its turn comes (reusableTodo) instead of opening a second to-do. Unlike a leader's piece (createDirectionTodo) it is
 // not supervised until an Agent works on it: the plan that starts it sets that up.
 func (s *Service) createPieceTodo(ctx context.Context, conversation, title, notes string, plan db.TodoEdit, bindings ...*repository.CreateBindings) (Todo, error) {
-	now := time.Now().UTC()
-	row := db.TodoRow{ID: "todo_" + randomHex(8), Title: title, Notes: notes, CreatedAt: now, UpdatedAt: now,
-		Origin: conversation, Quiet: s.quietTask(ctx, conversation)}
-	plan.Title, plan.Notes, plan.Done = nil, nil, nil
-	plan.Apply(&row, now)
+	row := newPlannedTodo(title, notes, plan)
+	row.Origin, row.Quiet = conversation, s.quietTask(ctx, conversation)
 	return s.insertTodo(ctx, row, bindings...)
 }
 
@@ -272,8 +280,21 @@ func (s *Service) createPieceTodo(ctx context.Context, conversation, title, note
 // todo it closes has its outcome recorded and a question's to-do answered as dropped. db.ErrTodoNotFound when it is not
 // there.
 func (s *Service) editTodo(ctx context.Context, id string, e db.TodoEdit) (Todo, error) {
+	return s.editTodoWithCloseActivity(ctx, id, e, false)
+}
+
+func (s *Service) editTodoWithCloseActivity(ctx context.Context, id string, e db.TodoEdit, checkActivity bool) (Todo, error) {
+	return s.editTodoWithBlockers(ctx, id, e, checkActivity, todoBlockerBindings{})
+}
+
+func (s *Service) editTodoWithBlockers(ctx context.Context, id string, e db.TodoEdit, checkActivity bool, blockers todoBlockerBindings) (Todo, error) {
 	if e.Audience != nil {
 		if err := db.ValidateTodoAudience(*e.Audience); err != nil {
+			return Todo{}, err
+		}
+	}
+	if e.ItemType != nil {
+		if err := db.ValidateTodoItemType(strings.TrimSpace(*e.ItemType)); err != nil {
 			return Todo{}, err
 		}
 	}
@@ -295,15 +316,32 @@ func (s *Service) editTodo(ctx context.Context, id string, e db.TodoEdit) (Todo,
 		f(id)
 	}
 	reopening := e.Done != nil && !*e.Done
+	var fencedSessions [][2]string
 	if reopening {
-		// Keep a concurrent ledger writer from publishing an older state over the reopened row.
+		fencedSessions = todoProtectedSessions(cur, e.Responsible)
+	} else if e.SetResponsible && e.Responsible != nil && e.Responsible.Kind == db.ResponsibleSession && e.Responsible.SessionID != "" {
+		fencedSessions = [][2]string{{e.Responsible.MachineID, e.Responsible.SessionID}}
+	}
+	// The idle-close fence is checked with the to-do writer held. Waiting releases it before taking the ledger
+	// writer, so terminal review and guarded park can still enter in to-do → ledger order.
+	if err := s.lockTodoWritingForSessions(ctx, fencedSessions); err != nil {
+		return Todo{}, err
+	}
+	if reopening {
 		s.supervise.writeMu.Lock()
 	}
-	s.todos.writing.Lock()
 	unlock := func() {
-		s.todos.writing.Unlock()
 		if reopening {
 			s.supervise.writeMu.Unlock()
+		}
+		s.todos.writing.Unlock()
+	}
+	if e.Done != nil && *e.Done {
+		if current, ok := s.todoNow(id); ok && current.DoneAt == nil {
+			if err := s.investigationCloseError(ctx, current); err != nil {
+				unlock()
+				return Todo{}, err
+			}
 		}
 	}
 	if links {
@@ -317,10 +355,37 @@ func (s *Service) editTodo(ctx context.Context, id string, e db.TodoEdit) (Todo,
 		e.PartOf, e.After = l.PartOf, l.After
 	}
 	now := time.Now().UTC()
+	var closeGuard func(Todo) error
+	if e.Done != nil && *e.Done {
+		closeGuard = func(live Todo) error {
+			if checkActivity {
+				return s.taskCloseSnapshotError(live, time.Now())
+			}
+			if work := s.unconfirmedTaskClose(ctx, live); work != nil {
+				return &taskCloseHoldError{todo: id, work: work}
+			}
+			return nil
+		}
+		e.CloseGuard = func() error {
+			if live, ok := s.todoNow(id); ok {
+				return closeGuard(live)
+			}
+			return db.ErrTodoNotFound
+		}
+		if err := e.CloseGuard(); err != nil {
+			unlock()
+			return Todo{}, err
+		}
+	}
 	var row *db.TodoRow
 	if st := s.todoDB(); st != nil {
 		var err error
-		if row, err = st.EditTodo(ctx, id, e, now); err != nil {
+		if links || len(blockers) > 0 || reopening {
+			row, err = s.editTodoAndBlockers(ctx, id, e, blockers, now)
+		} else {
+			row, err = st.EditTodo(ctx, id, e, now)
+		}
+		if err != nil {
 			unlock()
 			return Todo{}, err
 		}
@@ -334,10 +399,26 @@ func (s *Service) editTodo(ctx context.Context, id string, e db.TodoEdit) (Todo,
 		}
 		r := todoRowOf(base)
 		e.Apply(&r, now)
+		edges, _ := s.store().(topology.Edges)
+		if err := blockers.write(ctx, edges, id, e.After, now); err != nil {
+			unlock()
+			return Todo{}, err
+		}
 		row = &r
 	}
-	out, doneKeys, applied := s.setTodoRow(id, *row, nil)
+	var beforeWrite func(*Todo) bool
+	var hold error
+	if closeGuard != nil && s.todoDB() == nil {
+		beforeWrite = func(live *Todo) bool {
+			hold = closeGuard(*live)
+			return hold == nil
+		}
+	}
+	out, doneKeys, applied := s.setTodoRow(id, *row, beforeWrite)
 	unlock()
+	if hold != nil {
+		return Todo{}, hold
+	}
 	if applied {
 		s.todoRowSet(ctx, doneKeys)
 	}
@@ -354,12 +435,43 @@ func (s *Service) editTodo(ctx context.Context, id string, e db.TodoEdit) (Todo,
 			s.evaluateParentCloseoutForChild(ctx, id)
 		}
 	}
-	if reopening && row.DoneAt == nil && (cur.DoneAt != nil || e.RestartWork ||
+	if reopening && row.DoneAt == nil && (cur.DoneAt != nil || e.RestartWorkAt != nil ||
 		row.ReopenedAt != nil && (cur.ReopenedAt == nil || !row.ReopenedAt.Equal(*cur.ReopenedAt))) {
 		s.resetTodoReadyWake(ctx, id)
 		s.resetParentCloseoutWake(ctx, id)
 	}
 	return out, nil
+}
+
+func (s *Service) editTodoAndBlockers(ctx context.Context, id string, edit db.TodoEdit, blockers todoBlockerBindings, at time.Time) (*db.TodoRow, error) {
+	st, ok := s.store().(topology.Store)
+	if !ok {
+		return nil, errors.New("to-do store does not support topology transactions")
+	}
+	var ids []string
+	if edit.PartOf != nil {
+		ids = append(ids, *edit.PartOf)
+	}
+	if edit.After != nil {
+		ids = append(ids, (*edit.After)...)
+	}
+	var row *db.TodoRow
+	err := topology.TransactGraph(ctx, st, at, func(w topology.Write) error {
+		var err error
+		if edit.Done != nil && !*edit.Done {
+			row, err = w.EditReopening(ctx, id, edit, ids)
+		} else {
+			if _, err := w.Lock(ctx, append(ids, id)); err != nil {
+				return err
+			}
+			row, err = w.Edit(ctx, id, edit)
+		}
+		if err != nil {
+			return err
+		}
+		return blockers.write(ctx, w, id, edit.After, at)
+	})
+	return row, err
 }
 
 // deleteTodo deletes todo id as the user's DELETE does; db.ErrTodoNotFound when it is not there.
@@ -498,11 +610,9 @@ func (s *Service) remind(ctx context.Context, id string, at, now time.Time) {
 	// notice on every copy.
 	// Feishu's copy, which carries the notes and a link, also stays behind the notice when the origin cannot be told,
 	// with the notice it always had then.
-	lark := &todoReminderSend{private: private || !known, space: space}
-	if !private && !known {
-		lark.noticeTitle, lark.noticeBody = spaceNotice(s.botLang(ctx))
-	}
-	go s.feishuTodoReminderSend(set.MachineID, set.Main, larkTitle, larkBody, todo, lark)
+	to := assistantwire.SessionRef{MachineID: set.MachineID, SessionID: set.Main}
+	reminder := s.larkReminder(ctx, to, todo, larkTitle, larkBody, private, known, space)
+	go s.larkModule().TodoReminder(to, reminder)
 	go s.channelPush(set.MachineID, set.Main, channelTitle, channelBody)
 	s.logf("todo %s: reminded (due %s)", id, at.Format(time.RFC3339))
 }

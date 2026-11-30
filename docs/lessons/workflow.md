@@ -6,6 +6,11 @@ Pitfalls, odd behavior and the trade-offs made at the time (formerly in `CLAUDE.
   hooks return `setMode` directly with a recorded `plan_then` fallback. Preserve authenticated actor metadata outside
   client bodies, and distinguish a returned hook decision from runtime confirmation.
 
+- A clean ready task workspace can still hold a stopped launch receipt. Continuation recovery must release that
+  exact receipt through the Node before replacing the manager's workspace head; checkout drift is not required.
+  Preserve the old directory and choose a separate directory and generated branch for the replacement. A changed
+  branch alone does not avoid a collision with a to-do's stable directory name (#18771).
+
 - Disposable Postgres containers need `docker rm -fv`, not only `docker rm -f` (#8832): the image creates an anonymous
   data volume even without a mount argument. Remove only the current fixture's container; never prune historical
   volumes or change persistent database cleanup to repair a test fixture leak.
@@ -14,7 +19,14 @@ Pitfalls, odd behavior and the trade-offs made at the time (formerly in `CLAUDE.
   `origin/main` between inspection and local commit consolidation, turning an older tree into apparent reversions
   of unrelated main changes. Capture the full base SHA or fetch into a task-specific ref before integrating or
   consolidating unpublished commits. Compare against that fixed base and stage only the task's files before pushing;
-  never force-push a published branch or rewrite another task's commits to repair the mismatch.
+  never force-push a published branch or rewrite another task's commits to repair the mismatch. The same holds for two
+  processes in one clone: a watcher preparing a review worktree and `scripts/hooks/merge-pr.sh` read `FETCH_HEAD` after
+  fetching, so whichever fetch runs second wins and the other reports a moved base or head for an unchanged PR
+  (#16759). Fetch into a per-PR ref (`+pull/<n>/head:<ref>`) and compare that ref.
+
+- A pack writer can outlive a failed Git fetch even after closing its output pipes (#18269). It may still hold an
+  inherited workspace lock after its parent exits. Confirm the inherited descriptors have closed before
+  reaping temporary receive files. On restart, acquiring the workspace lock gives the same evidence.
 
 - Privacy hooks must resolve the tracked default branch, not assume `origin/master` (#733). A new remote branch has an all-zero old SHA, so falling back to that SHA and skipping an unavailable range silently lets its first push through. Test real first pushes to an isolated bare repository, retain existing-ref and deletion controls, and refuse a new branch when no scan base is available.
 
@@ -354,3 +366,14 @@ Apple builds, where a cold build costs the most:
 - Finish static review, generated tool snapshots and fixture corrections before queuing expensive shared-runner verification. A dedupe key prevents repeated submissions of one commit/group set; it cannot coalesce a series of intermediate commits. While a run waits, collect further fixes into one candidate instead of queuing each edit. Reuse an earlier shard result only when its relevant source is unchanged, and record the exact candidate and baseline commits in the PR.
 
 - Inspect test-running Git hooks before remote-only verification: merging upstream can stage token or icon files and trigger local tests even when the feature itself changes server code. Keep privacy scanning enabled and run the triggered test suites through the prescribed remote workflow.
+
+- A CLI aimed at a test hub by `HOME` alone reaches the real hub (2026-11-26, #16244). `personad extension …` (and every
+  command that reads `hub.json`) resolves the hub from `PERSONA_HOME` first, and a shell or an Agent started on a machine
+  that runs a hub inherits `PERSONA_HOME` (with its older alias). Overriding only `HOME`, a sample extension was
+  installed with `--yes` onto the machine's own hub instead of the temporary one; nothing in the output named the hub.
+  Unsetting is not enough to rely on. Run every hub command of a test as
+  `env -i HOME=<temp home> PERSONA_HOME=<temp home>/.persona PATH="$PATH" personad …`, read the address that home
+  resolves to (`hub.json`'s `listen`) and compare it with the test hub's before the first command. Before every write,
+  run the read-only `personad extension list` in that same environment and print and verify the home and address again
+  (the list itself does not print them), as `scripts/ci/core-sample.py` does; the smoke scripts start their hubs with a
+  clean environment for the same reason.

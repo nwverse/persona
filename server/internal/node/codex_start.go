@@ -23,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/modelhttp"
+	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -187,6 +188,10 @@ func insertBeforeDashDash(args, extra []string) []string {
 // name, and its effort, which as the purpose's explicit choice takes precedence over the launcher's defaults.
 func codexExecutionArgs(argv []string, e modelExecution) []string {
 	var extra []string
+	argv = withoutCodexDefaultModel(argv)
+	if e.Model == "default" {
+		e.Model = ""
+	}
 	if e.Model != "" {
 		argv = withoutModelArgs(argv)
 		extra = append(extra, "--model", e.Model)
@@ -365,10 +370,15 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 			n.mu.Unlock()
 		}
 		message := fmt.Sprintf("%v\n%s", err, lastLines(shown, 12))
+		var coded *rpc.Error
 		if cleanupErr != nil {
+			// A start that met Codex's sign-in screen stays that refusal: what stopped it is the launcher's sign-in,
+			// whatever became of its tab (the cleanup's words follow).
+			if errors.As(err, &coded) && coded.Code == proto.CodeCodexNotLoggedIn {
+				return nil, &rpc.Error{Code: coded.Code, Message: message + "\n" + cleanupErr.Error(), Data: coded.Data}
+			}
 			return nil, &rpc.Error{Code: proto.CodeAgentStartStalled, Message: message + "\n" + cleanupErr.Error()}
 		}
-		var coded *rpc.Error
 		if errors.As(err, &coded) {
 			return nil, &rpc.Error{Code: coded.Code, Message: message, Data: coded.Data}
 		}
@@ -384,7 +394,7 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 	}
 	n.bindPane(pane, id)
 	n.namePersonaTab(ctx, pane, id) // the tab was marked before the thread was known (personatab.go)
-	st := sessionState{ModelSource: execution.Source, Pane: pane, Launcher: launcher, Cwd: cwd, StartedAt: began.UTC(), Model: execution.Model, ModelEffort: execution.Effort, TaskInstructions: execution.TaskInstructions}
+	st := sessionState{ModelSource: execution.Source, Pane: pane, Launcher: launcher, Cwd: cwd, StartedAt: began.UTC(), Model: execution.Model, ModelEffort: execution.Effort, CodexStartTier: execution.ServiceTier, TaskInstructions: execution.TaskInstructions}
 	if dedicatedInstructions {
 		st.TaskInstructionChannel = "codex"
 	}
@@ -479,7 +489,7 @@ func (n *Node) waitCodexThread(ctx context.Context, pane, cwd, prompt string, be
 			return "", ctx.Err()
 		case <-time.After(min(time.Until(deadline), poll)):
 		}
-		scanBy := time.Now().Add(codexHomeListWait)
+		scanBy := time.Now().Add(n.codexHomeListBudget())
 		for _, home := range n.codexRolloutHomes(pane) {
 			for _, r := range n.firstMessageRollouts(home, scanBy) {
 				if (r.cwd != cwd && r.cwd != resolved) || r.mtime.Before(began.Add(-time.Second)) {
@@ -502,6 +512,9 @@ func (n *Node) waitCodexThread(ctx context.Context, pane, cwd, prompt string, be
 		}
 		if err := n.codexStartupFailure(ctx, pane, text, exit); err != nil {
 			return "", err
+		}
+		if codexSignInScreen(text) {
+			return "", codexNotLoggedIn()
 		}
 		if keys := codexTrustKeys(text); keys != nil {
 			_ = n.sendKeys(ctx, pane, keys...)
@@ -557,6 +570,33 @@ func codexTrustKeys(text string) []string {
 	return append(keys, "enter")
 }
 
+// codexSignInScreen: the screen is Codex's sign-in screen, which it shows in place of its input box when it has no
+// login on this computer. Nothing a start may answer (only a person can sign in) and nothing a wait outlasts, so a
+// start ends on it at once (codexNotLoggedIn) instead of waiting out codexStartWait. Known by what it offers, not by
+// its numbers, its heading or the other options: every version lists a "Sign in with …" choice ("Sign in with
+// ChatGPT", later also "Sign in with Device Code"), next to "Provide your own API key" in older ones and "Sign in
+// another way" in newer ones. Only a choice under the cursor counts, and never with the input box drawn: a message
+// quoting those words in the conversation is no dialog.
+func codexSignInScreen(text string) bool {
+	d := screen.ParseDialog(text)
+	if d == nil || d.Cursor == "" || len(d.Options) < 2 || screen.ReadCodex(text).View == screen.CodexComposer {
+		return false
+	}
+	for _, o := range d.Options {
+		if strings.HasPrefix(strings.ToLower(o.Label), "sign in with ") {
+			return true
+		}
+	}
+	return false
+}
+
+// codexNotLoggedIn is the refusal of a start that met Codex's sign-in screen (codexSignInScreen). Its code is what the
+// hub words in the user's language and counts as the launcher's sign-in (launcher health's auth), never as a stalled
+// start.
+func codexNotLoggedIn() error {
+	return refusal(proto.CodeCodexNotLoggedIn, i18n.T(i18n.Default, "node-codex-start.not_logged_in"), nil)
+}
+
 // codexThreadStart is when a rollout's thread began (its session_meta) and the text of its first user message ("" when
 // there is none yet).
 func codexThreadStart(path string) (time.Time, string) {
@@ -565,7 +605,12 @@ func codexThreadStart(path string) (time.Time, string) {
 		return time.Time{}, ""
 	}
 	defer f.Close()
-	sc := bufio.NewScanner(f)
+	reader, closeReader, err := codexRolloutReader(f)
+	if err != nil {
+		return time.Time{}, ""
+	}
+	defer closeReader()
+	sc := bufio.NewScanner(reader)
 	sc.Buffer(make([]byte, 64<<10), 8<<20)
 	var began time.Time
 	for lines := 0; sc.Scan() && lines < 200; lines++ {
@@ -710,6 +755,11 @@ func runStartFile(f codexStartFile, codex bool) error {
 		env = append(withoutEnv(env, []string{"PERSONA_CODEX_START"}), codexStartMarker)
 		explicit = append(explicit, codexStartMarker)
 	}
+	if nodeDir := filepath.Dir(nodeclient.SocketPath()); opGuardActive(nodeDir) {
+		env = withOpGuardEnv(env, nodeDir)
+		explicit = append(explicit, opGuardEnvList(nodeDir)...)
+		explicit = append(explicit, opGuardBinCarrierEnv+"="+opGuardBinDir(nodeDir))
+	}
 	path, err := exec.LookPath(words[0])
 	if err != nil && words[0] == "codex" && runtime.GOOS != "windows" {
 		// A native launcher may exist only as an rc function or on the rc-provided PATH.
@@ -793,12 +843,10 @@ func codexStartNotef(w io.Writer, format string, a ...any) {
 	fmt.Fprintf(w, codexStartNote+" "+format+"\n", a...)
 }
 
-// The rc file may change directory or export defaults. Restore the start's decisions without parsing them as code.
+// The rc file may export defaults. Restore the start's environment without parsing it as code.
 // Only the names of the saved environment entries reach argv; values can be secrets. Indirection never evals them.
 // A carrier holds the whole NAME=value assignment: even NAME= is nonempty and restores an explicitly empty value.
-const codexNativeStartScript = `
-builtin cd -- "$1" || exit
-shift
+const codexShellRestoreEnv = `
 while [ "$1" != -- ]; do
   if [ -n "${ZSH_VERSION-}" ]; then
     [ -n "${(P)1}" ] || exit 1
@@ -811,6 +859,22 @@ while [ "$1" != -- ]; do
   shift
 done
 shift
+`
+
+func codexShellEnvCarriers(assignments []string) (args, env []string) {
+	prefix := "__PERSONA_CODEX_START_" + rand.Text() + "_"
+	for i, assignment := range assignments {
+		name := prefix + strconv.Itoa(i)
+		args = append(args, name)
+		env = append(env, name+"="+assignment)
+	}
+	return append(args, "--"), env
+}
+
+const codexNativeStartScript = `
+builtin cd -- "$1" || exit
+shift
+` + codexShellRestoreEnv + opGuardShellRestorePathSnippet + `
 if [[ -n "${PERSONA_MODEL_SOURCE_BIN-}" && -n "${PERSONA_MODEL_SOURCE_HOSTS-}" ]]; then
   function __persona_source_codex { "${PERSONA_MODEL_SOURCE_BIN}" model-source codex "$@"; }
   if [[ -n "${ZSH_VERSION-}" ]] && (( $+functions[codex] )); then
@@ -843,14 +907,11 @@ func codexStartExec(path string, argv, env, explicit []string) (string, []string
 		// A different shell's rc file must not override the user's native launcher function.
 		if shell, err := exec.LookPath(codexStartShellProgram()); err == nil {
 			// Resolve a same-name function after its rc file, without expanding aliases twice or parsing data as code.
-			run = []string{shell, "-ic", codexNativeStartScript, "persona-codex-start", cwd}
-			prefix := "__PERSONA_CODEX_START_" + rand.Text() + "_"
-			for i, assignment := range explicit {
-				name := prefix + strconv.Itoa(i)
-				env = append(env, name+"="+assignment)
-				run = append(run, name)
-			}
-			run = append(append(run, "--"), argv...)
+			run = []string{shell, shellFlag(shell), codexNativeStartScript, "persona-codex-start", cwd}
+			carriers, extraEnv := codexShellEnvCarriers(explicit)
+			env = append(env, extraEnv...)
+			run = append(run, carriers...)
+			run = append(run, argv...)
 		}
 	}
 	logf := func(format string, a ...any) { codexStartNotef(os.Stderr, format, a...) }
@@ -859,4 +920,24 @@ func codexStartExec(path string, argv, env, explicit []string) (string, []string
 		return path, argv, env, st
 	}
 	return wrapped[0], wrapped, wenv, st
+}
+
+// withoutCodexDefaultModel removes UI placeholder model flags even for a legacy saved launcher.
+func withoutCodexDefaultModel(argv []string) []string {
+	out := make([]string, 0, len(argv))
+	for i := 0; i < len(argv); i++ {
+		if argv[i] == "--" {
+			out = append(out, argv[i:]...)
+			break
+		}
+		if argv[i] == "--model=default" {
+			continue
+		}
+		if (argv[i] == "--model" || argv[i] == "-m") && i+1 < len(argv) && argv[i+1] == "default" {
+			i++
+			continue
+		}
+		out = append(out, argv[i])
+	}
+	return out
 }

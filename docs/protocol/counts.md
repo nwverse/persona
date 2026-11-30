@@ -6,10 +6,11 @@ managers in a surface's scope (`docs/plans/plan-derived-counts.md`, #11679). **W
 users see one number for each name on every screen and device; Agents users can trust that the badge, the list and the
 Lock Screen agree. This doc is the contract: what the view holds, what each count id means, and how a count may change.
 
-**Status (#15512):** the schema, its generated types and the wire samples exist; nothing sends, relays or draws a view
-yet. The manager tells it at step 7a of the plan, the hub relays it at step 7b (with its rows in
-`docs/protocol/protocol.md`: the `counts` message, the `counts_view` feature and the roster's `counts_view` flag), and
-the clients draw it from steps 8 to 10. Until a client draws the view, every number it shows is still its own.
+**Status (#15512, #15650, #15893, #15896, #15397):** the schema, its generated types and the wire samples exist. Each
+manager tells the hub its view (step 7a, "The manager's view" below), including the To-dos and Persona counts from
+step 12. The hub relays it to clients that ask (step 7b, "The hub's relay" below, and the rows in
+`docs/protocol/protocol.md` "Counts view"). No client draws a view yet: they do from steps 8 to 10, keeping views as
+`spec/fixtures/counts/views.json` says. Until a client draws the view, every number it shows is still its own.
 
 ## The view
 
@@ -31,9 +32,11 @@ core draw no badges; the schema guards both languages against a hand-written cop
       "n": 2,                                              // the number drawn
       "keys": [{"id": "agent:studio/s3"}, {"id": "card:ix-a", "cards": ["ix-a"]}],
       "held": [{"id": "agent:studio/s1", "why": "muted"}]  // listed, not counted
-    }
+    },
+    "todos_needs_you": {"n": 3, "more": 3},                // a count that lists none of its rows
+    "persona_cards": {"n": 1, "keys": [{"id": "card:ix-b", "cards": ["ix-b"]}]}
   },
-  "totals": {"agents_needs_you": 2}                        // optional: each count's n again
+  "totals": {"agents_needs_you": 2, "todos_needs_you": 3, "persona_cards": 1}
 }
 ```
 
@@ -45,6 +48,70 @@ core draw no badges; the schema guards both languages against a hand-written cop
 | `build` | The manager build that made the view, so a number can be read against the definition that build applies ("Changing a count") |
 | `counts` | Each count the manager works out, by id. A count a build does not work out is absent, which means unknown, never 0 |
 | `totals` | Optional: each count's `n` again, by id ("Totals") |
+
+## The manager's view
+
+- **Capability and event.** A manager that tells its view names `counts_view` in its `manager.hello` capabilities and
+  tells the hub the one-way bus event `counts.view`, whose params are the view (`CapabilityCountsView` and
+  `EventCountsView` in `server/internal/assistantwire/counts.go`). A hub from before step 7b drops the event, as it
+  drops any event it does not know.
+- **When.** The manager's live round (`liveLoop`, `server/internal/assistant/counts_view.go`) makes the view from the
+  agents and cards it builds the Live Activity's state and Persona Link's summary from, and tells it after the state,
+  so the three agree and a badge is never ahead of the lists the round published. A round whose counts and totals did
+  not change tells nothing; a change goes up one `rev`, with a new `as_of`. After each handshake the last view is told
+  again as it was, so a hub that restarted has it. Each run of the manager draws a new `epoch`, and `build` is the
+  manager's version.
+- **The to-dos' counts (#15896).** The manager keeps the counts of the last read of its whole to-do list, the ones
+  `GET /api/v1/todos` answers with (every read of the list, of one to-do or of the places works the whole list out), in
+  `server/internal/assistant/counts_view.go`, and the next round hands them to `Fleet.View` (below), which writes
+  `todos_needs_you` from them; `surfaces.json` names it as that count's `producer` too. Every `{"type":"todos"}` makes
+  each app read the list again, which keeps the new counts; when none did a second after one, the manager reads the
+  list itself, so the number follows the list while no app is open. It reads one list at a time: a round or a
+  `{"type":"todos"}` that asks while a read waits or runs (on a slow store, up to its 30 s) starts no second one, and a
+  `{"type":"todos"}` that went out meanwhile has the manager read the list once more after it. Until a run has counted
+  its to-dos, each round asks for a count, and the view leaves `todos_needs_you` out.
+- **Who writes what.** `fleetcount.AgentsNeedsYou` decides the Agents rows and `fleetcount.PersonaCards` decides which
+  cards count for Persona. The live round supplies quiet agents for the Persona count alone
+  (`fleetInputsForRound` in `server/internal/assistant/fleet_live.go`). The adapter's `Fleet.View`
+  (`server/internal/assistant/fleetcount/fleetcountadapt/view.go`) writes `counts` and `totals` from the same
+  tallies. Package assistant adds `epoch`, `rev`, `as_of` and `build`. `spec/fixtures/counts/surfaces.json`
+  names `Fleet.View` as each count's `producer`, and the adapter's tests hold it to the table.
+- **The bound.** A view takes at most 16 KB as JSON (`CountsViewMaxBytes`), the most the hub keeps.
+  Each count's `keys` and `held` list at most 200 rows each. The adapter budgets Agents `keys`, Agents `held`,
+  and then Persona `keys`. Each list stops at the first row that would pass its limit, with 1 KB reserved for the
+  rest of the view. Counted rows omitted from `keys` are included in `more`.
+
+## The hub's relay
+
+The hub is transport: it passes each manager's view on as the manager wrote it and works out no count
+(`server/internal/hub/counts_view.go`). It imports no counting core, domain kit or adapter, which
+`server/internal/hub/architecture_guard_test.go` and the archguard's `path-no-core` rule hold.
+
+- **What it keeps.** The last view of each manager's current bus connection, compacted, when the view is a JSON object
+  of at most `CountsViewMaxBytes` with a non-empty string `epoch` and a whole `rev` of 0 or more. It reads nothing else
+  of it, and drops a view that is not one, or that comes from a manager whose hello did not name `counts_view`. The view
+  goes with the connection: a hub that restarted has none until each manager connects again and tells its last one.
+- **What it sends.** `{"type":"counts","manager":"<id>","view":{…}}` when a manager tells a view that differs from its
+  last one, and for every kept view, by manager id, as a client connects (after `machines`, before the session lists)
+  or names the feature in a `client_hello`; `"view": null` when the connection of a manager that told one ends.
+  `manager` is always there, the built-in assistant's id included, as a client keeps one view per hub and manager. An
+  app never gets a manager's view after a newer one: relays and the views sent at connect are queued under one lock.
+- **To whom.** Only full-role clients that ask for the feature `counts_view` (`?features=` or `client_hello`): a view
+  lists every waiting session and card of a manager, so it reaches only what may read them all. Scoped and answer-only
+  devices get no `counts` message whatever they ask. `counts` is one of the hub's own message types
+  (`hubMessageTypes`), so no manager can broadcast one.
+- **Feature and flag (D10).** The hub lists the feature `counts_view` always, from the proto feature list
+  (`server/internal/proto/features_counts.go`): hub features reach a client only in the hello, so a feature that
+  followed the managers would switch the client's rule on every redeploy. Each roster entry says `counts_view: true`
+  while that manager is online and its hello named the capability. A client takes a manager as absent, and draws the
+  surfaces whose scope holds it from its fallback, when the hello lacks the feature, the manager's entry is online
+  without the flag, or it never kept a view of that manager; offline and `view: null` are not absence.
+- **What a client keeps (D13).** The last view per hub and manager, persisted, through `view: null`, going offline and a
+  hub restart; a new epoch replaces it whatever its rev, and a lower rev within an epoch loses. It is dropped when the
+  roster no longer lists the manager, at sign-out and on D10's explicit absence. `spec/fixtures/counts/views.json`
+  writes each case as given, one transport event and then (`spec/fixtures/counts/README.md`, "Kept views"); each
+  client's reducer replays it from steps 8 to 10, and `TestTheHubReplaysTheRestartCases` replays its restart cases
+  through the hub.
 
 ## A count
 
@@ -61,8 +128,8 @@ reports"):
 - `agent:<machine>/<session>`: a session that waits. A child's and a side session's cards are under the row of the
   session the hub folds them under (`folded_under`). Its `cards` are its pending cards, oldest first; absent when it
   waits in its terminal with no card.
-- `card:<interaction id>`: a card on no session (`personad ask` outside a terminal engine). Its `cards` hold that one
-  card.
+- `card:<interaction id>` identifies an individual Persona card or a sessionless Agents card
+  (`personad ask` outside a terminal engine). Its `cards` hold that one card.
 
 A card id is the interaction id `POST /api/v1/interactions/{id}/resolve` takes, so a client can match the cards the
 owner just answered against the rows they belong to.
@@ -74,10 +141,9 @@ owner just answered against the rows they belong to.
 | `muted` | The owner muted the agent or its space |
 | `held` | Its only cards are questions the assistant is still deciding whether it may answer for the owner (D11 of `docs/plans/plan-derived-counts.md`) |
 
-A quiet task's agent is in neither list: the round that makes the view leaves those agents out before any count is
-decided (`fleetInputsInto` in `server/internal/assistant/fleet_live.go`), so a client draws quiet rows from its own
-list. Listing them would be a new optional reason, `quiet`, with that cost stated. A word a client does not know decodes
-to the generated enum's unknown and is never counted.
+A client draws quiet agent rows from its own list. The manager supplies those agents only for `persona_cards`, where
+each eligible card has its own key. Listing quiet agent rows under `agents_needs_you` would require a new optional
+reason, `quiet`. A word a client does not know decodes to the generated enum's unknown and is never counted.
 
 ### Who writes `why`
 
@@ -86,9 +152,9 @@ each row's reason as a `Why` and knows no wire shape, and the hub never decodes 
 `server/internal/assistant/fleetcount/fleetcountadapt` is the only code that writes a `Why` as its wire word, through
 its `WhyVisitor` (`whyWord` in `server/internal/assistant/fleetcount/fleetcountadapt/fleet.go`): a new `Why` case adds
 a method to `WhyVisitor`, so the adapter does not compile until the case has a spelling. A spelling the wire lacks is a
-new value of `CountsHeldReason` in the schema, which older clients read as unknown. `TestViewSamplesAreFleetcountsRows`
-in that package holds the samples to the rows `fleetcount` decides for the needs-you cases they name, each held reason
-spelled by `whyWord`.
+new value of `CountsHeldReason` in the schema, which older clients read as unknown; until then `Fleet.View` lists a row
+for that reason in neither list, as it does a quiet task's. `TestViewSamplesAreFleetcountsRows` in that package holds
+the samples to what `Fleet.View` writes for the needs-you cases they name, each held reason spelled by `whyWord`.
 
 ## Count ids
 
@@ -104,13 +170,42 @@ The Agents that wait for the owner: one row per waiting session, folded to the s
 no session counts 1; Persona conversations, quiet tasks' agents, muted agents (in `held`), directory-hidden sessions
 (`docs/protocol/protocol.md`, "Agent directory visibility") and sessions whose only cards are held (in `held`) are left
 out; a card its task's supervisor holds is in no row. Pinned by `spec/fixtures/needs-you` (`badge_rows`), decided by
-`fleetcount.AgentsNeedsYou` on its badge surface. In the view from step 7a.
+`fleetcount.AgentsNeedsYou` on its badge surface, written by `fleetcountadapt`'s `Fleet.View`. In the view since step 7a
+(#15650).
+
+### `todos_needs_you`
+
+N of the To-dos list (D8 of the plan): the to-dos in its Needs you section, each once; Can wait and quiet tasks' to-dos
+are left out, and a step its parent carries counts with its parent. It is the `needs_you` of the counts
+`GET /api/v1/todos` answers for this manager's whole list, the to-do projection's `Counts()`
+(`server/internal/assistant/todo/projection/list.go`), pinned by `spec/fixtures/todo-counts`. Those counts are numbers
+without their rows, so the count lists no `keys` and no `held`: all of `n` is `more`. A client that has the list files
+the rows itself; listing them in the view would be a schema addition (a row key for a to-do). Absent until the
+manager has counted its to-dos ("The to-dos' counts" above). Written by `Fleet.View`, which is handed the counts as
+they are, so no record is made for them. In the view since #15896.
+
+### `persona_cards`
+
+Pending cards for the owner on Persona conversations and quiet tasks' agents (D9 and D11 of the plan), one per card.
+The card's asking session determines eligibility even when a child or side is folded under another row.
+Muted sessions or spaces, directory-hidden sessions, cards held by Persona or a supervisor and `mirror_of` display
+copies are excluded. Pending forms and untold owner cards count. A terminal wait contributes only through its
+pending card. A card on no session belongs to `agents_needs_you`. A named session absent from the inventory has
+no known Persona or quiet role.
+
+`Fleet.View` writes these cards from `fleetcount.PersonaCards`, pinned by `spec/fixtures/persona-cards`. Its oldest
+cards are listed as `card:<id>` keys up to the row and byte limits. `n` includes every eligible card, `more` accounts
+for cards omitted from `keys`, and excluded cards have no `held` entries. A manager that computes the count sends
+`n` and its total even at zero. Earlier builds omit the field. The Live Activity uses its own standing-card rule
+(D4).
 
 ### Later ids
 
-`inbox_unread`, `inbox_action`, `todos_needs_you` and `persona_cards` come one at a time, each after its decision in
-the plan's section 6 (D7, D8, D9), each with its fixture and its line here. `surfaces.json` lists their rules until
-then. The composer's Needs you is not a count id: it stays the `assistant_needs` payload of
+`inbox_unread` and `inbox_action` come after their decision in the plan's section 6 (D7), each with its fixture and
+its line here. `surfaces.json` lists their rules until then. Until the Inbox has a
+core of its own, its count comes into the view as one more input of `Fleet.View`: the number package assistant works
+out today (the Inbox items' `status()` fold), never a record made for it, as the to-dos' did (`todos_needs_you`). Once
+the view's schema carries an id, its row in `surfaces.json` names its `producer`, and the guard fails until it does. The composer's Needs you is not a count id: it stays the `assistant_needs` payload of
 `docs/design/proposals/todos-redesign.md`.
 
 ## Changing a count
@@ -157,7 +252,10 @@ rules. The fallbacks are deleted at step 13 on conditions, not a date (D14):
 ```sh
 python3 scripts/gen/extension_schema.py --check
 python3 scripts/test/test_wire_schema.py
+python3 -B scripts/test/test_counts_surfaces.py
 (cd server && go test -count=1 ./internal/assistantwire/ ./internal/assistant/fleetcount/...)
+(cd server && go test -count=1 -run 'CountsView|TheHelloNamesTheCountsView' ./internal/assistant/)
+(cd server && go test -count=1 -run 'CountsView|KeptViews|RestartCases|EpochAndRev|TestBroadcastTypes' ./internal/hub/)
 (cd apple/Packages/PersonaWire && swift test --filter CountsWireTests)
 (cd android && ./gradlew :core:contracts:test --tests '*CountsWireTest*' --max-workers=4)
 (cd web && npx vitest run src/lib/counts-wire.test.ts)

@@ -35,6 +35,7 @@ class Field:
     doc: str = ""
     pointer: bool = False  # x-go-pointer: a Go scalar whose absence means something
     literal: object = None  # const fields retain literal types in TypeScript
+    nullable: bool = False  # an optional property accepting an explicit null
 
 
 @dataclass
@@ -57,16 +58,32 @@ class Def:
     unknown_policy: str = "skip"  # stream operations recover; lifecycle requests reject
     # Opt-in keywords (#15397). Each is off unless a schema names it, so every schema without them generates the
     # same bytes as before.
-    closed: bool = False  # x-enum "closed": a real enum whose unknown values decode to an explicit Unknown(raw)
+    closed: bool = False  # x-enum "closed": a real enum whose unknown values decode to an explicit Unknown(raw); on a
+    # union, Go's discriminator is a named type of its tags (the other languages' unions are closed already)
     count_unknown: bool = False  # x-unknown "count": decoding an unknown value calls the file's defect hook
     strict: bool = False  # x-decode "strict": decoding throws on a missing or mistyped field instead of defaulting
     reason: str = ""  # x-opaque: why this JSON stays open
+    keyed: str = ""  # a struct made from an enum-keyed map: the closed enum its fields are the values of
+    external: str = ""  # a definition from a sibling wire schema: referenced, never emitted again
+    embedded: str = ""  # x-embed: a flat object whose fields precede this object's own
 
 
 # The opt-in keywords and the values they take.
 ENUM_MODES = ("closed",)
 UNKNOWN_MODES = ("count",)
 DECODE_MODES = ("strict",)
+# The keywords that make types of what is otherwise a string or a map. A target a schema lists in x-typed-except is
+# generated with them taken out, as if the schema had none of them (see load's typed).
+TYPED_KEYWORDS = ("x-enum", "x-unknown", "x-id", "x-text", "x-tristate")
+
+
+def untyped(s):
+    """s without the typed keywords, at any depth."""
+    if isinstance(s, dict):
+        return {k: untyped(v) for k, v in s.items() if k not in TYPED_KEYWORDS}
+    if isinstance(s, list):
+        return [untyped(v) for v in s]
+    return s
 
 
 # Keywords that name a definition and may stand on a property in place of a $ref to it, with the property's JSON type.
@@ -77,13 +94,26 @@ def is_scalar(s: dict) -> bool:
     return s.get("type") in ("string", "integer", "number", "boolean") and "enum" not in s
 
 
-def load(schema_dir: Path, schema_files: list[str]) -> dict[str, Def]:
+def load(schema_dir: Path, schema_files: list[str], *, shared: tuple[str, ...] = (), typed: bool = True) -> dict[str, Def]:
+    """The definitions of schema_files. shared names sibling wire schemas whose objects and IDs a property may
+    reference. A shared definition is returned with external set to its file, for the generators to refer to and
+    never write. typed=False reads every file without the typed keywords
+    (TYPED_KEYWORDS), as if the schemas had none: closed enums are open ones, IDs and enum-keyed structs strings and
+    maps."""
     raw: dict[str, tuple[str, dict]] = {}
+    shared_docs: dict[str, dict] = {}
+    externals: dict[str, Def] = {}
     sides: dict[str, str] = {}
     decode: dict[str, str] = {}  # a file's x-decode: the default of its objects
     synthesized: dict[str, tuple[str, Def]] = {}  # structs made from enum-keyed maps, with the file of their owner
+    for f in shared:
+        if f in schema_files or not (schema_dir / f).exists():
+            continue
+        shared_docs[f] = json.loads((schema_dir / f).read_text()).get("$defs", {})
     for f in schema_files:
         doc = json.loads((schema_dir / f).read_text())
+        if not typed:
+            doc = untyped(doc)
         sides[f] = doc.get("x-side", "")
         decode[f] = doc.get("x-decode", "")
         if decode[f] and decode[f] not in DECODE_MODES:
@@ -96,19 +126,32 @@ def load(schema_dir: Path, schema_files: list[str]) -> dict[str, Def]:
             raw[name] = (f, s)
 
     def resolve(ref: str, here: str) -> str:
-        m = re.fullmatch(r"(?:([a-z.]+\.json))?#/\$defs/([A-Za-z0-9]+)", ref)
+        m = re.fullmatch(r"(?:([a-z.-]+\.json))?#/\$defs/([A-Za-z0-9]+)", ref)
         if not m:
             raise SchemaError(f"{here}: $ref {ref!r}: only #/$defs/X and <file>.json#/$defs/X")
         f, name = m.group(1) or raw.get(here, (None,))[0], m.group(2)
-        if name not in raw:
+        if name not in raw and name not in shared_docs.get(f, {}):
             raise SchemaError(f"$ref {ref!r}: no definition {name}")
-        if m.group(1) and raw[name][0] != m.group(1):
+        if name in raw and raw[name][0] != f:
             raise SchemaError(f"$ref {ref!r}: {name} is in {raw[name][0]}")
         return name
 
     def typeof(s: dict, at: str, aliases: tuple[str, ...] = ()) -> TypeRef:
         if "$ref" in s:
             name = resolve(s["$ref"], at.split(".")[0])
+            if name not in raw:
+                f = s["$ref"].split("#", 1)[0]
+                target = shared_docs[f][name]
+                if target.get("x-id") == name:
+                    kind = "id"
+                elif target.get("type") == "object" and "properties" in target:
+                    kind = "struct"
+                else:
+                    raise SchemaError(f"{at}: a sibling wire reference needs an object or ID")
+                if name in externals and externals[name].external != f:
+                    raise SchemaError(f"{at}: {name} is referenced from two wire schemas")
+                externals[name] = Def(name, kind, external=f)
+                return TypeRef("ref", ref=name)
             target = raw[name][1]
             if "$ref" in target:
                 if name in aliases:
@@ -130,8 +173,13 @@ def load(schema_dir: Path, schema_files: list[str]) -> dict[str, Def]:
             if key not in s:
                 continue
             # A property may name its ID, label or three-state type in place of a $ref: the definition with that
-            # keyword, in these files.
+            # keyword, in these files, or (an ID) in a shared file (ids.schema.json).
             name = s[key]
+            f = "ids.schema.json"
+            target = shared_docs.get(f, {}).get(name, {})
+            if key == "x-id" and t == json_type and name not in raw and target.get(key) == name:
+                externals[name] = Def(name, "id", target.get("description", ""), external=f)
+                return TypeRef("ref", ref=name)
             if t != json_type or name not in raw or raw[name][1].get(key) != name:
                 raise SchemaError(f"{at}: {key} {name!r} is not a {json_type} definition with that {key}")
             return TypeRef("bool", ref=name) if key == "x-tristate" else TypeRef("ref", ref=name)
@@ -177,14 +225,18 @@ def load(schema_dir: Path, schema_files: list[str]) -> dict[str, Def]:
         if name in raw or (name in synthesized and synthesized[name][1].fields[0].type != value):
             raise SchemaError(f"{at}: the struct {name} its enum-keyed map makes is also defined elsewhere")
         doc = f"One field for each {enum} of {at}."
-        synthesized[name] = (raw[owner][0], Def(name, "struct", doc, fields=[Field(k, value, True) for k in es["enum"]]))
+        synthesized[name] = (raw[owner][0], Def(name, "struct", doc, fields=[Field(k, value, True) for k in es["enum"]],
+                                                keyed=enum))
         return TypeRef("ref", ref=name)
 
     defs: dict[str, Def] = {}
     for name, (f, s) in raw.items():
         doc = s.get("description", "")
-        if ("x-enum" in s or "x-unknown" in s) and not (s.get("type") == "string" and "enum" in s):
+        union = "oneOf" in s and s.get("type") != "object" and not s.get("x-untagged")
+        if "x-unknown" in s and not (s.get("type") == "string" and "enum" in s):
             raise SchemaError(f"{name}: x-enum and x-unknown go on a string enum")
+        if "x-enum" in s and not (s.get("type") == "string" and "enum" in s) and not union:
+            raise SchemaError(f"{name}: x-enum goes on a string enum or a discriminated union")
         if "x-id" in s:
             if s["x-id"] != name or s.get("type") != "string" or "enum" in s:
                 raise SchemaError(f"{name}: x-id goes on a string definition and repeats its name")
@@ -220,6 +272,10 @@ def load(schema_dir: Path, schema_files: list[str]) -> dict[str, Def]:
                 raise SchemaError(f"{name}: a oneOf needs x-discriminator (or x-untagged for free JSON)")
             variants = [resolve(v["$ref"], name) for v in s["oneOf"]]
             defs[name] = Def(name, "union", doc, variants=variants, discriminator=disc)
+            if "x-enum" in s:  # a closed union: Go types its discriminator (the other languages already close it)
+                if s["x-enum"] not in ENUM_MODES:
+                    raise SchemaError(f"{name}: x-enum {s['x-enum']!r}: only {', '.join(ENUM_MODES)}")
+                defs[name].closed = True
         elif s.get("type") == "string" and "enum" in s:
             defs[name] = Def(name, "enum", doc, values=list(s["enum"]))
             closed_enum(defs[name], s)
@@ -227,8 +283,11 @@ def load(schema_dir: Path, schema_files: list[str]) -> dict[str, Def]:
             fields = []
             req = set(s.get("required", []))
             for fname, fs in s.get("properties", {}).items():
-                fields.append(Field(fname, typeof(fs, f"{name}.{fname}"), fname in req, fs.get("description", ""),
-                                    bool(fs.get("x-go-pointer")), fs.get("const")))
+                options = fs.get("anyOf", [])
+                nullable = fname not in req and len(options) == 2 and options[1] == {"type": "null"}
+                field_type = typeof(options[0] if nullable else fs, f"{name}.{fname}")
+                fields.append(Field(fname, field_type, fname in req, fs.get("description", ""),
+                                    bool(fs.get("x-go-pointer")), fs.get("const"), nullable))
                 if fields[-1].type.kind == "bool" and fields[-1].type.ref and (fields[-1].required or fields[-1].pointer):
                     raise SchemaError(f"{name}.{fname}: an x-tristate field is optional (its absence is the third "
                                       "value) and takes no x-go-pointer")
@@ -247,6 +306,11 @@ def load(schema_dir: Path, schema_files: list[str]) -> dict[str, Def]:
                 raise SchemaError(f"{name}: additionalProperties is reserved for the extra-key map")
             defs[name] = Def(name, "struct", doc, fields=fields, since=s.get("x-since", 0), extra=keep_extra,
                              exclusive=exclusive)
+            if s.get("x-embed"):
+                bases = s.get("allOf", [])
+                if len(bases) != 1 or set(bases[0]) != {"$ref"} or not bases[0]["$ref"].startswith("#/"):
+                    raise SchemaError(f"{name}: x-embed needs one local object reference in allOf")
+                defs[name].embedded = resolve(bases[0]["$ref"], name)
         else:
             raise SchemaError(f"{name}: not a struct, string enum, discriminated union or x-untagged")
         if name not in defs:
@@ -267,6 +331,16 @@ def load(schema_dir: Path, schema_files: list[str]) -> dict[str, Def]:
     for name, (f, d) in synthesized.items():
         d.side, d.strict = sides[f], decode[f] == "strict"
         defs[name] = d
+    defs.update(externals)
+
+    for d in defs.values():
+        if d.embedded:
+            base = defs[d.embedded]
+            if base.kind != "struct" or base.embedded or base.extra or base.exclusive:
+                raise SchemaError(f"{d.name}: x-embed needs a plain object")
+            if {f.name for f in d.fields} & {f.name for f in base.fields}:
+                raise SchemaError(f"{d.name}: x-embed fields overlap with {base.name}")
+            d.fields = base.fields + d.fields
 
     for u in [d for d in defs.values() if d.kind == "union"]:
         for v in u.variants:
@@ -390,4 +464,3 @@ def for_apps(defs: dict[str, Def]) -> dict[str, Def]:
             if defs[r].side:
                 raise SchemaError(f"{d.name} refers to {r}, which is {defs[r].side}-side: the apps do not have it")
     return apps
-

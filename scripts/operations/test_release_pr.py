@@ -1,4 +1,5 @@
 """An explicit release PR is the only new CI publication input."""
+import base64
 import json
 import gzip
 import hashlib
@@ -234,6 +235,266 @@ class ReleasePRTests(unittest.TestCase):
         with patch.object(release, "tags", return_value={"v0.9.1": "a" * 40, "v0.9.2": "b" * 40, "v0.9.1-beta.2": "c" * 40}):
             self.assertEqual(release.next_version("nwverse/persona", True), "0.9.2-beta.3")
             self.assertEqual(release.next_version("nwverse/persona", True, stable_tag="v0.9.1"), "0.9.1-beta.3")
+
+    def test_resolve_target_commit_accepts_pinned_ancestor_and_rejects_tampering(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            env = {
+                "GIT_AUTHOR_NAME": "Test",
+                "GIT_AUTHOR_EMAIL": "test@example.com",
+                "GIT_COMMITTER_NAME": "Test",
+                "GIT_COMMITTER_EMAIL": "test@example.com",
+            }
+            subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+
+            def commit(name):
+                (repo / "f.txt").write_text(name + "\n")
+                subprocess.run(["git", "add", "f.txt"], cwd=repo, check=True)
+                subprocess.run(["git", "commit", "-m", name], cwd=repo, env=env, check=True, capture_output=True)
+                return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+            green = commit("green")
+            merge = commit("merge")
+            plan_dir = repo / ".github/release-prs"
+            plan_dir.mkdir(parents=True)
+
+            # Absent descriptor falls back to merge_commit for backward compatibility.
+            self.assertEqual(
+                release.resolve_target_commit(plan_dir, "0.9.1-beta.3", "beta", merge, cwd=repo),
+                merge,
+            )
+
+            descriptor = plan_dir / "0.9.1-beta.3.json"
+            descriptor.write_text(json.dumps({
+                "version": "0.9.1-beta.3",
+                "commit": green,
+                "ci_run_id": 123456,
+                "channel": "beta",
+            }))
+            self.assertEqual(
+                release.resolve_target_commit(plan_dir, "0.9.1-beta.3", "beta", merge, cwd=repo),
+                green,
+            )
+
+            # Non-ancestor target fails closed.
+            descriptor.write_text(json.dumps({
+                "version": "0.9.1-beta.3",
+                "commit": merge,
+                "ci_run_id": 123456,
+                "channel": "beta",
+            }))
+            with self.assertRaises(release.ReleaseError):
+                release.resolve_target_commit(plan_dir, "0.9.1-beta.3", "beta", green, cwd=repo)
+
+            # Channel, version, SHA, and ci_run_id mismatches all fail closed.
+            for bad in (
+                {"version": "0.9.1-beta.4", "commit": green, "channel": "beta"},
+                {"version": "0.9.1-beta.3", "commit": green, "channel": "release"},
+                {"version": "0.9.1-beta.3", "commit": "not-a-sha", "channel": "beta"},
+                {"version": "0.9.1-beta.3", "commit": green, "channel": "beta", "ci_run_id": 0},
+                {"version": "0.9.1-beta.3", "commit": green, "channel": "beta", "ci_run_id": "123"},
+            ):
+                descriptor.write_text(json.dumps(bad))
+                with self.subTest(bad=bad), self.assertRaises(release.ReleaseError):
+                    release.resolve_target_commit(plan_dir, "0.9.1-beta.3", "beta", merge, cwd=repo)
+
+    def test_verify_artifacts_supports_distinct_pinned_target_and_merge_commit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            artifacts = root / "artifacts"
+            artifacts.mkdir()
+            (artifacts / "latest.json").write_text('{"version":"0.9.1-beta.3"}')
+            plan = root / "plan.json"
+            release.write_plan(plan, "nwverse/persona", "beta", "0.9.1-beta.3", COMMIT, 12, OTHER, build=202611191200)
+            # Without merge_commit, mismatch fails closed (backward-compatible default).
+            with self.assertRaises(release.ReleaseError):
+                release.verify_artifacts(plan, "nwverse/persona", "beta", COMMIT, (artifacts,))
+            # With matching merge_commit, verification succeeds; wrong merge_commit fails closed.
+            data = release.verify_artifacts(plan, "nwverse/persona", "beta", COMMIT, (artifacts,), merge_commit=OTHER)
+            self.assertEqual(data["commit"], COMMIT)
+            self.assertEqual(data["merge_commit"], OTHER)
+            with self.assertRaises(release.ReleaseError):
+                release.verify_artifacts(plan, "nwverse/persona", "beta", COMMIT, (artifacts,), merge_commit="c" * 40)
+
+    def test_find_release_pr_matches_direct_merge_or_pinned_target_and_rejects_untrusted(self):
+        pulls = [
+            {
+                "number": 101,
+                "merged_at": "2026-11-30T10:00:00Z",
+                "draft": False,
+                "base": {"ref": "main"},
+                "head": {"repo": {"full_name": "fork/persona"}},
+                "user": {"login": "chyroc"},
+                "title": "release: v0.9.2",
+                "merge_commit_sha": COMMIT,
+            },
+            {
+                "number": 102,
+                "merged_at": "2026-11-30T10:00:00Z",
+                "draft": False,
+                "base": {"ref": "main"},
+                "head": {"repo": {"full_name": "nwverse/persona"}},
+                "user": {"login": "other"},
+                "title": "release: v0.9.2",
+                "merge_commit_sha": COMMIT,
+            },
+            {
+                "number": 103,
+                "merged_at": "2026-11-30T10:00:00Z",
+                "draft": False,
+                "base": {"ref": "main"},
+                "head": {"repo": {"full_name": "nwverse/persona"}},
+                "user": {"login": "chyroc"},
+                "title": "release: v0.9.2",
+                "merge_commit_sha": COMMIT,
+            },
+            {
+                "number": 104,
+                "merged_at": "2026-11-30T10:00:00Z",
+                "draft": False,
+                "base": {"ref": "main"},
+                "head": {"repo": {"full_name": "nwverse/persona"}},
+                "user": {"login": "chyroc"},
+                "title": "release: v0.9.2-beta.1",
+                "merge_commit_sha": OTHER,
+            },
+        ]
+
+        def runner(argv, **kwargs):
+            endpoint = argv[-1]
+            if endpoint.startswith("repos/nwverse/persona/pulls"):
+                return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(pulls), stderr="")
+            if ".github/release-prs/0.9.2-beta.1.json" in endpoint:
+                content = base64.b64encode(json.dumps({
+                    "version": "0.9.2-beta.1",
+                    "channel": "beta",
+                    "commit": COMMIT,
+                }).encode("utf-8")).decode("ascii")
+                return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({"content": content}), stderr="")
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="gh: Not Found (HTTP 404)")
+
+        self.assertEqual(release.find_release_pr("nwverse/persona", "v0.9.2", COMMIT, runner=runner), 103)
+        self.assertEqual(release.find_release_pr("nwverse/persona", "v0.9.2-beta.1", COMMIT, runner=runner), 104)
+        self.assertIsNone(release.find_release_pr("nwverse/persona", "v0.9.9", COMMIT, runner=runner))
+        self.assertIsNone(release.find_release_pr("nwverse/persona", "v0.9.2-rc.1", COMMIT, runner=runner))
+
+    def test_rebind_signed_darwin_updates_only_darwin_archives_and_indexes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            downloads = root / "downloads"
+            downloads.mkdir()
+            plan_path = root / "plan.json"
+            build = 202611301200
+            release.write_plan(plan_path, "nwverse/persona", "release", "0.9.2", COMMIT, 103, OTHER, build=build)
+
+            def build_manifest(raw_map):
+                m = {
+                    "version": "0.9.2",
+                    "commit": COMMIT,
+                    "build": build,
+                    "channel": "release",
+                    "files": {},
+                    "links": {},
+                    "nodes": {},
+                    "programs": {},
+                }
+                sums = []
+                for name, raw in sorted(raw_map.items()):
+                    packed = gzip.compress(raw, mtime=0)
+                    (downloads / name).write_bytes(packed)
+                    sha = hashlib.sha256(packed).hexdigest()
+                    sums.append(f"{sha}  {name}\n")
+                    entry = {"name": name, "size": len(packed), "sha256": sha,
+                             "binary_sha256": hashlib.sha256(raw).hexdigest()}
+                    base = name.removesuffix(".gz")
+                    if base.endswith(".exe"):
+                        prog, rest = base.split("-", 1)
+                        plat = rest.removesuffix(".exe")
+                    else:
+                        prog, plat = base.rsplit("-", 2)[0], "-".join(base.rsplit("-", 2)[1:])
+                    if prog == "personad":
+                        m["files"][plat] = entry
+                    elif prog == "persona-link":
+                        m["links"][plat] = entry
+                    elif prog == "persona-node":
+                        m["nodes"].setdefault(prog, {})[plat] = entry
+                    else:
+                        m["programs"].setdefault(prog, {})[plat] = entry
+                (downloads / "SHA256SUMS").write_text("".join(sums), encoding="utf-8")
+                (downloads / "latest.json").write_text(json.dumps(m), encoding="utf-8")
+
+            raw_files = {}
+            for prog in ("personad", "persona-node", "persona-link", "persona-hub", "persona-manager"):
+                for arch in ("amd64", "arm64"):
+                    raw_files[f"{prog}-darwin-{arch}.gz"] = f"unsigned-{prog}-{arch}".encode()
+                    raw_files[f"{prog}-linux-{arch}.gz"] = f"linux-{prog}-{arch}".encode()
+            for prog in ("personad", "persona-node", "persona-link"):
+                raw_files[f"{prog}-windows-amd64.exe.gz"] = f"win-{prog}".encode()
+            build_manifest(raw_files)
+            for name in ("install.sh", "VERSION"):
+                (downloads / name).write_text(name, encoding="utf-8")
+            release.bind_cli_web(plan_path, downloads)
+            extra = root / "extra"
+            extra.mkdir()
+            (extra / "Persona-0.9.2-android.apk").write_bytes(b"apk-bytes")
+            (extra / "android.json").write_text('{"version":"0.9.2"}', encoding="utf-8")
+            release.verify_artifacts(plan_path, "nwverse/persona", "release", COMMIT, (extra,), merge_commit=OTHER)
+            # Materialize extra files into downloads as verify job does.
+            for name in ("Persona-0.9.2-android.apk", "android.json"):
+                (downloads / name).write_bytes((extra / name).read_bytes())
+            # Refresh plan paths to downloads/.
+            plan_data = json.loads(plan_path.read_text(encoding="utf-8"))
+            for item in plan_data["artifacts"]:
+                item["path"] = str(downloads / item["name"])
+            plan_path.write_text(json.dumps(plan_data, indent=2) + "\n", encoding="utf-8")
+
+            # Unchanged Darwin archives must fail closed.
+            with self.assertRaisesRegex(release.ReleaseError, "was not updated"):
+                release.rebind_signed_darwin(plan_path, downloads, "nwverse/persona", "release", COMMIT, OTHER)
+
+            # Update all 10 Darwin archives with signed bytes and rebuild SHA256SUMS + latest.json.
+            pre_rebind_plan = plan_path.read_text(encoding="utf-8")
+            signed_raw = dict(raw_files)
+            for name in release.DARWIN_CLI_ARCHIVES:
+                signed_raw[name] = b"signed-" + raw_files[name]
+            build_manifest(signed_raw)
+
+            rebound = release.rebind_signed_darwin(plan_path, downloads, "nwverse/persona", "release", COMMIT, OTHER)
+            self.assertTrue(rebound["darwin_cli_signed"])
+            rebound_by_name = {item["name"]: item["sha256"] for item in rebound["artifacts"]}
+            self.assertEqual(
+                rebound_by_name["personad-darwin-arm64.gz"],
+                hashlib.sha256((downloads / "personad-darwin-arm64.gz").read_bytes()).hexdigest(),
+            )
+            self.assertEqual(
+                rebound_by_name["personad-linux-amd64.gz"],
+                hashlib.sha256((downloads / "personad-linux-amd64.gz").read_bytes()).hexdigest(),
+            )
+            # verify_artifacts passes on the rebound plan.
+            release.verify_artifacts(plan_path, "nwverse/persona", "release", COMMIT, (), merge_commit=OTHER)
+
+            # Negative checks against the pre-rebind verified plan.
+            plan_path.write_text(pre_rebind_plan, encoding="utf-8")
+
+            # Tampering with a non-Darwin artifact fails closed.
+            orig_linux = (downloads / "personad-linux-amd64.gz").read_bytes()
+            (downloads / "personad-linux-amd64.gz").write_bytes(b"tampered")
+            with self.assertRaisesRegex(release.ReleaseError, "non-darwin artifact changed"):
+                release.rebind_signed_darwin(plan_path, downloads, "nwverse/persona", "release", COMMIT, OTHER)
+            (downloads / "personad-linux-amd64.gz").write_bytes(orig_linux)
+
+            # Adding an unexpected file fails closed.
+            (downloads / "rogue.txt").write_text("bad", encoding="utf-8")
+            with self.assertRaisesRegex(release.ReleaseError, "differ from the verified plan"):
+                release.rebind_signed_darwin(plan_path, downloads, "nwverse/persona", "release", COMMIT, OTHER)
+            (downloads / "rogue.txt").unlink()
+
+            # Tampering with latest.json channel fails closed.
+            bad_manifest = json.loads((downloads / "latest.json").read_text(encoding="utf-8"))
+            bad_manifest["channel"] = "beta"
+            (downloads / "latest.json").write_text(json.dumps(bad_manifest), encoding="utf-8")
+            with self.assertRaisesRegex(release.ReleaseError, "exact version, source, build and channel"):
+                release.rebind_signed_darwin(plan_path, downloads, "nwverse/persona", "release", COMMIT, OTHER)
 
 
 if __name__ == "__main__":

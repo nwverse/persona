@@ -8,9 +8,54 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import persona.core.contracts.Session
+import persona.core.contracts.UndeliveredMessage
+import persona.core.contracts.api.ComposerDelivery
+import persona.core.contracts.api.DeliveryState
+import persona.core.contracts.api.MessageSendReceipt
 import persona.core.contracts.api.OutboxMessage
 import persona.core.contracts.resultUnknown
 import persona.core.designsystem.*
+
+/**
+ * Whether an outbox bubble in [ChatPageReaderContent] already renders its own immediate sending badge: Brief / Board's
+ * [OutboxStatus] [PendingStatus.Sending] badge. Glass delays its outer sending clock by 500ms, so Glass keeps the
+ * immediate status line as the single home for "Sending..." and hands off in place to "Processing...".
+ */
+internal fun outboxShowsSendingIndicator(
+    deliveryState: DeliveryState,
+    receipt: MessageSendReceipt?,
+    glass: Boolean,
+): Boolean = if (glass && drawsAsPendingBubble(deliveryState)) {
+    false
+} else {
+    deliveryState.pendingStatus == PendingStatus.Sending ||
+        (deliveryState.pendingStatus == null && receipt?.state == "sending")
+}
+
+/**
+ * Status line shown above an Assistant conversation's composer: suppresses [StatusLineState.submitting] once a visible
+ * outbox bubble already renders a sending indicator, while keeping [StatusLineState.processing],
+ * [StatusLineState.unconfirmed] receipts, and the no-bubble fallback before the message enters the outbox.
+ */
+internal fun assistantChatFooterStatus(
+    status: StatusLineState,
+    messages: List<OutboxMessage>,
+    composerDeliveries: Map<String, ComposerDelivery>,
+    sendReceipts: List<MessageSendReceipt>,
+    keptMessages: List<UndeliveredMessage>,
+    glass: Boolean,
+): StatusLineState? {
+    val hasSendingBubble = messages.any { message ->
+        val deliveryState = effectiveOutboxState(message.state, composerDeliveries[message.clientMessageId]?.state)
+        val receipt = sendReceipts.lastOrNull { it.clientMessageId == message.clientMessageId }
+        outboxShowsSendingIndicator(deliveryState, receipt, glass)
+    }
+    val showProcessing = status.processing && keptMessages.none { it.hasDeliveryReason }
+    val showUnconfirmed = status.unconfirmed && sendReceipts.isNotEmpty()
+    val effective = if (hasSendingBubble || showProcessing || showUnconfirmed) status.copy(submitting = false) else status
+    val show = effective.submitting || showProcessing || showUnconfirmed
+    return effective.takeIf { show }
+}
 
 @Composable
 internal fun OutboxStatus(
@@ -22,12 +67,10 @@ internal fun OutboxStatus(
     var retryConfirmation by remember(message.clientMessageId) { mutableStateOf(false) }
     Column(verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
         val pending = message.state.pendingStatus
-        if (receipt?.processing == true) Text(stringResource(persona.core.designsystem.R.string.designsystem_message_processing),
-            style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink2)
+        if (pending != null) PendingBadge(pending, reason = message.refusalReason())
         else if (receipt?.state == "sending") PendingBadge(PendingStatus.Sending)
-        else if (pending != null) PendingBadge(pending, reason = message.refusalReason())
-        else Text(stringResource(R.string.chat_delivery_delivered_waiting), style = PersonaTheme.type.caption,
-            color = PersonaTheme.palette.ink2)
+        else Text(stringResource(persona.core.designsystem.R.string.designsystem_message_processing),
+            style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink2)
         if (onAction != null) Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
             if (message.state.allows(DeliveryAction.Cancel)) {
@@ -47,8 +90,9 @@ internal fun OutboxStatus(
                 JButton(kind = JButtonKind.Secondary, size = JButtonSize.Small, text = stringResource(R.string.chat_delivery_discard), onClick = { onAction(DeliveryAction.Discard) }, enabled = !busy)
         }
     }
-    LaunchedEffect(canSend) { if (!canSend) retryConfirmation = false }
-    if (retryConfirmation && canSend) JDialog(onDismiss = { retryConfirmation = false }, title = stringResource(R.string.chat_delivery_resend_title),
+    val canConfirmResend = canSend && message.state.resultUnknown && message.state.allows(DeliveryAction.Retry, canSend)
+    LaunchedEffect(canConfirmResend) { if (!canConfirmResend) retryConfirmation = false }
+    if (retryConfirmation && canConfirmResend) JDialog(onDismiss = { retryConfirmation = false }, title = stringResource(R.string.chat_delivery_resend_title),
         text = stringResource(R.string.chat_delivery_resend_text),
         confirm = stringResource(R.string.chat_delivery_resend_confirm) to { retryConfirmation = false; onAction?.invoke(DeliveryAction.Retry) },
         confirmEnabled = !busy, dismiss = stringResource(R.string.chat_delivery_resend_dismiss) to { retryConfirmation = false })

@@ -119,12 +119,24 @@ class AgentsListInfoTest {
         assertEquals(listOf("live", "old"), visibleAgentRequests(requests, sessions, AgentPreferences(), settings).map { it.id })
     }
 
+    @Test fun displayCopiesStayOutOfAggregateRequests() {
+        val original = Interaction("original", "box", "side", kind = "permission")
+        val mirror = original.copy(id = "display", sessionId = "main", mirrorOf = original.id)
+        val pending = listOf(original, mirror)
+        val visible = visibleAgentRequests(pending, emptyList(), AgentPreferences(), AgentListSettings())
+        assertEquals(listOf("original"), visible.map { it.id })
+        // Main need not be in the Agents page's bounded session list: its copy still gets no waiting row of its own.
+        val rows = agentNeedsYouRows(pending, emptyList(), AgentListSettings()) { false }
+        assertEquals(listOf("original"), rows.flatMap { it.cards }.map { it.id })
+    }
+
     @Test fun anotherAgentsCardSaysWhoAsks() {
         val claude = Interaction("ix", kind = "permission", toolName = "Bash")
         assertEquals("在等你批准", claude.cardTitle(res))
         assertEquals("Codex 在等你批准", claude.copy(agent = "codex").cardTitle(res))
         assertEquals("在等你批准", claude.copy(toolName = "mcp__persona__mail_send").cardTitle(res))
         assertEquals("DSH 在问你", claude.copy(kind = "question", agent = "dsh", agentLabelHint = "DSH").cardTitle(res))
+        assertEquals("Persona 在问你", claude.copy(kind = "question").cardTitle(res))
         assertEquals("Claude 在问你", claude.copy(kind = "question", agent = "claude").cardTitle(res))
     }
 

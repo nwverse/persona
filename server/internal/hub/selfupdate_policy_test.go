@@ -3,6 +3,7 @@ package hub
 import (
 	"context"
 	"github.com/nwverse/persona/server/internal/hubedge"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"os"
 	"path/filepath"
@@ -140,6 +141,23 @@ func TestHubOnlySlotKeepsRemoteAgentsIndependent(t *testing.T) {
 	}
 }
 
+func TestUpdateBusyIgnoresDisplayMirrorCards(t *testing.T) {
+	p := newPublisher(t, "v2-202611021700", 202611021700)
+	h, m, _, _ := updatingHub(t, p, "release")
+	h.slot = &hubedge.Slot{}
+	setSessions(m,
+		proto.Session{SessionID: "main", Title: "Main", Assistant: true, Status: proto.StatusIdle, State: proto.StateNeedsYou, PendingInteractions: 1},
+		proto.Session{SessionID: "side", Title: "Remote task", Status: proto.StatusIdle, State: proto.StateNeedsYou, PendingInteractions: 1, Host: proto.EngineHerdr},
+	)
+	unwaited := proto.Interaction{ID: "ix_main_later", MachineID: "box", SessionID: "main", Kind: proto.IxQuestion,
+		ToolName: "ask_user", Resumable: true, CreatedAt: time.Now(), ExpiresAt: time.Now().Add(2 * time.Hour)}
+	origin, mirror := mirrorPairForTest("ix_remote_permission")
+	h.takeFleetInteractions([]proto.Interaction{unwaited, origin, mirror})
+	if busy := h.updateBusy(); len(busy) != 0 {
+		t.Fatalf("a display copy alone made Main block a hub-only update: %+v", busy)
+	}
+}
+
 // A conversation waiting only on the assistant's ask_user cards asked without waiting does not hold the update: no turn
 // waits on them and they outlive a restart (#7392). A waiting question's card, another card next to it, a card the
 // hub was not shown, or a running turn still do.
@@ -173,5 +191,86 @@ func TestUpdateDoesNotWaitForQuestionsAskedWithoutWaiting(t *testing.T) {
 		if busy := h.updateBusy(); (len(busy) == 1) != c.busy || len(busy) > 1 {
 			t.Errorf("%s: busy %+v, want busy %v", c.name, busy, c.busy)
 		}
+	}
+}
+
+// Orca's terminals belong to the Orca app, not to the node, so on a remote node that is not resident an Orca session
+// does not hold a Hub-only switch, as herdr's does not (#17049); a fleet update and a local node still wait for it.
+func TestHubOnlySlotKeepsRemoteOrcaAgentsIndependent(t *testing.T) {
+	p := newPublisher(t, "v2-202611021700", 202611021700)
+	h, m, _, _ := updatingHub(t, p, "release")
+	h.slot = &hubedge.Slot{}
+	working := proto.Session{SessionID: "orca-task", Status: proto.StatusWorking, Host: proto.EngineOrca}
+	waiting := proto.Session{SessionID: "orca-question", Status: proto.StatusBlocked, State: proto.StateNeedsYou, Host: proto.EngineOrca}
+	setSessions(m, working, waiting)
+	if busy := h.updateBusy(); len(busy) != 0 {
+		t.Fatalf("remote Orca sessions held a Hub-only switch: %+v", busy)
+	}
+	h.cfg.AutoUpdateNodes = true
+	if len(h.updateBusy()) != 2 {
+		t.Fatal("fleet update did not wait for Orca's agents")
+	}
+	h.cfg.AutoUpdateNodes = false
+	m.cfg.Kind = "local"
+	if len(h.updateBusy()) != 2 {
+		t.Fatal("local Orca agents were not protected")
+	}
+}
+
+func TestUpdateBusyRunnerCapabilityMatrix(t *testing.T) {
+	for _, capability := range []bool{false, true} {
+		for _, resident := range []bool{false, true} {
+			for _, local := range []bool{false, true} {
+				for _, slots := range []bool{false, true} {
+					for _, auto := range []bool{false, true} {
+						p := newPublisher(t, "v2-202611021700", 202611021700)
+						h, m, _, _ := updatingHub(t, p, "release")
+						h.cfg.AutoUpdateNodes = auto
+						if slots {
+							h.slot = &hubedge.Slot{}
+						} else {
+							h.slot = nil
+						}
+						if local {
+							m.cfg.Kind = "local"
+						}
+						m.info.NodeUpdate = resident
+						m.info.Protocol = nodeproto.Version
+						if capability {
+							m.info.Capabilities = []string{nodeproto.NodeRunner}
+						}
+						setSessions(m, proto.Session{SessionID: "conversation", Status: proto.StatusWorking}, proto.Session{SessionID: "approval", State: proto.StateNeedsYou})
+						wantBusy := !(slots && !local && resident && (capability || !auto))
+						got := h.updateBusy()
+						if (len(got) > 0) != wantBusy {
+							t.Fatalf("runner=%v resident=%v local=%v slot=%v auto=%v busy=%+v", capability, resident, local, slots, auto, got)
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestUpdateBusyRunnerStillProtectsDeploymentAndLegacyHandshake(t *testing.T) {
+	p := newPublisher(t, "v2-202611021700", 202611021700)
+	h, m, _, _ := updatingHub(t, p, "release")
+	h.cfg.AutoUpdateNodes = true
+	h.slot = &hubedge.Slot{}
+	setSessions(m, proto.Session{SessionID: "conversation", Status: proto.StatusWorking})
+	m.mu.Lock()
+	m.info.NodeUpdate = true
+	m.info.Capabilities = []string{nodeproto.NodeRunner}
+	m.info.Protocol = 0
+	m.mu.Unlock()
+	if len(h.updateBusy()) != 1 {
+		t.Fatal("pre-handshake peer incorrectly trusted")
+	}
+	m.mu.Lock()
+	m.info.Protocol = nodeproto.Version
+	m.snap = &proto.Machine{Deploying: true}
+	m.mu.Unlock()
+	if got := h.updateBusy(); len(got) != 1 || got[0].SessionID != "" {
+		t.Fatalf("deploying computer not protected: %+v", got)
 	}
 }

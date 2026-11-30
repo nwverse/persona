@@ -1,7 +1,7 @@
 import XCTest
 
 /// Delete Chat (issue #1749) against scripts/mock/mock_hub.py (PERSONA_MOCK_HUB): 「菜谱网站加搜索」 on macbook is not running.
-/// The chat's confirmation (`-showDeleteSession YES` opens it, as 「…」›「删除对话…」 does) says what deleting does;
+/// The chat's confirmation (`-showDeleteSession YES` opens it, as 「…」›「删除对话」 does) says what deleting does;
 /// Cancel leaves it, Delete sends DELETE /api/v1/sessions/{mid}/{sid}, the chat goes and the list no longer has it.
 /// `TEST_RUNNER_PERSONA_SHOTS=<dir>` also writes the screenshots there.
 final class DeleteSessionUITests: XCTestCase {
@@ -46,24 +46,37 @@ final class DeleteSessionUITests: XCTestCase {
         return sessions.contains { $0["session_id"] as? String == recipe }
     }
 
-    @MainActor private func confirmation() -> XCUIElement {
-        let alert = app.alerts["删除这个对话？"]
-        XCTAssertTrue(alert.waitForExistence(timeout: 20), "no confirmation:\n\(app.debugDescription)")
-        XCTAssertTrue(alert.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "对话记录不会删除")).firstMatch.exists)
-        return alert
+    @MainActor @discardableResult private func confirmation() -> XCUIElement {
+        let title = app.staticTexts["删除这个对话？"].firstMatch
+        XCTAssertTrue(title.waitForExistence(timeout: 20), "no confirmation:\n\(app.debugDescription)")
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "对话记录不会删除")).firstMatch.exists)
+        return title
+    }
+
+    @MainActor private func dismissConfirmation(_ title: XCUIElement) {
+        let cancel = app.buttons["取消"].firstMatch
+        let outside = app.otherElements["PopoverDismissRegion"].firstMatch
+        if cancel.exists {
+            cancel.tap()
+        } else if outside.exists {
+            outside.tap()
+        } else {
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.04, dy: 0.5)).tap()
+        }
+        XCTAssertTrue(title.waitForNonExistence(timeout: 5), "confirmation stayed open")
     }
 
     @MainActor func testCancelKeepsTheConversation() async throws {
-        let alert = confirmation()
+        let title = confirmation()
         shot("confirm")
-        alert.buttons["取消"].tap()
-        XCTAssertFalse(alert.waitForExistence(timeout: 1))
+        dismissConfirmation(title)
         let stillListed = try await listed()
         XCTAssertTrue(stillListed)
     }
 
     @MainActor func testDeleteTakesItOutOfTheList() async throws {
-        confirmation().buttons["删除"].tap()
+        confirmation()
+        app.buttons["删除"].firstMatch.tap()
         // The chat goes back to the list, which no longer has it.
         let title = app.staticTexts["菜谱网站加搜索"]
         let deadline = Date.now.addingTimeInterval(10)
@@ -89,14 +102,13 @@ final class DeleteSessionUITests: XCTestCase {
         let row = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "整理发布说明")).firstMatch
         XCTAssertTrue(row.waitForExistence(timeout: 10), "no row:\n\(app.debugDescription)")
         row.press(forDuration: 1.0)
-        let delete = app.buttons["删除对话…"]
-        // The menu's last item, or More's while Close Agent… is the last (#13396).
+        let delete = app.buttons["删除对话"]
+        // The menu's last item, or More's while Close Agent is the last (#13396).
         if !delete.waitForExistence(timeout: 3) { app.openAgentMenuMore() }
-        XCTAssertTrue(delete.waitForExistence(timeout: 5), "no 删除对话…:\n\(app.debugDescription)")
+        XCTAssertTrue(delete.waitForExistence(timeout: 5), "no 删除对话:\n\(app.debugDescription)")
         shot("row-menu")
         delete.tap()
-        XCTAssertTrue(confirmation().exists)
-        app.alerts.buttons["取消"].tap()
+        dismissConfirmation(confirmation())
         // One at work does not offer it.
         search.buttons.firstMatch.tap() // clear
         search.typeText("orders")
@@ -104,9 +116,9 @@ final class DeleteSessionUITests: XCTestCase {
         XCTAssertTrue(working.waitForExistence(timeout: 10), "no row:\n\(app.debugDescription)")
         working.press(forDuration: 1.0)
         XCTAssertTrue(app.buttons["置顶"].waitForExistence(timeout: 5))
-        XCTAssertFalse(app.buttons["删除对话…"].exists)
+        XCTAssertFalse(app.buttons["删除对话"].exists)
         app.openAgentMenuMore()
         XCTAssertTrue(app.buttons["拷贝目录"].waitForExistence(timeout: 5))
-        XCTAssertFalse(app.buttons["删除对话…"].exists)
+        XCTAssertFalse(app.buttons["删除对话"].exists)
     }
 }

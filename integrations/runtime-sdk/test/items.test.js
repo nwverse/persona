@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { clipInput, clipTo, MAX_INPUT, summaryOf } from '../index.js'
+import { clipInput, clipTo, light, MAX_INPUT, page, PAGE_OUTPUT, PAGE_TEXT, summaryOf } from '../index.js'
 
 const jsonBytes = (v) => Buffer.byteLength(JSON.stringify(v), 'utf8')
 
@@ -195,4 +195,153 @@ test('summaryOf says what a call does, not just which tool', () => {
   for (const k of ['author', 'authorName', 'oauth_scope', 'session_name', 'keyword', 'passage', 'monkey', 'OAuthScope', 'URLPath', 'HTTPMethod', 'IDList']) {
     assert.equal(summaryOf('x', { [k]: 'v' }), `${k}: v`, `${k} is no credential: shown`)
   }
+})
+
+test('light is idempotent and page preserves full_size on already-lightened items', () => {
+  const cases = [
+    { id: '1#0', seq: 1, role: 'user', kind: 'tool_result', text: 'a'.repeat(PAGE_OUTPUT + 5_000) },
+    { id: '2#0', seq: 2, role: 'user', kind: 'tool_result', text: 'line\n'.repeat(1_200) },
+    { id: '3#0', seq: 3, role: 'user', kind: 'tool_result', text: '界'.repeat(2_000) },
+    { id: '4#0', seq: 4, role: 'assistant', kind: 'text', text: 'b'.repeat(PAGE_TEXT + 10_000) },
+    { id: '5#0', seq: 5, role: 'assistant', kind: 'text', text: '中'.repeat(10_000) },
+    { id: '6#0', seq: 6, role: 'user', kind: 'tool_result', text: 'c'.repeat(PAGE_OUTPUT + 1) },
+    { id: '7#0', seq: 7, role: 'assistant', kind: 'text', text: 'd'.repeat(PAGE_TEXT + 1) },
+    { id: '8#0', seq: 8, role: 'user', kind: 'tool_result', text: '🙂'.repeat(1_500) },
+    { id: '9#0', seq: 9, role: 'assistant', kind: 'text', text: '🙂'.repeat(7_000) },
+  ]
+  for (const raw of cases) {
+    const expectedSize = Buffer.byteLength(raw.text, 'utf8')
+    const once = light(raw)
+    assert.equal(once.full_size, expectedSize)
+    assert.ok(once.text.isWellFormed())
+    const twice = light(once)
+    assert.strictEqual(twice, once, `second light() must return clipped ${raw.kind} unchanged`)
+    assert.equal(twice.full_size, expectedSize)
+    assert.equal(twice.text, once.text)
+    const paged = page([once], {}, { history: 'h', toSeq: raw.seq })
+    assert.equal(paged.items[0].full_size, expectedSize)
+    assert.equal(paged.items[0].text, once.text)
+  }
+
+  // (1) Unclipped oversized text carrying a valid matching suffix (limit + 1 bytes + suffix) must still be clipped.
+  const validSuffix = '\n…（已截断，点开看全文，共 99999 字节）'
+  const oversizedWithSuffix = { id: '10#0', seq: 10, role: 'user', kind: 'tool_result', text: 'x'.repeat(PAGE_OUTPUT + 1) + validSuffix, full_size: 99_999 }
+  const clippedOversized = light(oversizedWithSuffix)
+  assert.notEqual(clippedOversized, oversizedWithSuffix)
+  assert.equal(clippedOversized.full_size, Buffer.byteLength(oversizedWithSuffix.text, 'utf8'))
+
+  // (2) Invalid full_size values with a matching suffix must still be clipped.
+  for (const badFullSize of [NaN, Infinity, PAGE_OUTPUT, 5000.5, Number.MAX_SAFE_INTEGER + 1, '9000']) {
+    const suffix = `\n…（已截断，点开看全文，共 ${String(badFullSize)} 字节）`
+    const item = { id: '11#0', seq: 11, role: 'user', kind: 'tool_result', text: 'x'.repeat(PAGE_OUTPUT) + suffix, full_size: badFullSize }
+    const out = light(item)
+    assert.notEqual(out, item, `invalid full_size ${String(badFullSize)} must not bypass light()`)
+    assert.equal(out.full_size, Buffer.byteLength(item.text, 'utf8'))
+  }
+
+  // (3) Cross-kind suffix mismatch (kind: 'text' carrying tool_result suffix) must still be clipped.
+  const crossKindSuffix = '\n…（已截断，点开看全文，共 50000 字节）'
+  const crossKind = { id: '12#0', seq: 12, role: 'assistant', kind: 'text', text: 'y'.repeat(PAGE_TEXT) + crossKindSuffix, full_size: 50_000 }
+  const clippedCrossKind = light(crossKind)
+  assert.notEqual(clippedCrossKind, crossKind)
+  assert.equal(clippedCrossKind.full_size, Buffer.byteLength(crossKind.text, 'utf8'))
+
+  // Unclipped oversized text that happens to carry a full_size field without a matching suffix must still be clipped.
+  const spoofed = { id: '13#0', seq: 13, role: 'user', kind: 'tool_result', text: 'x'.repeat(PAGE_OUTPUT + 2_000), full_size: 99_999 }
+  const clipped = light(spoofed)
+  assert.notEqual(clipped, spoofed)
+  assert.equal(clipped.full_size, PAGE_OUTPUT + 2_000)
+  assert.ok(clipped.text.endsWith(`共 ${PAGE_OUTPUT + 2_000} 字节）`))
+})
+
+test('page(turns) skips automated patrol, supervise, and non-user scheduled-task prompts while preserving user provenance', () => {
+  const mk = (seq, role, text, extra = {}) => ({ id: `${seq}#0`, seq, role, kind: 'text', text, ...extra })
+  const patrolCtx = '<persona-context>\n{"kind":"patrol","conversation_id":"conv-1"}\n</persona-context>\nCheck metrics'
+  const msgSourcePatrol = '<persona-context>\nsnapshot\n</persona-context>\n<persona-context kind="message-source" title="">\n{"kind":"patrol"}\n</persona-context>\n⏰ Guardrail check（定时任务）'
+  const superviseCtx = '<persona-context>\n{"kind":"supervise"}\n</persona-context>\nReview worker'
+  const superviseCanonical = '<persona-context kind="message-source" title="">\n{"kind":"supervision"}\n</persona-context>\n📋 督办：你派出去的任务有 1 个要你处理\n（这是 Persona 的督办消息）'
+  const autoScheduled = '<scheduled-task>Run automated sweep</scheduled-task>'
+  const userScheduled = '<scheduled-task user_initiated="true">Run user-initiated check</scheduled-task>'
+
+  const all = [
+    mk(1, 'user', 'Question 1'),
+    mk(2, 'assistant', 'Answer 1'),
+    mk(3, 'user', 'Question 2'),
+    mk(4, 'assistant', 'Answer 2'),
+    mk(5, 'user', patrolCtx),
+    mk(6, 'assistant', 'Patrol ok'),
+    mk(7, 'user', msgSourcePatrol),
+    mk(8, 'assistant', 'Patrol 2 ok'),
+    mk(9, 'user', superviseCtx),
+    mk(10, 'assistant', 'Supervise ok'),
+    mk(11, 'user', superviseCanonical),
+    mk(12, 'assistant', 'Supervise 2 ok'),
+    mk(13, 'user', autoScheduled),
+    mk(14, 'assistant', 'Scheduled ok'),
+    mk(15, 'user', 'Queued follow-up', { queued: true }),
+    mk(16, 'user', 'Background wake', { wake: true }),
+    mk(17, 'user', 'Injected notice', { injected: { kind: 'system', state: 'supervise' } }),
+    mk(18, 'assistant', 'Done'),
+  ]
+
+  // Turns=2 must skip all trailing automated rounds and retain both real user turns (seq 1 and seq 3).
+  const p2 = page(all, { turns: 2 }, { history: 'h', toSeq: 18 })
+  assert.equal(p2.has_more, false)
+  assert.equal(p2.items[0].seq, 1)
+  assert.equal(p2.items.at(-1).seq, 18)
+
+  // Turns=1 starts at Question 2 (seq 3) and marks has_more=true.
+  const p1 = page(all, { turns: 1 }, { history: 'h', toSeq: 18 })
+  assert.equal(p1.has_more, true)
+  assert.equal(p1.items[0].seq, 3)
+
+  // A user_initiated <scheduled-task> counts as a user turn.
+  const withUserScheduled = [
+    mk(1, 'user', 'Earlier question'),
+    mk(2, 'assistant', 'Earlier answer'),
+    mk(3, 'user', userScheduled),
+    mk(4, 'assistant', 'Manual run answer'),
+    mk(5, 'user', patrolCtx),
+    mk(6, 'assistant', 'Patrol reply'),
+  ]
+  const pUserSched = page(withUserScheduled, { turns: 1 }, { history: 'h', toSeq: 6 })
+  assert.equal(pUserSched.has_more, true)
+  assert.equal(pUserSched.items[0].seq, 3)
+
+  // Explicit client_msg_id, from, or user-author sentinel protects quoted injected prompts.
+  for (const protectedUser of [
+    mk(3, 'user', superviseCanonical, { client_msg_id: 'msg-1' }),
+    mk(3, 'user', patrolCtx, { from: 'peer-session' }),
+    mk(3, 'user', '<persona-context kind="message-source" title="">\n{"author":"user"}\n</persona-context>\n' + superviseCanonical),
+  ]) {
+    const items = [mk(1, 'user', 'Old'), mk(2, 'assistant', 'Old reply'), protectedUser, mk(4, 'assistant', 'Reply')]
+    const paged = page(items, { turns: 1 }, { history: 'h', toSeq: 4 })
+    assert.equal(paged.items[0].seq, 3)
+    assert.equal(paged.has_more, true)
+  }
+})
+
+test('page(turns) falls back to keeping the last 1 turn when every turn is system-injected', () => {
+  const mk = (seq, role, text) => ({ id: `${seq}#0`, seq, role, kind: 'text', text })
+  const patrol = (n) => `<persona-context>\n{"kind":"patrol","round":${n}}\n</persona-context>\nCheck ${n}`
+  const all = [
+    mk(1, 'user', patrol(1)),
+    mk(2, 'assistant', 'ok 1'),
+    mk(3, 'user', patrol(2)),
+    mk(4, 'assistant', 'ok 2'),
+    mk(5, 'user', patrol(3)),
+    mk(6, 'assistant', 'ok 3'),
+  ]
+
+  const latest = page(all, { turns: 2 }, { history: 'h', toSeq: 6 })
+  assert.equal(latest.has_more, true)
+  assert.deepEqual(latest.items.map((i) => i.seq), [5, 6])
+
+  const older = page(all, { turns: 2, before_seq: 5 }, { history: 'h', toSeq: 6 })
+  assert.equal(older.has_more, true)
+  assert.deepEqual(older.items.map((i) => i.seq), [3, 4])
+
+  const oldest = page(all, { turns: 2, before_seq: 3 }, { history: 'h', toSeq: 6 })
+  assert.equal(oldest.has_more, false)
+  assert.deepEqual(oldest.items.map((i) => i.seq), [1, 2])
 })

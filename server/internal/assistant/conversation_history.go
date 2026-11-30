@@ -16,7 +16,13 @@ import (
 	"github.com/nwverse/persona/server/internal/transcript"
 )
 
-const conversationHistoryKey = "assistant.history"
+const (
+	conversationHistoryKey      = "assistant.history"
+	historyProbeInterval        = 30 * time.Second
+	historyOfflineProbeInterval = 10 * time.Minute
+	historyPersistTimeout       = 15 * time.Second
+	historyUpgradeTimeout       = 10 * time.Second
+)
 
 var errHistoryGenerationUnavailable = errors.New("runtime did not provide a history generation")
 
@@ -31,10 +37,21 @@ type conversationHistoryStore interface {
 
 type conversationHistoryBook struct {
 	mu               sync.Mutex
+	now              func() time.Time
 	wake             chan struct{}
 	changes, checked map[searchKey]uint64
 	probed           map[searchKey]time.Time
 	retry            map[searchKey]historyRetry
+}
+
+func (s *Service) historyNow() time.Time {
+	s.history.mu.Lock()
+	nowFn := s.history.now
+	s.history.mu.Unlock()
+	if nowFn != nil {
+		return nowFn()
+	}
+	return time.Now()
 }
 
 type historyRetry struct {
@@ -45,6 +62,24 @@ type historyRetry struct {
 
 // historySourceKey prevents a synchronization source read from reading itself from the database.
 type historySourceKey struct{}
+
+// liveHistoryReadKey asks historyCall to bypass the database cache and read the live source directly.
+// Unlike historySourceKey, logicalCall still resolves a logical conversation to its active segment, while
+// logicalHistoryPage clears this flag for retired frozen segments so their durable history remains cached.
+type liveHistoryReadKey struct{}
+
+func withLiveHistoryRead(ctx context.Context) context.Context {
+	return context.WithValue(ctx, liveHistoryReadKey{}, true)
+}
+
+func withoutLiveHistoryRead(ctx context.Context) context.Context {
+	return context.WithValue(ctx, liveHistoryReadKey{}, false)
+}
+
+func liveHistoryRead(ctx context.Context) bool {
+	v, _ := ctx.Value(liveHistoryReadKey{}).(bool)
+	return v
+}
 
 func (s *Service) historyDB(ctx context.Context) conversationHistoryStore {
 	st := s.store()
@@ -95,36 +130,43 @@ func (s *Service) historyEligible(ctx context.Context, machine, sid string) bool
 }
 
 type historyParams struct {
-	SessionID  string `json:"session_id"`
-	ItemID     string `json:"item_id"`
-	Before     *int   `json:"before_seq"`
-	After      *int   `json:"after_seq"`
-	From       *int   `json:"from_seq"`
-	Through    *int   `json:"through_seq"`
-	Limit      int    `json:"limit"`
-	Turns      int    `json:"turns"`
-	LazyImages bool   `json:"lazy_images"`
-	FoldWork   bool   `json:"fold_work"`
-	Strict     bool   `json:"strict_read"`
-	UserInputs bool   `json:"user_inputs"`
+	SessionID         string   `json:"session_id"`
+	ItemID            string   `json:"item_id"`
+	Before            *int     `json:"before_seq"`
+	After             *int     `json:"after_seq"`
+	From              *int     `json:"from_seq"`
+	Through           *int     `json:"through_seq"`
+	Limit             int      `json:"limit"`
+	Turns             int      `json:"turns"`
+	LazyImages        bool     `json:"lazy_images"`
+	FoldWork          bool     `json:"fold_work"`
+	Strict            bool     `json:"strict_read"`
+	UserInputs        bool     `json:"user_inputs"`
+	MetaOnly          bool     `json:"meta_only"`
+	Highlights        bool     `json:"highlights"`
+	PendingToolUseIDs []string `json:"pending_tool_use_ids,omitempty"`
+	StarredItemIDs    []string `json:"starred_item_ids,omitempty"`
 }
 
 type historyPage struct {
-	Items     []proto.Item `json:"items"`
-	History   string       `json:"history"`
-	FromSeq   *int         `json:"from_seq,omitempty"`
-	ToSeq     *int         `json:"to_seq,omitempty"`
-	HasMore   *bool        `json:"has_more,omitempty"`
-	MoreAfter bool         `json:"more_after,omitempty"`
-	More      bool         `json:"more,omitempty"`
+	Items          []proto.Item `json:"items"`
+	History        string       `json:"history"`
+	FromSeq        *int         `json:"from_seq,omitempty"`
+	ToSeq          *int         `json:"to_seq,omitempty"`
+	CommittedToSeq *int         `json:"committed_to_seq,omitempty"`
+	HasMore        *bool        `json:"has_more,omitempty"`
+	MoreAfter      bool         `json:"more_after,omitempty"`
+	More           bool         `json:"more,omitempty"`
+	StrictRead     bool         `json:"strict_read,omitempty"`
 	// Partial marks missing coverage, incomplete payloads or an uncertain offline end.
 	Partial bool `json:"partial,omitempty"`
 }
 
 // historyCall covers both manager-internal reads and hub-proxied node calls. It
-// leaves live execution, strict source exports and input-index projections on the runtime.
+// leaves live execution and strict source exports on the runtime, and serves
+// user-input indexes from durable history only when coverage is complete and fresh.
 func (s *Service) historyCall(ctx context.Context, machine, method string, raw json.RawMessage) (result json.RawMessage, handled bool, err error) {
-	if ctx.Value(historySourceKey{}) != nil {
+	if ctx.Value(historySourceKey{}) != nil || liveHistoryRead(ctx) || ctx.Value(inlineViewSourceKey{}) != nil {
 		return nil, false, nil
 	}
 	if method != DeviceSessionItems && method != DeviceAssistantHandoff && method != "session.item" && method != "session.image" {
@@ -135,7 +177,7 @@ func (s *Service) historyCall(ctx context.Context, machine, method string, raw j
 		return nil, false, nil
 	}
 	var p historyParams
-	if json.Unmarshal(raw, &p) != nil || p.SessionID == "" || p.Strict || p.UserInputs {
+	if json.Unmarshal(raw, &p) != nil || p.SessionID == "" || p.Strict {
 		return nil, false, nil
 	}
 	defer func() {
@@ -208,11 +250,20 @@ func (s *Service) historyCall(ctx context.Context, machine, method string, raw j
 		}
 		return nil, false, nil
 	}
+	if p.UserInputs {
+		if h != nil {
+			if out, ok := s.historyUserInputs(ctx, st, h, p); ok {
+				return out, true, nil
+			}
+		}
+		return nil, false, nil
+	}
 	// Known current revision gives the latest end; an offline node may still have a
 	// durable end, but cannot prove it has not appended since then.
 	fresh := true
+	offline := false
 	if h != nil {
-		offline := s.historyMachineOffline(ctx, machine)
+		offline = s.historyMachineOffline(ctx, machine)
 		if c, ok := s.historySession(ctx, machine, p.SessionID); ok {
 			fresh = c.Rev > 0 && h.Revision == c.Rev && !s.historyDirty(searchKey{machine, p.SessionID})
 		}
@@ -237,11 +288,16 @@ func (s *Service) historyCall(ctx context.Context, machine, method string, raw j
 		if ctx.Err() != nil {
 			return nil, true, ctx.Err()
 		}
-		if h != nil {
+		if h != nil && (fresh || offline) {
 			if out, ok := s.historyPage(ctx, st, h, p, true, true); ok {
 				out = partialHistoryPage(out)
 				return out, true, nil
 			}
+		}
+		if h != nil && !fresh && !offline {
+			// The node is online and durable history is already known stale/dirty; refuse to
+			// serve an outdated Postgres snapshot as HTTP 200 over a transient RPC error.
+			s.historyWake()
 		}
 		return nil, true, err
 	}
@@ -354,32 +410,24 @@ func (s *Service) historyPage(ctx context.Context, st conversationHistoryStore, 
 	if err != nil {
 		return nil, false
 	}
-	items := make([]proto.Item, 0, len(rows))
-	payloadIncomplete := false
-	for _, row := range rows {
-		payloadIncomplete = payloadIncomplete || !row.Complete
-		if !p.LazyImages && row.Item.Image != nil && !row.Complete {
-			return nil, false
-		}
-		items = append(items, historyItem(row, h))
-	}
+	windowRows := rows
 	if p.Turns > 0 && newest {
-		start, seen := len(items), 0
+		start, seen := len(rows), 0
 		for start > 0 && seen < min(p.Turns, 10) {
 			start--
-			if transcript.IsPagePrompt(items[start]) {
+			if transcript.IsPagePrompt(rows[start].Item) {
 				seen++
 			}
 		}
-		for start > 0 && items[start].Seq == items[start-1].Seq {
+		for start > 0 && rows[start].Item.Seq == rows[start-1].Item.Seq {
 			start--
 		}
 		if !allowPartial && seen < min(p.Turns, 10) && len(rows) < limit && from > requestedFrom {
 			return nil, false
 		}
-		items = items[start:]
+		windowRows = rows[start:]
 		if start > 0 {
-			from = max(from, items[0].Seq-1)
+			from = max(from, windowRows[0].Item.Seq-1)
 		}
 	}
 	// A covered suffix or prefix does not prove a larger requested window. Fill
@@ -388,6 +436,15 @@ func (s *Service) historyPage(ctx context.Context, st conversationHistoryStore, 
 		if (newest && from > requestedFrom) || (!newest && through < requestedThrough) {
 			return nil, false
 		}
+	}
+	items := make([]proto.Item, 0, len(windowRows))
+	payloadIncomplete := false
+	for _, row := range windowRows {
+		payloadIncomplete = payloadIncomplete || !row.Complete
+		if !p.LazyImages && row.Item.Image != nil && !row.Complete {
+			return nil, false
+		}
+		items = append(items, historyItem(row, h))
 	}
 	pageFrom, pageTo := from, through
 	if len(items) > 0 {
@@ -399,11 +456,12 @@ func (s *Service) historyPage(ctx context.Context, st conversationHistoryStore, 
 		}
 	}
 	hasMore := pageFrom > 0
-	answer := historyPage{Items: items, History: h.History, FromSeq: &pageFrom, ToSeq: &pageTo,
+	answer := historyPage{Items: items, History: h.History, ToSeq: &pageTo,
 		Partial: payloadIncomplete || unknownTail || !conversationlog.Covers(h.Coverage, 0, *h.TailSeq)}
 	if newest {
 		answer.HasMore = &hasMore
 	} else {
+		answer.FromSeq = &pageFrom
 		answer.MoreAfter = pageTo < *h.TailSeq
 	}
 	if p.Through != nil {
@@ -424,6 +482,116 @@ func (s *Service) historyPage(ctx context.Context, st conversationHistoryStore, 
 	return out, err == nil
 }
 
+// historyUserInputs serves user_inputs=1 directly from durable conversation_items
+// when [0, end] is completely covered, fresh against the live session revision,
+// and every item that affects the projection retains its semantic fields.
+func (s *Service) historyUserInputs(ctx context.Context, st conversationHistoryStore, h *db.ConversationHistory, p historyParams) (json.RawMessage, bool) {
+	if h == nil || h.History == "" || h.TailSeq == nil {
+		return nil, false
+	}
+	if s.historyMachineOffline(ctx, h.MachineID) || s.historyDirty(searchKey{h.MachineID, h.SessionID}) {
+		return nil, false
+	}
+	if c, known := s.historySession(ctx, h.MachineID, h.SessionID); known {
+		if c.Rev == 0 || h.Revision != c.Rev {
+			return nil, false
+		}
+	} else if ctx.Value(logicalSourceKey{}) == nil || p.Before == nil || *p.Before <= 0 {
+		return nil, false
+	}
+	end := *h.TailSeq
+	if p.Before != nil && *p.Before > 0 {
+		if *p.Before-1 > end {
+			return nil, false
+		}
+		end = *p.Before - 1
+	}
+	if !conversationlog.Covers(h.Coverage, 0, end) {
+		return nil, false
+	}
+	const (
+		batchLimit = 5000
+		maxBatches = 20
+	)
+	var (
+		compact    transcript.CompactInputIndex
+		all        []proto.Item
+		useCompact = p.MetaOnly && !p.Highlights
+	)
+	after := 0
+	for batch := 0; after < end; batch++ {
+		if batch >= maxBatches {
+			return nil, false
+		}
+		rows, err := st.ConversationItems(ctx, h.MachineID, h.SessionID, h.History, after, end, batchLimit, false)
+		if err != nil {
+			return nil, false
+		}
+		if len(rows) == 0 {
+			break
+		}
+		chunk := make([]proto.Item, 0, len(rows))
+		for _, row := range rows {
+			if row.Item.Fold != nil {
+				return nil, false
+			}
+			if !row.Complete && !userInputRowSafe(row, useCompact) {
+				return nil, false
+			}
+			chunk = append(chunk, row.Item)
+		}
+		if useCompact {
+			compact.Add(chunk)
+		} else {
+			all = append(all, chunk...)
+		}
+		lastSeq := rows[len(rows)-1].Item.Seq
+		if lastSeq <= after {
+			return nil, false
+		}
+		after = lastSeq
+		if len(rows) < batchLimit {
+			break
+		}
+	}
+	var index proto.UserInputIndex
+	switch {
+	case useCompact:
+		index = compact.Index(h.History)
+	case p.Highlights:
+		positions := transcript.UserInputPositionsWithHighlights(all, p.MetaOnly, p.PendingToolUseIDs, p.StarredItemIDs)
+		if positions == nil {
+			positions = []proto.UserInputPosition{}
+		}
+		index = proto.UserInputIndex{Total: len(positions), Inputs: positions, History: h.History}
+	default:
+		positions := transcript.UserInputPositions(all)
+		if positions == nil {
+			positions = []proto.UserInputPosition{}
+		}
+		index = proto.UserInputIndex{Total: len(positions), Inputs: positions, History: h.History}
+	}
+	out, err := json.Marshal(index)
+	return out, err == nil
+}
+
+// userInputRowSafe reports whether an incomplete durable row still preserves every
+// field required by CompactInputIndex (meta_only) or UserInputPositions (full).
+func userInputRowSafe(row conversationlog.Item, metaOnly bool) bool {
+	it := row.Item
+	lazyImageOnly := it.Kind == proto.KindImage && it.FullSize == 0 && row.SourceBytes <= conversationlog.MaxItemBytes
+	if it.Role == "user" && (it.Kind == proto.KindText || it.Kind == proto.KindImage) && it.ToolUseID == "" {
+		return lazyImageOnly
+	}
+	if metaOnly {
+		return true
+	}
+	if it.Role == "assistant" && it.Kind == proto.KindText && it.ToolUseID == "" {
+		return false
+	}
+	return true
+}
+
 func intValue(p *int) int {
 	if p == nil {
 		return 0
@@ -436,7 +604,19 @@ func (s *Service) historyRemember(ctx context.Context, st conversationHistorySto
 	if page.History == "" {
 		return errHistoryGenerationUnavailable
 	}
-	if err := s.conversationAvailable(ctx, machine, sid); err != nil {
+	// Detach persistence from a nearly exhausted caller deadline (such as a slow
+	// session.items HTTP request) so an already-fetched page can finish item
+	// upgrades and DB persistence while still canceling promptly on service stop.
+	persistCtx, cancelPersist := context.WithTimeout(context.WithoutCancel(ctx), historyPersistTimeout)
+	defer cancelPersist()
+	if runCtx := s.runCtx(); runCtx.Done() != nil {
+		if err := runCtx.Err(); err != nil {
+			return err
+		}
+		stop := context.AfterFunc(runCtx, cancelPersist)
+		defer stop()
+	}
+	if err := s.conversationAvailable(persistCtx, machine, sid); err != nil {
 		return err
 	}
 	from, through := 0, 0
@@ -476,7 +656,7 @@ func (s *Service) historyRemember(ctx context.Context, st conversationHistorySto
 	}
 	tail := (p.Before == nil || *p.Before <= 0) && p.Through == nil && !page.MoreAfter
 	items := append([]proto.Item(nil), page.Items...)
-	upgradeCtx, cancelUpgrades := context.WithTimeout(ctx, 10*time.Second)
+	upgradeCtx, cancelUpgrades := context.WithTimeout(persistCtx, historyUpgradeTimeout)
 	defer cancelUpgrades()
 	upgrades := 0
 	for i := range items {
@@ -503,7 +683,7 @@ func (s *Service) historyRemember(ctx context.Context, st conversationHistorySto
 			return db.ErrConversationHistoryChanged
 		}
 	}
-	return st.PutConversationPage(ctx, db.ConversationPage{MachineID: machine, SessionID: sid, History: history, ExpectedHistory: expected,
+	return st.PutConversationPage(persistCtx, db.ConversationPage{MachineID: machine, SessionID: sid, History: history, ExpectedHistory: expected,
 		Revision: revision, FromSeq: from, ThroughSeq: through, Tail: tail, Items: items})
 }
 
@@ -732,13 +912,21 @@ func (s *Service) historySweep(ctx context.Context, st conversationHistoryStore)
 					continue
 				}
 			}
-			if err := s.historySync(ctx, st, source, c); err != nil && !errors.Is(err, db.ErrConversationHistoryChanged) && ctx.Err() == nil {
+			err := s.historySync(ctx, st, source, c)
+			// A concurrent switch can hold the logical row briefly. Observation keeps
+			// its NOWAIT fence; contention is not a durable-history failure and needs
+			// neither an error log nor a one-minute backoff before the normal sweep.
+			if errors.Is(err, db.ErrConversationSwitchBusy) {
+				continue
+			}
+			if err != nil && !errors.Is(err, db.ErrConversationHistoryChanged) && ctx.Err() == nil {
 				k := searchKey{source, c.SessionID}
+				now := s.historyNow()
 				s.history.mu.Lock()
 				if s.history.retry == nil {
 					s.history.retry = map[searchKey]historyRetry{}
 				}
-				s.history.retry[k] = historyRetry{time.Now().Add(time.Minute), c.Rev, s.history.changes[k]}
+				s.history.retry[k] = historyRetry{now.Add(time.Minute), c.Rev, s.history.changes[k]}
 				s.history.mu.Unlock()
 				if !errors.Is(err, errHistoryGenerationUnavailable) {
 					s.logf("assistant: synchronize durable conversation: %v", err)
@@ -750,14 +938,24 @@ func (s *Service) historySweep(ctx context.Context, st conversationHistoryStore)
 
 func (s *Service) historySync(ctx context.Context, st conversationHistoryStore, machine string, c proto.Session) error {
 	k := searchKey{machine, c.SessionID}
+	now := s.historyNow()
 	s.history.mu.Lock()
 	change := s.history.changes[k]
-	force := change != s.history.checked[k] || time.Since(s.history.probed[k]) >= 30*time.Second
+	dirty := change != s.history.checked[k]
+	probedAt := s.history.probed[k]
 	retry := s.history.retry[k]
 	s.history.mu.Unlock()
-	if retry.revision == c.Rev && retry.change == change && time.Now().Before(retry.until) {
+	if retry.revision == c.Rev && retry.change == change && now.Before(retry.until) {
 		return nil
 	}
+	probeInterval := historyProbeInterval
+	if c.Status == proto.StatusOffline {
+		// Idle offline conversations whose durable history already covers the full
+		// range at the current revision do not need a forced node probe every 30s;
+		// still re-probe periodically so a same-revision rewrite is detected.
+		probeInterval = historyOfflineProbeInterval
+	}
+	force := dirty || probedAt.IsZero() || now.Sub(probedAt) >= probeInterval
 	for range 8 {
 		if s.historyDB(ctx) == nil {
 			return nil
@@ -851,6 +1049,7 @@ func (s *Service) historySync(ctx context.Context, st conversationHistoryStore, 
 					}
 				}
 			}
+			probedAt := s.historyNow()
 			s.history.mu.Lock()
 			if s.history.checked == nil {
 				s.history.checked = map[searchKey]uint64{}
@@ -858,7 +1057,7 @@ func (s *Service) historySync(ctx context.Context, st conversationHistoryStore, 
 			if s.history.probed == nil {
 				s.history.probed = map[searchKey]time.Time{}
 			}
-			s.history.checked[k], s.history.probed[k] = change, time.Now()
+			s.history.checked[k], s.history.probed[k] = change, probedAt
 			delete(s.history.retry, k)
 			s.history.mu.Unlock()
 			return nil

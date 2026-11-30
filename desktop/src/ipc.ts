@@ -1,4 +1,5 @@
 import { app, ipcMain, Notification } from "electron";
+import { DesktopDictation, dictationHelperPath } from "./dictation.js";
 import { setBadge } from "./badge.js";
 import type { BrowserWindow } from "electron";
 import { inHub } from "./urls.js";
@@ -7,6 +8,8 @@ import { DesktopIPCOwner } from "./ipc-owner.js";
 import type { HubAddress } from "./urls.js";
 import type { IslandStatus } from "./island-model.js";
 import type { PageRoutes } from "./page-routes.js";
+import type { DesktopSurfaceStyle, DesktopThemeSource, DesktopWindowChrome } from "../../spec/desktop-bridge.js";
+import { parseDesktopThemeSource } from "./theme-source.js";
 
 function text(value: unknown, maximum: number): string {
   return typeof value === "string" ? value.trim().slice(0, maximum) : "";
@@ -65,19 +68,37 @@ export function installDesktopIPC(window: BrowserWindow, deps: {
     readonly set: (enabled: boolean) => Promise<IslandStatus>;
     readonly state: (value: unknown) => void;
   };
+  /** Unified macOS titlebar state & surface style (#16607, #16776). */
+  readonly windowChrome: () => DesktopWindowChrome;
+  readonly setSurfaceStyle: (style: DesktopSurfaceStyle) => void;
+  readonly setThemeSource: (theme: DesktopThemeSource) => void;
 }): () => void {
   const authorized = (event: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent): boolean => {
     const hub = deps.hub();
     return event.sender === window.webContents && !window.isDestroyed() && event.senderFrame === event.sender.mainFrame && !!hub && inHub(hub, event.senderFrame.url);
   };
-  const names = ["desktop:notification-permission", "desktop:badge", "desktop:notify", "desktop:notifications-clear", "desktop:notification-close", "desktop:presence", "desktop:open-local-settings", "desktop:island-state", "desktop:page-started", "desktop:notification-listening"];
-  const handlers = ["desktop:login-get", "desktop:login-set", "desktop:island-get", "desktop:island-set"];
+  const dictation = new DesktopDictation(event => { if (!window.isDestroyed()) window.webContents.send("desktop:dictation-event", event); }, dictationHelperPath(app.getAppPath()));
+  const cleanupDictation = () => dictation.cancel();
+  const onNavigation = (_event: Electron.Event, _url: string, isInPlace: boolean, isMainFrame: boolean) => { if (isMainFrame && !isInPlace) cleanupDictation(); };
+  window.webContents.on("did-start-navigation", onNavigation);
+  window.on("closed", cleanupDictation);
+  app.on("before-quit", cleanupDictation);
+  const names = ["desktop:dictation-supported", "desktop:dictation-stop", "desktop:dictation-cancel", "desktop:notification-permission", "desktop:badge", "desktop:notify", "desktop:notifications-clear", "desktop:notification-close", "desktop:presence", "desktop:open-local-settings", "desktop:island-state", "desktop:page-started", "desktop:notification-listening", "desktop:window-chrome", "desktop:surface-style", "desktop:theme-source"];
+  const handlers = ["desktop:dictation-start", "desktop:login-get", "desktop:login-set", "desktop:island-get", "desktop:island-set"];
   const releaseOwnership = ipcOwner.install();
   for (const name of names) ipcMain.removeAllListeners(name);
   for (const name of handlers) ipcMain.removeHandler(name);
   const listen = (name: string, handler: Parameters<typeof ipcMain.on>[1]) => {
     ipcMain.on(name, handler);
   };
+  listen("desktop:dictation-supported", event => { event.returnValue = authorized(event) && dictation.supported(); });
+  listen("desktop:dictation-stop", event => { if (authorized(event)) dictation.stop(); });
+  listen("desktop:dictation-cancel", event => { if (authorized(event)) dictation.cancel(); });
+  ipcMain.handle("desktop:dictation-start", (event, options: unknown) => {
+    if (!authorized(event)) return { ok: false, error: "unavailable" };
+    const lang = options && typeof options === "object" && "lang" in options && typeof options.lang === "string" ? options.lang : undefined;
+    return dictation.start(lang) ? { ok: true } : { ok: false, error: "unavailable" };
+  });
   listen("desktop:notification-permission", (event: Electron.IpcMainEvent) => {
     event.returnValue = authorized(event) && Notification.isSupported() ? "granted" : "denied";
   });
@@ -133,7 +154,23 @@ export function installDesktopIPC(window: BrowserWindow, deps: {
     if (typeof enabled !== "boolean") throw new TypeError("The island expects a boolean");
     return deps.island.set(enabled);
   });
+  listen("desktop:window-chrome", (event: Electron.IpcMainEvent) => {
+    event.returnValue = authorized(event) ? deps.windowChrome() : { unifiedTitlebar: false, fullScreen: false, focused: false };
+  });
+  listen("desktop:surface-style", (event: Electron.IpcMainEvent, value: unknown) => {
+    if (!authorized(event)) return;
+    if (value === "default" || value === "liquid-glass") deps.setSurfaceStyle(value);
+  });
+  listen("desktop:theme-source", (event: Electron.IpcMainEvent, value: unknown) => {
+    if (!authorized(event)) return;
+    const theme = parseDesktopThemeSource(value);
+    if (theme) deps.setThemeSource(theme);
+  });
   return () => {
+    cleanupDictation();
+    window.webContents.removeListener("did-start-navigation", onNavigation);
+    window.removeListener("closed", cleanupDictation);
+    app.removeListener("before-quit", cleanupDictation);
     releaseOwnership();
     if (ipcOwner.active) return;
     for (const name of names) ipcMain.removeAllListeners(name);

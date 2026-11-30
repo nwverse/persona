@@ -161,6 +161,17 @@ func queueAndDeliverCardlessDigest(s *Service, g superviseSignal) bool {
 	return s.deliverDigest(ctx, s.settings(ctx), "conv1", []superviseSignal{g}, "", time.Now(), time.Time{})
 }
 
+// legacyLedgerRow is v's row with its UpdatedAt put back to stamp, as a manager from before PendingSince left it.
+// The write is guarded by the ledger's stored time (#18538), so the row names the time it replaces, not the
+// back-dated one.
+func legacyLedgerRow(v *Supervision, todoID string, stamp time.Time) db.TodoSupervisionRow {
+	stored := v.UpdatedAt
+	v.UpdatedAt = stamp
+	row := v.row(todoID)
+	row.StateGuard.PriorAt = &stored
+	return row
+}
+
 func cardlessNotices(f *fakeHub) int {
 	count := 0
 	for _, text := range f.notices() {
@@ -186,8 +197,7 @@ func TestCardlessClaimRecoveredPendingDeliversOnce(t *testing.T) {
 				s.todos.mu.Lock()
 				v := s.todos.todos[todo.ID].Supervision
 				v.PendingSince = nil
-				v.UpdatedAt = time.Now().Add(-time.Hour).UTC().Truncate(time.Microsecond)
-				row := v.row(todo.ID)
+				row := legacyLedgerRow(v, todo.ID, time.Now().Add(-time.Hour).UTC().Truncate(time.Microsecond))
 				s.todos.mu.Unlock()
 				if err := store.DB.PutTodoSupervision(context.Background(), row); err != nil {
 					t.Fatal(err)
@@ -197,7 +207,10 @@ func TestCardlessClaimRecoveredPendingDeliversOnce(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			store.mu.Lock()
-			store.failMarker = strings.Contains(mode, "marker_failure")
+			// The ambiguous mode's first marker write commits and loses its reply; every later one fails. Both are armed
+			// before the watch: its claim is immediate, so the live digest timer can retry the marker as soon as the
+			// watch releases writeMu, before a failure armed after the watch would apply (#16013).
+			store.failMarker = strings.Contains(mode, "marker_failure") || mode == "legacy_ambiguous_marker_write"
 			store.commitMarkerError = mode == "legacy_ambiguous_marker_write"
 			if mode == "cancelled_after_outbox" {
 				store.afterOutbox = cancel
@@ -205,9 +218,6 @@ func TestCardlessClaimRecoveredPendingDeliversOnce(t *testing.T) {
 			store.mu.Unlock()
 			s.superviseWatch(ctx, time.Now().Add(cardlessSettle+time.Minute))
 			if mode == "legacy_ambiguous_marker_write" {
-				store.mu.Lock()
-				store.failMarker = true
-				store.mu.Unlock()
 				s.superviseWatch(ctx, time.Now().Add(cardlessSettle+2*time.Minute))
 			}
 			if mode != "legacy_claim" && todoNow(s, todo.ID).Supervision.CardlessToldAt != nil {
@@ -324,8 +334,8 @@ func TestCardlessClaimLegacyCompletedMarker(t *testing.T) {
 			stopCardlessManager(s)
 			stamp := time.Now().Add(-time.Hour).UTC().Truncate(time.Microsecond)
 			v := todoNow(s, todo.ID).Supervision.clone()
-			v.PendingSince, v.CardlessToldAt, v.UpdatedAt = nil, &stamp, stamp
-			if err := store.DB.PutTodoSupervision(context.Background(), v.row(todo.ID)); err != nil {
+			v.PendingSince, v.CardlessToldAt = nil, &stamp
+			if err := store.DB.PutTodoSupervision(context.Background(), legacyLedgerRow(v, todo.ID, stamp)); err != nil {
 				t.Fatal(err)
 			}
 			again, nextHub := restartCardlessClaimWithManualDigest(t, store)
@@ -338,6 +348,9 @@ func TestCardlessClaimLegacyCompletedMarker(t *testing.T) {
 			}
 			again.superviseWatch(context.Background(), time.Now().Add(48*time.Hour))
 			flushCardlessClaim(again)
+			if pending {
+				waitFor(t, "the legacy claim delivery", func() bool { return cardlessNotices(nextHub) > 0 })
+			}
 			want := 0
 			if pending {
 				want = 1
@@ -361,8 +374,7 @@ func TestCardlessClaimLegacyRetryDuringRecovery(t *testing.T) {
 	s.todos.mu.Lock()
 	v := s.todos.todos[todo.ID].Supervision
 	v.PendingSince = nil
-	v.UpdatedAt = time.Now().Add(-time.Hour).UTC().Truncate(time.Microsecond)
-	row := v.row(todo.ID)
+	row := legacyLedgerRow(v, todo.ID, time.Now().Add(-time.Hour).UTC().Truncate(time.Microsecond))
 	s.todos.mu.Unlock()
 	if err := store.DB.PutTodoSupervision(context.Background(), row); err != nil {
 		t.Fatal(err)
@@ -504,14 +516,19 @@ func (s *cardlessClaimStore) PutTodoSupervision(ctx context.Context, row db.Todo
 		s.commitMarkerError = false
 	}
 	s.mu.Unlock()
-	if fail && row.CardlessToldAt != nil {
-		return errors.New("injected cardless marker failure")
-	}
-	if ambiguous {
+	if ambiguous { // the one lost reply comes before a standing failMarker
 		if err := s.DB.PutTodoSupervision(ctx, row); err != nil {
 			return err
 		}
 		return errors.New("injected lost reply after marker commit")
+	}
+	told := row.CardlessToldAt != nil
+	if !told && len(row.Waits) > 0 {
+		var wait OwnerWait
+		told = json.Unmarshal(row.Waits, &wait) == nil && wait.CardlessToldAt != nil
+	}
+	if fail && told {
+		return errors.New("injected cardless marker failure")
 	}
 	return s.DB.PutTodoSupervision(ctx, row)
 }
@@ -582,5 +599,43 @@ func TestCardlessClaimMarkerFailureKeepsRecoveryRecord(t *testing.T) {
 	}
 	if _, ok := storedSupervisePending(t, again)[todo.ID+"|"+sigCardlessWait]; ok {
 		t.Fatal("the delivered claim remained in the durable outbox")
+	}
+}
+
+func TestOwnerWaitCardlessClaimRecoversAfterMarkerFailure(t *testing.T) {
+	store := &cardlessClaimStore{DB: taskRecoveryDatabase(t)}
+	s, f, todo := newSupervisedServiceOn(t, store)
+	t.Cleanup(func() { stopCardlessManager(s) })
+	holdDigest(s)
+	ctx := context.Background()
+	stopOnOwner(t, s, f, todo.ID)
+	runCardlessManager(t, s)
+	store.mu.Lock()
+	store.failMarker = true
+	store.mu.Unlock()
+	wait := todoNow(s, todo.ID).Supervision.Waits
+	s.superviseWatch(ctx, wait.At.Add(cardlessSettle+time.Minute))
+	g := pendingCardlessSignal(t, s, todo.ID)
+	if w := todoNow(s, todo.ID).Supervision.Waits; w == nil || w.CardlessToldAt != nil {
+		t.Fatalf("the failed marker write still acknowledged the owner wait: %+v", w)
+	}
+	if _, ok := storedSupervisePending(t, s)[g.id()]; !ok {
+		t.Fatal("the failed marker write left no durable owner-wait claim")
+	}
+	stopCardlessManager(s)
+	store.mu.Lock()
+	store.failMarker = false
+	store.mu.Unlock()
+	again, nextHub := restartCardlessClaimWithManualDigest(t, store)
+	if valid, retry := again.completeCardlessClaim(ctx, g); !valid || retry {
+		t.Fatalf("owner-wait claim completion = valid %v retry %v", valid, retry)
+	}
+	if w := todoNow(again, todo.ID).Supervision.Waits; w == nil || w.CardlessToldAt == nil {
+		t.Fatalf("the recovered owner wait was not stamped: %+v", w)
+	}
+	setSuperviseTimings(again, shortSuperviseTimings)
+	flushCardlessClaim(again)
+	if got := cardlessNotices(nextHub); got != 1 {
+		t.Fatalf("the recovered owner-wait claim delivered %d messages, want 1", got)
 	}
 }

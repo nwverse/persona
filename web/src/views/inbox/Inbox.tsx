@@ -7,14 +7,15 @@ import { TodoDialogHost } from "./InboxTodoDialog";
 import { useInbox, refreshInbox, loadRoutedItem, type InboxItem } from "../../lib/inbox";
 import { useScope } from "../../lib/current-assistant";
 import { ItemManager, otherManager, sameManager } from "../../lib/manager-choice";
-import { newDraft, useMailAccounts } from "../../lib/mail";
+import { useMailbox, useMailAccounts } from "../../lib/mail";
 import { backToInboxList } from "../../lib/inbox-nav";
 import { InboxViewMemoryContext, useInboxViewMemory } from "../../lib/inbox-view-memory";
 import { t } from "../../i18n";
 import { Button, cx, IconButton, Spinner } from "../../ui/atoms";
-import { ComposeDialog } from "./ComposeDialog";
 import { DetailPlaceholder, InboxDetail } from "./InboxDetail";
+import { LarkWriteGate } from "./lark-write-gate";
 import { InboxList } from "./InboxList";
+import { InboxSourceBanner } from "./InboxSourceBanner";
 import { PolicyDialogHost } from "./PolicyDialog";
 import { FolderDialogHost } from "./InboxFolders";
 import { useStore } from "../../lib/store";
@@ -44,6 +45,7 @@ export function Inbox({ id, manager, onToggleSidebar }: { id?: string; manager?:
   // a new mail is the current assistant's (docs/assistant/managers.md "Clients"): its own mail accounts, sent through it
   const scope = useScope();
   const composer = scope.several ? otherManager(scope.id) : undefined;
+  const { mailbox } = useMailbox();
   const accounts = useMailAccounts({ manager: composer });
   const [composing, setComposing] = useState(false);
   const [activityOpen, setActivityOpen] = useState(false);
@@ -56,7 +58,16 @@ export function Inbox({ id, manager, onToggleSidebar }: { id?: string; manager?:
   useEffect(() => {
     if (!picking) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !e.defaultPrevented) setPicked(null);
+      if (e.key !== "Escape" || e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+      if ([...document.querySelectorAll("[role=dialog],[role=menu],[role=alertdialog]")].some((el) => !el.closest("[data-closing],[inert]"))) return;
+      const target = e.target;
+      if (target instanceof Element) {
+        if (target instanceof HTMLInputElement && !["checkbox", "radio", "button", "submit", "reset", "range", "file", "image", "color"].includes(target.type)) return;
+        const ce = target.closest("[contenteditable]");
+        if (target.closest("textarea, select") || (ce ? ce.getAttribute("contenteditable") !== "false" : Boolean((target as HTMLElement).isContentEditable))) return;
+      }
+      e.preventDefault();
+      setPicked(null);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -78,14 +89,16 @@ export function Inbox({ id, manager, onToggleSidebar }: { id?: string; manager?:
   useEffect(() => {
     if (!id) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || e.defaultPrevented || e.isComposing || shown(listBox.current)) return;
-      if (document.querySelector("[role=dialog], [role=menu]") || (e.target instanceof Element && e.target.closest("input, textarea, select, [contenteditable]"))) return;
+      if (e.key !== "Escape" || e.defaultPrevented || e.isComposing || e.keyCode === 229 || shown(listBox.current)) return;
+      if ([...document.querySelectorAll("[role=dialog],[role=menu],[role=alertdialog]")].some((el) => !el.closest("[data-closing],[inert]"))) return;
+      if (e.target instanceof Element && e.target.closest("input, textarea, select, [contenteditable]")) return;
       backToInboxList();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [id]);
   return (
+    <LarkWriteGate>
     <InboxViewMemoryContext.Provider value={view}>
     <div className="@container flex h-full flex-col">
       <header className="flex h-14 shrink-0 items-center gap-2 border-b border-line px-3 sm:px-4">
@@ -100,13 +113,14 @@ export function Inbox({ id, manager, onToggleSidebar }: { id?: string; manager?:
         {!picking && (
           <>
             {main && <IconButton icon="list" label={t("chat-chatview.background_activity")} onClick={() => setActivityOpen(true)} />}
-            <IconButton icon="compose" label={accounts.length ? t("inbox-inbox.compose") : t("inbox-inbox.compose_no_account")} onClick={() => setComposing(true)} disabled={!accounts.length} />
+            {mailbox && <IconButton icon="compose" label={accounts.length ? t("inbox-inbox.compose") : t("inbox-inbox.compose_no_account")} onClick={() => setComposing(true)} disabled={!accounts.length} />}
             <IconButton icon="retry" label={t("inbox-inbox.refresh")} onClick={() => void refreshInbox()} disabled={loading} />
           </>
         )}
       </header>
       <div className="flex min-h-0 flex-1">
         <section ref={listBox} aria-label={t("inbox-inbox.list")} className={cx("min-h-0 w-full flex-col @3xl:flex @3xl:w-[380px] @3xl:shrink-0 @3xl:border-r @3xl:border-line", id ? "hidden" : "flex")}>
+          <InboxSourceBanner />
           <InboxList key={view.revision} selected={item ?? (id ? { id, manager } : undefined)} routed={item} picked={picked} onPicked={setPicked} listBeside={listBeside} />
         </section>
         <section ref={detailBox} tabIndex={-1} aria-label={t("inbox-inbox.detail")} className={cx("min-h-0 min-w-0 flex-1 flex-col outline-none focus-visible:outline-solid focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent @3xl:flex", id ? "flex" : "hidden")}>
@@ -117,13 +131,14 @@ export function Inbox({ id, manager, onToggleSidebar }: { id?: string; manager?:
       <PolicyDialogHost />
       <FolderDialogHost />
       <TodoDialogHost />
-      {composing && (
+      {mailbox && composing && (
         <ItemManager.Provider value={composer}>
-          <ComposeDialog draftKey="new" initial={newDraft(accounts[0]?.id ?? "")} accounts={accounts} onClose={() => setComposing(false)} />
+          <mailbox.Compose accounts={accounts} onClose={() => setComposing(false)} />
         </ItemManager.Provider>
       )}
     </div>
     </InboxViewMemoryContext.Provider>
+    </LarkWriteGate>
   );
 }
 

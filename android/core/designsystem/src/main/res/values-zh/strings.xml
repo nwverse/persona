@@ -9,6 +9,7 @@
     <string name="designsystem_status_unknown">未知</string>
     <string name="designsystem_status_waiting">待唤醒</string>
     <string name="designsystem_status_muted">已屏蔽</string>
+    <string name="designsystem_status_error">出错</string>
     <string name="designsystem_density_standard">标准</string>
     <string name="designsystem_density_compact">紧凑</string>
     <string name="designsystem_style_glass">玻璃</string>
@@ -395,4 +396,6 @@
     <string name="designsystem_shortcuts_terminal">终端优先接收</string>
     <string name="designsystem_shortcuts_terminal_keys">Esc、Tab、Shift + Tab、Ctrl + C、方向键</string>
     <string name="designsystem_load_image">加载图片</string>
+    <string name="designsystem_show_full_text">展开全文</string>
+    <string name="designsystem_show_less">收起</string>
 </resources>

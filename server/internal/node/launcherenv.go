@@ -32,6 +32,21 @@ var providerEnvClear = append(slices.Clone(legacyEnvClear), "CLAUDE_CODE_EFFORT_
 // proxyEnvClear: the shell's proxy, dropped when the provider sets its own.
 var proxyEnvClear = []string{"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy"}
 
+// launcherProxyVars sets both spellings because runtimes can prefer either. A launcher with its own proxy brings
+// its whole bypass list, including an empty one, so inherited bypasses do not apply to that proxy (#6238).
+func launcherProxyVars(l proto.ManagedLauncher) [][2]string {
+	var vars [][2]string
+	if l.Proxy != "" {
+		for _, key := range []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"} {
+			vars = append(vars, [2]string{key, l.Proxy})
+		}
+	}
+	if l.NoProxy != "" || l.Proxy != "" {
+		vars = append(vars, [2]string{"NO_PROXY", l.NoProxy}, [2]string{"no_proxy", l.NoProxy})
+	}
+	return vars
+}
+
 // envClearFor is what to drop before l runs: a launcher from before #2455 keeps the shell's proxy and timeout, as it
 // always has; a provider keeps the shell's proxy unless it has one (a dead one is dropped at launch,
 // withoutDeadProxies). Its bypass list replaces the shell's in both spellings (`personad launch` adds the inherited
@@ -154,6 +169,23 @@ func launcherEnvVars(raw string) [][2]string {
 		}
 	}
 	return out
+}
+
+// launcherEnvOverrides mirrors a proxy assignment unless the launcher supplies both spellings explicitly.
+func launcherEnvOverrides(raw string) [][2]string {
+	vars := launcherEnvVars(raw)
+	given := make(map[string]bool, len(vars))
+	for _, kv := range vars {
+		given[kv[0]] = true
+	}
+	for _, kv := range vars {
+		for _, key := range otherSpelling(kv[0]) {
+			if !given[key] {
+				vars = append(vars, [2]string{key, kv[1]})
+			}
+		}
+	}
+	return vars
 }
 
 // envLine reads one line of a launcher's environment: k "" (and ok) for a blank line or a comment, ok false for a line
@@ -306,17 +338,34 @@ func anthropicEndpoint(base string) bool {
 // tierAliasFields are the provider's own field for each tier alias (#10365): opus, best and opusplan run the Opus
 // tier, haiku the Haiku one (else the small model, as providerEnv's Haiku tier), default and inherit none.
 func tierAliasFields(l proto.ManagedLauncher, alias string) []string {
-	switch strings.ToLower(strings.TrimSuffix(alias, oneMillionSuffix)) {
-	case "opus", "best", "opusplan":
+	return claudeRouteFields(l, tierAliasVars[strings.ToLower(strings.TrimSuffix(planTier(alias), oneMillionSuffix))])
+}
+
+func claudeRouteFields(l proto.ManagedLauncher, key string) []string {
+	switch key {
+	case "ANTHROPIC_DEFAULT_OPUS_MODEL":
 		return []string{l.OpusModel}
-	case "sonnet":
+	case "ANTHROPIC_DEFAULT_SONNET_MODEL":
 		return []string{l.SonnetModel}
-	case "haiku":
+	case "ANTHROPIC_DEFAULT_HAIKU_MODEL":
 		return []string{l.HaikuModel, l.SmallModel}
-	case "fable":
+	case "ANTHROPIC_DEFAULT_FABLE_MODEL":
 		return []string{l.FableModel}
+	case "ANTHROPIC_SMALL_FAST_MODEL":
+		return []string{l.SmallModel}
+	case "CLAUDE_CODE_SUBAGENT_MODEL":
+		return []string{l.SubagentModel}
 	}
 	return nil
+}
+
+func configuredClaudeRoute(l proto.ManagedLauncher, key string, gateway bool) string {
+	for _, m := range claudeRouteFields(l, key) {
+		if m != "" && !(gateway && isTierAlias(m)) {
+			return m
+		}
+	}
+	return ""
 }
 
 // providerAliasModel is m for provider l behind a gateway (#10365): a model ID as it is; a tier alias (opus, sonnet…),
@@ -598,9 +647,11 @@ func providerModel(l proto.ManagedLauncher, m string) (proto.ProviderModel, bool
 	return proto.ProviderModel{}, false
 }
 
-// sdkModel is the name Claude Code runs m (pm what is known of it) as: with [1m] for a window over 200K.
-func sdkModel(m string, pm proto.ProviderModel) string {
-	if pm.ContextWindow > standardWindow && !strings.HasSuffix(m, oneMillionSuffix) {
+// sdkModel is the name Claude Code runs m (pm what is known of it) as: with [1m] for a window over 200K, unless the
+// launcher's gateway does not use the name marker (DisableOneMillionSuffix): the stored id is then passed through and
+// the window is carried by the numeric context environment instead.
+func sdkModel(l proto.ManagedLauncher, m string, pm proto.ProviderModel) string {
+	if !l.DisableOneMillionSuffix && pm.ContextWindow > standardWindow && !strings.HasSuffix(m, oneMillionSuffix) {
 		return m + oneMillionSuffix
 	}
 	return m
@@ -610,10 +661,11 @@ func sdkModel(m string, pm proto.ProviderModel) string {
 // (#5149): with [1m] when l's models give it a window of 1M or more (Claude Code drops the marker before it calls the
 // gateway). A marked model counts as 1M whatever CLAUDE_CODE_MAX_CONTEXT_TOKENS says, and that and the compact window
 // are one value per process, the session model's: a window over 200K but under 1M stays unmarked, as before, rather
-// than be counted as 1M with nothing holding it to its size.
+// than be counted as 1M with nothing holding it to its size. A launcher that disables the marker keeps every stored id
+// bare; its numeric windows still set the context and compact variables.
 func tierModel(l proto.ManagedLauncher, m string) string {
 	if pm, _ := providerModel(l, m); pm.ContextWindow >= markedWindow {
-		return sdkModel(m, pm)
+		return sdkModel(l, m, pm)
 	}
 	return m
 }
@@ -713,25 +765,20 @@ func providerEnv(l proto.ManagedLauncher, model, effort string, mainConversation
 		m = providerAliasModel(l, m) // a tier alias is the provider's own model for it, or none (#10365)
 	}
 	pm, _ := providerModel(l, m)
-	run := sdkModel(m, pm)
+	run := sdkModel(l, m, pm)
 	// A tier, the small model or the subagent model set explicitly runs by its own window, else as the session's model.
 	// Behind a gateway a tier alias in one of them counts as unset: Claude Code would send it as the model's name.
-	tier := func(explicit ...string) string {
-		for _, e := range explicit {
-			if e != "" && !(gateway && isTierAlias(e)) {
-				return tierModel(l, e)
-			}
-		}
-		return run
-	}
 	set("ANTHROPIC_MODEL", run)
-	set("ANTHROPIC_DEFAULT_OPUS_MODEL", tier(l.OpusModel))
-	set("ANTHROPIC_DEFAULT_SONNET_MODEL", tier(l.SonnetModel))
-	set("ANTHROPIC_DEFAULT_FABLE_MODEL", tier(l.FableModel))
-	set("ANTHROPIC_DEFAULT_HAIKU_MODEL", tier(l.HaikuModel, l.SmallModel))
-	set("ANTHROPIC_SMALL_FAST_MODEL", tier(l.SmallModel))
-	// Subagents follow the model unless the provider says otherwise (workflows, multi-agent runs).
-	set("CLAUDE_CODE_SUBAGENT_MODEL", tier(l.SubagentModel))
+	for _, key := range tierModelVars {
+		if key == "ANTHROPIC_MODEL" {
+			continue
+		}
+		value := run
+		if explicit := configuredClaudeRoute(l, key, gateway); explicit != "" {
+			value = tierModel(l, explicit)
+		}
+		set(key, value)
+	}
 	if l.SubagentForce {
 		env["CLAUDE_CODE_SUBAGENT_MODEL_FORCE"] = "1"
 	}
@@ -743,7 +790,8 @@ func providerEnv(l proto.ManagedLauncher, model, effort string, mainConversation
 	}
 	// The compact window the provider declares, else its model's window; none when neither is known, and Claude Code
 	// compacts by the model it knows. The same for an assistant conversation as for an agent (#3066); an assistant start
-	// writes its own, which holds the main conversation to assistant.main_compact_window (#7314, perStartEnv).
+	// writes its own, which holds the main conversation and the leader conversations to assistant.main_compact_window
+	// (#7314, #15318, perStartEnv).
 	if c := cmp.Or(l.CompactWindow, w); c > 0 {
 		env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = strconv.Itoa(c)
 	}
@@ -766,19 +814,8 @@ func providerEnv(l proto.ManagedLauncher, model, effort string, mainConversation
 		}
 	}
 	set("ANTHROPIC_CUSTOM_HEADERS", headers)
-	// Both spellings: Node's fetch reads the lower-case one first, so an upper-case value alone would lose to a lower-case
-	// one in the user's settings env.
-	if l.Proxy != "" {
-		for _, k := range []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"} {
-			env[k] = l.Proxy
-		}
-	}
-	// Both spellings: Claude Code's own check reads both, but the runtime under it (Bun) takes no_proxy || NO_PROXY,
-	// so a lower-case list from the shell alone would still send the gateway through the proxy (#6238). A provider with
-	// a proxy of its own brings its whole list, an empty one too: one from the shell or the user's settings would apply
-	// to its proxy. "*" is no proxy at all.
-	if l.NoProxy != "" || l.Proxy != "" {
-		env["NO_PROXY"], env["no_proxy"] = l.NoProxy, l.NoProxy
+	for _, kv := range launcherProxyVars(l) {
+		env[kv[0]] = kv[1]
 	}
 	if l.CustomModel != "" {
 		env["ANTHROPIC_CUSTOM_MODEL_OPTION"] = l.CustomModel
@@ -796,31 +833,25 @@ func providerEnv(l proto.ManagedLauncher, model, effort string, mainConversation
 		env[toolSearchEnv] = "false"
 		ours = maps.Clone(env)
 	}
-	// The launcher's own environment last: it wins over all of the above (#5953); an empty value sets the variable
-	// empty. A proxy variable goes in both spellings unless both are given, or the shell's other spelling would still
-	// count. Not for an assistant conversation the thinking level, which it switches while it runs.
-	vars := launcherEnvVars(l.Env)
-	given := map[string]bool{}
-	for _, kv := range vars {
-		given[kv[0]] = true
-	}
-	for _, kv := range vars {
+	// The launcher's own environment wins over the defaults (#5953). An assistant conversation sets its own effort.
+	for _, kv := range launcherEnvOverrides(l.Env) {
 		if mainConversation && kv[0] == "CLAUDE_CODE_EFFORT_LEVEL" {
 			continue
 		}
 		env[kv[0]] = kv[1]
-		for _, o := range otherSpelling(kv[0]) {
-			if !given[o] {
-				env[o] = kv[1]
-			}
-		}
 	}
 	if gateway {
 		withoutTierAliases(env, ours)
+		for _, key := range tierModelVars {
+			if key != "ANTHROPIC_MODEL" && key != "ANTHROPIC_SMALL_FAST_MODEL" && env[key] == "" && ours[key] != "" {
+				env[key] = ours[key]
+			}
+		}
 	}
 	// The reply limit by the models the process ends up with (the launcher's own environment may name one), unless
 	// that environment sets it itself (empty: Claude Code's own limit).
-	if n := outputTokens(func(m string) int { return outputLimit(l, m) }, env); n > 0 && !given[maxOutputEnv] {
+	_, explicitOutputLimit := env[maxOutputEnv]
+	if n := outputTokens(func(m string) int { return outputLimit(l, m) }, env); n > 0 && !explicitOutputLimit {
 		env[maxOutputEnv], env[outputMarkEnv] = strconv.Itoa(n), strconv.Itoa(n)
 	}
 	return env

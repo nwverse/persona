@@ -45,15 +45,41 @@ export class Wire {
   }
 }
 
-/** Keep the small directory fields needed by the home badge out of serialized navigation rows. */
+// A per-agent entry is a complete set. Missing or malformed fields in that set use the protocol defaults.
+export class ImageLimits {
+  requestBytes: number = 32 * 1024 * 1024;
+  imageBytes: number = 3750000;
+  maxSide: number = 1600;
+  perMessage: number = 20;
+
+  private static field(values: Record<string, Object>, key: string, fallback: number): number {
+    const n = Wire.number(values, key);
+    return n >= 1 && n < 2147483647 ? Math.floor(n) : fallback;
+  }
+
+  static forAgent(published: Record<string, Object>, agent: string): ImageLimits {
+    const agents = Wire.object(published, 'agents'), name = agent || 'claude';
+    const entry = agents[name];
+    const values = Wire.has(agents, name) && entry !== null && typeof entry === 'object' && !Array.isArray(entry)
+      ? Wire.record(entry) : published;
+    const limits = new ImageLimits();
+    limits.requestBytes = ImageLimits.field(values, 'request_bytes', limits.requestBytes);
+    limits.imageBytes = ImageLimits.field(values, 'image_bytes', limits.imageBytes);
+    limits.maxSide = ImageLimits.field(values, 'max_side', limits.maxSide);
+    limits.perMessage = ImageLimits.field(values, 'per_message', limits.perMessage);
+    return limits;
+  }
+}
+
+/** Keep the small directory fields needed by the home badge and its view out of serialized navigation rows. */
 export class SessionBadgeFields {
   readonly snapshot: string;
   readonly hidden: boolean;
   readonly quietTodo: string;
   readonly childrenWaiting: boolean;
-  readonly pending: boolean;
-  readonly parent: string;
   readonly space: string;
+  /** The manager's five-phase view (`Session.view`), when it sent one; read through models/AgentViews. */
+  readonly view: Record<string, Object> | undefined;
 
   constructor(snapshot: string, data: Record<string, Object>) {
     this.snapshot = snapshot;
@@ -61,9 +87,9 @@ export class SessionBadgeFields {
       Wire.bool(data, 'muted') || Wire.bool(data, 'quiet');
     this.quietTodo = Wire.text(Wire.object(data, 'todo'), 'id');
     this.childrenWaiting = Wire.number(Wire.object(data, 'children'), 'needs_you') > 0;
-    this.pending = Wire.number(data, 'pending_interactions') > 0;
-    this.parent = Wire.text(data, 'folded_under');
     this.space = Wire.text(data, 'space_name');
+    const view = Wire.object(data, 'view');
+    this.view = Wire.text(view, 'phase') && typeof view['rank'] === 'number' ? view : undefined;
   }
 }
 
@@ -150,6 +176,7 @@ export class ChatMessage {
   thoughtCount: number = 0;
   imageId: string = '';
   itemId: string = '';
+  sourceFingerprint: string = '';
   ownerTarget: string = '';
   imagePaths: string[] = [];
   filePaths: string[] = [];

@@ -5,6 +5,22 @@ The Inbox tab is Persona's information entry point: Lark messages and mail from 
 
 Android's navigation badge counts each unread open item in Needs you once, including separate items from the same source conversation; Web and Apple use the same item-level rule. The current hub `status` decides, with the existing tier fallback; FYI, Noise, In progress, read and completed items do not count. Reading an item never files it: read-but-pending items remain in their hub sections and keep their completion state, and Android has no separate read-pending section. Zero keeps the existing hidden-badge behavior. The roster's `inbox_needs_you` and the home page's pending count retain their separate meaning: open items requiring action, including ones already read. A receipt can precede the next item-list update, so Android's badge also reads the reconciled `InboxConversations` state rather than only the cached item flags.
 
+## Opt-in automatic replies (#9762)
+
+Suggested replies still wait for Send by default. A scoped `send` standing
+authorization can enable plain-text Lark via lark-cli replies for an exact
+group/chat (or explicitly all chats in that channel), scenario `inbox_reply`,
+and one sender identity. Configure and revoke it in Web Settings > Persona;
+see [Scoped outward messages](assistant.md#scoped-outward-messages-9762).
+
+The suggestion must be persisted before the existing version-checked
+confirmation path consumes it. Handbacks, document writes, conclusions, and
+Agent/to-do suggestions remain manual. Each automatic attempt is durably
+audited before transport. Each source message permits only one automatic reply
+attempt per sender, even across rewording, suggestion versions, or a manager restart.
+Failure or uncertain delivery needs inspection and a deliberate manual retry.
+Revocation and identity changes serialize with the final grant check/send.
+
 ## Ownership: the manager owns the Inbox (2026-11-04)
 
 The Inbox belongs to the **manager** (assistant process `personad assistant`; `docs/assistant/assistant.md`, "Boundary with hub"): items and their state (pre-admission triage,
@@ -71,6 +87,33 @@ Persona can sort short summaries against the bound work. New work appears as a t
 has enabled automatic to-do creation for its owning direction. An update to work already in progress goes to the
 existing owner. The Inbox can receive the update before it is routed. Digest sources wait for their configured window.
 See [External source bindings](../protocol/protocol.md#external-source-bindings) for configuration and source identities.
+
+### Move existing forwarding rules
+
+The Inbox forwarding option is saved as `inbox.todo_forward.enabled` in Assistant settings. Persona first matches a
+connector's exact object link to a registered task link, then to a task's current wait. A comment on a pull request
+or a change from another connector can reach the matched Agent while the task is parked. The next Agent turn ends
+the park. If the Agent has stopped or delivery fails, the matched task's supervisor gets the event. If neither
+delivery can be arranged, the item stays in Needs you. Existing Lark topic links keep their verified topic routing.
+
+After exact links, forwarding can also use a recent outbound message from a task's Agent in the same Lark chat.
+This follows the chat reply relay setting, mutes, and owner takeover. The Inbox's existing task judge comes last.
+With forwarding enabled, a high-confidence match requires evidence from the task and a quote from the Inbox item.
+A lower-confidence match remains visible as a related task. The judgement belongs to that version of the event.
+
+1. Ask Persona in the main conversation to inspect a specific source and check whether the destination you expect
+   is already linked. For an older rule that matched a link in message text, add an explicit source link if you want
+   that source to use scoped routing.
+2. Start with one pull request, issue or topic. Set how often updates should arrive and who handles them. Keep
+   **Ask before creating a to-do** if you want to decide about new work. Review the approval card when changing a
+   rule through chat.
+3. Verify where a new update goes before configuring a wider source. Leave the legacy forwarding switch enabled
+   while you still want its behavior for sources you have yet to configure.
+
+To restore the old behavior for new updates, remove the overrides that set a forwarding mode on that path or
+restore the original policy. If a parent still sets a mode, the source inherits it. **Off** and **On request**
+keep automatic routing off for that source. An update already admitted has a receipt, so changing the rule does
+not send it a second time. Items still in Inbox can be handled there. [Routing and compatibility details](../protocol/protocol.md#legacy-routing-compatibility).
 
 ### Send failures (2026-11-16, #9125)
 
@@ -156,13 +199,22 @@ they are not listed. No relational table or connector acknowledgement protocol i
 - Included Lark messages: gateway `unread` scope (Lark Unread, excluding muted chats) + `mentions` scope (mentions of me in muted groups still count).
   When `lark.cli` is enabled and is the primary source (or the gateway is absent / unavailable), the built-in `larkcli` connector polls `im +messages-search --start … --as user` every two minutes (minimum one minute, with a bounded page count). It keeps messages that mention me or @all, messages in direct chats, and replies in topics where I posted, replied or was mentioned; my own messages never create an item. Overlapping pages are deduplicated by `message_id`, consecutive messages in one chat/topic are one row, and context comes from `+chat-messages-list` / `+threads-messages-list`, which `contextFor` renders through `prompts/inbox/larkcli_context.md` (#9789): a line saying only the current messages are new activity, a `Current messages (new activity):` section with the round's new messages, then, if there is background, a `Background history (context only, not new requests):` section with at most 10 earlier messages from the 24 hours before the first new one, but always the last 3 however old, so a short answer keeps its question (#9865). Each section is in time order; each message starts on a new line with its time in brackets as RFC 3339 in UTC (`[2026-11-05T04:00:00Z]`), and a background message is cut to 300 characters, a current one to 2000. The larkcli kinds' prompt (`prompts/inbox/kinds/larkcli.md`) tells the models to judge by the current section and to read the background only as context. The chat's page of 40 used to come whole, weeks-old messages and cards of thousands of characters included, into every triage of a chat with a new message. Each context line marks whom its message @'s with the tier criteria's `（@了我）` / `（@所有人）` after the sender (both when it @'s the owner and everyone), taken from the message's structured mention ids, never from a display name another person may share (#9124). A later message from me marks that row replied. The cursor and topic set are kept in Postgres settings, not files under `~/.persona`.
   Search indexes most messages at once but some only minutes later (a direct message was seen arriving in search about ten minutes after it was sent), and a message indexed after the cursor passed its time used to be lost. So the cursor stays 10 minutes behind the newest message it saw. Each round also reads up to 10 direct chats from their own history since two hours ago (`+chat-messages-list --start`), rotating through the 50 most recently active direct chats (`+chat-list --types p2p --sort active_time`), which has no indexing delay; the `message_id` ledger drops what was already collected. The window leaves room to recover a missed conversation more than an hour after it was sent, including time spent investigating and rotating through the candidates; each chat read is still capped at 50 messages. Mentions in group chats still rely on search and its 10-minute overlap. A failed direct-chat read keeps what search found that round and reports the error (`server/internal/modules/lark/connector/larkcli/inbox.go`, `sweepDirectChats`).
+  An explicit mention of the connected bot is matched by its bound application ID or its verified bot open ID, never its display name or group membership. The latter comes from the bound bot's public info and is cached per application binding: search and thread history can use different IDs for the same bot. My own bot mention creates a separate FYI `bot_handoff` record per message and hands the original message and topic context to the main conversation through the existing Hand to AI path. When the thread list omits its root, a raw message read resolves the root ID and `+messages-mget` reads the card as context, both as the user. It never starts a second processing Agent or counts as Needs You merely for being handed off. The saved handoff and message-derived operation ID prevent repeat delivery; a failed handoff stays for retry on a later collection. Another sender's bot mention is Needs You by rule. An interactive card that explicitly mentions my user ID, or has an exact on-call/owner/assignee field naming the current CLI user, is also Needs You by rule; a name elsewhere in a card is not enough. A reply remains a suggestion until I confirm it, then the connected bot sends it to the original chat/topic.
+  Handing a card to the bot does not answer it: an on-call card and my later bot mention in the same topic remain separate, open records.
+  Operators can recover specific missed messages through the authenticated `POST /api/v1/inbox/refresh` route with `{"lark_replay":{"chat_id":"oc_example","start":"2030-01-01T00:00:00Z","end":"2030-01-01T00:30:00Z","message_ids":["om_example"]}}`. This reads at most five search pages in one chat and a window of at most one hour, admitting only the 1-10 explicit IDs through the usual Inbox collection and handoff path. It does not rewind or change the live cursor, pagination token, seen ledger, topic set or connector snapshot. Other history stays context and cannot supersede the selected activity. Existing Inbox deduplication, newer-move protection, handled state and the seven-day admission window still apply; recovery does not reopen an already handled item. Missing IDs, a pending undelivered round, an unavailable source or malformed input fail without falling back to a full refresh. Empty-body refresh retains its existing behavior.
+  Recovery rounds preserve other sources' health, held-back counts and item names, and limit mutes, triage and main-chat handoffs to the selection. Eligible selected messages in the same chat or topic keep separate activities, rules, sender identity and receipts. The persisted connector `replay` flag preserves the exact move across restarts and retries. During ordinary collection, a strictly newer move can advance the latest open recovered row, subject to the completed-thread guard.
+  Recovery saves selected plugin items before their scoped triage and handoff. Explicit recovery can queue an older selected request and retains its source time and the twin's normal age limit for ordinary collection. Existing enablement, policy and concurrency settings still apply. Precise source timestamps must fall within the half-open search window. A wall-clock minute returned by the CLI must overlap that window, and a missing timestamp is rejected.
+  The sender mute target of an owner handoff or an explicit recovery belongs to its selected source message, never a sender found only in topic context. Muting an alert sender therefore does not also mute the owner's separate handoff just because it includes that alert. A card that explicitly assigns the current user an on-call/owner/responsible role overrides its sender's mute. The source marks only that selected card as `owner_assigned`; an ordinary card, an unrelated mention, another person's assignment or responsibility found only in topic context does not qualify. A completed role field ends an inherited label even through nested card containers. Chat mutes still apply, and the sender mute itself remains configured for all other messages. Recovery refreshes the selected item's source assignment and mute tags even after it was handled, while preserving its completion, handling and receipts. It does not clear settings or reopen handled items.
+  Recovery reports an error when any changed item cannot be saved; successfully saved rows remain, and failed rows are rolled back before follow-up work starts. Read the retained items before deciding how to recover a partial failure. The extension manager logs paired begin and terminal records with a hashed selector, attempt suffix, stage and elapsed time, not raw message IDs or content. A client timeout, a missing terminal log or an empty readback alone does not establish that a request never executed.
+  The Assistant-only `inbox_replay` tool takes the same fields without the `lark_replay` wrapper, so a qualified Assistant can recover messages without exposing a Hub credential. With `read_only:true` it only reads the selected retained items, including context, handoff and suggestion receipts; it performs no source read or recovery. It is unavailable to Agents and conversations that write to other people. Recovery requires an explicit user request; normal bot-message ingestion needs no manual tool call.
+  Feasibility was checked with read-only CLI calls: unfiltered user searches return bot mentions (with an application ID) and cards containing plain-text responsibility fields. The `--at-chatter-ids` filter only accepts user IDs and is not used for application IDs. Raw card reads can contain only rendered text, without `at`/`person` identity elements, so exact labeled-name matching is necessary alongside structured identity matching. No event subscription or group-membership sweep is added; the existing search indexing-delay and overlap limits still apply.
   An owner reply settles only earlier incoming activity in the same chat or topic. A later peer follow-up stays open, including one found in the context read before search indexes it. Within a chat, source message positions resolve the CLI's minute-resolution timestamps; an opaque message ID or uncertain order never proves the owner replied later.
   As a maintainer opt-in addition, `larkcli` has an `inbox_all_chats` connector option containing chat ids whose every new incoming message is collected. The default is an empty list; this option is intentionally separate from the L4 collection rules.
   `inbox_exclude_chats` (an empty list by default) excludes the named group or direct-chat ids from collection, the direct-chat history sweep, retained things and the read tools. `inbox_exclude_direct_chats` (off by default) instead excludes every direct chat; ordinary groups remain eligible. With either control on, an unverifiable chat type or thread-only read fails closed. Global chat/message search and the `at_me` chat-list mode are refused because they return bodies before result filtering; polling skips the same body-returning search and uses only pre-vetted named-chat history reads, so group mentions that have no named-chat history read are not discovered in this mode. The explicit-id veto runs before any message-body subprocess; the all-direct-chats switch permits one chat-metadata preflight. Empty options add no visibility preflight and preserve the old reads.
   The manager's optional `inbox.visibility` applies the same boundary to stored items: `sources` limits it to named sources (empty means `lark` and `larkcli`), `chats` names group or direct-chat ids, and `direct_chats` is the all-direct-chats switch. Before source startup, the manager applies it to the built-in `larkcli` connector separately from that connector's persisted options; for an extension contributing a selected connector, it sends the boundary in `initialize.inbox_visibility` and in the existing `initialize.config.inbox_visibility` config key for pluginkit providers, only to that extension. A provider that enforces this boundary before returning source content, including positive group-type verification for `direct_chats`, declares the `inbox_visibility` connector capability. With either control active, a selected older provider without that declaration is not initialized: unknown JSON fields must not let it start collection and ignore the boundary. The manager's fallback vetoes explicitly listed targets, mixed chat/thread reads, global or body-returning searches, and every read whose direct/group type an older provider cannot verify before dispatch. The ids therefore stay in manager.json and runtime initialization, not the extension registry. A match is persistently marked `visibility_excluded`, queued or running handling returns to the owner, its handling session is detached, new suggestions (including to-do and conclusion) and confirmation are refused, and repeated quarantine does not resend anything. The marker does not delete message history, suggestions or sent-attempt audit. An unknown Lark chat type fails closed when `direct_chats` is on; with no visibility configuration, legacy eligibility is unchanged.
   Private chat → `dm`, bot / AI private chat → `bot`, group mentions of me / everyone → `mention`, unmuted group → `group`; unread older than 7 days is excluded.
-  Only other people's messages count; your own messages never make a chat Needs you.
-- Messages sent by the app bound to `lark-cli` (the `appId` reported by `lark-cli auth status --json`) are marked seen and omitted to prevent Persona's own bot replies from looping back into the Inbox. If that app id is unavailable, the connector keeps the existing behavior; messages from other apps remain eligible.
+  Only other people's messages count as requests; your own messages never make a chat Needs you. Explicit owner-to-bot handoffs are the FYI exception described above.
+- Messages sent by the app bound to `lark-cli` (the `appId` reported by `lark-cli auth status --json`) and by the bot of Persona's own channel config (its app id, which differs from the bound app when the user picks another lark-cli profile) are marked seen and omitted to prevent Persona's own bot replies from looping back into the Inbox. If an app id is unavailable, the connector keeps the existing behavior for it; messages from other apps remain eligible.
 - Mail: the latest 40 messages in each eligible folder per account, within 7 days (#8297). This includes INBOX, selectable archive and custom folders such as GitHub or Apple.
   Sent, drafts, junk, trash, non-selectable folders and aggregate views (All Mail, Flagged, Important) are excluded.
   Rows for custom folders show the folder's name. Matching subjects in separate folders get separate rows, and body reads, replies and attachments use the row's account, folder and UID.
@@ -189,6 +241,29 @@ they are not listed. No relational table or connector acknowledgement protocol i
   until turned off and kept with the other connector switches. Off, the mail rounds read no account (`readMail`), so the mail items the
   Inbox has stay as they are (and its accounts' read errors as last read); search, replies and the knowledge base go on. Turned on again, the
   next round is a full one and reads mail at once. `mail` declares no inbox capability: `Manifest.InboxSwitch` gives it the switch.
+
+### Duplicate group mentions from Lark connectors
+
+The Inbox list shows one row when the built-in CLI connector and the Lark
+companion connector report an unambiguous copy of the same latest group mention.
+The connectors can use different message, chat, and sender IDs, so the manager
+compares the chat name, sender name, message minute, and complete message text
+from both sources. It ignores background messages and allows the known
+difference in how the sources render a trailing emoji. Short messages, clipped
+text, multiple matches, and a CLI batch with other new messages stay visible.
+
+The companion row keeps its own reply target and state, including a confirmed
+reply. When the CLI row has the only reply route, separate work, or an open
+request that the companion row would downgrade, both rows stay visible. The
+companion's related items link to the original CLI record and its history.
+Neither connector changes its collection, stored records, or sign-in. The list
+rechecks the match as each source moves. A later distinct message becomes
+visible on its own, and the original is still accessible by its ID.
+
+Different groups or people with identical display names can send identical
+text in the same minute. Without a shared upstream ID, the manager cannot tell
+these cases apart when only one candidate per source is present. The match
+therefore affects list visibility only and keeps each original record.
 
 ## Docs: mentions in sheets, bases, and documents (2026-10-31)
 
@@ -475,6 +550,29 @@ The assistant can put one of its conversations into the Inbox as a row, so a res
 - **The user's rules still apply**: a policy set for the source (Rules, "Policies") changes the tier like any source's.
 - **One switch.** Inbox Sources lists an **Assistant** row (`b.assistant`, icon robot) whose Add to Inbox switch is `Settings.InboxPost` (`inbox.post` on the bus; on unless turned off). Off, `inbox_post` answers that nothing was added and says to tell the user in the conversation, and tasks set to every time add nothing; rows already there stay. The Relationships view shows it with the other Persona-side sources.
 
+## Owner promise reminders in selected Lark groups
+
+The built-in lark-cli Inbox source can pilot private reminders for follow-up
+promises typed by the owner. It starts off. Set `owner_promise_groups` in the
+existing lark-cli connector options to a list of up to five group chat IDs.
+Keep the lark-cli Inbox feed enabled. Set the list to `[]` to stop the pilot.
+Ordinary Inbox collection and replied status still follow their own settings.
+
+The pilot reads recent owner text in those groups, starting with a fresh
+baseline. It considers topic replies with an explicit action and waits
+15 minutes before showing a Needs you row. An existing open to-do bound to the
+same source request suppresses the row. Other work from the same topic does
+not suppress it. A matching Persona send receipt is excluded.
+
+Optionally set `owner_promise_model` to `true` to let the configured Inbox
+triage model assess a short reply about asking the owner's assistant, together
+with one verified preceding request. The option is off by default. These
+snippets stay within the existing Inbox visibility boundary.
+
+The reminder links to the original message. Use **Add to to-dos** to record
+the action, **Hand to AI** to choose how to pass it along, or dismiss the row.
+An action on the reminder never replies in the Lark topic.
+
 ## Merge rows and Add to to-dos (2026-11-14, #6480)
 
 Two manual actions in Select mode (web, iPhone), the row menu and the detail page. Who it serves: anyone whose Inbox split one matter into several rows, or who got a deadline in a message no machine can read. Plain words only. Code: `assistant/inbox_merge.go`, `assistant/inbox_todo.go`.
@@ -492,6 +590,7 @@ All sources work alike. Long-press an Inbox row for Done / Reopen plus available
 (Lark chats, Messages, Telegram), Mute sender (people in Lark groups, mail senders, latest GitHub actor). Names appear below (repositories omit owner; menu labels never wrap).
 Muting handles this item and other covered open items in the same source, reason "Muted: <name>," with toast "Muted ‘…’; future items will not enter the Inbox."
 The handling chain says "Muted, done" for existing items, newly admitted items and grouped events; `done_by=read` stays unchanged for compatibility.
+The built-in Lark CLI source has one narrow exception: a source-verified `owner_assigned` responsibility card stays actionable despite a sender mute. Chat mutes still cover it. The exception belongs to the selected source message, not its context; it does not unmute the sender, affect ordinary cards or reopen already handled records.
 Muted under More at the Inbox's top right lists all mutes (name, source · repository / chat / sender), with swipe-left or long-press Unmute. Unmuting admits only future items; already handled ones stay handled.
 Settings › Inbox Sources (#5278) shows the same mutes per source on each built-in source's page, with Unmute (`inbox.mutes`, `inbox.unmute`).
 
@@ -615,6 +714,48 @@ A `received` entry's `via` is the item's `source`; a `triaged` entry's is `assis
 - **Cross-atomic related items**: phase 1 does not merge them, only records `related` on both sides, at most 10, excluding same-atomic-thread items. Currently populated when a connector says an item grew from another (`InboxThing.parent` points to an item in another source / chat),
   and from `related` submitted by a handling chat with its suggestion (only existing Inbox items are accepted).
 
+## Reply approvals that have waited too long
+
+For a person reviewing prepared replies, an unanswered draft is not background
+work that may disappear silently (#9754). A current reply suggestion already has
+one home in Inbox **Needs you**. After four hours from that suggestion's creation,
+the supervisor watch makes that same row urgent and sends the owner a notification.
+It does not create a second to-do or request, approve the draft, start an Agent,
+or send anything to the other person.
+
+The explanation next to the unchanged draft and on its source-linked handling
+chain says how long the other person has waited. That duration starts at the
+item's latest incoming-message time, or at draft creation if no earlier source
+time is known, and is displayed in whole elapsed hours rounded down. The chain
+opens the original source; the notification includes its HTTPS URL where supplied,
+otherwise the existing Inbox original-message view.
+
+The four-hour threshold is deterministic, independent of the AI twin, model,
+pushes to external channels, or any user-created recurring task. A failed owner
+notification can be retried with its stable id without adding another request.
+The reminder and notification receipts are persisted per suggestion version.
+Sent, dismissed, merged, folded and replaced suggestions cannot keep the old
+reminder active; a replacement starts its own four-hour window. Normal
+notification policy still applies.
+
+A failed row write rolls back only the exact suggestion, receipt, explanation
+and handling chain staged by that reminder. Version and timestamp equality alone
+are not ownership: a replacement arriving during the write must keep its own
+note, urgency, chain and notification receipt. The same guard applies to failed
+notification-receipt writes and stale-reminder cleanup.
+Each new reminder records its exact appended note suffix and check-entry ID.
+Stale cleanup removes that suffix once and only that check, including from a
+rejected legacy draft's stored note. Preexisting text and checks remain; old
+receipts without those ownership markers are not used to guess what to remove.
+
+Old reply drafts that still live in `InboxAgent` keep the waiting-time warning
+in that draft's stored note, not only in the handling chain or a temporary
+suggestion view. Reload and failed-save rollback preserve the same behavior
+without changing the draft text, creation time, or legacy shape. If an older
+version already stored a reminder receipt without its note, the watch repairs
+the note from that receipt without adding another history entry or repeating
+an already-delivered notification.
+
 ## Following up (2026-11-13, #6611)
 
 An item stays one matter for as long as it goes on: a handled event takes the messages that continue it and reopens, the processing conversation names it, and the Inbox knows what it waits on and when to look at it again. Nothing here is a new table, section, handling state or endpoint; the fields are optional on the item's JSON (`inbox_follow.go`), so old apps ignore them and new apps keep today's drawing when a hub sends none. This section is the contract the lanes of #6611 build on; each behavior lands in its own PR.
@@ -687,7 +828,7 @@ bound to that item (`handling` on the item; chat source `inbox`, `origin_ref` = 
 | --- | --- | --- |
 | 1 Triage | `inbox.triage` (small model) | Triage above, also returning `urgent` |
 | 2 Promote | Code | Triaged Needs you items with triaged content and latest message within `max_age_hours` (default 24) queue a handling chat; `handling.state = looking` (Working; urgent stays Needs you). The task comes from the triage summary and reason |
-| 2′ Link task | `inbox.judge` (small model, only when tasks are active) | Use only its `task_id`, and only with `evidence` quoted from that task: which task the item concerns, among the tasks the item's repository or thread allows (#6424; [unified-entry.md](unified-entry.md), "Message cards link to tasks"). Before it, the deterministic pass links a GitHub item to the one open task naming its number in its repository: a link, `owner/repo#N`, a bare `#N` in a task of that repository, a PR the task's Agents named earlier, or the PR that says it closes the issue (#6507). Its `handle` no longer decides whether to process the item |
+| 2′ Link task | `inbox.judge` (small model, only when tasks are active) | Use its `task_id` only with `evidence` quoted from that task, among the tasks the item's repository or thread allows. Before it, the deterministic pass links a PR to an open task with a delivery binding or a legacy stage PR. It can also link an issue by its saved link, a URL or number in task notes, or a delivery PR that closes it (#6424, #6507, #9725, #18165). Its `handle` no longer decides whether to process the item |
 | 3 Handle | `inbox.agent` (a launcher: Agents' unless set apart, see below) | Headless claude in the assistant directory; investigate, then submit a suggestion and recap through MCP `inbox_suggest` |
 
 - **The twin's model (#4232)**: by default the handling chat runs on **Agents** (`agent.new`): its provider / launcher, model and effort, including later changes there. Because the twin is a high-volume, short-lived job, it can be set apart under **Settings › Model configuration › AI twin runs** to run on a cheaper or faster launcher, model or effort without changing new Agents; **Follow Agents** clears that again. Provider, model and effort changes apply only to new handling chats. Permission changes apply to new chats and stopped chats when they resume; running chats keep their mode. The setting is stored as `model_config.overrides.v1.inbox.agent`; the retired `model_config.inbox.agent` record and the old `inbox.agent.launcher` are never read. It does not touch the twin's switch, its rules or which computer it runs on (`inbox.agent.machine`), and the model does not decide what the twin may do (`docs/assistant/model-config.md`, "AI twin override"). Permission is the one inheritance exception: an unset AI-twin `permission_mode` means `default`, never Agents' `bypassPermissions`. The existing selector in this row makes an explicit AI-twin mode visible and editable, and clearing it restores `default`.
@@ -743,7 +884,7 @@ conversation the item was handed to ("Item actions", Hand to AI), rejecting othe
 | --- | --- | --- |
 | `reply` | A reply (`text` sent verbatim, no 【…】 blanks for users to fill; Docs may include `changes`) | Send through `/reply`'s send-once path (`send_id`), **without marking the item done**. `handling.state = waiting` (Working, awaiting response) with the default 24-hour follow until the chat supplies one; chain records your confirmation and the send, then `waiting` with `via=user`, and tells the chat the user confirmed and it was sent |
 | `agent` | Assign an Agent (`text` is its instruction; optional `machine` / `cwd` default to assistant computer / home directory) | Code starts an Agent with that instruction (like the chat calling `agent_start`: `agent` chain entry links to it; completion reports back), `handling.state = agent` |
-| `handoff` | Hand the item to an existing eligible conversation on this manager (`machine` + `session` from the main conversation, an active leader conversation, or the linked open task's conversation, with `text` as the note for that conversation; processing chat only; #13562) | Re-validates the target and delivers the item + note through the existing Hand to AI path (`session.send_once`, `prompts/inbox/handoff.md`), records the conversation in `handoffs` and the chain (linked to that session), leaves the item open (`handling.state = done`), and allows that conversation to write back with `inbox_suggest` `item`. Refuses archived, deleted, unknown, ineligible, or other-manager targets with a clear error back to the model (and returns `409 handoff_target_unavailable` if the target became unavailable before confirmation). Processing chats still cannot delegate directly (`agent_start`, `conversation_send`, scheduling remain refused). `now` is `confirm_handoff`, and the listed suggestion includes `machine_id`, `session_id` and `target_title`; client UI rendering follows separately |
+| `handoff` | Hand the item to an existing eligible conversation on this manager (`machine` + `session` from the main conversation, an active leader conversation, or the linked open task's conversation, with `text` as the note for that conversation; processing chat only; #13562) | Re-validates the target and delivers the item + note through the existing Hand to AI path (`session.send_once`, `prompts/inbox/handoff.md`), records the conversation in `handoffs` and the chain (linked to that session), leaves the item open (`handling.state = done`), and allows that conversation to write back with `inbox_suggest` `item`. Refuses archived, deleted, unknown, ineligible, or other-manager targets with a clear error back to the model (and returns `409 handoff_target_unavailable` if the target became unavailable before confirmation). Processing chats still cannot delegate directly (`agent_start`, `conversation_send`, scheduling remain refused). `now` is `confirm_handoff`, and the listed suggestion includes `machine_id`, `session_id` and `target_title`. The web Inbox shows the proposed conversation in the list and detail before the user confirms |
 | `conclusion` | Conclusion: `outcome: fyi` (move to FYI with the conclusion; OK marks done) or `done` (review found no action needed; immediately done, `done_by=manager`) | OK marks done (`done_by=user`) |
 
 - The manager includes a new `processing_turn` in a processing conversation's first prompt and each subsequent Inbox delivery while the item is open. The call echoes its prompt's value. The manager checks it under the Inbox lock before changing the item, so a delayed write from a superseded prompt cannot replace a suggestion or change follow-up or handling. Existing processing chats without a value can omit it until their next Inbox delivery. Handed-off conversations still write back using `item`.
@@ -796,16 +937,19 @@ confirmable in new Apps. With reply policy absent or disabled, `/reply`, `/done`
 
 ## Relationships: parents and children (#2128)
 
-An item can have a parent (`parent: {kind, id, by}`), linking an item arriving from a chat, becoming a to-do, and going to several Agents into one thread.
-A parent is another Inbox item (`inbox`), a to-do (`todo`), or Agent session (`session`, ID `<machine>/<session>`). Persona stores, lists, and navigates only; it never guesses parents.
+A parent is another Inbox item (`inbox`), a to-do (`todo`), a coding Agent's session (`session`, ID `<machine>/<session>`), or a
+personal Agent's session (`agent`, ID `<agent source>:<sessionKey>`; the id `GET /api/v1/agents/sessions` lists). The two session
+kinds stay distinct: `session` opens a conversation on a computer, while `agent` opens an entry on the Agents page. The web Inbox
+Trail opens `agent` at `/a/<id>`; the native apps keep their existing pages and may follow with their own Agents routing.
+Persona stores, lists, and navigates only; it never guesses parents.
 To-dos do not store a separate tree. Code: `assistant/inbox_parent.go`.
 
 - **Origin** (`by`): a new event continuing an earlier one from grouping (`continues`), connector `InboxThing.parent` (`connector`), or user-set (`user`).
   Automatic values never overwrite user values; connector values may overwrite `continues`, not vice versa.
 - **Set**: `PUT /api/v1/inbox/{id}/parent {kind, id}`; `null` or `{}` removes it (no DELETE, avoiding collision with `DELETE /api/v1/inbox/mutes/{id}`).
   Item parents must exist (404 otherwise); no cycles, at most 8 ancestor levels (409 otherwise). IDs up to 256 characters, no control characters (400). Return updated item.
-- **Read a thread**: `GET /api/v1/inbox/tree/{kind}/{id...}` returns `{node, item?, ancestors, children}`. `ancestors` nearest first (last may be a to-do / session without an item,
-  or an item no longer in Inbox, with no `item`); `children` are direct child items, oldest start time first. `kind` may be `todo` / `session` to list items growing from it.
+- **Read a thread**: `GET /api/v1/inbox/tree/{kind}/{id...}` returns `{node, item?, ancestors, children}`. `ancestors` nearest first (last may be a to-do / session / personal Agent without an item,
+  or an item no longer in Inbox, with no `item`); `children` are direct child items, oldest start time first. `kind` may be `todo` / `session` / `agent` to list items growing from it.
 - Extension tokens require `inbox.read` for trees, `inbox.write` for parent changes (`extwire/inbox_scopes.go`); Watch cannot call either API.
 - Client rendering: "Relationships" under "App" below (web `web/src/views/inbox/InboxLine.tsx` offers **Not the same matter** and **Same matter as…**, the latter also in the detail's More menu; they use the existing `PUT /api/v1/inbox/{id}/parent` with `null` and `{kind, id}` respectively).
 - Tests: `inbox_parent_test.go` (`continues`, PUT / removal, depth, precedence, trees).
@@ -993,6 +1137,7 @@ The same rules on the web (`web/src/lib/inbox-groups.ts`) and iOS / iPad (`Perso
   A moment in the future counts as today. Open items use their last activity (`updated_at`), Done items `done_at`; newest group first.
 - **Source groups** follow the filter chips' order: Lark, each mail account, each connector (by its account), then sources the chips don't name in the order they first show up.
 - **Filter chips (web)**: sources (Lark, which also holds lark-cli's items; each mail account; each other connector), then kinds: @me (mentions, plus document and Moments mentions), Direct, Group, Bot (a bot's own chat, no longer under Group), Doc comments, Mail, Agent.
+- **Module availability and stored sources (#17399)**: an existing Lark source entry or Lark mention in empty-state copy is hidden only when the hub offers neither the Lark extension capability nor `module.lark`, **and** `stored_sources.lark` is false. If either is present, the current entry and wording stay; a missing or `null` `stored_sources` is unknown and keeps today's behavior. The same rule applies independently to mail through `module.mail` and `stored_sources.mail`. Android keeps its record-derived source options rather than gaining an always-visible chip. Stored items remain listed and readable whatever the hub offers. Generic @Me / Direct / Group filters are unchanged because they match item kinds across sources, not Lark alone. Shared cases: `spec/fixtures/inbox-sources/presence.json`; wire compatibility: `docs/protocol/protocol.md` ("Inbox API").
 - **Folding**: every group folds to its title and count; folds are kept on this device per manager, section and group (web `inbox.folds`, Apple `@StoredValue("inbox.folds")`).
   Open at first: every group of Needs you, FYI and Collapsed; in Done only Just now and Today. Group titles stick to the top while their rows scroll by.
   On iOS, Done's title is a list row while Done lists its groups, not the header of an empty section: as that header (with its Jump To menu)
@@ -1182,19 +1327,30 @@ serves: everyone reading the Inbox on the Assistant side; it adds no setting and
   - **Hub and manager:** the page's start (`POST /api/v1/sessions`) and first message are New Agent's own; on iPhone, iPad and the Mac, the client records the Agent on the item through the hand-off endpoint above after Start.
   **Write-back to the item** (#1194, web, iOS, Mac and Android): the main-chat target calls `POST /api/v1/inbox/{id}/handoff` `{text, client_id}` on the item's manager (`assistant/inbox_handoff.go`),
   which sends the text after a block naming the item (`prompts/inbox/handoff.md`) to its main conversation through `session.send_once` (the client id is the message id, so the same
-  request again sends nothing more), or starts the main conversation with it, and answers `{item, session}`; a work machine is refused, and a failed send records nothing (`apierr.Call`'s status, as for a new conversation).
+  request again sends nothing more), or starts the main conversation with it, and answers `{item, session}`; a failed send records nothing (`apierr.Call`'s status, as for a new conversation).
   The item keeps the hand-off (`handoffs`: `machine_id`, `session_id`, `at`, the latest 5) and its chain gets one `handling` entry per conversation ("Handed to Persona's main chat",
   linked to it). Its processing conversation (`agent`, `handling`) is not touched, so the AI twin's sweep and timeouts never take the main conversation for one of its own.
-  When that conversation dispatches work with `task_plan`, each related task supplies `inbox_item` with the handoff's exact item id.
-  The manager validates the conversation, machine, open item and link policy, records the handoff operation on the plan, and rechecks it at Start.
+  That conversation can pass an explicit `inbox_item` on each `task_plan` task. The manager validates the conversation,
+  machine, open item and link policy against its persisted handoff ledger, records the handoff operation on the plan,
+  and rechecks it at Start. Bot notifications and owner-bot handoffs fail this policy. Unrelated tasks omit the field.
+  When a plan omits the ID, [recent topic matching](#chat-created-tasks-and-recent-inbox-topics-15557) can infer a
+  source for new work.
   Admission persists the to-do's existing `inbox_item` back-reference and the item's `agent.todo_id`; an explicit handoff replaces an earlier inferred link
   without filing the item, changing its draft or sending a reply. New task rows include their source in the initial insert and stay reserved
   through binding and first start, so another plan cannot adopt a half-admitted task.
-  Unrelated tasks omit the field. Multiple tasks retain their own back-references:
+  Explicit item choices resolve multiple-item ambiguity. Multiple tasks retain their own back-references:
   the web detail lists each task and its current workers, scoped to the item's manager, and one completed task cannot file an item with other unfinished tasks.
   Reusing a to-do preserves its source; assigning it to a different item is refused. A failed item write rolls back the binding before any Agent starts.
   If a newer item write retains that target, admission instead keeps the to-do and its source, reports the failure without starting an Agent,
   and supplies the same `todo_id` for retry rather than deleting a target the newer write still references.
+  An explicit `inbox_item` on `agent_send` (with or without `task`) or `task_scope` can add this context to an existing
+  task. Omission leaves Inbox links alone. With a valid ID, a successful send (including queueing) or scope change saves
+  the item's task backlink and session link on its Agent chain; it creates no task or Agent and does not replace the
+  task's original Inbox source or the item's processing conversation. A failed send claims no assignment.
+  An item already linked to another task is refused. Rechecking the exact handoff before saving prevents a filed
+  item from gaining a new link. An association-save failure reports that the message or scope change already
+  succeeded, rather than suggesting that the user resend the message; normal item-write rollback removes the
+  unsaved backlink and chain entry.
   That conversation may then write back with `inbox_suggest` and `item` (above). What the user does with its suggestion is told there, wrapped to name the item
   (`prompts/inbox/handoff_note.md`; a Persona notice sent as a plain `session.send` without a message id, a failure only logged, which the hub marks `injected` (`system` / `inbox`)
   so the apps show one line, "Inbox: an update on “title”", not the model's text as a user bubble): reject, instruct, handback, a confirmed reply sent (which files the item as replied:
@@ -1259,3 +1415,29 @@ serves: everyone reading the Inbox on the Assistant side; it adds no setting and
   iPhone's Watch summary carries up to 20 items (`WatchSummary.inbox`); while open, Watch fetches `/api/v1/inbox` directly every 8 seconds. New items vibrate.
 - Open `WatchInboxItemView`: summary, latest message; AI reply drafts first and displays it, then Send (`/reply`); Done.
 - DEBUG: Watch `-openInboxFirst YES` opens the first item.
+
+
+### Chat-created tasks and recent Inbox topics (#15557)
+
+For people turning a chat request or screenshot into a task, `task_plan` looks for a recent matching group item when
+`inbox_item` is omitted. An explicit validated handoff takes priority. Continuations and `inbox_item: "none"` skip inference.
+Main chat, an explicit supervisor assignment and a direction receiving the owner's verified quote use the same path.
+Only the title, prompt and manager-verified original request are evidence; generated context and image pixels are not.
+
+The manager considers open, visible action group items that arrived within 24 hours (legacy rows fall back to their
+source update time), excluding merged members, mutes and existing task links. The normalized group name must match
+as a complete name, together with a sender, full non-root URL or a distinguishing verbatim passage. Group-only matches,
+short stock phrases and ambiguous topics yield suggestions rather than a link. URL matching never collapses a domain.
+
+Two sources remain separate. A shared source-local message position is usable only in its account and conversation;
+cross-source equivalence needs an individual received message's sender, exact distinguishing text or complete URL,
+and timestamps within two minutes. Mere context overlap or a general Related link is not proof. A unique pairwise
+verified topic uses a deterministic primary item and existing Related navigation; both reply routes and per-source
+processing states survive. Neither planning nor binding files the item or sends a source reply.
+
+The plan stores manager-owned evidence and a content fingerprint, even when a strongly matching item was already
+handed to the calling conversation. Start checks freshness, visibility, ownership,
+uniqueness and source changes again, including after a restart and card edits. An invalid soft link is removed and a
+localized notice is recorded in the conversation; the task can still start. Admission repeats the ownership check
+under the Inbox lock, so competing automatic links cannot replace a winner. The existing task/Inbox rollback handles
+failed persistence. Explicit handoffs retain their existing admission and legacy-link correction behavior.

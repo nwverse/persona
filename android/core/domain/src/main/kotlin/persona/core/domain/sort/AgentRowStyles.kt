@@ -95,6 +95,7 @@ val AgentListDisplay.rowParts: AgentRowParts get() = when (this) {
 val AgentSession.stateLabel: CoreText get() = CoreText.of(when {
     waitsInBackground -> Key.StateBackgroundWaiting
     isBackgroundWorking -> Key.StateWorkingBackground
+    phase == persona.core.contracts.generated.AgentPhase.Error -> Key.StateError
     else -> when (state) {
         AgentState.NeedsYou -> Key.StateNeedsYou
         AgentState.Working -> Key.StateWorking
@@ -111,6 +112,7 @@ val AgentSession.stateLabel: CoreText get() = CoreText.of(when {
  */
 fun AgentSession.stateWord(muted: Boolean): CoreText = when {
     muted -> stateLabel
+    phase == persona.core.contracts.generated.AgentPhase.Error -> reasonWord ?: stateLabel
     asksYou -> CoreText.of(Key.StateAwaitingReply)
     showsJustFinished -> CoreText.of(Key.StateJustFinished)
     else -> stateLabel
@@ -121,7 +123,17 @@ fun AgentSession.stateWord(muted: Boolean): CoreText = when {
  * Waiting in the background, Working (Background), Not running and Unknown included); none for a Seen one or a muted one.
  */
 fun AgentSession.cardStateWord(muted: Boolean): CoreText? =
-    if (muted || state == AgentState.Idle && !asksYou && !showsJustFinished) null else stateWord(muted)
+    if (seenPlace != null) CoreText.of(CoreText.Key.StateIdle)
+    else if (muted || state == AgentState.Idle && phase != persona.core.contracts.generated.AgentPhase.Error && !asksYou &&
+        !showsJustFinished) null else stateWord(muted)
+
+enum class AgentSeenRows {
+    Stay, Leave;
+
+    companion object {
+        fun fromPreference(value: String?): AgentSeenRows = entries.firstOrNull { it.name == value } ?: Stay
+    }
+}
 
 /**
  * Where the list's display is kept (iOS `AgentListDisplayChoice`): the Agents page's ⋯ › Display and Settings › Interface
@@ -130,6 +142,8 @@ fun AgentSession.cardStateWord(muted: Boolean): CoreText? =
 interface AgentListDisplaySettings {
     val display: Flow<AgentListDisplay>
     suspend fun setDisplay(value: AgentListDisplay)
+    val seenRows: Flow<AgentSeenRows>
+    suspend fun setSeenRows(value: AgentSeenRows)
     /** Selected hub's `use_herdr_tab_name` setting; null while unsupported (older hub) or unread. */
     val useHerdrTabName: Flow<Boolean?> get() = kotlinx.coroutines.flow.flowOf(null)
     /** Refreshes the selected hub's display settings. */

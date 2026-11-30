@@ -48,8 +48,8 @@ type TriageSwitches struct {
 	ReplyReminder *bool `json:"reply_reminder,omitempty"`
 	// ReplyReminderMinutes: after how long since the user looked. 0: 30 (a PUT with 0 keeps it, a negative one clears it).
 	ReplyReminderMinutes int `json:"reply_reminder_minutes,omitempty"`
-	// TransientRetry: "Continue" after a transient model error (a dropped connection, a 5xx, overloaded), with backoff
-	// capped delays and no attempt limit (#10444). A rule, no triage model call: independent of Enabled, and unset is on.
+	// TransientRetry: "Continue" after a transient model error, with bounded attempts and backoff.
+	// A rule with no triage model call, independent of Enabled and on when unset.
 	TransientRetry *bool `json:"transient_retry,omitempty"`
 }
 
@@ -86,6 +86,13 @@ func switchesOf(c assistantwire.TriageConfig) TriageSwitches {
 }
 
 func maxWakes(c assistantwire.TriageConfig) int { return cmp0(c.MaxWakes, 6) }
+
+const defaultTransientMaxRetries = 4
+
+func transientMaxRetries(c assistantwire.TriageConfig) int {
+	return cmp0(c.MaxRetries, defaultTransientMaxRetries)
+}
+
 func settleOf(c assistantwire.TriageConfig) time.Duration {
 	return time.Duration(cmp0(c.SettleSeconds, 15)) * time.Second
 }
@@ -210,7 +217,7 @@ type workBook struct {
 	// answering marks cards whose answer is being delivered to the agent: a repeated callback in the send window
 	// (a redelivered webhook, a second tap, phone and watch together) is the same answer, not a second one.
 	answering map[string]bool
-	writes    map[[2]string]*sync.Mutex
+	writes    map[[2]string]chanMutex
 	// gone is when the session of a card (by its id) was first found missing from its machine's list, the machine up
 	// and listing (cardSessionGone): kept in memory only, a restart starts the wait over.
 	gone     map[string]time.Time
@@ -224,7 +231,7 @@ type workBook struct {
 	publishing                    atomic.Bool // a snapshot is on its way (publishSoon)
 	// testEvents collects the events when there is no store (tests).
 	testEvents []db.WorkEvent
-	// eventWrites are the event inserts still on their way to the store (the tests wait on them).
+	// eventWrites are the work events and model counts still on their way to the store (the tests wait on them).
 	eventWrites sync.WaitGroup
 }
 
@@ -245,7 +252,7 @@ func (b *workBook) init() {
 		b.viewed = map[[2]string]bool{}
 		b.approved = map[[2]string]approval{}
 		b.answering = map[string]bool{}
-		b.writes = map[[2]string]*sync.Mutex{}
+		b.writes = map[[2]string]chanMutex{}
 		b.gone = map[string]time.Time{}
 	}
 }
@@ -429,7 +436,7 @@ func (s *Service) putTriageSwitches(ctx context.Context, sw TriageSwitches) erro
 			e.InteractionID, e.Work.InteractionID = "", ""
 			stale = append(stale, *e)
 		} else if e.WakeAt != nil && off {
-			e.WakeAt, e.Work.WakeAt = nil, nil
+			clearWorkWake(e)
 			stale = append(stale, *e)
 		}
 	}
@@ -452,10 +459,23 @@ func (s *Service) workDB() workStore {
 	return st
 }
 
+// clearWorkWake removes a completed or cancelled wake and its retry display.
+// A failure that stops at the retry policy keeps its counts instead.
+func clearWorkWake(e *db.SessionWork) {
+	e.WakeAt, e.Work.WakeAt = nil, nil
+	if e.Work.On == proto.WaitTransient {
+		e.Work.Attempts, e.Work.Max = 0, 0
+	}
+}
+
 // sameTurn: c is still on the turn that ended at turnAt (a stopped transcript does not change).
 func sameTurn(c proto.Session, turnAt time.Time) bool {
 	d := c.UpdatedAt.Sub(turnAt)
 	return d > -2*time.Second && d < 2*time.Second
+}
+
+func workRetiredForTurn(w proto.WorkState, turnAt time.Time) bool {
+	return w.RetiredAt != nil && (w.RetiredTurnAt == nil || turnAt.Before(w.RetiredTurnAt.Add(2*time.Second)))
 }
 
 // retiredRetry retires a transient retry when a later stopped row no longer carries its model failure. The node has
@@ -563,28 +583,37 @@ func (s *Service) loadWork(ctx context.Context) bool {
 }
 
 func (s *Service) saveWork(e db.SessionWork) {
-	unlock := s.lockWorkWrite([2]string{e.MachineID, e.SessionID})
-	defer unlock()
-	// A caller may have captured e before a newer answer was committed. Write
-	// the current state after acquiring the session's write lock, never that
-	// stale snapshot over a durable cancellation.
-	if current, ok := s.workEntry([2]string{e.MachineID, e.SessionID}); ok {
-		e = current
+	ctx, cancel := context.WithTimeout(s.runCtx(), db.BackgroundWriteTimeout)
+	defer cancel()
+	key := [2]string{e.MachineID, e.SessionID}
+	unlock, err := s.lockWorkWrite(ctx, key)
+	if err != nil {
+		s.logf("work: save %s/%s: %v", e.MachineID, e.SessionID, err)
+		return
 	}
+	defer unlock()
 	st := s.workDB()
 	if st == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := st.PutSessionWork(ctx, e); err != nil {
+	if err := db.RetryBackgroundWrite(ctx, func(attempt context.Context) error {
+		// A caller or a previous attempt may have captured e before a newer answer was committed.
+		if current, ok := s.workEntry(key); ok {
+			e = current
+		}
+		return st.PutSessionWork(attempt, e)
+	}); err != nil {
 		s.logf("work: save %s/%s: %v", e.MachineID, e.SessionID, err)
+	}
+	linksCtx, cancelLinks := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelLinks()
+	if err := s.importTaskRepositoryArtifacts(linksCtx, e); err != nil {
+		s.logf("work: repository links %s/%s not saved: %v", e.MachineID, e.SessionID, err)
 	}
 }
 
-// startWorkEventWrite serializes new event writes with fixture teardown. A stopped service starts no new write; every
-// write already counted finishes normally, including its original error logging.
-func (s *Service) startWorkEventWrite(write func()) {
+// startEventWrite serializes new event writes with fixture teardown. A stopped service starts no new write.
+func (s *Service) startEventWrite(write func()) {
 	s.work.mu.Lock()
 	if s.runCtx().Err() != nil {
 		s.work.mu.Unlock()
@@ -605,19 +634,19 @@ func (s *Service) workEvent(machine, session, kind string, detail map[string]any
 		s.rememberWorkEvent(e)
 		return
 	}
-	s.startWorkEventWrite(func() { s.writeWorkEvent(st, e) })
+	s.startEventWrite(func() { s.writeWorkEvent(context.Background(), st, e) })
 }
 
 // workEventNow writes on the caller's stack: a synchronous hub report is already bounded by its caller, while an
-// asynchronous operation must first be accepted by startWorkEventWrite and keep its final write in that counted unit.
-func (s *Service) workEventNow(machine, session, kind string, detail map[string]any) {
+// asynchronous operation must first be accepted by startEventWrite and keep its final write in that counted unit.
+func (s *Service) workEventNow(ctx context.Context, machine, session, kind string, detail map[string]any) {
 	e := db.WorkEvent{At: time.Now().UTC(), MachineID: machine, SessionID: session, Kind: kind, Detail: detail}
 	st := s.workDB()
 	if st == nil {
 		s.rememberWorkEvent(e)
 		return
 	}
-	s.writeWorkEvent(st, e)
+	s.writeWorkEvent(ctx, st, e)
 }
 
 func (s *Service) rememberWorkEvent(e db.WorkEvent) {
@@ -626,8 +655,8 @@ func (s *Service) rememberWorkEvent(e db.WorkEvent) {
 	s.work.mu.Unlock()
 }
 
-func (s *Service) writeWorkEvent(st workStore, e db.WorkEvent) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+func (s *Service) writeWorkEvent(ctx context.Context, st workStore, e db.WorkEvent) {
+	ctx, cancel := context.WithTimeout(ctx, db.BackgroundWriteTimeout)
 	defer cancel()
 	if err := st.AddWorkEvent(ctx, e); err != nil {
 		s.logf("work: event: %v", err)
@@ -653,9 +682,17 @@ func (s *Service) putWork(_ context.Context, e db.SessionWork) {
 	s.work.init()
 	key := [2]string{e.MachineID, e.SessionID}
 	current := s.work.entries[key]
-	if current != nil && (current.Work.Deferred || current.Work.RetiredAt != nil) && current.TurnAt.Equal(e.TurnAt) {
+	if current != nil && workRetiredForTurn(current.Work, e.TurnAt) {
+		_, out := s.work.cards[e.InteractionID]
+		delete(s.work.cards, e.InteractionID)
+		s.work.mu.Unlock()
+		if out {
+			s.publishSoon()
+		}
+		return
+	}
+	if current != nil && current.Work.Deferred && current.TurnAt.Equal(e.TurnAt) {
 		e.Work.Deferred = true
-		e.Work.RetiredAt, e.Work.RetiredTurnAt = current.Work.RetiredAt, current.Work.RetiredTurnAt
 		e.InteractionID, e.Work.InteractionID, e.WakeAt, e.Work.WakeAt = "", "", nil, nil
 	}
 	old, out := s.supersededCardLocked(current, e)
@@ -698,14 +735,14 @@ func (s *Service) cardSuperseded(e db.SessionWork, id string, out bool) {
 	s.workEvent(e.MachineID, e.SessionID, "withdrawn", map[string]any{"by": "turn"})
 }
 
-// putTriageWork commits a scheduled external wait only if no session activity
-// arrived while triage was reading its transcript.
+// putTriageWork commits work that can trigger an automatic action only if no
+// session activity arrived during triage.
 func (s *Service) putTriageWork(e db.SessionWork, generation uint64) bool {
 	key := [2]string{e.MachineID, e.SessionID}
 	s.work.mu.Lock()
 	s.work.init()
 	current := s.work.entries[key]
-	retired := current != nil && current.Work.RetiredAt != nil && (current.Work.RetiredTurnAt == nil || !e.TurnAt.After(current.Work.RetiredTurnAt.Add(2*time.Second)))
+	retired := current != nil && workRetiredForTurn(current.Work, e.TurnAt)
 	if s.work.generation[key] != generation || current != nil && (current.TurnAt.After(e.TurnAt) || retired || current.Work.Deferred && current.TurnAt.Equal(e.TurnAt)) {
 		s.work.mu.Unlock()
 		return false
@@ -766,8 +803,8 @@ func (s *Service) workReport(ctx context.Context) *WorkReport {
 		if !workShown(&e.Work) {
 			continue // unsure: nothing shown
 		}
-		if !r.On && !transientPending(e.Work) {
-			continue // triage off: only a "Continue" on its way is told (fleet_work.go)
+		if !r.On && !transientReported(e.Work) {
+			continue // triage off: report only mechanical retries and their stopped failures
 		}
 		w := e.Work
 		w.CI, w.RetiredAt, w.RetiredTurnAt, w.CloseoutAsk = nil, nil, nil, "" // internal state stays in the manager's store

@@ -90,9 +90,6 @@ func (s *Service) pageCallerOf(ctx context.Context, machine, session string, lis
 	if machine == "" || session == "" {
 		return pageCaller{}, refusePage("only an assistant conversation makes dashboards.")
 	}
-	if s.isWorkMachine(machine) {
-		return pageCaller{}, refusePage("a conversation on a work computer does not make dashboards.")
-	}
 	if _, guest, err := s.guestOf(ctx, machine, session); err != nil || guest {
 		return pageCaller{}, refusePage("a meeting guest does not make dashboards.")
 	}
@@ -203,6 +200,7 @@ type pageToolInput struct {
 	Icon      string          `json:"icon"`
 	Why       string          `json:"why"`
 	View      json.RawMessage `json:"view"`
+	FromView  json.RawMessage `json:"from_view"`
 	Watch     json.RawMessage `json:"watch"`
 	Reading   json.RawMessage `json:"reading"`
 	Items     json.RawMessage `json:"items"`
@@ -217,6 +215,9 @@ func (s *Service) toolPage(ctx context.Context, machine, self string, args json.
 	var in pageToolInput
 	if err := json.Unmarshal(args, &in); err != nil {
 		return "", fmt.Errorf("invalid arguments: %w", err)
+	}
+	if len(in.FromView) != 0 && in.Action != "create" {
+		return "", errors.New("from_view: only page create accepts a source card")
 	}
 	if task, ok, err := s.pageRoutineTaskFor(ctx, machine, self); err != nil {
 		return "", err
@@ -342,15 +343,21 @@ func (s *Service) pageCreate(ctx context.Context, st pageStore, callMachine stri
 	}
 	var v *wire.View
 	var stored json.RawMessage
-	if hasNonNullJSON(in.View) || watch == nil {
-		v, stored, err = parsePageView(in.View)
-		if err != nil {
-			return "", err
+	views, err := s.viewsStore()
+	if err != nil {
+		return "", err
+	}
+	switch {
+	case len(in.FromView) != 0:
+		if len(in.View) != 0 {
+			return "", errors.New("from_view: choose either a source card or an explicit view")
 		}
-	} else {
+		v, stored, err = s.pageFromCard(ctx, st, views, c, in.FromView)
+	case hasNonNullJSON(in.View) || watch == nil:
+		v, stored, err = parsePageView(in.View)
+	default:
 		stored = json.RawMessage(`{}`)
 	}
-	views, err := s.viewsStore()
 	if err != nil {
 		return "", err
 	}
@@ -726,7 +733,7 @@ func readOnlySection(sec wire.Section) (wire.Section, bool) {
 			continue
 		}
 		e.Action, e.Button, e.Actions, e.Buttons = nil, nil, nil, nil
-		e.Expand, e.Load, e.Comment, e.Reply, e.Context, e.MarkViewed, e.Draft = nil, nil, nil, nil, nil, nil, nil
+		e.Expand, e.Load, e.Comment, e.Reply, e.Context, e.MarkViewed, e.Draft, e.Navigate = nil, nil, nil, nil, nil, nil, nil, nil
 		e.Crumbs, e.Threads = nil, nil
 		e.Tiles = slices.Clone(e.Tiles)
 		for i := range e.Tiles {
@@ -761,7 +768,7 @@ func (s *Service) showView(ctx context.Context, st viewStore, machine, conversat
 	if err := st.CreateAssistantView(ctx, row, feed); err != nil {
 		return wire.AssistantView{}, err
 	}
-	s.event(ctx, map[string]any{"type": "assistant_feed", "conversation": conversation, "item": FeedItem{ID: feed.ID, Conversation: conversation, At: at, Kind: feedView, Ref: row.ID, Body: body}})
+	s.broadcastFeedItem(ctx, conversation, FeedItem{ID: feed.ID, Conversation: conversation, At: at, Kind: feedView, Ref: row.ID, Body: body})
 	s.viewChanged(out)
 	return out, nil
 }

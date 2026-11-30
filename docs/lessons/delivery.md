@@ -15,7 +15,7 @@ What made it into the product is in `docs/assistant/todos.md` ("Delivery") (#330
 
 - **Done = shipped and tested, with readings attached**: say so when dispatching (the hub automatically appends the delivery standard to non-read-only tasks). Work that stops at PR / merge must say which gate it is stuck at and who clears it; off-by-default features must state how to enable them.
   When the hub judges completion it also judges delivery: it closes only tasks that shipped or never involved shipping, and keeps the rest open with the blocker written on the to-do.
-- **Fixed format for the last line**: `交付：…；卡点：…；谁来解：…` (Delivery: …; Blocker: …; Who clears it: …). A model reading natural language is easily fooled by "merged"; a fixed line gives both the judgment and the statistics something solid. When the model's claim contradicts this line, the evidence in the body wins.
+- **Record delivery through tools and forge checks** (#18464). The old reply format let quoted or stale text change delivery. Keep the Agent's prose as context. Use the bound PR, observed release evidence, and the explicit completion mode for decisions.
 - **Batch the items waiting on the user**: the hub groups tasks where "who clears it = the user", the assistant lists them to the user at once, the user approves in one sentence, and the assistant then tells each Agent. Do not let every Agent raise its own question.
 - **Chase work blocked elsewhere**: for CI queues, waiting on people and the like, first try to clear it yourself (rerun once, switch machines); if you cannot, say who can. Follow-up belongs to the main chat's supervisor (#3124); the `gate` recorded when judging delivery is its input.
 - **Count infrastructure work separately**: tasks that fix the Agents' own runtime environment get a cap. After half a day, stop and change course (another machine, another model, handle it manually) so it does not crowd out real requirements.
@@ -39,9 +39,14 @@ message id rather than only counting posts.
 
 The final handoff alone misses progress while an agent still works or waits on background jobs. Observe complete assistant replies from session lists and followed items too, but never use user text, tool output or partial deltas as delivery evidence. Skip list snippets ending in an ellipsis and items marked with `FullSize`; never fetch full transcripts in the session-list event queue. Final handoffs and complete followed items supply the missing evidence. Keep list-row deduplication to avoid repeated deploy checks.
 
-A pending plan-approval card is reliable; `working` and a reply mentioning a plan are not. Show plan as a temporary view of a pending `IxPlan`, and recompute it when agent ownership changes, including the old task. Stored progress is forward-only, including delivery writes; only an explicit review can withdraw verification. Run the deploy gate before applying stored delivery to an unconfirmed keyword guess, and never cap a confirmed deploy with old delivery. Record explicit verification only after acceptance is saved, not when a supervisor submits `accepted` while the owner still needs to verify. Default to code unless read-only or the acceptance criteria explicitly describe non-code work without code wording.
+A pending plan-approval card is reliable; `working` and a reply mentioning a plan are not. Show plan as a temporary view of a pending `IxPlan`, and recompute it when agent ownership changes, including the old task. Delivery writes leave the stage independent. Stored progress is forward-only. Only an explicit review can withdraw verification. Run the deploy gate before applying stored delivery to an unconfirmed keyword guess, and never cap a confirmed deploy with old delivery. Record explicit verification only after acceptance is saved, not when a supervisor submits `accepted` while the owner still needs to verify. Default to code unless read-only or the acceptance criteria explicitly describe non-code work without code wording.
 
-Every path that closes a task has to apply the delivery rule, not only the judge's finish: a supervisor's `task_review accepted` used to close a task with an open draft PR while `done_needs_delivery` was on and the stage ledger already said "not in the running hub" (#6428). Acceptance criteria that only ask for a PR do not override the switch.
+Every path that closes a task has to apply the delivery rule, not only the judge's finish: a supervisor's `task_review accepted` used to close a task with an open draft PR while `done_needs_delivery` was on and the stage ledger already said "not in the running hub" (#6428). Set `completion_mode` to `draft` or `ready` when the task ends at a PR.
+
+Keep a reported wait independent from delivery evidence (#17256). A PR can merge while a task still waits for a
+decision, translation or publication window. Match the exact linked PR (and check its observed head) before treating
+an external wait as CI. Apply build observations to the linked PR under the stage lock so a delayed comparison
+cannot mark a different delivery live.
 
 ## Not done yet
 
@@ -64,3 +69,31 @@ Develop after the task was accepted. Words that only name what is read or used (
 - From words, take only a change asked for outright, outside conditional and negated sentences, and let a doubt read
   general: a missing strip costs nothing until the change appears; a strip on work that changes no code never moves.
 - Finished work needs an ending the strip can show without claiming a step: Done after the steps taken, not Verified.
+
+## A stage PR is a saved delivery link too (#17788)
+
+`setTaskStage` saves every stage PR as a repository link with the default role, and the store keeps an explicit
+`delivery` role as the same empty value. So on Postgres, "the task has a saved delivery PR" holds for every task with a
+stage PR. #17714 skipped closeout recovery whenever a saved delivery link existed. That turned recovery and the non-PR
+cleanup off on every real hub, and an issue number recorded as a PR blocked acceptance with a 404 again (#8248). The
+memory store has no repository store, so only the Postgres cases showed it, and the PR's `-run` filter selected tests by
+name and missed them.
+
+- Store explicit delivery intent on the link (#17792). Stage equality is a recovery fallback for rows without
+  provenance, and stage mirrors can still be cleaned up. A deliberately bound PR keeps its delivery gate even when
+  its URL also appears in the current or earlier stage record. Preserve the binding through report replays and
+  title edits, and check for it again before cleanup in case the link changed during forge verification.
+- When a change reads saved links, run the Postgres cases of every test file that reaches that gate on the hub. A name
+  pattern such as `.*Delivery` is not enough.
+
+## Reconcile every delivery projection after a link edit (#18796)
+
+A `reference` role on the canonical repository link does not by itself clean an older stage mirror or a post-closure
+subscription. Polling, readiness and briefing code must share one exclusion rule, including normalized `seen_urls`
+receipts that prove a previously saved link was removed. Compare the saved set before legacy import with the committed
+set when pruning stage history; otherwise the import itself makes every old stage PR look like an explicit demotion.
+Keep valid default-role delivery bindings and unrelated legacy stage PRs untouched.
+
+A satisfied dependency is another delivery projection, not an immutable fact. If removing the merged-delivery evidence
+leaves the prerequisite open, revalidate it at the readiness boundary and reopen only eligible unfinished, unstarted
+dependents into a new epoch. Completed prerequisites and started or completed dependents keep their old round.

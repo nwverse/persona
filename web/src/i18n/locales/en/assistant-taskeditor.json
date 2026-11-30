@@ -110,7 +110,7 @@
   "cron_checking": "Checking…",
   "cron_next": "Next runs ({zone})",
   "cron_examples": "Examples",
-  "execution_options": "Execution options",
+  "execution_options": "Advanced",
   "execution_inheritance": "Empty choices follow Main chat. Choosing another agent uses that agent’s model and thinking defaults. These choices apply only to this task.",
   "execution_computer": "Computer",
   "computer_default": "Follow Assistant · {name}",
@@ -128,12 +128,14 @@
   "conversation_new": "Started a new task conversation",
   "conversation_changed": "The previous conversation was incompatible or unavailable",
   "directory_follow": "Follow Assistant · default directory",
-  "follow_assistant": "Follow Assistant",
-  "follow_launcher": "Agent default",
+  "follow_assistant": "Follow main chat",
+  "follow_launcher": "Follow launcher default",
   "daily_hint_zone": "{days} at {time}, in {zone} time.",
   "cron_hint_named": "Minute, hour, day of month, month, day of week, in {zone} time. When both day fields are set, a day matching either runs.",
   "input_hint": "Use @ for files and skills, or / for skills and saved prompts. Each run uses the current selection.",
   "input_loading": "Checking the task’s computer and working directory…",
   "input_unsupported": "File and skill selections are unavailable with these execution settings. You can still use text and reusable prompts.",
-  "input_changed": "This file belongs to a different computer, folder or agent. Remove it and select it again."
+  "input_changed": "This file belongs to a different computer, folder or agent. Remove it and select it again.",
+  "plan_edit_discard_body": "Your edits to this plan will be lost.",
+  "plan_edit_discard_action": "Discard"
 }

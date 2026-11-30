@@ -103,9 +103,12 @@ func TestEveryEventTopicHasItsScopeSettled(t *testing.T) {
 		"todo.decision":             ScopeTodosRead,
 		"leader.changed":            ScopeLeadersRead,
 		"leader.report":             ScopeLeadersRead,
+		"placement.pending":         ScopeTasksSchedule,
+		"lark.messages":             ScopeLarkMessagesRead,
 		"inbox.changed":             "",
 		"agent.needs_you":           "",
 		"agent.finished":            "",
+		"agent.changed":             ScopeAgentsRead,
 	}
 	for topic := range EventTopics {
 		scope, ok := want[topic]

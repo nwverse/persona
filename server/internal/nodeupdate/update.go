@@ -18,6 +18,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/osproc"
@@ -43,6 +44,9 @@ type Check struct {
 	Program string `json:"program,omitempty"`
 	// ResidentHandover says this image can consume a same-PID listener/run-lock descriptor ticket after exec.
 	ResidentHandover bool `json:"resident_handover,omitempty"`
+	// SocketHandover says this image also adopts node.sock's and runtime.sock's listeners from such an exec
+	// (PERSONA_NODE_HANDOVER_SOCKETS, node/sockkeep.go). An image without it is never handed them: it binds both anew.
+	SocketHandover bool `json:"socket_handover,omitempty"`
 	// AdoptionMarker says startup understands a confirmation record for an executable installed externally.
 	AdoptionMarker bool `json:"adoption_marker,omitempty"`
 }
@@ -55,6 +59,7 @@ type upload struct {
 	At               time.Time
 	Accepted         bool
 	Restarted        bool
+	HandoverArmed    bool
 	PreflightErr     error
 	AdoptionDeadline time.Time
 }
@@ -103,28 +108,78 @@ type Manager struct {
 	exe                     string
 	identity                os.FileInfo
 	version                 string
+	launchd                 bool
 	reason                  string
 	needsRestart            bool
 	upload                  *upload
+	lastFailedID            string
+	lastFailedErr           error
 	restart                 func(string)
 	timer                   *time.Timer
 	sweep                   *time.Timer
-	closed                  bool
+	closed                  atomic.Bool
 	requireResidentHandover bool
 	signer                  Signer
 	logf                    func(format string, args ...any)
 	// Tests can shorten deadlines without modifying the production environment.
-	timeout    time.Duration
-	startWatch func(string, string, string) error
+	timeout      time.Duration
+	startWatch   func(string, string, string) error
+	drainMu      sync.Mutex
+	drainCancel  context.CancelFunc
+	drainDone    chan struct{}
+	activeDrains atomic.Int32
+}
+
+var currentExecutable = os.Executable
+
+// SetTimeoutForTest overrides the confirmation timeout on a Manager constructed by New.
+// Intended for isolated fixture tests; production always uses ConfirmTimeout.
+func (m *Manager) SetTimeoutForTest(d time.Duration) {
+	if m == nil || d <= 0 {
+		return
+	}
+	m.mu.Lock()
+	m.timeout = d
+	m.mu.Unlock()
+}
+
+func (m *Manager) confirmTimeout() time.Duration {
+	if m.timeout > 0 {
+		return m.timeout
+	}
+	return ConfirmTimeout
+}
+
+// PendingTarget returns the target version of an accepted upload transaction, or "".
+func (m *Manager) PendingTarget(id string) string {
+	if m == nil || id == "" {
+		return ""
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.upload != nil && m.upload.ID == id {
+		return m.upload.Spec.Version
+	}
+	return ""
 }
 
 // New resolves the actual running file once. The executable is never inferred
 // from HOME, PATH, an attach socket, or the spelling of argv[0]. The restart callback receives the accepted upload ID.
 func New(version string, restart func(string), opts Options) *Manager {
-	m := &Manager{version: version, restart: restart, timeout: ConfirmTimeout, startWatch: startWatchdog, requireResidentHandover: opts.RequireResidentHandover, signer: opts.Signer, logf: opts.Logf}
+	return newManager(version, "", restart, opts)
+}
+
+// NewForTest constructs a Manager bound to an explicit executable path instead of os.Executable.
+// Intended for isolated cross-package tests; production always uses New.
+func NewForTest(version, exe string, restart func(string), opts Options) *Manager {
+	return newManager(version, exe, restart, opts)
+}
+
+func newManager(version, exe string, restart func(string), opts Options) *Manager {
 	xpc := os.Getenv("XPC_SERVICE_NAME")
 	systemd := runtime.GOOS == "linux" && os.Getenv("INVOCATION_ID") != ""
 	launchd := runtime.GOOS == "darwin" && xpc != "" && xpc != "0"
+	m := &Manager{version: version, launchd: launchd, restart: restart, timeout: ConfirmTimeout, startWatch: startWatchdog, requireResidentHandover: opts.RequireResidentHandover, signer: opts.Signer, logf: opts.Logf}
 	// A declared supervisor counts only where the detached watchdog works and the node can restart onto the new file:
 	// in place (exec) on Linux and macOS, through the supervisor's restart on Windows (Restart).
 	declared := opts.Supervised && (runtime.GOOS == "linux" || runtime.GOOS == "darwin" || runtime.GOOS == "windows")
@@ -154,7 +209,10 @@ func New(version string, restart func(string), opts Options) *Manager {
 			return m
 		}
 	}
-	exe, err := os.Executable()
+	var err error
+	if exe == "" {
+		exe, err = currentExecutable()
+	}
 	if err == nil {
 		exe, err = filepath.EvalSymlinks(exe)
 	}
@@ -166,13 +224,17 @@ func New(version string, restart func(string), opts Options) *Manager {
 		return m
 	}
 	m.exe = exe
-	m.identity, err = os.Stat(exe)
-	if err != nil || !m.identity.Mode().IsRegular() {
+	m.identity, err = executableInfo(exe)
+	if err != nil {
 		m.reason = "常驻 node 的执行文件不可用"
 		return m
 	}
 	if restart == nil {
 		m.reason = "常驻 node 未提供进程重启入口"
+		return m
+	}
+	if launchd && inAppBundle(exe) {
+		m.reason = macAppBundleUpdate
 		return m
 	}
 	if err := m.recover(); err != nil {
@@ -244,6 +306,8 @@ func (m *Manager) Begin(p proto.NodeUpdateBeginParams) (proto.NodeUpdateBeginRes
 		_ = os.Remove(path)
 		return proto.NodeUpdateBeginResult{}, err
 	}
+	m.lastFailedID = ""
+	m.lastFailedErr = nil
 	m.upload = &upload{ID: hex.EncodeToString(random[:]), Spec: p, Path: path, At: time.Now()}
 	m.armExpiryLocked()
 	return proto.NodeUpdateBeginResult{ID: m.upload.ID}, nil
@@ -299,6 +363,9 @@ func (m *Manager) Commit(ctx context.Context, id string, idle func() error) (pro
 	m.expireLocked()
 	u := m.upload
 	if u == nil || u.ID != id {
+		if m.lastFailedID == id && m.lastFailedErr != nil {
+			return proto.NodeUpdateCommitResult{}, m.lastFailedErr
+		}
 		return proto.NodeUpdateCommitResult{}, errors.New("unknown or expired node upload")
 	}
 	result := proto.NodeUpdateCommitResult{ID: id, Accepted: true}
@@ -310,6 +377,10 @@ func (m *Manager) Commit(ctx context.Context, id string, idle func() error) (pro
 	}
 	if u.Offset != u.Spec.Size {
 		return proto.NodeUpdateCommitResult{}, errors.New("node executable upload is incomplete")
+	}
+	checked, err := executableInfo(m.exe)
+	if err != nil {
+		return proto.NodeUpdateCommitResult{}, err
 	}
 	// The hub sends the kind of program the node runs (devices/deploy.go nodeBinary); this keeps a personad that may
 	// run a hub or a manager too from becoming persona-node all the same.
@@ -331,29 +402,47 @@ func (m *Manager) Commit(ctx context.Context, id string, idle func() error) (pro
 		if err := checkPendingSwap(m.exe); err != nil {
 			return err
 		}
-		if m.identity != nil {
-			current, err := os.Lstat(m.exe)
-			if err != nil {
+		current, err := executableInfo(m.exe)
+		if err != nil {
+			return err
+		}
+		// Validate the program kind again if another installer changed the file during staging.
+		if !sameFileState(checked, current) {
+			if err := update.CheckReplace(m.exe, u.Path); err != nil {
 				return err
-			}
-			if !os.SameFile(m.identity, current) {
-				return m.adoptInstalled(ctx, u, newHash, current, check.AdoptionMarker, idle)
 			}
 		}
 		oldHash, err := fileHash(m.exe)
 		if err != nil {
 			return err
 		}
+		if err := checkFileState(m.exe, current); err != nil {
+			return err
+		}
+		drifted := m.identity != nil && !os.SameFile(m.identity, current)
+		if drifted && (oldHash == newHash || oldHash == u.Spec.SHA256) {
+			return m.adoptInstalled(ctx, u, newHash, oldHash, current, check.AdoptionMarker, idle)
+		}
 		backup := backupPath(m.exe, id)
 		if err := copyFile(m.exe, backup); err != nil {
 			return err
+		}
+		from := m.version
+		if drifted {
+			// Startup releases the rollback barrier when the restored version runs.
+			// The backup can hold a different version from this still-running node.
+			from, err = rollbackVersion(ctx, backup, oldHash, u.Spec.Version)
+			if err != nil {
+				_ = os.Remove(backup)
+				return err
+			}
 		}
 		birth, err := processStart(os.Getpid())
 		if err != nil {
 			_ = os.Remove(backup)
 			return err
 		}
-		p := pending{ID: id, Exe: m.exe, Backup: backup, Stage: stage, Version: u.Spec.Version, From: m.version, OldHash: oldHash, NewHash: newHash, PID: os.Getpid(), ProcessStart: birth, ProcessPrecise: osproc.Identify(os.Getpid()).Start, Deadline: time.Now().Add(m.timeout)}
+		p := pending{ID: id, Exe: m.exe, Backup: backup, Stage: stage, Version: u.Spec.Version, From: from, OldHash: oldHash, NewHash: newHash, PID: os.Getpid(), ProcessStart: birth, ProcessPrecise: osproc.Identify(os.Getpid()).Start, Deadline: time.Now().Add(m.timeout)}
 		p.SupervisorPID, p.SupervisorStart = supervisorOf()
 		if err := savePending(p); err != nil {
 			_ = os.Remove(backup)
@@ -374,7 +463,11 @@ func (m *Manager) Commit(ctx context.Context, id string, idle func() error) (pro
 		// deployment (a plain copy, a package manager) never takes it. The swap
 		// lands only while the installed file is still the one this transaction
 		// examined, checked through one descriptor right before the rename.
-		if err := renameStill(stage, m.exe, oldHash); err != nil {
+		err = checkFileState(m.exe, current)
+		if err == nil {
+			err = renameStill(stage, m.exe, oldHash)
+		}
+		if err != nil {
 			_ = cleanupPendingOnly(p)
 			return err
 		}
@@ -396,19 +489,27 @@ func (m *Manager) Commit(ctx context.Context, id string, idle func() error) (pro
 	return result, nil
 }
 
+func rollbackVersion(ctx context.Context, backup, oldHash, targetVersion string) (string, error) {
+	sum, err := fileHash(backup)
+	if err != nil {
+		return "", err
+	}
+	if sum != oldHash {
+		return "", errSuperseded
+	}
+	check, err := runCheck(ctx, backup)
+	if err != nil {
+		return "", fmt.Errorf("check node rollback backup: %w", err)
+	}
+	if strings.TrimSpace(check.Version) == "" || check.Version == targetVersion {
+		return "", errors.New("node rollback backup must report a version distinct from the target")
+	}
+	return check.Version, nil
+}
+
 // adoptInstalled records confirmation for a target already installed by another updater.
 // Matching the checked stage also verifies the bytes that passed its platform and self-checks.
-func (m *Manager) adoptInstalled(ctx context.Context, u *upload, newHash string, current os.FileInfo, adoptionMarker bool, idle func() error) error {
-	if !current.Mode().IsRegular() || (runtime.GOOS != "windows" && current.Mode().Perm()&0o111 == 0) {
-		return errSuperseded
-	}
-	sum, err := fileHash(m.exe)
-	if err != nil {
-		return err
-	}
-	if sum != newHash && sum != u.Spec.SHA256 {
-		return errSuperseded
-	}
+func (m *Manager) adoptInstalled(ctx context.Context, u *upload, newHash, sum string, current os.FileInfo, adoptionMarker bool, idle func() error) error {
 	// An exact upload can already meet the configured signature. Legacy targets
 	// also need that signature when configured so their startup leaves the file untouched.
 	if sum != newHash || (m.signer != nil && !adoptionMarker) {
@@ -420,13 +521,8 @@ func (m *Manager) adoptInstalled(ctx context.Context, u *upload, newHash string,
 		return err
 	}
 	// The Hub can replace the file during verification or the idle check.
-	after, err := os.Lstat(m.exe)
-	if err != nil {
+	if err := checkFileState(m.exe, current); err != nil {
 		return err
-	}
-	if !os.SameFile(current, after) || current.Mode() != after.Mode() ||
-		current.Size() != after.Size() || !current.ModTime().Equal(after.ModTime()) {
-		return errSuperseded
 	}
 	deadline := time.Now().Add(m.timeout)
 	if adoptionMarker {
@@ -474,13 +570,270 @@ func (m *Manager) ResponseWritten(id string) {
 	restart(id)
 }
 
-// PreflightFailed records why a committed reload could not proceed so a repeated commit returns the same error.
-// The installed file and transaction marker still belong to the rollback watchdog.
-func (m *Manager) PreflightFailed(id string, err error) {
+// BeginDrain marks an accepted update transaction as draining active work prior to handover/exec and
+// keeps the marker deadline alive while the resident process drains. This prevents both current watchdogs
+// (via Draining) and older backup watchdogs (via sliding Deadline) from rolling back a legitimate long drain,
+// while preserving #15708 adoption semantics without ever creating a backup or watchdog for adopted binaries.
+func (m *Manager) BeginDrain(id string) error {
+	if m == nil || id == "" {
+		return nil
+	}
+	m.drainMu.Lock()
+	defer m.drainMu.Unlock()
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	if m.closed.Load() || m.upload == nil || m.upload.ID != id || !m.upload.Accepted || m.upload.HandoverArmed {
+		m.mu.Unlock()
+		return nil
+	}
+	exe := m.exe
+	timeout := m.confirmTimeout()
+	adopted := !m.upload.AdoptionDeadline.IsZero()
+	if adopted {
+		m.upload.AdoptionDeadline = time.Now().Add(timeout)
+	}
+	m.mu.Unlock()
+	m.stopDrainLocked()
+	if exe == "" {
+		return nil
+	}
+	if err := locked(exe, func() error {
+		if m.closed.Load() {
+			return nil
+		}
+		p, err := loadPending(markerPath(exe))
+		if os.IsNotExist(err) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if p.ID != id {
+			return nil
+		}
+		if !p.Adopted {
+			p.Draining = true
+		}
+		p.Deadline = time.Now().Add(timeout)
+		return savePending(p)
+	}); err != nil {
+		return err
+	}
+	interval := min(max(timeout/3, 25*time.Millisecond), 30*time.Second)
+	dctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	m.mu.Lock()
+	if m.closed.Load() || m.upload == nil || m.upload.ID != id || !m.upload.Accepted || m.upload.HandoverArmed {
+		m.mu.Unlock()
+		cancel()
+		return nil
+	}
+	m.drainCancel, m.drainDone = cancel, done
+	m.activeDrains.Add(1)
+	m.mu.Unlock()
+	go func() {
+		defer close(done)
+		defer m.activeDrains.Add(-1)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-dctx.Done():
+				return
+			case <-ticker.C:
+			}
+			if adopted {
+				m.mu.Lock()
+				if m.upload != nil && m.upload.ID == id && !m.upload.AdoptionDeadline.IsZero() {
+					m.upload.AdoptionDeadline = time.Now().Add(timeout)
+				}
+				m.mu.Unlock()
+			}
+			keep := true
+			_ = locked(exe, func() error {
+				p, err := loadPending(markerPath(exe))
+				if err != nil || p.ID != id || (!p.Draining && !p.Adopted) {
+					keep = false
+					return nil
+				}
+				p.Deadline = time.Now().Add(timeout)
+				return savePending(p)
+			})
+			if !keep && !adopted {
+				return
+			}
+		}
+	}()
+	return nil
+}
+
+func (m *Manager) stopDrain() {
+	if m == nil {
+		return
+	}
+	m.drainMu.Lock()
+	defer m.drainMu.Unlock()
+	m.stopDrainLocked()
+}
+
+func (m *Manager) stopDrainLocked() {
+	m.mu.Lock()
+	cancel, done := m.drainCancel, m.drainDone
+	m.drainCancel, m.drainDone = nil, nil
+	m.mu.Unlock()
+	if cancel != nil {
+		cancel()
+		<-done
+	}
+}
+
+// ArmHandover ends pre-exec draining and anchors the rollback confirmation deadline to handover/exec.
+// For adopted installations (#15708), it refreshes the adoption confirmation deadline without touching rollback state.
+func (m *Manager) ArmHandover(id string) error {
+	if m == nil || id == "" {
+		return nil
+	}
+	m.drainMu.Lock()
+	defer m.drainMu.Unlock()
+	m.mu.Lock()
+	if m.upload != nil && m.upload.ID != id {
+		m.mu.Unlock()
+		return nil
+	}
+	exe := m.exe
+	timeout := m.confirmTimeout()
+	if u := m.upload; u != nil && u.ID == id {
+		u.HandoverArmed = true
+		if !u.AdoptionDeadline.IsZero() {
+			u.AdoptionDeadline = time.Now().Add(timeout)
+		}
+	}
+	m.mu.Unlock()
+	m.stopDrainLocked()
+	if exe == "" {
+		return nil
+	}
+	return locked(exe, func() error {
+		p, err := loadPending(markerPath(exe))
+		if os.IsNotExist(err) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if p.ID != id {
+			return nil
+		}
+		p.Draining = false
+		p.Deadline = time.Now().Add(timeout)
+		return savePending(p)
+	})
+}
+
+// RollbackKeepCurrent immediately stops pre-exec draining, restores the previous executable if the staged
+// candidate already replaced it on disk, and removes the transaction marker so any running watchdog
+// exits cleanly without sending SIGKILL to the healthy resident node.
+func (m *Manager) RollbackKeepCurrent(id string) error {
+	if m == nil || id == "" {
+		return nil
+	}
+	m.drainMu.Lock()
+	defer m.drainMu.Unlock()
+	m.mu.Lock()
+	if m.upload != nil && m.upload.ID != id {
+		m.mu.Unlock()
+		return nil
+	}
+	exe := m.exe
+	timeout := m.confirmTimeout()
+	version := m.version
+	if u := m.upload; u != nil && u.ID == id {
+		u.HandoverArmed = true
+	}
+	m.mu.Unlock()
+	m.stopDrainLocked()
+	var freshID os.FileInfo
+	finishUpload := func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if freshID != nil {
+			m.identity = freshID
+		}
+		if u := m.upload; u != nil && u.ID == id {
+			if u.PreflightErr != nil {
+				m.lastFailedID = u.ID
+				m.lastFailedErr = u.PreflightErr
+			}
+			m.clearLocked()
+		}
+	}
+	if exe == "" {
+		finishUpload()
+		return nil
+	}
+	if err := locked(exe, func() error {
+		p, err := loadPending(markerPath(exe))
+		if os.IsNotExist(err) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if p.ID != id {
+			return nil
+		}
+		if p.Adopted {
+			return cleanup(p)
+		}
+		armFallback := func() {
+			p.Draining = false
+			p.Deadline = time.Now().Add(timeout)
+			_ = savePending(p)
+		}
+		sum, err := fileHash(p.Exe)
+		if err != nil {
+			armFallback()
+			return err
+		}
+		restored := false
+		if sum == p.NewHash {
+			if err := restore(p); err != nil {
+				if !errors.Is(err, errSuperseded) {
+					armFallback()
+					return err
+				}
+			} else {
+				restored = true
+			}
+		}
+		if err := cleanup(p); err != nil {
+			return err
+		}
+		if restored && p.From == version {
+			if info, err := executableInfo(exe); err == nil {
+				freshID = info
+			}
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	finishUpload()
+	return nil
+}
+
+// PreflightFailed records why a committed reload could not proceed so a repeated commit of that same ID returns
+// the same error, then immediately restores the prior executable and clears the watchdog via RollbackKeepCurrent.
+func (m *Manager) PreflightFailed(id string, err error) {
+	if m == nil || id == "" {
+		return
+	}
+	m.mu.Lock()
 	if u := m.upload; u != nil && u.ID == id && u.Restarted {
 		u.PreflightErr = err
+	}
+	m.mu.Unlock()
+	if rbErr := m.RollbackKeepCurrent(id); rbErr != nil {
+		m.logSign("node update: rollback keep current failed: %v", rbErr)
 	}
 }
 
@@ -535,8 +888,7 @@ func (m *Manager) Confirm(version string) error {
 // Close removes abandoned uploads; an accepted transaction belongs to the watchdog.
 func (m *Manager) Close() {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.closed = true
+	m.closed.Store(true)
 	if m.sweep != nil {
 		m.sweep.Stop()
 	}
@@ -546,6 +898,10 @@ func (m *Manager) Close() {
 	if m.upload != nil && !m.upload.Accepted {
 		m.clearLocked()
 	}
+	m.mu.Unlock()
+	m.drainMu.Lock()
+	m.stopDrainLocked()
+	m.drainMu.Unlock()
 }
 
 func (m *Manager) expireLocked() {
@@ -578,7 +934,7 @@ func (m *Manager) armSweepLocked() {
 	m.sweep = time.AfterFunc(UploadTTL, func() {
 		m.mu.Lock()
 		defer m.mu.Unlock()
-		if m.closed {
+		if m.closed.Load() {
 			return
 		}
 		m.expireLocked()
@@ -674,8 +1030,54 @@ func fileHash(path string) (string, error) {
 // someone else's now and must be left in place, the transaction cleaned up.
 var errSuperseded = errors.New("node executable was replaced by another deployment")
 
+func executableInfo(path string) (os.FileInfo, error) {
+	st, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !st.Mode().IsRegular() || (runtime.GOOS != "windows" && st.Mode().Perm()&0o111 == 0) {
+		return nil, errSuperseded
+	}
+	if runtime.GOOS != "windows" {
+		return st, nil
+	}
+	// A Windows path stat defers reading the file ID until SameFile. Capture
+	// the ID from a handle while this path still names the inspected file.
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	snapshot, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !sameFileState(st, snapshot) {
+		return nil, errSuperseded
+	}
+	return snapshot, nil
+}
+
+func sameFileState(a, b os.FileInfo) bool {
+	return a.Mode() == b.Mode() && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime()) && os.SameFile(a, b)
+}
+
+func checkFileState(path string, expected os.FileInfo) error {
+	st, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return errSuperseded
+	}
+	if err != nil {
+		return err
+	}
+	if !sameFileState(expected, st) {
+		return errSuperseded
+	}
+	return nil
+}
+
 // renameStill replaces dst with src only while dst is still the file whose
-// sha256 is want. The file's inode, size and modification time are snapshotted
+// sha256 is want. The file's inode, mode, size and modification time are snapshotted
 // before and rechecked after the hash is read through one open descriptor, and
 // once more against the path immediately before the rename, so a deployment
 // that renamed dst into place or rewrote it in place (cp never takes the
@@ -684,6 +1086,10 @@ var errSuperseded = errors.New("node executable was replaced by another deployme
 // adjacent syscalls. The descriptor is closed before the rename: Windows will not
 // rename a file over one this process holds open.
 func renameStill(src, dst, want string) error {
+	current, err := executableInfo(dst)
+	if err != nil {
+		return err
+	}
 	f, err := os.Open(dst)
 	if err != nil {
 		return err
@@ -692,6 +1098,9 @@ func renameStill(src, dst, want string) error {
 	before, err := f.Stat()
 	if err != nil {
 		return err
+	}
+	if !sameFileState(current, before) {
+		return errSuperseded
 	}
 	sum := sha256.New()
 	if _, err := io.Copy(sum, f); err != nil {
@@ -704,16 +1113,12 @@ func renameStill(src, dst, want string) error {
 	if err != nil {
 		return err
 	}
-	if !after.ModTime().Equal(before.ModTime()) || after.Size() != before.Size() {
+	if !sameFileState(before, after) {
 		return errSuperseded
 	}
 	_ = f.Close()
-	now, err := os.Stat(dst)
-	if err != nil {
+	if err := checkFileState(dst, after); err != nil {
 		return err
-	}
-	if !os.SameFile(after, now) || !now.ModTime().Equal(after.ModTime()) || now.Size() != after.Size() {
-		return errSuperseded
 	}
 	return replaceFile(src, dst)
 }

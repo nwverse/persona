@@ -6,9 +6,11 @@
 // and lowering the record is tidying anyone can do (docs/operations/testing.md, "Count ratchets"). Comments and tests
 // don't count; a line that has to keep CJK text (it matches what someone else writes, like a hub's output) says
 // `i18n-ignore` in a comment.
-import { readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { join, relative } from "node:path";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, join, relative } from "node:path";
 import ts from "typescript";
+import { catalogFiles } from "../../i18n-catalogs";
 import { describe, expect, it } from "vitest";
 import { adminCatalog } from "../admin/catalog";
 import { FALLBACK_LANG, LANG_NAMES, LANGS, SOURCE_LANG } from "./index";
@@ -36,8 +38,9 @@ function catalogs(): Record<string, Record<string, Catalog>> {
   const out: Record<string, Record<string, Catalog>> = {};
   for (const lang of LANGS) {
     out[lang] = {};
-    for (const f of readdirSync(join(LOCALES, lang)).filter((f) => f.endsWith(".json") && !f.startsWith("_")).sort()) {
-      out[lang][f.replace(/\.json$/, "")] = JSON.parse(readFileSync(join(LOCALES, lang, f), "utf8"));
+    const meta = join(LOCALES, lang, "_meta.json");
+    for (const f of [...catalogFiles(meta, "client"), ...catalogFiles(meta, "admin")]) {
+      out[lang][basename(f, ".json")] = JSON.parse(readFileSync(f, "utf8"));
     }
   }
   return out;
@@ -125,12 +128,21 @@ function varNames(arg: ts.Expression | undefined): string[] | undefined {
   return names;
 }
 
-/** The strings an expression can be when it is written out: a literal, or either side of `cond ? "a" : "b"`. */
+/**
+ * The strings an expression can be when it is written out: a literal, either side of `cond ? "a" : "b"`, either side
+ * of `a || "b"` / `a ?? "b"` / `a && "b"`, through parentheses, `as` / `satisfies` / `!` and the comma operator's last
+ * value. Whatever is computed at run time contributes nothing.
+ */
 function literalsOf(e: ts.Expression | undefined): string[] {
   if (!e) return [];
   if (ts.isStringLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e)) return [e.text];
-  if (ts.isParenthesizedExpression(e)) return literalsOf(e.expression);
+  if (ts.isParenthesizedExpression(e) || ts.isAsExpression(e) || ts.isSatisfiesExpression(e) || ts.isNonNullExpression(e) || ts.isTypeAssertionExpression(e)) return literalsOf(e.expression);
   if (ts.isConditionalExpression(e)) return [...literalsOf(e.whenTrue), ...literalsOf(e.whenFalse)];
+  if (ts.isBinaryExpression(e)) {
+    const op = e.operatorToken.kind;
+    if (op === ts.SyntaxKind.BarBarToken || op === ts.SyntaxKind.QuestionQuestionToken) return [...literalsOf(e.left), ...literalsOf(e.right)];
+    if (op === ts.SyntaxKind.AmpersandAmpersandToken || op === ts.SyntaxKind.CommaToken) return literalsOf(e.right);
+  }
   return [];
 }
 
@@ -192,7 +204,8 @@ function scan(file: string): Scan {
     }
     if (ts.isCallExpression(n) && ts.isIdentifier(n.expression) && ours.has(n.expression.text)) {
       const a = n.arguments[0];
-      if (a && (ts.isStringLiteral(a) || ts.isNoSubstitutionTemplateLiteral(a))) out.keys.push({ line: lineOf(n) + 1, key: a.text, vars: varNames(n.arguments[1]) });
+      // Every key the first argument can be when it is written out, `t(cond ? "a" : "b")` and `t(x ?? "a")` included.
+      for (const key of literalsOf(a)) out.keys.push({ line: lineOf(n) + 1, key, vars: varNames(n.arguments[1]) });
     }
     ts.forEachChild(n, visit);
   };
@@ -240,6 +253,16 @@ describe("catalogs", () => {
         expect([...got.keys()].sort(), `${lang}/${ns}.json keys`).toEqual([...want.keys()].sort());
         for (const [k, ps] of want) expect(got.get(k), `${lang}/${ns}.json "${k}" placeholders`).toEqual(ps);
       }
+    }
+  });
+
+  it("keeps workspace template tokens literal in field hints across languages", () => {
+    for (const lang of LANGS) {
+      const hints = all[lang]["workspace-naming"];
+      const tokens = (key: string) => hints[key].match(/\{[\w-]+\}/g)?.sort();
+      expect(tokens("help_base_directory")).toEqual(["{home}"]);
+      expect(tokens("help_task_directory_template")).toEqual(["{mmdd}", "{task-id}", "{task-slug}", "{yyyy}"]);
+      expect(tokens("help_branch_template")).toEqual(["{base-branch}", "{repo}"]);
     }
   });
 
@@ -313,6 +336,32 @@ describe("code", () => {
       .filter(([f]) => !f.startsWith("admin/"))
       .flatMap(([f, s]) => s.keys.filter((k) => /^admin-/.test(k.key)).map((k) => `${f}:${k.line} ${k.key}`));
     expect(outside).toEqual([]);
+  });
+
+  // A key written inside an expression is as real as a bare one: t(uncertain ? "common.close" : "common.cancel") once
+  // reached the page as the raw text `common.close` because only bare literals were collected.
+  it("collects the keys an expression spells out, not only bare literals", () => {
+    const dir = mkdtempSync(join(tmpdir(), "catalog-scan-"));
+    const file = join(dir, "probe.tsx");
+    writeFileSync(file, [
+      'import { t } from "../i18n";',
+      'export const a = (x: boolean, y?: string) => [',
+      '  t(x ? "common.no_such_key_a" : "common.cancel"),',
+      '  t((x) ? ("common.no_such_key_b") : "common.cancel"),',
+      '  t(y || "common.no_such_key_c"), t(y ?? "common.no_such_key_d"), t("common.no_such_key_e" as string),',
+      '  t(`common.${y}`), t(y!),',
+      '];',
+    ].join("\n"));
+    try {
+      const found = scan(file).keys.map((k) => k.key);
+      expect(found).toEqual(["common.no_such_key_a", "common.cancel", "common.no_such_key_b", "common.cancel",
+        "common.no_such_key_c", "common.no_such_key_d", "common.no_such_key_e"]);
+      // and the gate below reports each written-out key that has no text
+      expect(scan(file).keys.filter((call) => !texts(call).length).map((k) => k.key)).toEqual(
+        ["common.no_such_key_a", "common.no_such_key_b", "common.no_such_key_c", "common.no_such_key_d", "common.no_such_key_e"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("only uses keys that exist", () => {

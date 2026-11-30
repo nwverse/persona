@@ -1,3 +1,4 @@
+import { machineLocation, machinePath, type MachineLocation } from "./machine-route";
 import { assistantPath } from "./compatibility";
 // A tiny history router: the hub serves index.html for every path that isn't a file.
 import { useSyncExternalStore } from "react";
@@ -5,6 +6,8 @@ import { takeOverlayEntry } from "./back-close";
 import { BASE, stripBase } from "./base";
 import { decodeURIComponentSafe } from "./uri";
 import { moduleExtensionAt, moduleKBKindAt, modulePath, moduleRouteAt } from "../core/module-host";
+import { healthReadOnlyRoute } from "./health-archive";
+import { resetSeenVisit } from "./seen-rows";
 
 // Persona's main conversation is the front door (like the app, which opens on the assistant): `/` and `/persona` open it, `/persona/<id>` is
 // one conversation, `/persona/new` starts a one-off one, and "Overview" lives at `/overview`. `/extension/<id>/<ui>` is an extension's page
@@ -19,7 +22,7 @@ export type Route =
   | { name: "persona-new" }
   // `view` is the page's `?view=chat|term`; without it the page shows what it showed last (lib/session-view.ts)
   // `at`: the message to land on (?at=<item id>, the hub's links to one message, docs/protocol/deep-links.md)
-  // `standalone`: explicit full-page open for a subagent ("Open as page", prevents redirecting back to parent panel)
+  // `standalone`: explicit full-page open for a subagent or a blocked terminal, even when the chat normally redirects
   | { name: "session"; mid: string; sid: string; view?: SessionView; work?: true; at?: string; standalone?: true }
   // one herdr tab (a slot) of a workspace; `sid` picks its pane (lib/herdr-tree.ts resolveTab)
   | { name: "tab"; mid: string; space: string; slot: string; sid?: string; view?: SessionView; work?: true; at?: string }
@@ -44,13 +47,15 @@ export type Route =
   // `manager`: whose item it is when that is another manager than the default (`?manager=`, docs/assistant/managers.md
   // "Clients"): two managers may list the same id
   | { name: "inbox"; id?: string; manager?: string }
+  // First-class Messages surface: aggregates enabled `contributes.messaging` sources, AI assistants, and coding Agents.
+  | { name: "messages"; path: string[] }
   | { name: "starred" }
   | { name: "routines" }
   | { name: "kb"; kind?: string; id?: string }
   | { name: "machines" }
-  | { name: "machine"; mid: string }
+  | ({ name: "machine"; mid: string } & MachineLocation)
   // one space of a machine by its name (lib/space-page.ts): its agents, the todos it hangs on, what can be done to it
-  | { name: "space"; mid: string; space: string }
+  | { name: "space"; mid: string; space: string; workspace?: string }
   // the terminal browser (docs/integrations/terminal.md "Standalone terminal"): every pane of every machine; `id` is the terminal opened (an agent
   // session's id, or "pane:<pane>" for a plain shell); `view` is the list beside it, `?view=sessions|terminals`
   // (lib/terminal-list.ts): without it the one this browser chose last
@@ -65,8 +70,8 @@ export type Route =
   | { name: "compare"; id: string }
   // view=calendar: the to-dos' calendar (#2029), its mode and the day it shows ("YYYY-MM-DD"); view=board: the read-only
   // progress board (#12713). Either view keeps the open to-do beside it.
-  | { name: "todos"; id?: string; view?: "calendar" | "board"; mode?: "day" | "week" | "month"; date?: string }
-  | { name: "extension"; extension: string; ui: string }
+  | { name: "todos"; id?: string; direction?: string; manager?: string; view?: "list" | "calendar" | "board"; mode?: "day" | "week" | "month"; date?: string }
+  | { name: "extension"; extension: string; ui: string; state?: string }
   // the source subscription pages (#2041), their first state in ?state=
   | { name: "subscriptions" }
   // where Feishu / Lark sends the owner back after allowing a bot's app to read as them (`?code=&state=`, the daily sync's
@@ -115,6 +120,10 @@ export function parse(path: string, search = ""): Route {
   if (p[0] === "lark-oauth" && !p[1]) return { name: "lark-oauth" };
   if (p[0] === "history") return p[1] ? { name: "history", origin: p[1] } : { name: "history" };
   const module = moduleRouteAt(p);
+  // Existing Health data has a default-panel read-only route both when its module is switched off and when a
+  // core-only build has no descriptor for it. Other absent modules keep their not-found behavior.
+  const healthArchive = healthReadOnlyRoute(p);
+  if (healthArchive) return healthArchive;
   if (module === "absent") return notFound(path, search);
   if (module) return module;
   if (p[0] === "tracks" && p[1] === "new" && !p[2]) return { name: "track-new" };
@@ -127,13 +136,21 @@ export function parse(path: string, search = ""): Route {
     const manager = p[1] ? new URLSearchParams(search).get("manager") : null;
     return manager ? { name: "inbox", id: p[1], manager } : { name: "inbox", id: p[1] };
   }
+  if (p[0] === "messages") return { name: "messages", path: p.slice(1) };
   if (p[0] === "starred" && p.length === 1) return { name: "starred" };
   if (p[0] === "routines") return { name: "routines" };
   // An entry of a kind only a feature module draws is unknown while that module is off. Existing recordings are the
   // exception: their data and Core read-only detail stay available.
   if (p[0] === "kb") return p[1] && p[1] !== "recordings" && p[2] && moduleKBKindAt(p[1]) === "absent" ? notFound(path, search) : { name: "kb", kind: p[1], id: p[2] };
-  if (p[0] === "space" && p[1] && p[2]) return { name: "space", mid: p[1], space: p[2] };
-  if (p[0] === "machines") return p[1] ? { name: "machine", mid: p[1] } : { name: "machines" };
+  if (p[0] === "space" && p[1] && p[2]) {
+    const workspace = new URLSearchParams(search).get("workspace");
+    return { name: "space", mid: p[1], space: p[2], ...(workspace && { workspace }) };
+  }
+  if (p[0] === "machines") {
+    if (!p[1]) return { name: "machines" };
+    const view = machineLocation(p, search);
+    return view ? { name: "machine", mid: p[1], ...view } : notFound(path, search);
+  }
   if (p[0] === "terminal") {
     const list = new URLSearchParams(search).get("view");
     const shown = list === "sessions" || list === "terminals" ? { view: list as "sessions" | "terminals" } : {};
@@ -147,14 +164,21 @@ export function parse(path: string, search = ""): Route {
   // /plugin/<id>/<ui>: the same page under its name before #1845 (bookmarks)
   if ((p[0] === "extension" || p[0] === "plugin") && p[1] && p[2]) {
     // a reserved id a feature module draws is unknown while the module is off (core/module-host.ts)
-    return moduleExtensionAt(p[1]) === "absent" ? notFound(path, search) : { name: "extension", extension: p[1], ui: p[2] };
+    if (moduleExtensionAt(p[1]) === "absent") return notFound(path, search);
+    const state = new URLSearchParams(search).get("state");
+    return state ? { name: "extension", extension: p[1], ui: p[2], state } : { name: "extension", extension: p[1], ui: p[2] };
   }
   if (p[0] === "todos") {
     // the link's own query (#9930): reading the page's made routeAt() on a /todos?id= link open the to-do on screen
     const q = new URLSearchParams(search);
-    const r: Route = { name: "todos", id: p[1] || q.get("id") || undefined };
-    if (q.get("view") === "board") return { ...r, view: "board" };
-    if (q.get("view") === "calendar") {
+    const id = p[1] || q.get("id") || undefined;
+    const manager = q.get("manager");
+    const direction = q.get("direction");
+    if (!id && direction) return { name: "todos", direction, ...(manager && { manager }) };
+    const r: Route = { name: "todos", id, ...(id && manager && { manager }) };
+    const view = q.get("view");
+    if (view === "board" || view === "list") return { ...r, view };
+    if (view === "calendar") {
       const mode = q.get("mode");
       const date = q.get("date");
       return {
@@ -223,6 +247,8 @@ export function routePath(r: Route): string {
       return "/assistant";
     case "inbox":
       return r.id ? `/inbox/${encodeURIComponent(r.id)}${r.manager ? `?manager=${encodeURIComponent(r.manager)}` : ""}` : "/inbox";
+    case "messages":
+      return r.path.length ? `/messages/${r.path.map(encodeURIComponent).join("/")}` : "/messages";
     case "starred":
       return "/starred";
     case "routines":
@@ -232,9 +258,9 @@ export function routePath(r: Route): string {
     case "machines":
       return "/machines";
     case "machine":
-      return `/machines/${encodeURIComponent(r.mid)}`;
+      return machinePath(r.mid, r);
     case "space":
-      return `/space/${encodeURIComponent(r.mid)}/${encodeURIComponent(r.space)}`;
+      return `/space/${encodeURIComponent(r.mid)}/${encodeURIComponent(r.space)}` + (r.workspace ? "?" + new URLSearchParams({ workspace: r.workspace }) : "");
     case "terminal": {
       const path = r.mid && r.id ? `/terminal/${encodeURIComponent(r.mid)}/${encodeURIComponent(r.id)}` : "/terminal";
       return r.view ? `${path}?view=${r.view}` : path;
@@ -253,19 +279,19 @@ export function routePath(r: Route): string {
       return `/compare/${encodeURIComponent(r.id)}`;
     case "todos": {
       const q = new URLSearchParams();
-      if (r.view === "board") {
-        q.set("view", "board");
-      } else if (r.view === "calendar") {
-        q.set("view", "calendar");
+      if (r.view) q.set("view", r.view);
+      if (r.view === "calendar") {
         if (r.mode) q.set("mode", r.mode);
         if (r.date) q.set("date", r.date);
       }
       if (r.id) q.set("id", r.id);
+      else if (r.direction) q.set("direction", r.direction);
+      if ((r.id || r.direction) && r.manager) q.set("manager", r.manager);
       const s = q.toString();
       return s ? `/todos?${s}` : "/todos";
     }
     case "extension":
-      return `/extension/${encodeURIComponent(r.extension)}/${encodeURIComponent(r.ui)}`;
+      return `/extension/${encodeURIComponent(r.extension)}/${encodeURIComponent(r.ui)}${r.state ? `?state=${encodeURIComponent(r.state)}` : ""}`;
     case "subscriptions":
       return "/subscriptions";
     case "lark-oauth":
@@ -294,15 +320,43 @@ export function withWorkView(r: Route, work: boolean): Route {
 const listeners = new Set<() => void>();
 // A replace can change a page's history state without changing its address (#12055): route readers still draw again.
 let revision = 0;
+function visitPage(): string {
+  if (typeof location === "undefined") return "";
+  const path = stripBase(location.pathname);
+  if (!path.startsWith("/s/") && !path.startsWith("/t/")) return path;
+  const route = parse(path);
+  // A sidebar session opens at /s and can resolve to a pane at /t. Both show the same Agent.
+  return (route.name === "session" || route.name === "tab") && route.sid
+    ? routePath({ name: "session", mid: route.mid, sid: route.sid })
+    : path;
+}
+let lastVisitPage = visitPage();
+
+function routeChanged() {
+  // Opening a panel or changing a view within a page keeps the reading order.
+  const page = visitPage();
+  if (page !== lastVisitPage) {
+    lastVisitPage = page;
+    resetSeenVisit(true);
+  }
+  revision++;
+  listeners.forEach((l) => l());
+}
+
 // The address Back / Forward last landed on, until a page takes it (takeReturn) or the app navigates on: a page that
 // remembers where it was scrolled puts it back only on a return, and a fresh visit starts at the top (#5133).
 let returnedTo = "";
 if (typeof addEventListener !== "undefined") {
   addEventListener("popstate", () => {
     returnedTo = location.pathname + location.search;
-    revision++;
-    listeners.forEach((l) => l());
+    routeChanged();
   });
+}
+
+/** Redirect the entry just reached by Back or Forward, keeping scroll restoration on its final URL. */
+export function replaceReturnedEntry(url: string, state: unknown) {
+  history.replaceState(state, "", url);
+  returnedTo = location.pathname + location.search;
 }
 
 /** Whether the page now at the address was reached by Back / Forward (once: the next call says no). */
@@ -319,6 +373,7 @@ export function navigate(r: Route | string, replace = false, state: Record<strin
   // the query is part of the address (/s/…?view=term): the same page with another view is somewhere else.
   // A replace still applies at the same address: reselecting a drill-down as a root clears its entry state (#12055).
   if (to === location.pathname + location.search && !replace) return;
+  if (!replace && typeof r !== "string" && r.name === "machine") state = { ...state, machineBack: location.pathname + location.search };
   returnedTo = "";
   // From inside an open overlay (a drawer's link, a sheet's action): the new page takes the overlay's entry, so Back
   // from it goes to the page under the overlay, not to a dead copy of it (#1996). A replace keeps the entry's state:
@@ -326,8 +381,16 @@ export function navigate(r: Route | string, replace = false, state: Record<strin
   if (replace) history.replaceState(state ?? history.state, "", to);
   else if (takeOverlayEntry()) history.replaceState(state, "", to);
   else history.pushState(state, "", to);
-  revision++;
-  listeners.forEach((l) => l());
+  routeChanged();
+}
+
+/** Returns the app-relative path without `?state=` when present, or null if `state` is absent. */
+export function stripExtensionState(pathname = location.pathname, search = location.search): string | null {
+  const q = new URLSearchParams(search);
+  if (!q.has("state")) return null;
+  q.delete("state");
+  const rest = q.toString();
+  return `${stripBase(pathname)}${rest ? `?${rest}` : ""}`;
 }
 
 /** The route shows this agent's chat: its own address (/s/…) or its tab's (/t/…/<sid>). */

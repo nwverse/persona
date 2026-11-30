@@ -6,6 +6,7 @@ import (
 	"maps"
 	"net/http"
 	"slices"
+	"strconv"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
@@ -22,11 +23,13 @@ import (
 // of a chat of the space. One rule (todosHidden) decides every way a to-do leaves the manager for an extension: GET
 // /api/v1/todos leaves it out (extensionRows), every route of one to-do (/api/v1/todos/{id}…) answers 404 as for a
 // to-do that does not exist, a write as a read (todoScoped), and neither todo.changed nor todo.decision is sent of it
-// (todoChangedFlush, todoDecisionVerdict); one whose verdict cannot be told yet (todoUntold) waits for it instead. A
-// to-do is hidden with any of its steps, whose asks and line its row's view carries, and with any to-do on its brief,
-// whose log and lineage its row carries, so every row an extension is shown is a device's, byte for byte; the list's
-// counts are a device's. Nor can an extension take a run in the space, or one off a to-do it is not shown, onto one of
-// its own (todoTakeRefused), and what told a to-do's history stays: a link keeps a directory in the space
+// (todoChangedFlush, todoDecisionVerdict); one whose verdict cannot be told yet (todoUntold) waits for it instead: its
+// events wait, its routes answer 503 to be tried again and the list leaves it out marked partial, so an extension that
+// mirrors the to-dos does not take it for one deleted (#12216); a store that cannot tell answers 503. A to-do is
+// hidden with any of its steps, whose asks and line its row's view carries, and with any to-do on its brief, whose log
+// and lineage its row carries, so every row an extension is shown is a device's, byte for byte; the list's counts are
+// a device's. Nor can an extension take a run in the space, or one off a to-do it is not shown, onto one of its own
+// (todoTakeRefused), and what told a to-do's history stays: a link keeps a directory in the space
 // (writeTodoAgentLink), and a space's unlink, move or void releases such a link rather than delete it, in the same
 // write (spaceLinksOf).
 
@@ -47,6 +50,13 @@ const todoNoticeTimeout = 10 * time.Second
 // lists a session it just started within a few seconds.
 const todoTakeRetrySeconds = 2
 
+// todoTakeOfflineRetrySeconds is the Retry-After of an extension's take of a run on a computer that is off now.
+const todoTakeOfflineRetrySeconds = 60
+
+// todoUntoldRetrySeconds is the Retry-After of an extension's route of a to-do it cannot be told about yet: what waits
+// for its verdict is judged again after 30 seconds (todoChangedFlush).
+const todoUntoldRetrySeconds = 30
+
 // todoEvidence is what of one to-do todosHidden decides by, copied under the to-dos' lock.
 type todoEvidence struct {
 	conversations []string    // its origin and its supervisor
@@ -59,7 +69,20 @@ func evidenceOf(t *Todo) *todoEvidence {
 	if t.Supervision != nil {
 		e.conversations = append(e.conversations, t.Supervision.Supervisor)
 	}
+	if t.Brief != nil {
+		e.conversations = append(e.conversations, briefConversationsOf(t.Brief.briefRecord, t.Brief.Log)...)
+	}
 	return e
+}
+
+func mergeEvidence(dst *todoEvidence, t *Todo) {
+	if dst == nil || t == nil {
+		return
+	}
+	src := evidenceOf(t)
+	dst.conversations = append(dst.conversations, src.conversations...)
+	dst.links = append(dst.links, src.links...)
+	dst.open = dst.open || src.open
 }
 
 // todoVerdict is whether an extension's token is shown a to-do (todoVerdicts).
@@ -103,12 +126,31 @@ func (s *Service) todosHidden(ctx context.Context, ids []string, read map[[2]str
 // others its views would read are read in one call a computer, so the verdict is the same whichever route asks, and
 // the conversations are told at once.
 func (s *Service) todoVerdicts(ctx context.Context, ids []string, gone map[string]Todo, read map[[2]string]proto.Session) map[string]todoVerdict {
-	return s.todoVerdictsFor(ctx, ids, gone, read, func(p TrackPolicy) bool { return p.HideFromExtensions })
+	v, _ := s.todoVerdictsRead(ctx, ids, gone, read)
+	return v
+}
+
+// todoVerdictsRead is todoVerdicts, and the error when the store could not tell the conversations of the to-dos'
+// history (todoFeedConversations): a store-wide failure, which leaves every to-do it would have read on todoUntold
+// rather than one to-do's (#12216).
+func (s *Service) todoVerdictsRead(ctx context.Context, ids []string, gone map[string]Todo, read map[[2]string]proto.Session) (map[string]todoVerdict, error) {
+	return s.todoVerdictsReadFor(ctx, ids, gone, read, func(p TrackPolicy) bool { return p.HideFromExtensions })
 }
 
 // todoVerdictsFor is todoVerdicts parameterized by the track-policy predicate blocked (HideFromExtensions for extension
 // visibility; HideFromExtensions || NoKBWrite for shared knowledge-base writes).
 func (s *Service) todoVerdictsFor(ctx context.Context, ids []string, gone map[string]Todo, read map[[2]string]proto.Session, blocked func(TrackPolicy) bool) map[string]todoVerdict {
+	v, _ := s.todoVerdictsReadFor(ctx, ids, gone, read, blocked)
+	return v
+}
+
+// todoVerdictsReadFor is todoVerdictsFor, and the error when the store could not tell the conversations of the
+// to-dos' history (todoVerdictsRead).
+func (s *Service) todoVerdictsReadFor(ctx context.Context, ids []string, gone map[string]Todo, read map[[2]string]proto.Session, blocked func(TrackPolicy) bool) (map[string]todoVerdict, error) {
+	return s.todoVerdictsWithCopies(ctx, ids, gone, nil, read, blocked)
+}
+
+func (s *Service) todoVerdictsWithCopies(ctx context.Context, ids []string, gone, copied map[string]Todo, read map[[2]string]proto.Session, blocked func(TrackPolicy) bool) (map[string]todoVerdict, error) {
 	briefs := s.briefLinksNow()
 	asked := make(map[string]bool, len(ids))
 	for _, id := range ids {
@@ -135,6 +177,12 @@ func (s *Service) todoVerdictsFor(ctx context.Context, ids []string, gone map[st
 		} else {
 			ev[id] = nil
 			continue
+		}
+		if cp, ok := copied[id]; ok {
+			mergeEvidence(ev[id], &cp)
+		}
+		if cs := briefs.convs[briefs.of[id]]; len(cs) > 0 {
+			ev[id].conversations = append(ev[id].conversations, cs...)
 		}
 		queue = append(queue, steps[id]...)
 		for mate := range briefs.on[briefs.of[id]] {
@@ -175,10 +223,12 @@ func (s *Service) todoVerdictsFor(ctx context.Context, ids []string, gone map[st
 		return slices.DeleteFunc(slices.Clone(decided), func(id string) bool { return ev[id] == nil || own[id] == todoHidden })
 	}
 	// Then the conversations they came from and those of their history.
+	var storeErr error
 	if todos := open(); len(todos) > 0 {
 		feed, err := s.todoFeedConversations(ctx, todos)
 		if err != nil {
 			s.logf("todos: the conversations of their history: %v", err)
+			storeErr = err
 		}
 		var conversations []string
 		for _, id := range todos {
@@ -268,7 +318,7 @@ func (s *Service) todoVerdictsFor(ctx context.Context, ids []string, gone map[st
 			}
 		}
 	}
-	return verdicts
+	return verdicts, storeErr
 }
 
 // unshownConversations are those of conversations (a to-do's origin, supervisor or history; "" the assistant's own)
@@ -318,8 +368,10 @@ func (s *Service) todoFeedConversations(ctx context.Context, ids []string) (map[
 }
 
 // extensionRows are the rows of list (GET /api/v1/todos, p its projection) an extension's token is shown: those of
-// the to-dos todosHidden does not hide, each as a device reads it. The views' sessions are not read again.
-func (s *Service) extensionRows(ctx context.Context, list []listedTodo, p todoProjection) []listedTodo {
+// the to-dos todoVerdicts shows, each as a device reads it, and partial when one it cannot be told about yet
+// (todoUntold) is left out, so a mirror keeps its copy (#12216). An error when the store cannot tell the to-dos'
+// history and that left one out: the list answers 503 rather than drop it. The views' sessions are not read again.
+func (s *Service) extensionRows(ctx context.Context, list []listedTodo, p todoProjection) (rows []listedTodo, partial bool, err error) {
 	read := map[[2]string]proto.Session{}
 	for _, f := range p.facts {
 		for _, c := range f.Sessions {
@@ -330,20 +382,69 @@ func (s *Service) extensionRows(ctx context.Context, list []listedTodo, p todoPr
 	for i := range list {
 		ids[i] = list[i].ID
 	}
-	hidden := s.todosHidden(ctx, ids, read)
+	verdicts, storeErr := s.todoVerdictsReadFor(ctx, ids, nil, read, func(p TrackPolicy) bool { return p.HideFromExtensions })
 	out := make([]listedTodo, 0, len(list))
 	for _, t := range list {
-		if !hidden[t.ID] {
+		switch v, decided := verdicts[t.ID]; {
+		case !decided || v == todoHidden:
+		case v == todoUntold:
+			partial = true
+		default:
 			out = append(out, t)
 		}
 	}
-	return out
+	if partial && storeErr != nil {
+		return nil, false, storeErr
+	}
+	return out, partial, nil
+}
+
+// writeTodoScopeRefusal writes an extension's refusal for a non-shown to-do verdict and reports whether it wrote one.
+func writeTodoScopeRefusal(w http.ResponseWriter, v todoVerdict, decided bool, storeErr error) bool {
+	switch {
+	case !decided || v == todoHidden:
+		apierr.WriteCode(w, http.StatusNotFound, "todo_not_found", i18n.Err("assistant-todos.not_found"))
+		return true
+	case v == todoShown:
+		return false
+	case storeErr != nil:
+		apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)
+		return true
+	default:
+		w.Header().Set("Retry-After", strconv.Itoa(todoUntoldRetrySeconds))
+		apierr.WriteCode(w, http.StatusServiceUnavailable, "todo_not_told_yet", i18n.Err("assistant-todos.not_told_yet"))
+		return true
+	}
+}
+
+func sessionsReadMap(sessions []proto.Session) map[[2]string]proto.Session {
+	if len(sessions) == 0 {
+		return nil
+	}
+	read := make(map[[2]string]proto.Session, len(sessions))
+	for _, c := range sessions {
+		read[[2]string{c.MachineID, c.SessionID}] = c
+	}
+	return read
+}
+
+// extensionTodoAllowed judges to-do id (including copied, if already copied for a response) for an extension caller,
+// writing the refusal (404 todo_not_found, 503 todo_not_told_yet, or 503 store error) when it is not todoShown.
+func (s *Service) extensionTodoAllowed(ctx context.Context, w http.ResponseWriter, id string, copied *Todo, read map[[2]string]proto.Session) bool {
+	var copies map[string]Todo
+	if copied != nil {
+		copies = map[string]Todo{id: *copied}
+	}
+	verdicts, storeErr := s.todoVerdictsWithCopies(ctx, []string{id}, nil, copies, read, func(p TrackPolicy) bool { return p.HideFromExtensions })
+	v, decided := verdicts[id]
+	return !writeTodoScopeRefusal(w, v, decided, storeErr)
 }
 
 // todoScoped is route fn of one to-do (/api/v1/todos/{id}…) as an extension's token reaches it: a to-do it is not
 // shown answers 404 as one that does not exist, a write as a read, before the route reads or changes anything (a
-// space run's title echoed by a write, a link that told its history taken off). s.handle puts every such route
-// behind it, so a route added later is too.
+// space run's title echoed by a write, a link that told its history taken off); one it cannot be told about yet
+// answers 503 todo_not_told_yet with Retry-After, and 503 when the store cannot tell, never 404, so an extension that
+// mirrors the to-dos keeps its copy (#12216). s.handle puts every such route behind it, so a route added later is too.
 func (s *Service) todoScoped(fn http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get(RoleHeader) == roleExtension {
@@ -355,8 +456,7 @@ func (s *Service) todoScoped(fn http.HandlerFunc) http.HandlerFunc {
 			s.todos.mu.RLock()
 			_, kept := s.todos.todos[id]
 			s.todos.mu.RUnlock()
-			if kept && s.todosHidden(ctx, []string{id}, nil)[id] {
-				apierr.WriteCode(w, http.StatusNotFound, "todo_not_found", i18n.Err("assistant-todos.not_found"))
+			if kept && !s.extensionTodoAllowed(ctx, w, id, nil, nil) {
 				return
 			}
 		}
@@ -364,21 +464,46 @@ func (s *Service) todoScoped(fn http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-// todoDecisionVerdict is todoVerdicts' of the todo event n is a todo.decision of (todoShown for any other event): it
-// goes only to extensions granted todos.read, so it is not sent of a todo they are not shown, and waits while that
-// cannot be told. The queue's worker asks it, off the write that made the decision, and holds one whose todo has a
-// decision held already, so a todo's decisions keep their order; todoChangedFlush judges the todo.changed it tells the
-// same way.
+// todoDecisionVerdict is todoVerdicts' of the event n (todo.decision or leader.report; todoShown for any other event):
+// it goes only to extensions granted todos.read / leaders.read, so it is not sent of a hidden-space to-do or leader,
+// and waits while that cannot be told. The queue's worker asks it, off the write that made the event, and holds one
+// behind an already-held event for the same to-do or leader so events keep their order; todoChangedFlush judges the
+// todo.changed it tells the same way.
 func (s *Service) todoDecisionVerdict(n todoNotice) todoVerdict {
-	p, ok := n.params.(assistantwire.TodoDecisionEvent)
-	if !ok {
+	switch p := n.params.(type) {
+	case assistantwire.TodoDecisionEvent:
+		e := &s.tevents
+		e.qmu.Lock()
+		behind := slices.ContainsFunc(e.held, func(h todoNotice) bool {
+			d, ok := h.params.(assistantwire.TodoDecisionEvent)
+			return ok && d.ID == p.ID
+		})
+		e.qmu.Unlock()
+		if behind {
+			return todoUntold
+		}
+		ctx, cancel := context.WithTimeout(s.runCtx(), todoNoticeTimeout)
+		defer cancel()
+		return s.todoVerdicts(ctx, []string{p.ID}, nil, nil)[p.ID]
+	case assistantwire.LeaderReportEvent:
+		return s.leaderReportVerdict(p)
+	default:
 		return todoShown
 	}
+}
+
+func (s *Service) leaderReportVerdict(r assistantwire.LeaderReportEvent) todoVerdict {
 	e := &s.tevents
 	e.qmu.Lock()
 	behind := slices.ContainsFunc(e.held, func(h todoNotice) bool {
-		d, ok := h.params.(assistantwire.TodoDecisionEvent)
-		return ok && d.ID == p.ID
+		d, ok := h.params.(assistantwire.LeaderReportEvent)
+		if !ok {
+			return false
+		}
+		if r.Todo != "" {
+			return d.Todo == r.Todo || (d.Todo == "" && r.Leader != "" && d.Leader == r.Leader)
+		}
+		return d.Todo == "" && r.Leader != "" && d.Leader == r.Leader
 	})
 	e.qmu.Unlock()
 	if behind {
@@ -386,7 +511,46 @@ func (s *Service) todoDecisionVerdict(n todoNotice) todoVerdict {
 	}
 	ctx, cancel := context.WithTimeout(s.runCtx(), todoNoticeTimeout)
 	defer cancel()
-	return s.todoVerdicts(ctx, []string{p.ID}, nil, nil)[p.ID]
+	verdict := todoShown
+	if r.Todo != "" {
+		verdict = max(verdict, s.todoVerdicts(ctx, []string{r.Todo}, nil, nil)[r.Todo])
+		if verdict == todoHidden {
+			return todoHidden
+		}
+	}
+	if r.Leader != "" {
+		if d := s.directionOf(r.Leader); d != nil && d.Outside != nil {
+			if d.Outside.MachineID != "" && d.Outside.SessionID != "" {
+				sids := map[string]bool{d.Outside.SessionID: true}
+				list, err := s.todoRunSessions(ctx, d.Outside.MachineID, sids)
+				found := false
+				if err == nil {
+					for _, c := range list {
+						if c.SessionID == d.Outside.SessionID {
+							found = true
+							if s.trackPolicy(ctx, runSpace(c)).HideFromExtensions {
+								return todoHidden
+							}
+							break
+						}
+					}
+				}
+				if !found {
+					verdict = max(verdict, todoUntold)
+				}
+			}
+			return verdict
+		}
+		bad := s.unshownConversations(ctx, []string{r.Leader})
+		if hidden, unshown := bad[r.Leader]; unshown {
+			if hidden {
+				return todoHidden
+			}
+			s.spaceBackfillWant([]string{r.Leader})
+			verdict = max(verdict, todoUntold)
+		}
+	}
+	return verdict
 }
 
 // todoTakeRefused says whether an extension's token may not take run c of computer mid onto a to-do (PUT
@@ -408,6 +572,30 @@ func (s *Service) todoTakeRefused(ctx context.Context, mid string, c proto.Sessi
 	s.todos.mu.RUnlock()
 	hidden := s.todosHidden(ctx, holders, nil)
 	return slices.ContainsFunc(holders, func(id string) bool { return hidden[id] })
+}
+
+// takeComputer is how computer mid stands when an extension's take finds no run of it listed (PUT
+// …/agents/{mid}/{sid}), getErr the read of that run: standingComputerRemoved when it is not one of the hub's
+// computers, standingComputerOffline when it is not connected now (or did not answer), "" when it is on (#12216). The
+// manager's own fleet answers a computer that left from what it last listed, so its connection is read, never only
+// the read's error.
+func (s *Service) takeComputer(ctx context.Context, mid string, getErr error) string {
+	switch {
+	case errors.Is(getErr, ErrNoDevice):
+		return standingComputerRemoved
+	case getErr != nil:
+		return standingComputerOffline
+	case s.fleetOn():
+		return s.computerState(mid).state
+	}
+	ctx, cancel := context.WithTimeout(ctx, agentStartListTimeout)
+	defer cancel()
+	for _, d := range s.devices(ctx) {
+		if d.ID == mid && !d.Online && !d.Reachable {
+			return standingComputerOffline
+		}
+	}
+	return ""
 }
 
 // spaceTakeRefused says whether an extension's token may not link space mid/space to to-do id: the space is another

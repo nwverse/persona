@@ -3,6 +3,7 @@ package transcript
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -96,7 +97,9 @@ type entry struct {
 		ResetsAt json.RawMessage `json:"resetsAt"` // epoch seconds
 	} `json:"quotaLimits"`
 	// system/scheduled_task_fire: the /loop prompt that is about to run.
-	Prompt string `json:"prompt"`
+	Prompt     string `json:"prompt"`
+	LoopTaskID string `json:"taskId"`
+	Cron       string `json:"cron"`
 	// ContextBreakdown is an optional native context category split when an engine writes one into the transcript.
 	ContextBreakdown *proto.ContextBreakdown `json:"context_breakdown"`
 }
@@ -139,6 +142,7 @@ type Meta struct {
 	ModelAt       time.Time
 	ServiceTier   string
 	ServiceTierAt time.Time
+	Speed         SpeedObservation
 	// Ultracode is independent of effort: nil means the transcript has no dated evidence. Since, when set by a
 	// caller, ignores observations from before the current Claude process (resume resets the session-only switch).
 	Ultracode        *bool
@@ -151,8 +155,13 @@ type Meta struct {
 	// ContextCompacted: a compaction came after the latest reply, so the context is not known (ContextTokens 0) until
 	// the next one; the size before it no longer stands (#9207).
 	ContextCompacted bool
-	restartContext   contextRestart
-	restartCodex     tokenuse.CodexTotal
+	// ContextAt is when the Claude reply that set ContextTokens was written: its request last read or wrote the prompt
+	// cache, whose lifetime runs from then (#18249). CacheTTL is that lifetime as the latest main-thread reply that wrote
+	// to the cache reports it (cacheTTLOf); "" while no reply read wrote to it.
+	ContextAt      time.Time
+	CacheTTL       proto.PromptCacheTTL
+	restartContext contextRestart
+	restartCodex   tokenuse.CodexTotal
 	// ContextWindow is the model's context window when the transcript says it (a Codex rollout's token_count carries
 	// model_context_window); 0 for Claude Code, whose transcripts do not (node/contextwindow.go knows by model id).
 	ContextWindow int
@@ -189,9 +198,14 @@ type Meta struct {
 	Workflows []proto.Workflow
 	// WorkflowScripts: a workflow run's script file (run id → path), where its name and phases are.
 	WorkflowScripts map[string]string
-	// Loop is the /loop this session runs, if any (see trackBackground).
-	Loop        *proto.LoopInfo
-	loopPending map[string]proto.LoopInfo
+	// Loop is the /loop this session runs, if any (see trackBackground). loopCronID is the current native cron job,
+	// never sent on the wire; loopCronCall is the recurring create whose result may supply that id, and loopCall is
+	// the latest schedule create whose result may still replace Loop.
+	Loop         *proto.LoopInfo
+	loopPending  map[string]proto.LoopInfo
+	loopCronID   string
+	loopCronCall string
+	loopCall     string
 	// Goal is the goal the agent works toward (Claude Code's /goal, a Codex thread goal), nil when none is set (goal.go).
 	Goal *proto.GoalInfo
 	// Plan is the agent's latest task list, counted (TodoWrite, TaskCreate / TaskUpdate; plan.go), nil when it keeps none.
@@ -431,9 +445,9 @@ func (m *Meta) observeOutput(id string, tokens int) {
 	}
 }
 
-// botmuxSentinel is the line a botmux session's agent ends a turn with when its answer went to the Feishu topic
+// BotmuxSentinel is the line a botmux session's agent ends a turn with when its answer went to the Feishu topic
 // through `botmux send`: a word for botmux, not the answer.
-const botmuxSentinel = "BOTMUX_NOTHING_TO_SEND"
+const BotmuxSentinel = "BOTMUX_NOTHING_TO_SEND"
 
 // Some Anthropic-compatible proxies have a "thinking as text" mode: the thinking block comes back as a text block whose
 // lines are each wrapped in ANSI dim italic, opening with "💭 Thinking" and closing with "💭 Thought for Ns (N tokens)",
@@ -455,15 +469,18 @@ func thinkingAsText(text string) (thinking string, ok bool) {
 	return strings.TrimSpace(strings.Join(lines, "\n")), true
 }
 
-// withoutBotmuxSentinel is text without its botmux sentinel lines, "" when that is all it says (LastText then stays the
+// WithoutBotmuxSentinel is text without its botmux sentinel lines, "" when that is all it says (LastText then stays the
 // turn's earlier words).
-func withoutBotmuxSentinel(text string) string {
-	if !strings.Contains(text, botmuxSentinel) {
+func WithoutBotmuxSentinel(text string) string {
+	if !strings.Contains(text, BotmuxSentinel) {
 		return text
 	}
 	lines := strings.Split(text, "\n")
-	lines = slices.DeleteFunc(lines, func(l string) bool { return strings.TrimSpace(l) == botmuxSentinel })
-	return strings.TrimSpace(strings.Join(lines, "\n"))
+	kept := slices.DeleteFunc(lines, func(l string) bool { return strings.TrimSpace(l) == BotmuxSentinel })
+	if len(kept) == len(lines) {
+		return text
+	}
+	return strings.TrimSpace(strings.Join(kept, "\n"))
 }
 
 // pastedRe matches the wrapper Claude Code puts around long pasted input (also what herdr's bracketed paste from
@@ -474,6 +491,12 @@ var pastedRe = lazyre.New(`<[\\/]*pasted_content(?:\s+id="[^"]*")?\s*>`) // also
 // context for the model, not something the user wrote. It is <persona-context>; history and older nodes have
 // <persona-context> (#3182).
 var ContextRe = lazyre.New(`(?s)<` + compat.ContextPattern() + `>.*?</` + compat.ContextPattern() + `>\s*`)
+
+// StripSnapshot removes only top-level attribute-free snapshot blocks (<persona-context>...</persona-context> and
+// legacy equivalents) without touching bare literal tags inside attributed context blocks such as quotes or forwards.
+func StripSnapshot(s string) string {
+	return compat.StripSnapshotBlocks(s)
+}
 
 // ViewErrorsRe matches the <persona-view-errors> feedback the node puts after the snapshot when the assistant's last
 // replies drew rich views that failed their check (node/assistant_context.go turnContext): for the model, like the
@@ -501,7 +524,7 @@ const (
 	CompactSummaryNotice = "已从压缩的上下文继续"
 )
 
-// CompactNotice is the notice a /compact without instructions becomes (no user line): a /compact sent from the phone
+// CompactNotice is the notice a /compact command becomes (no user line): a /compact sent from the phone
 // is tied to it (node/echo.go).
 const CompactNotice = "压缩上下文"
 
@@ -597,6 +620,22 @@ func (m *Meta) endTurn(seq int, at time.Time) {
 	}
 }
 
+// cacheTTLOf is the prompt cache lifetime a Claude reply's usage reports for what its request wrote to the cache: an
+// hour when any of it was written for an hour, else five minutes (cache_creation splits the writes by lifetime), and
+// unreported when the usage has no split (some gateways). "" for a request that wrote nothing: it only read the cache,
+// which keeps the lifetime it had.
+func cacheTTLOf(u *tokenuse.ClaudeUsage) proto.PromptCacheTTL {
+	switch {
+	case u.CacheCreationInputTokens <= 0:
+		return ""
+	case u.CacheCreation == nil:
+		return proto.PromptCacheTTLUnreported
+	case u.CacheCreation.Ephemeral1h > 0:
+		return proto.PromptCacheTTLOneHour
+	}
+	return proto.PromptCacheTTLFiveMinutes
+}
+
 // lineJSON is encoding/json's way of decoding without its check of the whole input before it decodes (its legacy
 // error semantics): the decoder checks each byte as it reads it anyway, so input that is not JSON fails all the same,
 // read once instead of twice. A transcript line is mostly its message, and a message's content was read up to four
@@ -662,7 +701,7 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 		// A gateway's sum of a whole turn is not a context, nor the zeros it reports on the turn's other replies
 		// (usage.go): the last real one stands.
 		if tokens := int(u.InputTokens + u.CacheReadInputTokens + u.CacheCreationInputTokens); tokens > 0 && PlausibleContext(tokens, 0) {
-			meta.ContextTokens, meta.ContextCompacted = tokens, false
+			meta.ContextTokens, meta.ContextCompacted, meta.ContextAt = tokens, false, e.Timestamp
 			if e.ContextBreakdown != nil {
 				meta.ContextStats.SetNative(e.ContextBreakdown)
 			} else {
@@ -670,6 +709,9 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 			}
 		} else if e.ContextBreakdown != nil {
 			meta.ContextStats.SetNative(e.ContextBreakdown)
+		}
+		if ttl := cacheTTLOf(u); ttl != "" {
+			meta.CacheTTL = ttl
 		}
 		meta.observeOutput(e.Message.ID, int(u.OutputTokens))
 	}
@@ -835,12 +877,14 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 			return userText(mk, rawString(e.Content), meta)
 		case "scheduled_task_fire":
 			// A /loop or cron job firing: the turn that follows was started by the schedule, not by a message.
+			meta.cronFired(e.LoopTaskID, e.Cron)
 			text = "/loop 到点，开始新一轮"
 			if p := snippetLine(e.Prompt, 80); p != "" {
 				text += "：" + p
 			}
 			it := mk(0, "system", proto.KindNotice)
 			it.Text, it.Wake = text, true
+			it.NativeLoopID = proto.NativeLoopID(cmp.Or(e.LoopTaskID, "native-loop"))
 			return []proto.Item{it}
 		case "away_summary":
 			recap := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(rawString(e.Content)), "(disable recaps in /config)"))
@@ -959,7 +1003,7 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 				}
 				text, imgs := toolResultContent(b.Content)
 				meta.ContextStats.ToolOutputBytes += estimateWeightedBytes(text) + int64(len(imgs))*imageTokenBytesEstimate
-				meta.backgroundStarted(b.ToolUseID, text, b.IsError, e.Timestamp)
+				meta.backgroundStarted(b.ToolUseID, text, b.IsError, e.Timestamp, record)
 				it := mk(i, "user", proto.KindToolResult)
 				it.ToolUseID = b.ToolUseID
 				it.IsError = b.IsError
@@ -1014,7 +1058,7 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 				it := mk(i, "assistant", proto.KindText)
 				it.Text = clip(b.Text)
 				it.Narration = e.Message.StopReason == "tool_use" && !e.IsAPIErrorMessage
-				meta.said(withoutBotmuxSentinel(b.Text), e.Timestamp)
+				meta.said(b.Text, e.Timestamp)
 				out = append(out, it)
 			case "thinking":
 				if strings.TrimSpace(b.Thinking) == "" {
@@ -1062,7 +1106,7 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 
 // said notes the agent writing at ts: LastText (when t has words) and what its branch said.
 func (m *Meta) said(t string, ts time.Time) {
-	if t != "" {
+	if t = WithoutBotmuxSentinel(t); t != "" {
 		m.LastText = t
 		m.tree.said = t
 		m.turnSaid(t)

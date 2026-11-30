@@ -2,6 +2,7 @@
 // code sent to the bot from Feishu, and what the bot may do. Pure helpers here; the page is views/settings/FeishuBot.tsx.
 import { t } from "../i18n";
 import { api } from "./api";
+import type { ScopedAssistantClient } from "./scoped-assistant-api";
 
 export interface BotFeatures {
   main: boolean;
@@ -23,15 +24,24 @@ export interface BotFeatures {
   answer_new_card?: boolean;
   /** A topic run also shows thinking and tools in a native agent message beside the progress card. */
   topic_cot?: boolean;
+  /** A private-chat turn also shows thinking and tools in a native agent message beside the progress card; off by default, and a hub from before leaves it out. */
+  dm_cot?: boolean;
+  /** When a turn's native agent message is allowed (dm_cot in a DM, topic_cot in a topic), the answer is written into it and no progress or answer card is sent; off by default, and a hub from before leaves it out. */
+  cot_answer?: boolean;
   /** The owner's "@bot /read <task>" in a group reads the group's recent messages, images and files first (#11803); off by default, and a hub from before leaves it out. */
   read_group?: boolean;
+  /** A /read's answer goes straight under the owner's message in the group, as before #14437; off (the default), it goes to the owner's private chat first and into the group only when they post it. A hub from before leaves it out. */
+  read_group_direct?: boolean;
 }
+
+export type TopicTodoMode = "answer_only" | "main_decides" | "always_todo";
 
 export interface BotTopicChat {
   chat_id: string;
   name?: string;
   home?: boolean;
   require_owner_mention?: boolean;
+  todo_mode?: TopicTodoMode;
   added_at?: number;
 }
 
@@ -92,7 +102,7 @@ export interface FeishuBotUpdate {
   larkcli_profile?: string;
 }
 
-export const DEFAULT_FEATURES: BotFeatures = { main: true, cards: true, all_cards: false, pushes: false, sync: false, agents: false, reports: true, board: false, only_conclusions: false, workbench: false, report_steps: false, answer_new_card: false, topic_cot: true, read_group: false };
+export const DEFAULT_FEATURES: BotFeatures = { main: true, cards: true, all_cards: false, pushes: false, sync: false, agents: false, reports: true, board: false, only_conclusions: false, workbench: false, report_steps: false, answer_new_card: false, topic_cot: true, dm_cot: false, cot_answer: false, read_group: false, read_group_direct: false };
 
 /** What a hub from before the setting does: nudge after an hour. */
 export const DEFAULT_NUDGE_AFTER = 60;
@@ -109,11 +119,12 @@ export function nudgeLabel(minutes: number): string {
   return minutes % 60 === 0 ? t("lib-feishu-bot.nudge_hours", { hours: minutes / 60 }) : t("lib-feishu-bot.nudge_minutes", { minutes });
 }
 
-export const botStatus = () => api<FeishuBotStatus>("/bots/feishu");
-export const updateBot = (u: FeishuBotUpdate) => api<FeishuBotStatus>("/bots/feishu", { method: "PUT", json: u });
-export const pairBot = () => api<FeishuBotStatus>("/bots/feishu/pair", { method: "POST" });
-export const unpairBot = () => api<FeishuBotStatus>("/bots/feishu/owner", { method: "DELETE" });
-export const testBot = () => api<{ ok: boolean }>("/bots/feishu/test", { method: "POST" });
+export const botStatus = (client?: ScopedAssistantClient) => (client?.request ?? api)<FeishuBotStatus>("/bots/feishu");
+export const updateBot = (u: FeishuBotUpdate, client?: ScopedAssistantClient) =>
+  (client?.request ?? api)<FeishuBotStatus>("/bots/feishu", { method: "PUT", json: u });
+export const pairBot = (client?: ScopedAssistantClient) => (client?.request ?? api)<FeishuBotStatus>("/bots/feishu/pair", { method: "POST" });
+export const unpairBot = (client?: ScopedAssistantClient) => (client?.request ?? api)<FeishuBotStatus>("/bots/feishu/owner", { method: "DELETE" });
+export const testBot = (client?: ScopedAssistantClient) => (client?.request ?? api)<{ ok: boolean }>("/bots/feishu/test", { method: "POST" });
 
 /** The platform picker's choice for what the hub resolved: feishu, lark, or the custom URL itself. */
 export function domainChoice(resolved: string): string {

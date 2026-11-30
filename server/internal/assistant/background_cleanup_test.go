@@ -45,6 +45,7 @@ func drainFleetBackground(t *testing.T, s *Service, cancel context.CancelFunc) {
 	tree.mu.Unlock()
 
 	s.todoViewsStop()
+	s.todosCountStop()
 
 	// A screen-upgrade start checks runCtx under fleet.mu; taking it here closes the Add/Wait teardown window.
 	// Delayed turn completions use the same gate: stop pending timers and let an already running callback finish.
@@ -71,6 +72,7 @@ func drainFleetBackground(t *testing.T, s *Service, cancel context.CancelFunc) {
 	waitFleetBackground(t, "agent naming", &names.runs)
 	waitFleetBackground(t, "direction tree", &tree.runs)
 	waitFleetBackground(t, "to-do views", &s.tview.runs)
+	waitFleetBackground(t, "to-do counts", &s.fleet.live.counts.todos.runs)
 	waitFleetBackground(t, "screen upgrades", &s.fleet.upgrades)
 	recWait(t, s) // the recording module's (hub transcription, questions)
 	waitFleetBackground(t, "work events", &s.work.eventWrites)
@@ -84,7 +86,13 @@ func newRestartedService(t *testing.T, o Options) *Service {
 	s := New(o)
 	runCtx, cancel := context.WithCancel(context.Background())
 	s.running.Store(&runCtx)
-	t.Cleanup(func() { drainFleetBackground(t, s, cancel) })
+	t.Cleanup(func() {
+		// Invalidate a delayed recovery retry before the fixture closes its store.
+		s.approvals.mu.Lock()
+		s.approvals.recoverySeq++
+		s.approvals.mu.Unlock()
+		drainFleetBackground(t, s, cancel)
+	})
 	return s
 }
 

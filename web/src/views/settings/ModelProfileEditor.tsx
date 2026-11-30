@@ -37,6 +37,8 @@ import { namedLauncher, namesFromProviders, providerIdNote, providerLabel, provi
 import { EFFORT_LEVELS, type ProviderView } from "../../lib/providers";
 import { BYPASS_MODE, BYPASS_WARNING, effortTitle, modeTitle } from "../../lib/session-actions";
 import { Button, cx, Switch } from "../../ui/atoms";
+import { useAnyBlocked } from "../../lib/execution";
+import { ExecutionCheck } from "../execution/ExecutionCheck";
 import {
   ApiModelSelect,
   LauncherModelSelect,
@@ -97,6 +99,7 @@ export function ModelProfileEditor({
   conflict,
   onSave,
   onCapture,
+  onDelete,
   onReload,
   onCancel,
 }: {
@@ -113,6 +116,7 @@ export function ModelProfileEditor({
   conflict: boolean;
   onSave: (input: ModelProfileSaveInput) => Promise<void>;
   onCapture?: () => Promise<void>;
+  onDelete?: () => void;
   onReload: () => Promise<void>;
   onCancel: () => void;
 }) {
@@ -237,7 +241,9 @@ export function ModelProfileEditor({
 
   const problems = useMemo(() => profileDraftProblems(draft, launcherKinds), [draft, launcherKinds]);
   const dirty = useMemo(() => isProfileDraftDirty(draft, initialDraft), [draft, initialDraft]);
-  const canSave = !busy && !conflict && problems.length === 0;
+  // a candidate whose four dimensions the hub blocks (views/execution/ExecutionCheck.tsx) keeps the preset from saving
+  const execBlocked = useAnyBlocked(PROFILE_EXECUTION_SCOPE);
+  const canSave = !busy && !conflict && problems.length === 0 && !execBlocked;
 
   const updatePurpose = (id: string, patch: Partial<PurposeDraftEntry>) => {
     setDraft((prev) => ({
@@ -540,18 +546,33 @@ export function ModelProfileEditor({
             )}
           </div>
         )}
-        <div className="flex items-center justify-end gap-2">
-          <Button tone="quiet" disabled={busy} onClick={onCancel}>
-            {t("common.cancel")}
-          </Button>
-          <Button
-            tone="primary"
-            busy={saving ?? busy}
-            disabled={!canSave || (!dirty && !conflict)}
-            onClick={handleSave}
-          >
-            {t("settings-modelprofiles.save")}
-          </Button>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            {onDelete && (
+              <Button
+                tone="quiet"
+                className="text-red enabled:hover:text-red"
+                testId="profile-editor-delete-button"
+                disabled={busy}
+                onClick={onDelete}
+              >
+                {t("settings-modelprofiles.delete")}
+              </Button>
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            <Button tone="quiet" disabled={busy} onClick={onCancel}>
+              {t("common.cancel")}
+            </Button>
+            <Button
+              tone="primary"
+              busy={saving ?? busy}
+              disabled={!canSave || (!dirty && !conflict)}
+              onClick={handleSave}
+            >
+              {t("settings-modelprofiles.save")}
+            </Button>
+          </div>
         </div>
       </div>
     </div>
@@ -607,6 +628,14 @@ function PurposeBindingCard({
   });
   useCanonicalLauncherBinding(binding.legacy, onChange);
 
+  const inheritsParent = Boolean(parent && (!entry.provider || entry.provider === parent.provider));
+  const modelDefaultLabel = t(
+    inheritsParent
+      ? "settings-modelconfiguration.follow_inherited_default"
+      : entry.provider
+        ? "settings-modelconfiguration.follow_launcher_default"
+        : "settings-modelprofiles.purpose_follow_default",
+  );
   const summary = !entry.included
     ? t("settings-modelprofiles.purpose_unchanged")
     : [
@@ -688,16 +717,16 @@ function PurposeBindingCard({
                 onReload={reloadLauncher}
                 model={binding.model}
                 followed={followed}
-                defaultLabel={t("settings-modelconfiguration.follow_default")}
+                defaultLabel={modelDefaultLabel}
                 disabled={busy}
                 ariaLabel={`${title} ${t("settings-modelconfiguration.specific_model")}`}
-                placeholder={chosen?.model || purpose.effective?.model || t("settings-modelconfiguration.follow_default")}
+                placeholder={chosen?.model || purpose.effective?.model || modelDefaultLabel}
                 hint={
                   !hasPicker
                     ? t("settings-modelconfiguration.field_hint")
-                    : entry.provider
-                      ? t("settings-modelconfiguration.picker_hint_provider")
-                      : t("settings-modelconfiguration.picker_hint_inherit")
+                    : inheritsParent
+                      ? t("settings-modelconfiguration.picker_hint_inherit")
+                      : t("settings-modelconfiguration.picker_hint_provider")
                 }
                 onChange={(model) => onChange(binding.pickModel(model))}
               />
@@ -802,8 +831,15 @@ function LauncherOverrideCard({
     onChange(next);
   };
 
+  const applyBindingPatch = (patch: Partial<{ model: string; effort: string }>) => {
+    const next: LauncherDraftEntry = { ...entry, ...patch };
+    // Launcher overrides treat omitted `model` as "leave unchanged" and reject `model: ""` (err_launcher_model).
+    if ("model" in patch && !patch.model?.trim()) delete next.model;
+    onChange(next);
+  };
+
   const binding = launcherBindingState(launcherList.list, entry, { model: managed?.model || provider?.model });
-  useCanonicalLauncherBinding(binding.legacy, (patch) => onChange({ ...entry, ...patch }));
+  useCanonicalLauncherBinding(binding.legacy, applyBindingPatch);
   const explicitVariant = Boolean(entry.model && binding.folded);
   const effortValue = !explicitVariant && entry.effort === undefined ? UNSET_EFFORT : binding.value;
 
@@ -854,8 +890,15 @@ function LauncherOverrideCard({
               placeholder={managed?.model || provider?.model || t("settings-modelprofiles.leave_unchanged")}
               onChange={(value) => {
                 const patch = binding.pickModel(value);
-                if (patch.effort === "") onChange({ ...entry, ...patch });
-                else setField("model", value.trim() ? value : undefined);
+                if (patch.effort === "") applyBindingPatch(patch);
+                else if (explicitVariant && entry.effort === "") {
+                  // Leaving an explicit folded variant clears the synthetic `effort: ""` written by `asVariant`.
+                  const next: LauncherDraftEntry = { ...entry };
+                  if (value.trim()) next.model = value;
+                  else delete next.model;
+                  delete next.effort;
+                  onChange(next);
+                } else setField("model", value.trim() ? value : undefined);
               }}
             />
           </div>
@@ -872,7 +915,7 @@ function LauncherOverrideCard({
               onChange={(e) => {
                 const v = e.target.value;
                 if (v === UNSET_EFFORT) setField("effort", undefined);
-                else onChange({ ...entry, ...binding.pickEffort(v) });
+                else applyBindingPatch(binding.pickEffort(v));
               }}
             >
               {!explicitVariant && <option value={UNSET_EFFORT}>{t("settings-modelprofiles.leave_unchanged")}</option>}
@@ -1132,6 +1175,9 @@ function TierEditorCard({
   );
 }
 
+/** The form whose candidates' blocked combinations disable Save (lib/execution.ts reportBlocked). */
+const PROFILE_EXECUTION_SCOPE = "model-profile-editor";
+
 function TierCandidateCard({
   tierLabel,
   candidate,
@@ -1272,7 +1318,7 @@ function TierCandidateCard({
           onChange={(e) => {
             const nextLauncher = e.target.value;
             if (nextLauncher === candidate.launcher) return;
-            onChange({ launcher: nextLauncher, model: "", effort: "", permission_mode: "" });
+            onChange({ launcher: nextLauncher, model: "", effort: "", permission_mode: "", speed: "", originalModel: undefined, runtime: "", channel: "" });
           }}
         >
           <option value="">{t("settings-modelprofiles.tier_launcher_placeholder")}</option>
@@ -1287,6 +1333,25 @@ function TierCandidateCard({
         </select>
       </label>
 
+      <ExecutionCheck
+        machine=""
+        launcher={candidate.launcher.trim()}
+        model={candidate.model.trim()}
+        effort={candidate.effort.trim()}
+        runtime={candidate.runtime}
+        channel={candidate.channel}
+        scope={PROFILE_EXECUTION_SCOPE}
+        part={candidate.key}
+        disabled={busy}
+        onPick={(p) => onChange({
+          launcher: p.launcher,
+          runtime: p.runtime ?? "",
+          channel: p.channel ?? "",
+          ...(p.model !== undefined ? { model: p.model } : {}),
+          ...(p.effort !== undefined ? { effort: p.effort } : {}),
+        })}
+      />
+
       <div className="block">
         <span className="mb-1 block text-label font-medium text-ink-2">
           {t("settings-modelconfiguration.specific_model")}
@@ -1297,9 +1362,10 @@ function TierCandidateCard({
           onReload={reloadLauncher}
           model={binding.model}
           followed={followed}
+          defaultLabel={t("settings-modelconfiguration.follow_launcher_default")}
           disabled={busy}
           ariaLabel={`${tierLabel} #${index + 1} ${t("settings-modelconfiguration.specific_model")}`}
-          placeholder={chosenProvider?.model || t("settings-modelconfiguration.provider_default")}
+          placeholder={chosenProvider?.model || t("settings-modelconfiguration.follow_launcher_default")}
           onChange={(model) => onChange(binding.pickModel(model))}
         />
       </div>

@@ -7,8 +7,18 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { currentLanguage, formatDate, t } from "../../i18n";
 import { api, ApiError, enc, errorText, getToken, isAbort } from "../../lib/api";
 import { BASE } from "../../lib/base";
+import { writableHere } from "../../lib/files-nav";
+import { isWindowsDriveRoot, normalizeWindowsFolder, pathBreadcrumbs } from "../../lib/folder-picker";
+import { openPanel } from "../../lib/panel";
+import { hubHas, useStore } from "../../lib/store";
+import { FileInfoDialog } from "../session/files/FileInfo";
+import { FILE_CHMOD_FEATURE, PermissionsDialog } from "../session/files/Permissions";
+import { dragHasFiles, SelectionBar, useFileOps, type OpTarget } from "../session/files/FileOps";
+import { FilesPanel } from "../session/FilesPanel";
+import { navigate } from "../../lib/router";
 import type { Machine } from "../../lib/types";
-import { Button, cx, IconButton, Loading } from "../../ui/atoms";
+import { MachineTool, type MachineToolProps } from "./MachinePicker";
+import { Button, cx, IconButton, Loading, Menu } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import {
   classifySensitivePathClient,
@@ -23,7 +33,7 @@ export interface MachineFileRoot {
   id: string;
   label: string;
   path: string;
-  kind: "home" | "workspace" | "config" | string;
+  kind: "home" | "drive" | "workspace" | "config" | string;
   exists: boolean;
 }
 
@@ -197,6 +207,8 @@ function rootKindLabel(kind: string): string {
   switch (kind) {
     case "home":
       return t("machines-files.root_home");
+    case "drive":
+      return t("machines-files.root_drive");
     case "workspace":
       return t("machines-files.root_workspace");
     default:
@@ -257,21 +269,27 @@ function classifyTargetPath(dir: MachineFileListResponse | null, name: string): 
   return { sensitive: false, reason: "" };
 }
 
-export function FileBrowserPanel({ machines, initialMachineId }: { machines: Machine[]; initialMachineId?: string }) {
-  const defaultMid = useMemo(() => {
-    if (initialMachineId && machines.some((m) => m.id === initialMachineId)) return initialMachineId;
-    return machines.find((m) => m.online)?.id ?? machines[0]?.id ?? "";
-  }, [machines, initialMachineId]);
+type DirectoryTarget = { path?: string; routed?: boolean };
 
-  const [selectedMid, setSelectedMid] = useState(defaultMid);
-  const activeMid = machines.some((m) => m.id === selectedMid) ? selectedMid : defaultMid;
-  const machine = machines.find((m) => m.id === activeMid);
+export function FileBrowserPanel({ path, routed, ...props }: MachineToolProps & DirectoryTarget) {
+  return (
+    <MachineTool {...props}>
+      {(machine) => <FileBrowser machine={machine} path={path} routed={routed} />}
+    </MachineTool>
+  );
+}
 
+function FileBrowser({ machine, path, routed }: { machine?: Machine } & DirectoryTarget) {
   const [roots, setRoots] = useState<MachineFileRoot[]>([]);
+  const [rootsLoading, setRootsLoading] = useState(false);
+  const [rootsError, setRootsError] = useState("");
+  const [rootsReload, setRootsReload] = useState(0);
   const [dir, setDir] = useState<MachineFileListResponse | null>(null);
-  const [pathInput, setPathInput] = useState("~");
+  const [drivesView, setDrivesView] = useState(false);
+  const [legacy, setLegacy] = useState(false);
+  const [pathInput, setPathInput] = useState(path || "~");
   const [filter, setFilter] = useState("");
-  const [loadingDir, setLoadingDir] = useState(false);
+  const [loadingDir, setLoadingDir] = useState(true);
   const [dirError, setDirError] = useState("");
   const [dirNotice, setDirNotice] = useState("");
 
@@ -367,13 +385,36 @@ export function FileBrowserPanel({ machines, initialMachineId }: { machines: Mac
       setCreateSensitiveAck(false);
       setPendingUpload((cur) => (cur && (cur.mid !== mid || cur.dir !== res.path) ? null : cur));
     } catch (err) {
-      if (isAbort(err)) return;
+      if (ctrl.signal.aborted || isAbort(err)) return;
+      if (err instanceof ApiError && (err.code === "node_outdated" || (err.status === 404 && !err.code))) setLegacy(true);
       currentDirRef.current = prevDir;
       setDirError(t("machines-files.load_error", { error: errorText(err) }));
     } finally {
       if (!ctrl.signal.aborted) setLoadingDir(false);
     }
   }, []);
+
+  const folder = dir?.path || path || "~";
+  const driveRoots = useMemo(() => roots.filter((root) => root.kind === "drive"), [roots]);
+  const quickRoots = useMemo(() => roots.filter((root) => root.kind !== "drive"), [roots]);
+  const windowsFiles = machine?.os?.toLowerCase() === "windows" || driveRoots.length > 0;
+  const breadcrumbs = useMemo(() => pathBreadcrumbs(dir?.path ?? ""), [dir?.path]);
+  const atDriveRoot = isWindowsDriveRoot(dir?.path ?? "");
+  const canUp = !drivesView && (Boolean(dir?.parent) || (atDriveRoot && driveRoots.length > 0));
+  const visibleDrives = useMemo(() => {
+    const query = filter.trim().toLowerCase();
+    return query ? driveRoots.filter((drive) => `${drive.label} ${drive.path}`.toLowerCase().includes(query)) : driveRoots;
+  }, [driveRoots, filter]);
+  const reload = () => { if (machine?.online) void loadDirectory(machine.id, folder); };
+  const ops = useFileOps({ mid: machine?.id ?? "", cwd: folder, onChanged: reload });
+  const features = useStore(s => s.features);
+  const writable = writableHere(folder, machine?.home);
+  const [selected, select] = useState<OpTarget[] | null>(null);
+  const [menu, setMenu] = useState<{ entry: MachineFileEntry; anchor: HTMLElement } | null>(null);
+  const [info, setInfo] = useState<MachineFileEntry | null>(null);
+  const [permissions, setPermissions] = useState<string | null>(null);
+  const canChmod = writable && hubHas(features, FILE_CHMOD_FEATURE) && machine?.os?.toLowerCase() !== "windows";
+  const target = (entry: MachineFileEntry): OpTarget => ({ path: entry.path, name: entry.name, dir: isNavigableDir(entry) });
 
   const loadFile = useCallback(async (mid: string, targetPath: string, viewMode: ViewMode, lines: number) => {
     if (!mid || !targetPath) return;
@@ -409,10 +450,15 @@ export function FileBrowserPanel({ machines, initialMachineId }: { machines: Mac
     }
   }, [resetEditor]);
 
-  // Load roots and initial $HOME listing whenever the active online machine changes.
+  // List the requested folder immediately. Optional root shortcuts load independently.
   useEffect(() => {
-    setRoots([]);
+    setLegacy(false);
+    select(null);
+    setInfo(null);
+    setPermissions(null);
+    setMenu(null);
     setDir(null);
+    setDrivesView(false);
     setDirError("");
     setDirNotice("");
     setSelectedEntry(null);
@@ -429,27 +475,65 @@ export function FileBrowserPanel({ machines, initialMachineId }: { machines: Mac
     resetEditor();
     if (!machine?.online) return;
 
-    const ctrl = new AbortController();
-    api<MachineFileRootsResponse>(`/machines/${enc(machine.id)}/files/roots`, { signal: ctrl.signal })
-      .then((res) => {
-        if (ctrl.signal.aborted) return;
-        const list = res.roots ?? [];
-        setRoots(list);
-        const startPath = res.home || list[0]?.path || "~";
-        void loadDirectory(machine.id, startPath);
-      })
-      .catch((err) => {
-        if (isAbort(err)) return;
-        void loadDirectory(machine.id, "~");
-      });
+    void loadDirectory(machine.id, path || "~");
 
     return () => {
-      ctrl.abort();
       dirAbort.current?.abort();
       fileAbort.current?.abort();
       uploadXhrRef.current?.abort();
     };
-  }, [machine?.id, machine?.online, loadDirectory, resetEditor]);
+  }, [machine?.id, machine?.online, loadDirectory, resetEditor, path]);
+
+  useEffect(() => {
+    if (!machine?.online) {
+      setRoots([]);
+      setRootsLoading(false);
+      setRootsError("");
+      return;
+    }
+    const ctrl = new AbortController();
+    setRoots([]);
+    setRootsLoading(true);
+    setRootsError("");
+    api<MachineFileRootsResponse>(`/machines/${enc(machine.id)}/files/roots`, { signal: ctrl.signal })
+      .then((res) => {
+        if (!ctrl.signal.aborted) setRoots(res.roots ?? []);
+      })
+      .catch((error) => {
+        if (!ctrl.signal.aborted && !isAbort(error)) {
+          setRoots([]);
+          setRootsError(errorText(error));
+        }
+      })
+      .finally(() => {
+        if (!ctrl.signal.aborted) setRootsLoading(false);
+      });
+    return () => ctrl.abort();
+  }, [machine?.id, machine?.online, rootsReload]);
+
+  const browse = useCallback((mid: string, next: string) => {
+    const target = windowsFiles ? normalizeWindowsFolder(next) : next;
+    setDrivesView(false);
+    if (routed && target !== path) navigate({ name: "machine", mid, subview: "files", path: target });
+    else void loadDirectory(mid, target);
+  }, [routed, path, loadDirectory, windowsFiles]);
+
+  const openDrives = useCallback(() => {
+    dirAbort.current?.abort();
+    setLoadingDir(false);
+    setDrivesView(true);
+    setFilter("");
+    setSelectedEntry(null);
+    setPreview(null);
+    setTail(null);
+    setFileError("");
+    setCreateKind(null);
+    setRenameTarget(null);
+    setDeleteTarget(null);
+    setPendingUpload(null);
+    setUploadSensitiveAck(false);
+    resetEditor();
+  }, [resetEditor]);
 
   const openEntry = useCallback((entry: MachineFileEntry) => {
     if (!machine?.online) return;
@@ -461,14 +545,14 @@ export function FileBrowserPanel({ machines, initialMachineId }: { machines: Mac
       setPendingUpload(null);
       setUploadSensitiveAck(false);
       resetEditor();
-      void loadDirectory(machine.id, entry.path);
+      browse(machine.id, entry.path);
       return;
     }
     const nextMode: ViewMode = shouldDefaultToTail(entry) ? "tail" : "preview";
     setSelectedEntry(entry);
     setMode(nextMode);
     void loadFile(machine.id, entry.path, nextMode, tailLines);
-  }, [machine?.id, machine?.online, loadDirectory, loadFile, tailLines, resetEditor]);
+  }, [machine?.id, machine?.online, browse, loadFile, tailLines, resetEditor]);
 
   const switchMode = useCallback((nextMode: ViewMode) => {
     setMode(nextMode);
@@ -645,7 +729,7 @@ export function FileBrowserPanel({ machines, initialMachineId }: { machines: Mac
           const nextDir = curTrimmed === oldTrimmed
             ? newPath
             : `${newPath.replace(/\/+$/, "")}${dir.path.slice(oldTrimmed.length)}`;
-          void loadDirectory(machine.id, nextDir);
+          browse(machine.id, nextDir);
         } else {
           void loadDirectory(machine.id, dir.path);
         }
@@ -655,7 +739,7 @@ export function FileBrowserPanel({ machines, initialMachineId }: { machines: Mac
     } finally {
       setRenaming(false);
     }
-  }, [machine?.id, machine?.online, renameTarget, renameDest, renameSensitiveAck, selectedEntry, preview?.path, tail?.path, mode, tailLines, dir?.path, loadDirectory, loadFile, resetEditor]);
+  }, [machine?.id, machine?.online, renameTarget, renameDest, renameSensitiveAck, selectedEntry, preview?.path, tail?.path, mode, tailLines, dir?.path, browse, loadDirectory, loadFile, resetEditor]);
 
   const submitDelete = useCallback(async () => {
     if (!machine?.online || !deleteTarget) return;
@@ -835,13 +919,17 @@ export function FileBrowserPanel({ machines, initialMachineId }: { machines: Mac
     return classifySensitivePathClient(renameDest);
   }, [renameTarget, renameDest]);
 
-  if (machines.length === 0) {
+  if (!machine) {
     return (
       <section className="rounded-card bg-surface p-6 text-center text-sm text-ink-3 shadow-card" data-testid="machine-file-browser">
         {t("machines-files.no_machines")}
       </section>
     );
   }
+
+  if (legacy && machine.online) return <FilesPanel mid={machine.id} sid="" cwd={path || machine.home || "~"}
+    onBrowse={routed ? next => browse(machine.id, next) : undefined}
+    onClose={() => navigate({ name: "machine", mid: machine.id })} />;
 
   const activeFile = mode === "tail" ? tail : preview;
   const activeSensitive = Boolean(activeFile?.sensitive ?? selectedEntry?.sensitive);
@@ -864,8 +952,28 @@ export function FileBrowserPanel({ machines, initialMachineId }: { machines: Mac
     : 0;
 
   return (
-    <section className="flex flex-col gap-3" data-testid="machine-file-browser">
-      {/* Top toolbar: machine switcher + quick root shortcuts + path navigation */}
+    <section className="flex min-w-0 flex-col gap-3" data-testid="machine-file-browser"
+      onDragOver={e => { if (machine.online && writable && ops.canUpload && dragHasFiles(e)) e.preventDefault(); }}
+      onDrop={e => {
+        if (!machine.online || !writable || !dir || !ops.canUpload || !dragHasFiles(e)) return;
+        e.preventDefault();
+        ops.upload(Array.from(e.dataTransfer.files), dir.path);
+      }}>
+      {machine.online && <>
+        {ops.ui}
+        {menu && <Menu anchor={menu.anchor} align="right" onClose={() => setMenu(null)} items={[
+          ...ops.rowItems(target(menu.entry), () => openEntry(menu.entry))
+            .filter(item => writable ? !["open", "rename", "move", "upload"].includes(item.key) : ["copy", "download"].includes(item.key)),
+          { key: "info", icon: "info", label: t("files-info.info"), onSelect: () => setInfo(menu.entry) },
+          ...(!isNavigableDir(menu.entry) ? [{ key: "preview", icon: "read" as const, label: t("files-ops.open"),
+            onSelect: () => openPanel({ kind: "file", mid: machine.id, cwd: folder, path: menu.entry.path }) }] : []),
+          ...(canChmod ? [{ key: "permissions", icon: "shield" as const, label: t("files-perm.menu"), onSelect: () => setPermissions(menu.entry.path) }] : []),
+        ]} />}
+        {info && <FileInfoDialog mid={machine.id} cwd={folder} path={info.path}
+          entry={{ name: info.name, dir: isNavigableDir(info), size: info.size }} onClose={() => setInfo(null)} />}
+        {permissions && <PermissionsDialog mid={machine.id} cwd={folder} path={permissions} onClose={() => setPermissions(null)} onChanged={reload} />}
+      </>}
+      {/* Directory shortcuts and path navigation */}
       <div className="rounded-card bg-surface p-4 shadow-card">
         <div className="flex flex-wrap items-center gap-2">
           <div className="flex items-center gap-2">
@@ -873,21 +981,6 @@ export function FileBrowserPanel({ machines, initialMachineId }: { machines: Mac
             <h2 className="text-sm font-semibold text-ink">{t("machines-files.title")}</h2>
           </div>
           <div className="flex-1" />
-          <label className="flex items-center gap-2 text-xs text-ink-3">
-            <span>{t("machines-files.machine_label")}</span>
-            <select
-              aria-label={t("machines-files.machine_label")}
-              value={activeMid}
-              onChange={(e) => setSelectedMid(e.target.value)}
-              className="h-8 rounded-control bg-inset px-2.5 text-xs text-ink shadow-hairline outline-none"
-            >
-              {machines.map((m) => (
-                <option key={m.id} value={m.id}>
-                  {m.name} {!m.online ? `(${t("machines.offline")})` : ""}
-                </option>
-              ))}
-            </select>
-          </label>
         </div>
 
         {!machine?.online ? (
@@ -896,14 +989,20 @@ export function FileBrowserPanel({ machines, initialMachineId }: { machines: Mac
           </p>
         ) : (
           <>
-            {roots.length > 0 && (
+            {rootsError && (
+              <div role="alert" className="mt-3 flex items-center gap-2 rounded-control bg-red-tint px-3 py-2 text-xs text-red">
+                <span className="min-w-0 flex-1">{t("machines-files.drives_load_failed", { error: rootsError })}</span>
+                <Button tone="quiet" onClick={() => setRootsReload((n) => n + 1)}>{t("machines-files.retry")}</Button>
+              </div>
+            )}
+            {quickRoots.length > 0 && (
               <div className="mt-3 flex flex-wrap items-center gap-1.5" aria-label={t("machines-files.roots_label")}>
                 <span className="mr-1 text-xs text-ink-3">{t("machines-files.roots_label")}</span>
-                {roots.map((r) => (
+                {quickRoots.map((r) => (
                   <button
                     key={r.id}
                     type="button"
-                    onClick={() => void loadDirectory(machine.id, r.path)}
+                    onClick={() => browse(machine.id, r.path)}
                     title={r.path}
                     className={cx(
                       "inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs transition-colors",
@@ -919,19 +1018,46 @@ export function FileBrowserPanel({ machines, initialMachineId }: { machines: Mac
                 ))}
               </div>
             )}
+            {driveRoots.length > 0 && (
+              <div className="mt-3 flex flex-wrap items-center gap-1.5" aria-label={t("machines-files.drives_label")}>
+                <span className="mr-1 text-xs text-ink-3">{t("machines-files.drives_label")}</span>
+                {driveRoots.map((drive) => (
+                  <button
+                    key={drive.id}
+                    type="button"
+                    data-testid={`machine-drive-${drive.label}`}
+                    onClick={() => browse(machine.id, drive.path)}
+                    title={drive.path}
+                    className={cx(
+                      "inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs transition-colors",
+                      !drivesView && dir?.path === drive.path
+                        ? "bg-ink text-surface font-medium"
+                        : "bg-inset text-ink-2 shadow-hairline hover:bg-hover hover:text-ink",
+                    )}
+                  >
+                    <Icon name="machine" size={12} />
+                    <span>{drive.label}</span>
+                  </button>
+                ))}
+              </div>
+            )}
 
             <form
               className="mt-3 flex flex-wrap items-center gap-2"
               onSubmit={(e) => {
                 e.preventDefault();
-                if (pathInput.trim()) void loadDirectory(machine.id, pathInput.trim());
+                if (pathInput.trim()) browse(machine.id, pathInput.trim());
               }}
             >
               <Button
                 tone="secondary"
                 icon="up"
-                disabled={!dir?.parent || loadingDir}
-                onClick={() => dir?.parent && void loadDirectory(machine.id, dir.parent)}
+                disabled={!canUp || loadingDir}
+                onClick={() => {
+                  if (drivesView) return;
+                  if (dir?.parent) browse(machine.id, dir.parent);
+                  else if (atDriveRoot && driveRoots.length > 0) openDrives();
+                }}
               >
                 {t("machines-files.up")}
               </Button>
@@ -949,13 +1075,46 @@ export function FileBrowserPanel({ machines, initialMachineId }: { machines: Mac
               <IconButton
                 icon="retry"
                 label={t("machines-files.refresh")}
-                disabled={loadingDir}
+                disabled={loadingDir || drivesView}
                 onClick={() => void loadDirectory(machine.id, dir?.path || pathInput || "~")}
               />
             </form>
+            <nav aria-label={t("machines-files.path_breadcrumbs")} data-testid="machine-breadcrumbs" className="mt-2 flex min-w-0 flex-wrap items-center gap-1 text-xs">
+              {windowsFiles && (
+                <button
+                  type="button"
+                  data-machine-crumb="this-pc"
+                  onClick={openDrives}
+                  className={cx(
+                    "rounded-[4px] px-1.5 py-0.5 transition-colors hover:bg-hover hover:text-ink",
+                    drivesView ? "bg-accent-tint font-medium text-accent-ink" : "text-ink-2",
+                  )}
+                >
+                  {t("machines-files.this_pc")}
+                </button>
+              )}
+              {!drivesView && breadcrumbs.map((seg, i) => (
+                <span key={`${seg.path}:${i}`} className="flex min-w-0 items-center gap-1">
+                  {(windowsFiles || i > 0) && <span aria-hidden className="text-ink-3">›</span>}
+                  <button
+                    type="button"
+                    data-machine-crumb={seg.path}
+                    aria-current={i === breadcrumbs.length - 1 ? "location" : undefined}
+                    title={seg.path}
+                    onClick={() => browse(machine.id, seg.path)}
+                    className={cx(
+                      "max-w-52 truncate rounded-[4px] px-1.5 py-0.5 font-mono transition-colors hover:bg-hover hover:text-ink",
+                      i === breadcrumbs.length - 1 ? "font-medium text-ink" : "text-ink-2",
+                    )}
+                  >
+                    {seg.label}
+                  </button>
+                </span>
+              ))}
+            </nav>
 
             {/* Directory write actions toolbar */}
-            {dir && (
+            {!drivesView && dir && (
               <div className="mt-3 flex flex-wrap items-center gap-2">
                 <Button
                   tone="secondary"
@@ -1010,7 +1169,7 @@ export function FileBrowserPanel({ machines, initialMachineId }: { machines: Mac
             )}
 
             {/* Inline Create File / Folder form */}
-            {createKind && dir && (
+            {!drivesView && createKind && dir && (
               <div className="mt-3 flex flex-col gap-2 rounded-control bg-field p-3 text-xs" data-testid="create-entry-panel">
                 <div className="font-semibold text-ink">
                   {createKind === "file" ? t("machines-files.create_file_title") : t("machines-files.create_folder_title")}
@@ -1259,34 +1418,70 @@ export function FileBrowserPanel({ machines, initialMachineId }: { machines: Mac
                 type="search"
                 value={filter}
                 onChange={(e) => setFilter(e.target.value)}
-                placeholder={t("machines-files.filter_placeholder")}
+                placeholder={t(drivesView ? "machines-files.drives_label" : "machines-files.filter_placeholder")}
                 aria-label={t("machines-files.filter_label")}
                 className="min-w-0 flex-1 bg-transparent text-xs text-ink outline-none placeholder:text-ink-3"
               />
-              {dir && (
+              {(dir || drivesView) && (
                 <span className="shrink-0 text-xs text-ink-3 tabular-nums">
-                  {t("machines-files.entries_count", { count: visibleEntries.length })}
+                  {t("machines-files.entries_count", { count: drivesView ? visibleDrives.length : visibleEntries.length })}
                 </span>
               )}
             </div>
 
-            {dir?.truncated && (
+            {!drivesView && dir && writable && routed && <div className="border-b border-line">
+              {selected ? <SelectionBar ops={ops} selected={selected} onClear={() => select(null)} /> :
+                <Button tone="quiet" onClick={() => select([])}>{t("files-ops.select")}</Button>}
+            </div>}
+            {!drivesView && dir?.truncated && (
               <p className="border-b border-line bg-orange-tint px-3 py-1.5 text-xs text-ink">
                 {t("machines-files.entries_truncated", { shown: dir.entries.length, total: dir.total })}
               </p>
             )}
 
-            {dirError && (
+            {!drivesView && dirError && (
               <p role="alert" className="m-3 rounded-control bg-red-tint px-3 py-2 text-xs text-red" data-testid="dir-error">
                 {dirError}
               </p>
             )}
 
-            {loadingDir && !dir ? (
+            {drivesView ? (
+              rootsLoading ? (
+                <div className="flex h-32 items-center justify-center"><Loading /></div>
+              ) : rootsError ? (
+                <div role="alert" className="m-3 flex items-center gap-2 rounded-control bg-red-tint px-3 py-2 text-xs text-red">
+                  <span className="min-w-0 flex-1">{t("machines-files.drives_load_failed", { error: rootsError })}</span>
+                  <Button tone="quiet" onClick={() => setRootsReload((n) => n + 1)}>{t("machines-files.retry")}</Button>
+                </div>
+              ) : driveRoots.length === 0 ? (
+                <p className="px-4 py-8 text-center text-xs text-ink-3">{t("machines-files.drives_empty")}</p>
+              ) : visibleDrives.length > 0 ? (
+                <div className="divide-y divide-line" data-testid="machine-drives">
+                  {visibleDrives.map((drive) => (
+                    <button
+                      key={drive.id}
+                      type="button"
+                      onClick={() => browse(machine.id, drive.path)}
+                      className="flex w-full items-center gap-3 px-4 py-3 text-left text-xs transition-colors hover:bg-hover"
+                    >
+                      <Icon name="machine" size={16} className="shrink-0 text-accent-ink" />
+                      <span className="min-w-0 flex-1">
+                        <span className="block font-medium text-ink">{drive.label}</span>
+                        <span className="block truncate font-mono text-ink-3">{drive.path}</span>
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <p className="px-4 py-8 text-center text-xs text-ink-3">
+                  {t("machines-files.no_filter_matches", { query: filter.trim() })}
+                </p>
+              )
+            ) : loadingDir && !dir ? (
               <div className="flex h-48 items-center justify-center">
                 <Loading />
               </div>
-            ) : visibleEntries.length === 0 ? (
+            ) : !dir ? null : visibleEntries.length === 0 ? (
               <p className="px-4 py-8 text-center text-xs text-ink-3">
                 {filter.trim() ? t("machines-files.no_filter_matches", { query: filter.trim() }) : t("machines-files.empty_dir")}
               </p>
@@ -1299,16 +1494,18 @@ export function FileBrowserPanel({ machines, initialMachineId }: { machines: Mac
                   <span role="columnheader">{t("machines-files.col_mtime")}</span>
                 </div>
                 {visibleEntries.map((entry) => {
-                  const selected = selectedEntry?.path === entry.path;
+                  const previewing = selectedEntry?.path === entry.path;
                   const dirLike = isNavigableDir(entry);
                   return (
                     <div
                       key={entry.path}
                       className={cx(
                         "flex items-center gap-1 pr-2 transition-colors hover:bg-hover",
-                        selected && "bg-accent-tint/60",
+                        previewing && "bg-accent-tint/60",
                       )}
                     >
+                      {selected && <input type="checkbox" aria-label={entry.name} checked={selected.some(x => x.path === entry.path)}
+                        onChange={e => select(e.target.checked ? [...selected, target(entry)] : selected.filter(x => x.path !== entry.path))} />}
                       <button
                         type="button"
                         onClick={() => openEntry(entry)}
@@ -1358,6 +1555,8 @@ export function FileBrowserPanel({ machines, initialMachineId }: { machines: Mac
                           </span>
                         </span>
                       </button>
+                      {routed && <IconButton icon="more" size={44} label={t("files-ops.row_more", { name: entry.name })}
+                        onClick={e => setMenu({ entry, anchor: e.currentTarget })} />}
                       <IconButton
                         icon="pencil"
                         label={`${t("machines-files.rename_move")}: ${entry.name}`}

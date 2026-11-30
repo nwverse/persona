@@ -7,9 +7,9 @@ const item = (seq: number, role: Item["role"], text: string, kind: Item["kind"] 
 
 describe("voice frames from the extension", () => {
   it("reads ready with its rates, features and target", () => {
-    const f = parseFrame(JSON.stringify({ type: "ready", protocol: 2, features: ["target", "runs", 3], input_rate: 24000, output_rate: 24000, model: "m1",
+    const f = parseFrame(JSON.stringify({ type: "ready", protocol: 2, features: ["target", "runs", 3], input_rate: 24000, output_rate: 24000, model: "m1", streaming_tts: true,
       target: { machine_id: "m", session_id: "s", kind: "agent", agent_label: "Claude Code", machine_name: "Workstation" } }));
-    expect(f).toEqual({ type: "ready", ready: { protocol: 2, features: ["target", "runs"], inputRate: 24000, outputRate: 24000, model: "m1", voice: undefined,
+    expect(f).toEqual({ type: "ready", ready: { protocol: 2, features: ["target", "runs"], inputRate: 24000, outputRate: 24000, model: "m1", voice: undefined, streamingTTS: true,
       target: { machineID: "m", sessionID: "s", kind: "agent", title: undefined, agentLabel: "Claude Code", machineName: "Workstation" } } });
   });
 
@@ -38,6 +38,15 @@ describe("voice frames from the extension", () => {
     expect(parseFrame('{"type":"tool","id":"t1","label":"Searching","done":false}')).toEqual({ type: "tool", id: "t1", label: "Searching", done: false });
     expect(parseFrame('{"type":"clear"}')).toEqual({ type: "clear" });
     expect(parseFrame('{"type":"error","code":"upstream_forbidden","message":"401","fatal":true}')).toEqual({ type: "error", failure: { code: "upstream_forbidden", message: "401", fatal: true } });
+  });
+
+  it("reads reply start/end frames and ignores unknown reply states", () => {
+    expect(parseFrame('{"type":"reply","state":"start"}')).toEqual({ type: "reply", state: "start" });
+    expect(parseFrame('{"type":"reply","state":"end"}')).toEqual({ type: "reply", state: "end" });
+    expect(parseFrame('{"type":"reply","state":"pause"}')).toEqual({ type: "other", name: "reply" });
+    expect(parseFrame('{"type":"reply","state":""}')).toEqual({ type: "other", name: "reply" });
+    expect(parseFrame('{"type":"reply"}')).toEqual({ type: "other", name: "reply" });
+    expect(parseFrame('{"type":"reply","state":1}')).toEqual({ type: "other", name: "reply" });
   });
 
   it("keeps an unknown frame and refuses what is not a frame", () => {

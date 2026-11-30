@@ -1,24 +1,24 @@
 // A decision in the Needs you tray that can be answered on its row (#3804, docs/assistant/todos.md "Waiting for the
 // owner"): what is to be decided, where the task came from and where it stands in one line, what each option leads to,
-// the options as buttons (the recommended one first, the only solid one), what happens when nobody answers, and
-// "Other…", which opens the originating conversation with this decision routed to its composer for an answer in words.
+// the options as buttons (the recommended one first, the only solid one), what happens when nobody answers, and an
+// inline custom-instruction input right under the options.
 // The answers that are no option — "You decide", "This isn't what I
 // asked for", "Tell me the background first" — and the options that do not fit the row are in its ⋯ menu. Option answers
 // go through POST /todos/{id}/accept (lib/feed acceptBrief), as the recommendation's OK always did; a written answer uses
-// the existing decision-answer route (lib/feed setRoute).
+// the decision's ask or routed answer on an older hub (DecisionReply).
 import { openTask } from "../../lib/handoff";
-import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { t } from "../../i18n";
 import { ApiError, errorText } from "../../lib/api";
-import { stripBase } from "../../lib/base";
-import { acceptBrief, setRoute, type AskAnswer } from "../../lib/feed";
+import { EvidenceLink } from "./EvidenceLink";
+import { DecisionReply, decisionReplyTarget } from "./DecisionReply";
+import { acceptBrief, type AskAnswer } from "../../lib/feed";
 import { clock } from "../../lib/format";
-import { conversationPage } from "../../lib/conversation-page";
-import { navigate, parse, type Route } from "../../lib/router";
-import { refreshTodos } from "../../lib/store";
+import { navigate } from "../../lib/router";
+import { hubHas, refreshTodos, useStore } from "../../lib/store";
 import { askOptions, type AskOption, type AskResponse, type Todo, type TodoAsk } from "../../lib/todos";
-import { Button, IconButton, Menu, toast, useMenu } from "../../ui/atoms";
-import { Icon, type IconName } from "../../ui/icons";
+import { Button, cx, IconButton, Menu, toast, useMenu } from "../../ui/atoms";
+import { useClamped } from "../../ui/use-clamped";
 import type { MenuItem } from "../../ui/menu-model";
 import { RecommendedTag } from "../../ui/RecommendedTag";
 import { BriefingMark } from "./BriefingMark";
@@ -63,62 +63,6 @@ export function defaultLine(ask: Pick<TodoAsk, "default" | "deadline">): string 
   return at ? t("assistant-decisionrow.default_at", { time: at }) : "";
 }
 
-/** A validated, display-ready evidence link for a decision card (#14659). */
-export interface DecisionEvidenceLink {
-  href: string;
-  label: string;
-  icon: IconName;
-  external: boolean;
-  route?: Route;
-}
-
-/** Validates and formats a decision ask's evidence URL: accepts only http(s) URLs, filters redundant self-links to
- *  the to-do's own /todos/<id> page, formats PR/MR/Issue references concisely, uses in-app navigation for same-origin
- *  Persona routes, and opens external URLs safely in a new tab. */
-export function evidenceLink(raw: string | undefined, todoId: string): DecisionEvidenceLink | undefined {
-  const trimmed = raw?.trim();
-  if (!trimmed) return undefined;
-  let parsed: URL;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    return undefined;
-  }
-  if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname) return undefined;
-  const cleanPath = parsed.pathname.replace(/\/+$/, "");
-  const stripped = stripBase(cleanPath).replace(/\/+$/, "");
-  const selfEncoded = `/todos/${encodeURIComponent(todoId)}`;
-  const selfRaw = `/todos/${todoId}`;
-  if (!parsed.search && !parsed.hash && (cleanPath === selfEncoded || cleanPath === selfRaw || stripped === selfEncoded || stripped === selfRaw)) {
-    return undefined;
-  }
-  const sameOrigin = typeof location !== "undefined" && Boolean(location.origin) && location.origin !== "null" && parsed.origin === location.origin;
-  const inApp = sameOrigin ? parse(stripped || "/", parsed.search) : undefined;
-  const route = inApp && inApp.name !== "not-found" ? inApp : undefined;
-  const external = !route;
-
-  let label: string;
-  let icon: IconName = "link";
-  const pr = /\/pull\/(\d+)(?:\/|$)/.exec(parsed.pathname);
-  const mr = /\/(?:-\/)?merge_requests\/(\d+)(?:\/|$)/.exec(parsed.pathname);
-  const issue = /\/(?:-\/)?issues\/(\d+)(?:\/|$)/.exec(parsed.pathname);
-  if (pr) {
-    label = `PR #${pr[1]}`;
-    icon = "pullRequest";
-  } else if (mr) {
-    label = `MR !${mr[1]}`;
-    icon = "pullRequest";
-  } else if (issue) {
-    label = `Issue #${issue[1]}`;
-  } else if (external) {
-    const host = parsed.hostname.replace(/^www\./, "");
-    label = host ? t("assistant-decisionrow.open_link_host", { host }) : t("assistant-decisionrow.open_link");
-  } else {
-    label = t("assistant-decisionrow.open_link");
-  }
-  return { href: parsed.href, label, icon, external, route };
-}
-
 /** How many of the option buttons fit beside the row's fixed controls, the first always: each button's width is read
  *  while it is drawn and kept, so a row that widens again gets its buttons back. All of them until it is laid out. */
 function useFitting(count: number, round: string) {
@@ -160,30 +104,73 @@ function useFitting(count: number, round: string) {
   return { row, fit: Math.min(fit, count) };
 }
 
-export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, blocked = false, footer, hideTitle = false }: { todo: Pick<Todo, "id" | "title" | "origin" | "manager">; ask: TodoAsk; rowKey?: string; admission?: { current: boolean }; onBusyChange?: (busy: boolean) => void; blocked?: boolean; footer?: ReactNode; hideTitle?: boolean }) {
+export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, onAnswered, blocked = false, footer, hideTitle = false, hideBriefingMark = false }: { todo: Pick<Todo, "id" | "title" | "origin" | "manager" | "view">; ask: TodoAsk; rowKey?: string; admission?: { current: boolean }; onBusyChange?: (busy: boolean) => void; onAnswered?: () => void; blocked?: boolean; footer?: ReactNode; hideTitle?: boolean; hideBriefingMark?: boolean }) {
   const options = askOptions(ask);
   const responses = askResponses(ask);
   const [answering, setAnswering] = useState<Answering>({ state: "idle" });
+  const [replyBusyRound, setReplyBusyRound] = useState<string | null>(null);
+  const [replyUncertainRound, setReplyUncertainRound] = useState<string | null>(null);
+  const [replyActive, setReplyActive] = useState(false);
+  const [pointerInActions, setPointerInActions] = useState(false);
+  const holdingPointer = useRef(false);
+  const releaseFrame = useRef<number | null>(null);
+  const clearPointerHold = useRef<() => void>(() => {});
+  const [replyDoneRound, setReplyDoneRound] = useState<string | null>(null);
+  const replyBusy = replyBusyRound === ask.asked_at;
+  const replyUncertain = replyUncertainRound === ask.asked_at;
+  const replyDone = replyDoneRound === ask.asked_at;
   const [blocker, setBlocker] = useState<Blocker>();
+  const replyId = useId();
+  const todoAsks = useStore((s) => hubHas(s.features, "todo_asks"));
+  const replyTarget = decisionReplyTarget(todo, ask, todoAsks);
   // Admit one answer synchronously, before React disables the other buttons.
   const ownAdmission = useRef(false);
   const admitted = admission ?? ownAdmission;
   const menu = useMenu();
   const { row, fit } = useFitting(options.length, ask.asked_at);
   const busy = answering.state === "busy";
-  const disabled = busy || blocked;
+  const disabled = busy || blocked || replyBusy || replyUncertain;
   const open = () => openTask(todo.id);
-  const answerInWords = () => {
-    if (!todo.origin) {
-      open();
-      return;
+
+  // Hold sticky off while a pointer press started inside the unstuck action area so textarea blur on mousedown
+  // never jumps sibling buttons away before mouseup/click completes.
+  const holdStickyDuringPointer = () => {
+    if (!footer || (!replyActive && !holdingPointer.current)) return;
+    if (releaseFrame.current !== null) {
+      cancelAnimationFrame(releaseFrame.current);
+      releaseFrame.current = null;
     }
-    setRoute(todo.origin, todo.id, ask.asked_at);
-    navigate(conversationPage(todo.origin, undefined, todo.manager));
+    if (holdingPointer.current) return;
+    holdingPointer.current = true;
+    setPointerInActions(true);
+    const scheduleRelease = () => {
+      if (releaseFrame.current !== null) return;
+      releaseFrame.current = requestAnimationFrame(() => {
+        clearPointerHold.current();
+        setPointerInActions(false);
+      });
+    };
+    const detach = () => {
+      window.removeEventListener("pointerup", scheduleRelease, true);
+      window.removeEventListener("pointercancel", scheduleRelease, true);
+      window.removeEventListener("mouseup", scheduleRelease, true);
+      window.removeEventListener("blur", scheduleRelease);
+      if (releaseFrame.current !== null) {
+        cancelAnimationFrame(releaseFrame.current);
+        releaseFrame.current = null;
+      }
+      holdingPointer.current = false;
+    };
+    clearPointerHold.current = detach;
+    window.addEventListener("pointerup", scheduleRelease, true);
+    window.addEventListener("pointercancel", scheduleRelease, true);
+    window.addEventListener("mouseup", scheduleRelease, true);
+    window.addEventListener("blur", scheduleRelease);
   };
+  useEffect(() => () => clearPointerHold.current(), []);
 
   const answer = (key: string, body: AskAnswer, done: string) => {
-    if (admitted.current || answering.state !== "idle") return;
+    if (disabled || admitted.current || answering.state !== "idle") return;
     admitted.current = true;
     onBusyChange?.(true);
     setAnswering({ state: "busy", key });
@@ -191,6 +178,7 @@ export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, blocke
     acceptBrief(todo.id, ask.asked_at, body).then(
       (res) => {
         setAnswering({ state: "done", text: res === "handled" ? t("assistant-brief.handled") : res === "recorded" ? t("assistant-brief.recorded_not_delivered") : done });
+        onAnswered?.();
         if (res === "handled") void refreshTodos(); // acceptBrief reads them again only when the hub took it
       },
       (e) => {
@@ -230,7 +218,35 @@ export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, blocke
   ];
   const fallback = defaultLine(ask);
   const question = ask.question || ask.verdict;
-  const evidence = evidenceLink(ask.link, todo.id);
+  const [expanded, setExpanded] = useState(false);
+  useLayoutEffect(() => {
+    setExpanded(false);
+  }, [todo.id, ask.asked_at]);
+  const questionClamp = useClamped<HTMLParagraphElement>(expanded, "y", question);
+  const backgroundClamp = useClamped<HTMLParagraphElement>(expanded, "y", ask.background);
+  const leadsListRef = useRef<HTMLUListElement>(null);
+  const [leadsCut, setLeadsCut] = useState(false);
+  const leadsSignature = JSON.stringify(options.map((o) => [o.label, o.leads_to ?? ""]));
+  useLayoutEffect(() => {
+    const ul = leadsListRef.current;
+    if (!ul || expanded) return;
+    const measure = () => {
+      const items = ul.querySelectorAll<HTMLElement>("[data-decision-leads]");
+      let overflow = false;
+      for (const el of items) {
+        if (el.scrollHeight > el.clientHeight + 1) {
+          overflow = true;
+          break;
+        }
+      }
+      setLeadsCut(overflow);
+    };
+    measure();
+    const ro = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(measure);
+    ro?.observe(ul);
+    return () => ro?.disconnect();
+  }, [expanded, leadsSignature]);
+  const canExpand = expanded || questionClamp.cut || backgroundClamp.cut || leadsCut;
 
   return (
     <div data-needs-row={rowKey} data-decision-row={ask.why_owner || ""} className="flex min-w-0 flex-col gap-1.5 rounded-control bg-field px-3 py-2.5">
@@ -242,45 +258,26 @@ export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, blocke
           <span className="shrink-0 text-xs text-ink-2">{t("assistant-tasks.review_needs_user")}</span>
         </div>
       )}
-      <p data-decision-question className="text-[13.5px] font-medium select-text [overflow-wrap:anywhere]">
+      <p ref={questionClamp.ref} data-decision-question className={`text-[13.5px] font-medium select-text whitespace-pre-wrap [overflow-wrap:anywhere]${expanded ? "" : " line-clamp-5"}`}>
         {question}
       </p>
-      {evidence && (
-        <div className="flex min-w-0 items-center">
-          <a
-            data-decision-link={evidence.external ? "external" : "internal"}
-            href={evidence.href}
-            target={evidence.external ? "_blank" : undefined}
-            rel={evidence.external ? "noopener noreferrer" : undefined}
-            onClick={evidence.route ? (e) => {
-              if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
-              e.preventDefault();
-              navigate(evidence.route!);
-            } : undefined}
-            title={evidence.href}
-            aria-label={t("assistant-decisionrow.open_link_aria", { label: evidence.label })}
-            className="touch-hit inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-control text-label font-medium text-accent-ink hover:underline"
-          >
-            <Icon name={evidence.icon} size={12} className="shrink-0" />
-            <span className="truncate">{evidence.label}</span>
-            {evidence.external && <Icon name="external" size={11} className="shrink-0" />}
-          </a>
-        </div>
-      )}
+      <EvidenceLink link={ask.link} todoId={todo.id} />
       {ask.background && (
-        <p data-decision-background className="line-clamp-2 text-[12px] text-ink-2 [overflow-wrap:anywhere]" title={ask.background}>
+        <p ref={backgroundClamp.ref} data-decision-background className={`text-[12px] text-ink-2 [overflow-wrap:anywhere]${expanded ? "" : " line-clamp-2"}`} title={ask.background}>
           {ask.background}
         </p>
       )}
-      <ul className="flex min-w-0 flex-col gap-0.5 text-[12px] text-ink-2">
-        {options.map((o, i) => (
-          <li key={i} data-decision-leads className="line-clamp-2 [overflow-wrap:anywhere]" title={o.leads_to ? t("assistant-decisionrow.leads", { option: o.label, leads: o.leads_to }) : o.label}>
-            <span className="font-medium text-ink">{o.label}</span>
-            {i === 0 && <RecommendedTag />}
-            {o.leads_to ? t("assistant-decisionrow.leads_to", { leads: o.leads_to }) : ""}
-          </li>
-        ))}
-      </ul>
+      {options.length > 0 && (
+        <ul ref={leadsListRef} className="flex min-w-0 flex-col gap-0.5 text-[12px] text-ink-2">
+          {options.map((o, i) => (
+            <li key={i} data-decision-leads className={`[overflow-wrap:anywhere]${expanded ? "" : " line-clamp-2"}`} title={o.leads_to ? t("assistant-decisionrow.leads", { option: o.label, leads: o.leads_to }) : o.label}>
+              <span className="font-medium text-ink">{o.label}</span>
+              {i === 0 && <RecommendedTag />}
+              {o.leads_to ? t("assistant-decisionrow.leads_to", { leads: o.leads_to }) : ""}
+            </li>
+          ))}
+        </ul>
+      )}
       {(fallback || ask.cost_of_waiting) && (
         <p className="text-[12px] text-ink-2 [overflow-wrap:anywhere]">
           {fallback && <span data-decision-default={ask.default}>{fallback}</span>}
@@ -288,17 +285,28 @@ export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, blocke
           {ask.cost_of_waiting && <span data-decision-cost>{t("assistant-decisionrow.cost", { cost: ask.cost_of_waiting })}</span>}
         </p>
       )}
+      {canExpand && (
+        <button
+          type="button"
+          data-decision-expand
+          aria-expanded={expanded}
+          onClick={() => setExpanded((v) => !v)}
+          className="self-start rounded-full text-label text-accent-ink hover:underline"
+        >
+          {expanded ? t("assistant-decisionrow.show_less") : t("assistant-decisionrow.show_more")}
+        </button>
+      )}
       {/* held for the briefing (#5803): nothing was pushed for it, which is why it did not ring */}
-      {ask.for_briefing && answering.state !== "done" && <BriefingMark />}
-      {ask.response && answering.state !== "done" && (
+      {!hideBriefingMark && ask.for_briefing && answering.state !== "done" && !replyDone && <BriefingMark />}
+      {ask.response && answering.state !== "done" && !replyDone && (
         <p data-decision-response={ask.response} className="truncate text-[12px] text-ink-2">
           {t("assistant-decisionrow.responded")}
         </p>
       )}
-      {terminal && !ask.terminal_option && answering.state === "idle" && (
+      {terminal && !ask.terminal_option && answering.state === "idle" && !replyDone && (
         <Button tone="secondary" onClick={openTerminal}>{t("assistant-decisionrow.open_terminal")}</Button>
       )}
-      {blocker && answering.state === "idle" && (
+      {blocker && answering.state === "idle" && !replyDone && (
         <div data-decision-blocked role="alert" className="flex min-w-0 items-center gap-2 rounded-control bg-orange-tint px-2.5 py-1.5 text-label text-orange">
           <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">
             {blocker.dialog ? t("assistant-decisionrow.dialog_open", { dialog: blocker.dialog }) : t("assistant-decisionrow.dialog_open_unnamed")}
@@ -310,41 +318,68 @@ export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, blocke
           )}
         </div>
       )}
-      <div className={footer ? "sticky -bottom-2.5 bg-field" : undefined}>
+      <div
+        onPointerDownCapture={holdStickyDuringPointer}
+        onMouseDownCapture={holdStickyDuringPointer}
+        className={cx("flex min-w-0 flex-col gap-1.5", Boolean(footer) && !replyActive && !pointerInActions && "sticky -bottom-2.5 bg-field")}
+      >
       {answering.state === "done" ? (
         <p data-decision-done className="truncate text-[12.5px] text-ink-2" title={answering.text}>
           {answering.text}
         </p>
       ) : (
-        // the padding keeps the buttons' rings and shadows inside what the row clips
-        <div ref={row} className="-m-1 flex min-w-0 items-center gap-2 overflow-hidden p-1">
-          {options.slice(0, fit).map((o, i) => (
-            <Button
-              key={i}
-              tone={i === 0 ? "primary" : "secondary"}
-              busy={busy && answering.key === `option:${i}`}
-              disabled={disabled}
-              title={i === 0 ? t("assistant-decisionrow.choose_recommended", { option: o.label, title: todo.title }) : t("assistant-decisionrow.choose", { option: o.label, title: todo.title })}
-              onClick={() => choose(o, i)}
-              // alone and still wider than the row, the button gives way and cuts its label; it never wraps
-              className={fit === 1 ? "min-w-0 shrink!" : ""}
-            >
-              <span data-decision-option={i} data-decision-armed={armed === i ? "" : undefined} className="truncate">
-                {armed === i ? t("assistant-decisionrow.confirm", { option: o.label }) : o.label}
-              </span>
-            </Button>
-          ))}
-          <span data-decision-tail className="flex shrink-0">
-            <Button tone="quiet" disabled={disabled} title={t("assistant-decisionrow.another_row", { title: todo.title })} onClick={answerInWords}>
-              {t("assistant-decisionrow.another")}
-            </Button>
-          </span>
-          {items.length > 0 && (
-            <span data-decision-tail className="flex shrink-0">
-              <IconButton icon="more" label={t("assistant-decisionrow.more")} onClick={menu.open} active={Boolean(menu.anchor)} disabled={disabled} size={32} />
-            </span>
+        <>
+          {!replyDone && (options.length > 0 || items.length > 0) && (
+            // the padding keeps the buttons' rings and shadows inside what the row clips
+            <div ref={row} className="-m-1 flex min-w-0 items-center gap-2 overflow-hidden p-1">
+              {options.slice(0, fit).map((o, i) => (
+                <Button
+                  key={i}
+                  tone={i === 0 ? "primary" : "secondary"}
+                  busy={busy && answering.key === `option:${i}`}
+                  disabled={disabled}
+                  title={i === 0 ? t("assistant-decisionrow.choose_recommended", { option: o.label, title: todo.title }) : t("assistant-decisionrow.choose", { option: o.label, title: todo.title })}
+                  onClick={() => choose(o, i)}
+                  // alone and still wider than the row, the button gives way and cuts its label; it never wraps
+                  className={fit === 1 ? "min-w-0 shrink!" : ""}
+                >
+                  <span data-decision-option={i} data-decision-armed={armed === i ? "" : undefined} className="truncate">
+                    {armed === i ? t("assistant-decisionrow.confirm", { option: o.label }) : o.label}
+                  </span>
+                </Button>
+              ))}
+              {items.length > 0 && (
+                <span data-decision-tail className="flex shrink-0">
+                  <IconButton icon="more" label={t("assistant-decisionrow.more")} onClick={menu.open} active={Boolean(menu.anchor)} disabled={disabled} size={32} />
+                </span>
+              )}
+            </div>
           )}
-        </div>
+          {replyTarget && (
+            <DecisionReply
+              key={`${todo.id}:${ask.asked_at}`}
+              id={replyId}
+              todo={todo}
+              ask={ask}
+              target={replyTarget}
+              admission={admitted}
+              disabled={busy || (blocked && !replyBusy)}
+              onBusyChange={(next) => {
+                setReplyBusyRound((prev) => (next ? ask.asked_at : prev === ask.asked_at ? null : prev));
+                onBusyChange?.(next);
+              }}
+              onUncertainChange={(next) =>
+                setReplyUncertainRound((prev) => (next ? ask.asked_at : prev === ask.asked_at ? null : prev))
+              }
+              onActiveChange={setReplyActive}
+              onFocus={() => setBlocker(undefined)}
+              onAnswered={() => {
+                setReplyDoneRound(ask.asked_at);
+                onAnswered?.();
+              }}
+            />
+          )}
+        </>
       )}
       {footer}
       </div>

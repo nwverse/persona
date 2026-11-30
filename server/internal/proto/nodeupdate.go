@@ -45,3 +45,23 @@ type NodeUpdatePreflightFailure struct {
 	ID    string `json:"id"`
 	Error string `json:"error"`
 }
+
+// NodeUpdateID identifies a node update transaction.
+type NodeUpdateID string
+
+// NodeUpdateDraining identifies a committed update waiting for active work to drain before handover.
+type NodeUpdateDraining struct {
+	ID     NodeUpdateID `json:"id"`
+	Target string       `json:"target,omitempty"`
+}
+
+// NodeUpdateTriggerBundleParams asks a bundle-managed macOS node to trigger an app-bundle update check.
+type NodeUpdateTriggerBundleParams struct {
+	Channel string `json:"channel,omitempty"`
+}
+
+// NodeUpdateTriggerBundleResult reports whether the bundle update check was triggered.
+type NodeUpdateTriggerBundleResult struct {
+	Triggered bool   `json:"triggered"`
+	Reason    string `json:"reason,omitempty"`
+}

@@ -10,6 +10,7 @@ import persona.core.contracts.api.ConversationSwitchRequest
 import persona.core.contracts.api.ConversationSwitchState
 import persona.core.contracts.api.ConversationTagFilters
 import persona.core.contracts.api.AssistantSkills
+import persona.core.contracts.api.MemoryEdit
 import persona.core.contracts.api.NewMainResult
 import persona.core.contracts.api.ScheduledTask
 import kotlinx.coroutines.CancellationException
@@ -127,6 +128,26 @@ class AssistantManagementTest {
             try { api.warm(); fail("Stale pairings must not send requests") }
             catch (_: CancellationException) { }
             assertEquals(7, server.requestCount)
+        }
+    }
+
+    @Test fun memoryCardsAreReadAndPatchedOnTheSameAssistant() = runBlocking {
+        MockWebServer().use { server ->
+            val api = HttpAssistantManagement(server.url("/").toString(), "test-token", OkHttpClient()).forManager("personal")
+            server.enqueue(MockResponse().setBody("""{"files":[{"name":"sample.md","card":{"title":"Travel","body":"Window seats.","revision":"before"}}]}"""))
+            val note = api.memoryCards().single()
+            assertEquals("Travel", note.card?.title)
+            val read = server.takeRequest()
+            assertEquals("cards", read.requestUrl?.queryParameter("view"))
+            assertEquals("personal", read.getHeader(ManagerHeader))
+            server.enqueue(MockResponse().setBody("""{"name":"sample.md","card":{"title":"Travel","category":"project","body":"Window seats.","revision":"after"}}"""))
+            val saved = api.editMemory(note.name, MemoryEdit("before", category = "project"))
+            assertEquals("after", saved.card?.revision)
+            val edit = server.takeRequest()
+            assertEquals("PATCH", edit.method)
+            assertEquals("/api/v1/assistant/memory/sample.md", edit.requestUrl?.encodedPath)
+            assertEquals("personal", edit.getHeader(ManagerHeader))
+            assertEquals("""{"revision":"before","category":"project"}""", edit.body.readUtf8())
         }
     }
 
@@ -427,6 +448,35 @@ class AssistantManagementTest {
             server.enqueue(MockResponse().setBody("""{"results":[]}"""))
             assertTrue(api.searchChats("lane", limit = 80)!!.results.isEmpty())
             assertTrue(server.takeRequest().path!!.contains("limit=50"))
+        }
+    }
+
+    @Test fun modelPickRoutesExtendReadTimeoutBeyondBaseClient() = runBlocking {
+        assertTrue(HttpAssistantManagement.MODEL_PICK_TIMEOUT_SECONDS >= 40L)
+        MockWebServer().use { server ->
+            val shortClient = OkHttpClient.Builder().readTimeout(150, java.util.concurrent.TimeUnit.MILLISECONDS).build()
+            val api = HttpAssistantManagement(server.url("/").toString(), "test-token", shortClient)
+            server.enqueue(
+                MockResponse()
+                    .setHeadersDelay(350, java.util.concurrent.TimeUnit.MILLISECONDS)
+                    .setBody("""{"ok":true,"model_pick":{"launcher":"gemini","model":"gemini-2.5-flash"}}"""),
+            )
+            val kept = api.setModelPick(SessionKey("mac", "main-1"), persona.core.contracts.ModelPick("gemini", "gemini-2.5-flash"))
+            assertEquals("gemini", kept.launcher)
+            assertEquals("gemini-2.5-flash", kept.model)
+            val put = server.takeRequest()
+            assertEquals("PUT", put.method)
+            assertEquals("/api/v1/assistant/conversations/main-1/model", put.path)
+
+            server.enqueue(
+                MockResponse()
+                    .setHeadersDelay(350, java.util.concurrent.TimeUnit.MILLISECONDS)
+                    .setBody("""{"ok":true}"""),
+            )
+            api.clearModelPick(SessionKey("mac", "main-1"))
+            val delete = server.takeRequest()
+            assertEquals("DELETE", delete.method)
+            assertEquals("/api/v1/assistant/conversations/main-1/model", delete.path)
         }
     }
 

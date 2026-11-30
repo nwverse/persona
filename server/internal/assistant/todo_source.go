@@ -512,8 +512,21 @@ func (s *Service) tellOwner(ctx context.Context, t Todo, st FeishuStatus, key st
 func (s *Service) sendSourceReport(ctx context.Context, src TodoSource, todoID string) error {
 	switch src.Channel {
 	case channel.Feishu:
-		return s.chat().Reply(ctx, larkhost.Target{ChatID: src.ChatID, NoDetour: true}, src.MessageID, src.ReportText,
-			reportKey(todoID, src.MessageID), src.ReportFullReply)
+		if !larkhost.InBuild(s.moduleSwitch) {
+			return larkhost.ErrNoChannel
+		}
+		r := outboundReply{ID: reportKey(todoID, src.MessageID), TodoID: todoID, Text: src.ReportText,
+			Topic: "lark-message/" + src.ChatID + "/" + src.MessageID, URL: "/todos/" + todoID}
+		if src.ThreadID != "" {
+			r.Topic = "lark-bot/" + src.ChatID + "/" + src.ThreadID
+			r.URL = outboundTopicURL(src.ChatID, src.ThreadID, src.MessageID)
+		} else {
+			r.Topic = s.outboundFeishuSourceTopic(ctx, src.ChatID, src.MessageID)
+		}
+		return s.deliverOutbound(ctx, r, func() error {
+			return s.chat().Reply(ctx, larkhost.Target{ChatID: src.ChatID, NoDetour: true}, src.MessageID, src.ReportText,
+				r.ID, src.ReportFullReply)
+		})
 	}
 	return fmt.Errorf("no way back to channel %q", src.Channel)
 }
@@ -596,13 +609,6 @@ func noReplyCommand(text string) bool {
 		rest, ok = strings.CutPrefix(t, "／") // i18n-ignore: the full-width slash
 	}
 	return ok && strings.EqualFold(rest, "noreply")
-}
-
-// threadNoReply answers "/noreply" said in the topic of open todo t: its outcome is not told where the request came
-// from. Decided by the text alone (noReplyCommand), recorded as a decision of the todo (the user's, from the topic) so
-// that its history shows it, and not passed to any Agent. A todo that has told its source already cannot take it back.
-func (s *Service) threadNoReply(ctx context.Context, ev botcard.MessageEvent, t Todo, topic *feishuTopic) {
-	s.stopReportOf(ctx, ev.Message.MessageID, t, topic.target(), "thread_question", db.DecisionThread)
 }
 
 // chatNoReply answers "/noreply" said in the owner's private chat as a reply to the first message of a to-do that has no

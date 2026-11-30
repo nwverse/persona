@@ -554,14 +554,14 @@ const linkRangWait = 2 * time.Second
 // summary merged with newer cards may list it in More, a notification may be dropped before it is handed over, a link
 // may go.
 func (s *Service) notifyInteraction(ix proto.Interaction, machine string, covered bool) {
-	s.notifyInteractionAt(ix, machine, covered, "", "")
+	s.notifyInteractionAt(ix, machine, covered, "", "", "")
 }
 
-// notifyInteractionAt is notifyInteraction with a push level and related key for the hub's low-distraction mode ("": derived).
-func (s *Service) notifyInteractionAt(ix proto.Interaction, machine string, covered bool, level, key string) {
+// notifyInteractionAt is notifyInteraction with a push level, related key, and optional escalation why_owner ("": derived).
+func (s *Service) notifyInteractionAt(ix proto.Interaction, machine string, covered bool, level, key, whyOwner string) {
 	n := Notification{Kind: assistantwire.NotifyInput, DeviceID: ix.MachineID, Subtitle: machine, SessionID: ix.SessionID,
 		Interaction: &ix, Level: level, RelatedKey: key}
-	src := s.inputCardSource(ix, level != "" || key != "") // a level or key: ask_route rang it (card_layers.go)
+	src := s.inputCardSourceWithWhy(ix, level != "" || key != "" || whyOwner != "", whyOwner) // a level, key or whyOwner: ask_route rang it (card_layers.go)
 	if !covered || s.devs == nil {
 		s.deliverCard(src, n)
 		return
@@ -587,12 +587,14 @@ func (s *Service) deliverCard(source string, n Notification) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		// Off the caller's way, no lock of theirs is held: the owner may be read from the to-dos.
-		s.noteCardOwner(ctx, source, s.supervisingOwner(ctx, n))
 		s.capTrackPush(ctx, &n) // a track's push_cap (track_attention.go); never a card's
-		if _, err := s.hub.NotifyRequest(ctx, NotifyRequest{Notification: n}); err != nil {
+		res, err := s.hub.NotifyRequest(ctx, NotifyRequest{Notification: n})
+		if err != nil {
 			s.logf("assistant: push: %v", err)
+			return
 		}
+		// Off the caller's way, no lock of theirs is held: the owner may be read from the to-dos.
+		s.noteCardOwnerResult(ctx, source, s.supervisingOwner(ctx, n), res)
 	}()
 }
 

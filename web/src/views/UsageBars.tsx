@@ -1,22 +1,23 @@
-// The sidebar's bottom (#2432, docs/server/usage-windows.md): the two accounts with lowest remaining headroom as thin bars;
-// a click opens a popover with every window of every account, its reset countdown, protection reserve, unified reset timeline,
-// and adaptive multi-column layout. Hidden entirely while the hub has no data.
+// The sidebar's bottom (#2432, docs/server/usage-windows.md): while remaining headroom is no longer green, the accounts or
+// pinned windows that need attention as thin bars. A click opens a popover with every window of every account, its reset
+// countdown, protection reserve, unified reset timeline, and adaptive multi-column layout. Below that band it stays hidden;
+// Settings keeps every account reachable.
 import { useSidebarUsageShown } from "../lib/sidebar-usage";
-import { type ComponentType, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { t as tr } from "../i18n";
-import { isBalanceAccount, liveAccounts, remainingTone, selectSidebarUsageAccounts, sourceNames, tightestRemaining, usePinnedUsageAccounts, useUsageWindows, type RemainingTone, type UnconnectedProvider, type UsageAccount } from "../lib/usage-windows";
+import { isBalanceAccount, isHistoricalCodexReading, liveAccounts, protectReserve, remainingPercent, remainingTone, selectSidebarUsageItems, sidebarUsageNeedsAttention, sidebarWindowTitle, sourceNames, tightestRemaining, usePinnedUsageAccounts, useUsageWindows, type RemainingTone, type UnconnectedProvider, type UsageAccount } from "../lib/usage-windows";
 import { cx } from "../ui/atoms";
 import { lazyDialog } from "./LazyOverlay";
+import { UsageUnconnectedLoader } from "./UsageUnconnectedLoader";
 
 const UsagePopover = lazyDialog<{ open: boolean; accounts: UsageAccount[]; unconnected?: readonly UnconnectedProvider[]; anchor?: HTMLElement | null; onClose: () => void }>(() => import("./UsagePopover").then((m) => m.UsagePopover));
-let LoadedUnconnected: ComponentType<{ accounts: UsageAccount[]; onChange: (next: readonly UnconnectedProvider[]) => void }> | undefined;
 
 const percent = (p: number) => Math.min(100, Math.max(0, p));
 const shown = (p: number) => `${Math.round(p)}%`;
 export const TONE_BG: Record<RemainingTone, string> = { green: "bg-green", orange: "bg-orange", red: "bg-red" };
 export const TONE_TEXT: Record<RemainingTone, string> = { green: "text-green", orange: "text-orange", red: "text-red" };
 // The strip's row text: one place for the named secondary-meta size.
-const ROW_NAME = "min-w-0 flex-1 truncate text-submeta text-ink-3";
+const ROW_NAME = "min-w-0 flex-1 truncate text-submeta text-ink-2";
 const ROW_VALUE = "shrink-0 text-submeta tabular-nums";
 
 /** Compact remaining-quota progress bar for the collapsed sidebar strip. Popover-only overlays (protection zone/line/flag
@@ -33,14 +34,14 @@ function StripMeter({ remaining, barClass, label }: { remaining: number; barClas
 const EMPTY_UNCONNECTED: readonly UnconnectedProvider[] = [];
 
 /** The sidebar's strip. `accounts` as the hub gave them; `unconnected` lists active providers without usage data yet. */
-export function UsageBars({ accounts, unconnected = EMPTY_UNCONNECTED, now = Date.now() }: { accounts: UsageAccount[]; unconnected?: readonly UnconnectedProvider[]; now?: number }) {
+export function UsageBars({ accounts, unconnected = EMPTY_UNCONNECTED, now = Date.now(), attentionOnly = false }: { accounts: UsageAccount[]; unconnected?: readonly UnconnectedProvider[]; now?: number; attentionOnly?: boolean }) {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const pinnedIds = usePinnedUsageAccounts();
   const live = liveAccounts(accounts, now);
-  const { bars: top, balances } = selectSidebarUsageAccounts(live, pinnedIds);
-  const notices = !top.length && !balances.length ? live.filter((a) => !isBalanceAccount(a) && a.windows.length === 0 && Boolean(a.notice?.trim() || a.headline?.trim())).slice(0, 2) : [];
+  const { items } = selectSidebarUsageItems(live, pinnedIds, attentionOnly);
+  const notices = live.filter((a) => !isBalanceAccount(a) && a.windows.length === 0 && Boolean(a.notice?.trim() || a.headline?.trim())).slice(0, 2);
 
   useEffect(() => {
     if (!open) return;
@@ -58,7 +59,9 @@ export function UsageBars({ accounts, unconnected = EMPTY_UNCONNECTED, now = Dat
     };
   }, [open]);
 
-  if (!top.length && !balances.length && !notices.length && !unconnected.length) return null;
+  const showHistorical = !items.length && live.some(isHistoricalCodexReading);
+  if (!items.length && !notices.length && !unconnected.length && !showHistorical) return null;
+  const barCount = items.reduce((n, item) => n + (item.kind === "balance" ? 0 : 1), 0);
   return (
     <div ref={ref} className="relative shrink-0 px-2.5 pb-2.5 pt-1" data-usage-bars>
       <UsagePopover open={open} accounts={live} unconnected={unconnected} anchor={triggerRef.current} onClose={() => setOpen(false)} />
@@ -71,34 +74,40 @@ export function UsageBars({ accounts, unconnected = EMPTY_UNCONNECTED, now = Dat
         title={tr("usage.title")}
         className="touch-hit flex w-full flex-col gap-1.5 rounded-control px-2.5 py-2 text-left shadow-hairline transition-colors hover:bg-hover"
       >
-        {top.map((a) => {
-          const { remaining, reserve } = tightestRemaining(a);
+        {items.map((item) => {
+          if (item.kind === "balance") return <BalanceRow key={item.key} a={item.account} />;
+          const a = item.account;
+          const w = item.kind === "window" ? item.window : undefined;
+          const { remaining, reserve } = w
+            ? { remaining: remainingPercent(w.used_percent), reserve: protectReserve(w.protect_percent) ?? 0 }
+            : tightestRemaining(a);
           const tone = remainingTone(remaining, reserve);
+          const name = w ? sidebarWindowTitle(a, w) : a.name;
+          const fullName = w ? `${name} ${w.label}` : a.name;
           const from = sourceNames(a);
-          const title = [from.length ? tr("usage.sources_title", { sources: from.join(" · ") }) : "", a.stale ? tr("usage.stale_title") : ""].filter(Boolean).join(" · ");
+          const title = [w ? fullName : "", from.length ? tr("usage.sources_title", { sources: from.join(" · ") }) : "", a.stale ? tr("usage.stale_title") : ""].filter(Boolean).join(" · ");
           return (
-            <span key={a.id} className={cx("flex flex-col gap-1", a.stale && "opacity-60")} title={title || undefined}>
+            <span key={item.key} data-usage-window={w ? item.key : undefined} className={cx("flex flex-col gap-1", a.stale && "opacity-60")} title={title || undefined}>
               <span className="flex items-baseline gap-2">
-                <span className={ROW_NAME}>{a.name}</span>
+                <span className={ROW_NAME}>{name}</span>
+                {w && <span className="shrink-0 whitespace-nowrap text-submeta text-ink-3">{w.label}</span>}
                 <span className={cx(ROW_VALUE, a.stale ? "text-ink-2" : TONE_TEXT[tone])}>{tr("usage.left_short", { percent: shown(remaining) })}</span>
               </span>
-              <StripMeter remaining={remaining} barClass={TONE_BG[tone]} label={tr("usage.remaining_label", { name: a.name, percent: shown(remaining) })} />
+              <StripMeter remaining={remaining} barClass={TONE_BG[tone]} label={tr("usage.remaining_label", { name: fullName, percent: shown(remaining) })} />
             </span>
           );
         })}
-        {balances.map((a) => (
-          <BalanceRow key={a.id} a={a} />
-        ))}
+        {showHistorical && <span className="text-left text-xs text-ink-2">{tr("usage.codex_local_reading")}</span>}
         {notices.map((a) => (
           <span key={a.id} data-usage-notice-strip={a.id} className={cx("flex items-baseline gap-2", a.stale && "opacity-60")}>
             <span className={ROW_NAME}>{a.name}</span>
             <span className="min-w-0 max-w-[55%] truncate text-submeta text-ink-3">{a.notice?.trim() || a.headline?.trim()}</span>
           </span>
         ))}
-        {unconnected.slice(0, Math.max(1, 4 - top.length)).map((p) => (
-          <span key={`_${p.id}`} data-usage-unconnected={p.id} className="flex items-baseline gap-2 text-xs text-ink-3">
-            <span className="min-w-0 flex-1 truncate">{p.title}</span>
-            <span className="shrink-0">{tr("usage.not_connected")}</span>
+        {unconnected.slice(0, Math.max(0, 4 - barCount)).map((p) => (
+          <span key={`_${p.id}`} data-usage-unconnected={p.id} className="flex items-baseline gap-2 text-xs">
+            <span className="min-w-0 flex-1 truncate text-ink-2">{p.title}</span>
+            <span className="shrink-0 text-ink-3">{tr("usage.not_connected")}</span>
           </span>
         ))}
       </button>
@@ -127,25 +136,19 @@ export function SidebarUsage() {
 }
 
 function SidebarUsageShown() {
-  return <SidebarUsageInner accounts={useUsageWindows()} />;
-}
-
-function SidebarUsageInner({ accounts }: { accounts: UsageAccount[] }) {
-  const [, setLoaded] = useState(() => Boolean(LoadedUnconnected));
+  const accounts = useUsageWindows();
+  const pinned = usePinnedUsageAccounts();
   const [unconnected, setUnconnected] = useState(EMPTY_UNCONNECTED);
-  useEffect(() => {
-    if (LoadedUnconnected) return;
-    let active = true;
-    void import("./UsageUnconnected").then((m) => {
-      LoadedUnconnected = m.UsageUnconnected;
-      if (active) setLoaded(true);
-    });
-    return () => { active = false; };
-  }, []);
+  const hasLiveAccounts = liveAccounts(accounts).length > 0;
+  const shown = sidebarUsageNeedsAttention(accounts, pinned) || (!hasLiveAccounts && unconnected.length > 0);
   return (
     <>
-      {LoadedUnconnected && <LoadedUnconnected accounts={accounts} onChange={setUnconnected} />}
-      <UsageBars accounts={accounts} unconnected={unconnected} />
+      <UsageUnconnectedLoader accounts={accounts} onChange={setUnconnected} />
+      {shown && <SidebarUsageInner accounts={accounts} unconnected={unconnected} />}
     </>
   );
+}
+
+function SidebarUsageInner({ accounts, unconnected }: { accounts: UsageAccount[]; unconnected: readonly UnconnectedProvider[] }) {
+  return <UsageBars accounts={accounts} unconnected={unconnected} attentionOnly />;
 }

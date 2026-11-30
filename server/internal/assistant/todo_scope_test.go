@@ -6,12 +6,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -221,30 +223,13 @@ func TestTodoRowsToAnExtension(t *testing.T) {
 // them (conversation_space.go) without reading the computer, and those it never noted by one read of the assistant's
 // computer, not one a conversation.
 func TestTodoListToAnExtensionReadsEachComputerOnce(t *testing.T) {
-	calls := func(e *todoEnv, from int) (lists, gets int) {
-		e.f.mu.Lock()
-		defer e.f.mu.Unlock()
-		for _, c := range e.f.calls[from:] {
-			switch c.Method {
-			case DeviceSessionsList:
-				lists++
-			case DeviceSessionGet:
-				gets++
-			}
-		}
-		return lists, gets
-	}
 	read := func(t *testing.T, e *todoEnv, role string, want int) (lists, gets int) {
 		t.Helper()
-		// The marks the links give the computer's panes go out in the background, and read its list once: not the read's.
-		waitFor(t, "the panes' marks", func() bool {
-			ts := e.s.tokenSyncOf("server")
-			ts.mu.Lock()
-			defer ts.mu.Unlock()
-			return !ts.sending
-		})
-		from := e.f.callCount()
-		rows, _ := rowsAs(t, e, role)
+		// The hub's background workers can also read the computer. Measure the list request's calls.
+		var trace []DeviceCall
+		ctx := context.WithValue(t.Context(), deviceCallsForTest{}, &trace)
+		w := e.doAsContext(ctx, role, "GET", "/api/v1/todos", "")
+		rows, _ := readTodoRows(t, role, w)
 		if len(rows) != want {
 			t.Fatalf("%q reads %d rows, want %d", role, len(rows), want)
 		}
@@ -253,7 +238,17 @@ func TestTodoListToAnExtensionReadsEachComputerOnce(t *testing.T) {
 				t.Fatalf("%q reads %v", role, r)
 			}
 		}
-		return calls(e, from)
+		e.f.mu.Lock()
+		defer e.f.mu.Unlock()
+		for _, call := range trace {
+			switch call.Method {
+			case DeviceSessionsList:
+				lists++
+			case DeviceSessionGet:
+				gets++
+			}
+		}
+		return lists, gets
 	}
 	t.Run("runs", func(t *testing.T) {
 		e := newTodoEnv(t, nil)
@@ -509,4 +504,307 @@ func TestHiddenTaskOutcomeStaysOutOfProjects(t *testing.T) {
 	if !strings.Contains(log, "Send the letters") {
 		t.Errorf("the project's timeline has no outcome of the task outside the space: %q", log)
 	}
+}
+
+// Item 1 of #12216: a health or untold link added after todoScoped and before GET/PATCH /api/v1/todos/{id} (or
+// /timeline) copies the to-do is caught by the post-copy verdict and never served to an extension.
+func TestTodoItemRoutesRejudgeAfterCopy(t *testing.T) {
+	health := identity.HealthDir("/home/owner")
+	words := []string{"Sleep log", health, scopeReply}
+	for _, v2 := range []bool{false, true} {
+		name := "v1"
+		if v2 {
+			name = "v2"
+		}
+		t.Run(name, func(t *testing.T) {
+			todoStores(t, func(t *testing.T, e *todoEnv, _ *db.DB) {
+				v2Val := v2
+				setSettings(t, e.s, func(v *Settings) { v.TodosV2 = &v2Val })
+				e.sessions("server", scopeListed()...)
+
+				// GET /api/v1/todos/{id}: health link added in the window -> 404 todo_not_found, no health words.
+				plainGet := e.create("Renew the passport").ID
+				fired := false
+				e.s.todoItemCopyHook = func(id string) {
+					if !fired && id == plainGet {
+						fired = true
+						e.must("PUT", "/api/v1/todos/"+id+"/agents/server/h1", "")
+					}
+				}
+				w := e.doAs(roleExtension, "GET", "/api/v1/todos/"+plainGet, "")
+				e.s.todoItemCopyHook = nil
+				noneOf(t, "GET after racing health link", w.Body.Bytes(), words...)
+				if w.Code != http.StatusNotFound || !strings.Contains(w.Body.String(), `"todo_not_found"`) {
+					t.Errorf("GET after racing health link: %d %s", w.Code, w.Body)
+				}
+				if dev := e.must("GET", "/api/v1/todos/"+plainGet, ""); !strings.Contains(dev.Body.String(), "Sleep log") {
+					t.Errorf("device GET after link: %d %s", dev.Code, dev.Body)
+				}
+
+				// GET /api/v1/todos/{id}: unlisted run added in the window -> 503 todo_not_told_yet with Retry-After.
+				plainUntold := e.create("Sort the letters").ID
+				fired = false
+				e.s.todoItemCopyHook = func(id string) {
+					if !fired && id == plainUntold {
+						fired = true
+						e.must("PUT", "/api/v1/todos/"+id+"/agents/server/s9", "")
+					}
+				}
+				w = e.doAs(roleExtension, "GET", "/api/v1/todos/"+plainUntold, "")
+				e.s.todoItemCopyHook = nil
+				if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), `"todo_not_told_yet"`) || w.Header().Get("Retry-After") == "" {
+					t.Errorf("GET after racing untold link: %d %s %v", w.Code, w.Body, w.Header())
+				}
+
+				// GET /api/v1/todos/{id}/timeline: health link added in the window -> 404 todo_not_found.
+				plainTimeline := e.create("Draft the memo").ID
+				fired = false
+				e.s.todoItemCopyHook = func(id string) {
+					if !fired && id == plainTimeline {
+						fired = true
+						e.must("PUT", "/api/v1/todos/"+id+"/agents/server/h1", "")
+					}
+				}
+				w = e.doAs(roleExtension, "GET", "/api/v1/todos/"+plainTimeline+"/timeline", "")
+				e.s.todoItemCopyHook = nil
+				noneOf(t, "GET timeline after racing health link", w.Body.Bytes(), words...)
+				if w.Code != http.StatusNotFound || !strings.Contains(w.Body.String(), `"todo_not_found"`) {
+					t.Errorf("GET timeline after racing health link: %d %s", w.Code, w.Body)
+				}
+
+				// PATCH /api/v1/todos/{id}: health link added before editTodo copies -> 404 todo_not_found, no health words.
+				plainPatch := e.create("Book the train").ID
+				fired = false
+				e.s.editWriteHook = func(id string) {
+					if !fired && id == plainPatch {
+						fired = true
+						e.must("PUT", "/api/v1/todos/"+id+"/agents/server/h1", "")
+					}
+				}
+				w = e.doAs(roleExtension, "PATCH", "/api/v1/todos/"+plainPatch, `{"notes":"window seat"}`)
+				e.s.editWriteHook = nil
+				noneOf(t, "PATCH after racing health link", w.Body.Bytes(), words...)
+				if w.Code != http.StatusNotFound || !strings.Contains(w.Body.String(), `"todo_not_found"`) {
+					t.Errorf("PATCH after racing health link: %d %s", w.Code, w.Body)
+				}
+
+				// PATCH /api/v1/todos/{id}: unlisted run added before editTodo copies -> 503 todo_not_told_yet.
+				plainPatchUntold := e.create("Mail the parcel").ID
+				fired = false
+				e.s.editWriteHook = func(id string) {
+					if !fired && id == plainPatchUntold {
+						fired = true
+						e.must("PUT", "/api/v1/todos/"+id+"/agents/server/s9", "")
+					}
+				}
+				w = e.doAs(roleExtension, "PATCH", "/api/v1/todos/"+plainPatchUntold, `{"notes":"express"}`)
+				e.s.editWriteHook = nil
+				if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), `"todo_not_told_yet"`) || w.Header().Get("Retry-After") == "" {
+					t.Errorf("PATCH after racing untold link: %d %s %v", w.Code, w.Body, w.Header())
+				}
+			})
+		})
+	}
+}
+
+// Item 5 of #12216: leader.report events carry a task's todo and text and must follow the same extension verdict as
+// todo.changed / todo.decision: hidden-space tasks and leaders are dropped, untold ones wait and retry in order, and
+// ordinary ones are delivered.
+func TestLeaderReportEventsRespectHealthSpaceVerdict(t *testing.T) {
+	health := identity.HealthDir("/home/owner")
+	e := directionEnv(t, &memStore{})
+	lead := proto.Session{SessionID: "conv_lead_a", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
+	e.sessions("server", append(scopeListed(), lead)...)
+	setSettings(t, e.s, func(v *Settings) { v.Main = "conv1"; v.Leaders = []string{"conv_lead_a", "h0"} })
+	e.s.leaderReportsSync(context.Background(), time.Now(), false)
+
+	// Hidden task supervised by an ordinary leader, ordinary task supervised by the same leader, and two untold tasks.
+	hiddenTask := e.leaderTask("Log the clinic dose", "conv_lead_a")
+	e.must("PUT", "/api/v1/todos/"+hiddenTask+"/agents/server/h1", "")
+	plainTask := e.leaderTask("Renew the passport", "conv_lead_a")
+	e.must("PUT", "/api/v1/todos/"+plainTask+"/agents/server/s1", "")
+	untoldPlain := e.leaderTask("Sort the invoices", "conv_lead_a")
+	e.must("PUT", "/api/v1/todos/"+untoldPlain+"/agents/server/u1", "")
+	untoldHealth := e.leaderTask("Check blood panel", "conv_lead_a")
+	e.must("PUT", "/api/v1/todos/"+untoldHealth+"/agents/server/h9", "")
+
+	e.review(hiddenTask, reviewNeedsUser, scopeAsk)
+	e.review(plainTask, reviewAccepted, "All paperwork verified")
+	e.review(untoldPlain, reviewAccepted, "Invoices sorted")
+	e.review(untoldHealth, reviewNeedsUser, "Repeat the lab test?")
+
+	// Health-space leader progress report must also be dropped.
+	if _, err := e.s.leaderProgressReport(context.Background(), "h0", leaderProgress{Reached: scopeTold, At: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
+
+	got := e.reports(time.Now(), false)
+	rawGot, _ := json.Marshal(got)
+	noneOf(t, "leader.report initial batch", rawGot, hiddenTask, "Log the clinic dose", scopeAsk, untoldHealth, "Check blood panel", "Repeat the lab test?", scopeTold)
+	if len(got) != 1 || got[0].Todo != plainTask || got[0].Kind != assistantwire.LeaderReached {
+		t.Fatalf("leader.report initial batch = %+v, want only plainTask %s", got, plainTask)
+	}
+
+	// Reveal u1 outside health and h9 inside health, then advance the retry clock: only untoldPlain is delivered.
+	e.sessions("server", append(scopeListed(), lead,
+		scopeSession("u1", "Invoices", "/home/owner/invoices"),
+		scopeSession("h9", "Lab results", health))...)
+	e.clock.advance(todoRetryAfter)
+	var retried []assistantwire.LeaderReportEvent
+	for _, ev := range e.told() {
+		if ev.name != assistantwire.EventLeaderReport {
+			continue
+		}
+		var r assistantwire.LeaderReportEvent
+		if err := json.Unmarshal(ev.raw, &r); err != nil {
+			t.Fatal(err)
+		}
+		retried = append(retried, r)
+	}
+	rawRetried, _ := json.Marshal(retried)
+	noneOf(t, "leader.report after retry", rawRetried, hiddenTask, untoldHealth, "Check blood panel", "Repeat the lab test?", scopeTold)
+	if len(retried) != 1 || retried[0].Todo != untoldPlain || retried[0].Kind != assistantwire.LeaderReached {
+		t.Fatalf("leader.report after retry = %+v, want only untoldPlain %s", retried, untoldPlain)
+	}
+}
+
+// Item 6 of #12216: part_of and after validation errors for an extension treat hidden to-do ids as unknown ("no to-do …",
+// indistinguishable from missing ids) and never name hidden parents or waiters, while untold targets answer 503.
+func TestTodoPiecesErrorsHideHiddenTodosFromExtensions(t *testing.T) {
+	todoStores(t, func(t *testing.T, e *todoEnv, _ *db.DB) {
+		e.sessions("server", scopeListed()...)
+		visibleRoot := e.create("Move house").ID
+		visibleA := e.create("Book the van").ID
+		e.must("PATCH", "/api/v1/todos/"+visibleA, `{"part_of":"`+visibleRoot+`"}`)
+		visibleOwn := e.create("Pack the books").ID
+
+		hiddenRoot := e.create("Sleep study").ID
+		e.must("PUT", "/api/v1/todos/"+hiddenRoot+"/agents/server/h1", "")
+		hiddenPiece := e.create("Log the week").ID
+		e.must("PUT", "/api/v1/todos/"+hiddenPiece+"/agents/server/h1", "")
+		e.must("PATCH", "/api/v1/todos/"+hiddenPiece, `{"part_of":"`+hiddenRoot+`"}`)
+
+		untoldTarget := e.create("Pending run").ID
+		e.must("PUT", "/api/v1/todos/"+untoldTarget+"/agents/server/s9", "")
+
+		errMsg := func(w *httptest.ResponseRecorder) string {
+			var res struct{ Error string }
+			_ = json.Unmarshal(w.Body.Bytes(), &res)
+			return res.Error
+		}
+		// part_of naming a hidden root or a hidden piece produces the same "no to-do" error as a missing id.
+		for _, target := range []string{"todo_missing", hiddenRoot, hiddenPiece} {
+			w := e.doAs(roleExtension, "PATCH", "/api/v1/todos/"+visibleOwn, `{"part_of":"`+target+`"}`)
+			want := fmt.Sprintf("part_of: no to-do %q (todo_list has their ids)", target)
+			if w.Code != http.StatusBadRequest || errMsg(w) != want {
+				t.Errorf("extension PATCH part_of=%s: %d %s (want %q)", target, w.Code, w.Body, want)
+			}
+			if target != hiddenRoot {
+				noneOf(t, "extension PATCH part_of="+target, w.Body.Bytes(), hiddenRoot, "is itself a piece")
+			}
+		}
+		if got := todoNow(e.s, visibleOwn).PartOf; got != "" {
+			t.Errorf("visibleOwn linked to hidden root: %q", got)
+		}
+
+		// after naming a hidden root or hidden piece produces "after: no to-do …", not "not a piece of the same request".
+		for _, target := range []string{"todo_missing", hiddenRoot, hiddenPiece} {
+			w := e.doAs(roleExtension, "PATCH", "/api/v1/todos/"+visibleOwn, `{"part_of":"`+visibleRoot+`","after":["`+target+`"]}`)
+			want := fmt.Sprintf("after: no to-do %q (todo_list has their ids)", target)
+			if w.Code != http.StatusBadRequest || errMsg(w) != want {
+				t.Errorf("extension PATCH after=%s: %d %s (want %q)", target, w.Code, w.Body, want)
+			}
+			noneOf(t, "extension PATCH after="+target, w.Body.Bytes(), "not a piece of the same request")
+		}
+
+		// Untold part_of / after targets answer 503 todo_not_told_yet with Retry-After.
+		for _, body := range []string{`{"part_of":"` + untoldTarget + `"}`, `{"part_of":"` + visibleRoot + `","after":["` + untoldTarget + `"]}`} {
+			w := e.doAs(roleExtension, "PATCH", "/api/v1/todos/"+visibleOwn, body)
+			if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), `"todo_not_told_yet"`) || w.Header().Get("Retry-After") == "" {
+				t.Errorf("extension PATCH untold %s: %d %s %v", body, w.Code, w.Body, w.Header())
+			}
+		}
+
+		// Moving a visible sibling that a hidden sibling waits on still refuses, without naming the hidden waiter.
+		mixedRoot := e.create("Mixed request").ID
+		visibleSib := e.create("Visible sibling").ID
+		hiddenWaiter := e.create("Hidden waiter").ID
+		e.must("PATCH", "/api/v1/todos/"+visibleSib, `{"part_of":"`+mixedRoot+`"}`)
+		e.must("PATCH", "/api/v1/todos/"+hiddenWaiter, `{"part_of":"`+mixedRoot+`","after":["`+visibleSib+`"]}`)
+		e.must("PUT", "/api/v1/todos/"+hiddenWaiter+"/agents/server/h1", "")
+		w := e.doAs(roleExtension, "PATCH", "/api/v1/todos/"+visibleSib, `{"part_of":""}`)
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("extension moving waited-on sibling: %d %s", w.Code, w.Body)
+		}
+		noneOf(t, "extension moving waited-on sibling", w.Body.Bytes(), hiddenWaiter, mixedRoot)
+		if got := todoNow(e.s, visibleSib).PartOf; got != mixedRoot {
+			t.Errorf("visibleSib left request despite hidden waiter: %q", got)
+		}
+
+		// Positive control: extension links visible to-dos, and device still gets full piece error details.
+		if w := e.doAs(roleExtension, "PATCH", "/api/v1/todos/"+visibleOwn, `{"part_of":"`+visibleRoot+`","after":["`+visibleA+`"]}`); w.Code != http.StatusOK {
+			t.Errorf("extension PATCH visible pieces: %d %s", w.Code, w.Body)
+		}
+		if w := e.do("PATCH", "/api/v1/todos/"+visibleOwn, `{"part_of":"`+hiddenPiece+`"}`); w.Code != http.StatusBadRequest ||
+			!strings.Contains(w.Body.String(), "is itself a piece of") {
+			t.Errorf("device PATCH hiddenPiece: %d %s", w.Code, w.Body)
+		}
+	})
+}
+
+// Item 7 of #12216: a hand-made to-do with no feed item and no agent link whose brief references a health-space
+// conversation (record, request, or scope log) is hidden from extensions; one with an ordinary brief stays visible.
+func TestTodoBriefFromHealthChatHidesHandmadeTodo(t *testing.T) {
+	todoStores(t, func(t *testing.T, e *todoEnv, _ *db.DB) {
+		ctx := context.Background()
+		e.sessions("server", scopeListed()...)
+
+		byConv := e.create("Refill prescription").ID
+		if _, err := e.s.putTaskBrief(ctx, briefRecord{StartedBy: briefByOwner, Conversation: "h0", Goal: "Refill sleep prescription"}, byConv); err != nil {
+			t.Fatal(err)
+		}
+		byReq := e.create("Bring chart").ID
+		if _, err := e.s.putTaskBrief(ctx, briefRecord{StartedBy: briefByOwner, Request: &BriefRequest{Text: scopeTold, At: time.Now().UTC(), Conversation: "h0"}, Goal: "Bring health chart"}, byReq); err != nil {
+			t.Fatal(err)
+		}
+		byLog := e.create("Follow up lab").ID
+		briefLog, err := e.s.putTaskBrief(ctx, briefRecord{StartedBy: briefByOwner, Conversation: "conv1", Goal: "Follow up results"}, byLog)
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.s.tbriefs.mu.Lock()
+		e.s.tbriefs.briefs[briefLog.ID].st.Log = append(e.s.tbriefs.briefs[briefLog.ID].st.Log, BriefEvent{
+			At: time.Now().UTC(), Kind: briefEventScope, Todo: byLog, By: "h0", Change: "Include resting heart rate",
+		})
+		e.s.tbriefs.mu.Unlock()
+
+		plain := e.create("Renew passport").ID
+		if _, err := e.s.putTaskBrief(ctx, briefRecord{StartedBy: briefByOwner, Conversation: "conv1", Goal: "Renew passport"}, plain); err != nil {
+			t.Fatal(err)
+		}
+
+		ids, partial, body := extList(t, e)
+		noneOf(t, "extension list with health-brief handmade todos", []byte(body),
+			"Refill prescription", "Refill sleep prescription", "Bring chart", "Bring health chart", scopeTold,
+			"Follow up lab", "Include resting heart rate", `"h0"`)
+		if partial || !ids[plain] || ids[byConv] || ids[byReq] || ids[byLog] {
+			t.Fatalf("extension list = %v partial=%v, want only %s", ids, partial, plain)
+		}
+		for _, hiddenID := range []string{byConv, byReq, byLog} {
+			w := e.doAs(roleExtension, "GET", "/api/v1/todos/"+hiddenID, "")
+			if w.Code != http.StatusNotFound || !strings.Contains(w.Body.String(), `"todo_not_found"`) {
+				t.Errorf("extension GET %s: %d %s", hiddenID, w.Code, w.Body)
+			}
+		}
+		if w := e.doAs(roleExtension, "GET", "/api/v1/todos/"+plain, ""); w.Code != http.StatusOK {
+			t.Errorf("extension GET plain brief todo: %d %s", w.Code, w.Body)
+		}
+		// Device still sees all four.
+		devBody := e.must("GET", "/api/v1/todos", "").Body.String()
+		for _, want := range []string{"Refill prescription", "Bring chart", "Follow up lab", "Renew passport"} {
+			if !strings.Contains(devBody, want) {
+				t.Errorf("device list missing %q", want)
+			}
+		}
+	})
 }

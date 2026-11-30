@@ -68,6 +68,63 @@ When mainline hides the send button for an empty composer, attachment drafts sti
 
 ## Messages and documents
 
+- Lark CLI message-search results can mention an application by its `cli_` app ID, while `--at-chatter-ids` accepts
+  only `ou_` user IDs. Compare the bound app ID in unfiltered results; neither its name nor group membership proves
+  it was addressed. Responsibility cards may contain only labeled names, even in a raw message read, so structured
+  `at`/`person` checks alone do not cover them.
+- An owner's bot handoff is not a reply to the incoming source request. Check both grouping and the later
+  history-based settlement pass; otherwise an on-call card followed by a bot handoff silently becomes done.
+  Exact-ID recovery must leave the live cursor and deduplication state alone, and must not promote unselected
+  context into activity. Test the card and handoff together, including source positions used by topic replies.
+- Validate precise source times against the exact half-open replay bounds. A CLI wall-clock minute represents
+  the whole minute, so require that minute to overlap the requested search window.
+- A thread list can omit its root and identify bot mentions by open ID while search uses app ID. Do not assume a
+  synthetic thread fixture containing the root proves real handoff context. Resolve the bot's open ID from its
+  binding and the root's ID from the source reply, then read that root explicitly as the user.
+- Explicit recovery must propagate failed Inbox writes, not return success after the save layer rolls them back.
+  Log paired request begin/end records without private selectors; zero retained rows and a client timeout are not
+  a request-level terminal receipt. Keep an uncertain attempt locked until execution and deduplication evidence
+  justify a separately reviewed retry.
+- Recovery shares the normal collection lock: detach its admitted handoff from client cancellation with the same
+  five-minute bound, cancel it on return, and release the lock on failure. A selected replay cannot discharge an
+  owed full round or be retained for automatic retry with unrelated polling.
+- A failed persisted-state read must remain retryable in the shared loader. Test both replay and polling as the
+  next caller, including restored topics and seen IDs; changing how a caller unlocks is not a state-load fix.
+- A historical bot mention may have a later completion reply from the bot even when the owner never replied.
+  Inspect the full topic and the processing conclusion before calling its automatic completion a bug or treating
+  initial Needs You admission as proof that an unresolved request remains there.
+- Context is not source identity: an owner's explicit bot request must not inherit the alert sender's mute tag,
+  and exact-ID recovery must not inherit a newer, unselected context sender. Test source tags together with the
+  manager's existing mutes, not only the connector's tier. A muted card and an incorrectly muted owner request
+  need different diagnoses; do not clear mutes or reopen real handled rows to make acceptance pass.
+- A responsibility-card exception must be narrower than ordinary mentions. Carry the selected card's verified
+  assignment through the wire and retained connector block; bypass only sender mutes for that built-in source.
+  Test ordinary cards, unrelated card mentions, other assignees, context-only assignments and chat mutes as negatives.
+  Apply the same empty-label boundary to containers and sibling rows: a field already assigning somebody else
+  must not lend its role to an unrelated nested mention.
+  An explicit `at` can still be an ordinary mention without an assignment; an unrelated `person` must not inherit
+  another person's completed role field. Test the emitted assignment flag, not just the actionable tier.
+  Keep rendered-name fallback separate from structured identities: a peer's ID must not match the owner through
+  display text. Use labeled-name fallback only for identity-free projections, and never inherit a multiline
+  completed field as an empty role label.
+- A selected historical recovery must finish and persist normal triage before bypassing the twin's age limit.
+  Run triage only for the selected rows, even when twins are disabled; queue afterwards only when the normal verdict,
+  policies and current twin configuration allow it. Do not force every recovered request into Needs You.
+- Equal source timestamps do not order different message IDs. Keep an explicitly recovered equal-time move
+  separately instead of dropping it or overwriting an unselected row. Keep older/undated move and completed-thread
+  guards. Select only open rows for replay follow-up, checking again after mutes; `handled()` means active handling,
+  not completion, and must not exclude an open conversation from continuation.
+- Exact-ID recovery still needs the normal bound-app feedback filter: selecting our own bot's output must not
+  turn it into new work. Filter only a verified app sender matching the binding, not an owner's user ID carrying
+  app metadata or another bot. Do not update the seen ledger or cursor when excluding a selected bot message.
+- Structured card identities must use `user_id` or `open_id` with a nonempty `ou_` ID and no conflicting declared
+  ID type. A generic element `id` is not a user identity and must not grant admission or a sender-mute exception.
+- Check bot-info fixtures against the CLI's output, not just an HTTP response example: the CLI can flatten the bot
+  object into `data.open_id`. Accept that projection and a nested `bot.open_id`; when a bot object is present,
+  require its own valid identity rather than falling back to an unrelated outer ID. Test both shapes and missing
+  or invalid bot identities. Reject empty `ou_` suffixes and invalid characters before caching, so unresolved
+  identity remains retryable and cannot silently settle a possible handoff.
+
 - An all-account mail search must fail when any account fails, even if another supplies results; otherwise older HTTP, tool and subscription clients accept an incomplete page as complete. Keep cancellation distinct, and do not put upstream error details or credentials into the aggregate error (#4462). Verify the actual callers with two independent loopback IMAP servers, including retry after repair and a healthy empty result.
 
 - Lark message rendering copies the Lark gateway's web client (`docs/apple/ios.md` ("Lark message rendering")): the hub forwards `parts` unchanged and only rewrites media URLs to `/api/v1/lark/media/`;
@@ -100,6 +157,11 @@ When mainline hides the send button for an empty composer, attachment drafts sti
 - Check the capabilities the server advertises before using IMAP extensions: QQ Mail doesn't advertise LIST-EXTENDED and simply never answers a `LIST` with `RETURN`, so you can only wait for the timeout (`docs/extensions/mail.md` ("Known limitations")).
 - A server answering "search succeeded, 0 results" doesn't mean there really are none: 163 returns 0 for any keyword `SEARCH` (`TEXT`, `BODY`, `SUBJECT`, `FROM`, Chinese or English, with or without `CHARSET UTF-8`); only conditions like `ALL` and dates work (tested 2026-11-03). So when a keyword search returns 0, match headers locally (`docs/extensions/mail.md` ("Known limitations")); tests simulate this kind of server with `blindSearch`.
 - 163 is also slow to fetch, slower and more erratic the older the mail: 200 summaries per page, 4 seconds for the newest page, 6 to 20 seconds after that, over 20 seconds for the page around message 1000 (tested 2026-11-03). One IMAP operation gets only 20 seconds (`withConn`), so finding headers and fetching summaries must be done in small batches, with time counted from the start of the operation, connecting included (#858); batches of 500 with time counted from the start of the scan time out.
+- Wait for each UIDPLUS move command in order. The go-imap `Move` fallback pipelines COPY, STORE and EXPUNGE, so use
+  it only with native MOVE. Once the first write may have reached the server, even a dropped tagged reply must not
+  trigger a replay. A native MOVE can also end in tagged `NO` after applying the move (RFC 6851 §3.3); only `BAD`
+  rejects the command itself. Test by letting the fake server apply the command before replacing or dropping the
+  reply (#16742).
 - A cursor kept by UID must also record UIDVALIDITY: after the server rebuilds / migrates a mailbox, UIDs are renumbered from the start (RFC 3501 2.3.1.1), new mail's UIDs are all smaller than the old cursor, and comparing UIDs alone archives nothing until the new UIDs pass the old maximum.
   The cursor also can't jump straight to "the max UID of the newest page": if more than a page arrives between two runs, the ones in the middle are never read. The knowledge base's mail archiving (`extmgr/mail_connector.go`) now records `<account>#v`;
   when a page doesn't reach the old cursor it records the gap (`#f` < UID < `#h`) and fills it page by page; when UIDVALIDITY changes it starts again from the newest page and only takes mail later than the newest archived one (`#t`) (#2633).
@@ -253,3 +315,9 @@ A platform's mention scope may coexist with broader message scopes. Enforce per-
 ## Native topic progress must not hold the card mutex (#12574)
 
 Deferring native create/append until after the first card still holds the progress mutex for the entire call. Test a second progress tick and the final answer while the fake native API remains blocked. Serialize native events separately, coalesce bounded item snapshots, cancel progress at the end, and fence persisted results by current durable membership and the owning turn so a late response cannot modify a held next turn. Test real run folding: an attached worker owns native completion, while restored runs without one use direct cleanup. Distinguish `rpc.NotSent` / `ErrNotWritten` from uncertain cancellation before deciding whether to replay a batch; a terminal refusal repairs the existing card's process panel instead of posting another answer. Keep the worker mutex out of the existing ordered checkpoint I/O.
+
+## A bot switch is two structs, and an agent message keeps its route (#16847)
+
+`BotFeatures` and `assistantwire.FeishuFeatures` are converted by struct conversion: add a switch to both, at the same position, or the flags silently land on the wrong fields. Settings saved before the switch have no key and read as the zero value, so a new switch that must default on needs the same defaulting the older ones use; one that defaults off does not.
+
+An agent message's route (the worker, or the older synchronous cursor) must not change mid-turn. The two cursors do not share a position, so handing a message the worker already opened to the other path appends the same events twice. Switching the feature off, or a hub restart that rebuilds the run, keeps the run on the path that opened the message.

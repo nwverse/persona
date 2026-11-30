@@ -9,6 +9,7 @@
   "checking": "確認中…",
   "no_status": "状態を取得できません",
   "signed_in_via": "サインイン",
+  "connection_via": "接続方式",
   "last_sync": "最終同期",
   "hub_side_note": "サインインはアシスタントの設定（manager.json）で設定します。ここでは状態のみ表示します。",
   "fix_title": "解決方法",
@@ -55,6 +56,7 @@
   "add": "追加",
   "imessage_ai": "Persona に任せる",
   "imessage_delete": "ハブに保存済みのメッセージを削除",
+  "imessage_delete_blocked": "削除するには、先に「Persona に任せる」をオフにしてください。",
   "imessage_delete_title": "ハブに保存済みのメッセージを削除しますか？",
   "imessage_delete_message": "ナレッジにあるメッセージの会話と人、受信トレイにあるメッセージの項目が削除されます。そのMac上のメッセージには影響しません。",
   "imessage_read_only": "Persona は読むだけで、代わりに送信することはありません。その Mac を直接読み、既読にもしません。",
@@ -76,5 +78,6 @@
   "lark_triage": "受信トレイの仕分けルール",
   "lark_triage_footer": "Lark の何が「要対応」「参考」「折りたたみ」かを一、二文で書きます。空欄なら受信トレイの既定の判断、書けば Lark の項目はこのルールだけで仕分けます。",
   "lark_triage_placeholder": "例：ビルド・リリース・アラートのボットは参考。対応を求められたときだけ要対応。質問やレビュー依頼は要対応。",
-  "lark_triage_save": "ルールを保存"
+  "lark_triage_save": "ルールを保存",
+  "bind_in_integrations": "設定 › 連携と拡張機能 › {name} でも連携できます。"
 }

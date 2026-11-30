@@ -6,7 +6,7 @@ from them instead of being written once per platform:
 
 | File | Contents |
 | --- | --- |
-| `manifest.schema.json` | The manifest `persona-extension.json` (called `persona-plugin.json` before the rename, same fields): the root, `engines`, `runtime`, `secrets`, `permissions`, `contributes` and each extension point's contributions |
+| `manifest.schema.json` | The manifest `persona-extension.json` (called `persona-plugin.json` before the rename, same fields) defines the root, `engines`, `runtime`, `secrets`, `setup_guide`, `permissions`, `contributes` and each extension point's contributions |
 | `protocol.schema.json` | The process protocol: one frame a line (`Frame`, `RPCError`), error codes, `initialize`'s params and answer, `ui.render` / `ui.action`'s params `UIParams`, the badge event, and the `UIContext` / `UIRequest` the apps send the hub to draw a slot and the `UIPlace` the hub lists |
 | `stream.schema.json` | Native UI stream protocol 1 (#5956): explicit capability, canonical app WebSocket envelopes, owner-session lifecycle requests, complete keyed snapshots, atomic deltas and bounded interaction values; source runtime activation remains independently gated |
 | `view.schema.json` | Views, sections, components (`Component`, told apart by `type`), actions, `ui.action`'s answer, and the `persona-card` in assistant answers (`PersonaCard`, folded into components in #1850) |
@@ -14,7 +14,7 @@ from them instead of being written once per platform:
 | `connector.schema.json` | **Plugin-side.** The `connectors` extension point's calls (`docs/protocol/connector-protocol.md`): everything the hub asks a connector program (`connector.status`, `connector.inbox.collect`, `connector.thread.page`, `connector.archive.changes`, the read-only history import `connector.history.chats` / `connector.archive.history` / `connector.history.anchors`, `connector.group.*`, `connector.login.step`…), what the program asks back (`connector.secrets.*`, the knowledge base's `connector.posts.*` and `connector.archive.chats`, `connector.credentials.gh_token`, and the hub's own `sent.record`, which puts a send of the connector's in the sent-as-user ledger), `connector.recall` (the hub asks a connector that declares `recall` to take back a message it sent, once the user agreed), the `connector.changed` event, the capabilities, states and error codes |
 | `channel.schema.json` | **Plugin-side.** The `channel` extension point's calls (`docs/extensions/channels.md` "4. Contributing a channel"): `channel.receive` and `channel.status` from the program, `channel.send`, `channel.typing` and `channel.edit` from the hub, `cannot_send` |
 | `kb.schema.json` | **Plugin-side.** The knowledge base an extension reads and writes directly (`docs/extensions/extensions.md` "Knowledge base RPC"): `kb.list`, `kb.get`, `kb.day`, `kb.search`, `kb.update`, `kb.owner`, and the events `event.kb.changed` / `event.kb.forgotten` |
-| `assistant.schema.json` | **Plugin-side.** Reading the user's conversations with the assistant (`docs/extensions/extensions.md` "Assistant conversations"): `assistant.conversations`, `assistant.messages` with the permission `assistant.read`; unified ledger `assistant.entries.list` and `event.assistant.entries.changed` with `assistant.entries.read`; and telling its main conversation something ("Assistant events"): `assistant.event` with the permission `assistant.events` |
+| `assistant.schema.json` | **Plugin-side.** Reading the user's conversations with the assistant (`docs/extensions/extensions.md` "Assistant conversations"): `assistant.conversations`, `assistant.messages` with the permission `assistant.read`; unified ledger `assistant.entries.list` and `event.assistant.entries.changed` with `assistant.entries.read`; telling its main conversation something ("Assistant events"): `assistant.event` with the permission `assistant.events`; and the optional `assistant.gate_rules` contribution for dynamic command-gate rules ("Assistant") |
 | `assistant_data.schema.json` | **Plugin-side.** The assistant content an extension writes in its data directory (`docs/extensions/extensions.md` "Assistant content from the data directory"): `assistant.data_status`, what the assistant reads now of the calling extension's data contributions |
 | `machines.schema.json` | **Plugin-side.** Requesting one-time computer pairing links and reading computer status (#12798): `machines.pair_link` (`machines.pair`) and `machines.status` (`machines.read` or `machines.pair`) |
 | `browser.schema.json` | **Plugin-side.** Cross-machine browser automation via pluggable `BrowserBackend` (#12866): `browser.machines` and `browser.run` (`browser.run`) |
@@ -25,7 +25,9 @@ from them instead of being written once per platform:
 | `leaders.schema.json` | **Plugin-side.** The leader events an extension subscribed to and was granted `leaders.read` is told of (`docs/extensions/extensions.md` "Leader events"): `event.leader.changed`, `event.leader.report` |
 | `repository.schema.json` | **Plugin-side.** The `repository_providers` extension point's calls (#10330): the manager asks a code-hosting source's program `repo.parse` (what repository an address on its hosts names), `repo.check` (it exists and is visible), `repo.link` (an issue or pull request of a repository, by address or by kind and number) the optional `repo.describe` (a stored link's title and state) and `repo.pr_status` (a stored pull request's state, for a contribution declaring the `pr_status` capability, #11584), and re-checks every answer; `RepoErrorCode`. The manifest's item (`RepositoryProviderItem`, `RepositoryLinkLabel`, `RepositoryLinkKind`, `RepositoryCapability`) is in `manifest.schema.json` |
 | `memory.schema.json` | **Plugin-side.** The `memory_sources` extension point's call (#13532, registered in #13586; the item is `MemorySourceItem` in `manifest.schema.json`): the manager reads a memory extension's entries one by one with `memory.entries` (`MemoryEntriesParams`, `MemoryEntriesResult`, `MemoryEntry`, `MemoryErrorCode`) and grades them by scene itself; see `docs/extensions/extensions.md` ("Memory sources") |
+| `routine.schema.json` | **Plugin-side.** The `routine_facts.collect` request and its bounded plain-text facts and report sections. |
 | `offload.schema.json` | The `disk_offload` extension point's calls (#14576; the item is `DiskOffloadItem` in `manifest.schema.json`): the manager asks a provider's program `offload.inventory` (what it holds of a computer, drawn beside the disk usage map), `offload.run` (offload paths or restore items, after the user confirmed; `needs_install` names the tool to install), `offload.job` and the optional `offload.cancel`; and the manager routes' answers the apps read (`OffloadProviders`, `OffloadRunRequest`, `OffloadStarted`, `OffloadError`); see `docs/server/machine-usage-map.md` |
+| `cloud.schema.json` | The `cloud_hosts` extension point's calls (the item is `CloudHostItem`, with `CloudCustomAction` and `CloudSafety`, in `manifest.schema.json`): the manager asks a provider's program `cloud.instances` (every instance of its accounts), `cloud.instance` (one instance now), `cloud.action` (a standard or declared custom action, after the hub's safety gate passed; `request_id` makes a retry idempotent) and the optional `cloud.snapshots`, and re-checks every answer (`CloudInstance`, `CloudActionResult`, `CloudErrorCode`); and the manager routes' answers the apps read (`CloudProviders`, `CloudHosts`, `CloudBindings`, `CloudMachine`, `CloudBindRequest`, `CloudActionRequest`, `CloudActionOutcome`, `CloudRecovery`, `CloudSnapshots`, `CloudAudit`, `CloudError`); see `docs/design/machine-cloud-ops.md` |
 | `examples/` | Examples: `<definition>.<name>.json` must hold to the schema; those under `examples/invalid/` must not. The plugin-side schemas' are in `examples/plugin/` (and `examples/plugin/invalid/`) |
 
 ## Generating
@@ -310,7 +312,10 @@ The generator understands only what is below; anything else stops it with an err
   unique, `state` at most 16 KB) stay the hub's hand-written checks.
 - The opt-in typed keywords (`x-enum: closed`, `x-unknown: count`, `x-id`, enum-keyed maps made structs,
   `x-decode: strict`, `x-opaque`) and the Rust output are described in `schema/wire/README.md` ("Typed keywords
-  (opt-in)"); no extension schema uses them yet.
+  (opt-in)"). Extension schemas use them where a new type would otherwise be a bare string: `cloud.schema.json` (its
+  closed enums, its ids and `CloudMessage`), the three Cloud definitions of `manifest.schema.json` (`CloudSafety`
+  closed, the ids of `CloudHostItem` and `CloudCustomAction`) and its contribution ids, `kb.schema.json` and
+  `assistant.schema.json`.
 - A manifest example also has to pass the hub's `extension.Parse` (semantic checks beyond the schema, such as
   `contributes.events` needing `on_startup`): `server/internal/extension/manifest_examples_test.go` requires
   `examples/Manifest.*.json` and `sdk/templates/{go,ts}/persona-extension.json` (placeholders filled in) to install
@@ -417,6 +422,9 @@ is meaningful use `x-go-pointer`. A client on UI version 12 that omits another c
 `UIContext.unsupported` so older renderers keep selective downgrades without losing `map`. The hub's `downgrade12`
 (`server/internal/extension/ui_v12.go`) draws an older app or unsupported client summary text plus route, marker and
 link rows. Its example is `examples/View.v12-map-route.json`.
+UI version 13 adds one field, a `code`'s `navigate` (an `Action`): go to definition, find usages and back, called with
+`{path, line, column, word, intent}`. The hub's `downgrade13` (`server/internal/extension/ui_v13.go`) leaves it out for an
+older app and a native stream, whose `UIStreamItem` does not list it. Its example is `examples/View.v13-code-navigate.json`.
 
 ## Adding a call
 
