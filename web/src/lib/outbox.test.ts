@@ -337,6 +337,21 @@ describe("checking an uncertain send", () => {
     expect(fetcher).toHaveBeenCalledOnce();
   });
 
+  it("checks the original again if it wins admission before a same-ID retry", async () => {
+    keepFailed("m", "s", { id, text: "a send racing reconnect", images: [], at: Date.now() }, new ApiError(502, "x", { delivered: "unknown" }));
+    const fetcher = vi.fn().mockResolvedValueOnce(response({ code: "not_found", error: "no such operation" }, 404))
+      .mockResolvedValueOnce(response({ code: "op_id_reused" }, 409))
+      .mockResolvedValueOnce(receipt("done"));
+    vi.stubGlobal("fetch", fetcher);
+    expect(await checkOutbox("m", "s", id)).toBe("not_applied");
+    expect(await retryOutbox("m", "s", id)).toBe(false);
+    expect(outbox()["m/s"][0]).toMatchObject({ id, inDoubt: true, newId: false });
+    expect(await retryOutbox("m", "s", id)).toBe(true);
+    expect(fetcher.mock.calls.map(([url, init]) => [url, init.method ?? "GET"])).toEqual([
+      [`/api/v1/ops/${id}`, "GET"], ["/api/v1/sessions/m/s/messages", "POST"], [`/api/v1/ops/${id}`, "GET"],
+    ]);
+  });
+
   it.each([
     { name: "expired", at: () => 1000, code: undefined },
     { name: "held", at: () => Date.now(), code: "peer_held" },
