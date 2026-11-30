@@ -37,7 +37,20 @@ STUBS = {
     'git': 'echo v0.0.0-test',
     'xcodebuild': 'while [ $# -gt 0 ]; do case $1 in -derivedDataPath) d=$2;; esac; shift; done\n'
                   'p="$d/Build/Products/Release"; mkdir -p "$p/PersonaLink_PersonaLink.bundle"; '
-                  ': > "$p/PersonaLink"; chmod +x "$p/PersonaLink"',
+                  ': > "$p/PersonaLink"; chmod +x "$p/PersonaLink"\n'
+                  'if [ "${MOCK_OMIT_SPARKLE:-0}" != 1 ]; then '
+                  '  fw="$p/Sparkle.framework/Versions/Current"\n'
+                  '  if [ "${MOCK_SPARKLE_NESTED:-0}" = 1 ]; then '
+                  '    fw="$d/SourcePackages/artifacts/custom/Sparkle/Sparkle.framework/Versions/Current"; '
+                  '  fi\n'
+                  '  mkdir -p "$fw/XPCServices/Downloader.xpc/Contents/MacOS" "$fw/XPCServices/Installer.xpc/Contents/MacOS" "$fw/Updater.app/Contents/MacOS"\n'
+                  '  : > "$fw/Autoupdate"\n'
+                  'fi',
+    'ditto': 'cp -R "$1" "$2"',
+    'otool': 'if [ "${MOCK_OTOOL_FAIL_RPATH:-0}" = 1 ]; then exit 0; fi\n'
+             '[ "${1:-}" = -l ] && [ -f "${2:-}.rpaths" ] && cat "${2}.rpaths" || true',
+    'install_name_tool': 'if [ "${MOCK_INSTALL_NAME_TOOL_FAIL:-0}" = 1 ]; then exit 1; fi\n'
+                         'if [ "${1:-}" = -add_rpath ]; then printf "%s\\n" "$2" >> "$3.rpaths"; fi',
     'PlistBuddy': 'echo 15.0',
     'vtool': '[ "${1:-}" != -show-build ] || echo "        sdk 27.2"',
     'sips': 'while [ $# -gt 0 ]; do case $1 in --out) o=$2;; esac; shift; done; : > "$o"',
@@ -269,13 +282,26 @@ class MacLinkBundleIdTests(unittest.TestCase):
         # Inside-out order: nested Sparkle XPCs/Updater/Autoupdate -> Sparkle.framework -> Helpers -> Outer App.
         self.assertLess(idx('XPCServices/Downloader.xpc'), idx('Sparkle.framework'))
         self.assertLess(idx('XPCServices/Installer.xpc'), idx('Sparkle.framework'))
-        self.assertLess(idx('Updater.app'), idx('Sparkle.framework'))
         self.assertLess(idx('Autoupdate'), idx('Sparkle.framework'))
+        self.assertLess(idx('Updater.app'), idx('Sparkle.framework'))
         self.assertLess(idx('Sparkle.framework'), idx('Persona Link.app'))
         self.assertLess(idx('Contents/Helpers/persona-link'), idx('Persona Link.app'))
         self.assertLess(idx('Contents/Helpers/persona-node'), idx('Persona Link.app'))
         self.assertLess(idx('Contents/Helpers/Persona Screen.app'), idx('Persona Link.app'))
         self.assertLess(idx('Contents/Helpers/Persona Input.app'), idx('Persona Link.app'))
+
+        # Preserve upstream XPC entitlements only on Downloader.xpc and Installer.xpc, never on Autoupdate.
+        self.assertIn('--preserve-metadata=entitlements', log_lines[idx('XPCServices/Downloader.xpc')])
+        self.assertIn('--preserve-metadata=entitlements', log_lines[idx('XPCServices/Installer.xpc')])
+        self.assertNotIn('--preserve-metadata=entitlements', log_lines[idx('Autoupdate')])
+        self.assertNotIn('--preserve-metadata=entitlements', log_lines[idx('Updater.app')])
+        self.assertNotIn('--preserve-metadata=entitlements', log_lines[idx('Sparkle.framework')])
+
+        all_log = self.log.read_text()
+        self.assertTrue(any(line.startswith('--verify --strict --verbose=2 ') and line.endswith('Sparkle.framework')
+                            for line in all_log.splitlines()))
+        self.assertTrue(any(line.startswith('-d --entitlements - --xml ') and line.endswith('XPCServices/Downloader.xpc')
+                            for line in all_log.splitlines()))
 
         with open(self.root / 'apple/PersonaLink/build/Persona Link.app/Contents/Info.plist', 'rb') as f:
             info = plistlib.load(f)
@@ -283,6 +309,29 @@ class MacLinkBundleIdTests(unittest.TestCase):
         self.assertEqual(info['CFBundleVersion'], '202611301200')
         self.assertEqual(info['SUFeedURL'], 'https://github.com/nwverse/persona/releases/latest/download/appcast.xml')
         self.assertEqual(info['SUPublicEDKey'], 'dGVzdC1wdWJsaWMta2V5')
+
+    def test_missing_sparkle_nested_fallback_and_rpath_fail_closed(self):
+        missing = self.build(
+            {'app': {'bundle_id': 'org.sample.assistant'}},
+            MOCK_OMIT_SPARKLE='1',
+        )
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn('Sparkle.framework', missing.stderr)
+
+        nested_bad_rpath = self.build(
+            {'app': {'bundle_id': 'org.sample.assistant'}},
+            MOCK_SPARKLE_NESTED='1',
+            MOCK_OTOOL_FAIL_RPATH='1',
+        )
+        self.assertNotEqual(nested_bad_rpath.returncode, 0)
+        self.assertIn('rpath', nested_bad_rpath.stderr)
+
+        nested_ok = self.build(
+            {'app': {'bundle_id': 'org.sample.assistant'}},
+            MOCK_SPARKLE_NESTED='1',
+        )
+        self.assertEqual(nested_ok.returncode, 0, nested_ok.stderr)
+        self.assertTrue((self.root / 'apple/PersonaLink/build/Persona Link.app/Contents/Frameworks/Sparkle.framework').is_dir())
 
 
 if __name__ == '__main__':
