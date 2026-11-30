@@ -4,7 +4,7 @@ Persona Link connects this Mac to your Persona hub so the hub can use Agents run
 
 The independent helper package also contains **Persona Screen**, which owns the Screen Recording permission for live-screen capture, and **Persona Input**, which owns the Accessibility permission for scrolling the live screen by the point ([computer-use.md](../extensions/computer-use.md) "Pixel scrolling (#7775)"). See [link.md](link.md) for connection modes and protocol, and its "Tray and menu bar App" for what the menu shows.
 
-There is no signed distribution package yet. Build from source for local use; this guide does not claim Developer ID signing or notarization.
+Local builds via `./scripts/app/mac-link.sh install` default to ad-hoc signing without a Developer ID certificate. Release builds use `./scripts/app/mac-link.sh release <out-dir>` with Developer ID inside-out signing, `notarytool` notarization, stapling, and a Sparkle 2 EdDSA-signed `appcast.xml` / `appcast-beta.xml` feed when the release secrets are configured.
 
 ## Prerequisites
 
@@ -112,7 +112,9 @@ Human-readable command output follows the terminal locale (`PERSONA_LANG`, then 
 
 ## Upgrade and uninstall
 
-Upgrade by building and running `./scripts/app/mac-link.sh install` again. The connector executable is replaced at its stable path and its launchd agent is restarted. Existing pairing and node-service files stay. Reinstalling Link does **not** replace an already installed resident-node binary; see [node-update.md](node-update.md).
+Signed release installs of `Persona Link.app` embed Sparkle 2 (`apple/PersonaLink/App/Sources/PersonaLink/AppUpdater.swift`) and update the `.app` bundle atomically via **Check for Updates…** in the menu bar or `persona://check-updates` triggers from `persona-node`. Before Sparkle swaps `/Applications/Persona Link.app`, the updater coordinates with the local node over `node.sock` (`bundle_update.prepare`) so active headless turns finish cleanly first (zero `SIGKILL`), persists a handover marker across relaunch, and after launch reconciles `SMAppService` LaunchAgents (`bundle_update.commit_exit`). Existing pairing, `mac-service.json`, and TCC permissions tied to the Developer ID bundle identity are preserved across upgrades.
+
+For local source builds, upgrade by running `./scripts/app/mac-link.sh install` again. The app and helpers are replaced at their stable paths and services are reconciled cleanly. Existing pairing and node-service files stay. Reinstalling Link via CLI alone does **not** replace an already installed standalone resident-node binary; see [node-update.md](node-update.md).
 
 To remove the connector while keeping its pairing and resident node:
 
