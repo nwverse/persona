@@ -2,6 +2,7 @@ package node
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"io"
 	"time"
@@ -265,7 +266,7 @@ func (c *codexConn) notification(method string, params json.RawMessage) {
 		if !recovering {
 			n.notifySessions()
 		}
-		go c.syncTasks()
+		go c.syncTasks(context.Background())
 	case "error":
 		if !ev.WillRetry {
 			n.logger.Printf("assistant codex %s: %s", short(p.id), ev.Error.Message)
