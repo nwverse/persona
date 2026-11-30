@@ -3,10 +3,10 @@ import Foundation
 import Observation
 
 nonisolated enum HubNavigationPage: String, Sendable {
-    case inbox, todos
+    case inbox, todos, routines
 }
 
-/// The hub's sidebar arrangement. The phone only reads the visibility of its Inbox and To-dos pages.
+/// The hub's sidebar arrangement. The phone only reads the visibility of its Inbox, To-dos and Scheduled Tasks pages.
 @MainActor @Observable final class HubPageVisibility {
     nonisolated private struct Arrangement: Decodable {
         struct Pages: Decodable { var hidden: Set<String>? }
@@ -137,6 +137,7 @@ extension ShellPage {
         switch self {
         case .inbox: .inbox
         case .todos: .todos
+        case .routines: .routines
         default: nil
         }
     }
