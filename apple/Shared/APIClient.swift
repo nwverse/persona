@@ -1139,7 +1139,7 @@ nonisolated struct APIClient: Sendable {
 
     /// Genuine user-input identities and full-history ordinals, without loading transcript bodies.
     func userInputIndex(_ k: SessionKey) async throws -> ChatUserInputIndex {
-        let index = try await getDecodedOffMain(sp(k) + "/items", query: ["user_inputs": "1", "lazy_images": "1"], as: ChatUserInputIndex.self)
+        let index = try await getDecodedOffMain(sp(k) + "/items", query: ["user_inputs": "1", "meta_only": "1", "lazy_images": "1"], as: ChatUserInputIndex.self)
         guard index.isValid else { throw APIError(status: 0, message: "incomplete user input index") }
         return index
     }
