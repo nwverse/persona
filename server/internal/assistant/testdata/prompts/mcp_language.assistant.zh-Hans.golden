@@ -2745,56 +2745,6 @@
               "user_requested",
               "why"
             ],
-            "anyOf": [
-              {
-                "required": [
-                  "cwd"
-                ]
-              },
-              {
-                "type": "object",
-                "required": [
-                  "workspace"
-                ],
-                "properties": {
-                  "workspace": {
-                    "type": "string",
-                    "enum": [
-                      "scratch"
-                    ]
-                  }
-                }
-              },
-              {
-                "type": "object",
-                "required": [
-                  "workspace",
-                  "todo_id"
-                ],
-                "properties": {
-                  "workspace": {
-                    "type": "object",
-                    "required": [
-                      "backend"
-                    ]
-                  }
-                }
-              },
-              {
-                "type": "object",
-                "required": [
-                  "workspace"
-                ],
-                "properties": {
-                  "workspace": {
-                    "type": "object",
-                    "required": [
-                      "container"
-                    ]
-                  }
-                }
-              }
-            ],
             "properties": {
               "title": {
                 "type": "string",
@@ -3907,28 +3857,13 @@
                   },
                   "value": {
                     "type": "string",
+                    "description": "Required when kind is not default.",
                     "minLength": 1
                   }
                 },
                 "additionalProperties": false,
                 "required": [
                   "kind"
-                ],
-                "oneOf": [
-                  {
-                    "type": "object",
-                    "properties": {
-                      "kind": {
-                        "type": "string",
-                        "const": "default"
-                      }
-                    }
-                  },
-                  {
-                    "required": [
-                      "value"
-                    ]
-                  }
                 ]
               },
               "links": {
@@ -3938,6 +3873,7 @@
                   "properties": {
                     "url": {
                       "type": "string",
+                      "description": "Exact issue/PR URL; use url or kind+number, not both.",
                       "minLength": 1
                     },
                     "kind": {
@@ -3957,39 +3893,7 @@
                       "maxLength": 1024
                     }
                   },
-                  "additionalProperties": false,
-                  "oneOf": [
-                    {
-                      "required": [
-                        "url"
-                      ],
-                      "not": {
-                        "anyOf": [
-                          {
-                            "required": [
-                              "kind"
-                            ]
-                          },
-                          {
-                            "required": [
-                              "number"
-                            ]
-                          }
-                        ]
-                      }
-                    },
-                    {
-                      "required": [
-                        "kind",
-                        "number"
-                      ],
-                      "not": {
-                        "required": [
-                          "url"
-                        ]
-                      }
-                    }
-                  ]
+                  "additionalProperties": false
                 },
                 "maxItems": 50
               }
@@ -4032,6 +3936,7 @@
             "properties": {
               "url": {
                 "type": "string",
+                "description": "Exact issue/PR URL; use url or kind+number, not both.",
                 "minLength": 1
               },
               "kind": {
@@ -4059,39 +3964,7 @@
                 ]
               }
             },
-            "additionalProperties": false,
-            "oneOf": [
-              {
-                "required": [
-                  "url"
-                ],
-                "not": {
-                  "anyOf": [
-                    {
-                      "required": [
-                        "kind"
-                      ]
-                    },
-                    {
-                      "required": [
-                        "number"
-                      ]
-                    }
-                  ]
-                }
-              },
-              {
-                "required": [
-                  "kind",
-                  "number"
-                ],
-                "not": {
-                  "required": [
-                    "url"
-                  ]
-                }
-              }
-            ]
+            "additionalProperties": false
           }
         }
       },
@@ -4329,28 +4202,13 @@
                       },
                       "value": {
                         "type": "string",
+                        "description": "Required when kind is not default.",
                         "minLength": 1
                       }
                     },
                     "additionalProperties": false,
                     "required": [
                       "kind"
-                    ],
-                    "oneOf": [
-                      {
-                        "type": "object",
-                        "properties": {
-                          "kind": {
-                            "type": "string",
-                            "const": "default"
-                          }
-                        }
-                      },
-                      {
-                        "required": [
-                          "value"
-                        ]
-                      }
                     ]
                   },
                   "links": {
@@ -4360,6 +4218,7 @@
                       "properties": {
                         "url": {
                           "type": "string",
+                          "description": "Exact issue/PR URL; use url or kind+number, not both.",
                           "minLength": 1
                         },
                         "kind": {
@@ -4379,39 +4238,7 @@
                           "maxLength": 1024
                         }
                       },
-                      "additionalProperties": false,
-                      "oneOf": [
-                        {
-                          "required": [
-                            "url"
-                          ],
-                          "not": {
-                            "anyOf": [
-                              {
-                                "required": [
-                                  "kind"
-                                ]
-                              },
-                              {
-                                "required": [
-                                  "number"
-                                ]
-                              }
-                            ]
-                          }
-                        },
-                        {
-                          "required": [
-                            "kind",
-                            "number"
-                          ],
-                          "not": {
-                            "required": [
-                              "url"
-                            ]
-                          }
-                        }
-                      ]
+                      "additionalProperties": false
                     },
                     "maxItems": 50
                   }

@@ -14,13 +14,19 @@ import (
 
 const todoExternalRunIdentity = "todos_external_run_identity"
 
-// ErrTodoExternalRunChanged means the stored binding no longer matches the review transition.
-var ErrTodoExternalRunChanged = errors.New("the external-run binding changed before its review could be recorded")
+// ErrTodoExternalRunChanged means the stored binding no longer matches the expected run.
+var ErrTodoExternalRunChanged = errors.New("the external-run binding changed before the update was recorded")
 
 // TodoExternalRunReview binds a review transition to its expected stored run.
 type TodoExternalRunReview struct {
 	Prior *assistantwire.TodoExternalRun
 	Next  assistantwire.TodoExternalRun
+}
+
+// TodoExternalRunFollowUp inserts a durable delivery in the same transaction as the run update.
+type TodoExternalRunFollowUp struct {
+	SettingKey string
+	Edit       func(json.RawMessage) (json.RawMessage, error)
 }
 
 func externalRunParam(run *assistantwire.TodoExternalRun) (any, error) {
@@ -48,8 +54,8 @@ func (d *DB) SetTodoExternalRun(ctx context.Context, id string, run assistantwir
 	return &out, nil
 }
 
-// CompareAndSetTodoExternalRun records a finished run without changing an already handled or absent review.
-func (d *DB) CompareAndSetTodoExternalRun(ctx context.Context, id string, run TodoExternalRunReview, at time.Time) (row *TodoRow, err error) {
+// CompareAndSetTodoExternalRun records a terminal run and its optional follow-up.
+func (d *DB) CompareAndSetTodoExternalRun(ctx context.Context, id string, run TodoExternalRunReview, at time.Time, wake *TodoExternalRunFollowUp) (row *TodoRow, err error) {
 	err = d.Transaction(ctx, func(tx pgx.Tx) error {
 		current, err := LockTodoTx(ctx, tx, id)
 		if err != nil {
@@ -57,6 +63,11 @@ func (d *DB) CompareAndSetTodoExternalRun(ctx context.Context, id string, run To
 		}
 		if err := putTodoExternalRunReviewTx(ctx, tx, current, run, at); err != nil {
 			return err
+		}
+		if wake != nil {
+			if _, err := d.updateSettingTx(ctx, tx, wake.SettingKey, wake.Edit); err != nil {
+				return err
+			}
 		}
 		row, err = getTodo(ctx, tx, id, false)
 		return err
