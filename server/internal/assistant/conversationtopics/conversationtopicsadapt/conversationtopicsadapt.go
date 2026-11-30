@@ -10,8 +10,9 @@ import (
 	"github.com/nwverse/persona/server/internal/domainkit/outcome"
 )
 
-// ErrUnverifiedHandoff distinguishes a refused owner handoff from other invalid input.
-var ErrUnverifiedHandoff = errors.New("handed_off requires a valid to-do or confirmed conversation delivery")
+// errUnverifiedHandoff distinguishes a refused owner handoff inside the adapter; the application maps the public proof
+// contract to its HTTP error without the adapter exporting a raw sentinel.
+var errUnverifiedHandoff = errors.New("handed_off requires a valid to-do or confirmed conversation delivery")
 
 // Record is the adapter's plain board/topic conversion shape. Application code maps it to storage and wire contracts.
 type Record struct {
@@ -180,7 +181,7 @@ func User(record Record, proof string) (Record, error) {
 		return Record{}, err
 	}
 	if !matchingHandoff(record, status, evidence) {
-		return Record{}, ErrUnverifiedHandoff
+		return Record{}, errUnverifiedHandoff
 	}
 	record.UserOverride = true
 	return record, nil

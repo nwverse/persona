@@ -22,8 +22,9 @@ import (
 )
 
 var (
-	errConversationTopicsUnavailable = errors.New("conversation topics require a current manager database")
-	errConversationTopicsNotFound    = errors.New("conversation topic conversation not found")
+	errConversationTopicsUnavailable       = errors.New("conversation topics require a current manager database")
+	errConversationTopicsNotFound          = errors.New("conversation topic conversation not found")
+	errConversationTopicsUnverifiedHandoff = errors.New("conversation topic handoff is not verified")
 )
 
 type conversationTopicStore interface {
@@ -184,6 +185,15 @@ func (s *Service) conversationTopicsRead(ctx context.Context, resolved conversat
 	return out
 }
 
+func conversationTopicUser(record conversationtopicsadapt.Record, proof string) error {
+	verified := proof == "todo" && record.TodoID != "" || proof == "delivered" && record.TargetConversationID != ""
+	if record.Status == "handed_off" && !verified {
+		return errConversationTopicsUnverifiedHandoff
+	}
+	_, err := conversationtopicsadapt.User(record, proof)
+	return err
+}
+
 func writeConversationTopicError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, db.ErrAssistantConversationTopicVersion):
@@ -194,7 +204,7 @@ func writeConversationTopicError(w http.ResponseWriter, err error) {
 		apierr.WriteCode(w, http.StatusNotFound, "conversation_topics_not_found", i18n.Err("assistant-conversation_topics.not_found"))
 	case errors.Is(err, errConversationTopicsUnavailable):
 		apierr.WriteCode(w, http.StatusServiceUnavailable, "conversation_topics_unavailable", i18n.Err("assistant-conversation_topics.unavailable"))
-	case errors.Is(err, conversationtopicsadapt.ErrUnverifiedHandoff):
+	case errors.Is(err, errConversationTopicsUnverifiedHandoff):
 		apierr.WriteCode(w, http.StatusBadRequest, "conversation_topics_unverified_handoff", i18n.Err("assistant-conversation_topics.unverified_handoff"))
 	default:
 		apierr.WriteCode(w, http.StatusBadRequest, "conversation_topics_invalid", i18n.Err("assistant-conversation_topics.invalid"))
@@ -259,7 +269,7 @@ func (s *Service) conversationTopicRoutes() {
 			TargetConversationID: in.TargetConversationID, SourceItemID: in.SourceItemID, UserOverride: true, UpdatedAt: now}
 		proof, err := s.conversationTopicProof(r.Context(), resolved, nil, topic)
 		if err == nil {
-			_, err = conversationtopicsadapt.User(conversationTopicRecord(topic), proof)
+			err = conversationTopicUser(conversationTopicRecord(topic), proof)
 		}
 		if err != nil {
 			writeConversationTopicError(w, err)
@@ -334,7 +344,7 @@ func (s *Service) conversationTopicRoutes() {
 		topic.UpdatedAt = now
 		proof, err := s.conversationTopicProof(r.Context(), resolved, current, topic)
 		if err == nil {
-			_, err = conversationtopicsadapt.User(conversationTopicRecord(topic), proof)
+			err = conversationTopicUser(conversationTopicRecord(topic), proof)
 		}
 		if err != nil {
 			writeConversationTopicError(w, err)

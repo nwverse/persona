@@ -186,6 +186,18 @@ func TestConversationTopicsRealPostgresManagerEndToEnd(t *testing.T) {
 	}
 }
 
+func TestConversationTopicsUserHandoffRequiresVerifiedEvidence(t *testing.T) {
+	s, _, _, _, model := conversationTopicIntegrationFixture(t)
+	w := conversationTopicHTTP(t, s, http.MethodPost, "/api/v1/assistant/conversations/side-chat/topics/items",
+		`{"expected_version":0,"title":"Unverified handoff","status":"handed_off","target_conversation_id":"target-chat"}`)
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "conversation_topics_unverified_handoff") {
+		t.Fatalf("unverified user handoff = %d %s", w.Code, w.Body)
+	}
+	if read := conversationTopicReadHTTP(t, s); read.Board.Version != 0 || len(read.Board.Topics) != 0 || model.Calls() != 0 {
+		t.Fatalf("refused handoff wrote state or called the model: %+v calls=%d", read.Board, model.Calls())
+	}
+}
+
 func TestConversationTopicsPersistentIncludesMainAndLeaders(t *testing.T) {
 	s, _, _, _, _ := conversationTopicIntegrationFixture(t)
 	setSettings(t, s, func(cfg *Settings) { cfg.Main, cfg.Leaders = "main-chat", nil })
