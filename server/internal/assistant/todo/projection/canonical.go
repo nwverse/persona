@@ -42,7 +42,7 @@ func (r *reading) canonicalPlace() placement {
 		blocker = slices.IndexFunc(f.ActiveBlockers, func(b assistantwire.TodoActiveBlocker) bool {
 			return b.State == assistantwire.TodoBlockerStateActive
 		})
-		if blocker >= 0 {
+		if blocker >= 0 || f.BlockerReadFailed {
 			section = "waiting"
 		}
 	}
@@ -63,10 +63,14 @@ func (r *reading) canonicalPlace() placement {
 	}
 	switch section {
 	case "waiting":
-		if blocker >= 0 {
+		switch {
+		case blocker >= 0:
 			p.blocker = &f.ActiveBlockers[blocker]
 			p.wait = copyWait(BlockerWait(*p.blocker))
-		} else {
+		case state.Section != "waiting":
+			// The stored blocker graph was unavailable. Keep the established read-error affordance.
+			p.wait = copyWait(f.BlockerWaits[0])
+		default:
 			p.wait, p.blocker = canonicalExternalWait(f)
 		}
 		p.Line = line(assistantwire.TodoLineKeyParked, assistantwire.TodoLineArgReason, cmp.Or(p.wait.Reason, p.wait.WaitingOn),

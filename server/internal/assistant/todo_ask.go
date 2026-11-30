@@ -77,6 +77,7 @@ const (
 type listedTodo struct {
 	Todo
 	stateSection           string
+	blockerReadFailed      bool
 	PrimaryWait            *assistantwire.TodoPrimaryWait `json:"primary_wait,omitempty"`
 	readinessWaits         []assistantwire.TodoWait
 	PrerequisiteBlockers   []string                          `json:"prerequisite_blockers,omitzero"`

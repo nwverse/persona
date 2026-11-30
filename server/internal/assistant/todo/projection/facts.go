@@ -80,9 +80,10 @@ type Facts struct {
 	ObservedWait      bool                         `json:"-"`
 	// RepoGate is the wait on a v2 delivery PR. BlockerWaits also includes live prerequisites without a stored edge.
 	// ActiveBlockers keeps the individual persisted edges for v2 shared-blocker grouping.
-	RepoGate       *assistantwire.TodoWait           `json:"-"`
-	BlockerWaits   []assistantwire.TodoWait          `json:"-"`
-	ActiveBlockers []assistantwire.TodoActiveBlocker `json:"-"`
+	RepoGate          *assistantwire.TodoWait           `json:"-"`
+	BlockerWaits      []assistantwire.TodoWait          `json:"-"`
+	BlockerReadFailed bool                              `json:"-"`
+	ActiveBlockers    []assistantwire.TodoActiveBlocker `json:"-"`
 
 	// Sessions are the to-do's linked runs' sessions as the hub sends them to the apps (state worked out); a linked
 	// run whose session is not among them is offline.
