@@ -62,17 +62,14 @@ export function useOwnerNeeds(enabled = true): ReadonlyMap<string, OwnerNeed> {
 }
 
 export function useTodoBoard({ id, several }: Scope, enabled = true) {
-  const on = useStore(({ assistant }) =>
-    enabled && assistant?.todos_v2 === true && (!assistant.manager || assistant.manager === id));
-  const board = useStore(({ todoBoard, boardsByManager, scopedTodoBoard }) => {
-    if (!on) return null;
-    if (boardsByManager) return boardsByManager.get(id) ?? null;
-    if (!several) return todoBoard;
-    return scopedTodoBoard?.manager === id ? scopedTodoBoard.board : null;
+  const { board, legacy } = useStore(({ assistant, todoBoard, boardsByManager, scopedTodoBoard }) => {
+    if (!enabled || assistant?.todos_v2 !== true || (assistant.manager && assistant.manager !== id)) return { board: null };
+    if (boardsByManager) return { board: boardsByManager[id] ?? null };
+    if (!several) return { board: todoBoard };
+    return { board: scopedTodoBoard?.manager === id ? scopedTodoBoard.board : null, legacy: todoBoard };
   });
-  const legacy = useStore(({ todoBoard, boardsByManager }) => on && several && !boardsByManager ? todoBoard : null);
   useEffect(() => {
-    if (legacy) void import("../features/todos/board-wire").then((wire) => wire.refreshScopedTodoBoard(id, legacy), () => {});
+    if (legacy) void import("../features/todos/board-reads").then((wire) => wire.refreshScopedTodoBoard(id, legacy), () => {});
   }, [id, legacy]);
   return board;
 }

@@ -68,8 +68,8 @@ func TestCanonicalIdleReadsOnlyActiveBlocker(t *testing.T) {
 	canonical := stateadapt.DisplayOf(snapshot)
 	f := Facts{Canonical: &canonical, CreatedAt: now, UpdatedAt: now,
 		ActiveBlockers: []assistantwire.TodoActiveBlocker{
-			{Kind: assistantwire.TodoActiveBlockerKindExternalPR, TargetRef: "https://github.com/example/other/pull/123", State: assistantwire.TodoBlockerStateResolved},
-			{Kind: assistantwire.TodoActiveBlockerKindExternalPR, TargetRef: "https://github.com/example/target/pull/123", State: assistantwire.TodoBlockerStateActive},
+			{Kind: assistantwire.TodoActiveBlockerKindExternalPr, TargetRef: "https://github.com/example/other/pull/123", State: assistantwire.TodoBlockerStateResolved},
+			{Kind: assistantwire.TodoActiveBlockerKindExternalPr, TargetRef: "https://github.com/example/target/pull/123", State: assistantwire.TodoBlockerStateActive},
 		},
 	}
 	p := place(&f, now)

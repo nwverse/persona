@@ -1,3 +1,4 @@
+import { todoBlockerID } from "./todo-wait-wire";
 import { beforeAll, describe, expect, it } from "vitest";
 import { initI18n } from "../i18n";
 import { waitName } from "./state-labels";
@@ -105,7 +106,7 @@ describe("slimWaitCue & slimSecondaryCue (#17938)", () => {
 
     // Prerequisite blocker with readable title
     const prereqTodo = baseTodo({
-      active_blockers: [{ id: "b1", kind: "todo_done", target_ref: "todo_e8acf635da201b7a", state: "active" }],
+      active_blockers: [{ id: todoBlockerID("b1"), kind: "todo_done", target_ref: "todo_e8acf635da201b7a", state: "active" }],
       wait: { kind: "external_event", waiting_on: "治理 Steam 扩展全链路" },
     });
     const prereqCue = slimWaitCue(prereqTodo, prereqTodo.wait!, { todosById });

@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // Decisions the owner can answer (#3804, docs/assistant/todos.md "Decisions the owner can answer"). A supervised task
@@ -70,11 +71,7 @@ var (
 
 // DecisionOption is one option of a decision: its optional stable id, its
 // localizable label, and what choosing it leads to.
-type DecisionOption struct {
-	ID      string `json:"id,omitempty"`
-	Label   string `json:"label"`
-	LeadsTo string `json:"leads_to"`
-}
+type DecisionOption = assistantwire.TodoDecisionOption
 
 // Legacy terminal controls use either the action followed by its location or the terminal followed
 // by its Resume control. Match a complete instruction so an alternative, negation, or a different
@@ -252,21 +249,12 @@ func readDecision(why, reason, recommend, cost string, options []DecisionOption)
 // conversation; Title its name, "" when it has none), when, and the owner's message that led to it (the one its brief
 // froze, else the first one they typed to the task). ByAssistant: the
 // to-do records no message of the owner's, so it is told as started by the assistant, not guessed.
-type askFrom struct {
-	Conversation string    `json:"conversation,omitempty"`
-	Title        string    `json:"title,omitempty"`
-	Main         bool      `json:"main,omitempty"`
-	At           time.Time `json:"at"`
-	Message      string    `json:"message,omitempty"`
-	ByAssistant  bool      `json:"by_assistant,omitempty"`
-	// StartedBy: who started it when the task's brief says so and it was not the owner (assistant, leader, routine, hub).
-	StartedBy string `json:"started_by,omitempty"`
-}
+type askFrom = assistantwire.TodoDecisionOrigin
 
 // decisionBackground is what the hub adds to task t's decision: where it came from, and where it stands (its latest
 // agent's closeout when it wrote one, else its work line; "" when neither is known).
 func (s *Service) decisionBackground(ctx context.Context, t Todo) (*askFrom, string) {
-	from := &askFrom{Conversation: t.Origin, At: t.CreatedAt, ByAssistant: true}
+	from := &askFrom{Conversation: wireids.ConversationID(t.Origin), At: t.CreatedAt, ByAssistant: true}
 	here := s.settings(ctx)
 	if t.Origin != "" && t.Origin == here.Main {
 		from.Main = true
