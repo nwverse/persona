@@ -83,7 +83,7 @@ func TestTodoBoardProjectGroupsAndExactPRWaitPostgres(t *testing.T) {
 	setTodosV2Enabled(t, e.s, false)
 	off := readTodoBoardForTest(t, e)
 	if off.SettingsRevision == list.SettingsRevision || off.TodoContract == nil || *off.TodoContract != *list.TodoContract ||
-		off.Board != nil || off.Todos[0].PrimaryWait != nil {
+		off.Board != nil || off.Todos[0].PrimaryWait != nil || off.CountRevision != "" {
 		t.Fatalf("layout switch changed contract support or retained v2 fields: %+v", off)
 	}
 }
@@ -117,5 +117,69 @@ func TestTodoBoardPendingDecisionsFencePersistedRoundPostgres(t *testing.T) {
 	list := readTodoBoardForTest(t, e)
 	if len(list.Board.PendingDecisions) != 0 || list.Todos[0].Ask == nil || len(list.Todos[0].View.Asks) != 0 {
 		t.Fatalf("stale ask was answerable: %+v", list)
+	}
+}
+
+func TestTodoWriteReturnsBoardCountDeltasPostgres(t *testing.T) {
+	e, st := topologyPostgres(t)
+	target := e.create("Note the release")
+	other := e.create("Unrelated work")
+	path := "/api/v1/todos/" + target.ID
+	check := func(method, path, body string, deleted bool) {
+		t.Helper()
+		before := readTodoBoardForTest(t, e)
+		var response todoWriteResponse
+		if err := json.Unmarshal(e.must(method, path, body).Body.Bytes(), &response); err != nil {
+			t.Fatal(err)
+		}
+		after := readTodoBoardForTest(t, e)
+		want := subtractBoardCounts(after.Board.Counts, before.Board.Counts)
+		if response.Counts == nil || *response.Counts != want || response.BaseCountRevision != before.CountRevision ||
+			response.CountRevision != after.CountRevision || response.Summary == nil || response.Summary.Deleted != deleted ||
+			response.Summary.TodoID.String() != target.ID {
+			t.Fatalf("%s delta = %+v, counts=%+v, summary=%+v, want counts=%+v", method, response, response.Counts, response.Summary, want)
+		}
+	}
+	check(http.MethodPatch, path, `{"done":true}`, false)
+	check(http.MethodPatch, path, `{"done":false}`, false)
+	now := time.Now().UTC()
+	row, closed, err := st.AutoDoneTodo(t.Context(), target.ID, "Finished", now, now, nil)
+	if err != nil || !closed {
+		t.Fatalf("auto-complete: %v", err)
+	}
+	e.s.applyTodoRow(t.Context(), target.ID, *row, nil)
+	check(http.MethodPut, path+"/seen", "", false)
+	check(http.MethodDelete, path+"/seen", "", false)
+	check(http.MethodDelete, path, "", true)
+
+	setTodosV2Enabled(t, e.s, false)
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(e.must(http.MethodPatch, "/api/v1/todos/"+other.ID, `{"title":"Updated work"}`).Body.Bytes(), &raw); err != nil {
+		t.Fatal(err)
+	}
+	if len(raw) != 1 || raw["todo"] == nil {
+		t.Fatalf("legacy PATCH contract changed: %v", raw)
+	}
+}
+
+func TestTodoWriteDoesNotReturnRacedCountDeltaPostgres(t *testing.T) {
+	e, _ := topologyPostgres(t)
+	target := e.create("Write the release notes")
+	other := e.create("Read the release notes")
+	e.s.editWriteHook = func(id string) {
+		if id == target.ID {
+			if _, err := e.s.seeTodo(t.Context(), other.ID, true); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	w := e.must(http.MethodPatch, "/api/v1/todos/"+target.ID, `{"done":true}`)
+	var result todoWriteResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if result.Todo == nil || result.Todo.DoneAt == nil || result.Summary == nil ||
+		result.Counts != nil || result.BaseCountRevision != "" || result.CountRevision != "" {
+		t.Fatalf("raced write result = %+v", result)
 	}
 }

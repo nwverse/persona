@@ -28,6 +28,7 @@ import (
 // blockers and board projection, and the cursor for closed rows beyond the bounded default window.
 type todosList struct {
 	assistantwire.TodoReadMetadata
+	CountRevision  string                            `json:"count_revision,omitempty"`
 	Todos          []listedTodo                      `json:"todos"`
 	Counts         assistantwire.TodoCounts          `json:"counts"`
 	SharedBlockers []assistantwire.TodoSharedBlocker `json:"shared_blockers,omitempty"`

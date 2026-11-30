@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -73,9 +74,13 @@ func todoReadMetadataOf(v Settings) assistantwire.TodoReadMetadata {
 	return assistantwire.TodoReadMetadata{
 		SettingsRevision: hex.EncodeToString(sum[:16]),
 		TodoContract: &assistantwire.TodoReadCapabilities{
-			Version: 1, CanonicalStates: true, ProjectGroups: true, PrimaryWait: true, PendingDecisions: true,
+			Version: 1, CanonicalStates: true, ProjectGroups: true, PrimaryWait: true, PendingDecisions: true, WriteCounts: true,
 		},
 	}
+}
+
+func (s *Service) todoCountRevision(writes uint64, cfg Settings) string {
+	return s.trevision.id() + "." + strconv.FormatUint(writes, 10) + "." + todoReadMetadataOf(cfg).SettingsRevision
 }
 
 // todoRevisionView is the comparable part of a row's view, with its id, in a JSON-encodable form.

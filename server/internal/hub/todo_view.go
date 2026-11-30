@@ -177,8 +177,17 @@ func mergeTodoReadMetadata(out map[string]json.RawMessage, answers []listAnswer)
 	var contract *assistantwire.TodoReadCapabilities
 	complete := len(answers) > 0
 	revisions := make(map[assistantwire.ManagerID]string)
+	countRevisions := make(map[assistantwire.ManagerID]string)
 	for i := range answers {
 		answer := &answers[i]
+		if len(answers) > 1 {
+			if raw, ok := mergedMember(answer, "todos", "count_revision"); ok {
+				var revision string
+				if json.Unmarshal(raw, &revision) == nil && revision != "" {
+					countRevisions[assistantwire.ManagerID(answer.id)] = revision
+				}
+			}
+		}
 		if raw, ok := mergedMember(answer, "todos", "settings_revision"); ok {
 			var revision string
 			if json.Unmarshal(raw, &revision) == nil && revision != "" {
@@ -208,7 +217,7 @@ func mergeTodoReadMetadata(out map[string]json.RawMessage, answers []listAnswer)
 		contract.PendingDecisions = contract.PendingDecisions && peer.PendingDecisions
 		contract.WriteCounts = contract.WriteCounts && peer.WriteCounts
 	}
-	if len(answers) > 1 && len(revisions) > 0 || contract != nil {
+	if len(answers) > 1 && len(revisions) > 0 || len(countRevisions) > 0 || contract != nil {
 		if out == nil {
 			out = make(map[string]json.RawMessage)
 		}
@@ -219,6 +228,10 @@ func mergeTodoReadMetadata(out map[string]json.RawMessage, answers []listAnswer)
 			out["todo_contract"], _ = json.Marshal(contract)
 		} else if contract != nil {
 			out["todo_contract"] = json.RawMessage("null")
+		}
+		if len(countRevisions) > 0 {
+			out["count_revision"] = json.RawMessage("null")
+			out["count_revisions_by_manager"], _ = json.Marshal(countRevisions)
 		}
 	}
 	return out

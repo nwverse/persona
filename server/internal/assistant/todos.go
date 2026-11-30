@@ -1193,6 +1193,7 @@ func (s *Service) todoRoutes() {
 		var sharedBlockers []assistantwire.TodoSharedBlocker
 		var board *todoBoardProjection
 		var metadata assistantwire.TodoReadMetadata
+		var countRevision string
 		if !isExtension {
 			metadata = todoReadMetadataOf(cfg)
 			sharedBlockers = p.sharedBlockers()
@@ -1210,6 +1211,9 @@ func (s *Service) todoRoutes() {
 					board = buildTodoBoardProjectionWithOptions(list, directions, prefs.FoldChildren, counts)
 					board.ProjectGroups = boardProjectGroups(list, p.repos, s.todoProjectTitles(ctx, p.facts))
 					board.PendingDecisions = s.pendingBoardDecisions(ctx, list)
+					if writes == s.trevision.writes.Load() {
+						countRevision = s.todoCountRevision(writes, cfg)
+					}
 				}
 			}
 			if !paged {
@@ -1227,6 +1231,7 @@ func (s *Service) todoRoutes() {
 		}
 		apierr.WriteJSON(w, todosList{
 			TodoReadMetadata: metadata,
+			CountRevision:    countRevision,
 			Todos:            list,
 			Counts:           counts,
 			SharedBlockers:   sharedBlockers,
@@ -1449,6 +1454,14 @@ func (s *Service) todoRoutes() {
 				}
 			}
 		}
+		var observation *todoWriteObservation
+		if !ext {
+			newParent := ""
+			if e.PartOf != nil {
+				newParent = *e.PartOf
+			}
+			observation = s.observeTodoWrite(ctx, id, newParent, e.Done != nil)
+		}
 		resTodo, err := s.editTodo(ctx, id, e)
 		if err != nil {
 			if errors.Is(err, db.ErrTodoNotFound) {
@@ -1478,7 +1491,7 @@ func (s *Service) todoRoutes() {
 		if ext && !s.extensionTodoAllowed(ctx, w, id, &resTodo, nil) {
 			return
 		}
-		apierr.WriteJSON(w, map[string]any{"todo": resTodo})
+		apierr.WriteJSON(w, s.todoWriteReply(ctx, id, observation, &resTodo))
 	})
 
 	// DELETE /api/v1/todos/{id}: delete todo
@@ -1496,7 +1509,9 @@ func (s *Service) todoRoutes() {
 			apierr.Write(w, http.StatusNotFound, errors.New("todo not found"))
 			return
 		}
-		if err := s.deleteTodo(r.Context(), id); err != nil {
+		ctx := r.Context()
+		observation := s.observeTodoWrite(ctx, id, "", true)
+		if err := s.deleteTodo(ctx, id); err != nil {
 			if errors.Is(err, db.ErrTodoNotFound) {
 				apierr.Write(w, http.StatusNotFound, err)
 			} else if errors.Is(err, errOutsideDecisionPending) || isInvestigationGuardError(err) {
@@ -1506,7 +1521,7 @@ func (s *Service) todoRoutes() {
 			}
 			return
 		}
-		apierr.WriteJSON(w, map[string]any{"ok": true})
+		apierr.WriteJSON(w, s.todoWriteReply(ctx, id, observation, nil))
 	})
 
 	// PUT /api/v1/todos/{id}/spaces/{mid}/{space...}: link whole space to todo
