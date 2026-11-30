@@ -372,13 +372,18 @@ func (s *Service) sendDigestLocked(ctx context.Context) {
 
 // routeTo is the conversation signal g goes to: where digestTo sends it, the main conversation instead of one that
 // cannot be told now (there), and while no main conversation is set, the conversation that dispatched its task
-// (dispatcherOf, #10126). "" when none of them can be told: it waits for a main conversation (#5420). With a main
-// conversation set it is never "", and nothing goes anywhere else than before.
+// (dispatcherOf, #10126). "" when none of them can be told, or when an Inbox/archived/deleted side assignment waits
+// for handover (#5420). An unavailable assigned leader likewise keeps its queue instead of moving work to main.
 func (s *Service) routeTo(ctx context.Context, here Settings, g superviseSignal, there func(string) bool) string {
 	to := s.digestTarget(ctx, here, g)
 	if t, ok := s.todoNow(g.Todo); ok && t.Supervision != nil && t.Supervision.assigned() &&
 		(to == t.Supervision.Supervisor || to == "") {
 		return to // an unavailable explicit recipient keeps its queue; it never silently falls back to main
+	}
+	if to == "" {
+		if t, ok := s.todoNow(g.Todo); ok && t.Supervision != nil && s.sideDigestWaits(ctx, here, t.Supervision.Supervisor) {
+			return "" // the same guard covers an unmarked legacy side assignment before its handover
+		}
 	}
 	if to != here.Main && !there(to) {
 		to = here.Main
