@@ -462,6 +462,7 @@ func TestExpiredQuestionAskCarriesItsDeadline(t *testing.T) {
 		{"reversible", strings.Replace(strings.Replace(askDeadlineArgsJSON, "%s", "6h", 1), "%s", "true", 1), defaultTaken, true},
 		{"irreversible past its deadline", strings.Replace(strings.Replace(askDeadlineArgsJSON, "%s", "1m", 1), "%s", "false", 1), defaultNever, true},
 		{"without a deadline", "", "", false},
+		{"reversible whose default failed", strings.Replace(strings.Replace(askDeadlineArgsJSON, "%s", "6h", 1), "%s", "true", 1), defaultNever, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newAskTodoEnv(t, nil)
@@ -471,8 +472,18 @@ func TestExpiredQuestionAskCarriesItsDeadline(t *testing.T) {
 				e.expireWith(tc.args)
 			}
 			todo := e.onlyAskTodo()
-			if tc.want == defaultNever {
+			switch tc.name {
+			case "irreversible past its deadline":
 				e.s.sweepDecisionDeadlines(time.Now().Add(48 * time.Hour)) // reminded, still waiting
+			case "reversible whose default failed":
+				// as askDefaultFailed leaves it: handled (DueAt), no longer reserved for the default, not retried
+				e.s.askTodos.mu.Lock()
+				for i := range e.s.askTodos.list {
+					if e.s.askTodos.list[i].TodoID == todo.ID {
+						e.s.askTodos.list[i].DueAt, e.s.askTodos.list[i].ByDefault = time.Now().UTC(), false
+					}
+				}
+				e.s.askTodos.mu.Unlock()
 			}
 			rec, ok := e.s.askTodoOf(context.Background(), todo.ID)
 			if !ok {

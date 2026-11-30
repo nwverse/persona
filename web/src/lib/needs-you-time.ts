@@ -23,9 +23,10 @@ export function needsYouTime(item: NeedsYouItem): NeedsYouTime | undefined {
   if (item.kind === "plan") time = { since: item.plan.created_at, asked: false, holds: false };
   else if (item.kind === "message") time = { since: item.item.at, asked: false, holds: false };
   else if (item.asks.length) {
-    // its deadline: an ask_user's own, or a terminal dialog's countdown end; never guessed from the card's expiry
+    // its deadline as the hub gave it: an ask_user's own, a terminal dialog's countdown end, or the deadline of a question
+    // the assistant left to the owner (the one its expanded card shows); never guessed from the card's expiry here
     const ix = item.asks[0];
-    const deadline = ix.deadline ?? ix.dialog?.deadline_at;
+    const deadline = ix.deadline ?? ix.dialog?.deadline_at ?? ix.delegate?.deadline;
     time = { since: ix.created_at, asked: ix.kind === "question", deadline, holds: !!ix.deadline && ix.reversible === false };
   } else if (item.kind === "task") {
     const ask = openAsk(item.todo);

@@ -25,6 +25,8 @@ describe("needsYouTime", () => {
     expect(needsYouTime(task({}, [{ ...card, reversible: true }]))?.holds).toBe(false);
     const screen = { id: "i2", machine_id: "mac", session_id: "s1", kind: "screen", created_at: "2026-11-10T08:59:00Z", dialog: { question: "Proceed?", deadline_at: "2026-11-10T09:01:30Z" } } as unknown as Interaction;
     expect(needsYouTime(task({}, [screen]))).toEqual({ since: "2026-11-10T08:59:00Z", asked: false, deadline: "2026-11-10T09:01:30Z", holds: false });
+    const delegated = { id: "i3", machine_id: "mac", session_id: "s1", kind: "question", created_at: "2026-11-10T08:00:00Z", delegate: { what: "Ship?", deadline: "2026-11-11T08:00:00Z" } } as Interaction;
+    expect(needsYouTime(task({}, [delegated]))).toEqual({ since: "2026-11-10T08:00:00Z", asked: true, deadline: "2026-11-11T08:00:00Z", holds: false });
   });
 
   it("goes by an open ask's round and deadline, not the to-do's creation", () => {

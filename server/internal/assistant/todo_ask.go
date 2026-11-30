@@ -182,7 +182,8 @@ func (s *Service) todoAsksInZone(ctx context.Context, loc *time.Location, ids ma
 				// Never taken: it cannot be undone, others will see it, the owner asked for the background first, or its
 				// default did not reach the agent.
 				a.Default = defaultNever
-				if d := w.ask.Deadline; !d.IsZero() && w.ask.DueAt.IsZero() {
+				// Kept past its reminder too: the decision still waits, and its row says by how long (#18758).
+				if d := w.ask.Deadline; !d.IsZero() {
 					a.Deadline = d
 				}
 			}

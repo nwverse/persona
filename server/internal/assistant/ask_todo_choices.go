@@ -90,15 +90,16 @@ func (s *Service) addExpiredQuestionAsks(ctx context.Context, ids map[string]boo
 
 // expiredQuestionDeadline is the deadline question a's to-do shows and what happens at it (#18758), as a task decision's
 // ask says them: "taken" while each recommended option is still taken by default at the deadline (askTodoDue, reversible
-// and not handled yet), "never" for a question that cannot be undone, which keeps waiting past its deadline and so keeps
+// and not handled yet); "never" once nothing will be, for a question that cannot be undone or one whose default failed
+// (askDefaultFailed leaves DueAt set and is not retried), both of which keep waiting past the deadline and so keep
 // showing it. None for a question asked without one.
 func expiredQuestionDeadline(a askTodo) (time.Time, string) {
 	switch {
 	case a.Deadline.IsZero():
 		return time.Time{}, ""
-	case !a.Reversible:
+	case !a.Reversible || !a.DueAt.IsZero():
 		return a.Deadline, defaultNever
-	case a.DueAt.IsZero() && len(a.Recommends) > 0:
+	case len(a.Recommends) > 0:
 		return a.Deadline, defaultTaken
 	default:
 		return a.Deadline, ""
