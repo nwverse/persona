@@ -31,9 +31,20 @@ vi.mock("../lib/sessions", async (importOriginal) => {
 
 // the extensions' overview cards are not this test's
 // Overview draws its cards through OverviewBody, a row where the hub has cards (#10905): none unless a test gives some
-const slots = vi.hoisted(() => ({ cards: [] as { extension: string; id: string; title: string; placement: string }[] }));
-vi.mock("../lib/extension-slots", async (importOriginal) => ({ ...(await importOriginal<typeof import("../lib/extension-slots")>()), useExtensionSlot: (slot: string) => (slot === "overview_card" ? slots.cards : []) }));
-vi.mock("./extensions/ExtensionSlots", () => ({ OverviewCards: () => <section data-overview-cards="" />, OverviewArrangeButton: () => null, OverviewArranging: () => null }));
+const slots = vi.hoisted(() => ({
+  cards: [] as { extension: string; id: string; title: string; placement: string }[],
+  byManager: null as Record<string, { extension: string; id: string; title: string; placement: string }[]> | null,
+}));
+vi.mock("../lib/extension-slots", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../lib/extension-slots")>()),
+  useExtensionSlot: (slot: string, manager?: string) =>
+    slot === "overview_card" ? (slots.byManager ? (slots.byManager[manager ?? "home"] ?? []) : slots.cards) : [],
+}));
+vi.mock("./extensions/ExtensionSlots", () => ({
+  OverviewCards: ({ manager }: { manager?: string }) => <section data-overview-cards={manager ?? ""} />,
+  OverviewArrangeButton: () => null,
+  OverviewArranging: () => null,
+}));
 // a card's answer stays on its way until the test lets it end
 const op = vi.hoisted(() => ({ finish: (_: unknown) => {} }));
 vi.mock("../lib/ops", async (importOriginal) => ({ ...(await importOriginal<typeof import("../lib/ops")>()), apiOp: () => new Promise((done) => { op.finish = done; }) }));
@@ -225,7 +236,7 @@ describe("the overview", () => {
     localStorage.setItem(OVERVIEW_MACHINE_VIEW_KEY, "rows");
     try {
       const html = render([], [], { machines: [mac] });
-      expect(html).toMatch(/role="radio" aria-checked="true" data-selected="true"[^>]*>行<\/button>/);
+      expect(html).toMatch(/role="radio"[^>]*aria-checked="true" data-selected="true"[^>]*>行<\/button>/);
       expect(html).toMatch(row);
     } finally {
       localStorage.removeItem(OVERVIEW_MACHINE_VIEW_KEY);
@@ -236,8 +247,8 @@ describe("the overview", () => {
     await loadPages();
     const html = render([], [], { machines: [mac] });
     expect(html).toContain('role="radiogroup" aria-label="显示方式"');
-    expect(html).toMatch(/role="radio" aria-checked="true" data-selected="true"[^>]*>卡片<\/button>/);
-    expect(html).toMatch(/role="radio" aria-checked="false" data-selected="false"[^>]*>行<\/button>/);
+    expect(html).toMatch(/role="radio"[^>]*aria-checked="true" data-selected="true"[^>]*>卡片<\/button>/);
+    expect(html).toMatch(/role="radio"[^>]*aria-checked="false" data-selected="false"[^>]*>行<\/button>/);
   });
 
   it("never builds an empty sentence: with only a card whose agent is not counted, it says how many requests wait (audit item 30)", () => {
@@ -320,6 +331,27 @@ describe("the overview", () => {
     expect(early.indexOf("加载中")).toBeLessThan(cards(early));
     render([], [], { loaded: true });
     slots.cards = [];
+  });
+
+  it("scopes Overview extension cards to the currently selected assistant (#18655)", async () => {
+    const { chooseManager, resetManagerChoice, setRosterDefault } = await import("../lib/manager-choice");
+    resetManagerChoice();
+    setRosterDefault("home");
+    slots.byManager = {
+      home: [{ extension: "example-home", id: "card", title: "Home", placement: "overview_card" }],
+      work: [{ extension: "example-work", id: "card", title: "Work", placement: "overview_card" }],
+      empty: [],
+    };
+    try {
+      expect(render([])).toContain('data-overview-cards="home"');
+      chooseManager("work");
+      expect(render([])).toContain('data-overview-cards="work"');
+      chooseManager("empty");
+      expect(render([])).not.toContain("data-overview-cards");
+    } finally {
+      slots.byManager = null;
+      resetManagerChoice();
+    }
   });
 
   it("does not say nothing needs you above a waiting card", () => {

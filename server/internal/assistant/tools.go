@@ -39,7 +39,7 @@ import (
 // (docs/assistant/prompts.md).
 var toolNames = []string{"resource_status", "ask_user", "ask_user_withdraw", "notify_user", "supervision_finish", "schedule_followup", "schedule_routine", "schedule_state_set", "delete_routine", "list_followups",
 	"cancel_followup", "list_places", "save_place", "machines_list", "machine_redeploy", "agents_list", "agent_read", "agent_send", "agent_modes", "agent_switch", "agents_switch", "agent_interrupt", "agent_start", "agent_supervise", "agent_transfer", "agent_archive", "agent_unarchive", "agent_autoname", "agent_autoname_receipt", "interaction_answer", "ask_escalate", "inbox_suggest", "inbox_draft",
-	"inbox_folders", "inbox_move", "inbox_post", "message_send", "kb_search", "kb_list", "kb_get", "kb_update", "kb_history_plan", "kb_history_status", "kb_history_stop", "kb_history_resume", "persona_settings", "secret_run", "skill_import",
+	"inbox_folders", "inbox_move", "inbox_post", "inbox_replay", "message_send", "kb_search", "kb_list", "kb_get", "kb_update", "kb_history_plan", "kb_history_status", "kb_history_stop", "kb_history_resume", "persona_settings", "secret_run", "skill_import",
 	"model_profiles_list", "model_profile_get", "model_profile_switch", "model_profile_rollback", "model_profile_capture",
 	"model_profile_deactivate", "model_profile_clear", "model_probe", "launcher_import",
 	"repositories_list", "repository_get", "repository_add", "view_show", "view_update", "view_get", pageToolName,
@@ -58,7 +58,7 @@ func (s *Service) Tools(ctx context.Context) []proto.Tool {
 		tools = append(tools, toolsNamed([]string{ownerActionPrepareTool})...)
 	}
 	if s.storeFn.Load() != nil && s.settings(ctx).todosV2On() {
-		tools = append(tools, toolsNamed([]string{"todo_split", "todo_merge"})...)
+		tools = append(tools, toolsNamed([]string{"todo_split", "todo_merge", "todo_external_run"})...)
 	}
 	if s.urgentOn(ctx) {
 		tools = append(tools, toolsNamed([]string{"urgent_call"})...)
@@ -138,7 +138,11 @@ func (s *Service) tool(ctx context.Context, call ToolCall) proto.ToolResult {
 	s.noteBackgroundToolProgress(ctx, call.SessionID, call.Name, args)
 	// A conversation that writes to other people never reads the private parts of a profile, whichever tool would
 	// give them (outward_reader.go).
-	return proto.TextResult(outwardText(outward, res), false)
+	result := proto.TextResult(outwardText(outward, res), false)
+	// #18709: while a verified owner correction sits in this conversation's relay queue, tell the model in a
+	// separate second text block to close out/yield the turn before more irreversible external writes. The first
+	// block's JSON is untouched; with nothing new to announce the result is returned unchanged.
+	return appendOwnerWaitingNotice(result, call.SessionID, s)
 }
 
 // appTool runs a tool that is app's (app.call app.tool).
@@ -238,7 +242,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		return s.toolTodoRepositoryLinksAdd(ctx, machine, self, name, args)
 	case "todo_repositories_get", "todo_repositories_set", "todo_repository_links_set":
 		return s.toolTodoRepositories(ctx, machine, self, name, args)
-	case "todo_list", "todo_get", "todo_create", "todo_update", "todo_complete", "todo_reopen", "todo_delete", "todo_split", "todo_merge":
+	case "todo_list", "todo_get", "todo_create", "todo_update", "todo_complete", "todo_reopen", "todo_delete", "todo_split", "todo_merge", "todo_external_run":
 		return s.toolTodo(ctx, machine, self, name, args) // todo_tools.go
 	case "direction_name":
 		return s.toolDirectionName(ctx, self, args) // direction_progress.go
@@ -248,7 +252,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		return s.toolConcernReport(ctx, machine, self, args) // concerns.go
 	case knowledgeSearchTool, knowledgeReadTool:
 		_, guest, err := s.guestOf(ctx, machine, self)
-		if err != nil || guest || s.isWorkMachine(machine) || isOutwardReader(ctx) {
+		if err != nil || guest || isOutwardReader(ctx) {
 			return "", errors.New("remote knowledge folders are only available in private sessions")
 		}
 		return s.toolKnowledgeFolder(ctx, name, args)
@@ -290,6 +294,8 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			return "", errors.New("inbox_post is not available to a dashboard routine; update the dashboard with page patch instead")
 		}
 		return s.toolInboxPost(ctx, machine, self, args) // inbox_post.go
+	case "inbox_replay":
+		return s.toolInboxReplay(ctx, args)
 	case "message_send":
 		return s.toolMessageSend(ctx, machine, self, args)
 	case "notify_user":
@@ -505,6 +511,9 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 				return "", stoppedRefusal(c)
 			}
 			resume = cleanWhy(a.ResumeWhy)
+			if resume == "" && s.modelLedOrchestration(ctx) {
+				resume = "continued by supervisor"
+			}
 			if a.Task != nil && strings.TrimSpace(a.ResumeTodoID) != "" {
 				return "", errors.New("task and todo_id are alternatives: task adopts the agent as a new task, todo_id resumes it onto its existing to-do")
 			}
@@ -579,7 +588,8 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if err != nil {
 			return "", err
 		}
-		if ok, outcome, err := s.confirmOutbound(ctx, machine, self, name, words, summary, approvalInput); err != nil {
+		ownedFollowUp := a.Task == nil && resume == "" && s.ownedAgentFollowUp(ctx, machine, self, am, c)
+		if ok, outcome, err := s.confirmAgentSend(ctx, ownedFollowUp, machine, self, words, summary, approvalInput); err != nil {
 			if resumeTodo != "" {
 				s.rollbackResumeTodo(context.WithoutCancel(ctx), resumeTodo, am.ID, c.SessionID)
 			}
@@ -600,6 +610,9 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		}
 		if err := s.externalSessionRefusal(ctx, self, am, c); err != nil {
 			return "", err
+		}
+		if ownedFollowUp && !s.ownedAgentFollowUp(ctx, machine, self, am, c) {
+			return "", errors.New("the Agent's supervision or privacy space changed; nothing was sent")
 		}
 		if source.InboxItem != "" {
 			if err := s.checkExistingTaskInbox(self, source, inboxTodo); err != nil {
@@ -805,6 +818,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			Machine           string             `json:"machine"`
 			Cwd               string             `json:"cwd"`
 			Prompt            string             `json:"prompt"`
+			DistinctFrom      []TaskDistinctFrom `json:"distinct_from"`
 			SkipProjectMemory bool               `json:"skip_project_memory"`
 			ModelAliases      proto.ModelAliases `json:"model_aliases"`
 			Launcher          string             `json:"launcher"`
@@ -840,7 +854,22 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if a.Host = strings.TrimSpace(a.Host); checkStartHostName(a.Host) != nil {
 			return "", fmt.Errorf("%w; no agent was started", checkStartHostName(a.Host))
 		}
-		if a.Pool = strings.TrimSpace(a.Pool); a.Pool != "" {
+		a.Pool = strings.TrimSpace(a.Pool)
+		if a.Pool == "" && strings.TrimSpace(a.Machine) == "" {
+			return "", i18n.Err("assistant-execution.err_start_destination")
+		}
+		origin := s.callerOrigin(ctx, self)
+		intent := PlanTask{Prompt: a.Prompt, DistinctFrom: a.DistinctFrom}
+		if err := s.ensureTodosLoaded(ctx); err != nil {
+			return "", err
+		}
+		if _, err := s.checkPlanRepositoryDuplicatesForPolicy(ctx, []PlanTask{intent}, s.modelLedOrchestration(ctx)); err != nil {
+			return "", err
+		}
+		if err := s.checkDispatchReuse(ctx, self, intent, origin.Request); err != nil {
+			return "", err
+		}
+		if a.Pool != "" {
 			tmp := PlanTask{
 				Pool:       a.Pool,
 				Machine:    strings.TrimSpace(a.Machine),
@@ -922,6 +951,9 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		run := map[string]any{"launcher": a.Launcher, "model": a.Model, "effort": a.Effort, "speed": a.Speed, "permission_mode": a.PermissionMode}
 		if a.Host != "" {
 			run["host"] = a.Host // an engine host's runtime runs its own launchers (#8140)
+		}
+		if a.Pool != "" {
+			run["require_launcher"] = true // the pool's launcher, named or chosen by it, is never swapped for another
 		}
 		if err := s.applyModel(ctx, "agent.new", run); err != nil {
 			return "", err
@@ -1029,6 +1061,9 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if a.Host != "" {
 			params["host"] = a.Host
 		}
+		if a.Pool != "" {
+			params["require_launcher"] = true // as fitted above: the node does not swap the pool's launcher either
+		}
 		prompt := a.Prompt
 		if a.Ultracode {
 			params["ultracode"] = true
@@ -1091,9 +1126,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if !startTakesEffort(fit.agent) {
 			delete(params, "effort")
 		}
-		if !s.isWorkMachine(am.ID) {
-			params["prompt"] = params["prompt"].(string) + "\n\n" + s.taskHandoff(sctx, am.ID, fit)
-		}
+		params["prompt"] = params["prompt"].(string) + "\n\n" + s.taskHandoff(sctx, am.ID, fit)
 		if note != "" {
 			note = " Note: " + note + "."
 		}
@@ -1121,6 +1154,14 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if swapped != "" {
 			note = " Note: " + swapped + "." + note
 		}
+		if repoDupWarnings, err := s.checkPlanRepositoryDuplicatesForPolicy(sctx, []PlanTask{intent}, s.modelLedOrchestration(sctx)); err != nil {
+			return "", err
+		} else if len(repoDupWarnings) > 0 {
+			note = " " + strings.Join(repoDupWarnings, " ") + note
+		}
+		if err := s.checkDispatchReuse(sctx, self, intent, origin.Request); err != nil {
+			return "", err
+		}
 		if branch != "" { // the machine's engine makes the worktree (herdr's or Orca's own), the agent starts in it
 			wt, err := s.newWorktree(sctx, am.ID, a.Cwd, branch)
 			if err != nil {
@@ -1145,9 +1186,13 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		lcancel()
 		// The to-do predates the start. If the answer is lost, the node's creation_id still links the session back to
 		// this card instead of leaving untracked work or adopting an unrelated session (#5732).
-		task, told, tracked := s.prepareAgentTask(sctx, self, am, a.Cwd, a.Prompt, params["tab_name"])
+		task, told, tracked := s.prepareAgentTask(sctx, self, am, a.Cwd, a.Prompt, params["tab_name"], origin, intent.DistinctFrom)
 		if !tracked {
 			return "", fmt.Errorf("the task could not be recorded; no agent was started")
+		}
+		startRun, err := s.queueTodoRun(sctx, task.ID, false, nil)
+		if err != nil {
+			return "", fmt.Errorf("the task could not be queued; no agent was started: %w", err)
 		}
 		decision.TaskID = task.ID
 		params["creation_id"], params["incarnation"] = task.ID, "start_"+randomHex(8)
@@ -1157,8 +1202,17 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		failBeforeStart := func(reason string) {
 			// The card already exists: every definite no-start exit must close it as a failed start, not leave an
 			// open task with no Agent and no explanation (#5732). Unknown start results are handled below instead.
-			if ferr := s.failAgentStartTodo(ctx, task.ID, clip(oneLine(reason), 200)); ferr != nil {
+			if ferr := s.failAgentStartTodo(ctx, task.ID, clip(oneLine(reason), 200), startRun); ferr != nil {
 				s.logf("task %s: pre-start failure: %v", task.ID, ferr)
+			}
+		}
+		if startRun != nil {
+			if _, err := s.updateTaskRuntime(sctx, task.ID, func(_ Todo, st *todoStage) (bool, error) {
+				st.CreationRun = startRun
+				return true, nil
+			}); err != nil {
+				failBeforeStart(err.Error())
+				return "", fmt.Errorf("the task start could not be recorded: %w", err)
 			}
 		}
 		// A Claude start also takes the session id the hub picks (node session.start's session_id, used by
@@ -1237,9 +1291,9 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			if startResultUnknown(err) {
 				// The node may already have the session and a running agent although the answer never came back:
 				// do not report failure (the model would start it again, duplicating the run).
-				return s.startedWithoutAnswer(ctx, decision, am, picked, fit.snapshot, a.Cwd, note, expectID, knownIDs, task, told, params["tab_name"].(string), a.Prompt), nil
+				return s.startedWithoutAnswer(ctx, decision, am, picked, fit.snapshot, a.Cwd, note, expectID, knownIDs, task, told, params["tab_name"].(string), a.Prompt, startRun), nil
 			}
-			if ferr := s.failAgentStartTodo(ctx, task.ID, clip(oneLine(err.Error()), 200)); ferr != nil {
+			if ferr := s.failAgentStartTodo(ctx, task.ID, clip(oneLine(err.Error()), 200), startRun); ferr != nil {
 				s.logf("task %s: fail: %v", task.ID, ferr)
 			}
 			return "", err
@@ -1259,7 +1313,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			return s.waitAgentReply(ctx, receipt, inputID, wait, fixedWaitTarget(am.ID, res.Session.SessionID))
 		}
 		s.inboxAgentStarted(ctx, self, am.ID, res.Session.SessionID, a.Prompt) // an inbox event's conversation: its chain
-		closedDuringStart, linkErr := s.linkStartedAgentTask(ctx, task, am, a.Cwd, res.Session.SessionID, cmp.Or(res.Session.Agent, fit.snapshot))
+		closedDuringStart, linkErr := s.linkStartedAgentTask(ctx, task, am, a.Cwd, res.Session.SessionID, cmp.Or(res.Session.Agent, fit.snapshot), startRun)
 		warning := agentStartTaskWarning(closedDuringStart, linkErr)
 		return finish(fmt.Sprintf("Started on %s in %s: session %s, a task of this conversation (its card is in the conversation; "+
 			"%s).%s", am.Name, a.Cwd, res.Session.SessionID, told, note) + warning), nil
@@ -1288,10 +1342,10 @@ var agentStartAdoptRetry = 200 * time.Millisecond
 
 // failAgentStartTodo records a definite no-start on its own bounded context. The caller may already be cancelled even
 // though the detached start has returned a definite refusal; only unknown outcomes take startedWithoutAnswer instead.
-func (s *Service) failAgentStartTodo(ctx context.Context, id, reason string) error {
+func (s *Service) failAgentStartTodo(ctx context.Context, id, reason string, run *db.TodoRun) error {
 	fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), taskFailTimeout)
 	defer cancel()
-	return s.failTodo(fctx, id, reason)
+	return s.failTodo(fctx, id, reason, run)
 }
 
 // startResultUnknown: the answer to session.start never came back (the wait ran out or the link dropped while it
@@ -1309,8 +1363,8 @@ func startResultUnknown(err error) bool {
 
 // linkStartedAgentTask attaches a confirmed session to its prepared task. If the user closed that card while the start
 // was in flight, retain the Agent on the done card for the close loop to retire, for answered and unknown starts alike.
-func (s *Service) linkStartedAgentTask(ctx context.Context, task Todo, m Device, cwd, sid, agent string) (bool, error) {
-	err := s.linkPreparedAgentTask(ctx, task, m, cwd, sid, agent)
+func (s *Service) linkStartedAgentTask(ctx context.Context, task Todo, m Device, cwd, sid, agent string, runs ...*db.TodoRun) (bool, error) {
+	err := s.linkPreparedAgentTask(ctx, task, m, cwd, sid, agent, runs...)
 	if err == nil {
 		s.retractStartUnknown(ctx, task.ID)
 		return false, nil
@@ -1318,7 +1372,7 @@ func (s *Service) linkStartedAgentTask(ctx context.Context, task Todo, m Device,
 	if !errors.Is(err, db.ErrTodoCompleted) {
 		return false, err
 	}
-	if err := s.linkTodoAgentOfDoneTask(ctx, task.ID, m.ID, sid, task.Title, cwd, agent); err != nil {
+	if err := s.linkTodoAgentOfDoneTask(ctx, task.ID, m.ID, sid, task.Title, cwd, agent, runs...); err != nil {
 		return true, err
 	}
 	s.retractStartUnknown(ctx, task.ID)
@@ -1421,13 +1475,13 @@ var liveSendWait = 90 * time.Second
 // and by the older bounded adoption heuristic otherwise. A failed pre-start list disables only the heuristic, not an
 // exact expectID match. Otherwise the pending task stays visible for a later sessions.changed to complete the link.
 // The confirmed session's Agent kind wins, with the explicitly resolved launcher kind as fallback (#11545).
-func (s *Service) startedWithoutAnswer(ctx context.Context, decision *placement, m Device, launcher, launcherKind, cwd, note, expectID string, knownIDs map[string]bool, task Todo, told, requestedName, nameFrom string) string {
+func (s *Service) startedWithoutAnswer(ctx context.Context, decision *placement, m Device, launcher, launcherKind, cwd, note, expectID string, knownIDs map[string]bool, task Todo, told, requestedName, nameFrom string, run *db.TodoRun) string {
 	confirmed := func(sess proto.Session, source string) string {
 		// The machine confirmed this identity even if linking its task fails.
 		decision.SessionID = sess.SessionID
 		s.savePlacement(ctx, decision)
 		s.nameAgentTabLater(agentTabNameStart(m.ID, sess, requestedName, nameFrom))
-		closed, linkErr := s.linkStartedAgentTask(ctx, task, m, cwd, sess.SessionID, cmp.Or(sess.Agent, launcherKind))
+		closed, linkErr := s.linkStartedAgentTask(ctx, task, m, cwd, sess.SessionID, cmp.Or(sess.Agent, launcherKind), run)
 		return fmt.Sprintf("Started on %s in %s: session %s (the start took longer than the wait; the session was "+
 			"confirmed %s), a task of this conversation (its card is in the conversation; %s).%s",
 			m.Name, cwd, sess.SessionID, source, told, note) + agentStartTaskWarning(closed, linkErr)
@@ -1781,6 +1835,7 @@ func (s *Service) Action(ctx context.Context, a Action) (ActionResult, error) {
 			return ActionResult{}, err
 		}
 	}
+	r.Pending, r.ApprovalID = false, "" // only internal detachable-hook release sets pending/approval_id
 	if mine, err := s.sessionReviewAction(ctx, a.InteractionID, r); mine {
 		return ActionResult{OK: err == nil}, err
 	}
@@ -1809,6 +1864,12 @@ func (s *Service) Action(ctx context.Context, a Action) (ActionResult, error) {
 	}
 	if r.Cancel && (q.ix.Kind != proto.IxQuestion || !q.ix.CanCancel || !r.IsQuestionCancel()) {
 		return ActionResult{}, errInvalidQuestionCancel
+	}
+	if !editedAnswerAllowed(q.ix, r) {
+		return ActionResult{}, errInvalidEditedAnswer
+	}
+	if err := validateSenderSelection(q.ix, r); err != nil {
+		return ActionResult{}, err
 	}
 	r = honest(q.ix, r)
 	if err := s.ledgerCardDecisions(ctx, q.ix, r, "resolved"); err != nil {

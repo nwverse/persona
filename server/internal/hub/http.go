@@ -55,6 +55,8 @@ func (h *Hub) nodeOutdated(w http.ResponseWriter, r *http.Request, err error, ke
 func (h *Hub) routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/v1/health", h.health)
+	mux.HandleFunc("GET /api/v1/ready", h.ready)
+	mux.HandleFunc("GET /api/v1/health/deep", h.healthDeep)
 	h.passwordLoginRoutes(mux)
 	h.browserLoginRoutes(mux)
 	h.extensionLoopbackAuthRoutes(mux)
@@ -65,7 +67,6 @@ func (h *Hub) routes() http.Handler {
 	}
 	h.recoveryRoutes(api)
 	h.machineRoutes(api)
-	h.personaSessionFilterRoutes(api)
 	// Confirm / reject / rename a computer (machine_trust.go, machine_rename.go).
 	h.machineTrustRoutes(api)
 	h.machineRenameRoutes(api)
@@ -115,6 +116,7 @@ func (h *Hub) routes() http.Handler {
 	h.pinRoutes(api)
 	h.notifyRoutes(api)
 	h.pushGradingRoutes(api)
+	h.accountLanguageRoutes(api)
 	h.personaRoutes(api)
 	h.lookRoutes(api)
 	h.lookUploadRoutes(api)
@@ -364,6 +366,11 @@ func (h *Hub) auth(next http.Handler) http.Handler {
 				msg = "a peer credential only opens the mesh link"
 			}
 			writeErr(w, http.StatusForbidden, errors.New(msg))
+			return
+		}
+		// A message, reply, attachment, reaction or comment to other people: the user's own device only
+		// (messaging_write_gate.go), never the hub's token on loopback or an extension's whatever it was granted.
+		if refuseMessagingWrite(w, r, p) {
 			return
 		}
 		r = r.WithContext(context.WithValue(r.Context(), principalKey{}, p))
@@ -664,10 +671,14 @@ func (h *Hub) sessionItems(w http.ResponseWriter, r *http.Request, m *Machine) {
 	}
 	userInputs := q.Get("user_inputs") == "1"
 	metaOnly := q.Get("meta_only") == "1"
+	highlights := q.Get("highlights") == "1"
 	if userInputs {
 		params["user_inputs"] = true // the index carries positions and bounded excerpts
 		if metaOnly {
 			params["meta_only"] = true
+		}
+		if highlights {
+			params["highlights"] = true
 		}
 	}
 	// Only the paging the app gave: one it left out or sent empty (iOS's latest page has before_seq=) is not 0 to a
@@ -715,12 +726,13 @@ func (h *Hub) sessionItems(w http.ResponseWriter, r *http.Request, m *Machine) {
 		return
 	}
 	var res struct {
-		Items      []proto.Item `json:"items"`
-		HasMore    bool         `json:"has_more"`
-		MoreAfter  bool         `json:"more_after,omitempty"`
-		More       bool         `json:"more,omitempty"` // a fold's lines go on after these
-		StrictRead bool         `json:"strict_read,omitempty"`
-		Partial    bool         `json:"partial,omitempty"`
+		Items          []proto.Item `json:"items"`
+		HasMore        bool         `json:"has_more"`
+		MoreAfter      bool         `json:"more_after,omitempty"`
+		More           bool         `json:"more,omitempty"` // a fold's lines go on after these
+		StrictRead     bool         `json:"strict_read,omitempty"`
+		Partial        bool         `json:"partial,omitempty"`
+		CommittedToSeq *int         `json:"committed_to_seq,omitempty"`
 		itemSpan
 	}
 	if err := m.call(ctx, "session.items", params, &res); err != nil {
@@ -970,6 +982,9 @@ func writeSessionLists(w http.ResponseWriter, lists []stampedList) {
 }
 
 type sessionStartRequest struct {
+	// Runtime and Channel are the requested execution dimensions; the manager resolves their legacy launcher.
+	Runtime          string             `json:"runtime,omitempty"`
+	Channel          string             `json:"channel,omitempty"`
 	ModelAliases     proto.ModelAliases `json:"model_aliases,omitempty"`
 	MachineID        string             `json:"machine_id"`
 	Cwd              string             `json:"cwd"`
@@ -1073,12 +1088,22 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 	}
 	// A start that attaches links changes the entity graph, which takes the role its own routes take (the manager's
 	// todoWriter): a full device or an extension, never a scoped token that may only start agents.
-	if p.Parent != "" || len(p.Links) > 0 {
+	hasLinks := p.Parent != "" || len(p.Links) > 0
+	if hasLinks {
 		if role := principalOf(r.Context()).Role; role != roleFull && role != roleExtension {
 			writeErr(w, http.StatusForbidden, errors.New("this role cannot attach entity links"))
 			return
 		}
 	}
+	requirePoolLauncher := false
+	var poolOwner string
+	var poolReservation assistantwire.ExecutionPoolReservationID
+	releasePoolNow := true
+	defer func() {
+		if releasePoolNow && poolReservation != "" {
+			h.releaseExecutionPoolSlot(poolOwner, poolReservation)
+		}
+	}()
 	// Resolve an optional Execution Pool before machine lookup so callers can omit machine_id and let Core route.
 	if poolName := strings.TrimSpace(p.Pool); poolName != "" && p.ResumeSessionID == "" {
 		explicitMachine := strings.TrimSpace(p.MachineID)
@@ -1097,20 +1122,27 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 		}
 		// The pool is the request's manager's, the one whose pools the caller listed: the same name on another manager
 		// is another pool, on other computers.
-		poolOwner, ok := h.owner(w, r, h.byRequest)
+		var ok bool
+		poolOwner, ok = h.owner(w, r, h.byRequest)
 		if !ok {
 			return
 		}
-		resolved, rerr := h.resolveExecutionPool(r.Context(), poolOwner, proto.ExecutionPoolResolveRequest{
+		if !h.requireStartCapability(w, r.Context(), poolOwner, assistantwire.CapabilityExecutionPools) {
+			return
+		}
+		resolved, reservationID, rerr := h.reserveExecutionPool(r.Context(), poolOwner, proto.ExecutionPoolResolveRequest{
 			Pool:            poolName,
 			StickyMachine:   cmp.Or(strings.TrimSpace(p.StickyMachine), explicitMachine),
 			AllowedMachines: allowed,
 			MachineDirs:     p.MachineDirs,
 			SpecOverride: proto.ExecutionSpec{
-				Model:  strings.TrimSpace(p.Model),
-				Effort: strings.TrimSpace(p.Effort),
+				Runtime: strings.TrimSpace(p.Runtime),
+				Channel: strings.TrimSpace(p.Channel),
+				Model:   strings.TrimSpace(p.Model),
+				Effort:  strings.TrimSpace(p.Effort),
 			},
 		})
+		poolReservation = reservationID
 		if rerr != nil {
 			var refused *startRefused
 			if errors.As(rerr, &refused) {
@@ -1118,6 +1150,10 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 				return
 			}
 			callErr(w, rerr)
+			return
+		}
+		if resolved.Saturated {
+			writeErrCode(w, http.StatusConflict, "pool_saturated", i18n.Err("assistant-execution.err_pool_saturated", i18n.Args{"pool": cmp.Or(resolved.PoolName, poolName)}))
 			return
 		}
 		if resolved.Kind == proto.ExecutionPoolAPI {
@@ -1138,7 +1174,15 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 		}
 		p.MachineID = resolved.Machine
 		p.Cwd = cmp.Or(strings.TrimSpace(p.Cwd), resolved.ResolvedCwd)
-		p.Launcher = cmp.Or(strings.TrimSpace(p.Launcher), resolved.Launcher)
+		explicitLauncher := strings.TrimSpace(p.Launcher)
+		explicitRuntime := strings.TrimSpace(p.Runtime)
+		explicitChannel := strings.TrimSpace(p.Channel)
+		requirePoolLauncher = explicitLauncher == "" && resolved.Launcher != ""
+		p.Launcher = cmp.Or(explicitLauncher, resolved.Launcher)
+		if explicitLauncher == "" || explicitRuntime != "" || explicitChannel != "" {
+			p.Runtime = cmp.Or(explicitRuntime, resolved.Spec.Runtime)
+			p.Channel = cmp.Or(explicitChannel, resolved.Spec.Channel)
+		}
 		p.Model = cmp.Or(strings.TrimSpace(p.Model), resolved.Spec.Model)
 		p.Effort = cmp.Or(strings.TrimSpace(p.Effort), resolved.Spec.Effort)
 		p.Speed = cmp.Or(strings.TrimSpace(p.Speed), resolved.Speed)
@@ -1193,6 +1237,13 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 	}
 	if len(p.ModelAliases) != 0 && !m.announces(nodeproto.SessionStartModelAliases) {
 		writeErrCode(w, http.StatusConflict, proto.CodeNodeOutdated, i18n.Err("hub-machine.node_no_model_aliases"))
+		return
+	}
+	owner := h.machineOwner(m.cfg.ID)
+	if poolOwner != "" && owner != poolOwner && !h.requireStartCapability(w, r.Context(), owner, assistantwire.CapabilityExecutionPools) {
+		return
+	}
+	if hasLinks && !h.requireStartCapability(w, r.Context(), owner, assistantwire.CapabilityEntityLinks) {
 		return
 	}
 	opID := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Persona-Op-Id")))
@@ -1259,6 +1310,9 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 	}
 	// The manager says what it runs on (Models › Agents, a model picked for this start) and names its tab
 	// (agents_link.go).
+	if requirePoolLauncher {
+		params["require_launcher"] = true
+	}
 	note, err := h.agentStartParams(ctx, m, params, name)
 	cancel()
 	if err != nil {
@@ -1273,6 +1327,10 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 	// Defaults and fallback launchers are resolved by the manager. Use what will actually run for both the node's
 	// acknowledgement mode and the total start budget, without retaining the shorter resolution deadline.
 	resolvedLauncher, _ := params["launcher"].(string)
+	if requirePoolLauncher && resolvedLauncher != p.Launcher {
+		writeErrCode(w, http.StatusConflict, proto.CodeLauncherMissing, i18n.Err("apierr-apierr.launcher_missing", i18n.Args{"machine": m.name(), "launcher": p.Launcher}))
+		return
+	}
 	resolvedAgent, _ := params["agent_type"].(string)
 	if inferredAgentType && resolvedLauncher != p.Launcher && resolvedAgent == p.AgentType {
 		resolvedAgent = "" // a fallback must not inherit the originally requested launcher's inferred type
@@ -1335,6 +1393,7 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 			// even if Models › Agents happens to configure the same launcher.
 			delete(params, "model")
 			delete(params, "model_fingerprint")
+			delete(params, "proc_fingerprint")
 		}
 		if p.Effort == "" {
 			delete(params, "effort")
@@ -1407,24 +1466,26 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 		}
 	}
 	res.Session.MachineID = m.cfg.ID
-	if (p.Parent != "" || len(p.Links) > 0) && res.Session.SessionID != "" {
+	if hasLinks && res.Session.SessionID != "" {
 		allLinks := make([]proto.EntityLinkInput, 0, len(p.Links)+1)
 		if strings.TrimSpace(string(p.Parent)) != "" {
 			allLinks = append(allLinks, proto.EntityLinkInput{
 				Peer:      p.Parent,
-				Direction: "from",
+				Direction: proto.EntityLinkFrom,
 				Relation:  proto.EntityLinkParent,
 			})
 		}
 		allLinks = append(allLinks, p.Links...)
-		if err := h.attachSessionLinks(parent, h.machineOwner(m.cfg.ID), m.cfg.ID, res.Session.SessionID, allLinks); err != nil {
+		if err := h.attachSessionLinks(parent, owner, m.cfg.ID, res.Session.SessionID, allLinks); err != nil {
 			res.LinksError = err.Error()
 		}
 	}
 	namingSession := res.Session
+	listed := false
 	if shown, ok := h.awaitListed(ctx, m, res.Session.SessionID); ok {
 		res.Session.State = shown.State // as the manager works it out (fleet_link.go)
 		namingSession = shown
+		listed = true
 	}
 	if p.TodoID != "" && p.ResumeSessionID == "" && strings.TrimSpace(p.Prompt) == "" && len(p.Images) == 0 {
 		cwd := res.Session.Cwd
@@ -1445,6 +1506,15 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 		if firstInput {
 			// After the link, so the manager finds the task when the relay delivers it.
 			recordFirstInput()
+		}
+	}
+	if poolReservation != "" {
+		if async && res.Session.SessionID != "" && res.Session.Starting && (!listed || namingSession.Starting) {
+			releasePoolNow = false
+			go h.releasePoolSlotOnceSettled(poolOwner, m.cfg.ID, res.Session.SessionID, poolReservation)
+		} else {
+			h.releaseExecutionPoolSlot(poolOwner, poolReservation)
+			releasePoolNow = false
 		}
 	}
 	m.mu.Lock()
@@ -1814,14 +1884,15 @@ func (h *Hub) phoneClient(tool ...string) *client {
 	if len(tool) > 0 {
 		name = tool[0]
 	}
+	hints := h.phoneDeviceHints()
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if primary, offers := h.primaryPhoneLocked(name); offers {
-		if c := h.phoneClientLocked(name, primary); c != nil {
+	if primary, offers := h.primaryPhoneLocked(name, hints); offers {
+		if c := h.phoneClientLocked(name, primary, hints); c != nil {
 			return c
 		}
 	}
-	return h.phoneClientLocked(name, "")
+	return h.phoneClientLocked(name, "", hints)
 }
 
 func (h *Hub) serveWS(w http.ResponseWriter, r *http.Request) {
@@ -2222,11 +2293,14 @@ func (h *Hub) sendBacklog(ctx context.Context, c *client, m *Machine, sid string
 	c.mu.Unlock()
 	after := since
 	for page := 0; ; page++ {
-		params := map[string]any{"session_id": sid, "turns": 2, "lazy_images": lazy} // the last two exchanges, however many rows they are
+		params := map[string]any{"session_id": sid, "lazy_images": lazy}
 		if since > 0 {
 			params["after_seq"] = after
-		} else if fold {
-			params["fold_work"] = true
+		} else {
+			params["turns"] = 2 // the last two exchanges, however many rows they are
+			if fold {
+				params["fold_work"] = true
+			}
 		}
 		var res struct {
 			Items     []proto.Item `json:"items"`

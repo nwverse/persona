@@ -225,6 +225,8 @@ type relayMsg struct {
 	// OnceID preserves a relay's delivery identity when its queued text is refreshed
 	// (supervision digest refresh or a consumed detached continuation).
 	OnceID string `json:"once_id,omitempty"`
+	// The admission identity stays with the delivery even if an untried relay moves to another conversation.
+	TodoDeliveryID string `json:"todo_delivery_id,omitempty"`
 	// Signals is the structured JSON content of a queued supervision message. It stays comparable with the relay and lets
 	// /stop remove one task and regather the others after restart; older messages without it use their embedded task ids.
 	Signals   string    `json:"signals,omitempty"`
@@ -391,6 +393,10 @@ type relayBook struct {
 	// queued message waits, whatever its rank: the owner's own message always goes before the queue. A restart falls
 	// back on the persisted Spoke presence window (relay_presence.go).
 	ownerTurns map[string]ownerTurn
+	// ownerNoticeAnnounced: stable "<session>/<relayMsgID>" keys of verified owner-quote messages already surfaced
+	// in a tool-result waiting notice (#18709). In memory only: each queued correction is annotated at most once per
+	// hub process, keys are pruned when the message leaves the queue, and a restart may re-announce at most once.
+	ownerNoticeAnnounced map[string]struct{}
 	// replacing: the background supervisors being replaced (supervise_round.go backgroundOutgrown), in memory: nothing
 	// starts going into one, and what would go in straight queues, until what waits for it moved to its replacement or
 	// the replacement did not start.
@@ -506,8 +512,11 @@ const (
 	relayWriteBackoff = 2 * time.Second
 )
 
+// saveRelayLocked writes the relay queue now, under relayWriteTimeout. The write does not end with the manager's run
+// context: a change made while the manager stops still gets its time instead of failing at once (#18491). The retry of
+// a failed best-effort save (retryRelaySave) does stop with the run.
 func (s *Service) saveRelayLocked() error {
-	return s.writeRelayLocked(s.runCtx())
+	return s.writeRelayLocked(context.WithoutCancel(s.runCtx()))
 }
 
 func (s *Service) saveRelayBestEffortLocked() {
@@ -970,6 +979,13 @@ func (s *Service) queueRelayDurable(to string, msg relayMsg) (int, error) {
 	}
 	n := len(b.st.Queue[to])
 	b.mu.Unlock()
+	if msg.TodoDeliveryID != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), relayWriteTimeout)
+		if err := s.noteTodoRelay(ctx, msg, false); err != nil {
+			s.logf("to-do Outbox: could not record relay admission: %v", err)
+		}
+		cancel()
+	}
 	go s.releaseHeldAsks(to)
 	return n, nil
 }
@@ -1090,7 +1106,7 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 	if block := s.agyRelayBlock(ctx, machine, to, msg); block != "" {
 		ctx = context.WithValue(ctx, agyRelayContextKey{}, agyRelayContext{machine: machine, session: to, onceID: onceID, block: block})
 	}
-	if len(cardWakes) > 0 || strings.TrimSpace(text) != "" && relayWords(text) == "" {
+	if msg.TodoDeliveryID != "" || len(cardWakes) > 0 || strings.TrimSpace(text) != "" && relayWords(text) == "" {
 		text = prompts.RelayMessageText(text, source, onceID)
 	}
 	hold := s.shouldHoldSupervisionPushes(ctx, to, msg)
@@ -1198,6 +1214,8 @@ func (s *Service) relayDelivered(ctx context.Context, to string, msg relayMsg) {
 		s.askRelayDelivered(to, msg)
 		if signals, ok := decodeDigestSignals(msg.Signals); ok {
 			s.prMergeWakeTold(ctx, signals)
+			s.todoReadyTold(ctx, signals)
+			s.parentCloseoutTold(ctx, signals)
 		}
 		if !s.shouldHoldSupervisionPushes(ctx, to, msg) {
 			s.noteReportTurn(to)

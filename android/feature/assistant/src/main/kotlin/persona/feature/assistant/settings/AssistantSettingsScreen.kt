@@ -13,6 +13,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalResources
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -21,6 +22,7 @@ import persona.core.contracts.SessionKey
 import persona.core.contracts.api.AssistantConfig
 import persona.core.contracts.api.AssistantManagement
 import persona.core.contracts.api.AutoSupervisionMode
+import persona.core.contracts.api.OrchestrationPolicy
 import persona.core.contracts.api.StandingMemoryBytes
 import persona.core.contracts.api.AssistantPagesFeature
 import persona.core.contracts.api.AssistantRepository
@@ -129,7 +131,10 @@ private fun AssistantSettingsDetails(
         if (part == SettingsPart.Skills) controller.loadSkills()
     }
     LaunchedEffect(part == SettingsPart.Memory) {
-        if (part == SettingsPart.Memory) controller.loadMemory()
+        if (part == SettingsPart.Memory) {
+            if (state.config == null || state.loadFailed) launch { controller.load() }
+            launch { controller.loadMemory() }
+        }
     }
     // Captures of a memory file and of the move warning wait for the data they show.
     LaunchedEffect(state.memory.entries, state.places.entries, state.config, machines) {
@@ -147,7 +152,8 @@ private fun AssistantSettingsDetails(
     val resources = LocalResources.current
     LaunchedEffect(state.notice) {
         val notice = state.notice ?: return@LaunchedEffect
-        if (feedback?.notice(notice.text.resolve(resources)) == true) controller.clearNotice()
+        val style = if (notice.error) FeedbackStyle.Error else FeedbackStyle.Info
+        if (feedback?.notice(notice.text.resolve(resources), style) == true) controller.clearNotice()
     }
     BackHandler(part != SettingsPart.Home || inPlace) {
         when (part) {
@@ -189,6 +195,7 @@ private fun AssistantSettingsDetails(
             dashboards = { scope.launch { controller.setDashboards(it) } },
             showDashboards = dashboardsShown(LocalHubFeatures.current, owner, LocalManagerRoster.current?.defaultManagerId),
             superviseOwn = { scope.launch { controller.setMainSupervisesOwnTasks(it) } },
+            orchestrationPolicy = { scope.launch { controller.setOrchestrationPolicy(it) } },
             autoSupervisionMode = { scope.launch { controller.setAutoSupervisionMode(it) } },
             standingMemory = { scope.launch { controller.setStandingMemoryBytes(it) } },
             closeEndedTerminals = { scope.launch { controller.setCloseEndedTerminals(it) } },
@@ -206,8 +213,14 @@ private fun AssistantSettingsDetails(
             }
         }
         SettingsPart.Notes -> NotesPart(shown, onBack = { part = SettingsPart.Home }) { text -> controller.saveNotes(text) }
-        SettingsPart.Memory -> MemoryPart(shown, machine, machineName, onBack = { part = SettingsPart.Home },
-            onRefresh = { scope.launch { controller.loadMemory() } },
+        SettingsPart.Memory -> MemoryPart(shown, machine, machineName, owner, onBack = { part = SettingsPart.Home },
+            onRefresh = {
+                scope.launch {
+                    launch { controller.load() }
+                    launch { controller.loadMemory() }
+                }
+            },
+            onMemoryDreaming = { scope.launch { controller.setMemoryDreaming(it) } },
             onOpen = { memoryName = it; part = SettingsPart.MemoryFile })
         SettingsPart.MemoryFile -> MemoryFilePart(shown, memoryName, preview, onBack = { part = SettingsPart.Memory },
             onSave = controller::saveMemory,
@@ -302,6 +315,7 @@ private fun SettingsHome(
     /** The hub says `assistant_pages` and this page is the default assistant's (#15017): the Dashboards switch shows. */
     showDashboards: Boolean = false,
     superviseOwn: (Boolean) -> Unit = {},
+    orchestrationPolicy: (OrchestrationPolicy) -> Unit = {},
     autoSupervisionMode: (AutoSupervisionMode) -> Unit = {},
     standingMemory: (StandingMemoryBytes) -> Unit = {},
     closeEndedTerminals: (Boolean) -> Unit = {},
@@ -485,15 +499,21 @@ private fun SettingsHome(
                 item("dashboards-caption") { Caption(stringResource(R.string.assistant_settings_dashboards_caption)) }
             }
 
-            // #4927 / #5084 / #16475: task follow-up (main supervises own tasks, automatic supervision mode, background supervisor model).
+            // #4927 / #5084 / #16475 / #18766: task follow-up (main supervises own tasks, orchestration policy, automatic supervision mode, background supervisor model).
             val supervisionMode = config.effectiveSupervisionMode
-            if (config.mainSupervisesOwnTasks != null || supervisionMode != null) {
+            val policy = config.effectiveOrchestrationPolicy
+            if (config.mainSupervisesOwnTasks != null || supervisionMode != null || policy != null) {
                 item("supervise") { JSectionHeader(stringResource(R.string.assistant_settings_supervise_header)) }
                 val superviseRows = mutableListOf<@Composable () -> Unit>()
                 config.mainSupervisesOwnTasks?.let { own ->
                     superviseRows += {
                         JSwitchRow(stringResource(R.string.assistant_settings_supervise_own), own, superviseOwn,
                             leadingIcon = PersonaIcons.todo, enabled = !state.busy)
+                    }
+                }
+                if (policy != null) {
+                    superviseRows += {
+                        AssistantOrchestrationPolicyRow(policy, ownerReady, orchestrationPolicy)
                     }
                 }
                 if (supervisionMode != null) {
@@ -510,6 +530,9 @@ private fun SettingsHome(
                 rows("supervise", superviseRows)
                 if (config.mainSupervisesOwnTasks != null) {
                     item("supervise-caption") { Caption(stringResource(R.string.assistant_settings_supervise_caption)) }
+                }
+                if (policy != null) {
+                    item("orchestration-policy-caption") { Caption(stringResource(R.string.assistant_settings_orchestration_policy_caption)) }
                 }
                 if (supervisionMode != null) {
                     item("supervision-mode-caption") { Caption(stringResource(R.string.assistant_settings_auto_supervision_mode_caption)) }
@@ -668,14 +691,44 @@ private fun NotesPart(state: AssistantSettingsUiState, onBack: () -> Unit, onSav
 
 @Composable
 private fun MemoryPart(
-    state: AssistantSettingsUiState, machine: Machine?, machineName: String, onBack: () -> Unit,
-    onRefresh: () -> Unit, onOpen: (String) -> Unit,
+    state: AssistantSettingsUiState, machine: Machine?, machineName: String, owner: String, onBack: () -> Unit,
+    onRefresh: () -> Unit, onMemoryDreaming: (Boolean) -> Unit, onOpen: (String) -> Unit,
 ) {
     val memory = state.memory
     val entries = memory.entries.orEmpty()
-    JListPage(title = stringResource(R.string.assistant_settings_memory), onBack = onBack, refreshing = memory.loading && memory.entries != null, onRefresh = onRefresh) {
+    val config = state.config
+    val dreamingReady = config != null && !state.busy && !state.loading && (config.manager == null || config.manager == owner)
+    val refreshing = (memory.loading && memory.entries != null) || (state.loading && config != null)
+    JListPage(title = stringResource(R.string.assistant_settings_memory), onBack = onBack, refreshing = refreshing, onRefresh = onRefresh) {
         item("intro") {
             Caption(stringResource(R.string.assistant_settings_memory_intro))
+        }
+        state.notice?.takeIf { it.error }?.let { notice ->
+            item("notice") {
+                JNotice(notice.text.resolve(LocalResources.current), Modifier.padding(top = Tokens.Space.m), status = Status.NeedsYou)
+            }
+        }
+        config?.memoryDreaming?.let { memoryDreaming ->
+            item("memory-dreaming") {
+                Box(Modifier.padding(top = Tokens.Space.m)) {
+                    JGroupItem(GroupPosition.Single) {
+                        JSwitchRow(
+                            title = stringResource(R.string.assistant_settings_memory_dreaming),
+                            checked = memoryDreaming,
+                            onCheckedChange = onMemoryDreaming,
+                            modifier = Modifier.testTag("assistant-memory-dreaming"),
+                            subtitle = stringResource(R.string.assistant_settings_memory_dreaming_hint),
+                            leadingIcon = PersonaIcons.memory,
+                            enabled = dreamingReady,
+                            subtitleLines = Int.MAX_VALUE,
+                            titleLines = Int.MAX_VALUE,
+                        )
+                    }
+                }
+            }
+            item("memory-dreaming-caption") {
+                Caption(stringResource(R.string.assistant_settings_memory_dreaming_footer))
+            }
         }
         if (memory.failed) item("failed") {
             JNotice(if (machine != null && !machine.online) stringResource(R.string.assistant_settings_memory_offline, machineName)

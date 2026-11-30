@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"cmp"
 	"errors"
 	"net/http"
 	"strconv"
@@ -148,15 +149,24 @@ func (s *Service) executionRoutes() {
 		}
 		changed(w, r, err, out)
 	}))
+	s.handle("POST /api/v1/execution/channels/{name}/refresh-models", full(func(w http.ResponseWriter, r *http.Request) {
+		var in channelRefreshRequest
+		if r.ContentLength != 0 {
+			if err := decodeBody(w, r, &in, 1<<12); err != nil {
+				writeBodyErr(w, err, err)
+				return
+			}
+		}
+		err := s.refreshChannelModels(r.Context(), r.PathValue("name"), in.Revision)
+		changed(w, r, err, map[string]any{})
+	}))
+
 	s.handle("GET /api/v1/execution/catalog", func(w http.ResponseWriter, r *http.Request) {
-		d := s.execDecl(r.Context())
+		purpose := strings.TrimSpace(r.URL.Query().Get("purpose"))
+		d := s.execDeclFor(r.Context(), purpose)
 		out := d.catalog()
 		if machine := strings.TrimSpace(r.URL.Query().Get("machine")); machine != "" {
-			lang := s.requestLang(r)
-			out.Combinations = []proto.CombinationVerdict{}
-			for _, a := range d.aliases {
-				out.Combinations = append(out.Combinations, d.judge(a.spec, machine).wire(lang))
-			}
+			out.Verdicts = d.verdicts(machine, s.requestLang(r))
 		}
 		apierr.WriteJSON(w, out)
 	})
@@ -166,8 +176,18 @@ func (s *Service) executionRoutes() {
 			writeBodyErr(w, err, err)
 			return
 		}
-		v := s.execDecl(r.Context()).resolve(in.Spec, strings.TrimSpace(in.Machine))
-		apierr.WriteJSON(w, v.wire(s.requestLang(r)))
+		purpose := cmp.Or(strings.TrimSpace(in.Purpose), strings.TrimSpace(r.URL.Query().Get("purpose")))
+		d := s.execDeclFor(r.Context(), purpose)
+		machine := strings.TrimSpace(in.Machine)
+		v := d.resolve(in.Spec, machine)
+		out := v.wire(s.requestLang(r))
+		if in.From != nil && !v.blocked() {
+			from, to := *in.From, v.spec
+			out.SwitchLevel = d.classifySwitch(
+				conversationExecution{Machine: machine, Runtime: from.Runtime, Channel: from.Channel, Model: from.Model, Effort: from.Effort},
+				conversationExecution{Machine: machine, Runtime: to.Runtime, Channel: to.Channel, Model: to.Model, Effort: to.Effort})
+		}
+		apierr.WriteJSON(w, out)
 	})
 }
 
@@ -182,4 +202,9 @@ func queryRevision(r *http.Request) (*int64, bool) {
 		return nil, false
 	}
 	return &n, true
+}
+
+// channelRefreshRequest optionally rejects a refresh on an out-of-date catalog.
+type channelRefreshRequest struct {
+	Revision *int64 `json:"revision,omitempty"`
 }

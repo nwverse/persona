@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -76,6 +77,23 @@ func assembleCompactRecovery(language, id string, data compactRecoveryData, budg
 	return render()
 }
 
+func compactRecoveryNotes(notes string) string {
+	const maxBytes = 200
+	if strings.TrimSpace(notes) == "" {
+		return ""
+	}
+	preview := clipUTF8Bytes(notes, maxBytes)
+	if len(html.EscapeString(preview)) <= maxBytes {
+		return preview
+	}
+
+	// Find the largest raw budget that still fits after the assembler escapes the preview.
+	firstTooLong := sort.Search(min(len(notes), maxBytes)+1, func(budget int) bool {
+		return len(html.EscapeString(clipUTF8Bytes(notes, budget))) > maxBytes
+	})
+	return clipUTF8Bytes(notes, firstTooLong-1)
+}
+
 func recoveryTodoInScope(t Todo, session string, main bool) bool {
 	return main || t.Origin == session || t.Supervision != nil && t.Supervision.Supervisor == session
 }
@@ -141,12 +159,15 @@ func (s *Service) compactRecoverySource(ctx context.Context, p ContextParams) co
 	for _, t := range todos {
 		scope[t.ID] = true
 		if t.DoneAt == nil {
-			state := fmt.Sprintf("%s\nstage=%s\n%s", t.Title, t.Stage, t.Notes)
+			state := fmt.Sprintf("%s\nstage=%s", t.Title, t.Stage)
 			if t.Supervision != nil {
 				state += "\ndone_when: " + strings.Join(t.Supervision.DoneWhen, "; ") + "\nstate=" + t.Supervision.State
 			}
 			for _, a := range t.Agents {
 				state += fmt.Sprintf("\nsession=%s/%s", a.MachineID, a.SessionID)
+			}
+			if notes := compactRecoveryNotes(t.Notes); notes != "" {
+				state += "\n" + notes
 			}
 			out.State = append(out.State, prompts.RecoveryEntry{Source: "todo/" + t.ID, Text: state})
 			if t.Project != "" && !slices.Contains(slugs, t.Project) {
@@ -273,7 +294,7 @@ type compactRecoveryCached struct {
 }
 
 func (s *Service) prepareCompactRecovery(ctx context.Context, p ContextParams) {
-	if s.isWorkMachine(p.MachineID) || s.isGuest(ctx, p.MachineID, p.SessionID) || s.compactRecoveryBudget(ctx, p) == 0 {
+	if s.isGuest(ctx, p.MachineID, p.SessionID) || s.compactRecoveryBudget(ctx, p) == 0 {
 		return
 	}
 	key := [2]string{p.MachineID, p.SessionID}
@@ -306,7 +327,7 @@ func (s *Service) prepareCompactRecovery(ctx context.Context, p ContextParams) {
 }
 
 func (s *Service) compactRecoveryContext(ctx context.Context, p ContextParams) ContextResult {
-	if p.RecoveryID == "" || s.cleanRoundSession(p.SessionID) || s.isWorkMachine(p.MachineID) || s.isGuest(ctx, p.MachineID, p.SessionID) {
+	if p.RecoveryID == "" || s.cleanRoundSession(p.SessionID) || s.isGuest(ctx, p.MachineID, p.SessionID) {
 		return ContextResult{}
 	}
 	budget := s.compactRecoveryBudget(ctx, p)

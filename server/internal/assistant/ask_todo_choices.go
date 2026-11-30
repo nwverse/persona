@@ -11,6 +11,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/larkhost"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -42,14 +43,19 @@ func (s *Service) askTodoQuestions(ctx context.Context, a askTodo) []proto.Quest
 	return questions
 }
 
-func (s *Service) addExpiredQuestionAsks(ctx context.Context, out map[string]todoAsk) {
+func (s *Service) addExpiredQuestionAsks(ctx context.Context, ids map[string]bool, out map[string]todoAsk) {
 	b := &s.askTodos
 	b.mu.Lock()
 	if !s.loadAskTodosLocked(ctx) {
 		b.mu.Unlock()
 		return
 	}
-	records := slices.Clone(b.list)
+	var records []askTodo
+	for _, a := range b.list {
+		if ids == nil || ids[a.TodoID] {
+			records = append(records, a)
+		}
+	}
 	b.mu.Unlock()
 	for _, a := range records {
 		t, exists := s.todoNow(a.TodoID)
@@ -61,8 +67,8 @@ func (s *Service) addExpiredQuestionAsks(ctx context.Context, out map[string]tod
 			continue
 		}
 		questions := s.askTodoQuestions(ctx, a)
-		ask := todoAsk{Outcome: outcomeDecide, Verdict: strings.Join(a.Questions, " / "),
-			Question: a.Questions[0], AskedAt: a.AskedAt, Questions: questions}
+		ask := todoAsk{TodoDecisionAsk: assistantwire.TodoDecisionAsk{Outcome: outcomeDecide, Verdict: strings.Join(a.Questions, " / "),
+			Question: a.Questions[0], AskedAt: a.AskedAt}, Questions: questions}
 		// Legacy rows mark their first option as recommended. Only use that contract for a real recommendation;
 		// the questions above always retain the original order and choices without inventing one.
 		if len(questions) == 1 && !questions[0].MultiSelect {

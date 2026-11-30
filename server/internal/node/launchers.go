@@ -266,9 +266,9 @@ func lastLaunchers(failed error) ([]proto.Launcher, error) {
 // mergeLaunchers is launcherScript's output as the launcher list: the helper's, then the aliases it does not name,
 // then the wrapper scripts on PATH no function or alias shadows (otherwise plain claude, when installed), then Codex's — plain
 // codex when it is on the PATH (else the ChatGPT app's bundled one, bundledCodexCLI), and the aliases that run it (how each runs: codex) — then plain traex and plain omp when
-// they are on the PATH, then pi, the Cursor CLI and the Antigravity CLI when their programs are (workagent.go: started in
-// a herdr pane with the model the start names). settings: the claude aliases' and scripts' own --settings, by
-// name (launcher_settings.go); an alias is what the shell runs for its name even when the helper lists the name too.
+// they are on the PATH, then pi, the Cursor CLI, the Antigravity CLI and its aliases (workagent.go).
+// settings holds the Claude aliases' and scripts' own --settings by name (launcher_settings.go).
+// The shell runs an alias even when the helper lists that name too.
 // scripts: where each PATH launcher is. A helper row can learn its config directory from an unshadowed PATH file.
 func mergeLaunchers(out string) (list []proto.Launcher, codex map[string][]string, settings, scripts map[string]string) {
 	body, _ := launcherOutput(out)
@@ -295,7 +295,9 @@ func mergeLaunchers(out string) (list []proto.Launcher, codex map[string][]strin
 	}
 	claudeAliases, settings := parseAliasLaunchers(aliases)
 	for _, l := range claudeAliases {
-		if _, listed := helperRows[l.Name]; !listed {
+		if i, listed := helperRows[l.Name]; listed {
+			list[i].ConfigDir = l.ConfigDir
+		} else {
 			list = append(list, l)
 		}
 	}
@@ -313,6 +315,7 @@ func mergeLaunchers(out string) (list []proto.Launcher, codex map[string][]strin
 		if i, listed := helperRows[l.Name]; listed {
 			// A name printed by the helper can still resolve to the file on PATH.
 			list[i].ConfigDir = l.ConfigDir
+			list[i].QuotaScope = l.QuotaScope
 			delete(pathSettings, l.Name)
 			delete(scripts, l.Name)
 			continue
@@ -320,7 +323,7 @@ func mergeLaunchers(out string) (list []proto.Launcher, codex map[string][]strin
 		list = append(list, l)
 	}
 	maps.Copy(settings, pathSettings)
-	if len(list) == 0 && strings.TrimSpace(claudePath) != "" {
+	if strings.TrimSpace(claudePath) != "" && !slices.ContainsFunc(list, func(l proto.Launcher) bool { return l.Agent != agyAgent }) {
 		list = append(list, proto.Launcher{Name: "claude", DisplayName: "Claude Code"})
 	}
 	codex = map[string][]string{}
@@ -356,6 +359,11 @@ func mergeLaunchers(out string) (list []proto.Launcher, codex map[string][]strin
 		if _, listed := helperRows[bin.name]; strings.TrimSpace(bin.path) != "" && !listed && codex[bin.name] == nil {
 			list = append(list, proto.Launcher{Name: bin.name, Agent: bin.agent, Source: "zshrc",
 				DisplayName: bin.displayName, RuntimeFallback: bin.agent == agyAgent && !taken[bin.name]})
+		}
+	}
+	for _, l := range parseAgyAliases(aliases) {
+		if !slices.ContainsFunc(list, func(existing proto.Launcher) bool { return existing.Name == l.Name }) {
+			list = append(list, l)
 		}
 	}
 	return list, codex, settings, scripts
@@ -453,7 +461,7 @@ func buildManagedInferLaunchers(byID map[string]proto.ManagedLauncher) []proto.L
 		out = append(out, proto.Launcher{
 			Name:      l.Name,
 			BaseURL:   managedBaseURL(l),
-			Model:     sdkModel(l.Model, pm),
+			Model:     sdkModel(l, l.Model, pm),
 			ConfigDir: literalConfigDir(providerEnv(l, "", "", false)["CLAUDE_CONFIG_DIR"], home),
 		})
 	}
@@ -606,11 +614,54 @@ func parseCodexAliases(out string) ([]proto.Launcher, map[string][]string) {
 		if !ok {
 			continue
 		}
-		list = append(list, proto.Launcher{Name: w[0], Model: model, Agent: "codex", Source: "zshrc", PromptOptional: true, RunHere: true})
+		scope := quotaProfileScope("codex", literalConfigDir(envValue(argv, "CODEX_HOME"), userHome()))
+		list = append(list, proto.Launcher{Name: w[0], Model: model, Agent: "codex", Source: "zshrc", PromptOptional: true, RunHere: true, QuotaScope: scope})
 		words[w[0]] = argv
 	}
 	sort.Slice(list, func(i, j int) bool { return list[i].Name < list[j].Name })
 	return list, words
+}
+
+// parseAgyAliases lists aliases that expand to an interactive agy command, optionally preceded by exports.
+func parseAgyAliases(out string) []proto.Launcher {
+	var list []proto.Launcher
+	for _, rec := range strings.Split(out, "\x1e") {
+		fields := strings.Split(rec, "\x1f")
+		name := fields[0]
+		if len(fields) < 2 || name == agyAgent || !shellcmd.NameRe.MatchString(name) {
+			continue
+		}
+		args, ok := agyAliasArgs(fields[1 : len(fields)-1])
+		if ok {
+			w := wrapper{agent: agyAgent, args: args}
+			list = append(list, proto.Launcher{Name: name, Agent: agyAgent, Model: w.model(), Source: "zshrc"})
+		}
+	}
+	slices.SortFunc(list, func(a, b proto.Launcher) int { return strings.Compare(a.Name, b.Name) })
+	return list
+}
+
+// agyAliasArgs accepts exports followed by a single agy command so arguments appended to the alias reach agy.
+func agyAliasArgs(words []string) ([]string, bool) {
+	for len(words) > 0 && words[0] == "export" {
+		end := slices.Index(words, ";")
+		if end < 2 || slices.ContainsFunc(words[1:end], func(w string) bool {
+			return !shellcmd.AssignRe.MatchString(w) && !shellcmd.NameRe.MatchString(w)
+		}) {
+			return nil, false
+		}
+		words = words[end+1:]
+	}
+	if slices.ContainsFunc(words, func(w string) bool {
+		return slices.Contains([]string{";", "&&", "||", "|", "|&", "&"}, w)
+	}) {
+		return nil, false
+	}
+	i := shellcmd.CommandIndex(normalizeWrapperEnv(words), map[string]string{})
+	if i < 0 || filepath.Base(words[i]) != agyAgent || !fixedAgyArgs(words[i+1:], false) {
+		return nil, false
+	}
+	return words[i+1:], true
 }
 
 // codexAliasArgv reads an alias's words as one codex command; ok false when it is anything else.

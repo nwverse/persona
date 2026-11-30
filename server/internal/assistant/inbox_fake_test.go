@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/kb"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -325,9 +326,113 @@ func (in *fakeInbox) answer(ctx context.Context, p AppCall) (json.RawMessage, bo
 		if !ok {
 			return nil, true, errors.New("this item cannot be replied to")
 		}
-		out, err = in.sendOnce(a.SendID, func() error { return inb.Reply(connectorwire.WithSendIdentity(ctx, a.SenderIdentity), a.Reply) })
+		var messageRef string
+		var sent assistantwire.InboxSent
+		sent, err = in.sendOnce(a.SendID, func() error {
+			rctx := connectorwire.WithSendIdentity(ctx, a.SenderIdentity)
+			if ri, ok := inb.(connector.RefInbox); ok {
+				var refErr error
+				messageRef, refErr = ri.ReplyRef(rctx, a.Reply)
+				return refErr
+			}
+			return inb.Reply(rctx, a.Reply)
+		})
+		if err == nil && !sent.Already {
+			sent.MessageRef = proto.CleanMessageRef(messageRef)
+		}
+		out = sent
 	case assistantwire.InboxMessagePolicy:
 		out = map[string]bool{"sender_identity": true}
+	case assistantwire.InboxChatTitle:
+		var a assistantwire.InboxChatTitleParams
+		_ = json.Unmarshal(p.Params, &a)
+		var res assistantwire.InboxChatTitleResult
+		if reader, ok := connector.ChatTitleReaderOf(in.conn(a.Source)); ok {
+			if title, lookupErr := reader.ChatTitle(ctx, a.Target); lookupErr == nil {
+				res.Title = strings.TrimSpace(title)
+			}
+		}
+		out = res
+	case assistantwire.InboxOutboundPrepare:
+		var a assistantwire.InboxOutboundPrepareParams
+		_ = json.Unmarshal(p.Params, &a)
+		var res assistantwire.InboxOutboundPrepareResult
+		channel := a.Channel
+		if channel == "larkcli" {
+			channel = "lark"
+		}
+		prepCtx := ctx
+		if a.DefaultIdentity.Valid() {
+			prepCtx = connectorwire.WithPreferredOutboundIdentity(prepCtx, a.DefaultIdentity)
+		}
+		for _, c := range in.conns {
+			s, ok := connector.OutboundSenderOf(c)
+			if !ok {
+				continue
+			}
+			pr, perr := s.PrepareOutbound(prepCtx, connectorwire.OutboundPrepare{
+				Channel: channel, Target: a.Target, Text: a.Text, Mentions: a.Mentions,
+			})
+			if perr != nil || !pr.Supported {
+				continue
+			}
+			for _, opt := range pr.Options {
+				res.Options = append(res.Options, assistantwire.InboxOutboundOption{
+					Key:               proto.SenderKey(c.ID() + ":" + opt.OptionKey),
+					Connector:         c.ID(),
+					OptionKey:         opt.OptionKey,
+					Label:             opt.Label,
+					Detail:            opt.Detail,
+					Identity:          opt.Identity,
+					ChatScope:         opt.ChatScope,
+					ResolvedTarget:    opt.ResolvedTarget,
+					ResolvedName:      opt.ResolvedName,
+					Disabled:          opt.Disabled,
+					UnavailableReason: opt.UnavailableReason,
+					Hint:              opt.Hint,
+				})
+			}
+		}
+		out = res
+	case assistantwire.InboxOutboundSend:
+		var a assistantwire.InboxOutboundSendParams
+		_ = json.Unmarshal(p.Params, &a)
+		c := in.conn(a.Connector)
+		s, ok := connector.OutboundSenderOf(c)
+		if !ok {
+			out = assistantwire.InboxOutboundSendResult{
+				Outcome: connectorwire.OutboundOutcomeUnavailable,
+				Reason:  "sender connector unavailable",
+			}
+			break
+		}
+		channel := a.Channel
+		if channel == "larkcli" {
+			channel = "lark"
+		}
+		sr, serr := s.SendOutbound(ctx, connectorwire.OutboundSend{
+			RequestKey:     a.RequestKey,
+			OptionKey:      a.OptionKey,
+			Channel:        channel,
+			Target:         a.Target,
+			ResolvedTarget: a.ResolvedTarget,
+			Text:           a.Text,
+			Mentions:       a.Mentions,
+		})
+		if serr != nil {
+			out = assistantwire.InboxOutboundSendResult{
+				Outcome: connectorwire.OutboundOutcomeUnknown,
+				Reason:  serr.Error(),
+			}
+			break
+		}
+		out = assistantwire.InboxOutboundSendResult{
+			Outcome:      sr.Outcome,
+			MessageRef:   sr.MessageRef,
+			RecallAction: sr.RecallAction,
+			Target:       sr.Target,
+			Reason:       sr.Reason,
+		}
 	case assistantwire.InboxSettle:
 		var a struct {
 			Source  string   `json:"source"`

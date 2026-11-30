@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/conversationlog"
 	"github.com/nwverse/persona/server/internal/db"
@@ -77,20 +78,33 @@ func (m *memLogicalStore) LogicalConversations(_ context.Context) ([]db.LogicalC
 func (m *memLogicalStore) AdoptConversationAliases(context.Context, string, string, string, string, string, []string) error {
 	return nil
 }
-func (m *memLogicalStore) WithConversationEpoch(ctx context.Context, machine, session string, _ int64, fn func(*db.LogicalConversation) error) error {
+func (m *memLogicalStore) CheckConversationEpoch(ctx context.Context, machine, session string, _ int64) (*db.LogicalConversation, error) {
 	c, err := m.LogicalConversation(ctx, machine, session)
-	if err != nil || c == nil {
-		return err
+	if err == nil && c == nil {
+		err = db.ErrConversationEpoch
 	}
-	return fn(c)
+	return c, err
 }
-func (m *memLogicalStore) WithDrainedConversationEpoch(context.Context, string, string, int64, func(*db.LogicalConversation) error) error {
+func (m *memLogicalStore) AcquireConversationLease(ctx context.Context, req db.ConversationLeaseRequest) (*db.ConversationLease, *db.LogicalConversation, error) {
+	if req.RequireDrained {
+		return nil, nil, db.ErrConversationSwitchBusy
+	}
+	c, err := m.CheckConversationEpoch(ctx, req.Machine, req.Session, req.Epoch)
+	if err != nil {
+		return nil, nil, err
+	}
+	return memConversationLease(req), c, nil
+}
+func (m *memLogicalStore) RenewConversationLease(_ context.Context, l *db.ConversationLease, ttl time.Duration) (time.Time, error) {
+	return time.Now().Add(ttl), nil
+}
+func (m *memLogicalStore) ReleaseConversationLease(context.Context, *db.ConversationLease) error {
 	return nil
 }
 func (m *memLogicalStore) BeginConversationSwitch(context.Context, string, string, db.ConversationSwitch) error {
 	return nil
 }
-func (m *memLogicalStore) PrepareConversationSegment(context.Context, string, string, string, conversationlog.Segment, int) error {
+func (m *memLogicalStore) PrepareConversationSegment(context.Context, string, string, string, conversationlog.Segment, db.SegmentRoute, int) error {
 	return nil
 }
 func (m *memLogicalStore) ActivateConversationSegment(context.Context, string, string, string, int64) error {
@@ -131,15 +145,19 @@ func (m *memLogicalStore) ConversationSegmentDispatched(context.Context, string,
 func (m *memLogicalStore) MarkConversationSegmentDispatched(context.Context, string, string, string) error {
 	return nil
 }
-func (m *memLogicalStore) SetConversationPick(_ context.Context, machine, session string, _ int64, launcher, model, effort string) error {
+func (m *memLogicalStore) SetConversationPick(_ context.Context, machine, session string, _ int64, pick db.ConversationPick) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if c := m.convs[[2]string{machine, session}]; c != nil {
 		for i := range c.Segments {
 			if c.Segments[i].State == "active" {
-				c.Segments[i].Launcher = launcher
-				c.Segments[i].Model = model
-				c.Segments[i].Effort = effort
+				c.Segments[i].Launcher = pick.Launcher
+				if c.Routes == nil {
+					c.Routes = map[string]db.SegmentRoute{}
+				}
+				c.Routes[c.Segments[i].ID] = db.SegmentRoute{Runtime: pick.Runtime, Channel: pick.Channel}
+				c.Segments[i].Model = pick.Model
+				c.Segments[i].Effort = pick.Effort
 			}
 		}
 	}

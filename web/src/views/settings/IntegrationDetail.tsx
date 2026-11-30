@@ -65,7 +65,7 @@ import { ConnectorConnectionBlock, connectorHasInbox, ConnectorInboxBlock, hasCo
 import {
   BuiltinMark, ConnectorReadError, IntegrationDetailCloseProvider, IntegrationDetailShell, IntegrationSubscriptions,
   isGitHubIntegration, KnowledgeScopeShortcut, LastChannelEvent, originBadgeLabel,
-  ProjectedStatus, SavedRepositoriesShortcut, type IntegrationDetailSlots, type IntegrationOrderedSlot,
+  ProjectedStatus, SavedRepositoriesShortcut, useIntegrationDetailBackLabel, type IntegrationDetailSlots, type IntegrationOrderedSlot,
 } from "./integrations/DetailShell";
 import { FeishuBotDetail } from "./integrations/FeishuBotSection";
 import {
@@ -234,6 +234,7 @@ export function IntegrationDetail(props: IntegrationDetailProps) {
   const storeEnabled = useStore((s) => isIntegrationsV2Active(s.assistant, effectiveManager, picked));
   const mailEnabled = useMailboxEnabled();
   const larkModule = useStore((s) => hubServes(moduleFeature("lark"), s));
+  const inheritedBackLabel = useIntegrationDetailBackLabel();
   const enabled = props.integrationsV2 ?? storeEnabled;
 
   if (!enabled) return <>{props.fallback ?? null}</>;
@@ -254,8 +255,8 @@ export function IntegrationDetail(props: IntegrationDetailProps) {
       return (
         <div data-integration-detail={target.id} data-integration-kind="builtin" data-integration-resource={resourceKey}>
           {back && (
-            <Button tone="quiet" icon="chevronLeft" onClick={back} className="touch-hit -ml-2 mb-3">
-              {t("settings-integrations.back")}
+            <Button tone="quiet" icon="chevronLeft" onClick={back} className="touch-hit -ml-2 mb-3 whitespace-nowrap">
+              {inheritedBackLabel ?? t("settings-integrations.back")}
             </Button>
           )}
           <Group title={projection?.detail.item.name ?? t(mailOff ? "settings-connectors.mail" : "settings-feishubot.title")}>
@@ -524,7 +525,7 @@ function BuiltinCapabilityDetail({
       (editConnector && showHubSideNote(connector)) ||
       (editConnector && connector.id === "github" && signsInHere(connector)) ||
       (editConnector && connector.id !== "github" && hasConnectorEnableSwitch(connector)) ||
-      (connector.status !== "ok" && Boolean(connector.guide?.length))
+      (connector.status !== "ok" && connector.status !== "starting" && Boolean(connector.guide?.length))
     ),
   );
   const showConnection = (service && editService && (!projection || serviceConnection) && (isMail || isLarkGateway)) ||
@@ -1040,7 +1041,7 @@ function ExtensionCapabilityResource({
   const hasVisibleConnectorConn = connectors.some((c) => {
     const connReadOnly = !!projection && !projectedConnections.some((section) => section.ref.id === c.id && editableSection(section));
     if (!showAuth) return true;
-    if (c.error || (c.status !== "ok" && Boolean(c.guide?.length))) return true;
+    if (c.error || (c.status !== "ok" && c.status !== "starting" && Boolean(c.guide?.length))) return true;
     if (!connReadOnly && hasConnectorEnableSwitch(c)) return true;
     if (!connReadOnly && (c.id === "imessage" || c.id === "github")) return true;
     if (!connReadOnly && c.enabled === false) return true;

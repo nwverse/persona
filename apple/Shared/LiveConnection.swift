@@ -77,6 +77,8 @@ nonisolated enum ServerEvent: Sendable {
     case savedPrompts(manager: String?)
     /// An invalidation for the assistant's starred snapshots. The event does not carry saved text.
     case starredMessages(manager: String?)
+    /// An assistant's settings or Labs switches changed on another device (`assistant_settings`): re-read `GET /api/v1/assistant`.
+    case assistantSettings(manager: String?)
     /// The personas the hub offers changed, e.g. a tiered look moved to another tier (docs/apple/persona.md): list them again.
     case personas
     /// The avatar chosen on the hub changed (another device chose one, or the hub went back to the default when its
@@ -328,6 +330,7 @@ nonisolated enum ServerEvent: Sendable {
         case "todos": return .todos
         case "assistant_saved_prompts": return .savedPrompts(manager: e.manager?.string)
         case "assistant_starred": return .starredMessages(manager: e.manager?.string)
+        case "assistant_settings": return .assistantSettings(manager: e.manager?.string)
         case "text_lookup_changed": return .textLookupChanged
         case "personas": return .personas
         case "look":
@@ -414,7 +417,7 @@ nonisolated extension ServerEvent {
         case .sendReceipt(let receipt): var receipt = receipt; receipt.key.group = group; return .sendReceipt(receipt)
         case .sessionsList, .hello, .interactionResolved, .interactionResolvedOccurrence, .interactionReanswered, .toolCall, .revs, .lark, .messaging, .agents, .inbox, .fleet, .hubUpdate, .desktops, .todos,
              .personas, .look, .managers, .directions, .healthIntake, .healthItems, .healthStrength, .assistantPages, .assistantFeed, .assistantView, .assistantViewAction, .assistantViewBlock, .taskPlan, .pluginBadge,
-             .extensionInvalidate, .fsChanged, .extensionOperation, .extensionAuth, .meetingLive, .urgentCall, .savedPrompts, .starredMessages,
+             .extensionInvalidate, .fsChanged, .extensionOperation, .extensionAuth, .meetingLive, .urgentCall, .savedPrompts, .starredMessages, .assistantSettings,
              .textLookupChanged: return self
         }
     }
@@ -682,6 +685,16 @@ final class LiveConnection {
                 self?.routeWaiters.removeValue(forKey: id)?.resume(throwing: CancellationError())
             }
         }
+    }
+
+    /// Adopts a route selected while this socket is idle (for example, a CarPlay start while the phone app is in the
+    /// background), so `HubLink.api` and `VoiceDeps.live` target that hub without opening the main WebSocket while
+    /// suspended.
+    func adoptRoute(_ picked: ServerConfig) {
+        guard state == .idle, picked != config else { return }
+        cursor = EventCursor()
+        config = picked
+        onRoute?(picked)
     }
 
     private func finishRoute(_ result: Result<ServerConfig?, Error>) {

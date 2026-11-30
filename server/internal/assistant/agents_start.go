@@ -48,6 +48,11 @@ func (s *Service) AgentStartParams(ctx context.Context, p AgentStartParams) (map
 		params = map[string]any{}
 	}
 	delete(params, "external")
+	if resume, _ := params["resume_session_id"].(string); resume == "" {
+		if err := s.projectStartSpec(ctx, p.MachineID, params); err != nil {
+			return nil, badRequest(err, s.appLang(ctx, p.Lang))
+		}
+	}
 	if launcher, _ := params["launcher"].(string); proto.IsExternalLauncher(launcher) {
 		return nil, badRequest(i18n.Err("external-adapter.purpose_unsupported"), s.appLang(ctx, p.Lang))
 	}
@@ -161,7 +166,7 @@ func (s *Service) AgentResumeParams(ctx context.Context, p AgentResumeParams) (m
 	if name, _ := q["launcher"].(string); s.launcherScopeErr(ctx, p.MachineID, name) != nil {
 		return params, nil // out of this computer's scope: the message goes as it was
 	}
-	for _, k := range []string{"launcher", "model", "effort", "model_fingerprint"} {
+	for _, k := range []string{"launcher", "model", "effort", "model_fingerprint", "proc_fingerprint"} {
 		if v, ok := q[k]; ok {
 			params[k] = v
 		}

@@ -198,16 +198,14 @@ func (l assistantLink) helloBase() assistantwire.Hello {
 	if m, ok := h.mutesEvent(); ok { // the hub's mutes, before the manager pushes anything (fleet_link.go)
 		out.Mutes = m.Mutes
 	}
+	if p, ok := h.pinsEvent(); ok { // the hub's pins, for Agents Highlights ranking (fleet_link.go)
+		out.Pins = p.Pins
+	}
 	if h.cfg == nil {
 		return out
 	}
 	out.Assistant = assistantwire.Placement{MachineID: h.defaultAssistantMachine(), Standby: h.isMember()}
 	out.Assistant.Machines = h.machineIDs()
-	for _, id := range out.Assistant.Machines {
-		if h.machineIsWork(id) {
-			out.Assistant.WorkMachines = append(out.Assistant.WorkMachines, id)
-		}
-	}
 	out.PersonaView, out.HTMLViews = true, true // for a manager from before #5509, which still reads them
 	out.DoneDelayMS = taskSettleDelay(h.cfg.Notify).Milliseconds()
 	// The finished push's timings: the manager's to apply (fleet_push.go there).
@@ -572,6 +570,7 @@ func (h *Hub) managerHelloFor(ctx context.Context, id string) assistantwire.Hell
 func (h *Hub) assistantHelloFor(ctx context.Context, id string) assistantwire.Hello {
 	hello := h.managerHelloFor(ctx, id)
 	hello.Mutes = h.mutesFor(id, assistantwire.FleetMutes{Mutes: hello.Mutes}).Mutes // its own machines' only, as fleet.mutes (fleet_link.go)
+	hello.Pins = h.pinsFor(id, assistantwire.FleetPins{Pins: hello.Pins}).Pins       // its own machines' only, as fleet.pins (fleet_link.go)
 	raw, _ := json.Marshal(updatedHello(hello))
 	a := h.assistantOf(id)
 	a.helloMu.Lock()
@@ -592,20 +591,19 @@ func (h *Hub) placedFor(hello assistantwire.Hello, id string) assistantwire.Hell
 		}
 	}
 	hello.Assistant.Machines = own
-	hello.Assistant.WorkMachines = slices.DeleteFunc(slices.Clone(hello.Assistant.WorkMachines), func(mid string) bool { return !slices.Contains(own, mid) })
-	eligible := slices.DeleteFunc(slices.Clone(own), func(mid string) bool { return h.machineIsWork(mid) })
-	if !slices.Contains(eligible, hello.Assistant.MachineID) {
+	hello.Assistant.WorkMachines = nil
+	if !slices.Contains(own, hello.Assistant.MachineID) {
 		hello.Assistant.MachineID = ""
 		for _, m := range h.machinesNow() {
-			if slices.Contains(eligible, m.cfg.ID) && (hello.Assistant.MachineID == "" || m.cfg.Kind == "local") {
+			if slices.Contains(own, m.cfg.ID) && (hello.Assistant.MachineID == "" || m.cfg.Kind == "local") {
 				hello.Assistant.MachineID = m.cfg.ID
 				if m.cfg.Kind == "local" {
 					break
 				}
 			}
 		}
-		if hello.Assistant.MachineID == "" && len(eligible) > 0 {
-			hello.Assistant.MachineID = eligible[0]
+		if hello.Assistant.MachineID == "" && len(own) > 0 {
+			hello.Assistant.MachineID = own[0]
 		}
 	}
 	if hello.Models.Launchers != nil {
@@ -679,6 +677,7 @@ func (h *Hub) managerUpdated(id string) {
 // (a change of them alone is no new hello: the manager would read its profile again for nothing).
 func updatedHello(hello assistantwire.Hello) assistantwire.Hello {
 	hello.Mutes = nil
+	hello.Pins = nil
 	return hello
 }
 

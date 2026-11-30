@@ -352,6 +352,7 @@ function ScopedIntegrationsFlow({
                 }))}
                 channels={dialogChoices}
                 reloadKey={reloadKey + policyRevision}
+                batch
                 onSaved={handlePolicySaved}
               />
             )}

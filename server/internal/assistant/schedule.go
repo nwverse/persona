@@ -1771,6 +1771,9 @@ func weekdayText(ds []int) string {
 // knowledge base.
 func (s *Service) Run(ctx context.Context) {
 	s.running.Store(&ctx)
+	// Everything below is the assistant's own work, not a request: it borrows from the background pool, so a stuck
+	// loop cannot take the connections requests need (#18578). s.running stays unmarked for the work requests start.
+	ctx = db.Background(ctx)
 	s.runModuleJobs(ctx)
 	go s.a2aLoop(ctx)
 	go s.externalInboxLoop(ctx)
@@ -1814,8 +1817,9 @@ func (s *Service) Run(ctx context.Context) {
 	go s.instructionsLoop(ctx)   // the CLAUDE.md on the assistant's machine (start.go)
 	go s.searchLoop(ctx)         // the chat search index (search_index.go)
 	go s.historyLoop(ctx)        // durable assistant history, on by default
-	go s.undeliveredLoop(ctx)    // the owner's messages that could not go in (undelivered.go)
-	go s.captureLoop(ctx)        // sorting and filing quick captures (capture_sort.go)
+	go s.machineHandoffsLoop(ctx)
+	go s.undeliveredLoop(ctx) // the owner's messages that could not go in (undelivered.go)
+	go s.captureLoop(ctx)     // sorting and filing quick captures (capture_sort.go)
 	go s.healthTellLoop(ctx)
 	go s.failureNoticeLoop(ctx) // retrying scheduled failure/recovery notices (schedule_failure_notices.go)
 	s.scheduleLoop(ctx)

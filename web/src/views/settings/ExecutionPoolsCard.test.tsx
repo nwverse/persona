@@ -1,11 +1,12 @@
 // @vitest-environment jsdom
-// Settings › Models › Execution Pools: separate defaults and pools groups, lazy inherited legacy pools,
-// default-slot and custom-pool saves with revision checking, routing tests, and clean 404 handling.
+// Settings › Models › Execution Pools: saved pools only (no default slots, #18707), saves with revision checking,
+// routing tests, and clean 404 handling.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { initI18n, t } from "../../i18n";
 import type { ExecutionPoolCatalogView } from "../../lib/execution-pools";
+import { MANAGER_HEADER, pinManager } from "../../lib/manager-choice";
 import { ExecutionPoolsCard } from "./ExecutionPoolsCard";
 
 const toast = vi.hoisted(() => vi.fn());
@@ -16,7 +17,6 @@ vi.mock("../execution/hooks", () => ({
       runtimes: [{ runtime: "claude" }, { runtime: "codex" }],
       channels: [{ name: "gw", display_name: "Team Gateway", kind: "managed", runtimes: ["claude", "codex"] }],
       machines: [{ machine: "m1", online: true, known: true, runtimes: ["claude", "codex"], channels: ["gw", "native:claude"] }],
-      aliases: [],
     },
     loading: false,
     error: "",
@@ -25,9 +25,11 @@ vi.mock("../execution/hooks", () => ({
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-type Call = { url: string; method: string; body?: Record<string, unknown> };
+type Call = { url: string; method: string; body?: Record<string, unknown>; manager?: string | null };
 let calls: Call[];
 let poolsStatus: number;
+/** The answers the next pool saves get, in order; a 200 once it is empty. */
+let poolSaves: number[];
 let view: ExecutionPoolCatalogView;
 let host: HTMLDivElement;
 let root: Root;
@@ -44,9 +46,9 @@ beforeEach(async () => {
   toast.mockClear();
   calls = [];
   poolsStatus = 200;
+  poolSaves = [];
   view = {
     revision: 3,
-    default_slots: { chat: "claude-local", agent: "core" },
     pools: [
       {
         id: "claude-local",
@@ -55,7 +57,6 @@ beforeEach(async () => {
         member_mode: "auto_matching",
         spec: { runtime: "claude", channel: "native:claude", model: "claude-sonnet-4-6" },
         source: "explicit",
-        materialized: true,
         ready_machines: ["m1"],
         active_tasks: 0,
         available_slots: -1,
@@ -66,9 +67,7 @@ beforeEach(async () => {
         kind: "node",
         member_mode: "auto_matching",
         spec: { runtime: "claude", channel: "gw", model: "claude-sonnet-4-6" },
-        source: "legacy_tier",
-        legacy_ref: "tier:core",
-        materialized: false,
+        source: "explicit",
         ready_machines: ["m1"],
         active_tasks: 0,
         available_slots: -1,
@@ -79,7 +78,11 @@ beforeEach(async () => {
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     const call: Call = { url, method: init?.method ?? "GET", body: init?.body ? JSON.parse(String(init.body)) : undefined };
-    calls.push(call);
+    calls.push({ ...call, manager: new Headers(init?.headers).get(MANAGER_HEADER) });
+    if (call.method === "PUT" && /\/execution\/pools\/[^/?]+$/.test(url) && poolSaves.length) {
+      const status = poolSaves.shift()!;
+      if (status !== 200) return json({ error: "revision changed" }, status);
+    }
     if (call.method === "GET" && url.endsWith("/execution/pools")) {
       return poolsStatus === 200 ? json(view) : json({ error: "not found" }, poolsStatus);
     }
@@ -96,7 +99,7 @@ beforeEach(async () => {
         active_tasks: 0,
       });
     }
-    return json({ ok: true, revision: 4, default_slots: call.body });
+    return json({ ok: true, revision: 4 });
   }));
   host = document.createElement("div");
   document.body.append(host);
@@ -120,11 +123,11 @@ describe("ExecutionPoolsCard", () => {
     expect(onMissing).toHaveBeenCalledTimes(1);
   });
 
-  it("renders separate defaults and pools groups without loading topology", async () => {
+  it("renders the pools group without default slots or topology", async () => {
     await act(async () => { root.render(<ExecutionPoolsCard />); });
     await flush();
 
-    expect(host.querySelector('[data-settings-group="execution-pool-defaults"]')).not.toBeNull();
+    expect(host.querySelector('[data-settings-group="execution-pool-defaults"]')).toBeNull();
     expect(host.querySelector('[data-settings-group="execution-pools"]')).not.toBeNull();
     expect(host.querySelector('[data-settings-group="execution-zones"]')).toBeNull();
     expect(host.textContent).not.toContain(t("execution.zones_title"));
@@ -143,43 +146,18 @@ describe("ExecutionPoolsCard", () => {
     expect(onConnections).toHaveBeenCalledTimes(1);
   });
 
-  it("renders pools, updates default slots, and tests routing", async () => {
+  it("renders saved pools and tests routing", async () => {
     await act(async () => { root.render(<ExecutionPoolsCard />); });
     await flush();
     expect(host.textContent).toContain("Claude Local");
     expect(host.textContent).toContain("Core Tier");
-    expect(host.textContent).toContain(t("execution.pool_source_legacy"));
-
-    const chatSelect = host.querySelector(`select[aria-label="${t("execution.pool_slot_chat")}"]`) as HTMLSelectElement;
-    expect(chatSelect).toBeTruthy();
-    await act(async () => {
-      chatSelect.value = "core";
-      chatSelect.dispatchEvent(new Event("change", { bubbles: true }));
-    });
-    await flush();
-    const slotCall = calls.find((c) => c.method === "PUT" && c.url.endsWith("/execution/pools/slots"));
-    expect(slotCall?.body).toEqual({ chat: "core" });
 
     const testBtn = Array.from(host.querySelectorAll("button")).find((b) => b.textContent?.includes(t("execution.pool_test_resolve")));
     expect(testBtn).toBeTruthy();
     await act(async () => { testBtn!.click(); });
     await flush();
     expect(host.textContent).toContain("m1");
-  });
-
-  it("clears a default slot with an empty string without sending the other slots", async () => {
-    await act(async () => { root.render(<ExecutionPoolsCard />); });
-    await flush();
-
-    const agentSelect = host.querySelector(`select[aria-label="${t("execution.pool_slot_agent")}"]`) as HTMLSelectElement;
-    await act(async () => {
-      agentSelect.value = "";
-      agentSelect.dispatchEvent(new Event("change", { bubbles: true }));
-    });
-    await flush();
-
-    const slotCall = calls.find((c) => c.method === "PUT" && c.url.endsWith("/execution/pools/slots"));
-    expect(slotCall?.body).toEqual({ agent: "" });
+    expect(calls.some((c) => c.url.endsWith("/execution/pools/slots"))).toBe(false);
   });
 
   it("preserves candidate speed and permission_mode when editing and saving a pool", async () => {
@@ -206,9 +184,7 @@ describe("ExecutionPoolsCard", () => {
             permission_mode: "plan",
           },
         ],
-        source: "legacy_tier",
-        legacy_ref: "tier:core",
-        materialized: false,
+        source: "explicit",
         ready_machines: ["m1"],
         active_tasks: 0,
         available_slots: -1,
@@ -260,7 +236,6 @@ describe("ExecutionPoolsCard", () => {
         member_mode: "auto_matching",
         candidates: [{ spec: { runtime: "codex", channel: "gw", model: "model-1" }, launcher: "gw-codex" }],
         source: "explicit",
-        materialized: true,
         ready_machines: [],
         active_tasks: 0,
         available_slots: -1,
@@ -305,7 +280,6 @@ describe("ExecutionPoolsCard", () => {
           },
         ],
         source: "explicit",
-        materialized: true,
         ready_machines: [],
         active_tasks: 0,
         available_slots: -1,
@@ -355,7 +329,7 @@ describe("ExecutionPoolsCard", () => {
     await act(async () => { saveBtn!.click(); });
     await flush();
 
-    const putCall = calls.find((c) => c.method === "PUT" && c.url.includes("/execution/pools/") && !c.url.endsWith("/slots"));
+    const putCall = calls.find((c) => c.method === "PUT" && c.url.includes("/execution/pools/"));
     expect(putCall?.url).toBe("/api/v1/execution/pools/pool-2");
     expect(putCall?.body).toMatchObject({ id: "pool-2", revision: 3 });
   });
@@ -377,7 +351,7 @@ describe("ExecutionPoolsCard", () => {
     await act(async () => { saveBtn!.click(); });
     await flush();
 
-    const putCall = calls.find((c) => c.method === "PUT" && c.url.includes("/execution/pools/") && !c.url.endsWith("/slots"));
+    const putCall = calls.find((c) => c.method === "PUT" && c.url.includes("/execution/pools/"));
     expect(putCall?.url).toBe(`/api/v1/execution/pools/${reserved}-2`);
   });
 
@@ -397,7 +371,92 @@ describe("ExecutionPoolsCard", () => {
     await act(async () => { saveBtn!.click(); });
     await flush();
 
-    expect(calls.filter((c) => c.method === "PUT" && c.url.includes("/execution/pools/") && !c.url.endsWith("/slots"))).toHaveLength(0);
+    expect(calls.filter((c) => c.method === "PUT" && c.url.includes("/execution/pools/"))).toHaveLength(0);
   });
 
+  const typeName = async (value: string) => {
+    const input = host.querySelector('input[placeholder="Coding Pool"]') as HTMLInputElement;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await flush();
+  };
+  const save = async () => {
+    const button = Array.from(host.querySelectorAll("button")).find((b) => b.textContent?.trim() === t("execution.pool_save"));
+    await act(async () => { button!.click(); });
+    await flush();
+  };
+  const poolPuts = () => calls.filter((c) => c.method === "PUT" && /\/execution\/pools\/[^/?]+$/.test(c.url));
+
+  it("keeps a pool draft through a revision conflict and saves it against the revision the reload brings", async () => {
+    await act(async () => { root.render(<ExecutionPoolsCard />); });
+    await flush();
+    await typeName("Renamed while someone else saved");
+    poolSaves = [409];
+    view = { ...view, revision: 7 }; // what the reload after the conflict reads
+    await save();
+    expect(poolPuts()).toHaveLength(1);
+    expect(poolPuts()[0].body).toMatchObject({ revision: 3 });
+    expect((host.querySelector('input[placeholder="Coding Pool"]') as HTMLInputElement).value).toBe("Renamed while someone else saved");
+    await save();
+    expect(poolPuts()).toHaveLength(2);
+    expect(poolPuts()[1].body).toMatchObject({ name: "Renamed while someone else saved", revision: 7 });
+  });
+
+  it("after a conflict keeps only the fields typed here and takes the rest from the latest version", async () => {
+    await act(async () => { root.render(<ExecutionPoolsCard />); });
+    await flush();
+    await typeName("Renamed here");
+    poolSaves = [409];
+    // another device capped the pool meanwhile: the reload brings it
+    view = { ...view, revision: 7, pools: view.pools.map((p, i) => (i === 0 ? { ...p, max_concurrent_tasks: 1 } : p)) };
+    await save();
+    await save();
+    expect(poolPuts()).toHaveLength(2);
+    expect(poolPuts()[1].body).toMatchObject({ name: "Renamed here", max_concurrent_tasks: 1, revision: 7 });
+    expect(toast).toHaveBeenCalledWith(t("execution.pool_conflict_kept"));
+  });
+
+  it("says so when the other device changed what was typed here, and keeps what was typed", async () => {
+    await act(async () => { root.render(<ExecutionPoolsCard />); });
+    await flush();
+    await typeName("Mine");
+    poolSaves = [409];
+    view = { ...view, revision: 7, pools: view.pools.map((p, i) => (i === 0 ? { ...p, name: "Theirs" } : p)) };
+    await save();
+    expect(toast).toHaveBeenCalledWith(t("execution.pool_conflict_clash"));
+    await save();
+    expect(poolPuts()[1].body).toMatchObject({ name: "Mine", revision: 7 });
+  });
+
+  it("keeps a pool deleted elsewhere as a new one, and says saving creates it again", async () => {
+    await act(async () => { root.render(<ExecutionPoolsCard />); });
+    await flush();
+    await typeName("Still wanted");
+    poolSaves = [409];
+    view = { ...view, revision: 7, pools: view.pools.slice(1) };
+    await save();
+    expect(toast).toHaveBeenCalledWith(t("execution.pool_deleted_elsewhere"));
+    expect((host.querySelector('input[placeholder="Coding Pool"]') as HTMLInputElement).value).toBe("Still wanted");
+    await save();
+    expect(poolPuts()).toHaveLength(2);
+    expect(poolPuts()[1].url).toMatch(/\/execution\/pools\/claude-local$/);
+    expect(poolPuts()[1].body).toMatchObject({ name: "Still wanted", revision: 7 });
+  });
+
+  it("sends its reads and writes to the assistant Settings is showing", async () => {
+    const unpin = pinManager("/execution", "work");
+    try {
+      await act(async () => { root.render(<ExecutionPoolsCard />); });
+      await flush();
+      await typeName("Work pool");
+      await save();
+      const ours = calls.filter((c) => c.url.includes("/execution/"));
+      expect(ours.length).toBeGreaterThan(1);
+      for (const c of ours) expect(c.manager, `${c.method} ${c.url}`).toBe("work");
+    } finally {
+      unpin();
+    }
+  });
 });

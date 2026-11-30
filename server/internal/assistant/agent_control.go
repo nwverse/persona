@@ -271,9 +271,6 @@ func (s *Service) toolAgentSupervise(ctx context.Context, self string, args json
 	if err := s.leadTakeAllowed(ctx, self, am, c); err != nil {
 		return "", fmt.Errorf("%w. Nothing changed", err)
 	}
-	if err := s.leaderOnWorkMachine(&PlanTask{Role: a.Role}, am); err != nil {
-		return "", err
-	}
 	todo, made, err := s.adoptAgentFor(ctx, self, self, am, c, a.Title, "", i18n.T(s.lang(ctx), "assistant-tasks.adopt_notes",
 		i18n.Args{"agent": agentLabel(c), "machine": am.Name, "cwd": c.Cwd}), a.DoneWhen, a.ExpectMinutes,
 		adoptionOptions{update: true, role: a.Role, contract: &contract})
@@ -410,7 +407,12 @@ func (s *Service) adoptAgentFor(ctx context.Context, self, supervisor string, am
 		}
 	}
 	title, retitle := s.adoptedTitle(ctx, c, title, prompt)
-	todo, err := s.newTodo(ctx, title, notes, self, "", opts.quiet || s.quietTask(ctx, self))
+	row := s.newTaskTodoRow(ctx, "todo_"+randomHex(8), title, notes, self, "", "", "", "", "")
+	row.Quiet = opts.quiet || row.Quiet
+	if s.isLeader(ctx, supervisor) {
+		row.DirectionID = supervisor
+	}
+	todo, err := s.insertTodo(ctx, row)
 	if err != nil {
 		return Todo{}, false, err
 	}
@@ -566,8 +568,9 @@ type handedTask struct {
 	supervisor string
 	task       sendTask
 	// wake: its card's (taskCard), wakeResumed when the agent was closed and the message resumes it
-	wake string
-	run  SessionRef // the agent the text goes to, which its routed line names (#10465)
+	wake          string
+	run           SessionRef // the agent the text goes to, which its routed line names (#10465)
+	otherWorkNote string
 }
 
 // sendTaskAllowed refuses agent_send's task before anything is sent: an agent working for the user's own todo or
@@ -589,6 +592,9 @@ func (s *Service) sendTaskAllowed(ctx context.Context, self string, am Device, c
 	}
 	if err := othersTask(c, t, self); err != nil {
 		return fmt.Errorf("%w; nothing was sent (send it without task to only send it)", err)
+	}
+	if s.modelLedOrchestration(ctx) {
+		return nil
 	}
 	return otherWork(c, t, task)
 }
@@ -683,10 +689,14 @@ func (s *Service) handTask(ctx context.Context, self string, am Device, c proto.
 		}
 		return &handedTask{todo: todo, made: true, self: self, supervisor: supervisor, wake: wake, run: SessionRef{MachineID: am.ID, SessionID: c.SessionID}}, nil
 	}
+	otherWorkNote := ""
 	if err := otherWork(c, todo, task); err != nil {
-		return nil, err
+		if !s.modelLedOrchestration(ctx) {
+			return nil, err
+		}
+		otherWorkNote = fmt.Sprintf(" Note: %s is already working on your task %s (%q); your message was routed under that task.", agentLabel(c), todo.ID, todo.Title)
 	}
-	return &handedTask{todo: todo, self: self, supervisor: supervisor, task: task, run: SessionRef{MachineID: am.ID, SessionID: c.SessionID}}, nil
+	return &handedTask{todo: todo, self: self, supervisor: supervisor, task: task, run: SessionRef{MachineID: am.ID, SessionID: c.SessionID}, otherWorkNote: otherWorkNote}, nil
 }
 
 // sent: the text went. A task made for it gets its card in the conversation; one it was on already gets task's
@@ -719,7 +729,7 @@ func (h *handedTask) sent(ctx context.Context, s *Service, text string) string {
 	}
 	if !h.made {
 		return fmt.Sprintf(" It already works for your task %s (%q): no new task was made, done_when %s.", h.todo.ID, h.todo.Title,
-			criteriaWords(nil, h.todo.Supervision)) + refused
+			criteriaWords(nil, h.todo.Supervision)) + refused + h.otherWorkNote
 	}
 	sup := h.supervisor
 	if h.todo.Supervision != nil && h.todo.Supervision.Supervisor != "" {
@@ -1094,10 +1104,19 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 		if err != nil {
 			return "", err
 		}
-		text = fmt.Sprintf("Investigation findings version %d; review the list on the to-do before parking or closing.\n%s", version, clip(text, 1850))
+		if version > 0 {
+			text = fmt.Sprintf("Investigation findings version %d; review the list on the to-do before parking or closing.\n%s", version, clip(text, 1850))
+		}
 	}
 	if err := s.recordCriterionReports(ctx, t, machine, session, reports, now.UTC()); err != nil {
 		return "", err
+	}
+	supervisorWait := waitsForSupervisor(t, a.Wait)
+	if supervisorWait {
+		if text != a.Wait.Reason {
+			text = clip(a.Wait.Reason+"\n"+text, 2000)
+		}
+		a.Kind, phase, a.Wait = upReportBlocked, assistantwire.TaskPhaseWorking, nil
 	}
 	if err := s.recordTaskRuntimeReport(ctx, t, machine, session, a.Kind, phase, a.Wait, a.PR, now); err != nil {
 		return "", err
@@ -1126,13 +1145,13 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 			return answer, nil
 		}
 		prefix := answer // it goes as an urgent one: the answer says so first
-		res, err := s.reportNow(ctx, t, machine, session, a.Kind, text, evidence, step, steps, now)
+		res, err := s.reportNow(ctx, t, machine, session, a.Kind, text, evidence, step, steps, now, false)
 		if err == nil {
 			s.clearSpawnedDone(machine, session)
 		}
 		return prefix + res, err
 	}
-	res, err := s.reportNow(ctx, t, machine, session, a.Kind, text, evidence, step, steps, now)
+	res, err := s.reportNow(ctx, t, machine, session, a.Kind, text, evidence, step, steps, now, supervisorWait)
 	if err == nil {
 		if a.Kind == upReportDone {
 			s.noteSpawnedDone(machine, session, now)
@@ -1199,7 +1218,7 @@ func (s *Service) reportLater(ctx context.Context, t Todo, machine, session, tex
 }
 
 // reportNow sends a report to the supervisor of task t as a signal, and shows it in its conversation.
-func (s *Service) reportNow(ctx context.Context, t Todo, machine, session, kind, text string, evidence []string, step, steps int, now time.Time) (string, error) {
+func (s *Service) reportNow(ctx context.Context, t Todo, machine, session, kind, text string, evidence []string, step, steps int, now time.Time, immediate bool) (string, error) {
 	current, _ := s.todoNow(t.ID)
 	done := kind == upReportDone && (current.Phase != assistantwire.TaskPhaseWaiting || current.WaitState == nil)
 	if done {
@@ -1208,7 +1227,7 @@ func (s *Service) reportNow(ctx context.Context, t Todo, machine, session, kind,
 	s.progressReported(machine, session, len(evidence), step, now) // evidence or a later step is progress (supervise_progress.go)
 	g := superviseSignal{Todo: t.ID, Kind: sigReport, Key: now.UTC().Format(time.RFC3339Nano), At: now, Machine: machine,
 		Session: session, Report: kind, Detail: text, Evidence: evidence, Step: step, Steps: steps, SourcePermission: devicewire.SourcePermissionFrom(ctx)}
-	if kind != upReportProgress && s.reportsMidTurn(ctx, machine, session) {
+	if !immediate && kind != upReportProgress && s.reportsMidTurn(ctx, machine, session) {
 		g.NotBefore = now.Add(reportStopHold) // it waits for its Agent's stop, to go out with it (releaseReportsLocked)
 	}
 	if !s.deliverReportingReport(ctx, t, g) {

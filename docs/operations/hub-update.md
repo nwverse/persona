@@ -4,6 +4,18 @@ User, 2026-11-02: "Can the phone manage the hub's version? Does the hub check fo
 Issue #284 introduced automatic installation of manually published public releases. Private Hub installations can also publish validated canonical-branch builds automatically, as described below. Both paths use the same updater and rollback mechanism.
 Implemented in 4 steps; after each step, the corresponding "Plan" is rewritten as the current state, keeping the trade-offs.
 
+
+### Runner nodes and Hub self-update
+
+During a blue-green Hub switch, sessions on a remote resident node (`node_update: true`)
+that explicitly announces the optional `node_runner_v1` capability do not block Hub self-update,
+including when automatic node updates are enabled. A deploying computer still blocks. Local
+nodes, ephemeral nodes, missing capabilities and non-slot restarts keep their existing policy.
+This does not authorize a node hot update: that separately requires `node_hot_update_v1`.
+There is no protocol-floor change; older hubs ignore the optional capability and newer hubs
+keep the conservative behavior for older nodes.
+
+
 ## Automatic private Hub releases
 
 ### Web development updates
@@ -1260,3 +1272,8 @@ The private publication and Hub-only session policies are described in "Automati
 9. **No signing** (user: "Skip signing for the Linux service, it's too complicated"): the manifest has only sha256, fetched over HTTPS; install automatically when it matches. This only protects against corrupt transfers, not an impersonated or compromised publish site (see "Security").
 7. Manual updates also wait for the assistant and Agents to be idle; the App shows what it is waiting for and offers **Update Now** in a second confirmation.
 8. The skill space is `~/.persona/skills/` on the machine running the assistant.
+
+### Runner handover during node updates
+
+The optional hot-update node contract is described in [node-update.md](node-update.md)
+("Capability-gated Runner handover"). It does not enable fleet-wide idle bypass for legacy nodes.

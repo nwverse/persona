@@ -633,6 +633,7 @@ func Launch(ctx context.Context, name string, args []string, ticket string) erro
 		}
 		argv, env = codexModelSource(argv, env, cwd, home)
 	}
+	env = withOpGuardEnv(env, nodeDir)
 	exe, argv, env, _ = launchExec(agent, exe, argv, env)
 	if agent == "codex" {
 		if err := codexStartCommandLine(argv); err != nil {
@@ -659,6 +660,7 @@ func LaunchWithSecrets(ctx context.Context, ticket string, argv []string) error 
 		return errors.New("personad launch " + argv[0] + ": " + err.Error())
 	}
 	env := append(withoutEnv(os.Environ(), envNames(secrets)), secrets...)
+	env = withOpGuardEnv(env, filepath.Dir(nodeclient.SocketPath()))
 	return osproc.Exec(exe, argv, env)
 }
 
@@ -761,11 +763,10 @@ func launchArgv(agent string, args, respArgs []string, respEffort, respModel str
 		if respModel != "" && !hasModelArg {
 			launchArgs = append(launchArgs, "--model", respModel)
 		}
-		for _, kv := range respEnv {
-			if strings.HasPrefix(kv, "GEMINI_API_KEY=") && len(kv) > len("GEMINI_API_KEY=") && !hasSettingsArg {
-				launchArgs = append(launchArgs, "--settings", `{"modelProvider":"gemini"}`)
-				break
-			}
+		// The provider this launcher's channel implies goes to this process only, never to agy's settings.json; a
+		// --settings the arguments carry (a pane's own, or a model run's settings file, which names it) is kept.
+		if provider := agyLauncherProvider(respEnv); provider != "" && !hasSettingsArg {
+			launchArgs = append(launchArgs, "--settings", agyProviderSettings(provider))
 		}
 	}
 	return append(launchArgs, args...)

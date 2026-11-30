@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -297,6 +298,9 @@ func (m *Machine) establishViaOnce(ctx context.Context, p *nodePath, via string,
 		"file.zip":               true,
 		nodeproto.StopIfIdle:     true,
 	}
+	for _, rm := range devicewire.ReadCallMethods() {
+		peer.Cancels[rm] = true
+	}
 	// Every event goes on to the hub, the forwarded ports' bytes among them (the hub is their end, ports.go there).
 	c := &nodeConn{path: p, via: via, ctx: cctx, peer: peer, served: make(chan error, 1), cancel: cancel}
 	c.pipeNow.Store(l)
@@ -339,20 +343,7 @@ func (m *Machine) establishViaOnce(ctx context.Context, p *nodePath, via string,
 			m.mu.Unlock()
 			return
 		}
-		// Close does not wait for an admitted callback: finish it before detach, or drop it when it arrives after.
-		select {
-		case <-peer.Done():
-			return
-		default:
-		}
-		m.eventRetire.Lock()
-		defer m.eventRetire.Unlock()
-		select {
-		case <-peer.Done():
-			return
-		default:
-		}
-		m.onEvent(event, params)
+		m.dispatchPeerEvent(peer, event, params)
 	}
 	// The node's answer to rpc.lanes can come after the wait for it ran out: the switch happens then, said here.
 	var lanesLate atomic.Int32 // 1: the wait ran out; 2: said
@@ -367,7 +358,10 @@ func (m *Machine) establishViaOnce(ctx context.Context, p *nodePath, via string,
 	// The engine first. An explicit reload refusal or closed handshake is retried; old nodes keep their fallback.
 	err = m.useEngine(ictx, peer)
 	if !handshakeInterrupted(err) {
-		err = peer.Call(ictx, "node.info", nodeproto.NodeInfoQuery{ManagerFeatures: []string{nodeproto.SourcePermissions, nodeproto.ToolVisibility, nodeproto.NetTunnel}}, &c.info)
+		err = peer.Call(ictx, "node.info", nodeproto.NodeInfoQuery{
+			ManagerFeatures:  []string{nodeproto.SourcePermissions, nodeproto.ToolVisibility, nodeproto.NetTunnel, nodeproto.SessionRouteLeases, nodeproto.SessionRouteFencing},
+			RouteEpochPrefix: m.d.routeEpochs.prefixID(),
+		}, &c.info)
 	}
 	if off := m.lanesOff(); err == nil && nodeHas(c.info, nodeproto.NodeLanes) && !off.IsZero() {
 		m.d.logf("[%s] lanes over %s: not asked until %s (frames broke this computer's connections)", m.cfg.ID, via, off.Format(time.TimeOnly))
@@ -417,6 +411,7 @@ func (m *Machine) serve(ctx context.Context, c *nodeConn) error {
 	}
 	p, via, rev := c.path, c.via, c.routeRev
 	m.d.pathConnected(p)
+	m.loadRoutePins(ctx)
 	launchersReady := make(chan struct{})
 	listed := make(chan struct{})
 	m.mu.Lock()
@@ -829,6 +824,7 @@ func (m *Machine) detach(err error, planned bool) {
 		if err != nil {
 			m.err = err.Error()
 		}
+		m.clearRouteLeasesLocked()
 		for i := range m.sessions {
 			if m.sessions[i].Status != proto.StatusOffline {
 				m.sessions[i].Status = proto.StatusUnknown

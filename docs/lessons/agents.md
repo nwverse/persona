@@ -1,5 +1,16 @@
 # Lessons: Claude Code, Codex, and herdr
 
+## Assistant does not mean the owner is present (#18619)
+
+The scheduled runner, inbox worker and an interactive side chat all have `Assistant=true`. A routing exception for
+the owner's side chat must check current-turn provenance after selecting candidates from persisted origin/run bindings.
+A user can later speak in the same scheduled conversation, or join a scheduled round; historical membership alone
+never proves the owner is absent.
+Keep routing and `interaction_answer` admission aligned: a zero-push test alone misses a reviewer that cannot answer.
+Exercise the actual answer, its assistant attribution, origin reload and expiry, with the interactive side chat as a
+negative control. Bypass still permits a conservative command gate to ask about an unresolved executable expansion;
+that card's recipient is a separate decision from whether the shell command was classified.
+
 ## A stopped Agent's row is a contract beyond the node (#17809)
 
 - `send` missing from a stopped row is what the assistant's `stoppedAgent` reads. Making stopped Codex rows sendable,
@@ -1002,6 +1013,10 @@ Quota can recover before the reported reset. Skipping every on-demand probe unti
   start then runs on fallback metadata with no list at all. A 200 whose body does not arrive whole says nothing about
   the catalog. `$CODEX_HOME/models_cache.json` is one file for every provider in that home, used only for its writer,
   the same version and 5 minutes (#8814).
+- `model/list` can mark a catalog recommendation as `isDefault` while a fresh conversation uses the launcher's
+  configured model. Read the effective `CODEX_HOME` and command-line overrides before looking up the cached list.
+  Project the configured default only onto a unique catalog match, and use the configured effort only if that entry
+  supports it.
 - Observe Codex against a local fake gateway with a temporary `CODEX_HOME`: the requests it makes (path, query,
   `Authorization`), what `model/list` returns and whether `codex exec` warns about fallback metadata. Never point the
   experiment at a real gateway with the user's key. See `docs/integrations/codex.md` ("Gateway model catalog").
@@ -1494,6 +1509,13 @@ Apply that native activity before internal-metadata filtering and history limits
 before a brain directory or transcript is exported. Read titles, workspaces and update times from the native summary when
 the legacy JSON cache is incomplete. Cover these cases through the runtime inventory protocol.
 
+## Antigravity compaction recovery follows checkpoint identities (#18823)
+
+The first readable transcript seeds the node's checkpoint cursor. Later refreshes look for new checkpoint identities so
+replaying a checkpoint cannot arm recovery again. An accepted `/compact` already arms recovery, and its checkpoint can
+reach the export after a later input uses that recovery. Match it to the explicit command. Check the transcript under
+the typing lock before rendering input so delayed row updates cannot leave the next message on the old snapshot baseline.
+
 ## Antigravity model directories and ACP acknowledgements (#3716)
 
 Native model availability changes independently of Persona releases. Discover the authenticated CLI catalog and use its
@@ -1925,3 +1947,12 @@ executor ends the turn with `expected pending tool step at index N, got status C
 companion's own `agy models` catalog refresh was one such start. While any turn is open, refreshes answer from the
 cached catalog and run once every turn is idle; only a cold start with no catalog still discovers. Other agy processes
 (a terminal agy, another companion) can still trigger it, so the hub also needs a recovery path.
+
+## A cold-start courtesy window is not an upstream process lock
+
+Antigravity cold starts can revive another process's running conversation. Keep idle Assistant workers warm with
+a separate idle-count cap, and apply the bounded gate at the shared ACP client startup hook, including stale-model
+and credential replacements. Exclude the requesting turn and other waiting startups from activity checks, or the
+request delays itself and concurrent cold wakes form a cycle. Stop must abort a pre-spawn wait; startup must remain
+single flight before a child exists. Native model discovery is another process start and needs the same courtesy
+window. Timeout must still admit the user's message, so upstream liveness locking remains necessary.

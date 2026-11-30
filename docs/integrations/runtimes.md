@@ -325,7 +325,7 @@ sending and state stay the runtime's. When two rows name one thread, the one tha
 Codex home its rollout is. A daemon can't do this: its threads are on another computer.
 
 While the runtime's session is `offline`, another program may take the thread up (the Codex App runs it, a shared app-server has it loaded). That program's row is then listed
-as well, with the thread's sub-Agents under it, so a message from the phone goes where the thread is open. Once the runtime's session runs again, the chat is that session alone.
+as well, with the thread's sub-Agents under it, so a message from the phone goes where the thread is open. Once the runtime's session runs again, the chat is that session alone. When more than one Persona-side route reaches the session (for example, a runtime row naming `codex_thread` alongside a connected app-server instance, or two runtimes listing the same session), a node announcing `session_routes_v1` reports all candidate routes in `routes` on the session row and lists the session in `personad node doctor` (`server/internal/node/session_routes.go`, #12604). When both node and devices manager announce `session_route_leases_v1`, the manager chooses the holder route (preferring an available owner pin, then a live runtime, then live/loaded evidence, then last successful Persona write, then stable order) and passes `route: {kind, id}` (plus `route_epoch` when both sides announce `session_route_fencing_v1`) on session writes; the node checks `route_epoch` (refusing stale epochs before dispatch with `stale_route` and `delivered: "none"` so the manager re-routes at most once) and strips `route` and `route_epoch` before forwarding to an external runtime or routing directly to the leased app-server/terminal (`server/internal/node/route_dispatch.go`). On the manager side, `server/internal/devices/session_lanes.go` serializes message writes FIFO per session while letting control writes (`session.interrupt`, `codex.answer`, modes/rewind/keys/rename) bypass blocked messages and draining both before lifecycle writes.
 
 ## Claiming a Codex app-server instance (optional)
 
@@ -820,10 +820,10 @@ AGY process must also use the proxy for outbound IP traffic. Other runtimes, she
 channels retain their own networking. On systems without this macOS enforcement, an explicit setting returns an error.
 
 To run an additional companion instance alongside the default `agy` companion (for example, a wrapped `agy` executable or separate configuration directory), pass a distinct `--runtime <id>` (default `agy`), and optionally `--launcher <name>` (default `<runtime>`), `--display-name <label>` (default `Antigravity`), `--prefix <prefix>` (default `<runtime>-`), and `--assistant-for <launcher>` to point a non-assistant Agent launcher at this companion in the main-chat picker. Custom runtime IDs keep `agent: "agy"` and do not cause the node's built-in `agy` companion to yield.
-Models come from authenticated `agy models` discovery and ACP session metadata. The companion discovers the catalog at
-startup and again every five minutes in the background, with backoff on sign-in timeouts (#15481). It reuses a fresh
-catalog on `models({launcher})` and refreshes on demand once the five-minute TTL has elapsed or the picker requests
-`models({launcher, refresh: true})` (`caps.models`, `launchers.models`; #15253).
+Models come from authenticated `agy models` discovery and ACP session metadata. The companion discovers the catalog once
+at startup. `models({launcher})` reuses the cache within its five-minute TTL. Discovery runs again on demand after the TTL
+expires or when the picker requests `models({launcher, refresh: true})` (`caps.models` and `launchers.models`, #15253).
+The companion leaves periodic refresh disabled because each refresh cold-starts `agy` and signs in again (#18722).
 Discovery never sends a prompt. The native settings file determines the advertised
 default. New sessions and availability checks explicitly apply that model through ACP, since ACP may ignore the
 settings file when choosing its initial model. An idle conversation resumed on a fresh ACP connection also applies
@@ -846,6 +846,23 @@ arrive during a replacement wait for the old process to exit and start on the ne
 same model is not replaced again while the catalog stays the same. A successful discovery after one that found the CLI
 signed out replaces the ACP process the same way: at once when nothing uses it, otherwise before the next start, send,
 model change or check that finds it idle.
+
+Assistant ACP workers now stay warm for 25 minutes, with at most four eligible idle workers per companion.
+The reaper checks at least every five seconds and retires the oldest eligible idle workers first. Active turns,
+permission requests, leases, forks and native/background work remain protected; this bounds idle retention, not
+active concurrency. Operators can override `PERSONA_AGY_ASSISTANT_IDLE_MS` (0 disables age eviction, maximum 24 hours)
+and `PERSONA_AGY_ASSISTANT_MAX_IDLE` (0 retains no eligible idle workers, maximum 64). The runtime API equivalents
+are `assistantAcpIdleMs` and `assistantAcpMaxIdle`; invalid values use the defaults.
+
+Before any cold ACP start, or native CLI model discovery, the companion waits for other active turns,
+permissions and native RUNNING conversations in its data directory to settle, polling every 250 ms for at most
+12 seconds. `PERSONA_AGY_COLD_START_GATE_MS` / `coldStartGateMs` overrides the window (0 disables it, maximum
+15 seconds). Concurrent requests to one worker share its startup; stopping cancels the wait without spawning.
+Waiting cold starts do not block each other indefinitely, and the deadline never resets. Existing turn receipt
+and working-state publication continue before execution; structured `agy_cold_start_gate` logs distinguish waiting,
+idle release and timeout. At timeout the start proceeds even if work remains: this reduces agy restart-revival
+collisions but cannot guarantee mutual exclusion. External CLI starts and other companions still require an
+upstream live-process lock. Shared Agent workers retain their existing five-minute idle deadline.
 
 A sign-in with another account while the CLI stays signed in triggers neither of those, and an `agy acp` process keeps
 the account it read at startup and writes it back at every hourly token refresh (#17860). Each native OAuth ACP process
@@ -1028,7 +1045,7 @@ A runtime with read-only access to a subscription's rate-limit windows calls `rt
 
 The node advertises `usage_windows` only to runtimes on the local socket, not to daemons (their accounts must not be attributed to the node's machine). The SDK returns false while disconnected from the node or with an older node and does not queue reports. The runtime host forwards reports to the node serving the hub connection, where they are stored in memory. Reports replace the source named by the runtime id, so a companion restart does not duplicate its account. An older sample cannot replace a newer one; a valid empty `windows` array explicitly clears the source. The machine's existing `usage_windows` off switch rejects these reports too.
 
-Antigravity samples quota through `RetrieveUserQuotaSummary` with `forceRefresh: false` when an ACP session opens or a turn completes. On hub connect it republishes a sample less than five minutes old or checks a live worker, then refreshes the session list. Session listing can launch a shared worker if it sees a running native conversation or one updated in the past 20 minutes and needs a fresh sample (#16118). Concurrent reads share one attempt, and failures wait five minutes before retrying. A quota read leaves the idle timer alone, and a worker launched just to read quota retires after the normal five minutes of idle time. Idle computers with no recent conversation activity keep the default of no background quota worker (#15253).
+Antigravity samples quota through `RetrieveUserQuotaSummary` with `forceRefresh: false` when an ACP session opens or a turn completes. On hub connect it republishes a sample less than five minutes old or checks a live worker, then refreshes the session list. Session listing can launch a shared worker for a settled conversation updated in the past 20 minutes when it needs a fresh sample; active native conversations or companion turns prevent quota-only cold starts. Concurrent reads share one attempt, and failures wait five minutes before retrying. A quota read leaves the idle timer alone, and a worker launched just to read quota retires after the normal five minutes of idle time. Idle computers with no recent conversation activity keep the default of no background quota worker (#15253).
 
 ### Shared runtime behavior
 

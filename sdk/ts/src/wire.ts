@@ -4288,19 +4288,23 @@ export const CONNECTOR_ERROR_CODES = ["rate_limited", "no_machine", "offline", "
  * What a connector declares (ConnectorItem.capabilities): the hub calls only the methods of declared ones. fallback
  * has no method: every inbox thing promises extra.rule_tier. recall is the program's word that it can take back what
  * it sent: the hub calls recall.can / recall.do after the user agreed, or legacy connector.recall for a program
- * without those methods, and the install preview says so. history (needs archive) is history.chats and
- * archive.history, history_anchors (needs history) is history.anchors. catalog lists subscribable read-only sources
- * and calls their short tool names. An extension's connector with one this hub does not know loses only that
- * capability.
+ * without those methods, and the install preview says so. outbound_send is the program's word that it can participate
+ * in owner-approved outbound message sends: the hub calls outbound.prepare (read-only) before showing an approval
+ * card and outbound.send only after the owner explicitly chose one of its options. history (needs archive) is
+ * history.chats and archive.history, history_anchors (needs history) is history.anchors. catalog lists subscribable
+ * read-only sources and calls their short tool names. An extension's connector with one this hub does not know loses
+ * only that capability.
  */
-export type ConnectorCapability = "status" | "tools" | "actions" | "events" | "inbox" | "settle" | "archive" | "chats" | "items" | "login" | "options" | "threads" | "snapshot" | "group" | "meta" | "fallback" | "machines" | "recall" | "history" | "history_anchors" | "catalog" | "inbox_visibility" | (string & {});
-export const CONNECTOR_CAPABILITIES = ["status", "tools", "actions", "events", "inbox", "settle", "archive", "chats", "items", "login", "options", "threads", "snapshot", "group", "meta", "fallback", "machines", "recall", "history", "history_anchors", "catalog", "inbox_visibility"] as const;
+export type ConnectorCapability = "status" | "tools" | "actions" | "events" | "inbox" | "settle" | "archive" | "chats" | "items" | "login" | "options" | "threads" | "snapshot" | "group" | "meta" | "fallback" | "machines" | "recall" | "history" | "history_anchors" | "catalog" | "inbox_visibility" | "outbound_send" | (string & {});
+export const CONNECTOR_CAPABILITIES = ["status", "tools", "actions", "events", "inbox", "settle", "archive", "chats", "items", "login", "options", "threads", "snapshot", "group", "meta", "fallback", "machines", "recall", "history", "history_anchors", "catalog", "inbox_visibility", "outbound_send"] as const;
 
 /**
- * ConnectorStatus.state. disabled is the hub's own (the user switched it off); a program never answers it.
+ * ConnectorStatus.state. starting means the connector is starting up or preparing its runtime environment (not ready
+ * yet, not broken; error may carry a short neutral progress sentence). disabled is the hub's own (the user switched
+ * it off); a program never answers it.
  */
-export type ConnectorState = "ok" | "not_configured" | "not_signed_in" | "no_permission" | "rate_limited" | "error" | "disabled" | (string & {});
-export const CONNECTOR_STATES = ["ok", "not_configured", "not_signed_in", "no_permission", "rate_limited", "error", "disabled"] as const;
+export type ConnectorState = "ok" | "starting" | "not_configured" | "not_signed_in" | "no_permission" | "rate_limited" | "error" | "disabled" | (string & {});
+export const CONNECTOR_STATES = ["ok", "starting", "not_configured", "not_signed_in", "no_permission", "rate_limited", "error", "disabled"] as const;
 
 /**
  * What changed (ConnectorChangedEvent.scope): the knowledge base's chats or items, or the inbox. Another scope is
@@ -4423,7 +4427,10 @@ export interface ConnectorStatus {
   account?: string;
   /** Where the sign-in comes from. */
   via?: string;
-  /** One sentence for people when state is not ok; never a secret. */
+  /**
+   * One sentence for people when state is not ok (a neutral progress or wait sentence for starting or rate_limited,
+   * rather than an error); never a secret.
+   */
   error?: string;
   /** How to fix it, a step a sentence. */
   guide?: string[];
@@ -4695,6 +4702,144 @@ export interface ConnectorRecallDoResult {
 }
 
 /**
+ * Whether an outbound sender option delivers as a bot or as the owner's own user account.
+ */
+export type ConnectorOutboundIdentity = "bot" | "user";
+export const CONNECTOR_OUTBOUND_IDENTITIES: readonly ConnectorOutboundIdentity[] = ["bot", "user"];
+
+/** A ConnectorOutboundIdentity this app does not know, kept as it came. */
+export interface UnknownConnectorOutboundIdentity {
+  unknown: string;
+}
+
+/** A raw ConnectorOutboundIdentity: one this app knows, or UnknownConnectorOutboundIdentity with the raw value. */
+export function parseConnectorOutboundIdentity(raw: string): ConnectorOutboundIdentity | UnknownConnectorOutboundIdentity {
+  const known = CONNECTOR_OUTBOUND_IDENTITIES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownConnectorOutboundIdentity = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * Which conversation window an outbound sender option delivers into: a group chat, the owner's 1:1 direct chat with
+ * the recipient, a separate 1:1 chat between a bot and the recipient, or unknown.
+ */
+export type ConnectorOutboundChatScope = "group" | "owner_dm" | "bot_dm" | "unknown";
+export const CONNECTOR_OUTBOUND_CHAT_SCOPES: readonly ConnectorOutboundChatScope[] = ["group", "owner_dm", "bot_dm", "unknown"];
+
+/** A ConnectorOutboundChatScope this app does not know, kept as it came. */
+export interface UnknownConnectorOutboundChatScope {
+  unknown: string;
+}
+
+/** A raw ConnectorOutboundChatScope: one this app knows, or UnknownConnectorOutboundChatScope with the raw value. */
+export function parseConnectorOutboundChatScope(raw: string): ConnectorOutboundChatScope | UnknownConnectorOutboundChatScope {
+  const known = CONNECTOR_OUTBOUND_CHAT_SCOPES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownConnectorOutboundChatScope = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * outbound.send's outcome. Only sent and already_delivered confirm delivery. unknown means the request may have taken
+ * effect and is never treated as success or refusal.
+ */
+export type ConnectorOutboundOutcome = "sent" | "already_delivered" | "refused" | "unavailable" | "unknown";
+export const CONNECTOR_OUTBOUND_OUTCOMES: readonly ConnectorOutboundOutcome[] = ["sent", "already_delivered", "refused", "unavailable", "unknown"];
+
+/** A ConnectorOutboundOutcome this app does not know, kept as it came. */
+export interface UnknownConnectorOutboundOutcome {
+  unknown: string;
+}
+
+/** A raw ConnectorOutboundOutcome: one this app knows, or UnknownConnectorOutboundOutcome with the raw value. */
+export function parseConnectorOutboundOutcome(raw: string): ConnectorOutboundOutcome | UnknownConnectorOutboundOutcome {
+  const known = CONNECTOR_OUTBOUND_OUTCOMES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownConnectorOutboundOutcome = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * One validated @mention reference carried alongside outbound message text.
+ */
+export interface ConnectorOutboundMention {
+  ref: string;
+  name?: string;
+}
+
+/**
+ * outbound.prepare's read-only preflight before showing an outbound approval card. Must never send a message or
+ * mutate remote state.
+ */
+export interface ConnectorOutboundPrepareParams {
+  contribution: string;
+  channel: string;
+  target: string;
+  text: string;
+  mentions?: ConnectorOutboundMention[];
+}
+
+/**
+ * One sender option offered by a connector for an outbound approval card.
+ */
+export interface ConnectorOutboundOption {
+  option_key: string;
+  label: string;
+  detail?: string;
+  identity: ConnectorOutboundIdentity;
+  chat_scope?: ConnectorOutboundChatScope;
+  resolved_target?: string;
+  resolved_name?: string;
+  disabled?: boolean;
+  unavailable_reason?: string;
+  hint?: string;
+}
+
+/**
+ * outbound.prepare's answer. supported false tells the hub this connector does not handle the channel and should be
+ * skipped silently.
+ */
+export interface ConnectorOutboundPrepareResult {
+  supported: boolean;
+  options?: ConnectorOutboundOption[];
+}
+
+/**
+ * outbound.send delivers one message after explicit owner approval on the chosen sender option. request_key is stable
+ * across retries of the same approval; the connector must deduplicate concurrent calls and replay a confirmed
+ * delivery without sending twice.
+ */
+export interface ConnectorOutboundSendParams {
+  contribution: string;
+  request_key: string;
+  option_key: string;
+  channel: string;
+  target: string;
+  resolved_target?: string;
+  text: string;
+  mentions?: ConnectorOutboundMention[];
+}
+
+/**
+ * outbound.send's result. Only sent and already_delivered confirm delivery; an empty or unrecognized outcome is
+ * treated as unknown by the hub.
+ */
+export interface ConnectorOutboundSendResult {
+  outcome: ConnectorOutboundOutcome;
+  message_ref?: string;
+  recall_action?: string;
+  target?: Record<string, string>;
+  reason?: string;
+}
+
+/**
  * thread.page: one page of an inbox thread, oldest first; no before is the newest page.
  */
 export interface ConnectorThreadParams {
@@ -4884,6 +5029,11 @@ export interface ConnectorInboxThing {
   /** ConnectorTier, or empty for the model. */
   tier?: string;
   why?: string;
+  /**
+   * The selected card names the current user in a responsibility role. The built-in Lark source uses it to override
+   * sender mutes only; chat mutes and an already handled state still apply.
+   */
+  owner_assigned?: boolean;
   /** The user's own triage rules for this source or account; when set the model gets them instead of the hub's. */
   rules?: string;
   /** ConnectorDone: ends the open item. */
@@ -6714,17 +6864,60 @@ export interface TodoEventResponsible {
 }
 
 /**
+ * The opaque workflow run identifier within source.
+ */
+export type TodoEventExternalRunID = string & { readonly __brand: "TodoEventExternalRunID" };
+/** A TodoEventExternalRunID from its raw string. */
+export function todoEventExternalRunID(raw: string): TodoEventExternalRunID {
+  return raw as TodoEventExternalRunID;
+}
+
+/**
+ * The state observed by the runner.
+ */
+export type TodoEventExternalRunStatus = "running" | "waiting" | "done" | "failed" | "cancelled";
+export const TODO_EVENT_EXTERNAL_RUN_STATUSES: readonly TodoEventExternalRunStatus[] = ["running", "waiting", "done", "failed", "cancelled"];
+
+/** A TodoEventExternalRunStatus this app does not know, kept as it came. */
+export interface UnknownTodoEventExternalRunStatus {
+  unknown: string;
+}
+
+/** A raw TodoEventExternalRunStatus: one this app knows, or UnknownTodoEventExternalRunStatus with the raw value. */
+export function parseTodoEventExternalRunStatus(raw: string): TodoEventExternalRunStatus | UnknownTodoEventExternalRunStatus {
+  const known = TODO_EVENT_EXTERNAL_RUN_STATUSES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownTodoEventExternalRunStatus = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * A generic external workflow run bound to the to-do: its stable source and run id, observed status, optional context
+ * and the runner's state time.
+ */
+export interface TodoEventExternalRun {
+  source: string;
+  run_id: TodoEventExternalRunID;
+  status: TodoEventExternalRunStatus;
+  summary?: string;
+  url?: string;
+  updated_at: string;
+}
+
+/**
  * event.todo.changed: a to-do was created or deleted, or its title, whether it is done (or failed to start), its
- * supervisor, the thread it is bound to, or its external responsible party changed. Changes within about a second of
- * each other are told once, as the to-do is at the end of them. title, thread, done and responsible are as after the
- * change (the last ones for a deleted to-do); thread and responsible are left out when the to-do has none, done
- * unless the to-do is done (closed, or its task failed to start). supervisor is the conversation that supervises it
- * (the main conversation or a leader, see leaders.schema.json), left out when none does; a change of supervisor (the
- * task moved to another leader) sends it too. kind is concern for something the owner raised in the main conversation
- * and wants an answer to; such a to-do is done only once its outcome was reported to the owner (an
- * event.todo.decision of source reported comes with it), never on its own; kind is left out for a to-do or a task and
- * never changes. Notes, agents and decisions changing do not send it (decisions have event.todo.decision). Read the
- * to-do again if it matters.
+ * supervisor, the thread it is bound to, its external responsible party or its external workflow run changed. Changes
+ * within about a second of each other are told once, as the to-do is at the end of them. title, thread, done,
+ * responsible and external_run are as after the change (the last ones for a deleted to-do); thread, responsible and
+ * external_run are left out when the to-do has none, done unless the to-do is done (closed, or its task failed to
+ * start). supervisor is the conversation that supervises it (the main conversation or a leader, see
+ * leaders.schema.json), left out when none does; a change of supervisor (the task moved to another leader) sends it
+ * too. kind is concern for something the owner raised in the main conversation and wants an answer to; such a to-do
+ * is done only once its outcome was reported to the owner (an event.todo.decision of source reported comes with it),
+ * never on its own; kind is left out for a to-do or a task and never changes. Notes, agents and decisions changing do
+ * not send it (decisions have event.todo.decision). Read the to-do again if it matters.
  */
 export interface TodoChangedEvent {
   id: string;
@@ -6734,6 +6927,7 @@ export interface TodoChangedEvent {
   supervisor?: string;
   kind?: string;
   responsible?: TodoEventResponsible;
+  external_run?: TodoEventExternalRun;
   what: string;
 }
 
@@ -7220,6 +7414,45 @@ export const ASSISTANT_EVENT_DELIVERIES = ["delivered", "queued", "replaced"] as
 
 export interface AssistantEventResult {
   delivery: AssistantEventDelivery;
+}
+
+/**
+ * assistant.gate_rules asks the extension for dynamic rules of one assistant command-gate contribution. The call is
+ * optional: older extensions answer unknown_method and use only their static gate file.
+ */
+export interface AssistantGateRulesParams {
+  contribution: string;
+}
+
+/**
+ * One dynamic command-gate rule, with exactly the static gate file's method/path/body/action shape and first-match
+ * semantics.
+ */
+export interface AssistantGateRule {
+  /** An HTTP method or * for every method. */
+  method: string;
+  /** A slash-separated path pattern: * matches one segment and ** matches the remainder. */
+  path: string;
+  /** Optional top-level JSON request-body fields that must match. */
+  body?: Record<string, AssistantGateRuleBodyValue>;
+  action: AssistantGateRuleAction;
+}
+
+/**
+ * One arbitrary JSON value in a dynamic gate rule's top-level request-body matcher. Opaque JSON: A gate body matcher
+ * may compare any JSON scalar, array, or object.
+ */
+export type AssistantGateRuleBodyValue = unknown;
+
+export type AssistantGateRuleAction = "allow" | "confirm" | "deny" | (string & {});
+export const ASSISTANT_GATE_RULE_ACTIONS = ["allow", "confirm", "deny"] as const;
+
+/**
+ * Dynamic rules to prepend to the static gate file's rules, after manager and per-chat user rules. An empty array is
+ * valid. Any malformed or invalid response is rejected as a whole in favor of the static rules.
+ */
+export interface AssistantGateRulesResult {
+  rules: AssistantGateRule[];
 }
 
 /**
@@ -9090,6 +9323,8 @@ export const CALLS: Record<string, Call> = {
   "connector.recall": { from: "hub", params: "ConnectorRecallParams", result: "ConnectorRecallResult" },
   "connector.recall.can": { from: "hub", params: "ConnectorRecallCanParams", result: "ConnectorRecallCanResult" },
   "connector.recall.do": { from: "hub", params: "ConnectorRecallDoParams", result: "ConnectorRecallDoResult" },
+  "connector.outbound.prepare": { from: "hub", params: "ConnectorOutboundPrepareParams", result: "ConnectorOutboundPrepareResult" },
+  "connector.outbound.send": { from: "hub", params: "ConnectorOutboundSendParams", result: "ConnectorOutboundSendResult" },
   "connector.thread.page": { from: "hub", params: "ConnectorThreadParams", result: "ConnectorThreadPage" },
   "connector.thread.media": { from: "hub", params: "ConnectorMediaParams", result: "ConnectorMedia" },
   "connector.inbox.collect": { from: "hub", params: "ConnectorParams", result: "ConnectorCollectResult" },
@@ -9150,6 +9385,7 @@ export const CALLS: Record<string, Call> = {
   "assistant.memory": { from: "program", params: "AssistantMemoryParams", result: "AssistantMemoryResult" },
   "assistant.entries.list": { from: "program", params: "AssistantEntriesParams", result: "AssistantEntriesResult" },
   "assistant.event": { from: "program", params: "AssistantEventParams", result: "AssistantEventResult" },
+  "assistant.gate_rules": { from: "hub", params: "AssistantGateRulesParams", result: "AssistantGateRulesResult" },
   "event.assistant.entries.changed": { from: "hub", params: "AssistantEntriesChangedEvent", event: true },
   "assistant.data_status": { from: "program", params: "AssistantDataStatusParams", result: "AssistantDataStatusResult" },
   "machines.pair_link": { from: "program", params: "MachinesPairLinkParams", result: "MachinesPairLinkResult" },

@@ -25,6 +25,7 @@ import (
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extmgr/storage"
+	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/recordingwire"
@@ -49,10 +50,14 @@ var goTypes = map[string]any{
 	"ConnectorDoParams":             serve.DoParams{},
 	"ConnectorRecallParams":         serve.RecallParams{},
 	"ConnectorRecallResult":         serve.RecallResult{},
-	"ConnectorRecallCanParams":      serve.RecallCanParams{},
-	"ConnectorRecallCanResult":      serve.RecallCanResult{},
-	"ConnectorRecallDoParams":       serve.RecallDoParams{},
-	"ConnectorRecallDoResult":       serve.RecallDoResult{},
+	"ConnectorRecallCanParams":       serve.RecallCanParams{},
+	"ConnectorRecallCanResult":       serve.RecallCanResult{},
+	"ConnectorRecallDoParams":        serve.RecallDoParams{},
+	"ConnectorRecallDoResult":        serve.RecallDoResult{},
+	"ConnectorOutboundPrepareParams": serve.OutboundPrepareParams{},
+	"ConnectorOutboundPrepareResult": serve.OutboundPrepareResult{},
+	"ConnectorOutboundSendParams":    serve.OutboundSendParams{},
+	"ConnectorOutboundSendResult":    serve.OutboundSendResult{},
 	"ConnectorThreadParams":         serve.ThreadParams{},
 	"ConnectorThreadPage":           connector.ThreadPage{},
 	"ConnectorMediaParams":          serve.MediaParams{},
@@ -146,6 +151,8 @@ var goTypes = map[string]any{
 	"AssistantMemoryResult":        assistantwire.AssistantMemoryResult{},
 	"AssistantDataStatusParams":    assistantwire.AssistantDataStatusParams{},
 	"AssistantDataStatusResult":    assistantwire.AssistantDataStatusResult{},
+	"AssistantGateRulesParams":     wire.AssistantGateRulesParams{},
+	"AssistantGateRulesResult":     wire.AssistantGateRulesResult{},
 
 	"ModelCompleteParams": assistantwire.ModelCompleteParams{},
 	"ModelCompleteResult": assistantwire.ModelCompleteResult{},
@@ -251,7 +258,7 @@ var goTypes = map[string]any{
 var serverCalls = []string{
 	serve.MManifest, serve.MStatus, serve.MLoginStep, serve.MLogout, serve.MChanges, serve.MCollect, serve.MReply,
 	serve.MCatalog, serve.MCatalogCall, serve.MTools, serve.MCall, serve.MActions, serve.MDescribe, serve.MDo,
-	serve.MRecall, serve.MRecallCan, serve.MRecallDo, serve.MThread, serve.MMedia, serve.MItems,
+	serve.MRecall, serve.MRecallCan, serve.MRecallDo, serve.MOutboundPrepare, serve.MOutboundSend, serve.MThread, serve.MMedia, serve.MItems,
 	serve.MDocTitle, serve.MArchiveMedia, serve.MSnapshot, serve.MGroupTool, serve.MGroupAppend, serve.MGroupFallback,
 	serve.MOptionsGet, serve.MOptionsSet, serve.MSettle, serve.MMachineOnline, serve.MAuthGet, serve.MAuthSet,
 	serve.MSecretsLoad, serve.MSecretsSave, serve.MSecretsDelete, serve.MPostsPut, serve.MPostsComments,
@@ -284,7 +291,7 @@ var transcriptionCalls = []string{assistantwire.MethodTranscriptionStart, assist
 // (assistant_data.schema.json), and the events for those granted assistant.events (assistant.schema.json).
 var assistantCalls = []string{assistantwire.MethodAssistantConversations, assistantwire.MethodAssistantMessages,
 	assistantwire.MethodAssistantMemory, assistantwire.MethodAssistantDataStatus, assistantwire.MethodAssistantEntriesList, "event." + assistantwire.EventAssistantEntriesChanged,
-	assistantwire.MethodAssistantEvent}
+	assistantwire.MethodAssistantEvent, extwire.MethodAssistantGateRules}
 
 // The to-do events the hub tells the extensions granted todos.read (todos.schema.json).
 var todoCalls = []string{"event." + assistantwire.EventTodoChanged, "event." + assistantwire.EventTodoDecision}

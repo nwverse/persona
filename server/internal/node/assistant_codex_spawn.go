@@ -133,7 +133,7 @@ func (n *Node) codexAssistantCommand(shell, launcher string, args []string) *exe
 		script = codexShell(n.launcherForScript(launcher))
 	}
 	cmd := exec.Command(shell, append([]string{shellFlag(shell), script, "persona"}, args...)...)
-	cmd.Env = env
+	cmd.Env = withOpGuardEnv(env, n.dir)
 	return cmd
 }
 
@@ -202,7 +202,7 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 	started = true
 	p := &assistantProc{id: id, agent: agent, launcher: launcher, cwd: cwd, cmd: cmd, stdin: stdin, exited: make(chan struct{}),
 		stderrDone: make(chan struct{}),
-		born:       time.Now(), lastActive: time.Now(), model: execution, fingerprint: n.executionFingerprint(launcher, execution),
+		born:       time.Now(), lastActive: time.Now(), model: execution, fingerprint: n.executionFingerprint(launcher, execution), procKey: n.processKey(launcher, execution),
 		instructions: instructions, personaMCPOnly: personaMCPOnly, categories: categories, origin: execution.Origin}
 	c := &codexConn{n: n, p: p, key: key, memDir: memDir, pending: map[int64]chan codexReply{}, asks: map[string]context.CancelFunc{}, files: map[string][]string{},
 		nameGates: nameGates}

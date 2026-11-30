@@ -1139,7 +1139,7 @@ nonisolated struct APIClient: Sendable {
 
     /// Genuine user-input identities and full-history ordinals, without loading transcript bodies.
     func userInputIndex(_ k: SessionKey) async throws -> ChatUserInputIndex {
-        let index = try await getDecodedOffMain(sp(k) + "/items", query: ["user_inputs": "1", "lazy_images": "1"], as: ChatUserInputIndex.self)
+        let index = try await getDecodedOffMain(sp(k) + "/items", query: ["user_inputs": "1", "meta_only": "1", "lazy_images": "1"], as: ChatUserInputIndex.self)
         guard index.isValid else { throw APIError(status: 0, message: "incomplete user input index") }
         return index
     }
@@ -1785,6 +1785,13 @@ nonisolated struct APIClient: Sendable {
         /// absent field (a hub without Dashboards, or one that never had it on) is off. The switch is shown by the hub's
         /// `assistant_pages` feature, not by this field.
         var dashboards: Bool?
+        /// Consolidate durable preferences and explicit corrections from the idle main chat into dreaming.md (#18472).
+        /// Off by default; nil from a hub without the setting, which hides the switch.
+        var memoryDreaming: Bool?
+        /// Task orchestration policy (`"guided"` default or `"model_led"`, #18766); nil from a hub without the setting.
+        var orchestrationPolicy: String?
+        /// Experimental Agents Highlights tab switch (#18803, #18885); off by default, nil from an older hub.
+        var agentsHighlights: Bool?
         enum CodingKeys: String, CodingKey {
             case launcher, cwd, conversations, timezone, main, leaders, manager, dashboards
             case defaultPermissionMode = "default_permission_mode"
@@ -1804,6 +1811,9 @@ nonisolated struct APIClient: Sendable {
             case agentAutoNamingIntervalHours = "agent_auto_naming_interval_hours"
             case ownerReplyApproval = "owner_reply_approval", persistentOwnerActionCards = "persistent_owner_action_cards"
             case ownerReplyApprovalPhrases = "owner_reply_approval_phrases"
+            case memoryDreaming = "memory_dreaming"
+            case orchestrationPolicy = "orchestration_policy"
+            case agentsHighlights = "agents_highlights"
         }
 
         /// Whether conversation `id` is the built-in background supervisor (#5083): listed with the scheduled tasks'
@@ -1960,6 +1970,13 @@ nonisolated struct APIClient: Sendable {
         var ownerReplyApprovalPhrases: [String]?
         /// Dashboards (#15017): `{"dashboards": true}` turns them on.
         var dashboards: Bool?
+        /// Consolidate durable preferences into memory (#18472).
+        var memoryDreaming: Bool?
+        /// Task orchestration policy (`"guided"` / `"model_led"`, #18766).
+        var orchestrationPolicy: String?
+        /// Experimental Agents Highlights Labs switch with optimistic lock (#18803, #18885).
+        var agentsHighlights: Bool?
+        var expectedAgentsHighlights: Bool?
         enum CodingKeys: String, CodingKey {
             case launcher, timezone, notes, dashboards
             case machineID = "machine_id", mainTasksQuiet = "main_tasks_quiet", meetingAttendanceDefault = "meeting_attendance_default"
@@ -1977,7 +1994,16 @@ nonisolated struct APIClient: Sendable {
             case agentAutoNamingIntervalHours = "agent_auto_naming_interval_hours"
             case ownerReplyApproval = "owner_reply_approval", persistentOwnerActionCards = "persistent_owner_action_cards"
             case ownerReplyApprovalPhrases = "owner_reply_approval_phrases"
+            case memoryDreaming = "memory_dreaming"
+            case orchestrationPolicy = "orchestration_policy"
+            case agentsHighlights = "agents_highlights"
+            case expectedAgentsHighlights = "expected_agents_highlights"
         }
+    }
+    /// Server-ranked Agents Highlights projection (`GET /api/v1/agents/highlights`, #18803, #18885).
+    /// Decoded off the main actor; older hubs return 404.
+    func agentsHighlights() async throws -> AgentsHighlights {
+        try await getDecodedOffMain("/api/v1/agents/highlights", as: AgentsHighlights.self)
     }
     /// A sparse write of the assistant's settings: only the fields set are sent (Agent Follow-Up, #7005).
     func setAssistant(_ body: AssistantConfigBody) async throws -> AssistantState {

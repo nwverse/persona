@@ -284,6 +284,14 @@ func (s *Service) recheckQueuedDigestAtDetailed(ctx context.Context, to string, 
 	}
 	signals = mergeSignals(nil, signals)
 	for _, g := range signals {
+		if s.externalRunFollowUpPaused(ctx, g) {
+			continue // the outbox still owns the follow-up
+		}
+		if live, err := s.todoSignalLive(ctx, g); err != nil {
+			return msg, false, true, false
+		} else if !live {
+			continue
+		}
 		if t, ok := s.todoNow(g.Todo); ok && t.DoneAt == nil && g.Kind == sigNeedsYou {
 			if _, known := s.taskNeedsRecheck(ctx, t); !known {
 				return msg, false, true, false

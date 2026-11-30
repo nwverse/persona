@@ -186,6 +186,7 @@
   "preset": "Preset {tier}",
   "needs_group_another": "Another conversation",
   "handoff_wake_created": "New",
+  "handoff_wake_started": "Started",
   "handoff_wake_active": "Already active",
   "handoff_wake_continuation": "Continuation",
   "handoff_wake_resumed": "Resumed",
@@ -203,6 +204,7 @@
   "agent_idle": "Idle",
   "agent_stopped": "Stopped",
   "todo_chip": "To-do: {state}",
+  "source_from": "from {name}",
   "todo_waiting_merge": "Waiting to merge",
   "start_cause_connection_lost": "The connection to this computer dropped",
   "start_cause_offline": "This computer is offline",
@@ -237,5 +239,9 @@
   "overview_open_agent": "Agent",
   "overview_open_agent_label": "Open Agent for \"{title}\"",
   "overview_open_task_label": "Open task \"{title}\"",
-  "overview_standalone_agents": "Standalone Agents"
+  "overview_standalone_agents": "Standalone Agents",
+  "overview_summary_queued_one": "{count} queued",
+  "overview_summary_queued_other": "{count} queued",
+  "overview_queued_group": "Queued · {count}",
+  "overview_status_queued": "Queued"
 }

@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -328,6 +329,7 @@ func (s *Service) nodeInteraction(ctx context.Context, ix proto.Interaction) (pr
 	ix.NoHandBack = false
 	ix.OutwardWrite = ix.OutwardWrite && ix.Kind == proto.IxPermission
 	ix.DecisionClass = ""
+	ix.SenderOptions, ix.DefaultSender = nil, ""
 	if reservedCard(ix) {
 		return proto.Resolution{}, errReservedCard
 	}
@@ -1204,6 +1206,7 @@ func validateInteractionDecision(ix proto.Interaction, r proto.Resolution) error
 }
 
 var errInvalidEditedAnswer = errors.New("edited_text requires an editable permission card and a plain allow")
+var errInvalidSenderSelection = errors.New("selected_sender is invalid or unavailable for this card")
 
 // editedAnswerAllowed rejects an edit before its card or channel owner action is consumed. The node still has to
 // prove that the rewritten command has the same tool, gate, method, path and query; this checks only the answer envelope.
@@ -1211,8 +1214,55 @@ func editedAnswerAllowed(ix proto.Interaction, r proto.Resolution) bool {
 	if r.EditedText == "" {
 		return true
 	}
-	return ix.Kind == proto.IxPermission && ix.EditableText != "" && len(ix.Fields) == 0 &&
-		strings.TrimSpace(r.EditedText) != "" && r.PlainAllowWithEditedText()
+	if ix.Kind != proto.IxPermission || ix.EditableText == "" || len(ix.Fields) != 0 ||
+		!utf8.ValidString(r.EditedText) || strings.TrimSpace(r.EditedText) == "" ||
+		!r.PlainAllowWithEditedText() {
+		return false
+	}
+	if r.SelectedSender != "" && len(ix.SenderOptions) == 0 {
+		return false
+	}
+	if ix.ToolName == "message_send" && len(r.EditedText) > maxOutboundMessageBytes {
+		return false
+	}
+	return true
+}
+
+// validateSenderSelection enforces the strict SenderOptions whitelist before a
+// card or channel owner action is consumed. Invalid or disabled selections
+// return errInvalidSenderSelection (HTTP 400) while leaving the card pending.
+func validateSenderSelection(ix proto.Interaction, r proto.Resolution) error {
+	if len(ix.SenderOptions) == 0 {
+		if r.SelectedSender != "" {
+			return errInvalidSenderSelection
+		}
+		return nil
+	}
+	if r.Dismiss || r.Cancel || r.Allow == nil || !*r.Allow {
+		if r.SelectedSender != "" {
+			return errInvalidSenderSelection
+		}
+		return nil
+	}
+	if r.Always || r.Remembered {
+		return errInvalidSenderSelection
+	}
+	key := r.SelectedSender
+	if key == "" {
+		key = ix.DefaultSender
+	}
+	if key == "" {
+		return errInvalidSenderSelection
+	}
+	for _, opt := range ix.SenderOptions {
+		if opt.Key == key {
+			if opt.Disabled {
+				return errInvalidSenderSelection
+			}
+			return nil
+		}
+	}
+	return errInvalidSenderSelection
 }
 
 // resolve answers an interaction. A screen card acts right away and its error comes back (the dialog changed:
@@ -1272,8 +1322,14 @@ func (s *Service) resolveApprovedAt(ctx context.Context, id string, r proto.Reso
 	s.fleet.mu.Lock()
 	prepared := s.fleet.interactions[id]
 	ownerSession := ""
-	if prepared != nil && prepared.prepared != nil && !r.Cancel {
-		ownerSession = prepared.ix.SessionID
+	var engagedRef SessionRef
+	if prepared != nil {
+		if prepared.prepared != nil && !r.Cancel {
+			ownerSession = prepared.ix.SessionID
+		}
+		if !r.Cancel && !r.Dismiss {
+			engagedRef = SessionRef{MachineID: prepared.ix.MachineID, SessionID: prepared.ix.SessionID}
+		}
 	}
 	s.fleet.mu.Unlock()
 	var expectation *interactionExpectation
@@ -1281,14 +1337,22 @@ func (s *Service) resolveApprovedAt(ctx context.Context, id string, r proto.Reso
 		expectation = &interactionExpectation{createdAt: expected}
 	}
 	if prepared != nil && ownerActionProposal(prepared.ix) {
-		return s.resolveOwnerProposalAt(ctx, prepared.ix, r, ownerActionCardProof(prepared.ix, "app"), expectation)
+		err := s.resolveOwnerProposalAt(ctx, prepared.ix, r, ownerActionCardProof(prepared.ix, "app"), expectation)
+		if err == nil && engagedRef.MachineID != "" && engagedRef.SessionID != "" {
+			s.recordSessionUserMessage(ctx, engagedRef.MachineID, engagedRef.SessionID)
+		}
+		return err
 	}
 	if ownerSession != "" {
 		// The web route resolves prepared cards directly instead of through Action;
 		// preserve the same owner-activity notification as every other answer path.
 		s.ownerHeard(ownerSession)
 	}
-	return s.resolveAnswerAt(ctx, id, r, true, nil, approver, expectation)
+	err := s.resolveAnswerAt(ctx, id, r, true, nil, approver, expectation)
+	if err == nil && engagedRef.MachineID != "" && engagedRef.SessionID != "" {
+		s.recordSessionUserMessage(ctx, engagedRef.MachineID, engagedRef.SessionID)
+	}
+	return err
 }
 
 func (s *Service) resolveAnswer(ctx context.Context, id string, r proto.Resolution, remember bool, authorization *standingResolution,
@@ -1361,6 +1425,12 @@ func (s *Service) resolveActiveAnswer(ctx context.Context, id string, r proto.Re
 	if p != nil && !editedAnswerAllowed(p.ix, r) {
 		s.fleet.mu.Unlock()
 		return errInvalidEditedAnswer
+	}
+	if p != nil {
+		if err := validateSenderSelection(p.ix, r); err != nil {
+			s.fleet.mu.Unlock()
+			return err
+		}
 	}
 	if p != nil && p.ix.Kind == proto.IxElicitation && !r.Dismiss &&
 		r.Action != "accept" && r.Action != "decline" && r.Action != "cancel" {
@@ -2063,6 +2133,8 @@ func (s *Service) askHub(ctx context.Context, ix proto.Interaction) (proto.Resol
 	if reservedCard(ix) {
 		return proto.Resolution{}, errReservedCard
 	}
+	// SenderOptions and DefaultSender are populated exclusively by manager-internal toolMessageSend.
+	ix.SenderOptions, ix.DefaultSender = nil, ""
 	if ix.ID == "" {
 		ix.ID = "ix_" + randomHex(6)
 	}

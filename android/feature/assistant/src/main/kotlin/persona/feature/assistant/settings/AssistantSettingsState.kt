@@ -8,6 +8,7 @@ import persona.core.contracts.Machine
 import persona.core.contracts.api.AssistantConfig
 import persona.core.contracts.api.AssistantConfigUpdate
 import persona.core.contracts.api.AutoSupervisionMode
+import persona.core.contracts.api.OrchestrationPolicy
 import persona.core.contracts.api.StandingMemoryBytes
 import persona.core.contracts.api.AssistantManagement
 import persona.core.contracts.api.AssistantRefused
@@ -383,6 +384,17 @@ internal class AssistantSettingsState(
         if (!ok) set { copy(config = this.config?.copy(mainSupervisesOwnTasks = !on)) }
     }
 
+    /** Task orchestration policy (#18766): confirmed by hub echo. */
+    suspend fun setOrchestrationPolicy(policy: OrchestrationPolicy) {
+        val config = state.value.config ?: return
+        val current = config.effectiveOrchestrationPolicy ?: return
+        if (state.value.busy || current == policy || policy !in OrchestrationPolicy.OPTIONS) return
+        confirmConfigUpdate(
+            AssistantConfigUpdate(orchestrationPolicy = policy),
+            SettingsText(R.string.assistant_settings_orchestration_policy_unconfirmed),
+        ) { it.effectiveOrchestrationPolicy == policy }
+    }
+
     /** Automatic supervision messages (#16475): confirmed by hub echo; older hubs write the boolean switch. */
     suspend fun setAutoSupervisionMode(mode: AutoSupervisionMode) {
         val config = state.value.config ?: return
@@ -407,6 +419,17 @@ internal class AssistantSettingsState(
             AssistantConfigUpdate(memoryExtensionStandingBytes = bytes),
             SettingsText(R.string.assistant_settings_standing_memory_unconfirmed),
         ) { it.memoryExtensionStandingBytes == bytes }
+    }
+
+    /** Consolidate durable preferences from the idle main chat into memory (#18472): confirmed by hub echo. */
+    suspend fun setMemoryDreaming(on: Boolean) {
+        val config = state.value.config ?: return
+        val current = config.memoryDreaming ?: return
+        if (state.value.busy || current == on) return
+        confirmConfigUpdate(
+            AssistantConfigUpdate(memoryDreaming = on),
+            SettingsText(R.string.assistant_settings_memory_dreaming_unconfirmed),
+        ) { it.memoryDreaming == on }
     }
 
     private suspend fun confirmConfigUpdate(

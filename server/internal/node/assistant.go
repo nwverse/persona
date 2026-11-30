@@ -20,7 +20,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/cachewarm"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
@@ -42,7 +41,7 @@ import (
 // default the model's own window. Every conversation follows what the launcher declares (#3066:
 // CLAUDE_CODE_AUTO_COMPACT_WINDOW, CLAUDE_CODE_MAX_CONTEXT_TOKENS, a managed launcher's CompactWindow / MaxContext /
 // model window), else the model; only the main conversation and the leader conversations on a managed launcher are held
-// to the manager's assistant.main_compact_window when that is smaller (#7314, #15318, assistant_compaction_policy.go).
+// to the manager's assistant.main_compact_window when the launcher declares no smaller one (#7314, #15318).
 // Codex alike with model_auto_compact_token_limit. Claude Code's own idle compaction only runs in interactive sessions,
 // so a process about to be let go with more than 75% of its window in context (the declared one, else the one Claude
 // Code reports; assistantIdleCompact until either is known) is sent /compact first, while its cache is still warm: the
@@ -75,7 +74,8 @@ var errAssistantOriginUnknown = errors.New("manager origin attestation unavailab
 var errAssistantOriginBusy = errors.New("conversation origin changed while the previous assistant process is busy")
 
 type assistantProc struct {
-	cacheProxy *cachewarm.Proxy
+	cacheProxy assistantCacheProxy
+	runner     *runnerProcess
 	id         string
 	agent      string // "claude" (stream-json) or "codex" (app-server, assistant_codex.go)
 	cx         *codexConn
@@ -116,6 +116,9 @@ type assistantProc struct {
 	effort      string
 	model       modelExecution
 	fingerprint string
+	// procKey is processKey of what it was started with: a send with the same one and another model or effort goes in
+	// live (assistant_live_switch.go).
+	procKey string
 	// turnRecovery belongs to the turn currently answering on this process. A newer request may cancel the
 	// conversation-map entry, but must not rewrite this older turn's retry budget before its result arrives.
 	turnRecovery *assistantTurnRecovery
@@ -539,13 +542,14 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		if !valid {
 			return "", errAssistantRecoveryCancelled
 		}
+		restart = restart || p.cacheWarmTripped()
 		if restart {
 			if p == nil {
 				return "", errAssistantRecoveryTasks
 			}
 			// A successful explicit empty list is the only proof that a restart kills no background work.
 			if p.cx != nil {
-				p.cx.syncTasks()
+				p.cx.syncTasks(ctx)
 			} else if p.agent == "claude" {
 				p.syncClaudeTasks(ctx)
 			}
@@ -1018,6 +1022,12 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	if p != nil && p.alive() && p.agent != agent {
 		return "", errors.New("换到另一种 Agent 需要新建对话")
 	}
+	if p.cacheWarmTripped() {
+		if !n.recycleTrippedCacheWarm(p, restartForRecovery) {
+			return "", cacheWarmBusy(ctx)
+		}
+		p = nil
+	}
 	// A round of the background supervisor resumes at the end of its first turn, in a new process (assistant_round.go):
 	// the idle one stops once it settled, and the round gets the whole snapshot, the earlier ones being out of its
 	// context. One that began to work meanwhile (a turn Claude Code started on its own) takes the round as before.
@@ -1064,11 +1074,22 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	if proto.IsExternalLauncher(launcher) && p != nil && p.alive() && !otherTools && !restartForRecovery && !p.needsRestartFor(want) && !p.instructionsStale() && !categoriesStale {
 		execution = pinExternalExecution(p, launcher, execution)
 	}
+	if p != nil && !otherTools && !restartForRecovery && !p.needsRestartFor(want) && !p.instructionsStale() && !categoriesStale && !n.toolSearchStale(p) {
+		n.liveSwitch(ctx, p, launcher, execution) // L0: only the model or effort changed, into the running process
+	}
 	executionChanged := p != nil && (p.launcher != launcher || p.fingerprint != n.executionFingerprint(launcher, execution) || n.tuiEffortStale(p, execution))
 	if p != nil && (!p.alive() || executionChanged || p.needsRestartFor(want) || p.instructionsStale() || otherTools || n.toolSearchStale(p) || categoriesStale) {
+		if !restartForRecovery {
+			p.refreshIdleCodexTasks(ctx)
+		}
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		turnRunning := p.cx != nil && p.cx.turn() != ""
 		p.mu.Lock()
 		originChanged := assistantOriginToolPolicy(p.origin) != assistantOriginToolPolicy(origin) ||
 			assistantOriginToolPolicy(p.model.Origin) != assistantOriginToolPolicy(origin)
+		roleChanged := p.model.SupervisionInstructions != execution.SupervisionInstructions
 		active := p.busy || len(p.tasks) > 0
 		if originChanged {
 			// The old built-in policy must also survive compactions and accepted or queued input that has not started a turn.
@@ -1089,7 +1110,13 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			// may have gone quiet by now. A round kept for another reason (no anchor) needs every tool like any message.
 			active = p.workingLocked() || joins
 		}
-		roleChanged := p.model.SupervisionInstructions != execution.SupervisionInstructions
+		if roleChanged && p.cx != nil && !p.busy && !p.compacting && !p.manual && !turnRunning && !slices.ContainsFunc(p.written, p.holdsLocked) && !(otherTools && joins) && len(p.tasks) > 0 {
+			// Codex background terminals never wake the conversation on completion, and the session is already reported
+			// idle once its turn ends. Refusing a supervision role change while a background terminal lingers leaves
+			// the conversation permanently deadlocked (HTTP 409) with no Stop action and no way to send a turn to end it.
+			active = false
+		}
+		cleanCodexTasks := p.cx != nil && len(p.tasks) > 0
 		p.mu.Unlock()
 		alive := p.alive()
 		if otherTools && !active && alive && !restartForRecovery {
@@ -1138,8 +1165,15 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			}
 			p.mu.Unlock()
 		} else {
+			if err := ctx.Err(); err != nil {
+				return "", err
+			}
 			if otherTools && alive {
 				n.logf("assistant %s: started with a supervision round's tools: restarted with every tool for this message", short(id)) // settled, or a recovery's restart
+			}
+			if cleanCodexTasks && alive {
+				n.logf("assistant %s: cleaning lingering Codex background terminals before restarting", short(id))
+				p.cx.cleanBackgroundTerminals(context.WithoutCancel(ctx))
 			}
 			n.stopAssistantProcess(id) // model switch, dead process, bypassPermissions (start-only), new instructions or tools: resume in a fresh one
 			n.rememberTasks(id, nil)
@@ -1220,6 +1254,17 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	n.persistModes(id, mode, effort, callerModeExplicit && origin != originInbox && guest == nil) // after saving state, including defaults filled on resume
 	if err := n.idleCompactBeforeInput(ctx, p); err != nil {
 		return "", err
+	}
+	// Idle compaction can trip the proxy while this send is waiting for its result. Only /compact reached the old CLI.
+	if p.cacheWarmTripped() {
+		if !n.recycleTrippedCacheWarm(p, restartForRecovery) {
+			return "", cacheWarmBusy(ctx)
+		}
+		p, err = n.spawnAssistantWith(id, cwd, launcher, n.transcriptPath(id) != "", false, round, execution)
+		if err != nil {
+			return "", err
+		}
+		fresh = true
 	}
 	n.noteAssistantRecoveryProcess(ctx, p)
 	if !hasInput && p.cx != nil {
@@ -1799,6 +1844,13 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 			if !recovering {
 				n.notifySessionsSoon() // not here on the reader: a long build held up the control answers a send waits on
 				go n.checkTurnUsage(p, ev.IsError && promptTooLong(ev.Result))
+				if p.cacheWarmTripped() {
+					go func() {
+						n := p.ownerOr(n)
+						defer n.assistantLife.lock(p.id)()
+						n.recycleTrippedCacheWarm(p, false)
+					}()
+				}
 			}
 		}
 	}

@@ -27,8 +27,11 @@ vi.mock("../lib/api", async (orig) => ({
   api: (path: string, init?: unknown) => api(path, init),
 }));
 
-const { dropTodo, getState } = await import("../lib/store");
+const { dropTodo } = await import("../features/todos/todo-actions");
+const { getState } = await import("../lib/store");
 const { TodosView } = await import("./Todos");
+const { HandoverDialog } = await import("../features/todos/dialogs/lazy-dialogs");
+await HandoverDialog.preload();
 const { Toasts } = await import("../ui/atoms");
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;

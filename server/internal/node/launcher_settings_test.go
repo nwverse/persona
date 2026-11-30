@@ -877,3 +877,74 @@ printf '%s\n' "$settings"
 		}
 	}
 }
+
+// A managed gateway launcher that serves Claude IDs (its own Model is one): the tier's explicit Claude model is the
+// one the start runs, while a start that names none falls back to the non-Claude dispatch model. The hub marks a
+// tier's model explicit (assistant applyStartTier) so control.go hands it through as requested.
+func TestClaudeGatewayKeepsExplicitClaudeModel(t *testing.T) {
+	home := t.TempDir()
+	n := &Node{home: home, dir: filepath.Join(home, ".persona")}
+	launcher := proto.ManagedLauncher{Name: "claude-gateway", BaseURL: "https://gateway.example.com", Model: "claude-opus-5-5"}
+	n.setManaged([]proto.ManagedLauncher{launcher})
+	shared, err := n.mergeManagedSettings(launcher.Name, launcher, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ name, requested, want string }{
+		{"explicit tier model", "claude-opus-5-5", "claude-opus-5-5"},
+		{"no model", "", "deepseek-chat"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path, selected, err := n.claudeModelAliasSettings(t.Context(), launcher.Name, home, shared, nil, tc.requested)
+			if err != nil {
+				t.Fatal(err)
+			}
+			env := readSettings(t, path)["env"].(map[string]any)
+			if selected != tc.want || env["ANTHROPIC_MODEL"] != tc.want {
+				t.Fatalf("selected %q, ANTHROPIC_MODEL %v, want %q", selected, env["ANTHROPIC_MODEL"], tc.want)
+			}
+		})
+	}
+}
+
+// A preset start that reaches the node without explicit_model (an older hub, or a start path that does not mark it)
+// on a gateway launcher whose own default is a Claude ID: the per-start settings run the preset's model, never the
+// non-Claude dispatch fallback the gateway does not serve. A gateway with a non-Claude default still drops a
+// defaulted Claude ID for its own dispatch model.
+func TestClaudeGatewayTierStartKeepsPresetModel(t *testing.T) {
+	aliases := proto.ModelAliases{"opus_model": "claude-opus-5-5[1m]", "sonnet_model": "claude-sonnet-5-5[1m]"}
+	for _, tc := range []struct {
+		name, launcherModel, want string
+		execution                 modelExecution
+	}{
+		{"fast tier", "claude-opus-5-5[1m]", "claude-sonnet-5-5[1m]", modelExecution{Model: "claude-sonnet-5-5[1m]"}},
+		{"dev tier", "claude-opus-5-5[1m]", "claude-opus-5-5[1m]", modelExecution{Model: "claude-opus-5-5[1m]"}},
+		{"explicit model", "claude-opus-5-5[1m]", "claude-sonnet-5-5", modelExecution{Model: "claude-sonnet-5-5", ExplicitModel: "claude-sonnet-5-5"}},
+		{"non-Claude gateway default", "provider/default-model", "provider/default-model", modelExecution{Model: "claude-sonnet-5-5[1m]"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			n := &Node{home: home, dir: filepath.Join(home, ".persona")}
+			launcher := proto.ManagedLauncher{Name: "gateway", BaseURL: "https://gateway.example.com", Model: tc.launcherModel}
+			n.setManaged([]proto.ManagedLauncher{launcher})
+			shared, err := n.mergeManagedSettings(launcher.Name, launcher, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			managed, managedHere := n.managedLauncher(launcher.Name)
+			requested := claudeAliasRequest(tc.execution, managed, managedHere)
+			path, selected, err := n.claudeModelAliasSettings(t.Context(), launcher.Name, home, shared, aliases, requested)
+			if err != nil {
+				t.Fatal(err)
+			}
+			settings := readSettings(t, path)
+			env := settings["env"].(map[string]any)
+			if selected != tc.want || settings["model"] != tc.want || env["ANTHROPIC_MODEL"] != tc.want {
+				t.Fatalf("selected %q, model %v, ANTHROPIC_MODEL %v, want %q", selected, settings["model"], env["ANTHROPIC_MODEL"], tc.want)
+			}
+			if tc.launcherModel != "provider/default-model" && (selected == "deepseek-chat" || env["ANTHROPIC_MODEL"] == "deepseek-chat") {
+				t.Fatal("a Claude gateway start fell back to the non-Claude dispatch model")
+			}
+		})
+	}
+}

@@ -22,7 +22,9 @@ aliases and the ledger), `execution_project.go` (tiers and picks), `execution_la
 A channel has a kind (`proto.ChannelKind`):
 
 - `native`: a runtime's own sign-in on a computer (a subscription login). Named `native:<runtime>`; a computer has it
-  when its launcher list shows the runtime's own launcher.
+  when its launcher list shows the runtime's own launcher, or for Claude Code (`native:claude`) whenever the computer
+  reports `claude_version` (matching #4660, because a node omits plain `claude` from its launcher list when the shell
+  defines another Claude launcher).
 - `managed`: a gateway or API connection Persona keeps: one key, one set of headers, one proxy and one device scope,
   shared by every runtime that speaks one of its protocols. Kept in `execution.channels` (key and headers sealed,
   re-sealed by the key rotation). Every Persona-managed launcher of its own (not folded into a channel yet) is also
@@ -44,7 +46,7 @@ A managed channel declares:
   `<model>-<level>`), and per protocol an edge: `native`, `bridged_stable` or `bridged_experimental`, with an optional
   wire model id, effort transport and warnings.
 - `model_policy`: `fixed` runs only the listed models; `passthrough` runs any id and the list is a recommendation;
-  `discover` (a path, protocol and refresh) is reserved for reading the list from the gateway. A channel with no
+  `discover` (a path, protocol and refresh) reads the gateway list on explicit refresh or an opted-in save. A channel with no
   policy is `passthrough` when it lists no models and `fixed` when it lists some, as before the field existed.
 - its usage source (`quota`: a gateway source and the `claude` or `codex` provider).
 
@@ -115,6 +117,51 @@ Both sealed fields are listed in `db.SealedSettings` (for the catalog and the le
 them; the `credential` object holds nothing secret. None of this is a database migration: `execution.channels` is a
 JSON setting.
 
+### New Agent start boundary
+
+`POST /api/v1/sessions` accepts top-level `runtime` and `channel` alongside `model` and `effort`. The Hub relays them;
+the manager validates and projects the spec before applying Agent defaults. An explicit spec wins over an optional
+legacy launcher. The client never needs the alias catalog to submit the selection. The manager supplies the alias
+for older nodes and carries the canonical identity in `exec`; the old SDK `runtime` hint does not reach the node.
+Unknown explicit channels or runtimes are refused rather than silently using a previous launcher.
+
+`POST /assistant/conversations` and the typed `assistant.start` bus request also accept `runtime` and `channel`.
+Persona and Space fresh drafts resolve their explicit route before applying defaults, refuse an unavailable route,
+and keep its canonical spec for later turns. An explicit route supersedes a cleared main conversation's carried pick;
+launcher-only starts retain their existing compatibility behavior.
+
+### Model discovery
+
+Audience: people configuring a connection in Settings › Models › Connections. The model selector keeps recommended
+models and, for a passthrough channel, accepts any model ID. Fixed channels still accept only their configured list.
+The saved channel's Refresh models action performs one Hub request; it never runs while sending a conversation turn.
+An unlisted UI `default` placeholder inherits the target route's model. Codex terminal arguments and shared-daemon
+`thread/start` parameters also discard this placeholder, while preserving a concrete launcher model.
+
+`model_policy.discover` selects a `path` (normally `/v1/models`) and optional endpoint
+`protocol`; `refresh: "save"` also fetches on an explicit channel save, while omitted or `"manual"` fetches only on
+request. Other refresh values are rejected. The standard model path retains the endpoint's API prefix without doubling `/v1`; other explicit paths are
+origin-relative. The Hub uses that endpoint's address, the channel's decrypted stored key,
+headers and proxy; it never resolves a secret-provider reference for discovery. Redirects are refused. A fetch has a
+15-second total timeout, 16-page limit, 4 MiB total response limit and 256 unique-model limit. Requests send `limit=100`
+and the preceding page's `last_id` as `after_id`; a missing, repeated or cycling cursor fails the whole refresh.
+
+Standard `{data: [{id}]}` lists work without additional metadata. Optional `display_name`, `family`, `protocols`,
+`max_input_tokens`, `max_tokens`, `capabilities` and `effort` enrich the existing channel `models` list. Unknown fields
+are ignored; missing capabilities and edges remain unknown and use the channel/runtime defaults. Effort metadata
+is capped at 16 distinct levels and model-ID-sized suffix templates, so expanding optional metadata cannot bypass
+the response-size bound. `bridged` protocols
+are experimental bridges. Effort suffixes expand `{id}` and `{level}`. Models remain in `ChannelConfig.models` and
+`ChannelSupply.models`; `ModelPolicy` describes how this one list is used, rather than duplicating the list.
+
+A successful complete fetch merges into `models` and records `model_policy.discovered_at`. Existing configured fields
+are manual overrides; later edits remain owned by the user even if they once matched discovery. Capability objects,
+edges and effort mappings are whole-field overrides because their wire representation has no per-value presence bits.
+Unlisted manual models remain available. The previous upstream snapshot and field ownership stay private to the
+stored channel and rollback ledger. Failures leave the saved list, timestamp and revision unchanged. Concurrent saves
+win over a stale in-flight refresh (409). A successful refresh moves the catalog revision, while the process revision
+and credential fingerprint stay unchanged, so no running process restarts.
+
 ### Changes never stop a running session
 
 Saving, deleting or rolling back a channel only updates the records and their revision and tells the computers, as a
@@ -149,8 +196,10 @@ So Claude Code declares `["model", "effort"]`; an effort a channel takes as a mo
 ## Computer readiness
 
 What a computer has is what the hub last saw there, without asking the node: the runtimes and channels of its
-launcher list, and the managed channels whose device scope includes it. A computer that has not synced yet is
-`known: false`.
+launcher list, built-in `claude` (`native:claude`) whenever the computer reports `claude_version` (and no managed
+launcher took the name `claude`), and the managed channels whose device scope includes it. A computer that has not
+synced its launcher list yet is `known: false`, though combinations already established from `claude_version` (such as
+`native:claude`) still validate without a `readiness_unknown` notice.
 
 ## ValidateCombination
 
@@ -176,17 +225,52 @@ beside `<model>`) is the wire model's suffix and no effort of the runtime's own 
 `execDecl.resolve` first fills an empty runtime or channel with the best runnable pair of runtimes × channels
 (silent before noticed, then by edge tier, then by name); `alternatives` walk the same pairs.
 
-## Records that name a launcher
+## Execution identity
 
-A model profile's tier and its candidates, and a conversation's pick, keep `launcher` and may also keep `runtime` and
-`channel`:
+The spec is what a record runs: a conversation's pick, a model profile's tier and each of its candidates, a
+`conversations_switch` target, a logical switch request (`logicalSwitchRequest`) and a logical segment
+(`conversation_segments.runtime` / `channel`, beside `model` and `effort`) keep the four dimensions, the model
+**canonical**. A launcher is only the alias that runs a (runtime, channel) pair on a computer.
 
-- Given without a launcher, a save fills the alias that runs them (`projectTiers`, `projectPick`); a combination that
-  can't run is refused with the blocking reason.
-- Given with a launcher, the launcher wins.
-- At dispatch, a candidate that keeps a runtime and channel whose launcher no longer runs them (an alias renamed, a
-  channel rebound) runs on the alias that does now (`reprojectCandidates`).
-- A record with neither is read and written exactly as before.
+- **Coming in** (`projectSpec`): a record that names a runtime or a channel is that spec, its empty dimensions filled
+  as the hub would run it, and its launcher is the alias that runs them; given with a launcher too, the dimensions win.
+  A combination that can't run is refused with the blocking reason, and a pair no alias runs with
+  `err_no_alias`. A record that names only a launcher (an older client, `personad launch`, a record from before) is
+  read once, there, as the spec its alias stands for. A launcher no declaration stands for (an external adapter, a
+  computer's own) is kept as it is.
+- **Going out** (`execTurnOf`): a turn on a spec is sent to its computer with `exec` (`proto.ExecTurn {spec,
+  wire_model, wire_effort}`) and, beside it, the alias as `launcher`, the upstream's id as `model` (a suffixed effort
+  folded in) and the runtime's `effort` (none when folded), which is all an older computer reads. The node runs the
+  wire model and keeps the spec (`modelExecution.Exec`); `exec` is not part of the execution fingerprint. The same goes
+  for a switch's target segment (`assistant.segment.prepare` / `receipt`) and every input that segment runs.
+- At dispatch, a candidate that keeps a runtime and channel runs on the alias that runs them now
+  (`reprojectCandidates`), whatever launcher it was saved with.
+- Clients never fall back to the launcher a chat ran before: the Web sends the spec with the catalog's alias for it,
+  or none (`pickOfSpec`); a form that starts by launcher takes no spec without an alias.
+
+## Switch levels
+
+Changing what a conversation runs on is classified once, on the hub, by `classifySwitch` (`assistant/switch_level.go`)
+from the dimensions that change; clients only show the result (`switch_level` on `POST /api/v1/execution/validate`
+given `from`):
+
+| Level | When | What happens |
+|---|---|---|
+| `live` (L0) | same computer, runtime and channel, and every dimension that changes is in the runtime's `live_switch` (an effort carried as a model id suffix counts as the model) | the running process takes it for the next turn: no restart, no compaction, no summary, no new segment. Claude Code gets `set_model` (a refused probe falls back to a restart) and `apply_flag_settings {effortLevel}`; Codex takes both with each `turn/start` (`node/assistant_live_switch.go`) |
+| `resume` (L1) | same computer and runtime, and another channel of a protocol it speaks with `resume_across_channel`, or a change it does not switch live | the process restarts with `--resume` on the **same** session id: no `ConversationSwitch` segment, no `preparing` stage, no summary, the epoch kept |
+| `handoff` (L2) | another computer or runtime, a runtime that can't resume on the new channel, an external adapter, another permission mode, or an execution the declarations can't say | the only path that makes a summary and a new segment (`beginLogicalSwitch`) |
+
+`conversations_switch`, the usage-limit fallback and its return go through the classifier: a `live` or `resume` item
+is applied as the conversation's pick (`runConversationSwitchInPlace`) and records its `level`, so the epoch it
+leaves is the one it ran on (`epochAfter`); only a `handoff` begins the next epoch. The fences that guard a switch
+compare executions as the declarations read them (`sameExecutionNow`): a session row's wire model (`g-xhigh`) and a
+kept canonical target (`g` at `xhigh`) are the same execution.
+
+A computer keys its processes by what they were started with. The hub sends each managed launcher a `proc_rev`
+beside its `rev`: everything `rev` follows except the model list (`storedLauncher.procRev`), so editing a channel's
+models restarts nothing, while a rotated key or another address restarts only the processes on it. A node keeps a
+process's `ProcFingerprint` apart from the model fingerprint and restarts only when the former changes; an older hub
+without `proc_rev` keeps the whole-entry key, as before.
 
 ## Usage source
 
@@ -197,7 +281,9 @@ accounts, and the model under the channel's `quota_pool` name for it when it dec
 ## Last known good
 
 When a turn ends without an error on a launcher, the conversation's execution is kept as its last known good
-(`assistant.last_good_specs`, at most 512, the same one rewritten at most hourly). `POST …/model/restore` makes it the
+(`assistant.last_good_specs`, at most 512, the same one rewritten at most hourly): the spec its launcher alias stands
+for, the model canonical, and no launcher. A turn on a launcher no declaration stands for keeps nothing, and a record
+kept before specs (no runtime or channel) cannot be restored. `POST …/model/restore` makes it the
 conversation's pick with every check a pick gets: like any pick, it stops nothing that runs and the next message runs
 on it.
 
@@ -209,10 +295,11 @@ on it.
 | `PUT /api/v1/execution/channels/{name}` | `ChannelConfig` plus optional `revision` (409 when the catalog moved on); `{ok, channel, revision}`. `api_key` is the key itself, `api_key_reference` a reference read once ("Channel credentials"). Full role. |
 | `DELETE /api/v1/execution/channels/{name}?revision=` | `{ok, revision}`; 404 for an unknown channel. Full role. |
 | `POST /api/v1/execution/channels/rollback` | `{revision?}`; `{ok, revision}`; 404 with no such point. Full role. |
+| `POST /api/v1/execution/channels/{name}/refresh-models` | `{revision?}`; `{ok, revision}`. Full role; 404 if absent, 409 if stale, 400 on discovery failure with the old list kept. |
 | `POST /api/v1/execution/channels/{name}/rotate-key` | `{revision?}`; `{ok, channel, revision, changed}`; 400 for a key typed in, 404 for an unknown channel, 409 / 503 `launcher_key_unresolved` when the provider does not answer ("Channel credentials"). Full role. |
-| `GET /api/v1/execution/catalog?machine=` | `ExecutionCatalog {runtimes, channels, machines, aliases, combinations?}`; with `machine`, every alias's verdict there |
+| `GET /api/v1/execution/catalog?machine=` | `ExecutionCatalog {runtimes, channels, machines, aliases, verdicts?}`; `aliases` read-only; with `machine`, every runtime × channel pair's verdict there, per listed model and effort |
 | `POST /api/v1/execution/validate` | `ExecutionValidateRequest {spec, machine?}` → `CombinationVerdict` |
-| `PUT /api/v1/assistant/conversations/{id}/model` | also takes `runtime` and `channel` (with or without `launcher`); `model_pick` carries them back |
+| `PUT /api/v1/assistant/conversations/{id}/model` | takes `runtime` and `channel` (the launcher optional, the dimensions win); `model_pick` carries the spec and its alias back ("Execution identity") |
 | `GET /api/v1/assistant/conversations/{id}/model/last-good` | `{last_good: LastGoodSpec \| null}` |
 | `POST /api/v1/assistant/conversations/{id}/model/restore` | `{ok, model_pick, last_good}`; 404 when none is kept. Full role. |
 

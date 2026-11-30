@@ -67,7 +67,6 @@ struct AssistantView: View {
     /// Health's own pick with several managers: its conversations are the default's, whichever manager the page shows.
     @State private var healthLauncher: String?
     @State private var healthModel: String?
-    @State private var showProfile = false
     @State private var showKnowledge = false
     @State private var showRoutines = false
     @State private var showTodos = false
@@ -183,7 +182,7 @@ struct AssistantView: View {
                                 },
                                 newConversation: { newConversation(); drawer.close(); if places { leavePlace() } },
                                 // The iPad's column: places, each keeping its stack (`show`, docs/design/sidebar-navigation.md).
-                                openProfile: places ? { show(.profile) } : { drawer.close(); showProfile = true },
+                                openProfile: places ? { show(.profile) } : { drawer.close(); navPath.wrappedValue.append(AssistantProfileRootRoute()) },
                                 openRoutines: places ? { show(.routines) } : { drawer.close(); showRoutines = true },
                                 openKnowledge: places ? { show(.knowledge) } : { drawer.close(); showKnowledge = true },
                                 openSettings: places ? { model.shellSettings = true }
@@ -260,7 +259,7 @@ struct AssistantView: View {
 
     /// Nothing pushed on the page: the sidebar's drag only works here (pushed pages have their own back swipe).
     private var atRoot: Bool {
-        var pushed = showProfile || showKnowledge || showRoutines || showTodos || openedExtension != nil || showHealth || showRecordings
+        var pushed = showKnowledge || showRoutines || showTodos || openedExtension != nil || showHealth || showRecordings
             || openedSpace != nil
             || !navPath.wrappedValue.isEmpty
         #if DEBUG
@@ -329,7 +328,6 @@ struct AssistantView: View {
     /// The root with its top bar, the lift layer and the pages it pushes: split from `stack` for Xcode 26.0 (#5333).
     private var dressedRoot: some View {
         AnyView(rootPage)
-        .navigationDestination(isPresented: $showProfile) { AssistantProfileView() }
         .navigationDestination(isPresented: $showKnowledge) { KnowledgeView() }
         .navigationDestination(isPresented: $showRecordings) {
             RecordingsPage()
@@ -389,7 +387,7 @@ struct AssistantView: View {
                             // space's past ones (#4329); elsewhere the assistant's.
                             newConversation: newFromTopBar,
                             openKnowledge: { if placesByValue { show(.knowledge) } else { showKnowledge = true } },
-                            openProfile: { if placesByValue { show(.profile) } else { showProfile = true } })
+                            openProfile: { if placesByValue { show(.profile) } else { navPath.wrappedValue.append(AssistantProfileRootRoute()) } })
             #if os(iOS)
             .liftBlur(host: liftHost)
             #endif
@@ -416,12 +414,17 @@ struct AssistantView: View {
     private var routed: some View {
             // Erased here and in `dressedRoot` (#6735): unoptimized, this getter reserved a stack slot for every
             // modifier below, each holding the whole page (375 KB of an iPhone's 1 MB main-thread stack).
-            AnyView(dressedRoot)
+            let fullAgent = TasksStore.shared.fullAgent
+            let detailTask = TasksStore.shared.detailTask
+            let detailAgent = TasksStore.shared.detailAgent
+            // Name the observed values once so the compiler does not re-infer the shared store through each modifier.
+            let observedTasks = (fullAgent: fullAgent, hasDetail: taskDetailByValue && (detailTask != nil || detailAgent != nil))
+            return AnyView(dressedRoot)
             // A task's card in the conversation, or Full Screen in an agent's sheet (TasksStore.expand): its page pushed
             // here, a drill-down from the conversation in every layout (#9971). In the Sidebar layout too it is pushed, not
             // made a root (a root is what the sidebar picks, #8359): it has Back to the conversation, and the sidebar's
             // selection stays on the conversation.
-            .onChange(of: TasksStore.shared.fullAgent, initial: true) { _, key in
+            .onChange(of: observedTasks.fullAgent, initial: true) { _, key in
                 guard let key else { return }
                 TasksStore.shared.fullAgent = nil
                 navPath.wrappedValue.append(key)
@@ -429,7 +432,7 @@ struct AssistantView: View {
             // A task's detail asked for (a "Sent to" line, a card's task, a dispatch link): in the Sidebar layout's page a
             // value on its path, so it belongs to the root it was opened on (#13156). Pushed by view from the conversation
             // (`detailPresentation`), a pick in the sidebar replaced the root under it and the page stayed in front.
-            .onChange(of: taskDetailByValue && (TasksStore.shared.detailTask != nil || TasksStore.shared.detailAgent != nil),
+            .onChange(of: observedTasks.hasDetail,
                       initial: true) { _, asked in
                 guard asked, let route = TasksStore.shared.takeDetail() else { return }
                 navPath.wrappedValue.append(route)
@@ -477,6 +480,7 @@ struct AssistantView: View {
                 let current = embedded ? unified?.shownPlace : places.current
                 if let page = current?.navigationPage, hidden.contains(page) { leavePlace() }
                 if hidden.contains(.todos) { showTodos = false }
+                if hidden.contains(.routines) { showRoutines = false }
             }
             #endif
             .onChange(of: model.assistantManagerID) {
@@ -516,16 +520,34 @@ struct AssistantView: View {
                     }
                 }
                 try? await Task.sleep(for: .milliseconds(300)) // after their own going back
-                switch UserDefaults.standard.string(forKey: "openAssistantPage") {
-                case "avatars": showAvatars = true
-                case "knowledge": showKnowledge = true
-                case "todos": showTodos = true
-                case "health": showHealth = healthShellPage != nil
-                // `-openAssistantPage space:<slug>`: that space's home; `space-new`: the new space form (screenshots).
-                case .some(let p) where p.hasPrefix("space:"): present(.space(String(p.dropFirst("space:".count))))
-                case "space-new": present(.newSpace)
-                case .some(let p) where p != "assistant": showProfile = true
-                default: break
+                if d.string(forKey: "tab") != "settings" {
+                    switch d.string(forKey: "openAssistantPage") {
+                    case "avatars": showAvatars = true
+                    case "knowledge": showKnowledge = true
+                    case "todos": showTodos = true
+                    case "health": showHealth = healthShellPage != nil
+                    // `-openAssistantPage space:<slug>`: that space's home; `space-new`: the new space form (screenshots).
+                    case .some(let p) where p.hasPrefix("space:"): present(.space(String(p.dropFirst("space:".count))))
+                    case "space-new": present(.newSpace)
+                    case .some(let p) where p != "assistant":
+                        #if os(iOS)
+                        if embedded, let unified {
+                            show(.profile)
+                            if let sub = AssistantProfileRoute(debugPage: p) { navPath.wrappedValue.append(sub) }
+                        } else {
+                            var next = navPath.wrappedValue
+                            if placesByValue { next.append(ShellRoute.profile) } else { next.append(AssistantProfileRootRoute()) }
+                            if let sub = AssistantProfileRoute(debugPage: p) { next.append(sub) }
+                            navPath.wrappedValue = next
+                        }
+                        #else
+                        var next = navPath.wrappedValue
+                        if placesByValue { next.append(ShellRoute.profile) } else { next.append(AssistantProfileRootRoute()) }
+                        if let sub = AssistantProfileRoute(debugPage: p) { next.append(sub) }
+                        navPath.wrappedValue = next
+                        #endif
+                    default: break
+                    }
                 }
                 // `-openShellPage inbox|machines|routines|knowledge|profile` (the new shell): that page pushed.
                 let atRoot = (navPath.wrappedValue.count, showRecordings)
@@ -639,7 +661,7 @@ struct AssistantView: View {
             }
             switch page {
             case .newConversation: newConversation()
-            case .profile: if placesByValue { navPath.wrappedValue.append(ShellRoute.profile) } else { showProfile = true }
+            case .profile: if placesByValue { navPath.wrappedValue.append(ShellRoute.profile) } else { navPath.wrappedValue.append(AssistantProfileRootRoute()) }
             case .routines: if placesByValue { navPath.wrappedValue.append(ShellRoute.routines) } else { showRoutines = true }
             case .knowledge: if placesByValue { navPath.wrappedValue.append(ShellRoute.knowledge) } else { showKnowledge = true }
             #if os(iOS)
@@ -923,7 +945,6 @@ struct AssistantView: View {
 
     private func backToRoot() {
         if !navPath.wrappedValue.isEmpty { navPath.wrappedValue = NavigationPath() }
-        showProfile = false
         showRoutines = false
         showKnowledge = false
         showTodos = false
@@ -2438,6 +2459,8 @@ private struct ClassicDestinations: ViewModifier {
     func body(content: Content) -> some View {
         if enabled {
             content
+                .navigationDestination(for: AssistantProfileRootRoute.self) { _ in AssistantProfileView() }
+                .navigationDestination(for: AssistantProfileRoute.self) { $0.destination }
                 .navigationDestination(for: TodoDetailRoute.self) { r in TodoDetailView(todoID: r.id, openDetail: { (route: TodoDetailRoute) in path.append(route) }) }
                 .navigationDestination(for: SessionKey.self) { key in ChatView(key: key).id(key) }
         } else {
