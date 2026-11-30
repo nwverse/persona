@@ -1267,6 +1267,16 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 			return prompts.SuperviseEntry{}, false // closed, card already active, or no longer waiting on owner
 		}
 	case sigInbox:
+		if g.inboxForwardFailed() {
+			s.inbox.mu.Lock()
+			it := s.inbox.items[g.Inbox.Item]
+			s.inbox.mu.Unlock()
+			allowed, err := s.inboxVisibilityModelAllowed(ctx, it)
+			if err != nil || !allowed || !taskOpen(t) {
+				return prompts.SuperviseEntry{}, false
+			}
+			break
+		}
 		if g.Inbox == nil || !s.supervise.inboxReminders.remindersEnabled(ctx) {
 			return prompts.SuperviseEntry{}, false // switch went off meanwhile
 		}
