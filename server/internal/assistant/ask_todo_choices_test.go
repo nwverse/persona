@@ -476,14 +476,19 @@ func TestExpiredQuestionAskCarriesItsDeadline(t *testing.T) {
 			case "irreversible past its deadline":
 				e.s.sweepDecisionDeadlines(time.Now().Add(48 * time.Hour)) // reminded, still waiting
 			case "reversible whose default failed":
-				// as askDefaultFailed leaves it: handled (DueAt), no longer reserved for the default, not retried
+				// handled (DueAt) and reserved for its default, as askTodoDue leaves it; then the default could not be sent
 				e.s.askTodos.mu.Lock()
 				for i := range e.s.askTodos.list {
 					if e.s.askTodos.list[i].TodoID == todo.ID {
-						e.s.askTodos.list[i].DueAt, e.s.askTodos.list[i].ByDefault = time.Now().UTC(), false
+						e.s.askTodos.list[i].DueAt, e.s.askTodos.list[i].ByDefault = time.Now().UTC(), true
 					}
 				}
 				e.s.askTodos.mu.Unlock()
+				before := e.s.trevision.writes.Load()
+				e.s.askDefaultFailed(context.Background(), todo.ID)
+				if e.s.trevision.writes.Load() == before {
+					t.Fatal("a failed default left an open list's revision as it was")
+				}
 			}
 			rec, ok := e.s.askTodoOf(context.Background(), todo.ID)
 			if !ok {

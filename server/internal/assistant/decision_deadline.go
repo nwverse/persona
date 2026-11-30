@@ -409,6 +409,8 @@ func (s *Service) askTodoDue(ctx context.Context, id string, inline bool, now ti
 	a := b.list[i]
 	b.mu.Unlock()
 	s.snapshotStale()
+	// its list ask changes: a default being sent takes it off; a reminder keeps it, now listed past its deadline (#18758)
+	s.askChanged(ctx)
 	t, _ := s.todoNow(id)
 	l, loc := s.lang(ctx), s.location(ctx)
 	if !a.Reversible {
@@ -485,6 +487,8 @@ func (s *Service) askDefaultFailed(ctx context.Context, id string) {
 	}
 	b.mu.Unlock()
 	s.settleAskClaim(ctx, id, false)
+	// back on the list as the owner's, never taken by default now: an open list reads it again (#18758)
+	s.askChanged(ctx)
 }
 
 // askExpiredResult is ask_user's answer once its card expired unanswered and became question to-do t. Past a reversible
