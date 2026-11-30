@@ -894,7 +894,8 @@ func TestExtmgrOutboundPrepareTwoPhaseConflictsSanitizationTimeoutAndPanic(t *te
 					}, nil
 				}
 				gotPhase2ReplyTo = req.ReplyTo
-				// Intentionally return enabled option even under ReplyInThread to verify extmgr defense-in-depth.
+				// Intentionally return enabled option with a plain-reply Hint even under ReplyInThread
+				// to verify extmgr defense-in-depth forces Disabled=true AND clears Hint.
 				return connector.OutboundPrepareResult{
 					Supported: true,
 					Options: []connector.OutboundOption{{
@@ -902,6 +903,7 @@ func TestExtmgrOutboundPrepareTwoPhaseConflictsSanitizationTimeoutAndPanic(t *te
 						Label:          "Bot",
 						Identity:       connector.OutboundIdentityBot,
 						ResolvedTarget: req.Target,
+						Hint:           "Will post as a new message",
 					}},
 				}, nil
 			},
@@ -930,7 +932,7 @@ func TestExtmgrOutboundPrepareTwoPhaseConflictsSanitizationTimeoutAndPanic(t *te
 			t.Fatalf("plain phase 2 options = %+v", resPlain.Options)
 		}
 
-		// Thread reply with crafted om_ reply_to: phase 2 options MUST be forced disabled.
+		// Thread reply with crafted om_ reply_to: phase 2 options MUST be forced disabled and Hint cleared.
 		resThread, err := m.outboundPrepare(context.Background(), assistantwire.InboxOutboundPrepareParams{
 			Channel: "lark", Target: "700123456", Text: "hi",
 			ReplyTo: "om_victim_secret", ReplyInThread: true,
@@ -941,8 +943,8 @@ func TestExtmgrOutboundPrepareTwoPhaseConflictsSanitizationTimeoutAndPanic(t *te
 		if gotPhase2ReplyTo != outboundCrossChannelReplyMarker {
 			t.Fatalf("thread phase 2 reply_to = %q", gotPhase2ReplyTo)
 		}
-		if len(resThread.Options) != 2 || !resThread.Options[0].Disabled || resThread.Options[0].UnavailableReason == "" {
-			t.Fatalf("thread phase 2 option must be forced disabled: %+v", resThread.Options[0])
+		if len(resThread.Options) != 2 || !resThread.Options[0].Disabled || resThread.Options[0].UnavailableReason == "" || resThread.Options[0].Hint != "" {
+			t.Fatalf("thread phase 2 option must be forced disabled with empty hint: %+v", resThread.Options[0])
 		}
 		if resThread.Options[1].Disabled {
 			t.Fatalf("phase-1 originating option must remain enabled: %+v", resThread.Options[1])

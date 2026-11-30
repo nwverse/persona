@@ -173,6 +173,7 @@ func (h *Manager) outboundPrepare(ctx context.Context, p assistantwire.InboxOutb
 							if !res2.options[j].Disabled {
 								res2.options[j].Disabled = true
 								res2.options[j].UnavailableReason = "cannot reply inside the original thread across channels"
+								res2.options[j].Hint = ""
 							}
 						}
 					}

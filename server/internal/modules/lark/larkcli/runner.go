@@ -612,8 +612,11 @@ func (r *Runner) GetChatAs(ctx context.Context, identity, chatID string) (Chat, 
 
 // MessageChatIDAs looks up the chat_id that owns messageID via read-only
 // `im +messages-mget` under the explicit identity ("bot" or "user").
-// Returns ("", false, nil) when the command returned a valid response that did
-// not contain a chat_id for messageID.
+// Returns ("", false, nil) when the command returned a valid response without
+// messageID or explicitly reported the message as not found.
+// Returns an error wrapping ErrMessageReadScopeMissing ONLY when Feishu/lark-cli
+// explicitly reports a missing OAuth scope (never on generic forbidden or
+// not_found errors).
 func (r *Runner) MessageChatIDAs(ctx context.Context, identity, messageID string) (string, bool, error) {
 	if r == nil {
 		return "", false, &Error{Kind: KindNotInstalled}
@@ -624,10 +627,34 @@ func (r *Runner) MessageChatIDAs(ctx context.Context, identity, messageID string
 	if !ValidMessageID(messageID) {
 		return "", false, ErrInvalidMessageID
 	}
-	out, err := r.executeAs(ctx, []string{"im", "+messages-mget", "--message-ids", messageID, "--no-reactions"}, outputJSON, identity)
+	res, started, stdoutTruncated, err := r.runCommand(ctx, []string{"im", "+messages-mget", "--message-ids", messageID, "--no-reactions"}, outputJSON, identity, nil, true)
 	if err != nil {
-		return "", false, err
+		if !started {
+			var cliErr *Error
+			if errors.As(err, &cliErr) && cliErr.Kind != KindOther {
+				return "", false, err
+			}
+			return "", false, cliError(KindOther, errors.New("could not start lark-cli"))
+		}
+		if KindOf(err) == KindTimeout {
+			return "", false, err
+		}
+		notFound, cerr := classifyMessageLookupFailure(res)
+		if notFound {
+			return "", false, nil
+		}
+		if cerr != nil {
+			if identity == "user" && signedOut(KindOf(cerr)) {
+				r.invalidateAuth()
+			}
+			return "", false, cerr
+		}
+		return "", false, cliError(KindOther, errors.New("message query failed"))
 	}
+	if stdoutTruncated {
+		return "", false, cliError(KindOther, errors.New("message query output truncated"))
+	}
+	out := bytes.TrimSpace(res.stdout)
 	var env struct {
 		OK    *bool           `json:"ok"`
 		Code  json.RawMessage `json:"code"`
@@ -638,11 +665,17 @@ func (r *Runner) MessageChatIDAs(ctx context.Context, identity, messageID string
 	}
 	code := parseErrorCode(env.Code)
 	if (env.OK != nil && !*env.OK) || (code != "" && code != "0") || hasJSONError(env.Error) {
-		classified := classifyFailure(commandResult{stdout: out})
-		if classified == nil {
-			classified = cliError(KindOther, errors.New("message query failed"))
+		notFound, cerr := classifyMessageLookupFailure(commandResult{stdout: out})
+		if notFound {
+			return "", false, nil
 		}
-		return "", false, classified
+		if cerr != nil {
+			if identity == "user" && signedOut(KindOf(cerr)) {
+				r.invalidateAuth()
+			}
+			return "", false, cerr
+		}
+		return "", false, cliError(KindOther, errors.New("message query failed"))
 	}
 	var page MessagePage
 	if err := decodeData(out, &page); err == nil {
@@ -1167,15 +1200,16 @@ const (
 	maxChatIDLen    = 200
 )
 
-// Safe, secret-free errors returned by DeleteMessageAs and GetChatAs.
+// Safe, secret-free errors returned by DeleteMessageAs, GetChatAs, and MessageChatIDAs.
 var (
-	ErrInvalidMessageID     = errors.New("invalid lark message id")
-	ErrInvalidChatID        = errors.New("invalid lark chat id")
-	ErrInvalidIdentity      = errors.New("unsupported message sender identity")
-	ErrDeleteNotRecallable  = errors.New("message cannot be recalled")
-	ErrDeleteRefused        = errors.New("lark-cli refused to recall message")
-	ErrDeleteStartFailed    = errors.New("could not start lark-cli")
-	ErrDeleteOutcomeUnknown = errors.New("could not confirm whether the message was recalled")
+	ErrInvalidMessageID        = errors.New("invalid lark message id")
+	ErrInvalidChatID           = errors.New("invalid lark chat id")
+	ErrInvalidIdentity         = errors.New("unsupported message sender identity")
+	ErrMessageReadScopeMissing = errors.New("missing lark message read scope")
+	ErrDeleteNotRecallable     = errors.New("message cannot be recalled")
+	ErrDeleteRefused           = errors.New("lark-cli refused to recall message")
+	ErrDeleteStartFailed       = errors.New("could not start lark-cli")
+	ErrDeleteOutcomeUnknown    = errors.New("could not confirm whether the message was recalled")
 )
 
 // ValidChatID reports whether id is a safe, non-empty Lark chat id matching
@@ -2039,4 +2073,93 @@ func classifyDeleteFailure(result commandResult) (alreadyGone bool, err error) {
 		return false, &Error{Kind: KindNotLoggedIn}
 	}
 	return false, ErrDeleteOutcomeUnknown
+}
+
+// classifyMessageLookupFailure interprets a failed `im +messages-mget` response
+// without retaining raw command output. It strictly distinguishes missing
+// messages (notFound=true), explicit OAuth missing-scope errors (wrapping
+// ErrMessageReadScopeMissing), and pure forbidden/permission_denied errors
+// (KindMissingPermission without ErrMessageReadScopeMissing) so callers never
+// fail open on not_found or forbidden responses.
+func classifyMessageLookupFailure(result commandResult) (notFound bool, err error) {
+	for _, raw := range [][]byte{result.stdout, result.stderr} {
+		if len(raw) == 0 {
+			continue
+		}
+		var env struct {
+			Code  json.RawMessage `json:"code"`
+			Msg   string          `json:"msg"`
+			Error struct {
+				Code           json.RawMessage `json:"code"`
+				Type           string          `json:"type"`
+				Subtype        string          `json:"subtype"`
+				Message        string          `json:"message"`
+				MissingScopes  []string        `json:"missing_scopes"`
+				MissingScopes2 []string        `json:"missingScopes"`
+			} `json:"error"`
+		}
+		if json.Unmarshal(raw, &env) != nil {
+			continue
+		}
+		errCode := parseErrorCode(env.Error.Code)
+		if errCode == "0" {
+			errCode = ""
+		}
+		topCode := parseErrorCode(env.Code)
+		if topCode == "0" {
+			topCode = ""
+		}
+		code := firstNonEmpty(errCode, topCode)
+		sub := strings.ToLower(strings.TrimSpace(env.Error.Subtype))
+		typ := strings.ToLower(strings.TrimSpace(env.Error.Type))
+		words := strings.ToLower(env.Msg + " " + env.Error.Message + " " + env.Error.Subtype)
+
+		if code == "230002" || containsAny(words, "bot not in the chat", "bot is not in the group", "bot_not_in_chat") {
+			return false, &Error{Kind: KindBotNotInChat}
+		}
+		if code == "230001" || code == "230011" ||
+			sub == "not_found" || sub == "resource_not_found" || sub == "message_not_found" ||
+			(code == "" && containsAny(words, "not found", "does not exist")) {
+			return true, nil
+		}
+		scopes := append(env.Error.MissingScopes, env.Error.MissingScopes2...)
+		if len(scopes) == 0 {
+			scopes = scopesFromMessage(env.Error.Message)
+		}
+		if sub == "missing_scope" || code == "99991672" || code == "99991679" || code == "99991676" ||
+			len(scopes) > 0 || containsAny(words, "missing scope", "missing_scope", "missing required scope") {
+			e := cliError(KindMissingPermission, ErrMessageReadScopeMissing)
+			e.MissingScopes = scopes
+			return false, e
+		}
+		switch {
+		case sub == "rate_limited" || sub == "too_many_requests" || typ == "rate_limit":
+			return false, &Error{Kind: KindRateLimited}
+		case sub == "token_expired" || sub == "expired":
+			return false, cliError(KindExpired, nil)
+		case sub == "not_logged_in" || sub == "unauthorized" || typ == "authentication":
+			return false, cliError(KindNotLoggedIn, nil)
+		case sub == "forbidden" || sub == "permission_denied" || typ == "permission":
+			return false, &Error{Kind: KindMissingPermission}
+		}
+	}
+	rawText := string(result.stdout) + "\n" + string(result.stderr)
+	text := strings.ToLower(rawText)
+	switch {
+	case containsAny(text, "not found", "does not exist"):
+		return true, nil
+	case containsAny(text, "missing scope", "missing_scope", "missing required scope"):
+		e := cliError(KindMissingPermission, ErrMessageReadScopeMissing)
+		e.MissingScopes = scopesFromMessage(rawText)
+		return false, e
+	case containsAny(text, "rate limit", "too many requests"):
+		return false, &Error{Kind: KindRateLimited}
+	case containsAny(text, "token expired", "token has expired"):
+		return false, &Error{Kind: KindExpired}
+	case containsAny(text, "not logged in", "not signed in"):
+		return false, &Error{Kind: KindNotLoggedIn}
+	case containsAny(text, "forbidden", "permission denied"):
+		return false, &Error{Kind: KindMissingPermission}
+	}
+	return false, cliError(KindOther, errors.New("message query failed"))
 }

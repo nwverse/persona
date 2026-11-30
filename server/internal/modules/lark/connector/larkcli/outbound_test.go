@@ -92,16 +92,42 @@ if [ "${1:-}" = "im" ] && [ "${2:-}" = "+messages-send" ]; then
   exit 0
 fi
 if [ "${1:-}" = "im" ] && [ "${2:-}" = "+messages-mget" ]; then
-  if [ "${LARKCLI_OUTBOUND_MGET:-ok}" = "missing_permission" ]; then
-    printf '%s\n' '{"error":{"type":"permission","message":"missing required scope im:message:readonly"}}' >&2
-    exit 1
-  fi
   msg=""
+  ident=""
   prev=""
   for arg in "$@"; do
     if [ "$prev" = "--message-ids" ]; then msg="$arg"; fi
+    if [ "$prev" = "--as" ]; then ident="$arg"; fi
     prev="$arg"
   done
+  mode="${LARKCLI_OUTBOUND_MGET:-ok}"
+  if [ "$ident" = "bot" ] && [ -n "${LARKCLI_OUTBOUND_MGET_BOT:-}" ]; then
+    mode="${LARKCLI_OUTBOUND_MGET_BOT}"
+  elif [ "$ident" = "user" ] && [ -n "${LARKCLI_OUTBOUND_MGET_USER:-}" ]; then
+    mode="${LARKCLI_OUTBOUND_MGET_USER}"
+  fi
+  case "$mode" in
+    missing_scope)
+      printf '%s\n' '{"error":{"type":"permission","subtype":"missing_scope","message":"missing required scope(s): im:message:readonly"}}' >&2
+      exit 1
+      ;;
+    forbidden)
+      printf '%s\n' '{"error":{"type":"permission","subtype":"forbidden","message":"forbidden for this chat"}}' >&2
+      exit 1
+      ;;
+    not_found)
+      printf '%s\n' '{"error":{"type":"permission","subtype":"not_found","message":"message not found"}}' >&2
+      exit 1
+      ;;
+    not_logged_in)
+      printf '%s\n' '{"error":{"type":"authentication","subtype":"not_logged_in","message":"not logged in"}}' >&2
+      exit 1
+      ;;
+    expired)
+      printf '%s\n' '{"error":{"type":"authentication","subtype":"token_expired","message":"token expired"}}' >&2
+      exit 1
+      ;;
+  esac
   case "$msg" in
     om_example_parent_1)
       printf '%s\n' '{"ok":true,"data":{"messages":[{"message_id":"om_example_parent_1","chat_id":"oc_example_group"}]}}'
@@ -571,22 +597,83 @@ func TestLarkCLIOutboundReplyAndThreadFidelity(t *testing.T) {
 		t.Fatalf("in-memory mismatch invoked CLI: %q", strings.TrimPrefix(string(afterLog), string(beforeLog)))
 	}
 
-	// 14. Bot-only missing message-read permission does not break legitimate native replies.
-	t.Setenv("LARKCLI_OUTBOUND_MGET", "missing_permission")
-	botOnlyRes, err := c.SendOutbound(context.Background(), connectorwire.OutboundSend{
-		RequestKey: "rk_bot_only_mget", OptionKey: "bot", Channel: "lark",
-		Target: "oc_example_group", Text: "Bot only reply",
-		ReplyTo: "om_example_parent_1", ReplyInThread: false,
-	})
-	if err != nil || botOnlyRes.Outcome != connectorwire.OutboundOutcomeSent {
-		t.Fatalf("bot-only missing mget scope send = %+v, err=%v, want sent", botOnlyRes, err)
+	// 14. Strict fail-closed matrix on mget errors:
+	// (a) mget returning not_found or pure forbidden (non-missing-scope) MUST fail closed (Refused, zero writes).
+	beforeLog = afterLog
+	for _, mode := range []string{"not_found", "forbidden"} {
+		t.Setenv("LARKCLI_OUTBOUND_MGET", mode)
+		res, err := c.SendOutbound(enCtx, connectorwire.OutboundSend{
+			RequestKey: "rk_mget_fail_" + mode, OptionKey: "bot", Channel: "lark",
+			Target: "oc_example_group", Text: "Must refuse",
+			ReplyTo: "om_example_parent_1", ReplyInThread: false,
+		})
+		if err != nil || res.Outcome != connectorwire.OutboundOutcomeRefused {
+			t.Fatalf("bot mget=%s -> %+v, err=%v, want refused", mode, res, err)
+		}
 	}
+	// (b) bot missing_scope + user not_found/forbidden MUST fail closed (Refused, zero writes).
+	t.Setenv("LARKCLI_OUTBOUND_MGET", "")
+	t.Setenv("LARKCLI_OUTBOUND_MGET_BOT", "missing_scope")
+	for _, userMode := range []string{"not_found", "forbidden"} {
+		t.Setenv("LARKCLI_OUTBOUND_MGET_USER", userMode)
+		res, err := c.SendOutbound(enCtx, connectorwire.OutboundSend{
+			RequestKey: "rk_bot_ms_user_" + userMode, OptionKey: "bot", Channel: "lark",
+			Target: "oc_example_group", Text: "Must refuse",
+			ReplyTo: "om_example_parent_1", ReplyInThread: false,
+		})
+		if err != nil || res.Outcome != connectorwire.OutboundOutcomeRefused {
+			t.Fatalf("bot missing_scope + user %s -> %+v, err=%v, want refused", userMode, res, err)
+		}
+	}
+	// (c) identity == "user" NEVER fails open on not_logged_in, expired, forbidden, or missing_scope!
+	t.Setenv("LARKCLI_OUTBOUND_MGET_BOT", "")
+	for _, tc := range []struct {
+		mode        string
+		wantOutcome connectorwire.OutboundOutcome
+	}{
+		{"not_logged_in", connectorwire.OutboundOutcomeUnavailable},
+		{"expired", connectorwire.OutboundOutcomeUnavailable},
+		{"forbidden", connectorwire.OutboundOutcomeRefused},
+		{"missing_scope", connectorwire.OutboundOutcomeRefused},
+		{"not_found", connectorwire.OutboundOutcomeRefused},
+	} {
+		t.Setenv("LARKCLI_OUTBOUND_MGET_USER", tc.mode)
+		res, err := c.SendOutbound(enCtx, connectorwire.OutboundSend{
+			RequestKey: "rk_user_fail_" + tc.mode, OptionKey: "user", Channel: "lark",
+			Target: "oc_example_group", Text: "User must fail closed",
+			ReplyTo: "om_example_parent_1", ReplyInThread: true,
+		})
+		if err != nil || res.Outcome != tc.wantOutcome {
+			t.Fatalf("user mget=%s -> %+v, err=%v, want outcome=%s", tc.mode, res, err, tc.wantOutcome)
+		}
+	}
+	afterLog, _ = os.ReadFile(logPath)
+	delta = strings.TrimPrefix(string(afterLog), string(beforeLog))
+	if strings.Contains(delta, "+messages-reply") || strings.Contains(delta, "+messages-send") {
+		t.Fatalf("fail-closed mget cases invoked write CLI: %q", delta)
+	}
+	// (d) Bot-only missing-scope fallback succeeds ONLY when bot lacks scope AND user lacks read capability (not_logged_in / missing_scope).
+	t.Setenv("LARKCLI_OUTBOUND_MGET_BOT", "missing_scope")
+	for _, userMode := range []string{"not_logged_in", "missing_scope"} {
+		t.Setenv("LARKCLI_OUTBOUND_MGET_USER", userMode)
+		botOnlyRes, err := c.SendOutbound(context.Background(), connectorwire.OutboundSend{
+			RequestKey: "rk_bot_only_" + userMode, OptionKey: "bot", Channel: "lark",
+			Target: "oc_example_group", Text: "Bot only reply",
+			ReplyTo: "om_example_parent_1", ReplyInThread: false,
+		})
+		if err != nil || botOnlyRes.Outcome != connectorwire.OutboundOutcomeSent {
+			t.Fatalf("bot-only missing_scope + user %s -> %+v, err=%v, want sent", userMode, botOnlyRes, err)
+		}
+	}
+	t.Setenv("LARKCLI_OUTBOUND_MGET_BOT", "")
+	t.Setenv("LARKCLI_OUTBOUND_MGET_USER", "")
 	t.Setenv("LARKCLI_OUTBOUND_MGET", "ok")
 
-	// 15. Visibility-excluded chats are disabled in PrepareOutbound and refused in SendOutbound with ZERO writes.
+	// 15. Visibility-excluded chats make ZERO CLI calls in PrepareOutbound, disable options, and refuse in SendOutbound with ZERO writes.
 	if err := c.SetManagedInboxVisibility([]string{"oc_example_excluded"}, false); err != nil {
 		t.Fatal(err)
 	}
+	beforeLog, _ = os.ReadFile(logPath)
 	exclPrep, err := c.PrepareOutbound(enCtx, connectorwire.OutboundPrepare{
 		Channel: "lark", Target: "oc_example_excluded", Text: "hi",
 	})
@@ -599,7 +686,11 @@ func TestLarkCLIOutboundReplyAndThreadFidelity(t *testing.T) {
 			t.Fatalf("excluded prepare option = %+v", opt)
 		}
 	}
-	beforeLog, _ = os.ReadFile(logPath)
+	afterLog, _ = os.ReadFile(logPath)
+	if string(afterLog) != string(beforeLog) {
+		t.Fatalf("explicitly excluded PrepareOutbound must make zero CLI calls: %q", strings.TrimPrefix(string(afterLog), string(beforeLog)))
+	}
+	beforeLog = afterLog
 	exclSend, err := c.SendOutbound(enCtx, connectorwire.OutboundSend{
 		RequestKey: "rk_excl_send", OptionKey: "bot", Channel: "lark",
 		Target: "oc_example_excluded", Text: "Must refuse excluded",
