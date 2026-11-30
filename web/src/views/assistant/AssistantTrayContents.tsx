@@ -48,8 +48,9 @@ function foldedRow(item: NeedsYouItem, calmVerify = false): { title: string; lin
 /** A folded Needs you row's time line (#18758): when it started waiting, then its deadline, amber under an hour before
  *  it and red past it; the exact time on hover. */
 function NeedsYouTimeLine({ time }: { time: NeedsYouTime }) {
-  // mounted while the row is folded, so a row folded again reads the clock at once; then once a minute, and at the
-  // deadline itself, so "1 min left" turns to "past due" when it passes rather than up to a minute later
+  // mounted while the row is folded and again for each new round or deadline (its key), so the clock is read at once
+  // then; after that once a minute, and at the deadline itself, so "1 min left" turns to "past due" when it passes
+  // rather than up to a minute later
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
     const tick = window.setInterval(() => setNow(Date.now()), 60_000);
@@ -141,13 +142,13 @@ function NeedsYouRow({ item, conversation, group, open, onToggle, onOpenChat, ve
           <TaskSourceLabel todo={sourceTodo} conversation={conversation} className={SOURCE_NARROW} />
           {line && <span className="min-w-0 flex-1 truncate text-xs text-ink-2">{line}</span>}
         </span>
-        {time && <NeedsYouTimeLine time={time} />}
+        {time && <NeedsYouTimeLine key={`${time.since}|${time.deadline}`} time={time} />}
       </span>
     ) : (
       <span className="min-w-0 flex-1">
         <span className="block truncate font-semibold">{folded.title}</span>
         {line && <span className="block truncate text-xs text-ink-2">{line}</span>}
-        {time && <NeedsYouTimeLine time={time} />}
+        {time && <NeedsYouTimeLine key={`${time.since}|${time.deadline}`} time={time} />}
       </span>
     )}
   </>;

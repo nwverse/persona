@@ -41,6 +41,12 @@ describe("needsYouTime", () => {
     expect(needsYouTime(check)?.since).toBe("2026-11-10T06:00:00Z");
   });
 
+  it("goes by a review-raised decision's round when it has no structured ask", () => {
+    const review = task({ supervision: { supervisor: "c", state: "needs_user", reviews: [{ at: "2026-11-10T07:30:00Z", verdict: "needs_user" }] } as never });
+    expect(needsYouTime(review)).toEqual({ since: "2026-11-10T07:30:00Z", asked: true, holds: false });
+    expect(needsYouTime(task({ supervision: { supervisor: "c", state: "needs_user" } as never, decision_review: { review_at: "2026-11-10T07:40:00Z" } as never }))?.since).toBe("2026-11-10T07:40:00Z");
+  });
+
   it("tells nothing for a row with no time it can trust", () => {
     expect(needsYouTime(task({}))).toBeUndefined();
     expect(needsYouTime({ kind: "agent", key: "agent:s1", session, asks: [{ id: "i1", machine_id: "mac", session_id: "s1", kind: "plan", created_at: "not a time" } as Interaction] })).toBeUndefined();

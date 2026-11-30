@@ -911,6 +911,11 @@ describe("Assistant Needs you / In progress trays", () => {
     vi.setSystemTime(new Date("2026-11-10T09:00:01Z"));
     await act(() => new Promise((done) => setTimeout(done, 600)));
     expect(row()?.querySelector('[data-time-tone="overdue"]')?.textContent).toBe(t("assistant-tasks.time_overdue", { span: t("assistant-tasks.time_minutes", { count: 1 }) }));
+    // a refresh that brings a deadline already passed reads the clock then, not at the last minute's tick
+    todo = { ...todo, ask: { ...todo.ask!, asked_at: "2026-11-10T08:30:00Z", deadline: "2026-11-10T08:55:00Z" } };
+    vi.setSystemTime(new Date("2026-11-10T09:10:00Z"));
+    await act(async () => putTodo(todo));
+    expect(row()?.querySelector('[data-time-tone="overdue"]')?.textContent).toBe(t("assistant-tasks.time_overdue", { span: t("assistant-tasks.time_minutes", { count: 15 }) }));
   });
 
   it("dates a Needs you row by its card, and an expired question by when it was asked, not when it became a to-do (#18758)", async () => {

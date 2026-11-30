@@ -1,6 +1,6 @@
 // The time line of a Needs you row (#18758): when it started waiting for the owner and, when it has one, its deadline.
 import { formatDate, t } from "../i18n";
-import type { NeedsYouItem } from "./assistant-entries";
+import { decisionRound, type NeedsYouItem } from "./assistant-entries";
 import { ago, clock } from "./format";
 import { reviewState } from "./supervision";
 import { openAsk } from "./todos";
@@ -34,6 +34,9 @@ export function needsYouTime(item: NeedsYouItem): NeedsYouTime | undefined {
       time = { since: ask.asked_at, asked: ask.outcome === "decide", deadline: ask.deadline, holds: ask.default === "never" };
     } else if (reviewState(item.todo) === "user_check") {
       time = { since: item.todo.supervision?.reviews?.at(-1)?.at, asked: false, holds: false };
+    } else if (item.todo.supervision?.state === "needs_user") {
+      // a decision raised by a review without a structured ask: its round, as the decision row reads it
+      time = { since: decisionRound(item.todo), asked: true, holds: false };
     }
   }
   if (!time || (!valid(time.since) && !valid(time.deadline))) return undefined;
