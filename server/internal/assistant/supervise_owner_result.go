@@ -226,7 +226,7 @@ func (d *ownerResultDelivery) current(s *Service, t Todo) bool {
 		return false
 	}
 	for _, observed := range d.agents {
-		current, ok := s.nodeSession(observed.Machine, observed.Session)
+		current, ok := s.nodeSessionNoDB(observed.Machine, observed.Session)
 		if !ok || current.Starting || lookOf(current) != observed {
 			return false
 		}

@@ -149,6 +149,11 @@ type Machine struct {
 	stateWriterOnce sync.Once
 	stateWriter     *nodeStateWriter
 	stateWriterMu   sync.Mutex // guards stateWriter for state.load, which reads it off the read loop
+	// eventQueueOnce/eventQueue move all non-stream node events off Peer.Serve's read loop onto one
+	// ordered worker goroutine per Machine (machine_event_queue.go, #18578 PR-3).
+	eventQueueOnce  sync.Once
+	eventQueue      *machineEventQueue
+	eventQueueMu    sync.Mutex // guards eventQueue for state.load's flush barrier
 	engineMu        sync.Mutex
 	personaFilterMu sync.Mutex // orders live node.configure updates with full handoffs
 	// eventRetire admits an ordinary event callback or retires its connection; never lets a retired event follow the replacement.
@@ -1245,6 +1250,7 @@ func (m *Machine) onRequest(ctx context.Context, method string, params json.RawM
 	case nodeproto.MethodNetAudit:
 		return m.onNetAudit(ctx, params)
 	case "state.load":
+		m.awaitQueuedEvents(ctx) // flush prior queued events (including state.put) before awaiting stateWriter (#18578)
 		m.awaitQueuedStates(ctx) // read what the node put before it (machine_state_writer.go, #17974)
 		out := map[string]db.NodeSession{}
 		if s, ok := m.d.opts.Store.(nodeStateStore); ok {

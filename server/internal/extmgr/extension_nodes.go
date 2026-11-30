@@ -794,6 +794,7 @@ func (h *Manager) syncExtensionNodesEverywhere(ctx context.Context) {
 
 // extensionLeaseLoop renews the leases of plugins' programs on the machines that run them.
 func (h *Manager) extensionLeaseLoop(ctx context.Context) {
+	h.lastLeaseRenewAt.Store(h.leaseNow().UnixNano())
 	t := time.NewTicker(extensionLeaseEvery)
 	defer t.Stop()
 	for {
@@ -804,6 +805,23 @@ func (h *Manager) extensionLeaseLoop(ctx context.Context) {
 		}
 		h.renewExtensionLeases(ctx)
 	}
+}
+
+// ExtensionLeaseRenewAge returns how long ago the extension lease loop last completed a round
+// (0 if the loop has not started yet). Exposed on /api/v1/health/deep (#18578 PR-3).
+func (h *Manager) ExtensionLeaseRenewAge() time.Duration {
+	if h == nil {
+		return 0
+	}
+	last := h.lastLeaseRenewAt.Load()
+	if last == 0 {
+		return 0
+	}
+	age := h.leaseNow().Sub(time.Unix(0, last))
+	if age < 0 {
+		return 0
+	}
+	return age
 }
 
 // renewExtensionLeases is one round of extensionLeaseLoop (#18578). Which programs a machine keeps comes from the
@@ -862,6 +880,7 @@ func (h *Manager) renewExtensionLeases(ctx context.Context) {
 		}(m)
 	}
 	wg.Wait()
+	h.lastLeaseRenewAt.Store(h.leaseNow().UnixNano())
 }
 
 // renewMachineLeases renews m's programs: known for a full lease, unknown for left (what is left of their grant).
