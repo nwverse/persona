@@ -453,6 +453,18 @@ MOVED = {
     "feishu_group_access_mock": ("#18546", ("FEISHU_GROUP_ACCESS",)),
     "sent_shapes_mock": ("#18546", ("SENT_SHAPE_COLORS",)),
     "viewer_shapes_mock": ("#18546", ("_viewer_shape",)),
+    "feishu_chat_mock": ("MOCK_LARK", (
+        "MOCK_LARK", "FS_LOG", "FS_EMOJI_KEYS", "FS_EMOJI_LABELS", "_fs_png", "fs_media", "FS_USERS",
+        "_fsm", "_fst", "_fsblk", "_fsmd", "_fscol", "FS_CARD", "FS_TABLE_CARD", "FS_FORWARD",
+        "FS_MEETING", "FS_MOMENTS_LINK", "FS_MESSAGES", "FS_THREADS", "FS_CONVS",
+        "fs_page", "fs_push", "fs_find", "fs_convs", "fs_thread", "fs_get", "fs_post",
+    )),
+    "add_computer_mock": ("#287", (
+        "ADD_COMPUTER", "ADD_COMPUTER_PENDING_TEXT", "ADD_COMPUTER_ERRORS", "ADD_MANAGER_ERRORS",
+        "ADD_COMPUTER_UNLISTED", "_add_computer_push", "_add_computer_listed", "_add_computer_all",
+        "_manager_online", "_features_without_add_computer", "_add_computer_join",
+        "_add_computer_route", "_plugins_route_without_add_computer",
+    )),
 }
 
 

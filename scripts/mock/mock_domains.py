@@ -97,6 +97,8 @@ DOMAINS = [
     "feishu_group_access_mock",  # Lark bot group access policy and fixtures (#16848, #18546), MOCK_BOT_GROUP
     "sent_shapes_mock",  # sent photo hit-area fixtures (#18234, #18546), MOCK_SENT_SHAPES
     "viewer_shapes_mock",  # large image viewer zoom fixtures (#18225, #18546), MOCK_VIEWER_SHAPES
+    "feishu_chat_mock",  # Feishu chat page, topic group, and Moments fixtures (MOCK_LARK, MOCK_LARK_TOPIC, MOCK_LARK_RICH)
+    "add_computer_mock",  # Adding a computer from a signed-in device (#287), MOCK_ADD_COMPUTER
 ]
 
 METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE")
