@@ -81,7 +81,8 @@ func TestWithDatabaseKeepsAHostOption(t *testing.T) {
 			t.Errorf("WithDatabase(%q) = %q, %v; want %q", raw, got, err, want)
 		}
 	}
-	for _, raw := range []string{"postgres:///persona", "postgres:/persona", "postgres:persona", "postgres:///persona?host=", "mysql:///y?host=/tmp"} {
+	for _, raw := range []string{"postgres:///persona", "postgres:/persona", "postgres:persona", "postgres:///persona?host=", "mysql:///y?host=/tmp",
+		"postgres:persona?host=/tmp", "postgres:/persona?host=/tmp", "POSTGRES:///persona?host=/tmp"} {
 		if got, err := WithDatabase(raw, "other"); err == nil {
 			t.Errorf("WithDatabase(%q) = %q, want refused (no server)", raw, got)
 		}
