@@ -353,6 +353,10 @@ describe("assistant-overview", () => {
       const details = partitionRunningDetails({ running, todos: [undispatched], sessions: [], plans: {} });
       expect(details.queued).toHaveLength(0);
       expect(details.working).toHaveLength(1);
+
+      // a prerequisite the hub names but this client has not loaded still holds it: Queued, with no title to show
+      const blocked = makeTodo({ id: "q-unloaded", title: "Ship the build", prerequisite_blockers: ["dep-unloaded"], created_at: relativeIso(-10_000), updated_at: relativeIso(-10_000) });
+      expect(isQueuedTodo(blocked, { runningItem: makeRunningTask(blocked, { status: "not_started" }), byId: new Map([[blocked.id, blocked]]), lookup, plans: {} })).toBe(true);
     });
 
     it("keeps Working, Needs Start, starting-in-flight, and Parked strictly excluded from Queued", () => {

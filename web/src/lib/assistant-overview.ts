@@ -251,6 +251,12 @@ export function unmetPrerequisiteTitles(todo: Todo, byId: ReadonlyMap<string, To
   return titles;
 }
 
+/** The hub's `prerequisite_blockers` are the actual blockers even when a blocker is not loaded here (request-graph.ts):
+ *  one that is missing from `byId`, so has no title to show, still holds the to-do. */
+function hasUnloadedPrerequisiteBlocker(todo: Todo, byId: ReadonlyMap<string, Todo>): boolean {
+  return (todo.prerequisite_blockers ?? []).some((id) => !byId.has(id));
+}
+
 /** Formats unmet prerequisite titles into a concise single-line waiting hint. */
 export function formatWaitingAfter(titles: readonly string[]): string | undefined {
   if (!titles.length) return undefined;
@@ -345,7 +351,7 @@ export function isQueuedTodo(todo: Todo, { runningItem, byId, lookup, plans }: Q
   const status = runningItem?.status ?? todoStatus(todo, lookup);
   if (NON_QUEUED_STATUSES.has(status)) return false;
 
-  if (unmetPrerequisiteTitles(todo, byId).length > 0) return true;
+  if (unmetPrerequisiteTitles(todo, byId).length > 0 || hasUnloadedPrerequisiteBlocker(todo, byId)) return true;
   if (todo.view?.reason === "queued") return true;
   if (plans && startInFlight(todo, plans)) return false;
   // A bare not_started is a to-do nobody dispatched (todo_create, a leader's piece, one made by hand): it says Not
