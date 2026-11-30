@@ -23,12 +23,37 @@ func (h *Manager) listedConnectors(ctx context.Context, all bool) []connector.In
 		if info.ID == "github" && info.Options != nil {
 			info.Options = h.withGitHubMutes(ctx, info.Options)
 		}
+		if info.ExtensionID == "" && h.extensions != nil {
+			if c := h.connectors.Get(info.ID); c != nil {
+				info.ExtensionID = h.extensions.extensionIDFor(c)
+			}
+		}
 		h.enrichConnectorInfo(&info)
 		if all || !legacyConnectors[info.ID] {
 			out = append(out, info)
 		}
 	}
 	return out
+}
+
+// extensionIDFor returns the id of the extension that currently owns connector c, or "" for built-in connectors.
+func (ps *extensions) extensionIDFor(c connector.Connector) string {
+	if ps == nil || c == nil {
+		return ""
+	}
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	for eid, hp := range ps.byID {
+		for _, own := range hp.conns {
+			if connector.Connector(own) == c {
+				if hp.id != "" {
+					return hp.id
+				}
+				return eid
+			}
+		}
+	}
+	return ""
 }
 
 // enrichConnectorInfo populates authoritative config_source and auth_mode from the live connector

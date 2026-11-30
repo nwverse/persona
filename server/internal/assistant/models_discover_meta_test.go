@@ -3,15 +3,20 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // discovered is a model as discovery answers it, its pointers read.
@@ -563,5 +568,164 @@ func TestSavingClearsWhatTheWebLeavesOut(t *testing.T) {
 	}
 	if m := put(`[{"id":"m","no_effort":false}]`); m.NoEffort || m.MaxOutputTokens != 0 || m.ImageInput != nil || m.ToolCalls != nil {
 		t.Fatalf("the web's models clear what they leave out: %+v", m)
+	}
+}
+
+func TestDiscoveryRecognizesImageMIMEModalities(t *testing.T) {
+	pages := map[string]string{"": `{"object":"list","data":[
+		{"id":"deepseek-v4.1-flash","object":"model","type":"chat","name":"DeepSeek V4.1 Flash",
+		 "modalities":{"input":["text","image/jpeg","image/png","image/gif","image/webp"],"output":["text"]},
+		 "limit":{"context":1000000,"output":384000}},
+		{"id":"glm-5.3-flash","object":"model","type":"chat",
+		 "modalities":{"input":["text","image/jpeg","image/png","video/mp4"],"output":["text"]}},
+		{"id":"example-wildcard","object":"model","type":"chat",
+		 "modalities":{"input":["text","IMAGE/*"],"output":["text/plain"]}},
+		{"id":"example-input-modalities","object":"model","input_modalities":["text","image/png"]},
+		{"id":"example-arch-modalities","object":"model",
+		 "architecture":{"input_modalities":["text","image/webp"],"output_modalities":["text"]}},
+		{"id":"deepseek-v4-pro","object":"model","type":"chat",
+		 "modalities":{"input":["text"],"output":["text"]}},
+		{"id":"example-video-only","object":"model","type":"chat",
+		 "modalities":{"input":["text","video/mp4","application/pdf"],"output":["text"]}},
+		{"id":"example-empty-subtype","object":"model","type":"chat",
+		 "modalities":{"input":["text","image/"],"output":["text"]}}
+	]}`}
+	models, errVal, _ := discoverFrom(t, probeInput{API: "chat"}, pages, "")
+	if errVal != nil {
+		t.Fatalf("unexpected discover error: %v", errVal)
+	}
+	want := map[string]string{
+		"deepseek-v4.1-flash":      "true",
+		"glm-5.3-flash":            "true",
+		"example-wildcard":         "true",
+		"example-input-modalities": "true",
+		"example-arch-modalities":  "true",
+		"deepseek-v4-pro":          "false",
+		"example-video-only":       "false",
+		"example-empty-subtype":    "false",
+	}
+	if len(models) != len(want) {
+		t.Fatalf("got %d models, want %d: %+v", len(models), len(want), models)
+	}
+	for _, m := range models {
+		got := discoveredOf(m).images
+		if got != want[m.ID] {
+			t.Errorf("%s: image_input = %q, want %q", m.ID, got, want[m.ID])
+		}
+	}
+}
+
+func TestRefreshStoredImageInputMetadataRepairsStaleFalse(t *testing.T) {
+	var hits atomic.Int32
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			hits.Add(1)
+			_, _ = w.Write([]byte(`{"object":"list","data":[
+				{"id":"deepseek-v4.1-flash","object":"model","type":"chat",
+				 "modalities":{"input":["text","image/jpeg","image/png","image/gif","image/webp"],"output":["text"]},
+				 "limit":{"context":1000000,"output":384000}},
+				{"id":"deepseek-v4-pro","object":"model","type":"chat",
+				 "modalities":{"input":["text"],"output":["text"]}},
+				{"id":"kimi-k3.1-pro","object":"model","type":"chat",
+				 "modalities":{"input":["text","image/jpeg","image/png"],"output":["text"]}}
+			]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer gw.Close()
+
+	s, _ := launcherTestService(t)
+	ctx := i18n.With(context.Background(), i18n.En)
+	sealed, err := s.sealKey(fakeKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	putLaunchers(t, s,
+		storedLauncher{
+			KeySealed: sealed,
+			ManagedLauncher: proto.ManagedLauncher{
+				Name:    "opencode",
+				Kind:    "api",
+				API:     "chat",
+				BaseURL: gw.URL + "/v1",
+				Model:   "deepseek-v4.1-flash",
+				Models: []proto.ProviderModel{
+					{ID: "deepseek-v4.1-flash", ContextWindow: 1048576, MaxOutputTokens: 384000, ImageInput: boolPtr(false)},
+					{ID: "deepseek-v4-pro", ContextWindow: 1048576, ImageInput: boolPtr(false)},
+				},
+			},
+		},
+		storedLauncher{
+			KeySealed: sealed,
+			ManagedLauncher: proto.ManagedLauncher{
+				Name:    "already-ok",
+				Kind:    "api",
+				API:     "chat",
+				BaseURL: "http://127.0.0.1:1/v1",
+				Model:   "vision-m",
+				Models: []proto.ProviderModel{
+					{ID: "vision-m", ImageInput: boolPtr(true)},
+					{ID: "unknown-m"},
+				},
+			},
+		},
+	)
+
+	// Before refresh, stale image_input=false blocks multimodal requests on deepseek-v4.1-flash.
+	err = s.checkModelImageSupport(ctx, "launcher.opencode", ai.Config{Model: "deepseek-v4.1-flash"}, true)
+	var re *rpc.Error
+	if !errors.As(err, &re) || re.Code != assistantwire.CodeImageInputUnsupported {
+		t.Fatalf("before refresh: err = %v, want %s", err, assistantwire.CodeImageInputUnsupported)
+	}
+
+	// Draft overrides (explicit api_key or alternate base_url) must never mutate stored metadata.
+	outDraft := s.providerDiscover(ctx, probeInput{Name: "opencode", APIKey: "sk-draft-override"})
+	if outDraft["error"] != nil {
+		t.Fatalf("draft discover error: %v", outDraft["error"])
+	}
+	if got := s.modelImageInputSupport(ctx, "launcher.opencode", "deepseek-v4.1-flash"); got == nil || *got {
+		t.Fatalf("draft discover mutated stored image_input: got %v, want false", got)
+	}
+
+	// Startup refresh repairs stale image_input=false on deepseek-v4.1-flash while skipping already-ok.
+	hits.Store(0)
+	s.refreshStoredImageInputMetadata(ctx)
+	if hits.Load() != 1 {
+		t.Fatalf("gateway /v1/models hits = %d, want 1", hits.Load())
+	}
+
+	var oc *storedLauncher
+	for _, l := range s.storedLaunchers(ctx) {
+		if l.Name == "opencode" {
+			copyL := l
+			oc = &copyL
+			break
+		}
+	}
+	if oc == nil {
+		t.Fatal("opencode launcher missing after refresh")
+	}
+	if oc.KeySealed != sealed {
+		t.Fatal("refresh unexpectedly modified KeySealed")
+	}
+	if len(oc.Models) != 2 {
+		t.Fatalf("refresh altered saved model count: got %d (%+v), want 2", len(oc.Models), oc.Models)
+	}
+	if oc.Models[0].ID != "deepseek-v4.1-flash" || oc.Models[0].ImageInput == nil || !*oc.Models[0].ImageInput {
+		t.Fatalf("deepseek-v4.1-flash image_input = %v, want true", oc.Models[0].ImageInput)
+	}
+	if oc.Models[1].ID != "deepseek-v4-pro" || oc.Models[1].ImageInput == nil || *oc.Models[1].ImageInput {
+		t.Fatalf("deepseek-v4-pro image_input = %v, want false (true text-only must stay false)", oc.Models[1].ImageInput)
+	}
+
+	// After refresh, checkModelImageSupport allows deepseek-v4.1-flash and still rejects deepseek-v4-pro.
+	if err := s.checkModelImageSupport(ctx, "launcher.opencode", ai.Config{Model: "deepseek-v4.1-flash"}, true); err != nil {
+		t.Fatalf("after refresh deepseek-v4.1-flash rejected: %v", err)
+	}
+	err = s.checkModelImageSupport(ctx, "launcher.opencode", ai.Config{Model: "deepseek-v4-pro"}, true)
+	if !errors.As(err, &re) || re.Code != assistantwire.CodeImageInputUnsupported {
+		t.Fatalf("after refresh deepseek-v4-pro err = %v, want %s", err, assistantwire.CodeImageInputUnsupported)
 	}
 }

@@ -73,8 +73,10 @@ func launchAuth(auth string) string {
 
 // probeTarget is a resolved gateway: everything needed for one request.
 type probeTarget struct {
-	base, key, headers, model, effort, proxy, noProxy, api, kind, via, sessionID string
-	models                                                                       []proto.ProviderModel
+	base, storedBase, key, headers, model, effort, proxy, noProxy, api, kind, via, sessionID string
+	models                                                                                   []proto.ProviderModel
+	// storedRefresh is true when discovery targets a stored provider as saved, without draft credential/endpoint overrides.
+	storedRefresh bool
 	// agent is the agent the request names, else a stored provider's (AgentType); "" for neither.
 	agent string
 	// chatAlias resolves a stored Chat provider's legacy tier aliases for a connection test, not model discovery.
@@ -165,8 +167,16 @@ func (s *Service) probeTarget(ctx context.Context, in probeInput) (probeTarget, 
 		if err != nil {
 			return t, i18n.Err("assistant-models_probe.err_open_headers")
 		}
-		t = probeTarget{base: l.BaseURL, key: key, headers: headers, model: l.Model, effort: l.Effort, proxy: l.Proxy, noProxy: l.NoProxy, api: l.API, kind: l.Kind, via: l.ViaMachine,
-			models: l.Models, agent: l.AgentType()}
+		storedRefresh := l.channelAlias == "" &&
+			strings.TrimSpace(in.APIKey) == "" &&
+			in.Headers == nil &&
+			strings.TrimSpace(in.Preset) == "" &&
+			in.ViaMachine == nil &&
+			(strings.TrimSpace(in.BaseURL) == "" || sameProbeGateway(l.ManagedLauncher, in.BaseURL, in.API, in.Agent)) &&
+			(strings.TrimSpace(in.API) == "" || in.API == l.API) &&
+			(in.Agent == nil || strings.TrimSpace(*in.Agent) == l.Agent)
+		t = probeTarget{base: l.BaseURL, storedBase: l.BaseURL, key: key, headers: headers, model: l.Model, effort: l.Effort, proxy: l.Proxy, noProxy: l.NoProxy, api: l.API, kind: l.Kind, via: l.ViaMachine,
+			models: l.Models, agent: l.AgentType(), storedRefresh: storedRefresh}
 		if l.Kind == "api" && l.API == "chat" {
 			t.chatAlias = &l
 		}
@@ -927,8 +937,14 @@ func (s *Service) providerDiscover(ctx context.Context, in probeInput) map[strin
 			return fail(pt(i18n.From(ctx), "models_pagination"))
 		default:
 			models = t.applyCapabilities(ctx, models, guessed)
+			out := enriched()
+			if t.storedRefresh {
+				if ids := staleFalseImageInputIDs(t.models, out); len(ids) > 0 {
+					s.promoteStoredImageInput(ctx, in.Name, t.storedBase, ids)
+				}
+			}
 			// no auth: a model list may answer without looking at the key, so only the test says what a launch needs
-			return map[string]any{"models": enriched()}
+			return map[string]any{"models": out}
 		}
 		cursor := query.Encode()
 		if seenCursors[cursor] {

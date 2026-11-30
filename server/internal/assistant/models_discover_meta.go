@@ -55,7 +55,7 @@ func readModelMeta(fields map[string]json.RawMessage, m *proto.ProviderModel) (c
 	modalities := rawObject(fields["modalities"])
 	architecture := rawObject(fields["architecture"])
 	if out, ok := firstStrings(modalities["output"], fields["output_modalities"], architecture["output_modalities"]); ok &&
-		!slices.Contains(out, "text") {
+		!modalityHasText(out) {
 		return false, false
 	}
 	if ends, ok := rawStrings(fields["supported_endpoint_types"]); ok && len(ends) > 0 &&
@@ -72,7 +72,7 @@ func readModelMeta(fields map[string]json.RawMessage, m *proto.ProviderModel) (c
 		capabilities["vision"], capabilities["image_input"], rawObject(capabilities["image_input"])["supported"])
 	if m.ImageInput == nil {
 		if in, ok := firstStrings(modalities["input"], fields["input_modalities"], architecture["input_modalities"]); ok {
-			m.ImageInput = boolPtr(slices.Contains(in, "image"))
+			m.ImageInput = boolPtr(modalityHasImage(in))
 		}
 	}
 	params, _ := rawStrings(fields["supported_parameters"])
@@ -467,3 +467,116 @@ func firstTokens(raws ...json.RawMessage) int {
 }
 
 func boolPtr(b bool) *bool { return &b }
+
+// modalityHasImage reports whether a lowered, trimmed input-modality list advertises image input:
+// either the bare word "image" or an image MIME type such as "image/jpeg", "image/png",
+// "image/webp", "image/gif", or "image/*".
+func modalityHasImage(in []string) bool {
+	return slices.ContainsFunc(in, func(v string) bool {
+		return v == "image" || (strings.HasPrefix(v, "image/") && len(v) > len("image/"))
+	})
+}
+
+// modalityHasText reports whether a lowered, trimmed output-modality list advertises text output:
+// either the bare word "text" or a text MIME type such as "text/plain" or "text/*".
+func modalityHasText(out []string) bool {
+	return slices.ContainsFunc(out, func(v string) bool {
+		return v == "text" || (strings.HasPrefix(v, "text/") && len(v) > len("text/"))
+	})
+}
+
+// staleFalseImageInputIDs returns the sorted IDs of stored models whose cached image_input is
+// explicitly false while fresh gateway discovery reports image_input true.
+func staleFalseImageInputIDs(stored, discovered []proto.ProviderModel) []string {
+	if len(stored) == 0 || len(discovered) == 0 {
+		return nil
+	}
+	supportsImage := make(map[string]bool, len(discovered))
+	for _, m := range discovered {
+		if m.ImageInput != nil && *m.ImageInput {
+			supportsImage[m.ID] = true
+		}
+	}
+	if len(supportsImage) == 0 {
+		return nil
+	}
+	var ids []string
+	for _, m := range stored {
+		if m.ImageInput != nil && !*m.ImageInput && supportsImage[m.ID] && !slices.Contains(ids, m.ID) {
+			ids = append(ids, m.ID)
+		}
+	}
+	slices.Sort(ids)
+	return ids
+}
+
+// promoteStoredImageInput updates cached image_input=false flags to true on a stored provider
+// when fresh gateway discovery confirms image support, leaving credentials and other models untouched.
+func (s *Service) promoteStoredImageInput(ctx context.Context, name, expectedBase string, modelIDs []string) []string {
+	if s.store() == nil || strings.TrimSpace(name) == "" || len(modelIDs) == 0 {
+		return nil
+	}
+	s.models.mu.Lock()
+	defer s.models.mu.Unlock()
+	list, err := s.readStoredLaunchers(ctx)
+	if err != nil {
+		return nil
+	}
+	idx := slices.IndexFunc(list, func(l storedLauncher) bool {
+		return l.Name == name && l.channelAlias == ""
+	})
+	if idx < 0 || strings.TrimSpace(list[idx].BaseURL) != strings.TrimSpace(expectedBase) {
+		return nil
+	}
+	models := slices.Clone(list[idx].Models)
+	var updated []string
+	for i, m := range models {
+		if m.ImageInput != nil && !*m.ImageInput && slices.Contains(modelIDs, m.ID) {
+			models[i].ImageInput = boolPtr(true)
+			updated = append(updated, m.ID)
+		}
+	}
+	if len(updated) == 0 {
+		return nil
+	}
+	list[idx].Models = models
+	if err := s.storeManagedLaunchers(ctx, list); err != nil {
+		s.logf("launchers: failed to persist refreshed image_input metadata for %s: %v", name, err)
+		return nil
+	}
+	s.logf("launchers: refreshed image_input=true for %s (%s)", name, strings.Join(updated, ", "))
+	return updated
+}
+
+// refreshStoredImageInputMetadata re-discovers stored providers that still carry cached image_input=false
+// models (e.g. discovered before MIME-typed modalities like "image/jpeg" were recognized) and repairs any
+// false negatives without touching credentials or genuinely text-only models.
+func (s *Service) refreshStoredImageInputMetadata(ctx context.Context) {
+	if s.store() == nil {
+		return
+	}
+	list, ok := s.storedLaunchersKnown(ctx)
+	if !ok {
+		return
+	}
+	var names []string
+	for _, l := range list {
+		if l.channelAlias != "" || strings.TrimSpace(l.BaseURL) == "" {
+			continue
+		}
+		if slices.ContainsFunc(l.Models, func(m proto.ProviderModel) bool {
+			return m.ImageInput != nil && !*m.ImageInput
+		}) {
+			names = append(names, l.Name)
+		}
+	}
+	for _, name := range names {
+		if ctx.Err() != nil {
+			return
+		}
+		out := s.providerDiscover(ctx, probeInput{Name: name})
+		if errMsg, _ := out["error"].(string); errMsg != "" {
+			s.logf("launchers: startup image_input refresh skipped for %s: %s", name, errMsg)
+		}
+	}
+}

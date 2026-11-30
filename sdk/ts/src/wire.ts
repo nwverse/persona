@@ -1356,6 +1356,16 @@ export interface InitializeResult {
 }
 
 /**
+ * The authenticated viewing device's credential id (dev_<12hex>) when known; omitted for non-device or unidentified
+ * callers.
+ */
+export type ViewerDeviceID = string & { readonly __brand: "ViewerDeviceID" };
+/** A ViewerDeviceID from its raw string. */
+export function viewerDeviceID(raw: string): ViewerDeviceID {
+  return raw as ViewerDeviceID;
+}
+
+/**
  * ui.render's and ui.action's parameters: what to draw, where, for whom.
  */
 export interface UIParams {
@@ -1369,6 +1379,7 @@ export interface UIParams {
   tz?: string;
   locale?: string;
   platform?: Platform;
+  viewer_device_id?: ViewerDeviceID;
   machine?: UIMachine;
   launcher?: UILauncher;
   item?: UIInboxItem;
@@ -7063,18 +7074,61 @@ export interface LeaderReportEvent {
  * dropped connection); model_refused (the model declined to answer this input, a refusal or a content filter: sending
  * it again unchanged gets the same answer, so split it, drop a part or report it; data ModelRefusal); timeout (past
  * timeout_seconds); invalid_output (with json_schema, the reply was still not JSON matching it after one more try;
- * data ModelInvalidOutput); model_candidates_failed (with two or more candidates, every one failed; data
- * ModelCandidatesFailed names how each did; a single candidate that fails answers with its own code and data).
+ * data ModelInvalidOutput); image_input_unsupported (the selected model or launcher does not accept image input; data
+ * ModelImageInputUnsupported: retry without images or pick a vision-capable model); model_candidates_failed (with two
+ * or more candidates, every one failed; data ModelCandidatesFailed names how each did; a single candidate that fails
+ * answers with its own code and data).
  */
-export type ModelErrorCode = "invalid_params" | "assistant_offline" | "model_unavailable" | "model_paused" | "model_failed" | "model_refused" | "timeout" | "invalid_output" | "model_candidates_failed" | (string & {});
-export const MODEL_ERROR_CODES = ["invalid_params", "assistant_offline", "model_unavailable", "model_paused", "model_failed", "model_refused", "timeout", "invalid_output", "model_candidates_failed"] as const;
+export type ModelErrorCode = "invalid_params" | "assistant_offline" | "model_unavailable" | "model_paused" | "model_failed" | "model_refused" | "timeout" | "invalid_output" | "model_candidates_failed" | "image_input_unsupported" | (string & {});
+export const MODEL_ERROR_CODES = ["invalid_params", "assistant_offline", "model_unavailable", "model_paused", "model_failed", "model_refused", "timeout", "invalid_output", "model_candidates_failed", "image_input_unsupported"] as const;
 
 /**
- * One turn of the conversation: the user's, or the model's earlier answer.
+ * The kind of a structured content block in a ModelMessage: plain text or inline base64 image.
+ */
+export type ModelContentPartType = "text" | "image";
+export const MODEL_CONTENT_PART_TYPES: readonly ModelContentPartType[] = ["text", "image"];
+
+/** A ModelContentPartType this app does not know, kept as it came. */
+export interface UnknownModelContentPartType {
+  unknown: string;
+}
+
+/** A raw ModelContentPartType: one this app knows, or UnknownModelContentPartType with the raw value. */
+export function parseModelContentPartType(raw: string): ModelContentPartType | UnknownModelContentPartType {
+  const known = MODEL_CONTENT_PART_TYPES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownModelContentPartType = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * MIME type of an inline image part in ModelMessage (image/jpeg, image/png, image/webp, or image/gif). Free text, not
+ * a closed set.
+ */
+export type ModelImageMimeType = string;
+
+/**
+ * One structured content block of a ModelMessage: type "text" carries text; type "image" carries mime_type and
+ * base64-encoded image_base64 (user turns only; decoded bytes bounded by the hub).
+ */
+export interface ModelContentPart {
+  type: ModelContentPartType;
+  text?: string;
+  mime_type?: ModelImageMimeType;
+  image_base64?: string;
+}
+
+/**
+ * One turn of the conversation: the user's, or the model's earlier answer. Provide content (plain text), parts
+ * (structured text/image blocks), or both (content is prepended as a leading text block). Image parts are allowed
+ * only on user turns.
  */
 export interface ModelMessage {
   role: ModelRole;
-  content: string;
+  content?: string;
+  parts?: ModelContentPart[];
 }
 
 export type ModelRole = "user" | "assistant" | (string & {});
@@ -7199,6 +7253,14 @@ export interface ModelRefusal {
   /** The upstream's reason: refusal (a refusal stop or part) or content_filter. */
   stop_reason?: string;
   usage: ModelUsage;
+}
+
+/**
+ * The data of image_input_unsupported: which model does not accept image input and why.
+ */
+export interface ModelImageInputUnsupported {
+  model: string;
+  reason?: string;
 }
 
 /**
@@ -7686,6 +7748,124 @@ export interface BrowserRunResult {
   output: string;
   /** Script error message, if any. */
   error?: string;
+}
+
+/**
+ * Paired device identifier advertised over a named device relay channel.
+ */
+export type DeviceRelayDeviceID = string & { readonly __brand: "DeviceRelayDeviceID" };
+/** A DeviceRelayDeviceID from its raw string. */
+export function deviceRelayDeviceID(raw: string): DeviceRelayDeviceID {
+  return raw as DeviceRelayDeviceID;
+}
+
+/**
+ * Hub-authenticated device credential identifier (dev_<12hex>).
+ */
+export type DeviceRelayCredentialID = string & { readonly __brand: "DeviceRelayCredentialID" };
+/** A DeviceRelayCredentialID from its raw string. */
+export function deviceRelayCredentialID(raw: string): DeviceRelayCredentialID {
+  return raw as DeviceRelayCredentialID;
+}
+
+/**
+ * Identifier of one targeted device relay call.
+ */
+export type DeviceRelayCallID = string & { readonly __brand: "DeviceRelayCallID" };
+/** A DeviceRelayCallID from its raw string. */
+export function deviceRelayCallID(raw: string): DeviceRelayCallID {
+  return raw as DeviceRelayCallID;
+}
+
+/**
+ * Opaque channel-specific JSON object advertised by the device (<= 16 KiB). Opaque JSON: Device relay channel
+ * metadata is defined by each extension/device channel protocol and forwarded verbatim by the hub.
+ */
+export type DeviceRelayMeta = unknown;
+
+/**
+ * Opaque JSON object relayed verbatim to the target device (<= 512 KiB). Opaque JSON: Device relay call payloads are
+ * defined by each extension/device channel protocol and forwarded verbatim by the hub.
+ */
+export type DeviceRelayPayload = unknown;
+
+/**
+ * Opaque JSON payload returned by the device when ok is true (<= 4 MiB). Opaque JSON: Device relay call results are
+ * defined by each extension/device channel protocol and returned verbatim by the hub.
+ */
+export type DeviceRelayResult = unknown;
+
+/**
+ * device.relay.devices (device.relay:<channel>): list online paired full-access devices advertising the named
+ * channel.
+ */
+export interface DeviceRelayDevicesParams {
+  channel: string;
+}
+
+/**
+ * One online paired full-access device advertising a named relay channel.
+ */
+export interface DeviceRelayDevice {
+  device_id: DeviceRelayDeviceID;
+  credential_id?: DeviceRelayCredentialID;
+  name: string;
+  platform: string;
+  app_version?: string;
+  online: boolean;
+  primary: boolean;
+  channel: string;
+  protocol_version: number;
+  meta?: DeviceRelayMeta;
+  connected_since?: string;
+  last_seen?: string;
+}
+
+export interface DeviceRelayDevicesResult {
+  devices: DeviceRelayDevice[];
+}
+
+/**
+ * device.relay.call (device.relay:<channel>): relay one opaque JSON payload to a specific paired device without
+ * cross-device fallback.
+ */
+export interface DeviceRelayCallParams {
+  device_id: DeviceRelayDeviceID;
+  channel: string;
+  call_id?: DeviceRelayCallID;
+  timeout_ms?: number;
+  payload?: DeviceRelayPayload;
+}
+
+/**
+ * Structured device-side error returned inside DeviceRelayCallResult when ok is false.
+ */
+export interface DeviceRelayError {
+  code: string;
+  message: string;
+}
+
+export interface DeviceRelayCallResult {
+  call_id: DeviceRelayCallID;
+  device_id: DeviceRelayDeviceID;
+  channel: string;
+  ok: boolean;
+  result?: DeviceRelayResult;
+  error?: DeviceRelayError;
+}
+
+/**
+ * device.relay.cancel (device.relay:<channel>): cancel an in-flight relay call owned by this extension.
+ */
+export interface DeviceRelayCancelParams {
+  device_id: DeviceRelayDeviceID;
+  channel: string;
+  call_id: DeviceRelayCallID;
+  reason?: string;
+}
+
+export interface DeviceRelayCancelResult {
+  cancelled: boolean;
 }
 
 export interface StorageEmptyParams {
@@ -9449,6 +9629,9 @@ export const CALLS: Record<string, Call> = {
   "machines.status": { from: "program", params: "MachinesStatusParams", result: "MachinesStatusResult" },
   "browser.machines": { from: "program", params: "BrowserMachinesParams", result: "BrowserMachinesResult" },
   "browser.run": { from: "program", params: "BrowserRunParams", result: "BrowserRunResult" },
+  "device.relay.devices": { from: "program", params: "DeviceRelayDevicesParams", result: "DeviceRelayDevicesResult" },
+  "device.relay.call": { from: "program", params: "DeviceRelayCallParams", result: "DeviceRelayCallResult" },
+  "device.relay.cancel": { from: "program", params: "DeviceRelayCancelParams", result: "DeviceRelayCancelResult" },
   "storage.request": { from: "program", params: "StorageEmptyParams", result: "StorageRequestResult" },
   "storage.get": { from: "program", params: "StorageKeyParams", result: "StorageEntry" },
   "storage.list": { from: "program", params: "StorageListParams", result: "StorageListResult" },

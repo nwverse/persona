@@ -270,10 +270,15 @@ func (s *Service) runCandidates(ctx context.Context, purpose, who string, c chec
 			outcome = "not tried"
 			err = &rpc.Error{Code: assistantwire.CodeModelTimeout, Message: "model.complete: no time left for it"}
 		default:
-			out, outcome, err = s.attemptModel(callCtx, s.countedClient(purpose, "", cand.id, cand.config), c, min(c.timeout, left), &usage)
-			if err == nil && c.schema == nil && strings.TrimSpace(out.Text) == "" {
-				outcome = "empty"
-				err = &rpc.Error{Code: assistantwire.CodeModelFailed, Message: "model.complete: the reply was empty"}
+			if imgErr := s.checkModelImageSupport(callCtx, cand.id, cand.config, c.hasImages); imgErr != nil {
+				outcome = "image input unsupported"
+				err = imgErr
+			} else {
+				out, outcome, err = s.attemptModel(callCtx, s.countedClient(purpose, "", cand.id, cand.config), c, min(c.timeout, left), &usage)
+				if err == nil && c.schema == nil && strings.TrimSpace(out.Text) == "" {
+					outcome = "empty"
+					err = &rpc.Error{Code: assistantwire.CodeModelFailed, Message: "model.complete: the reply was empty"}
+				}
 			}
 		}
 		s.logf("assistant: %s model call%s candidate %d/%d %s via %s: %s in %s, %d request(s), %d input + %d output tokens",

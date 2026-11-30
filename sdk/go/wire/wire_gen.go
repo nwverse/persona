@@ -1329,21 +1329,29 @@ type InitializeResult struct {
 	UIPageCancellation int `json:"ui_page_cancellation,omitempty"`
 }
 
+// ViewerDeviceID: the authenticated viewing device's credential id (dev_<12hex>) when known; omitted for non-device
+// or unidentified callers.
+type ViewerDeviceID string
+
+// String returns the ID as it is on the wire.
+func (v ViewerDeviceID) String() string { return string(v) }
+
 // UIParams: ui.render's and ui.action's parameters: what to draw, where, for whom.
 type UIParams struct {
-	Contribution string            `json:"contribution"`
-	State        string            `json:"state"`
-	Action       string            `json:"action,omitempty"`
-	Values       map[string]string `json:"values,omitempty"`
-	Placement    string            `json:"placement"`
-	Size         string            `json:"size"`
-	UIVersion    int               `json:"ui_version"`
-	TZ           string            `json:"tz,omitempty"`
-	Locale       string            `json:"locale,omitempty"`
-	Platform     string            `json:"platform,omitempty"`
-	Machine      *UIMachine        `json:"machine,omitempty"`
-	Launcher     *UILauncher       `json:"launcher,omitempty"`
-	Item         *UIInboxItem      `json:"item,omitempty"`
+	Contribution   string            `json:"contribution"`
+	State          string            `json:"state"`
+	Action         string            `json:"action,omitempty"`
+	Values         map[string]string `json:"values,omitempty"`
+	Placement      string            `json:"placement"`
+	Size           string            `json:"size"`
+	UIVersion      int               `json:"ui_version"`
+	TZ             string            `json:"tz,omitempty"`
+	Locale         string            `json:"locale,omitempty"`
+	Platform       string            `json:"platform,omitempty"`
+	ViewerDeviceID ViewerDeviceID    `json:"viewer_device_id,omitempty"`
+	Machine        *UIMachine        `json:"machine,omitempty"`
+	Launcher       *UILauncher       `json:"launcher,omitempty"`
+	Item           *UIInboxItem      `json:"item,omitempty"`
 }
 
 // UIImageParams: ui.image's parameters (UI version 6): the hub asks the extension for a picture it drew as a ref, for
@@ -6430,8 +6438,10 @@ type LeaderReportEvent struct {
 // status or a dropped connection); model_refused (the model declined to answer this input, a refusal or a content
 // filter: sending it again unchanged gets the same answer, so split it, drop a part or report it; data ModelRefusal);
 // timeout (past timeout_seconds); invalid_output (with json_schema, the reply was still not JSON matching it after
-// one more try; data ModelInvalidOutput); model_candidates_failed (with two or more candidates, every one failed;
-// data ModelCandidatesFailed names how each did; a single candidate that fails answers with its own code and data).
+// one more try; data ModelInvalidOutput); image_input_unsupported (the selected model or launcher does not accept
+// image input; data ModelImageInputUnsupported: retry without images or pick a vision-capable model);
+// model_candidates_failed (with two or more candidates, every one failed; data ModelCandidatesFailed names how each
+// did; a single candidate that fails answers with its own code and data).
 const (
 	ModelErrorCodeInvalidParams         = "invalid_params"
 	ModelErrorCodeAssistantOffline      = "assistant_offline"
@@ -6442,15 +6452,54 @@ const (
 	ModelErrorCodeTimeout               = "timeout"
 	ModelErrorCodeInvalidOutput         = "invalid_output"
 	ModelErrorCodeModelCandidatesFailed = "model_candidates_failed"
+	ModelErrorCodeImageInputUnsupported = "image_input_unsupported"
 )
 
 // ModelErrorCodes are the values of ModelErrorCode, in order.
-var ModelErrorCodes = []string{"invalid_params", "assistant_offline", "model_unavailable", "model_paused", "model_failed", "model_refused", "timeout", "invalid_output", "model_candidates_failed"}
+var ModelErrorCodes = []string{"invalid_params", "assistant_offline", "model_unavailable", "model_paused", "model_failed", "model_refused", "timeout", "invalid_output", "model_candidates_failed", "image_input_unsupported"}
 
-// ModelMessage: one turn of the conversation: the user's, or the model's earlier answer.
+// ModelContentPartType: the kind of a structured content block in a ModelMessage: plain text or inline base64 image.
+// A value this side does not know keeps its raw string and is not Valid.
+type ModelContentPartType string
+
+const (
+	ModelContentPartTypeText  ModelContentPartType = "text"
+	ModelContentPartTypeImage ModelContentPartType = "image"
+)
+
+// ModelContentPartTypes are the values of ModelContentPartType, in order.
+var ModelContentPartTypes = []ModelContentPartType{ModelContentPartTypeText, ModelContentPartTypeImage}
+
+// Valid reports whether v is one of ModelContentPartTypes.
+func (v ModelContentPartType) Valid() bool {
+	switch v {
+	case ModelContentPartTypeText, ModelContentPartTypeImage:
+		return true
+	}
+	return false
+}
+
+// ModelImageMimeType: MIME type of an inline image part in ModelMessage (image/jpeg, image/png, image/webp, or
+// image/gif).
+// It is free text, not a closed set of values.
+type ModelImageMimeType string
+
+// ModelContentPart: one structured content block of a ModelMessage: type "text" carries text; type "image" carries
+// mime_type and base64-encoded image_base64 (user turns only; decoded bytes bounded by the hub).
+type ModelContentPart struct {
+	Type        ModelContentPartType `json:"type"`
+	Text        string               `json:"text,omitempty"`
+	MimeType    ModelImageMimeType   `json:"mime_type,omitempty"`
+	ImageBase64 string               `json:"image_base64,omitempty"`
+}
+
+// ModelMessage: one turn of the conversation: the user's, or the model's earlier answer. Provide content (plain
+// text), parts (structured text/image blocks), or both (content is prepended as a leading text block). Image parts
+// are allowed only on user turns.
 type ModelMessage struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
+	Role    string             `json:"role"`
+	Content string             `json:"content,omitempty"`
+	Parts   []ModelContentPart `json:"parts,omitempty"`
 }
 
 // Values of ModelRole.
@@ -6563,6 +6612,12 @@ type ModelRefusal struct {
 	// The upstream's reason: refusal (a refusal stop or part) or content_filter.
 	StopReason string     `json:"stop_reason,omitempty"`
 	Usage      ModelUsage `json:"usage"`
+}
+
+// ModelImageInputUnsupported: the data of image_input_unsupported: which model does not accept image input and why.
+type ModelImageInputUnsupported struct {
+	Model  string `json:"model"`
+	Reason string `json:"reason,omitempty"`
 }
 
 // AssistantErrorCode: error.code of the assistant calls besides permission_denied (data {scope: "assistant.read"}, or
@@ -7112,6 +7167,127 @@ type BrowserRunResult struct {
 	Output string `json:"output"`
 	// Script error message, if any.
 	Error string `json:"error,omitempty"`
+}
+
+// DeviceRelayDeviceID: paired device identifier advertised over a named device relay channel.
+type DeviceRelayDeviceID string
+
+// String returns the ID as it is on the wire.
+func (v DeviceRelayDeviceID) String() string { return string(v) }
+
+// DeviceRelayCredentialID: hub-authenticated device credential identifier (dev_<12hex>).
+type DeviceRelayCredentialID string
+
+// String returns the ID as it is on the wire.
+func (v DeviceRelayCredentialID) String() string { return string(v) }
+
+// DeviceRelayCallID: identifier of one targeted device relay call.
+type DeviceRelayCallID string
+
+// String returns the ID as it is on the wire.
+func (v DeviceRelayCallID) String() string { return string(v) }
+
+// DeviceRelayMeta: opaque channel-specific JSON object advertised by the device (<= 16 KiB).
+// It stays opaque: Device relay channel metadata is defined by each extension/device channel protocol and forwarded
+// verbatim by the hub.
+type DeviceRelayMeta json.RawMessage
+
+// MarshalJSON writes the JSON as it is (null when empty).
+func (v DeviceRelayMeta) MarshalJSON() ([]byte, error) { return json.RawMessage(v).MarshalJSON() }
+
+// UnmarshalJSON keeps a copy of the JSON as it is.
+func (v *DeviceRelayMeta) UnmarshalJSON(data []byte) error {
+	return (*json.RawMessage)(v).UnmarshalJSON(data)
+}
+
+// DeviceRelayPayload: opaque JSON object relayed verbatim to the target device (<= 512 KiB).
+// It stays opaque: Device relay call payloads are defined by each extension/device channel protocol and forwarded
+// verbatim by the hub.
+type DeviceRelayPayload json.RawMessage
+
+// MarshalJSON writes the JSON as it is (null when empty).
+func (v DeviceRelayPayload) MarshalJSON() ([]byte, error) { return json.RawMessage(v).MarshalJSON() }
+
+// UnmarshalJSON keeps a copy of the JSON as it is.
+func (v *DeviceRelayPayload) UnmarshalJSON(data []byte) error {
+	return (*json.RawMessage)(v).UnmarshalJSON(data)
+}
+
+// DeviceRelayResult: opaque JSON payload returned by the device when ok is true (<= 4 MiB).
+// It stays opaque: Device relay call results are defined by each extension/device channel protocol and returned
+// verbatim by the hub.
+type DeviceRelayResult json.RawMessage
+
+// MarshalJSON writes the JSON as it is (null when empty).
+func (v DeviceRelayResult) MarshalJSON() ([]byte, error) { return json.RawMessage(v).MarshalJSON() }
+
+// UnmarshalJSON keeps a copy of the JSON as it is.
+func (v *DeviceRelayResult) UnmarshalJSON(data []byte) error {
+	return (*json.RawMessage)(v).UnmarshalJSON(data)
+}
+
+// DeviceRelayDevicesParams: device.relay.devices (device.relay:<channel>): list online paired full-access devices
+// advertising the named channel.
+type DeviceRelayDevicesParams struct {
+	Channel string `json:"channel"`
+}
+
+// DeviceRelayDevice: one online paired full-access device advertising a named relay channel.
+type DeviceRelayDevice struct {
+	DeviceID        DeviceRelayDeviceID     `json:"device_id"`
+	CredentialID    DeviceRelayCredentialID `json:"credential_id,omitempty"`
+	Name            string                  `json:"name"`
+	Platform        string                  `json:"platform"`
+	AppVersion      string                  `json:"app_version,omitempty"`
+	Online          bool                    `json:"online"`
+	Primary         bool                    `json:"primary"`
+	Channel         string                  `json:"channel"`
+	ProtocolVersion int                     `json:"protocol_version"`
+	Meta            DeviceRelayMeta         `json:"meta,omitempty"`
+	ConnectedSince  time.Time               `json:"connected_since,omitzero"`
+	LastSeen        time.Time               `json:"last_seen,omitzero"`
+}
+
+type DeviceRelayDevicesResult struct {
+	Devices []DeviceRelayDevice `json:"devices"`
+}
+
+// DeviceRelayCallParams: device.relay.call (device.relay:<channel>): relay one opaque JSON payload to a specific
+// paired device without cross-device fallback.
+type DeviceRelayCallParams struct {
+	DeviceID  DeviceRelayDeviceID `json:"device_id"`
+	Channel   string              `json:"channel"`
+	CallID    DeviceRelayCallID   `json:"call_id,omitempty"`
+	TimeoutMs int                 `json:"timeout_ms,omitempty"`
+	Payload   DeviceRelayPayload  `json:"payload,omitempty"`
+}
+
+// DeviceRelayError: structured device-side error returned inside DeviceRelayCallResult when ok is false.
+type DeviceRelayError struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+type DeviceRelayCallResult struct {
+	CallID   DeviceRelayCallID   `json:"call_id"`
+	DeviceID DeviceRelayDeviceID `json:"device_id"`
+	Channel  string              `json:"channel"`
+	Ok       bool                `json:"ok"`
+	Result   DeviceRelayResult   `json:"result,omitempty"`
+	Error    *DeviceRelayError   `json:"error,omitempty"`
+}
+
+// DeviceRelayCancelParams: device.relay.cancel (device.relay:<channel>): cancel an in-flight relay call owned by this
+// extension.
+type DeviceRelayCancelParams struct {
+	DeviceID DeviceRelayDeviceID `json:"device_id"`
+	Channel  string              `json:"channel"`
+	CallID   DeviceRelayCallID   `json:"call_id"`
+	Reason   string              `json:"reason,omitempty"`
+}
+
+type DeviceRelayCancelResult struct {
+	Cancelled bool `json:"cancelled"`
 }
 
 type StorageEmptyParams struct {
@@ -9798,6 +9974,7 @@ var newDef = map[string]func() any{
 	"TodoDecisionEvent":              func() any { return new(TodoDecisionEvent) },
 	"LeaderChangedEvent":             func() any { return new(LeaderChangedEvent) },
 	"LeaderReportEvent":              func() any { return new(LeaderReportEvent) },
+	"ModelContentPart":               func() any { return new(ModelContentPart) },
 	"ModelMessage":                   func() any { return new(ModelMessage) },
 	"ModelCompleteParams":            func() any { return new(ModelCompleteParams) },
 	"ModelUsage":                     func() any { return new(ModelUsage) },
@@ -9808,6 +9985,7 @@ var newDef = map[string]func() any{
 	"ModelPause":                     func() any { return new(ModelPause) },
 	"ModelInvalidOutput":             func() any { return new(ModelInvalidOutput) },
 	"ModelRefusal":                   func() any { return new(ModelRefusal) },
+	"ModelImageInputUnsupported":     func() any { return new(ModelImageInputUnsupported) },
 	"AssistantConversationsParams":   func() any { return new(AssistantConversationsParams) },
 	"AssistantConversation":          func() any { return new(AssistantConversation) },
 	"AssistantConversationsResult":   func() any { return new(AssistantConversationsResult) },
@@ -9842,6 +10020,14 @@ var newDef = map[string]func() any{
 	"BrowserMachinesResult":          func() any { return new(BrowserMachinesResult) },
 	"BrowserRunParams":               func() any { return new(BrowserRunParams) },
 	"BrowserRunResult":               func() any { return new(BrowserRunResult) },
+	"DeviceRelayDevicesParams":       func() any { return new(DeviceRelayDevicesParams) },
+	"DeviceRelayDevice":              func() any { return new(DeviceRelayDevice) },
+	"DeviceRelayDevicesResult":       func() any { return new(DeviceRelayDevicesResult) },
+	"DeviceRelayCallParams":          func() any { return new(DeviceRelayCallParams) },
+	"DeviceRelayError":               func() any { return new(DeviceRelayError) },
+	"DeviceRelayCallResult":          func() any { return new(DeviceRelayCallResult) },
+	"DeviceRelayCancelParams":        func() any { return new(DeviceRelayCancelParams) },
+	"DeviceRelayCancelResult":        func() any { return new(DeviceRelayCancelResult) },
 	"StorageEmptyParams":             func() any { return new(StorageEmptyParams) },
 	"StorageRequestResult":           func() any { return new(StorageRequestResult) },
 	"StorageKeyParams":               func() any { return new(StorageKeyParams) },
@@ -10046,6 +10232,9 @@ var Calls = map[string]Call{
 	"machines.status":                 {Name: "machines.status", From: "program", Params: "MachinesStatusParams", Result: "MachinesStatusResult"},
 	"browser.machines":                {Name: "browser.machines", From: "program", Params: "BrowserMachinesParams", Result: "BrowserMachinesResult"},
 	"browser.run":                     {Name: "browser.run", From: "program", Params: "BrowserRunParams", Result: "BrowserRunResult"},
+	"device.relay.devices":            {Name: "device.relay.devices", From: "program", Params: "DeviceRelayDevicesParams", Result: "DeviceRelayDevicesResult"},
+	"device.relay.call":               {Name: "device.relay.call", From: "program", Params: "DeviceRelayCallParams", Result: "DeviceRelayCallResult"},
+	"device.relay.cancel":             {Name: "device.relay.cancel", From: "program", Params: "DeviceRelayCancelParams", Result: "DeviceRelayCancelResult"},
 	"storage.request":                 {Name: "storage.request", From: "program", Params: "StorageEmptyParams", Result: "StorageRequestResult"},
 	"storage.get":                     {Name: "storage.get", From: "program", Params: "StorageKeyParams", Result: "StorageEntry"},
 	"storage.list":                    {Name: "storage.list", From: "program", Params: "StorageListParams", Result: "StorageListResult"},
