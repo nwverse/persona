@@ -186,7 +186,7 @@ func NewBusHub(o BusOptions) *BusHub {
 				assistantwire.CapabilityAgentSessionArchiveClose, assistantwire.CapabilityAgentSessionIdleArchive, assistantwire.CapabilityAgentNaming, assistantwire.CapabilityAgentAutoname, assistantwire.CapabilityMachinesOwn,
 				assistantwire.CapabilityMeetingAttendance, assistantwire.CapabilityMeetingConversation, assistantwire.CapabilityMeetingPhotos, assistantwire.CapabilityMeetingLiveView,
 				assistantwire.CapabilityMeetingHighlights, assistantwire.CapabilityMeetingNotes, assistantwire.CapabilityMeetingEcho, assistantwire.CapabilityMeetingTranscription, assistantwire.CapabilityMeetingSpeakers,
-				assistantwire.CapabilityExecutionPools, assistantwire.CapabilityEntityLinks,
+				assistantwire.CapabilityExecutionPools, assistantwire.CapabilityEntityLinks, assistantwire.CapabilityExecutionPoolReserve,
 				assistantwire.CapabilityTaskInput, assistantwire.CapabilityRecordingDay, assistantwire.CapabilityAssistantSearch, assistantwire.CapabilityHealthIntake, assistantwire.CapabilityHealthItems, assistantwire.CapabilityHealthStrength, assistantwire.CapabilityHealthTell, assistantwire.CapabilityAssistantSegments, assistantwire.CapabilityDirectionSessions, assistantwire.CapabilityHTTPBodyStream, assistantwire.CapabilityAssistantStartServiceTier,
 				assistantwire.CapabilityMCPWait, assistantwire.CapabilitySessionsSideFold, assistantwire.CapabilityCountsView, assistantwire.CapabilityRemoteImages, assistantwire.CapabilityTodoView,
 				assistantwire.CapabilityTodoRevision, assistantwire.CapabilityTodoPlaces, assistantwire.CapabilityTodoAsks, assistantwire.CapabilityTodoTimeline, assistantwire.CapabilityTodoImages, devicewire.SharingCapability, devicewire.DevelopmentPackagesCapability, devicewire.PublishedPackagesCapability,
@@ -778,6 +778,22 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 			return nil, badRequest(err, s.appLang(ctx, p.Lang))
 		}
 		return res, nil
+	case assistantwire.MethodExecutionPoolReserve:
+		var p assistantwire.ExecutionPoolResolveParams
+		if err := decode(&p); err != nil {
+			return nil, err
+		}
+		res, reservationID, err := s.reserveExecutionPool(ctx, p.Request, s.appLang(ctx, p.Lang))
+		if err != nil {
+			return nil, badRequest(err, s.appLang(ctx, p.Lang))
+		}
+		return assistantwire.ExecutionPoolReserveResult{Result: res, ReservationID: reservationID}, nil
+	case assistantwire.MethodExecutionPoolRelease:
+		var p assistantwire.ExecutionPoolReleaseParams
+		if err := decode(&p); err != nil {
+			return nil, err
+		}
+		return assistantwire.ExecutionPoolReleaseResult{Released: s.releaseExecutionPoolSlot(p.ReservationID)}, nil
 	case assistantwire.MethodEntitySessionLinks:
 		var p assistantwire.EntitySessionLinksParams
 		if err := decode(&p); err != nil {
