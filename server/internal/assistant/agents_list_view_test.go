@@ -26,9 +26,13 @@ func TestAgentsListViewSettings(t *testing.T) {
 			t.Fatalf("grouping %s: %d %+v", g, code, got)
 		}
 	}
-	for sort, activity := range map[string]bool{"priority": false, "updated": true, "structural": false} {
-		if code, got := call("PUT", `{"sort":"`+sort+`"}`, roleFull); code != 200 || string(got.Sort) != sort || got.SortByActivity != activity {
-			t.Fatalf("sort %s: %d %+v", sort, code, got)
+	// in this order, so structural is the last one saved
+	for _, c := range []struct {
+		sort     string
+		activity bool
+	}{{"priority", false}, {"updated", true}, {"structural", false}} {
+		if code, got := call("PUT", `{"sort":"`+c.sort+`"}`, roleFull); code != 200 || string(got.Sort) != c.sort || got.SortByActivity != c.activity {
+			t.Fatalf("sort %s: %d %+v", c.sort, code, got)
 		}
 	}
 	for _, body := range []string{`{"grouping":"project"}`, `{"grouping":""}`, `{"grouping":"Machine"}`, `{"grouping":5}`, `{"grouping":null}`,
