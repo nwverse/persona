@@ -245,15 +245,7 @@ function PurposeRow({ purpose: p, providers, sourceName, category, onOpen, onRes
   const form = executionForm(p, providers, machines);
   const directAPI = p.kind === "api" && !ownRecord(p) && providers.find((v) => v.id === p.effective.provider)?.kind === "api";
   const status = directAPI && p.status === UNVERIFIED_STATUS ? "" : p.status;
-  const incompatibleStatus = Boolean(
-    p.kind === "launcher"
-    && purposeLaunch(p) === "headless"
-    && p.effective?.provider
-    && p.provider_ids
-    && !p.provider_ids.includes(p.effective.provider)
-    && status
-    && status !== UNVERIFIED_STATUS,
-  );
+  const incompatibleStatus = Boolean(p.provider_incompatible && status && status !== UNVERIFIED_STATUS);
   const [help, setHelp] = useState(false);
   const [pinned, setPinned] = useState(false);
   const row = useRef<HTMLDivElement>(null);
@@ -421,15 +413,37 @@ function PurposeEditor({ manager, id, sourceName, catalog, onOpen, onProviders, 
   // by the provider the draft runs on, not only by the fields the hub sent for the one in effect
   const effortAllowed = !!p && effortOffered(p, chosen, effectiveProvider, followsAgents,
     !!data?.providers.some((provider) => provider.chat_effort === true));
+  const isHeadlessOverride = Boolean(p && (p.id === "inbox.agent" || p.id === "lark.agent"));
+  const sameEffective = Boolean(runsOn && runsOn === p?.effective?.provider);
+  const clearingOverride = Boolean(
+    p
+    && overridden(p.override)
+    && !draft.provider
+    && !draft.model.trim()
+    && !draft.effort
+    && !draft.permission_mode,
+  );
+  // A current hub flags genuinely incompatible providers with `provider_incompatible` (including unlisted runtimes
+  // like Paseo on inbox.agent, without misclassifying offline/outdated compatible runtimes on lark.agent). Keep the
+  // listed-provider fallback for inbox.agent on older hubs and when previewing an inherited parent provider.
+  const listedUnavailable = Boolean(runsOn && chosen && p?.provider_ids && !p.provider_ids.includes(runsOn));
   const unavailableHeadlessProvider = Boolean(
     p
-    && (p.id === "inbox.agent" || p.id === "lark.agent")
-    && runsOn
-    && p.provider_ids
-    && !p.provider_ids.includes(runsOn)
-    && (chosen || (runsOn === p.effective?.provider && p.status && p.status !== UNVERIFIED_STATUS)),
+    && isHeadlessOverride
+    && (sameEffective
+      ? (p.provider_incompatible || (p.id === "inbox.agent" && listedUnavailable))
+      : listedUnavailable),
   );
-  const incompatibleProviderStatus = unavailableHeadlessProvider && runsOn === p?.effective?.provider && p?.status && p.status !== UNVERIFIED_STATUS ? p.status : "";
+  const incompatibleProviderStatus = !unavailableHeadlessProvider
+    ? ""
+    : sameEffective && p?.provider_incompatible && p.status && p.status !== UNVERIFIED_STATUS
+      ? p.status
+      : !sameEffective
+        ? t("settings-modelconfiguration.inherited_provider_incompatible", {
+          provider: providerName(runsOn, data?.providers) ?? runsOn ?? "",
+        })
+        : "";
+  const blockIncompatibleSave = unavailableHeadlessProvider && !clearingOverride;
   const listProvider = p?.kind !== "plugin" && chosen?.kind === "launcher" && !unavailableHeadlessProvider && supportsField(p!, "model") ? chosen.id : "";
   const { list: launcherList, reload: reloadList, hasPicker: picker } = useLauncherModels(listProvider, {
     manager,
@@ -517,7 +531,7 @@ function PurposeEditor({ manager, id, sourceName, catalog, onOpen, onProviders, 
   const previewForm = p ? executionForm({ ...p, effective: { ...p.effective, provider: runsOn, runtime: draft.runtime || p.effective?.runtime } }, data?.providers, machines) : undefined;
   const listMachine = machines.find((m) => m.id === launcherList.machine)?.name ?? launcherList.machine;
   const modelProblem = p && supportsField(p, "model") ? typedModelProblem(draft.model) : "";
-  const canSave = !!(writable || candidateChange) && !unavailableHeadlessProvider && !conflict && !(candidateChange && candidateError) && !modelProblem && !orchProblem;
+  const canSave = !!(writable || candidateChange) && !blockIncompatibleSave && !conflict && !(candidateChange && candidateError) && !modelProblem && !orchProblem;
   // The binding reset saves immediately. Keep a pending candidate draft until Save or Cancel.
   const canReset = writable && !conflict && !candidateChange;
   const save = async (restore = false) => {
@@ -530,7 +544,9 @@ function PurposeEditor({ manager, id, sourceName, catalog, onOpen, onProviders, 
       // else the draft's fields, effort with them where the provider it runs on takes one
       const permissionAllowed = permissionModes.length > 0;
       const savedDraft = { ...draft, ...launcherBinding.legacy };
-      const patch = restore ? resetPatch(p, draft.runtime, draft.config_dir) : modelPatch(p, savedDraft, effortAllowed, permissionAllowed);
+      const patch = restore || (clearingOverride && ownRecord(p))
+        ? resetPatch(p, draft.runtime, draft.config_dir)
+        : modelPatch(p, savedDraft, effortAllowed, permissionAllowed);
       // Editing only the candidate order must not rewrite an independently inherited binding.
       const bindingUnchanged = !restore && candidateChange &&
         JSON.stringify(modelPatch(p, draft, effortAllowed, permissionAllowed)) === JSON.stringify(modelPatch(p, draftForPurpose(p), effortAllowed, permissionAllowed));
@@ -634,7 +650,7 @@ function PurposeEditor({ manager, id, sourceName, catalog, onOpen, onProviders, 
           {p.kind === "launcher" && currentPermissionMode && <Row label={t("settings-modelconfiguration.permission_mode")}><span>{modeTitle(currentPermissionMode)}</span></Row>}
           {runtimes.length > 0 && <Row label={t("settings-modelconfiguration.runtime")}><span>{runtimeLabel(p.effective?.runtime, effectiveAgent)}</span></Row>}
           {configDirChoices(p, effectiveAgent).length > 0 && <Row label={t("settings-modelconfiguration.config_dir")}><span>{configDirLabel(p.effective?.config_dir)}</span></Row>}
-          {p.status && !(directAPI && p.status === UNVERIFIED_STATUS) && <Row label={t("settings-modelconfiguration.status")} wrapValue={Boolean(incompatibleProviderStatus)}><Pill wrap={Boolean(incompatibleProviderStatus)} tone={incompatibleProviderStatus ? "red" : undefined}>{p.status}</Pill></Row>}
+          {p.status && !(directAPI && p.status === UNVERIFIED_STATUS) && <Row label={t("settings-modelconfiguration.status")} stackOnNarrow={Boolean(p.provider_incompatible)}><span className={p.provider_incompatible ? "min-w-0 max-w-[220px]" : undefined}><Pill wrap={Boolean(p.provider_incompatible)} tone={p.provider_incompatible ? "red" : undefined}>{p.status}</Pill></span></Row>}
         </Group>
         {activeWarning && (
           <div role="alert" data-testid="purpose-local-warning" className="flex flex-col gap-2 rounded-control bg-inset px-3 py-2.5 text-label">

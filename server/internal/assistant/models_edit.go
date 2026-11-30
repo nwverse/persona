@@ -465,12 +465,72 @@ func purposeUnsupportedError(purposeID string) error {
 	}
 }
 
+// purposeProviderTypeCompatible reports whether provider v's type/capabilities can run purpose p ignoring whether v is
+// installed on p.MachineID. Used to distinguish genuine incompatibility from a compatible launcher (Claude Code, Codex,
+// TRAE CLI, Messages API) that is simply absent on p.MachineID or waiting on an offline machine.
+func (s *Service) purposeProviderTypeCompatible(p ModelPurpose, v ModelProvider, stored []storedLauncher) bool {
+	if externalProvider(v.ID) {
+		return false
+	}
+	if src := compat.Source(v.Source); src == proto.SourceClaudeDesktop || src == proto.SourceCodexApp {
+		return p.ID == "agent.new"
+	}
+	if p.Kind == "launcher" && v.Kind == "api" {
+		return strings.HasPrefix(v.ID, "launcher.") && messagesAPI(v.API)
+	}
+	if v.Kind != p.Kind {
+		return false
+	}
+	if p.Kind != "launcher" || !headlessPurpose(p) {
+		noMachine := p
+		noMachine.MachineID = ""
+		return s.modelProviderCompatible(noMachine, v, stored)
+	}
+	switch p.ID {
+	case purposeMeetingRoom:
+		return claudeCodeProvider(v, stored)
+	case purposeAgent:
+		if v.Agent == "agy" || runtimeSource(v.Source) {
+			if len(v.inboxMachines) == 0 {
+				return false
+			}
+			if p.MachineID != "" && (slices.Contains(v.Machines, p.MachineID) || slices.Contains(v.assistantCheckedMachines, p.MachineID)) {
+				return slices.Contains(v.inboxMachines, p.MachineID)
+			}
+			return true
+		}
+		return v.Agent == "" || v.Agent == "claude" || v.Agent == "codex" || v.Agent == "traex"
+	default:
+		if !slices.Contains([]string{"", "claude", "codex", "agy", "omp"}, v.Agent) {
+			return false
+		}
+		if v.Agent == "agy" || v.Agent == "omp" || runtimeSource(v.Source) {
+			if len(v.assistantMachines) == 0 {
+				return false
+			}
+			if p.MachineID != "" && (slices.Contains(v.Machines, p.MachineID) || slices.Contains(v.assistantCheckedMachines, p.MachineID)) {
+				return slices.Contains(v.assistantMachines, p.MachineID)
+			}
+			return true
+		}
+		return true
+	}
+}
+
 func (s *Service) inboxModelCheckAgentAllowed(ctx context.Context, machine, name, agent string) bool {
+	l, ok := s.targetMachineLauncher(ctx, machine, name)
+	if ok {
+		if src := compat.Source(l.Source); src == proto.SourceClaudeDesktop || src == proto.SourceCodexApp {
+			return false
+		}
+		if runtimeSource(l.Source) {
+			return agent == "agy" && l.BuiltinCompanion && l.Assistant && l.InboxPolicy
+		}
+	}
 	switch agent {
 	case "claude", "codex", "traex":
 		return true
 	case "agy":
-		l, ok := s.targetMachineLauncher(ctx, machine, name)
 		return ok && l.BuiltinCompanion && l.Assistant && l.InboxPolicy
 	default:
 		return false
@@ -478,13 +538,21 @@ func (s *Service) inboxModelCheckAgentAllowed(ctx context.Context, machine, name
 }
 
 func (s *Service) larkAgentModelCheckAgentAllowed(ctx context.Context, machine, name, agent string) bool {
+	l, ok := s.targetMachineLauncher(ctx, machine, name)
+	if ok {
+		if src := compat.Source(l.Source); src == proto.SourceClaudeDesktop || src == proto.SourceCodexApp {
+			return false
+		}
+		if runtimeSource(l.Source) {
+			return l.Assistant && agent != "traex"
+		}
+	}
 	switch agent {
 	case "claude", "codex":
 		return true
 	case "", "traex", "pi", "cursor":
 		return false
 	default:
-		l, ok := s.targetMachineLauncher(ctx, machine, name)
 		return ok && l.Assistant
 	}
 }
@@ -536,8 +604,21 @@ func (s *Service) validateModel(ctx context.Context, p ModelPurpose, b ModelBind
 			}
 			return r.refusal
 		}
-		if !r.verified && provider != nil && !slices.Contains(p.ProviderIDs, b.Provider) {
-			return purposeUnsupportedError(p.ID)
+		if !r.verified && p.ID != purposeMeetingRoom {
+			if provider != nil {
+				if !slices.Contains(p.ProviderIDs, b.Provider) {
+					if len(provider.Machines) > 0 && !slices.Contains(provider.Machines, p.MachineID) && s.purposeProviderTypeCompatible(p, *provider, s.storedLaunchers(ctx)) {
+						return i18n.Err("assistant-models.err_launcher_not_on_machine")
+					}
+					return purposeUnsupportedError(p.ID)
+				}
+			} else {
+				check := p
+				check.Effective = b
+				if !s.purposeMachineOffers(ctx, check) {
+					return purposeUnsupportedError(p.ID)
+				}
+			}
 		}
 	} else {
 		if provider == nil {
@@ -651,7 +732,7 @@ func (s *Service) validateModel(ctx context.Context, p ModelPurpose, b ModelBind
 					Agent string `json:"agent"`
 				}
 				params := map[string]any{"model": b.Model}
-				if p.CategoryID == "assistant" || p.ID == purposeLarkAgent {
+				if headlessPurpose(p) {
 					params["purpose"] = "assistant"
 				}
 				name := strings.TrimPrefix(b.Provider, "launcher.")

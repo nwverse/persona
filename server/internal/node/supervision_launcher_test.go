@@ -91,26 +91,36 @@ func TestRuntimeLauncherInboxPolicyGating(t *testing.T) {
 		return h
 	}
 	l := runtimeLauncher{Name: agyAgent, Agent: agyAgent}
+	if h := base(); !h.inboxPolicy() {
+		t.Fatal("verified built-in agy with full caps failed inboxPolicy()")
+	}
+	if (*runtimeConn)(nil).inboxPolicy() {
+		t.Fatal("nil runtimeConn unexpectedly satisfied inboxPolicy()")
+	}
 	if got := base().formLauncherLocked(l); !got.BuiltinCompanion || !got.Assistant || !got.InboxPolicy {
 		t.Fatalf("verified built-in agy with full caps did not advertise InboxPolicy: %+v", got)
 	}
 	for _, tc := range []struct {
-		name   string
-		mutate func(*runtimeConn)
-		target runtimeLauncher
+		name              string
+		mutate            func(*runtimeConn)
+		target            runtimeLauncher
+		wantConnInboxCap  bool
 	}{
-		{"not builtin companion", func(h *runtimeConn) { h.builtinAgy = false }, l},
-		{"daemon connection", func(h *runtimeConn) { h.daemon = "remote-daemon" }, l},
-		{"non-agy runtime", func(h *runtimeConn) { h.hello.Runtime = "opencode" }, l},
-		{"non-assistant cap", func(h *runtimeConn) { h.hello.Caps.Assistant = false }, l},
-		{"secondary launcher", func(h *runtimeConn) {}, runtimeLauncher{Name: "other", Agent: agyAgent}},
-		{"missing inbox_policy cap", func(h *runtimeConn) { h.hello.Caps.InboxPolicy = false }, l},
-		{"missing assistant_environment cap", func(h *runtimeConn) { h.hello.Caps.AssistantEnvironment = false }, l},
-		{"remote_agent cap", func(h *runtimeConn) { h.hello.Caps.RemoteAgent = true }, l},
+		{"not builtin companion", func(h *runtimeConn) { h.builtinAgy = false }, l, false},
+		{"daemon connection", func(h *runtimeConn) { h.daemon = "remote-daemon" }, l, false},
+		{"non-agy runtime", func(h *runtimeConn) { h.hello.Runtime = "opencode" }, l, false},
+		{"non-assistant cap", func(h *runtimeConn) { h.hello.Caps.Assistant = false }, l, false},
+		{"secondary launcher", func(h *runtimeConn) {}, runtimeLauncher{Name: "other", Agent: agyAgent}, true},
+		{"missing inbox_policy cap", func(h *runtimeConn) { h.hello.Caps.InboxPolicy = false }, l, false},
+		{"missing assistant_environment cap", func(h *runtimeConn) { h.hello.Caps.AssistantEnvironment = false }, l, false},
+		{"remote_agent cap", func(h *runtimeConn) { h.hello.Caps.RemoteAgent = true }, l, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := base()
 			tc.mutate(h)
+			if got := h.inboxPolicy(); got != tc.wantConnInboxCap {
+				t.Fatalf("%s: inboxPolicy() = %v, want %v", tc.name, got, tc.wantConnInboxCap)
+			}
 			if got := h.formLauncherLocked(tc.target); got.InboxPolicy {
 				t.Fatalf("%s unexpectedly advertised InboxPolicy: %+v", tc.name, got)
 			}

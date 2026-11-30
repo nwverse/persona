@@ -305,11 +305,22 @@ func (h *runtimeConn) supervisionPolicy() bool {
 	return h.hello.Caps.Assistant && h.hello.Caps.SupervisionPolicy
 }
 
-// inboxPolicy reports whether the runtime advertises Persona's Inbox isolation policy (caps.inbox_policy).
+// inboxPolicyLocked reports whether h is a verified built-in Antigravity companion that satisfies Persona's full Inbox
+// isolation policy trust boundary. Callers hold h.mu.
+func (h *runtimeConn) inboxPolicyLocked() bool {
+	return h != nil && h.builtinAgy && h.daemon == "" && h.hello.Runtime == agyRuntimeID &&
+		h.hello.Caps.Assistant && h.hello.Caps.InboxPolicy && h.hello.Caps.AssistantEnvironment && !h.hello.Caps.RemoteAgent
+}
+
+// inboxPolicy reports whether the runtime is a verified built-in Antigravity companion that satisfies Persona's full
+// Inbox isolation policy trust boundary (caps.inbox_policy).
 func (h *runtimeConn) inboxPolicy() bool {
+	if h == nil {
+		return false
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return h.hello.Caps.InboxPolicy
+	return h.inboxPolicyLocked()
 }
 
 // assistantEnvironment permits local, dedicated-worker runtimes to opt into the generic Assistant environment

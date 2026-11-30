@@ -360,20 +360,36 @@ func (s *Service) finishMainChatModel(ctx context.Context, machine, purpose stri
 	if r.discoveryErr != nil {
 		return "", r.discoveryErr
 	}
+	d, _ := s.device(ctx, machine)
+	where := firstNonEmpty(d.Name, machine)
+	if len(fallbacks) == 0 {
+		if r.refusal != nil {
+			return "", r.refusal
+		}
+		return "", i18n.Err("assistant-start.launcher_no_substitute", i18n.Args{"launcher": name, "machine": where})
+	}
 	launchers := r.launchers
 	if !recovered && launchers == nil {
 		// A non-transient managed-provider miss has no picker snapshot to reuse. This is not a post-deadline retry.
 		cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
 		var err error
-		launchers, err = s.assistantLaunchers(withLauncherRefresh(cctx), machine)
+		if ctx.Value(inboxAssistantFitKey{}) == true {
+			var picker []ConfiguredLauncher
+			if picker, err = s.pickerLaunchers(withLauncherRefresh(cctx), machine); err == nil {
+				launchers, err = s.inboxLaunchersOf(cctx, machine, picker)
+			}
+		} else {
+			launchers, err = s.assistantLaunchers(withLauncherRefresh(cctx), machine)
+		}
 		if err != nil {
+			if r.refusal != nil {
+				return "", r.refusal
+			}
 			return "", err
 		}
 	}
 	kind := s.mainChatLauncherKind(ctx, machine, name)
-	d, _ := s.device(ctx, machine)
-	where := firstNonEmpty(d.Name, machine)
 	to := s.mainChatInstead(ctx, d, name, kind, launchers, fallbacks)
 	model, _ := params["model"].(string)
 	// An unreadable catalog normally keeps the requested model. A canceled request must never authorize a fallback.

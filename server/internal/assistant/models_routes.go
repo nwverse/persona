@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // modelPurpose is purpose id as Settings › Model configuration shows it: what it is set to, what it runs on, and how that stands.
@@ -94,14 +95,23 @@ func (s *Service) modelPurpose(ctx context.Context, id string, providers []Model
 		p.Status = scope // the provider is out of the main chat's computer's scope: why it does not run there
 	} else if !slices.Contains(p.ProviderIDs, p.Effective.Provider) && !s.purposeMachineOffers(ctx, p) {
 		// The provider list leaves out a runtime's launchers: one the machine's picker offers for this headless purpose
-		// is not incompatible (#11772); one gone from that computer, or one there that can't run this purpose, still is.
-		switch p.ID {
-		case purposeAgent:
+		// is not incompatible (#11772). Distinguish genuine type/capability incompatibility from a compatible launcher
+		// that is merely absent on an offline or different machine.
+		typeCompatible, incompatible := s.purposeEffectiveCompatibility(ctx, p, providers, stored)
+		d, hasDevice := s.device(ctx, p.MachineID)
+		if p.Kind == "launcher" && typeCompatible && hasDevice && !d.Online {
+			p.Status = mc(l, "status_machine_offline")
+		} else if incompatible && p.ID == purposeAgent {
 			p.Status = s.inboxIncompatibleStatus(ctx, l, p, providers)
-		case purposeLarkAgent:
+			p.ProviderIncompatible = true
+		} else if incompatible && p.ID == purposeLarkAgent {
 			p.Status = s.larkAgentIncompatibleStatus(ctx, l, p, providers)
-		default:
+			p.ProviderIncompatible = true
+		} else {
 			p.Status = mc(l, "status_provider_incompatible")
+			if incompatible && headlessPurpose(p) {
+				p.ProviderIncompatible = true
+			}
 			if p.Kind == "api" && strings.HasPrefix(p.Effective.Provider, "legacy.") && s.legacyModelConfig(ctx, p.Effective.Provider).BaseURL == "" {
 				p.Status = mc(l, s.noAPIStatus(ctx))
 			}
@@ -155,6 +165,85 @@ func (s *Service) modelPurpose(ctx context.Context, id string, providers []Model
 	return p, nil
 }
 
+// purposeEffectiveCompatibility classifies an unoffered effective provider on p into:
+// - genuinely incompatible by type or capabilities (incompatible == true),
+// - type-compatible with p but absent from p.MachineID or waiting on an offline machine (typeCompatible == true),
+// - or missing/unknown (both false).
+func (s *Service) purposeEffectiveCompatibility(ctx context.Context, p ModelPurpose, providers []ModelProvider, stored []storedLauncher) (typeCompatible, incompatible bool) {
+	if p.Effective.Provider == "" {
+		return false, false
+	}
+	for _, v := range providers {
+		if v.ID == p.Effective.Provider {
+			if s.purposeProviderTypeCompatible(p, v, stored) {
+				return true, false
+			}
+			return false, true
+		}
+	}
+	name, ok := strings.CutPrefix(p.Effective.Provider, "launcher.")
+	if !ok || name == "" {
+		return false, false
+	}
+	if proto.IsExternalLauncher(name) {
+		return false, true
+	}
+	snapshot, _ := s.zshrcLaunchersLastSeen(ctx)
+	checkMachine := func(machineID string, seen []proto.Launcher) (found, compat bool) {
+		picker := s.pickerLaunchersSeen(withUnhidden(ctx, name), machineID, seen, false)
+		idx := slices.IndexFunc(picker, func(l ConfiguredLauncher) bool { return l.Name == name })
+		if idx < 0 {
+			return false, false
+		}
+		target := p
+		target.MachineID = machineID
+		return true, s.modelLauncherCompatible(target, picker[idx], stored)
+	}
+	checked := map[string]bool{}
+	if p.MachineID != "" {
+		checked[p.MachineID] = true
+		var seen []proto.Launcher
+		for _, m := range snapshot {
+			if m.MachineID == p.MachineID {
+				seen = m.Launchers
+				break
+			}
+		}
+		if found, compat := checkMachine(p.MachineID, seen); found {
+			return compat, !compat
+		}
+	}
+	sawAny := false
+	for _, m := range snapshot {
+		if checked[m.MachineID] {
+			continue
+		}
+		checked[m.MachineID] = true
+		if found, compat := checkMachine(m.MachineID, m.Launchers); found {
+			sawAny = true
+			if compat {
+				return true, false
+			}
+		}
+	}
+	for machineID := range s.hello(ctx).Models.Launchers {
+		if checked[machineID] {
+			continue
+		}
+		checked[machineID] = true
+		if found, compat := checkMachine(machineID, nil); found {
+			sawAny = true
+			if compat {
+				return true, false
+			}
+		}
+	}
+	if sawAny {
+		return false, true
+	}
+	return false, false
+}
+
 func (s *Service) launcherStatusLabel(ctx context.Context, machine, providerID string, providers []ModelProvider) string {
 	for _, v := range providers {
 		if v.ID == providerID {
@@ -162,12 +251,21 @@ func (s *Service) launcherStatusLabel(ctx context.Context, machine, providerID s
 		}
 	}
 	name, ok := strings.CutPrefix(providerID, "launcher.")
-	if ok && machine != "" {
+	if ok {
 		snapshot, _ := s.zshrcLaunchersLastSeen(ctx)
-		for _, m := range snapshot {
-			if m.MachineID != machine {
-				continue
+		if machine != "" {
+			for _, m := range snapshot {
+				if m.MachineID != machine {
+					continue
+				}
+				for _, l := range m.Launchers {
+					if l.Name == name {
+						return cmp.Or(l.DisplayName, l.Name)
+					}
+				}
 			}
+		}
+		for _, m := range snapshot {
 			for _, l := range m.Launchers {
 				if l.Name == name {
 					return cmp.Or(l.DisplayName, l.Name)

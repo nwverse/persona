@@ -213,13 +213,13 @@ func TestLarkAgentModelConfigCompatibilityAndInheritance(t *testing.T) {
 		setModel(t, s, "agent.new", ModelBinding{Provider: tc.provider})
 		got := purposeOf(t, s, purposeLarkAgent)
 		wantStatus := mc(l, "status_lark_agent_incompatible", i18n.Args{"launcher": tc.label})
-		if got.Effective.Provider != tc.provider || got.Status != wantStatus || got.Status == modelUnverified {
-			t.Fatalf("inherited %s on lark.agent: effective=%+v status=%q, want %q", tc.provider, got.Effective, got.Status, wantStatus)
+		if got.Effective.Provider != tc.provider || got.Status != wantStatus || got.Status == modelUnverified || !got.ProviderIncompatible {
+			t.Fatalf("inherited %s on lark.agent: effective=%+v status=%q incompatible=%v, want %q / true", tc.provider, got.Effective, got.Status, got.ProviderIncompatible, wantStatus)
 		}
 	}
 	// Companion agy (Assistant=true) is compatible with lark.agent and clears the status.
 	setModel(t, s, "agent.new", ModelBinding{Provider: "launcher.agy"})
-	if got := purposeOf(t, s, purposeLarkAgent); got.Status != modelUnverified {
-		t.Fatalf("lark.agent inheriting companion agy status = %q, want %q", got.Status, modelUnverified)
+	if got := purposeOf(t, s, purposeLarkAgent); got.Status != modelUnverified || got.ProviderIncompatible {
+		t.Fatalf("lark.agent inheriting companion agy status = %q incompatible=%v, want %q / false", got.Status, got.ProviderIncompatible, modelUnverified)
 	}
 }

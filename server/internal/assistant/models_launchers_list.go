@@ -166,7 +166,8 @@ func (s *Service) launcherViewsFrom(ctx context.Context, zshrc []zshrcLaunchers,
 			case "agy":
 				v.assistantCheckedMachines = slices.Clone(checkedMachines)
 				v.assistantMachines = slices.Clone(agyAssistantMachines)
-				v.inboxCheckedMachines = slices.Clone(checkedMachines)
+				// Managed agy is fail-closed for inbox.agent: it requires a scanned machine whose verified built-in
+				// companion explicitly advertises InboxPolicy (a non-nil empty slice denies unscanned machines too).
 				v.inboxMachines = slices.Clone(agyInboxMachines)
 			case "", "claude", "codex", "traex":
 				// Built-in/managed Claude, Codex, and TRAE CLI launchers are inbox-compatible within their device scope.
