@@ -58,7 +58,7 @@ beforeEach(async () => {
   await initI18n("en");
   hub.features = ["execution_pools"];
   status = { pools: 200, catalog: 200 };
-  pools = [{ id: "coding", name: "Coding", kind: "node", spec: { runtime: "codex", channel: "gw" }, source: "explicit", materialized: true, ready_machines: [], active_tasks: 0, available_slots: -1 }];
+  pools = [{ id: "coding", name: "Coding", kind: "node", spec: { runtime: "codex", channel: "gw" }, source: "explicit", ready_machines: [], active_tasks: 0, available_slots: -1 }];
   requests = [];
   onPage.mockClear();
   onPurpose.mockClear();
@@ -66,7 +66,7 @@ beforeEach(async () => {
     const url = String(input);
     requests.push(url);
     if (url.endsWith("/execution/pools")) {
-      return status.pools === 200 ? json({ revision: 1, pools, default_slots: {}, rollbacks: [] }) : json({ error: "not found" }, status.pools);
+      return status.pools === 200 ? json({ revision: 1, pools, rollbacks: [] }) : json({ error: "not found" }, status.pools);
     }
     if (url.includes("/execution/catalog")) {
       return status.catalog === 200 ? json({ runtimes: [{ runtime: "codex" }], channels: [], machines: [] }) : json({ error: "not found" }, status.catalog);
@@ -97,7 +97,7 @@ describe("the pages a hub has", () => {
     expect(shown()).toBe("pools");
     expect(segments().map((b) => b.getAttribute("aria-checked"))).toEqual(["true", "false", "false", "false"]);
     expect(document.getElementById("settings-execution-pools")).not.toBeNull();
-    expect(host.querySelector('[data-settings-group="execution-pool-defaults"]')).not.toBeNull();
+    expect(host.querySelector('[data-settings-group="execution-pool-defaults"]')).toBeNull();
     expect(host.querySelector('[data-settings-group="execution-pools"]')).not.toBeNull();
     // a page is drawn when it is first opened: nothing of the others yet, nor asked of the hub
     expect(panels()).toEqual(["pools"]);
@@ -122,6 +122,25 @@ describe("the pages a hub has", () => {
     expect(shown()).toBe("connections");
     expect(labels()).not.toContain(t("execution.models_page_pools"));
     expect(cards()).toEqual(["providers", "channels"]);
+  });
+
+  it("offers another assistant's Pools when the hub announces them only for its default (#18442)", async () => {
+    hub.features = [];
+    const render = async () => {
+      await act(async () => {
+        root.render(<ModelsSettings requested="pools" manager="m-other" onPage={onPage} providers={<div data-card="providers" />} purpose={null} onPurpose={onPurpose} onProviders={() => {}} />);
+      });
+      await flush();
+    };
+    await render();
+    expect(shown()).toBe("pools");
+    expect(labels()).toContain(t("execution.models_page_pools"));
+    // that assistant older than pools answers 404, and the page goes as for the default's
+    status.pools = 404;
+    await act(async () => root.unmount());
+    root = createRoot(host);
+    await render();
+    expect(labels()).not.toContain(t("execution.models_page_pools"));
   });
 
   it("has no Computers page on a hub from before the execution catalog", async () => {

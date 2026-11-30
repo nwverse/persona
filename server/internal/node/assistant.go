@@ -548,7 +548,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			}
 			// A successful explicit empty list is the only proof that a restart kills no background work.
 			if p.cx != nil {
-				p.cx.syncTasks()
+				p.cx.syncTasks(ctx)
 			} else if p.agent == "claude" {
 				p.syncClaudeTasks(ctx)
 			}
@@ -1072,9 +1072,17 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	}
 	executionChanged := p != nil && (p.launcher != launcher || p.fingerprint != n.executionFingerprint(launcher, execution) || n.tuiEffortStale(p, execution))
 	if p != nil && (!p.alive() || executionChanged || p.needsRestartFor(want) || p.instructionsStale() || otherTools || n.toolSearchStale(p) || categoriesStale) {
+		if !restartForRecovery {
+			p.refreshIdleCodexTasks(ctx)
+		}
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		turnRunning := p.cx != nil && p.cx.turn() != ""
 		p.mu.Lock()
 		originChanged := assistantOriginToolPolicy(p.origin) != assistantOriginToolPolicy(origin) ||
 			assistantOriginToolPolicy(p.model.Origin) != assistantOriginToolPolicy(origin)
+		roleChanged := p.model.SupervisionInstructions != execution.SupervisionInstructions
 		active := p.busy || len(p.tasks) > 0
 		if originChanged {
 			// The old built-in policy must also survive compactions and accepted or queued input that has not started a turn.
@@ -1095,7 +1103,13 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			// may have gone quiet by now. A round kept for another reason (no anchor) needs every tool like any message.
 			active = p.workingLocked() || joins
 		}
-		roleChanged := p.model.SupervisionInstructions != execution.SupervisionInstructions
+		if roleChanged && p.cx != nil && !p.busy && !p.compacting && !p.manual && !turnRunning && !slices.ContainsFunc(p.written, p.holdsLocked) && !(otherTools && joins) && len(p.tasks) > 0 {
+			// Codex background terminals never wake the conversation on completion, and the session is already reported
+			// idle once its turn ends. Refusing a supervision role change while a background terminal lingers leaves
+			// the conversation permanently deadlocked (HTTP 409) with no Stop action and no way to send a turn to end it.
+			active = false
+		}
+		cleanCodexTasks := p.cx != nil && len(p.tasks) > 0
 		p.mu.Unlock()
 		alive := p.alive()
 		if otherTools && !active && alive && !restartForRecovery {
@@ -1144,8 +1158,15 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			}
 			p.mu.Unlock()
 		} else {
+			if err := ctx.Err(); err != nil {
+				return "", err
+			}
 			if otherTools && alive {
 				n.logf("assistant %s: started with a supervision round's tools: restarted with every tool for this message", short(id)) // settled, or a recovery's restart
+			}
+			if cleanCodexTasks && alive {
+				n.logf("assistant %s: cleaning lingering Codex background terminals before restarting", short(id))
+				p.cx.cleanBackgroundTerminals(context.WithoutCancel(ctx))
 			}
 			n.stopAssistantProcess(id) // model switch, dead process, bypassPermissions (start-only), new instructions or tools: resume in a fresh one
 			n.rememberTasks(id, nil)

@@ -1,20 +1,22 @@
 // Local changes to an existing board last until the next authoritative list.
+import type { ConversationID, TodoID } from "../../lib/ids-wire";
 import { defaultManager } from "../../lib/manager-choice";
 import type { State } from "../../lib/store";
 import { seenCanFile } from "../../lib/todo-details";
 import { hubNeedsYou, openByView } from "../../lib/todo-triage";
-import { isCancelled, isClosedForHistory, type Todo, type TodoBoardProjection } from "../../lib/todos";
+import { isCancelled, isClosedForHistory, type Todo, type TodoBoardProjection, type TodoBoardSectionKey } from "../../lib/todos";
 
 type Boards = Pick<State, "todoBoard" | "boardsByManager" | "scopedTodoBoard">;
 
-function projectedSection(todo: Todo) {
+function projectedSection(todo: Todo): TodoBoardSectionKey | undefined {
   const view = todo.view;
+  const section = view?.section;
   if (isCancelled(todo) || view?.reason === "canceled") return "cancelled";
-  if (isClosedForHistory(todo) || view?.phase === "done" || view?.section === "done") return "done";
-  switch (view?.section) {
+  if (isClosedForHistory(todo) || view?.phase === "done" || section === "done") return "done";
+  switch (section) {
     case "working": return "in_progress";
     case "just_finished": return "pending_review";
-    default: return view?.section;
+    default: return section;
   }
 }
 
@@ -22,7 +24,7 @@ const isClosed = (section: string | undefined) => section === "done" || section 
 const isOpen = (section: string | undefined) => !!section && !isClosed(section) && section !== "someday";
 const isActive = (section: string | undefined) => section === "in_progress" || section === "pending_review";
 const count = (value: number, delta: number) => Math.max(0, value + delta);
-const without = (ids: string[] | undefined, id: string) => ids?.includes(id) ? ids.filter((x) => x !== id) : ids;
+const without = <ID extends string>(ids: ID[] | undefined, id: ID) => ids?.includes(id) ? ids.filter((x) => x !== id) : ids;
 const delta = (before: boolean, after: boolean) => Number(after) - Number(before);
 
 function updateBoard(
@@ -33,7 +35,7 @@ function updateBoard(
   seen: boolean,
 ): TodoBoardProjection {
   const todo = (next ?? before)!;
-  const id = todo.id;
+  const id = todo.id as TodoID;
   const group = board.status_groups.find((g) => g.entries.some((e) => e.todo_id === id));
   const entry = group?.entries.find((e) => e.todo_id === id);
   const direction = board.direction_groups.find((g) => g.todo_ids.includes(id));
@@ -47,7 +49,7 @@ function updateBoard(
   const attention = (row: Todo | undefined, section: string | undefined) =>
     needsYou(row, section) && (hubNeedsYou(row!, open) ?? !carried);
 
-  let to = next ? from ?? projectedSection(next) ?? "todo" : undefined;
+  let to: TodoBoardSectionKey | undefined = next ? from ?? projectedSection(next) ?? "todo" : undefined;
   if (before && next) {
     if (next.view && before.view !== next.view) to = projectedSection(next) ?? to;
     else if (isClosedForHistory(before) !== isClosedForHistory(next)) {
@@ -110,7 +112,7 @@ function updateBoard(
     statusGroups.push({ key: to, total_count: 1, visible_count: 1, entries: [entry ?? { todo_id: id }] });
   }
 
-  const directionId = todo.effective_direction_id ?? todo.direction_id ?? "";
+  const directionId = (todo.effective_direction_id ?? todo.direction_id ?? "") as ConversationID;
   const addedDirection = !before && board.direction_groups.find((g) => g.direction_id === directionId);
   const newDirection = () => ({
     direction_id: directionId, todo_ids: [],
@@ -156,7 +158,7 @@ function updateBoard(
       child_summary: entry?.child_summary,
     });
   }
-  return { status_groups: statusGroups, direction_groups: directionGroups, sidebar_tree: sidebarTree, counts };
+  return { ...board, status_groups: statusGroups, direction_groups: directionGroups, sidebar_tree: sidebarTree, counts };
 }
 
 /** Keep the merged board and this row's owner in the same local update. */
@@ -168,10 +170,10 @@ export function patchTodoBoards(
 ): Boards {
   const manager = (before ?? next)?.manager || defaultManager();
   const update = (board: TodoBoardProjection) => updateBoard(board, todos, before, next, seen);
-  const owned = boardsByManager?.get(manager);
+  const owned = boardsByManager?.[manager];
   if (owned) {
     const changed = update(owned);
-    if (changed !== owned) boardsByManager = new Map(boardsByManager).set(manager, changed);
+    if (changed !== owned) boardsByManager = { ...boardsByManager, [manager]: changed };
   }
   if (scopedTodoBoard?.manager === manager && scopedTodoBoard.board) {
     const board = update(scopedTodoBoard.board);

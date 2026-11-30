@@ -58,7 +58,7 @@ func (s *Service) Tools(ctx context.Context) []proto.Tool {
 		tools = append(tools, toolsNamed([]string{ownerActionPrepareTool})...)
 	}
 	if s.storeFn.Load() != nil && s.settings(ctx).todosV2On() {
-		tools = append(tools, toolsNamed([]string{"todo_split", "todo_merge"})...)
+		tools = append(tools, toolsNamed([]string{"todo_split", "todo_merge", "todo_external_run"})...)
 	}
 	if s.urgentOn(ctx) {
 		tools = append(tools, toolsNamed([]string{"urgent_call"})...)
@@ -238,7 +238,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		return s.toolTodoRepositoryLinksAdd(ctx, machine, self, name, args)
 	case "todo_repositories_get", "todo_repositories_set", "todo_repository_links_set":
 		return s.toolTodoRepositories(ctx, machine, self, name, args)
-	case "todo_list", "todo_get", "todo_create", "todo_update", "todo_complete", "todo_reopen", "todo_delete", "todo_split", "todo_merge":
+	case "todo_list", "todo_get", "todo_create", "todo_update", "todo_complete", "todo_reopen", "todo_delete", "todo_split", "todo_merge", "todo_external_run":
 		return s.toolTodo(ctx, machine, self, name, args) // todo_tools.go
 	case "direction_name":
 		return s.toolDirectionName(ctx, self, args) // direction_progress.go
@@ -805,6 +805,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			Machine           string             `json:"machine"`
 			Cwd               string             `json:"cwd"`
 			Prompt            string             `json:"prompt"`
+			DistinctFrom      []TaskDistinctFrom `json:"distinct_from"`
 			SkipProjectMemory bool               `json:"skip_project_memory"`
 			ModelAliases      proto.ModelAliases `json:"model_aliases"`
 			Launcher          string             `json:"launcher"`
@@ -840,7 +841,22 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if a.Host = strings.TrimSpace(a.Host); checkStartHostName(a.Host) != nil {
 			return "", fmt.Errorf("%w; no agent was started", checkStartHostName(a.Host))
 		}
-		if a.Pool = strings.TrimSpace(a.Pool); a.Pool != "" {
+		a.Pool = strings.TrimSpace(a.Pool)
+		if a.Pool == "" && strings.TrimSpace(a.Machine) == "" {
+			return "", i18n.Err("assistant-execution.err_start_destination")
+		}
+		origin := s.callerOrigin(ctx, self)
+		intent := PlanTask{Prompt: a.Prompt, DistinctFrom: a.DistinctFrom}
+		if err := s.ensureTodosLoaded(ctx); err != nil {
+			return "", err
+		}
+		if err := s.checkPlanRepositoryDuplicates(ctx, []PlanTask{intent}); err != nil {
+			return "", err
+		}
+		if err := s.checkDispatchReuse(ctx, self, intent, origin.Request); err != nil {
+			return "", err
+		}
+		if a.Pool != "" {
 			tmp := PlanTask{
 				Pool:       a.Pool,
 				Machine:    strings.TrimSpace(a.Machine),
@@ -922,6 +938,9 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		run := map[string]any{"launcher": a.Launcher, "model": a.Model, "effort": a.Effort, "speed": a.Speed, "permission_mode": a.PermissionMode}
 		if a.Host != "" {
 			run["host"] = a.Host // an engine host's runtime runs its own launchers (#8140)
+		}
+		if a.Pool != "" {
+			run["require_launcher"] = true // the pool's launcher, named or chosen by it, is never swapped for another
 		}
 		if err := s.applyModel(ctx, "agent.new", run); err != nil {
 			return "", err
@@ -1029,6 +1048,9 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if a.Host != "" {
 			params["host"] = a.Host
 		}
+		if a.Pool != "" {
+			params["require_launcher"] = true // as fitted above: the node does not swap the pool's launcher either
+		}
 		prompt := a.Prompt
 		if a.Ultracode {
 			params["ultracode"] = true
@@ -1119,6 +1141,12 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if swapped != "" {
 			note = " Note: " + swapped + "." + note
 		}
+		if err := s.checkPlanRepositoryDuplicates(sctx, []PlanTask{intent}); err != nil {
+			return "", err
+		}
+		if err := s.checkDispatchReuse(sctx, self, intent, origin.Request); err != nil {
+			return "", err
+		}
 		if branch != "" { // the machine's engine makes the worktree (herdr's or Orca's own), the agent starts in it
 			wt, err := s.newWorktree(sctx, am.ID, a.Cwd, branch)
 			if err != nil {
@@ -1143,7 +1171,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		lcancel()
 		// The to-do predates the start. If the answer is lost, the node's creation_id still links the session back to
 		// this card instead of leaving untracked work or adopting an unrelated session (#5732).
-		task, told, tracked := s.prepareAgentTask(sctx, self, am, a.Cwd, a.Prompt, params["tab_name"])
+		task, told, tracked := s.prepareAgentTask(sctx, self, am, a.Cwd, a.Prompt, params["tab_name"], origin, intent.DistinctFrom)
 		if !tracked {
 			return "", fmt.Errorf("the task could not be recorded; no agent was started")
 		}
@@ -1792,6 +1820,7 @@ func (s *Service) Action(ctx context.Context, a Action) (ActionResult, error) {
 			return ActionResult{}, err
 		}
 	}
+	r.Pending, r.ApprovalID = false, "" // only internal detachable-hook release sets pending/approval_id
 	if mine, err := s.sessionReviewAction(ctx, a.InteractionID, r); mine {
 		return ActionResult{OK: err == nil}, err
 	}
@@ -1820,6 +1849,9 @@ func (s *Service) Action(ctx context.Context, a Action) (ActionResult, error) {
 	}
 	if r.Cancel && (q.ix.Kind != proto.IxQuestion || !q.ix.CanCancel || !r.IsQuestionCancel()) {
 		return ActionResult{}, errInvalidQuestionCancel
+	}
+	if !editedAnswerAllowed(q.ix, r) {
+		return ActionResult{}, errInvalidEditedAnswer
 	}
 	r = honest(q.ix, r)
 	if err := s.ledgerCardDecisions(ctx, q.ix, r, "resolved"); err != nil {

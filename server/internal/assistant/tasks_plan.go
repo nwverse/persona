@@ -100,6 +100,19 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 	if err := s.checkPlanRepositoryDuplicates(ctx, a.Tasks); err != nil {
 		return "", err
 	}
+	var origin *briefRecord
+	for i := range a.Tasks {
+		task := &a.Tasks[i]
+		if task.Continues == "" && task.ReuseTodo == "" {
+			if origin == nil {
+				value := s.briefOrigin(ctx, machine, sessionID)
+				origin = &value
+			}
+			if err := s.checkDispatchReuse(ctx, sessionID, *task, origin.Request); err != nil {
+				return "", err
+			}
+		}
+	}
 	reused := map[string]bool{}
 	modes := map[string]string{} // each computer's Claude Code default mode, read once for this plan
 	for i := range a.Tasks {
@@ -418,7 +431,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 			a.Tasks[i].RequestGate = s.planRequestGate(a.Tasks[i])
 		}
 	}
-	if err := s.planBriefs(ctx, machine, sessionID, a.Tasks, contracts...); err != nil {
+	if err := s.planBriefsFromOrigin(ctx, machine, sessionID, a.Tasks, origin, contracts...); err != nil {
 		return "", err
 	}
 	for i := range a.Tasks {
@@ -586,6 +599,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		b.WriteString(s.inboxPlanNotes(ctx, started.Tasks))
 		b.WriteString(conflictHints)
 		b.WriteString(taskPlanEstimateNotes(started.Tasks))
+		b.WriteString(taskPlanRoutingNotes(started.Tasks))
 		return b.String(), nil
 	}
 	if !automatic {
@@ -602,6 +616,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		b.WriteString(s.inboxPlanNotes(ctx, p.Tasks))
 		b.WriteString(conflictHints)
 		b.WriteString(taskPlanEstimateNotes(p.Tasks))
+		b.WriteString(taskPlanRoutingNotes(p.Tasks))
 		if _, talking := s.ownersPresent(time.Now())[sessionID]; talking {
 			// The owner is talking in this very conversation: the card is in front of them, a push would only repeat it.
 			return b.String(), nil
@@ -690,6 +705,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 	b.WriteString(s.inboxPlanNotes(ctx, started.Tasks))
 	b.WriteString(conflictHints)
 	b.WriteString(taskPlanEstimateNotes(started.Tasks))
+	b.WriteString(taskPlanRoutingNotes(started.Tasks))
 	if wait > 0 && len(started.Tasks) == 1 && scope == nil && started.Tasks[0].Error == "" {
 		t := started.Tasks[0]
 		return s.waitAgentReply(ctx, b.String(), t.WaitInputID, wait, func(ctx context.Context) (string, string, error) {

@@ -337,6 +337,30 @@ func TestDomainRuleCases(t *testing.T) {
 			"func Put(w fleetcount.Why, rows assistantwire.Rows) error { return rows.Put(assistantwire.Row{}) }\n\n"+
 				"func Fill(w fleetcount.Why, r *assistantwire.Row) {}\n\n"+
 				"func Rows(w fleetcount.Why) (assistantwire.Rows, []assistantwire.Row) { return nil, nil }\n"), []string{}},
+		{"contract types holding any or interface{} are refused as results and parameters", adapt(contract(""+
+			"// Bag is a map of untyped values.\ntype Bag map[string]any\n\n"+
+			"// Empty is a named empty interface.\ntype Empty interface{}\n\n"+
+			"// Wrap holds a slice of any.\ntype Wrap struct { Items []any }\n\n"+
+			"// EmbedAny embeds any in an interface.\ntype EmbedAny interface { any }\n\n"+
+			"// EmbedEmpty embeds interface{} in an interface.\ntype EmbedEmpty interface { interface{} }\n"),
+			"func ReturnBag(w fleetcount.Why) assistantwire.Bag { return nil }\n\n"+
+				"func ReturnEmpty(w fleetcount.Why) assistantwire.Empty { return nil }\n\n"+
+				"func ReturnWrap(w fleetcount.Why) assistantwire.Wrap { return assistantwire.Wrap{} }\n\n"+
+				"func ReturnEmbedAny(w fleetcount.Why) assistantwire.EmbedAny { return nil }\n\n"+
+				"func ReturnEmbedEmpty(w fleetcount.Why) assistantwire.EmbedEmpty { return nil }\n\n"+
+				"func TakeBag(w fleetcount.Why, b assistantwire.Bag) {}\n\n"+
+				"func TakeWrap(w fleetcount.Why, x assistantwire.Wrap) {}\n\n"+
+				"func TakeEmbedAny(w fleetcount.Why, e assistantwire.EmbedAny) {}\n\n"+
+				"func TakeEmbedEmpty(w fleetcount.Why, e assistantwire.EmbedEmpty) {}\n"),
+			[]string{
+				"adapter-exported-result", "adapter-exported-result", "adapter-exported-result",
+				"adapter-exported-result", "adapter-exported-result", "adapter-exported-result",
+				"adapter-exported-result", "adapter-exported-result", "adapter-exported-result",
+			}},
+		{"contract struct with json.RawMessage and unexported any passes", adapt(contract("import \"encoding/json\"\n\n"+
+			"// Envelope holds raw JSON bytes and an unexported any.\ntype Envelope struct {\n\tRaw    json.RawMessage\n\thidden any\n}\n"),
+			"func Encode(w fleetcount.Why) assistantwire.Envelope { return assistantwire.Envelope{} }\n\n"+
+				"func Decode(w fleetcount.Why, e assistantwire.Envelope) {}\n"), []string{}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			got, findings, _ := domainCase(t, c.files, []string{"internal/assistantwire"})

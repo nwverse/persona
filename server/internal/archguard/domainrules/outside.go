@@ -1160,6 +1160,9 @@ func (c *outsideChecks) calls(t typeIn, seen map[string]bool) []typeIn {
 	case *ast.FuncType:
 		return called(x, t.via)
 	case *ast.InterfaceType:
+		if x.Methods == nil || len(x.Methods.List) == 0 {
+			return []typeIn{{via: t.via}}
+		}
 		var out []typeIn
 		for _, m := range x.Methods.List {
 			if ft, ok := m.Type.(*ast.FuncType); ok {
@@ -1171,6 +1174,8 @@ func (c *outsideChecks) calls(t typeIn, seen map[string]bool) []typeIn {
 					via = t.via + "." + via // a field's or a result's method
 				}
 				out = append(out, called(ft, via)...)
+			} else if _, ok := m.Type.(*ast.InterfaceType); ok {
+				out = append(out, c.calls(in(m.Type), seen)...)
 			} else {
 				out = append(out, c.callsOf(in(m.Type), seen, true)...)
 			}
@@ -1195,6 +1200,9 @@ func (c *outsideChecks) calls(t typeIn, seen map[string]bool) []typeIn {
 // (embedded in an interface, or one of knownInterfaces); nothing otherwise.
 func (c *outsideChecks) callsOf(t typeIn, seen map[string]bool, embedded bool) []typeIn {
 	td, path, name, read := c.declared(t)
+	if path == "" && name == "any" {
+		return []typeIn{{via: t.via}}
+	}
 	if name == "" || basic[name] {
 		return nil
 	}
@@ -1371,6 +1379,9 @@ func (c *outsideChecks) callsSafe(t typeIn, label string, seen map[string]bool) 
 	case *ast.FuncType:
 		return c.takesAndReturns(x, t.f, label, seen)
 	case *ast.InterfaceType:
+		if x.Methods == nil || len(x.Methods.List) == 0 {
+			return false, anyWhy(label, "interface{}")
+		}
 		for _, m := range x.Methods.List {
 			if ft, ok := m.Type.(*ast.FuncType); ok {
 				if !exported(m.Names[0].Name) {
@@ -1379,7 +1390,11 @@ func (c *outsideChecks) callsSafe(t typeIn, label string, seen map[string]bool) 
 				if ok, why := c.takesAndReturns(ft, t.f, m.Names[0].Name, seen); !ok {
 					return false, why
 				}
-			} else if ok, why := c.namedSafe(in(m.Type), seen, true); !ok {
+			} else if _, ok := m.Type.(*ast.InterfaceType); ok {
+				if ok, why := c.callsSafe(in(m.Type), label, seen); !ok {
+					return false, why
+				}
+			} else if ok, why := c.namedSafe(in(m.Type), label, seen, true); !ok {
 				return false, why
 			}
 		}
@@ -1396,15 +1411,24 @@ func (c *outsideChecks) callsSafe(t typeIn, label string, seen map[string]bool) 
 		}
 		return true, ""
 	}
-	return c.namedSafe(t, seen, false)
+	return c.namedSafe(t, label, seen, false)
+}
+
+func anyWhy(label, kind string) string {
+	if label == "" {
+		return ", which holds " + kind
+	}
+	return ", whose " + label + " holds " + kind
 }
 
 // namedSafe is callsSafe on a named type: dataSafe for a contract's, db's or prompts' type or any other readable
-// in-tree or locally replaced package's type, refused for an interface the rule cannot read (embedded in an interface,
-// or one of knownInterfaces), and passed for other external types, which are data.
-func (c *outsideChecks) namedSafe(t typeIn, seen map[string]bool, embedded bool) (bool, string) {
+// in-tree or locally replaced package's type, refused for any or an interface the rule cannot read (embedded in an
+// interface, or one of knownInterfaces), and passed for other external types, which are data.
+func (c *outsideChecks) namedSafe(t typeIn, label string, seen map[string]bool, embedded bool) (bool, string) {
 	pkg, name := baseType(t.e)
 	switch {
+	case pkg == "" && name == "any":
+		return false, anyWhy(label, "any")
 	case name == "" || pkg == "" && basic[name]:
 		return true, ""
 	case pkg == "":

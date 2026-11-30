@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { todoBlockerID } from "../lib/todo-wait-wire";
+import { conversationID, todoID } from "../lib/ids-wire";
 // Integration tests for #18345 Sub-PR 4/4: left-list parity & metadata search, keyboard triage & row menu,
 // collapsible SharedBlockersStrip, 640-1279px responsive guardrails & cross-view alignment, and WAI-ARIA.
 import { act } from "react";
@@ -81,6 +83,9 @@ beforeEach(async () => {
           due_date: body.due_date as string | undefined,
         }),
       };
+    }
+    if (path === "/assistant/leaders") {
+      return { leaders: [{ id: "dir_core", name: "Core Platform" }] };
     }
     if (path === "/assistant/directions" || path.includes("/external-sources/directions")) {
       return { directions: [{ id: "dir_core", name: "Core Platform" }] };
@@ -175,7 +180,7 @@ describe("Sub-PR 4/4: Left list fixes, parity & metadata search (#18345)", () =>
       effective_direction_id: "dir_api",
       effective_direction_name: "API Platform",
       repo_gate: { state: "checks_pending", target_count: 1, ready_count: 0, reference_count: 0, blocking_repo: "nwverse/persona-core" },
-      active_blockers: [{ id: "b1", kind: "external_pr", target_ref: "staging-gate", target_title: "Staging Release Gate", state: "active" }],
+      active_blockers: [{ id: todoBlockerID("b1"), kind: "external_pr", target_ref: "staging-gate", target_title: "Staging Release Gate", state: "active" }],
       view: { phase: "waiting", section: "waiting", reason: "parked", rank: 0 } as unknown as Todo["view"],
     });
     const doneItem = makeTodo("t_done", "Old archive task", {
@@ -186,12 +191,12 @@ describe("Sub-PR 4/4: Left list fixes, parity & metadata search (#18345)", () =>
 
     const board: TodoBoardProjection = {
       status_groups: [
-        { key: "waiting", total_count: 1, visible_count: 1, entries: [{ todo_id: "t_parked_pr" }] },
-        { key: "done", total_count: 1, visible_count: 1, entries: [{ todo_id: "t_done" }] },
+        { key: "waiting", total_count: 1, visible_count: 1, entries: [{ todo_id: todoID("t_parked_pr") }] },
+        { key: "done", total_count: 1, visible_count: 1, entries: [{ todo_id: todoID("t_done") }] },
       ],
       direction_groups: [],
       sidebar_tree: [],
-      counts: { needs_you: 0, in_progress: 0, pending_review: 0, waiting: 1, someday: 0, done: 1, open_total: 1 },
+      counts: { can_wait: 0, todo: 0, cancelled: 0, needs_you: 0, in_progress: 0, pending_review: 0, waiting: 1, someday: 0, done: 1, open_total: 1 },
     };
 
     seed({ todos: [parkedPr, doneItem], todoBoard: board });
@@ -264,20 +269,20 @@ describe("Sub-PR 4/4: Left list fixes, parity & metadata search (#18345)", () =>
     });
     const board: TodoBoardProjection = {
       status_groups: [
-        { key: "needs_you", total_count: 1, visible_count: 1, entries: [{ todo_id: "t_low" }] },
-        { key: "todo", total_count: 1, visible_count: 1, entries: [{ todo_id: "t_high" }] },
-        { key: "pending_review", total_count: 1, visible_count: 1, entries: [{ todo_id: "t_just_done" }] },
+        { key: "needs_you", total_count: 1, visible_count: 1, entries: [{ todo_id: todoID("t_low") }] },
+        { key: "todo", total_count: 1, visible_count: 1, entries: [{ todo_id: todoID("t_high") }] },
+        { key: "pending_review", total_count: 1, visible_count: 1, entries: [{ todo_id: todoID("t_just_done") }] },
       ],
       direction_groups: [
         {
-          direction_id: "dir_a",
+          direction_id: conversationID("dir_a"),
           label: "Core",
           counts: { needs_you: 1, in_progress: 0, pending_review: 1, waiting: 0, done: 2, total: 5 },
-          todo_ids: ["t_low", "t_high", "t_just_done"],
+          todo_ids: [todoID("t_low"), todoID("t_high"), todoID("t_just_done")],
         },
       ],
       sidebar_tree: [],
-      counts: { needs_you: 1, in_progress: 0, pending_review: 1, waiting: 0, someday: 0, done: 2, open_total: 3 },
+      counts: { can_wait: 0, todo: 0, cancelled: 0, needs_you: 1, in_progress: 0, pending_review: 1, waiting: 0, someday: 0, done: 2, open_total: 3 },
     };
 
     seed({ todos: [lowNeedsYou, highPersonal, justDone], todoBoard: board });
@@ -488,23 +493,33 @@ describe("Sub-PR 4/4: Responsive guardrails, cross-view alignment & WAI-ARIA (#1
     });
   });
 
-  it("shows active todos summary on DirectionDetail and uses history.back when navigated from Todos", async () => {
+  it("omits duplicated active todos preview on DirectionDetail under todos_v2, keeps legacy preview when off, and uses history.back when navigated from Todos (#18716)", async () => {
     const active = makeTodo("t_dir_1", "Build sync engine", { effective_direction_id: "dir_core" });
-    seed({ todos: [active], todosV2: true });
+    seed({ todos: [active], assistant: { machine_id: "m1", main: "main", conversations: [], todos_v2: true } });
     history.pushState({ fromTodos: true }, "", "/todos?direction=dir_core");
     const backSpy = vi.spyOn(history, "back").mockImplementation(() => {});
 
     await act(async () => root.render(<DirectionDetail id="dir_core" />));
     await flush();
 
-    const summary = host.querySelector('[data-testid="direction-detail-todos-summary"]')!;
-    expect(summary).toBeTruthy();
-    expect(summary.textContent).toContain("Build sync engine");
+    // Under todos_v2=true, DirectionDetail streamlines to title + external sources without duplicating the 5-item list preview.
+    expect(host.querySelector('[data-testid="direction-detail-todos-summary"]')).toBeNull();
+    expect(host.querySelector("h1")?.textContent).toBe("Core Platform");
 
     const backBtn = [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
       b.textContent?.includes(t("todos.back_to_list")),
     )!;
     await act(async () => backBtn.click());
     expect(backSpy).toHaveBeenCalledTimes(1);
+
+    // Under todos_v2=false, legacy DirectionDetail keeps the active todos summary preview.
+    await act(async () => root.unmount());
+    root = createRoot(host);
+    seed({ todos: [active], assistant: { machine_id: "m1", main: "main", conversations: [], todos_v2: false } });
+    await act(async () => root.render(<DirectionDetail id="dir_core" />));
+    await flush();
+    const summary = host.querySelector('[data-testid="direction-detail-todos-summary"]')!;
+    expect(summary).toBeTruthy();
+    expect(summary.textContent).toContain("Build sync engine");
   });
 });

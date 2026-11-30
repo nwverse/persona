@@ -63,9 +63,9 @@ import persona.core.contracts.api.ChatComposerService
 import persona.core.designsystem.row
 import persona.core.domain.ConversationTitle
 import persona.core.domain.sort.isForegroundWorking
-import persona.feature.chat.ChatComposer
 import persona.feature.chat.ChatComposerState
 import persona.feature.chat.ChatDraftEditor
+import persona.feature.chat.LargeWindowComposer
 import persona.feature.chat.MentionFolders
 import persona.feature.chat.StarterQuoteCards
 import persona.feature.chat.rememberChatComposerState
@@ -257,6 +257,7 @@ fun AssistantScreen(
     val sendState = composerState.sendState
     val failedStarts = composerState.failedStarts
     val firstPage = composerState.firstPage
+    val firstMessageFlight = persona.feature.chat.rememberChatSendFlightController(firstPage)
     var sending by sendState.sending
     var firstMessage by sendState.first
     val activeMachineState = rememberSaveable(managerChoice.hubId, managerChoice.shown) { mutableStateOf<String?>(null) }
@@ -578,7 +579,17 @@ fun AssistantScreen(
         val startsOne = (launcher != null && startWith != null || fresh != null) && active == null
         val page = firstPage
         if (startsOne) {
-            firstMessage = FirstMessage(submitted, space = fresh?.space, launcher = launcher)
+            val flightId = if (resend == null) "first-${UUID.randomUUID()}" else null
+            if (flightId != null) {
+                firstMessageFlight.beginSend(
+                    clientMessageId = flightId,
+                    displayText = sentDraft?.text.orEmpty(),
+                    wireText = submitted,
+                    hasAttachments = sentDraft?.attachments?.isNotEmpty() == true,
+                    hasLinkContexts = sentQuotes.isNotEmpty() || forwards.isNotEmpty(),
+                )
+            }
+            firstMessage = FirstMessage(submitted, space = fresh?.space, launcher = launcher, flightId = flightId)
             failedStarts.write(page, null)
             if (sentDraft != null) { composer.clearIfUnchanged(sentDraft); draftEditor?.changed(composer.draft) }
             // The pending bubble owns the forward now, as it owns the typed draft; a retry must not place it again.
@@ -866,7 +877,10 @@ fun AssistantScreen(
         // They step aside while the @ list is open (`NeedsStepAside`); the dock keeps the page's backdrop meanwhile, as iOS's does.
         val shellLines = if (needsOverComposer && blankPage && onOpenNeed != null) shellNeedsYou else emptyList()
         // On the cleared page /clear is listed and does nothing: there is nothing to clear, and it never starts the new chat.
-        CompositionLocalProvider(persona.feature.chat.LocalMainChatClear provides (if (clearedPage) persona.feature.chat.MainChatClear { _ -> } else null)) {
+        CompositionLocalProvider(
+            persona.feature.chat.LocalMainChatClear provides (if (clearedPage) persona.feature.chat.MainChatClear { _ -> } else null),
+            persona.feature.chat.LocalChatSendFlight provides firstMessageFlight,
+        ) {
         Box(Modifier.fillMaxSize().then(if (shellLines.isEmpty()) Modifier else Modifier.onSizeChanged { needsRoom.pageSize(it) })) {
         JPage(
             title = assistantName,
@@ -1018,7 +1032,7 @@ fun AssistantScreen(
                                 composer.focusRequest++
                             }
                         }
-                        ChatComposer(uploadTarget, composer, working = false, sending = sending || !draftReady,
+                        LargeWindowComposer(uploadTarget, composer, working = false, sending = sending || !draftReady,
                             // The health page sends no files: an upload goes to the main chat's machine, outside the health space.
                             canClear = false, service = assistantComposerService,
                             imageLimits = assistantImageLimits,
@@ -1143,6 +1157,7 @@ fun AssistantScreen(
                     onMore = onOpenInbox ?: { navigator.navigate(InboxRoute) }, room = needsRoom.takeIf { shellLines.isNotEmpty() })
             }
         }
+            persona.feature.chat.ChatSendFlightOverlay(firstMessageFlight)
             // The page's own toast (no app feedback), at the top, where the root draws the app's.
             persona.core.designsystem.JToastHost(toast, Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = persona.core.designsystem.ToastTopBarClearance))
         }
