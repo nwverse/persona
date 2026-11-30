@@ -3618,6 +3618,26 @@ a page's title is "Ownership line (#15017)" below. What the iPhone and iPad do o
   whose extension id starts with "-" (Dashboards' watch cards, `g_…`, which the hub lists only to the web's Overview) is
   never asked for or drawn there.
 
+## Presenting a weekly review (#19125)
+
+The weekly review (`docs/assistant/weekly-review.md`) is the first content Persona presents a page at a time. Its
+presenter is a pattern of its own because none of the existing ones fits: a dashboard scrolls and is edited, a chat
+card sits in a conversation, and a document preview shows every page at once.
+
+- **One page per screen**, its title and lead on top in the page's own words (the hub's), then what the page's kind
+  shows: big numbers in cards, a list of rows (title, then a quiet line of detail, project and time), bars against the
+  largest value, or a day-by-hour grid whose cells are as strong as their count against the busiest. A kind the client
+  does not know shows its rows and bars, never nothing.
+- **Turning pages**: the arrow keys, Page Up / Page Down, the space bar, Home / End, a horizontal swipe, the previous /
+  next buttons and the dots at the bottom (each dot is a button named for its page). Keys are left alone while a field
+  has focus. The header says where the review is (`2 / 6`).
+- **Full screen** on request (the header's expand button) where the browser allows it; it hides the way back until it
+  is left. System screen mirroring shows it as it is.
+- **States**: Preparing (a spinner and one line; the page reads the review again by itself), failed (the hub's reason
+  and Try again), not found or not loaded (the error and Retry).
+- **Where it lives**: no sidebar entry. The review comes to the owner (push, chat card) or is opened from its Settings
+  category, so the primary screens are unchanged while it is off (principle 2).
+
 ## Sidebar icon colors (#10822)
 
 Who it serves: anyone whose sidebar lists many pages and who finds it quicker to scan when each page has a color. It is

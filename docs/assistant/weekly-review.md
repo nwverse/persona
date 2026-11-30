@@ -76,6 +76,15 @@ The types come from `schema/wire/weekly-review.schema.json` (Go, TypeScript and 
 `spec/fixtures/weekly-review`). The routes are relayed for full credentials only; extension tokens never reach them.
 Without the module the manager answers 404 and the hello has no `module.weekly-review`.
 
+## Clients
+
+- **Web** (`web/src/modules/weekly-review`, gated on `module.weekly-review`): Settings › Weekly review holds the switch,
+  the day and time, the source switches, Review my week and the kept reviews; `/reviews/<id>` presents one review a page
+  at a time ("Presenting a weekly review" in `docs/design/DESIGN_SYSTEM.md`), and `/reviews` opens the Settings category.
+  It has no sidebar entry.
+- **iPhone and iPad**: the presenter and the same Settings page follow (#19125).
+- **Android**: #19128.
+
 ## Storage
 
 The module's records are settings rows in the manager's database under `weekly_review.` (the index, each review whole,
