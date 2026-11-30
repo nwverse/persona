@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -229,27 +230,30 @@ func errRuntimeUnsupported(label, what string) error {
 
 // runtimeCallParams are the parameters of a hub call about a runtime's session that the node looks at.
 type runtimeCallParams struct {
-	MessageSource  *proto.MessageSource      `json:"message_source"`
-	A2AWakeOnSend  bool                      `json:"a2a_wake_on_send"`
-	Force          bool                      `json:"force"`
-	SessionID      string                    `json:"session_id"`
-	Text           string                    `json:"text"`
-	Images         []proto.Image             `json:"images"`
-	SinceSeq       int                       `json:"since_seq"`
-	History        string                    `json:"history"`
-	FoldWork       bool                      `json:"fold_work"`
-	BeforeSeq      int                       `json:"before_seq"`
-	LazyImages     bool                      `json:"lazy_images"`
-	UserInputs     bool                      `json:"user_inputs"`
-	MetaOnly       bool                      `json:"meta_only"`
-	AfterSeq       *int                      `json:"after_seq"`
-	ThroughSeq     int                       `json:"through_seq"`
-	Title          *string                   `json:"title"`
-	ItemID         string                    `json:"item_id"`
-	PermissionMode string                    `json:"permission_mode"`
-	Effort         string                    `json:"effort"`
-	Model          string                    `json:"model"`
-	Orchestrator   *proto.OrchestratorConfig `json:"orchestrator"`
+	MessageSource     *proto.MessageSource      `json:"message_source"`
+	A2AWakeOnSend     bool                      `json:"a2a_wake_on_send"`
+	Force             bool                      `json:"force"`
+	SessionID         string                    `json:"session_id"`
+	Text              string                    `json:"text"`
+	Images            []proto.Image             `json:"images"`
+	SinceSeq          int                       `json:"since_seq"`
+	History           string                    `json:"history"`
+	FoldWork          bool                      `json:"fold_work"`
+	BeforeSeq         int                       `json:"before_seq"`
+	LazyImages        bool                      `json:"lazy_images"`
+	UserInputs        bool                      `json:"user_inputs"`
+	MetaOnly          bool                      `json:"meta_only"`
+	Highlights        bool                      `json:"highlights"`
+	PendingToolUseIDs []string                  `json:"pending_tool_use_ids,omitempty"`
+	StarredItemIDs    []string                  `json:"starred_item_ids,omitempty"`
+	AfterSeq          *int                      `json:"after_seq"`
+	ThroughSeq        int                       `json:"through_seq"`
+	Title             *string                   `json:"title"`
+	ItemID            string                    `json:"item_id"`
+	PermissionMode    string                    `json:"permission_mode"`
+	Effort            string                    `json:"effort"`
+	Model             string                    `json:"model"`
+	Orchestrator      *proto.OrchestratorConfig `json:"orchestrator"`
 }
 
 // runtimeHandle serves a hub call for a session a runtime lists; handled is false for methods that are not about one
@@ -299,6 +303,10 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 		return res, err, true
 	case "session.items":
 		if p.UserInputs {
+			if p.Highlights {
+				index, err := n.runtimeUserInputsWithHighlights(ctx, p.SessionID, p.BeforeSeq, p.MetaOnly, p.PendingToolUseIDs, p.StarredItemIDs, readItems)
+				return index, err, true
+			}
 			index, err := n.runtimeUserInputs(ctx, p.SessionID, p.BeforeSeq, p.MetaOnly, readItems)
 			return index, err, true
 		}
@@ -562,15 +570,38 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 		if orch := p.Orchestrator.Normalized(); orch != nil {
 			modeParams["orchestrator"] = orch
 		}
-		_, err := call("session.modes", modeParams)
-		if err == nil && h.agent() == agyAgent && p.PermissionMode != "" && n.state != nil {
-			n.state.update(p.SessionID, func(st *sessionState) bool {
-				if st.AppMode == p.PermissionMode {
-					return false
-				}
-				st.AppMode = p.PermissionMode
-				return true
-			})
+		out, err := call("session.modes", modeParams)
+		var res struct {
+			PermissionMode string `json:"permission_mode"`
+		}
+		if err == nil && len(out) > 0 {
+			_ = json.Unmarshal(out, &res)
+		}
+		if err != nil && h.agent() == agyAgent && p.PermissionMode == "auto" && isAgyAutoModeUnavailableErr(err) {
+			fallbackParams := maps.Clone(modeParams)
+			fallbackParams["permission_mode"] = proto.ModeBypass
+			out, err = call("session.modes", fallbackParams)
+			if err == nil {
+				res.PermissionMode = proto.ModeBypass
+			}
+		}
+		if err == nil && h.agent() == agyAgent && p.PermissionMode != "" {
+			effectiveMode := p.PermissionMode
+			if res.PermissionMode != "" && slices.Contains(permissionModes, res.PermissionMode) {
+				effectiveMode = res.PermissionMode
+			}
+			degraded := p.PermissionMode == "auto" && effectiveMode == proto.ModeBypass
+			n.setAutoDegraded(p.SessionID, degraded)
+			if n.state != nil {
+				n.state.update(p.SessionID, func(st *sessionState) bool {
+					if st.AppMode == effectiveMode && st.AutoDegraded == degraded {
+						return false
+					}
+					st.AppMode = effectiveMode
+					st.AutoDegraded = degraded
+					return true
+				})
+			}
 		}
 		return okResult(err), err, true
 	case "session.queue.edit":

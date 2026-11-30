@@ -3,6 +3,7 @@ package node
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -87,7 +88,7 @@ func (n *Node) launcherModels(ctx context.Context, name, agentType string, refre
 		if err != nil {
 			return res, err
 		}
-		return n.withLocalModelsOverlay(name, res), nil
+		return n.withLocalModelsOverlay(ctx, name, res), nil
 	}
 	agent := n.launcherModelsAgent(ctx, name, agentType)
 	if agent == ompAgent {
@@ -105,6 +106,12 @@ func (n *Node) launcherModels(ctx context.Context, name, agentType string, refre
 		return proto.LauncherModels{Agent: agyAgent, Models: []proto.AgentModel{}}, nil
 	}
 	key := n.home + "\x00" + name + "\x00" + agent + "\x00" + n.catalogFingerprint(name)
+	var codexHome, codexModel, codexEffort string
+	if agent == "codex" {
+		var stamp string
+		codexHome, codexModel, codexEffort, stamp = n.launcherCodexModelConfig(ctx, name)
+		key += "\x00" + codexHome + "\x00" + codexModel + "\x00" + stamp
+	}
 	launcherModelsCache.Lock()
 	at, ok := launcherModelsCache.at[key]
 	cached := launcherModelsCache.got[key]
@@ -146,9 +153,10 @@ func (n *Node) launcherModels(ctx context.Context, name, agentType string, refre
 		}
 		_, managed := n.managedLauncher(name)
 		if agent == "codex" && name == "codex" && len(models) == 0 {
-			models = readCodexHomeModels(n.codexHome())
-		} else if agent == "codex" && !managed {
-			models = applyCodexConfigDefaults(n.codexHome(), models)
+			models = readCodexHomeModels(cmp.Or(codexHome, n.codexHome()))
+		}
+		if agent == "codex" {
+			models = configuredCodexModelDefault(codexModel, codexEffort, models)
 		}
 		res.Models = withGatewayModels(models, gateway)
 		launcherModelsCache.Lock()
@@ -165,27 +173,45 @@ func (n *Node) launcherModels(ctx context.Context, name, agentType string, refre
 	if ok && !refresh {
 		switch age := time.Since(at); {
 		case age < launcherModelsTTL:
-			return n.withLocalModelsOverlay(name, cached), nil
+			return n.withLocalModelsOverlay(ctx, name, cached), nil
 		case age < launcherModelsStale:
 			// The kept list now, a fresh one for the next ask; an ask already running is joined, not repeated. A failed
 			// one leaves the kept list as it was.
 			launcherModelsCache.flight.DoChan(key, ask)
-			return n.withLocalModelsOverlay(name, cached), nil
+			return n.withLocalModelsOverlay(ctx, name, cached), nil
 		}
 	}
 	v, err, _ := launcherModelsCache.flight.Do(key, ask)
 	if err != nil {
 		return proto.LauncherModels{}, err
 	}
-	return n.withLocalModelsOverlay(name, v.(proto.LauncherModels)), nil
+	return n.withLocalModelsOverlay(ctx, name, v.(proto.LauncherModels)), nil
 }
 
-func (n *Node) withLocalModelsOverlay(name string, res proto.LauncherModels) proto.LauncherModels {
+func (n *Node) withLocalModelsOverlay(ctx context.Context, name string, res proto.LauncherModels) proto.LauncherModels {
 	_, managed := n.managedLauncher(name)
-	if res.Agent == "codex" && !managed {
-		res.Models = applyCodexConfigDefaults(n.codexHome(), res.Models)
+	codexHome := n.codexHome()
+	if res.Agent == "codex" {
+		if cfgHome, cfgModel, cfgEffort, _ := n.launcherCodexModelConfig(ctx, name); cfgHome != "" || cfgModel != "" || cfgEffort != "" {
+			if cfgHome != "" {
+				codexHome = cfgHome
+			}
+			if cfgModel != "" {
+				res.Models = configuredCodexModelDefault(cfgModel, cfgEffort, res.Models)
+			} else if !managed {
+				res.Models = applyCodexConfigDefaults(codexHome, res.Models)
+			}
+		} else if !managed {
+			res.Models = applyCodexConfigDefaults(codexHome, res.Models)
+		}
 	}
-	res.LocalDefault = n.localCLIDefault(res.Agent, name, res.Models)
+	if res.Agent == "codex" {
+		if !managed && codexHome != "" {
+			res.LocalDefault = codexLocalDefault(codexHome, res.Models)
+		}
+	} else {
+		res.LocalDefault = n.localCLIDefault(res.Agent, name, res.Models)
+	}
 	return res
 }
 

@@ -24,7 +24,7 @@ import (
 // Derive the merged layout only after proving that it is the union of both incoming
 // schemas. Removing either new field must reproduce the layout from the branch that
 // did not add it. Any subsequent Session change still fails the layout comparison.
-var sessionWireLayout = uint64(0x7e980d2bc6488d38)
+var sessionWireLayout = uint64(0xf881779ea28564d1)
 
 var sessionWireCurrent = sessionLayout() == sessionWireLayout && hierarchyLayout() == hierarchyWireLayout
 
@@ -44,7 +44,7 @@ const (
 
 // hierarchyWireLayout is the layout hash of SessionHierarchy and SessionChildren, whose members appendSession writes
 // on the row: while either differs, appendSession leaves every session to the reflect encoder, as for sessionWireLayout.
-const hierarchyWireLayout = 0x2b1934850f826a3a
+const hierarchyWireLayout = 0x72b89cf1eecf82ea
 
 // hierarchyLayout hashes SessionHierarchy's fields, then SessionChildren's.
 func hierarchyLayout() uint64 {
@@ -142,6 +142,7 @@ func appendSession(b []byte, s *Session) ([]byte, bool) {
 	w.boolean(`"context_restart_recommended":`, s.ContextRestartRecommended, true)
 	w.boolean(`"off_launcher":`, s.OffLauncher, true)
 	w.boolean(`"native_turn_verified":`, s.NativeTurnVerified, true)
+	w.boolean(`"auto_degraded":`, s.AutoDegraded, true)
 	if s.BackgroundStalledSince != 0 {
 		w.time(`"background_stalled_since":`, s.BackgroundStalledSince.Time())
 	}
@@ -288,6 +289,7 @@ func appendSession(b []byte, s *Session) ([]byte, bool) {
 	w.strs(`"also_open_in":`, s.AlsoOpenIn)
 	w.str(`"host":`, s.Host, true)
 	if h := s.Hierarchy; h != nil { // sessionWire's hierarchy members, keys of the row itself (compatibility.go)
+		w.str(`"quota_scope":`, h.QuotaScope, true)
 		w.boolean(`"hidden_by_directory":`, h.HiddenByDirectory, true)
 		if h.CompletedTodo != nil {
 			w.value(`"completed_todo":`, h.CompletedTodo)

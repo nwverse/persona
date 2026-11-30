@@ -329,6 +329,10 @@ func (m *Machine) snapshot() proto.Machine {
 	if m.online && version != "" && m.info.Version == version {
 		deployErr = ""
 	}
+	var updateManagedBy proto.UpdateManagedBy
+	if (m.online || warm) && isMacBundleManaged(m.info) {
+		updateManagedBy = cmp.Or(m.info.UpdateManagedBy, proto.UpdateManagedByPersonaLinkApp)
+	}
 	var link *proto.MachineLink
 	if m.link != nil {
 		link = m.link.info()
@@ -345,7 +349,8 @@ func (m *Machine) snapshot() proto.Machine {
 		NodeProtocol: m.info.Protocol, NodeIncompatible: incompatible,
 		Deploying: m.deploying, DeployError: deployErr,
 		DeploySource: source, CanDeploy: &canDeploy, DeployReason: deployReason, DeployNoPackage: onlyPackage, DeployPhase: m.deployPhase,
-		Transport: m.via, TailcatPath: m.path, Tailcat: m.cfg.TailcatAddr != "",
+		UpdateManagedBy: updateManagedBy,
+		Transport:       m.via, TailcatPath: m.path, Tailcat: m.cfg.TailcatAddr != "",
 		Engine: engine, Engines: engines, EngineHosts: choice.Hosts, EngineDefault: choice.Default,
 		EngineSuggested: suggested, EngineSetsUnsupported: setsUnsupported, Link: link, System: d.metrics.system(m.cfg.ID),
 		Clipboard:      m.clipboardStateLocked(clipboardOn),
@@ -353,6 +358,7 @@ func (m *Machine) snapshot() proto.Machine {
 		OrcaChatStarts: orcaChats,
 		ClaudePlugin:   m.info.ClaudePlugin,
 		NodeInstance:   nodeInstanceOf(m.info, m.online || warm),
+		LegacyRunners:  legacyRunnerCount(m.info, m.online || warm),
 		LinkSwitch:     linkSwitch,
 	}
 }
@@ -1393,4 +1399,18 @@ func startHasSecretTicket(params any) bool {
 		}
 	}
 	return false
+}
+
+// Count conversations, not processes or versions; stale offline inventory is hidden.
+func legacyRunnerCount(info proto.NodeInfo, online bool) int {
+	if !online || info.Version == "" {
+		return 0
+	}
+	sessions := map[string]bool{}
+	for _, r := range info.Runners {
+		if r.Session != "" && r.RunnerVersion != "" && r.RunnerVersion != info.Version {
+			sessions[r.Session] = true
+		}
+	}
+	return len(sessions)
 }

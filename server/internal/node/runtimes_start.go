@@ -219,11 +219,22 @@ func (n *Node) recordAgyRuntimeStart(h *runtimeConn, s *proto.Session, p runtime
 	if p.PermissionMode != "" {
 		mode = cmp.Or(s.PermissionMode, p.PermissionMode)
 	}
+	autoDegraded := p.PermissionMode == "auto" && s.PermissionMode == proto.ModeBypass
+	if autoDegraded {
+		s.AutoDegraded = true
+		n.setAutoDegraded(s.SessionID, true)
+	} else if p.PermissionMode != "" {
+		n.setAutoDegraded(s.SessionID, false)
+	}
 	launcher := cmp.Or(p.Launcher, s.Launcher, agyAgent)
 	if n.state.update(s.SessionID, func(st *sessionState) bool {
 		changed := false
 		if mode != "" && st.AppMode != mode {
 			st.AppMode = mode
+			changed = true
+		}
+		if p.PermissionMode != "" && st.AutoDegraded != autoDegraded {
+			st.AutoDegraded = autoDegraded
 			changed = true
 		}
 		if managedAgy && st.Launcher != launcher {
@@ -235,12 +246,13 @@ func (n *Node) recordAgyRuntimeStart(h *runtimeConn, s *proto.Session, p runtime
 		return
 	}
 	n.state.put(s.SessionID, sessionState{
-		Launcher:    launcher,
-		Cwd:         cmp.Or(s.Cwd, p.Cwd),
-		Model:       cmp.Or(s.Model, p.Model),
-		ModelEffort: cmp.Or(s.Effort, p.Effort),
-		AppMode:     mode,
-		StartedAt:   time.Now().UTC(),
+		Launcher:     launcher,
+		Cwd:          cmp.Or(s.Cwd, p.Cwd),
+		Model:        cmp.Or(s.Model, p.Model),
+		ModelEffort:  cmp.Or(s.Effort, p.Effort),
+		AppMode:      mode,
+		AutoDegraded: autoDegraded,
+		StartedAt:    time.Now().UTC(),
 	})
 }
 

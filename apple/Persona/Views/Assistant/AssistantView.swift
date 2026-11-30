@@ -419,7 +419,7 @@ struct AssistantView: View {
             let detailAgent = TasksStore.shared.detailAgent
             // Name the observed values once so the compiler does not re-infer the shared store through each modifier.
             let observedTasks = (fullAgent: fullAgent, hasDetail: taskDetailByValue && (detailTask != nil || detailAgent != nil))
-            AnyView(dressedRoot)
+            return AnyView(dressedRoot)
             // A task's card in the conversation, or Full Screen in an agent's sheet (TasksStore.expand): its page pushed
             // here, a drill-down from the conversation in every layout (#9971). In the Sidebar layout too it is pushed, not
             // made a root (a root is what the sidebar picks, #8359): it has Back to the conversation, and the sidebar's

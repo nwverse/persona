@@ -66,12 +66,14 @@ type Node struct {
 	memoryMerged     map[string]map[string]bool
 	memoryMergeRetry map[string]time.Time
 
-	memoryMu     sync.Mutex
-	scratchMu    sync.Mutex
-	Version      string
-	skillImports assistantskills.Importer
-	updater      *nodeupdate.Manager // resident-owned, shared across attach connections
-	reload       *ResidentReload     // admission/draining while the attach transport stays available
+	memoryMu           sync.Mutex
+	scratchMu          sync.Mutex
+	Version            string
+	skillImports       assistantskills.Importer
+	updater            *nodeupdate.Manager // resident-owned, shared across attach connections
+	reload             *ResidentReload     // admission/draining while the attach transport stays available
+	bundleOS           string
+	launchBundleUpdate func(context.Context, string, string) error
 
 	// dataDirOnce finds the data folder the path guard refuses the credentials of (pathguard.go dataDirs).
 	dataDirOnce sync.Once
@@ -189,6 +191,8 @@ type Node struct {
 	agyShown map[string]agyShown
 	// agyStopped: agy conversation -> the pane the user closed or stopped it in, and when (agystopped.go).
 	agyStopped map[string]agyStop
+	// agyCompactions holds checkpoint cursors. Each cursor is accessed under its session's typing lock.
+	agyCompactions map[string]*agyCompactionCursor
 	// projectGlobs counts globProjects calls, each a read of every projects directory: one per row looked up again
 	// was a few hundred a list on a computer with many parked sessions, past the half minute a found path is trusted for.
 	projectGlobs  atomic.Int64
@@ -1047,6 +1051,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		LazyImages              bool               `json:"lazy_images"`
 		UserInputs              bool               `json:"user_inputs"`
 		MetaOnly                bool               `json:"meta_only"`
+		Highlights              bool               `json:"highlights"`
+		PendingToolUseIDs       []string           `json:"pending_tool_use_ids,omitempty"`
+		StarredItemIDs          []string           `json:"starred_item_ids,omitempty"`
 		StrictRead              bool               `json:"strict_read"`
 		FoldWork                bool               `json:"fold_work"`
 		FromSeq                 int                `json:"from_seq"`
@@ -1798,7 +1805,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			}
 		}
 		shell, rcFile := launcherShell()
-		out := map[string]any{"launchers": typedLaunchers(ls), "shell": shell, "rc_file": rcFile}
+		out := map[string]any{"launchers": typedLaunchers(launcherQuotaScopes(ls)), "shell": shell, "rc_file": rcFile}
 		if p.Host != "" {
 			out["host"] = p.Host // answered for that host: a terminal's (or an engine away), whose launchers these are
 		}
@@ -2893,6 +2900,12 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			_ = n.refreshForPage(p.SessionID, f) // not behind a catch-up's pushes (#13677)
 		}
 		if p.UserInputs {
+			if p.Highlights {
+				if p.MetaOnly {
+					return f.CompactUserInputsWithHighlights(ctx, p.BeforeSeq, p.PendingToolUseIDs, p.StarredItemIDs)
+				}
+				return f.UserInputsWithHighlights(ctx, p.BeforeSeq, p.PendingToolUseIDs, p.StarredItemIDs)
+			}
 			if p.MetaOnly {
 				return f.CompactUserInputs(ctx, p.BeforeSeq)
 			}
@@ -3373,6 +3386,12 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 		return n.closeTaskSpace(ctx, p.TaskID, p.WorkspaceID)
 	case "assistant.cache_clear":
+		var policy struct {
+			Enabled *bool `json:"cache_keepalive_enabled"`
+		}
+		if err := json.Unmarshal(params, &policy); err == nil && policy.Enabled != nil {
+			n.cacheWarmPool().setCacheWarmEnabled(*policy.Enabled)
+		}
 		n.forgetCacheWarm(p.SessionID)
 		return ok(nil)
 	case "session.close":
@@ -3538,6 +3557,7 @@ func (n *Node) info(ctx context.Context) proto.NodeInfo {
 		Capabilities:       n.capabilities(), // secret_env only from a resident node (secretenv.go)
 		NodeUpdate:         canUpdate,
 		NodeUpdateReason:   updateReason,
+		UpdateManagedBy:    n.updateManagedBy(),
 		UpdateDraining:     n.reload.UpdateDraining(),
 		ModelConfiguration: true,
 		Hostname:           host,

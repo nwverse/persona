@@ -3,10 +3,12 @@
 // panel's providers, each led by its "Default" row (no model sent: the model settings' model where the launcher is
 // theirs, else the launcher's own), the profile's Agent presets, the setup that runs now, what a pick puts in the form
 // and what the pill says. Pure: views/NewAgentModel.tsx draws it, views/NewAgent.tsx holds the form.
+import { passthroughModelProviders, type ExecutionCatalog } from "./execution";
 import { t } from "../i18n";
 import { agentId, providerAgent } from "./agent-kind";
 import {
-  ALL_EFFORTS, defaultModel, effortChoices, effortRule, effortVariantBase, followedBinding, launcherAgent, modelName, nativeOmpStart, terminalOmp, typedModelOffered, type AgentModel, type LauncherModels, type PickerTier,
+  ALL_EFFORTS, defaultModel, effortChoices, effortRule, effortVariantBase, followedBinding, LAUNCHER_DEFAULT_MODEL_ID as DEFAULT_ROW,
+  launcherAgent, modelName, nativeOmpStart, terminalOmp, typedModelOffered, type AgentModel, type LauncherModels, type PickerTier,
   type UnavailableLauncher,
 } from "./launcher-models";
 import { isOrchestratorModelId } from "./orchestrator-models";
@@ -22,6 +24,8 @@ import type { Launcher } from "./types";
 /** What the form holds for the model: `launcher` "" follows Model settings › New agent; `model` "" is the launcher's
  *  default (the model settings' model where the launcher is theirs); `effort` "" is the model's own. */
 export interface ModelChoice {
+  runtime?: string;
+  channel?: string;
   launcher: string;
   model: string;
   effort: string;
@@ -30,11 +34,6 @@ export interface ModelChoice {
 function settingsEffort(agent: string, choice: ModelChoice, followed: ModelBinding, launcher?: Launcher): string | undefined {
   return terminalOmp(agent, launcher) || (agent === "agy" && choice.launcher) ? undefined : followed.effort;
 }
-
-/** The id of a launcher's "Default" row, which sends no model: Claude Code's own name for its default entry, which that
- *  row stands in for. A list whose default entry is a model of its own (Codex's) keeps that model as a row of its own, so
- *  a favorite or a recent setup of it is that model, never "no model". */
-export const DEFAULT_ROW = "default";
 
 /** A list's model by an id it may stand for (its own id, or what an alias resolves to; a named model before the default
  *  entry standing for the same one). */
@@ -66,6 +65,8 @@ function defaultRuns(l: Launcher | undefined, list: LauncherModels | null | unde
 }
 
 export interface NewAgentPanelInput {
+  catalog?: ExecutionCatalog | null;
+  machine?: string;
   /** The workspace or computer host on which this form will start the session. */
   startHost?: string;
   launchers: Launcher[];
@@ -94,7 +95,7 @@ export interface NewAgentPanel {
  * off and its reason, never hidden. The row lit is the model picked, else the Default row of the launcher that runs.
  * No Recommended group (a new task has none in Cindy); the presets are offered as rows of their own.
  */
-export function newAgentPanel({ launchers, listOf, choice, configured, runs, tiers, unavailable = [], startHost }: NewAgentPanelInput): NewAgentPanel {
+export function newAgentPanel({ launchers, listOf, choice, configured, runs, tiers, unavailable = [], startHost, catalog, machine }: NewAgentPanelInput): NewAgentPanel {
   const providers = launchers.map((l): PanelProvider => {
     const e = listOf(l.name);
     const list = e.list;
@@ -131,7 +132,7 @@ export function newAgentPanel({ launchers, listOf, choice, configured, runs, tie
     };
     const all = list?.models ?? [];
     const d = defaultModel(all);
-    // Claude Code's `default` entry is folded into the Default row; a real model marked default stays a row of its own
+    // Claude Code's placeholder contributes its details to the Default row.
     const folded = d?.id === DEFAULT_ROW ? d : undefined;
     const locked = list?.locked;
     // the Default row: what runs with no model sent, in its name (the model settings' model, the model the default entry
@@ -154,7 +155,7 @@ export function newAgentPanel({ launchers, listOf, choice, configured, runs, tie
     const typed = typedModelOffered(agent, list, nativeOmp);
     if (!locked && (!terminal || typed)) {
       for (const m of all) {
-        if (m === folded) continue;
+        if (m.id === DEFAULT_ROW) continue;
         const row: PanelModel = { id: m.id, name: modelName(m), efforts: effortsOf(m) };
         if (m.description) row.description = m.description;
         if (m.resolved) row.resolved = m.resolved;
@@ -173,6 +174,7 @@ export function newAgentPanel({ launchers, listOf, choice, configured, runs, tie
     p.models = models;
     return p;
   });
+  providers.push(...passthroughModelProviders(catalog, machine));
   // a provider left out on this computer (#8109: its own-service rule, where Claude Code is signed in) is listed off,
   // with why, after the ones that start here: the panel says it rather than leaving it missing
   for (const u of unavailable) {
@@ -187,7 +189,17 @@ export function newAgentPanel({ launchers, listOf, choice, configured, runs, tie
   const activeIsOrch = agent === "agy" && isOrchestratorModelId(choice.model || followed.model || inheritedModel);
   const inheritedEffort = activeIsOrch ? undefined : settingsEffort(agent, choice, followed, launchers.find((l) => l.name === runs));
   const state: PanelState = {
-    current: runs ? cleanSetup({ provider: runs, model: choice.model || DEFAULT_ROW, effort: activeIsOrch ? undefined : (choice.effort || inheritedEffort) }) : null,
+    current: choice.runtime || choice.channel
+      ? cleanSetup({
+          provider: providers.find((p) => p.runtime === choice.runtime && p.channel === choice.channel)?.id ?? runs,
+          runtime: choice.runtime,
+          channel: choice.channel,
+          model: choice.model || DEFAULT_ROW,
+          effort: activeIsOrch ? undefined : choice.effort,
+        })
+      : runs
+        ? cleanSetup({ provider: runs, model: choice.model || DEFAULT_ROW, effort: activeIsOrch ? undefined : (choice.effort || inheritedEffort) })
+        : null,
     recommended: [],
     starting: true,
   };
@@ -210,7 +222,7 @@ export function newAgentPanel({ launchers, listOf, choice, configured, runs, tie
 
 /** What a pick puts in the form: the launcher and model (a provider's Default row is no model), the effort. */
 export function formChoice(config: PanelConfig): ModelChoice {
-  return { launcher: config.provider, model: config.model === DEFAULT_ROW ? "" : config.model, effort: config.effort ?? "" };
+  return { launcher: config.runtime || config.channel ? "" : config.provider, ...(config.runtime ? { runtime: config.runtime } : {}), ...(config.channel ? { channel: config.channel } : {}), model: config.model === DEFAULT_ROW ? "" : config.model, effort: config.effort ?? "" };
 }
 
 /** The pill: the engine and provider of the launcher that runs, the model it runs (its list's name for it), the effort
@@ -218,6 +230,7 @@ export function formChoice(config: PanelConfig): ModelChoice {
  *  read the first time, `failed` when that failed. */
 export function newAgentPill(o: { launchers: Launcher[]; runs: string; list: ModelList; choice: ModelChoice; configured: ModelBinding | null; fallback: string; startHost?: string }): PillSetup & { loading: boolean; failed: boolean } {
   const { runs, list: e, choice } = o;
+  if (choice.runtime || choice.channel) return { engine: choice.runtime ?? "", provider: choice.channel ?? "", model: modelLabel(choice.model), ...(choice.effort ? { effort: choice.effort } : {}), loading: false, failed: false };
   const list = e.list;
   const agent = launcherAgent(runs, o.launchers, list);
   const l = o.launchers.find((x) => x.name === runs);

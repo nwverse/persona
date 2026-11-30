@@ -101,9 +101,11 @@ type InboxAgent struct {
 	InterruptedByDisable bool `json:"interrupted_by_disable,omitempty"`
 	// TodoID: the user's task the item is about (model 2's task_id, docs/assistant/unified-entry.md): the draft tells its
 	// progress, and the task's conversation gets a card for it.
-	TodoID    string     `json:"todo_id,omitempty"`
-	StartedAt *time.Time `json:"started_at,omitempty"`
-	DraftedAt *time.Time `json:"drafted_at,omitempty"`
+	TodoID        string     `json:"todo_id,omitempty"`
+	TaskMatchOf   string     `json:"task_match_of,omitempty"`
+	TaskMatchHigh bool       `json:"task_match_high,omitempty"`
+	StartedAt     *time.Time `json:"started_at,omitempty"`
+	DraftedAt     *time.Time `json:"drafted_at,omitempty"`
 	// Attempts is how many starts were made; RetryAfter keeps a queued agent whose last start's result was unknown
 	// out of the next rounds until the backoff passed.
 	Attempts   int        `json:"attempts,omitempty"`
@@ -260,7 +262,7 @@ func (s *Service) handPass(ctx context.Context) {
 		for _, w := range taskWrites {
 			b.mu.Lock()
 			a, todo := w.it.Agent, ""
-			fresh := a != nil && a.SessionID == "" && a.TodoID == ""
+			fresh := a != nil && (a.SessionID == "" && a.TodoID == "" || a.TaskMatchOf != "" && a.TaskMatchOf != w.it.Last)
 			if a != nil {
 				todo = a.TodoID
 			}
@@ -278,6 +280,9 @@ func (s *Service) handPass(ctx context.Context) {
 	}
 	// A failed row gives the event back its old state: the next pass escalates it again.
 	s.saveWrites(ctx, escalated, "its escalation")
+	if len(linked) > 0 {
+		s.forwardInboxToTodos(ctx) // newly judged input uses the same destination and receipt as an exact link
+	}
 	items := make([]*InboxItem, 0, len(taskWrites))
 	for _, w := range taskWrites {
 		items = append(items, w.it)
@@ -341,7 +346,7 @@ func inboxAgentReleaseState(it *InboxItem) (active, pending bool) {
 // startInboxAgents starts a processing conversation for the queued events that have none (newest first, while fewer
 // than the configured number are looking): one the event's id finds (a start the manager restarted during) is taken
 // back instead; one that comes after a lost conversation carries the recap and the chain.
-func (s *Service) startInboxAgents(ctx context.Context, cfg InboxAgentConfig) {
+func (s *Service) startInboxAgents(ctx context.Context, cfg InboxAgentConfig, only ...inboxMove) {
 	b := &s.inbox
 	linked := map[string]*prompts.InboxTask{} // read before the inbox lock (todos and sessions)
 	for _, t := range s.activeTasks(ctx) {
@@ -381,6 +386,9 @@ func (s *Service) startInboxAgents(ctx context.Context, cfg InboxAgentConfig) {
 		case inboxConversationRunning(it):
 			running++
 		case it.Agent.State == AgentQueued && it.Agent.SessionID == "" && it.open() && !it.Agent.savingRetry:
+			if len(only) > 0 && !slices.Contains(only, inboxMove{it.ID, it.Last}) {
+				continue
+			}
 			// Recheck before backoff, capacity or adoption: a saved rule also covers work already queued.
 			if b.policyTwin(it) == TwinNever || replyPolicyQueueBlocked(it, replyPolicy) {
 				if w := b.releaseInboxAgent(it, HandlingDone, i18n.T(b.userLang(), "assistant-inbox_agent.never"), now, false); w != nil {

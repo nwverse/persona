@@ -69,7 +69,7 @@ func (s *Service) startPlanWithRelease(ctx context.Context, id string, edits []P
 		}
 	}
 	// A waiting card can gain a matching task or repository link after planning.
-	if err := s.checkPlanRepositoryDuplicates(ctx, p.Tasks); err != nil {
+	if _, err := s.checkPlanRepositoryDuplicatesForPolicy(ctx, p.Tasks, s.modelLedOrchestration(ctx)); err != nil {
 		return nil, planInvalid{err}
 	}
 	for i := range p.Tasks {
@@ -207,7 +207,7 @@ func (s *Service) startPlanWithRelease(ctx context.Context, id string, edits []P
 		}
 	}
 	// Waiting cards may have changed, or gained a conflicting association, since planning.
-	if err := s.checkPlanRepositoryDuplicates(ctx, p.Tasks); err != nil {
+	if _, err := s.checkPlanRepositoryDuplicatesForPolicy(ctx, p.Tasks, s.modelLedOrchestration(ctx)); err != nil {
 		return nil, planInvalid{err}
 	}
 	p.State = planStarted
@@ -1453,6 +1453,9 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 	launched := err == nil
 	linkedDone := false
 	if !launched && t.Dispatch != nil {
+		if t.tierChoice == nil || !t.tierChoice.quotaBlocked {
+			t.Dispatch.QuotaNote = ""
+		}
 		// A failed start keeps its dispatch, with the candidate's failed starts in a row, for the next try to read
 		// (candidate_keep.go: three re-pick).
 		write, stop := context.WithTimeout(context.WithoutCancel(ctx), taskFailTimeout)
