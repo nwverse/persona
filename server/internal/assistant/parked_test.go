@@ -449,6 +449,7 @@ func TestUnansweredParkedDueIsResentAndCapped(t *testing.T) {
 		t.Fatalf("resent past the cap: %v", got)
 	}
 	// The supervisor parks it again: the new park starts with no reminder told, and the old one's resends are over.
+	forgetSignals(t, s) // an independent contact-age signal from the long clock advance is irrelevant to this timer
 	args = waitingPark()
 	args["reason"], args["until"] = "The design team moved its review to next week", "1h"
 	if _, err := reviewErr(s, todo.ID, args); err != nil {

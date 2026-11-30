@@ -298,7 +298,7 @@ func TestPRStatusRecordedWaitRecoversAfterLedgerFailure(t *testing.T) {
 
 func TestAutomaticExactMergeWakeWithOtherDeliveryOutstanding(t *testing.T) {
 	st := &todoReadyRepoStore{memStore: &memStore{}}
-	s, _, task := newSupervisedServiceOn(t, st)
+	s, _, task := newPRConflictTask(t, st)
 	holdDigest(s)
 	ctx := context.Background()
 	const reference = "https://github.com/example/app/pull/10"
