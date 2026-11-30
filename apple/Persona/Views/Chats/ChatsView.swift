@@ -30,27 +30,25 @@ nonisolated struct SpaceGroup: Identifiable, Sendable {
     var projectFolder: AgentProjectFolder? = nil
     var index: Int
     var sessions: [Session] // in tab order
+    /// By Project: the folder of agents in no space or workspace, gathered by it (`build`); nil for a space.
+    var looseFolder: String? = nil
     /// The hub project key for whole-space todo links; nil outside a herdr workspace.
     var todoSpace: String? = nil
     var aggregate: SessionListCounts? = nil
     var bounded = false
 
     var headingLabel: String { [name, projectFolder?.qualifier].compactMap { $0 }.joined(separator: " · ") }
+    /// A terminal space its page lists (`SpaceView` finds agents by their space): not By Project's workspace or folder
+    /// groups, nor the agents in no space.
+    var opensAsSpace: Bool { workspaceGroupID == nil && looseFolder == nil && spaceID != "-" && !spaceID.isEmpty }
 
     static func withProjectFolders(_ groups: [Self], machines: [MachineRef: Machine]) -> [Self] {
         let sharedNames = Dictionary(grouping: groups, by: \.machineRef).mapValues { sameComputer in
             Dictionary(grouping: sameComputer) { $0.name.lowercased() }.filter { $0.value.count > 1 }
         }
         return groups.map { group in
-            guard group.workspaceGroupID != nil || (group.spaceID != "-" && !group.spaceID.isEmpty) else { return group }
-            var counts: [String: Int] = [:]
-            for row in group.sessions {
-                let path = row.workspaceCWD.flatMap { $0.isEmpty ? nil : $0 } ?? row.cwd
-                if !path.isEmpty { counts[path, default: 0] += 1 }
-            }
-            guard let folder = counts.min(by: { left, right in
-                left.value == right.value ? left.key < right.key : left.value > right.value
-            })?.key else { return group }
+            guard group.workspaceGroupID != nil || group.looseFolder != nil || (group.spaceID != "-" && !group.spaceID.isEmpty),
+                  let folder = group.looseFolder ?? mainFolder(group.sessions) else { return group }
             let qualifier = sharedNames[group.machineRef]?[group.name.lowercased()] == nil ? nil
                 : AgentProjectFolder.parentLabel(folder, home: machines[group.machineRef]?.home)
             var withFolder = group
@@ -80,23 +78,64 @@ nonisolated struct SpaceGroup: Identifiable, Sendable {
     /// Its agents that only wait in the background (#6045): counted apart, with a clock (`StateCounts`).
     var waitingInBackground: Int { sessions.filter { $0.waitsInBackground && !$0.isNestedSubtask }.count }
 
+    /// The folder an agent works in: its workspace's, else its own; nil when it says neither.
+    static func folder(_ s: Session) -> String? {
+        let path = s.workspaceCWD.flatMap { $0.isEmpty ? nil : $0 } ?? s.cwd
+        return path.isEmpty ? nil : path
+    }
+
+    /// The folder most of a space's agents work in (ties: the first by name).
+    static func mainFolder(_ sessions: [Session]) -> String? {
+        var counts: [String: Int] = [:]
+        for row in sessions { if let path = folder(row) { counts[path, default: 0] += 1 } }
+        return counts.min { left, right in left.value == right.value ? left.key < right.key : left.value > right.value }?.key
+    }
+
+    /// The directory most of a space's agents run in (ties: the first by name), by their own `cwd` as the shared core
+    /// reads them (it has no `workspace_cwd`): what an agent in no space is matched to (`looseKey`).
+    static func mainCwd(_ sessions: [Session]) -> String? {
+        var counts: [String: Int] = [:]
+        for row in sessions where !row.cwd.isEmpty { counts[row.cwd, default: 0] += 1 }
+        return counts.min { left, right in left.value == right.value ? left.key < right.key : left.value > right.value }?.key
+    }
+
+    /// By Project (#19119): an agent in no space and no workspace (one outside any terminal) belongs to its directory's
+    /// project. It joins the one space on its computer whose main directory that is; otherwise the agents of that
+    /// directory are a group of their own, named after it. They were one group per computer, named after whichever came
+    /// first: the same folder showed twice, and different folders under one name. The shared core groups the same way
+    /// (native/app-core `space_groups`, spec/fixtures/sort `active_space_uses_rank_not_slots`).
+    private static func looseKey(_ s: Session, spaces: [String: String]) -> (key: String, folder: String?) {
+        guard !s.cwd.isEmpty else { return ("\(s.machineRef.path)/-", nil) }
+        if let space = spaces["\(s.machineRef.path)\u{0}\(s.cwd)"] { return (space, nil) }
+        return ("\(s.machineRef.path)/-/\(s.cwd)", s.cwd)
+    }
+
     static func build(_ sessions: [Session], byProject: Bool = false) -> [SpaceGroup] {
         var groups: [String: SpaceGroup] = [:]
+        var loose: [Session] = []
         for s in sessions where s.state.isLive {
             let spaceID = s.spaceID ?? "-"
             let workspace = byProject && (s.spaceID ?? "").isEmpty ? s.workspaceID.flatMap { $0.isEmpty ? nil : $0 } : nil
-            let key = "\(s.machineRef.path)/\(workspace ?? spaceID)"
-            if groups[key] == nil {
-                let todoSpace: String?
-                if let id = s.spaceID, !id.isEmpty {
-                    todoSpace = s.spaceName.flatMap { $0.isEmpty ? nil : $0 } ?? id
-                } else {
-                    todoSpace = nil
-                }
-                groups[key] = SpaceGroup(id: key, machineID: s.machineID, spaceID: spaceID, workspaceGroupID: workspace, group: s.group,
-                                         name: s.spaceName ?? s.folderName, index: s.spaceIndex ?? 0, sessions: [], todoSpace: todoSpace)
+            if byProject && (s.spaceID ?? "").isEmpty && workspace == nil {
+                loose.append(s)
+                continue
             }
-            groups[key]!.sessions.append(s)
+            add(s, key: "\(s.machineRef.path)/\(workspace ?? spaceID)", spaceID: spaceID, workspace: workspace, to: &groups)
+        }
+        if !loose.isEmpty {
+            // A folder two spaces of one computer share is neither's: its agents stay a group of their own.
+            var spaces: [String: String] = [:], shared: Set<String> = []
+            for g in groups.values {
+                guard let path = mainCwd(g.sessions) else { continue }
+                let key = "\(g.machineRef.path)\u{0}\(path)"
+                if spaces[key] != nil { shared.insert(key) } else { spaces[key] = g.id }
+            }
+            for key in shared { spaces[key] = nil }
+            for s in loose {
+                let (key, path) = looseKey(s, spaces: spaces)
+                add(s, key: key, spaceID: "-", workspace: nil, to: &groups)
+                if let path { groups[key]?.looseFolder = path }
+            }
         }
         return groups.values.map { g -> (group: SpaceGroup, priority: Int, sortDate: Date) in
             var g = g
@@ -110,6 +149,20 @@ nonisolated struct SpaceGroup: Identifiable, Sendable {
             return a.sortDate != b.sortDate ? a.sortDate > b.sortDate : a.group.id < b.group.id // one order on every render
         }
         .map(\.group)
+    }
+
+    private static func add(_ s: Session, key: String, spaceID: String, workspace: String?, to groups: inout [String: SpaceGroup]) {
+        if groups[key] == nil {
+            let todoSpace: String?
+            if let id = s.spaceID, !id.isEmpty {
+                todoSpace = s.spaceName.flatMap { $0.isEmpty ? nil : $0 } ?? id
+            } else {
+                todoSpace = nil
+            }
+            groups[key] = SpaceGroup(id: key, machineID: s.machineID, spaceID: spaceID, workspaceGroupID: workspace, group: s.group,
+                                     name: s.spaceName ?? s.folderName, index: s.spaceIndex ?? 0, sessions: [], todoSpace: todoSpace)
+        }
+        groups[key]!.sessions.append(s)
     }
 }
 
@@ -2459,6 +2512,8 @@ private struct AgentsList: View {
                     .modifier(TouchHeight())
             }
             .buttonStyle(.plain)
+            // Where the header is a row (folded, the floating styles) a long press reaches it: the ⋯'s menu (#19119).
+            .contextMenu { spaceLongPressMenu(g) }
             .accessibilityIdentifier("agents.space")
             TodoSpaceTag(group: g) { todoID in openFromList(TodoDetailRoute(id: todoID)) }
             if let folder = availableProjectFolder(g) {
@@ -2475,8 +2530,7 @@ private struct AgentsList: View {
             }
             if g.workspaceGroupID == nil {
                 Menu {
-                    SpaceHeaderMenu(group: g, isMuted: model.isMuted, rename: { renamingSpace = g }, open: { openFromList(SpaceRoute(id: g.id)) },
-                                    linkTodo: { linkingSpace = g }).equatable()
+                    spaceMenu(g)
                 } label: {
                     headerMenuLabel
                 }
@@ -2487,6 +2541,27 @@ private struct AgentsList: View {
             }
         }
         .task(id: spaceScope(g)) { await model.sessionLists.loadCounts(spaceScope(g)) }
+    }
+
+    /// A space's ⋯ (`SpaceHeaderMenu`); By Project's workspace groups have none.
+    @ViewBuilder private func spaceMenu(_ g: SpaceGroup) -> some View {
+        if g.workspaceGroupID == nil {
+            SpaceHeaderMenu(group: g, isMuted: model.isMuted, rename: { renamingSpace = g }, open: { openFromList(SpaceRoute(id: g.id)) },
+                            linkTodo: { linkingSpace = g }).equatable()
+        }
+    }
+
+    /// The long press on a space's header or on its Idle Spaces row (#19119): New Agent there, then the ⋯'s items. It
+    /// had only New Agent, and only while that could start, so most idle rows took a long press without a menu.
+    @ViewBuilder private func spaceLongPressMenu(_ g: SpaceGroup) -> some View {
+        if let folder = availableProjectFolder(g) {
+            Button {
+                startingProject = folder
+            } label: {
+                Label("New Agent in \(g.headingLabel)", systemImage: Theme.Icon.add)
+            }
+        }
+        spaceMenu(g)
     }
 
     private func availableProjectFolder(_ group: SpaceGroup) -> AgentProjectFolder? {
@@ -2517,21 +2592,17 @@ private struct AgentsList: View {
                         }
                     } else {
                         quietRow(g, namesMachine: namesMachine, repo: false, selected: false)
-                            .contextMenu {
-                                if let folder = availableProjectFolder(g) {
-                                    Button {
-                                        startingProject = folder
-                                    } label: {
-                                        Label("New Agent in \(g.headingLabel)", systemImage: Theme.Icon.add)
-                                    }
-                                }
-                            }
                     }
                 }
             } header: {
                 SectionHeader(title: title, count: groups.count, tone: StatusPalette.idle)
             }
         }
+    }
+
+    /// An Idle Spaces row's long press, on its own row (not its opened agents'); Idle Repositories' rows have none.
+    @ViewBuilder private func quietMenu(_ g: SpaceGroup, repo: Bool) -> some View {
+        if !repo { spaceLongPressMenu(g) }
     }
 
     @ViewBuilder private func quietRow(_ g: SpaceGroup, namesMachine: Bool, repo: Bool, selected: Bool) -> some View {
@@ -2551,6 +2622,7 @@ private struct AgentsList: View {
                 ForEach(TabPanes.grouped(ordered(g.sessions))) { s in slotRow(s, pane: roles[s.key]) }
             } label: {
                 QuietSpaceRow(group: g, machine: machine(g.machineRef), showMachine: namesMachine, repo: repo)
+                    .contextMenu { quietMenu(g, repo: repo) }
             }
             .accessibilityAddTraits(selected ? .isSelected : [])
             if open {
@@ -3581,6 +3653,7 @@ private struct AgentsList: View {
                 .modifier(ButtonRowLabel(edges: CompactList.rowInsets))
         }
         .buttonStyle(.plain)
+        .contextMenu { quietMenu(g, repo: repo) }
         .modifier(ButtonRowInsets(edges: CompactList.rowInsets))
         .listRowBackground(selected ? treeBackground(true) : nil)
         .accessibilityAddTraits(selected ? .isSelected : [])
@@ -3687,6 +3760,7 @@ private struct AgentsList: View {
             QuietSpaceCardHead(group: g, machine: machine(g.machineRef), showMachine: namesMachine, open: open, repo: repo, selected: selected)
         }
         .buttonStyle(.plain)
+        .contextMenu { quietMenu(g, repo: repo) }
         .listRowInsets(EdgeInsets(top: Theme.Space.xs, leading: Theme.Space.page, bottom: open ? 0 : Theme.Space.xs, trailing: Theme.Space.page))
         .listRowBackground(Color.clear)
         .listRowSeparator(.hidden)
@@ -3715,6 +3789,7 @@ private struct AgentsList: View {
             .contentShape(.rect)
         }
         .buttonStyle(.plain)
+        .contextMenu { quietMenu(g, repo: repo) }
         .listRowInsets(Self.capsuleInsets)
         .listRowBackground(Color.clear)
         .listRowSeparator(.hidden)

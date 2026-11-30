@@ -403,7 +403,8 @@ struct SpaceHeaderMenu: View, Equatable {
     nonisolated let nodeActions: Bool
     var group: SpaceGroup
     var rename: () -> Void
-    var open: () -> Void
+    /// Open Space, for a space its page lists (`SpaceGroup.opensAsSpace`).
+    var open: (() -> Void)?
     var linkTodo: (() -> Void)?
 
     init(group: SpaceGroup, isMuted: (Session) -> Bool, rename: @escaping () -> Void, open: @escaping () -> Void, linkTodo: (() -> Void)? = nil) {
@@ -412,7 +413,7 @@ struct SpaceHeaderMenu: View, Equatable {
         nodeActions = NodeMenu.offersSpaceActions(group)
         self.group = group
         self.rename = rename
-        self.open = open
+        self.open = group.opensAsSpace ? open : nil
         self.linkTodo = linkTodo
     }
 

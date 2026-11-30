@@ -1368,6 +1368,23 @@ if os.environ.get("MOCK_QUIET"):
         SESSIONS.append(sess("macbook", "e4f6a8c0-0000-4000-8000-%012d" % (i + 1), title, "/Users/me/code/news",
                              "idle", "idle", "news-dev", 9, slot, i + 1, minutes, last, seen_at=ago(minutes=60 * 24)))
 
+# MOCK_LOOSE=1 (#19119): on Mac Studio, a quiet herdr space "course" (one seen agent) and Agents outside any terminal
+# (no space, workspace or pane, as a hub lists them): one in the space's folder (By Project lists it in that space)
+# and two in folders of their own (a group each, named after it).
+if os.environ.get("MOCK_LOOSE"):
+    SESSIONS.append(sess("studio", "e4f6a8c1-0000-4000-8000-000000000001", "整理课程项目的目录结构", "/Users/me/code/course",
+                         "idle", "idle", "course", 31, "setup", 1, 60 * 24, "目录整理好了。", seen_at=ago(minutes=60 * 23)))
+    for i, (cwd, title, last, minutes) in enumerate((
+            ("/Users/me/code/course", "删掉 GUIDE.md 并检查作业", "作业检查完了。", 60 * 26),
+            ("/Users/me/notes", "把会议记录整理成要点", "要点列好了。", 60 * 30),
+            ("/Users/me/code/drafts", "检查文章里的坏链接", "没有坏链接。", 60 * 34))):
+        _row = sess("studio", "e4f6a8c1-0000-4000-8000-%012d" % (i + 2), title, cwd, "idle", "idle", "", 0, "", 0,
+                    minutes, last, seen_at=ago(minutes=60 * 23))
+        for _k in ("space_kind", "space_id", "space_name", "space_index", "slot_id", "slot_name", "slot_index", "pane_id",
+                   "tab_id", "workspace_id"):
+            _row.pop(_k, None)
+        SESSIONS.append(_row)
+
 # MOCK_AGENTS=<n> (n > 1, #5766): the same list n times over (n=3: ~400 agents in 15 spaces), for the cost of a very long list.
 if os.environ.get("MOCK_AGENTS"):
     n = 0
@@ -14138,14 +14155,18 @@ def inbox_suggestion(iid, body):
     if x.get("done_at"): return {"error": "这件事已经处理了", "code": "inbox_item_done"}, 409
     s, action = x.get("suggestion"), body.get("action")
     if action not in ("confirm", "reject", "instruct"): return {"error": "action 不对", "code": "bad_request"}, 400
-    if not s or body.get("version") != s.get("version"):
+    # Say something / Try again on an event with no suggestion (#6611): version 0, as the hub takes it
+    # (assistant/inbox_suggestion_any_test.go); every other mismatch is stale
+    loose = action == "instruct" and not s and body.get("version") == 0
+    if not loose and (not s or body.get("version") != s.get("version")):
         return {"error": "建议已更新", "code": "suggestion_stale", "item": x}, 409
     if action == "instruct" and not (body.get("text") or "").strip(): return {"error": "要说一句话", "code": "bad_request"}, 400
     SENT.append(dict(body, inbox=iid))
     x.pop("suggestion", None)
     x.pop("agent", None)
     # a hand-off conversation's suggestion leaves the item's processing state alone (assistant/inbox_handoff.go)
-    h = {} if s.get("conversation") else x.setdefault("handling", {"owner": "manager"})
+    h = {} if s and s.get("conversation") else x.setdefault("handling", {"owner": "manager"})
+    if loose: h.pop("error", None)
     if action == "reject":
         _chain_add(x, "rejected", "你驳回了")
         h.update(state="looking", since=ago()); x["status"] = "working"
@@ -14178,6 +14199,28 @@ def inbox_suggestion(iid, body):
             _chain_add(x, "done", "你标了已处理")
             x["done_at"], x["done_by"] = ago(), "user"
     x["updated_at"] = ago()
+    return x, 200
+
+
+# POST /api/v1/inbox/{id}/retry (MOCK_INBOX_EVENTS; docs/assistant/inbox.md "Retry failed handling"), as the hub's: an
+# open item whose handling failed goes back to looking with "请 AI 分身再试一次" in its chain; any other is 409
+# inbox_retry_stale with the item as it is. Each request is kept at /mock/inbox_retry. MOCK_INBOX_RETRY=old: a hub from
+# before the route (404, as an unknown route answers).
+INBOX_RETRIES = []
+
+
+def inbox_retry(iid):
+    if os.environ.get("MOCK_INBOX_RETRY") == "old": return {"error": "404 page not found", "code": "not_found"}, 404
+    x = next((x for x in INBOX if x["id"] == iid), None)
+    if x is None: return {"error": "收件箱里没有这一条", "code": "not_found"}, 404
+    INBOX_RETRIES.append({"id": iid})
+    h = x.get("handling") or {}
+    if x.get("done_at") or h.get("state") != "failed" or x.get("suggestion"):
+        return {"error": "这件事已经不需要重试", "code": "inbox_retry_stale", "item": x}, 409
+    _chain_add(x, "instructed", "请 AI 分身再试一次", via="user", detail=h.get("error") or "")
+    h.pop("error", None)
+    h.update(state="looking", since=ago())
+    x["status"], x["updated_at"] = "working", ago()
     return x, 200
 
 
@@ -27896,6 +27939,7 @@ class H(BaseHTTPRequestHandler):
         if p == "/mock/inbox_drafts": return self.send_json({"drafts": INBOX_DRAFTS})
         if p == "/mock/inbox_bulk": return self.send_json({"requests": INBOX_BULK})
         if p == "/mock/inbox_actions": return self.send_json({"requests": INBOX_ACTIONS})
+        if p == "/mock/inbox_retry": return self.send_json({"requests": INBOX_RETRIES})
         if p in ("/mock/inbox_done_hold", "/mock/inbox_done_release"):  # Done's group pages held / let go (#6661)
             if p.endswith("hold"): INBOX_DONE_GATE.clear()
             else: INBOX_DONE_GATE.set()
@@ -29747,6 +29791,8 @@ class H(BaseHTTPRequestHandler):
         if p.startswith("/api/v1/inbox/") and p.endswith("/handoff") and self.command == "POST":  # Hand to AI, main chat
             return self.send_json(*inbox_handoff(unquote(p[len("/api/v1/inbox/"):-len("/handoff")]), json.loads(self.last_body or b"{}"),
                                                  self.headers.get("X-Persona-Manager") or ""))
+        if p.startswith("/api/v1/inbox/") and p.endswith("/retry") and self.command == "POST":  # "Try again" on failed handling
+            return self.send_json(*inbox_retry(unquote(p[len("/api/v1/inbox/"):-len("/retry")])))
         if p.startswith("/api/v1/inbox/") and p.endswith("/suggestion") and self.command == "POST":  # "Confirm" / "Reject" / "Say something"
             return self.send_json(*inbox_suggestion(unquote(p[len("/api/v1/inbox/"):-len("/suggestion")]), json.loads(self.last_body or b"{}")))
         if p.startswith("/api/v1/inbox/") and p.endswith("/draft"):  # AI draft reply
