@@ -138,7 +138,8 @@ var TranslateLanguages = map[string]string{
 // lost, the bus dropping or the manager restarting): nothing was sent again. The extension manager keeps the send ids
 // (sent_messages) for good.
 type InboxSent struct {
-	Already bool `json:"already,omitempty"`
+	Already    bool   `json:"already,omitempty"`
+	MessageRef string `json:"message_ref,omitempty"`
 }
 
 // Error codes of the inbox on the bus.

@@ -64,6 +64,7 @@ type (
 	Grouper             = connectorwire.Grouper
 	EventWriter         = connectorwire.EventWriter
 	Inbox               = connectorwire.Inbox
+	RefInbox            = connectorwire.RefInbox
 	InboxSettler        = connectorwire.InboxSettler
 	Catalog             = connectorwire.Catalog
 	CatalogSource       = connectorwire.CatalogSource
