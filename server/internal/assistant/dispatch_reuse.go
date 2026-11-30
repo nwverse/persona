@@ -12,6 +12,9 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+// dispatchOverlap keeps the full tool guidance while allowing a task card to show a plain reason.
+type dispatchOverlap struct{ error }
+
 // checkDispatchReuse requires a choice for an exact match or a high-confidence overlap before dispatch.
 func (s *Service) checkDispatchReuse(ctx context.Context, self string, task PlanTask, request *BriefRequest) error {
 	if task.ReuseTodo != "" || strings.TrimSpace(task.Continues) != "" || self == "" {
@@ -38,6 +41,31 @@ func (s *Service) checkDispatchReuse(ctx context.Context, self string, task Plan
 		}
 	}
 	s.todos.mu.RUnlock()
+
+	// Declaring a conflict, or repeating the exact title of current work, is
+	// deterministic evidence. Neither needs a model to rediscover the overlap.
+	remaining := eligible[:0]
+	for _, todo := range eligible {
+		declared := false
+		for _, d := range task.DistinctFrom {
+			if strings.TrimSpace(d.TodoID) == todo.ID {
+				declared = true
+				break
+			}
+		}
+		sameTitle := strings.TrimSpace(task.Title) != "" && strings.EqualFold(strings.TrimSpace(task.Title), strings.TrimSpace(todo.Title)) &&
+			!todo.Cancelled() && (todo.DoneAt == nil || time.Since(*todo.DoneAt) <= dispatchRecentClose) && s.reusableDispatchAgent(ctx, todo)
+		if !declared && !sameTitle {
+			remaining = append(remaining, todo)
+			continue
+		}
+		if err := s.checkMatchedDispatchReuse(ctx, task, todo, false); err != nil {
+			return err
+		}
+	}
+	// An accepted separation clears only that task, never other request, Inbox
+	// or semantic matches. Exclude it so it cannot mask another candidate.
+	eligible = remaining
 
 	var exact, bound []Todo
 	for _, todo := range eligible {
@@ -87,6 +115,10 @@ func (s *Service) checkDispatchReuse(ctx context.Context, self string, task Plan
 		}
 		similar = true
 	}
+	return s.checkMatchedDispatchReuse(ctx, task, todo, similar)
+}
+
+func (s *Service) checkMatchedDispatchReuse(ctx context.Context, task PlanTask, todo Todo, similar bool) error {
 	for _, reason := range task.DistinctFrom {
 		if strings.TrimSpace(reason.TodoID) == todo.ID && strings.TrimSpace(reason.Reason) != "" {
 			if !s.reusableDispatchAgent(ctx, todo) || s.dispatchSeparation(ctx, task, todo, reason.Reason) {
@@ -109,12 +141,12 @@ func (s *Service) checkDispatchReuse(ctx context.Context, self string, task Plan
 	if similar {
 		match = "has high overlap with this dispatch"
 	}
-	return fmt.Errorf("existing to-do %s (%q) %s. Use agent_send to %s if available, "+
+	return dispatchOverlap{fmt.Errorf("existing to-do %s (%q) %s. Use agent_send to %s if available, "+
 		"use task_plan with continues and continues_why to replace it on the original to-do, "+
 		"or give distinct_from with this todo_id and a concrete reason why the original Agent should not do this work "+
 		"(different functional scope or independent validation). Already deployed, awaiting user_check, or new requirements alone do not separate work. "+
 		"For follow-up requirements use task_scope with the full expanded done_when, then agent_send "+
-		"(resume=true and resume_why if stopped) to the original session. Nothing was dispatched", todo.ID, todo.Title, match, target)
+		"(resume=true and resume_why if stopped) to the original session. Nothing was dispatched", todo.ID, todo.Title, match, target)}
 }
 
 // An available original conversation requires a concrete reason for separation.
@@ -131,7 +163,7 @@ func (s *Service) reusableDispatchAgent(ctx context.Context, t Todo) bool {
 		if c.Capabilities != nil && !c.Capabilities.StopCause.SupervisorMayResume() {
 			continue
 		}
-		if c.Status == proto.StatusIdle && c.State != proto.StateWorking || stoppedAgent(c) && c.Capabilities != nil {
+		if (c.Status == proto.StatusIdle || c.Status == proto.StatusDone) && c.State != proto.StateWorking && c.State != proto.StateNeedsYou || stoppedAgent(c) && c.Capabilities != nil {
 			return true
 		}
 	}

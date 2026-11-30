@@ -4502,6 +4502,11 @@ export interface ConnectorCallParams {
    */
   categories?: string[];
   /**
+   * The calling assistant conversation's canonical logical id; absent when not known or not an assistant
+   * conversation.
+   */
+  conversation_id?: ConnectorConversationID;
+  /**
    * The hub-authenticated paired device ID (for example dev_...) that originated the current user turn; absent when
    * the turn did not come from a paired user device (scheduled task, channel, extension, or older hub). Set
    * exclusively by the hub from verified credentials.
@@ -4604,6 +4609,11 @@ export interface ConnectorDoParams {
    * confirms a write stays the hub's decision.
    */
   categories?: string[];
+  /**
+   * The calling assistant conversation's canonical logical id; absent when not known or not an assistant
+   * conversation.
+   */
+  conversation_id?: ConnectorConversationID;
   /**
    * The hub-authenticated paired device ID (for example dev_...) that originated the current user turn; absent when
    * the turn did not come from a paired user device (scheduled task, channel, extension, or older hub). Set
@@ -4775,8 +4785,8 @@ export interface ConnectorOutboundMention {
 }
 
 /**
- * outbound.prepare's read-only preflight before showing an outbound approval card. Must never send a message or
- * mutate remote state.
+ * outbound.prepare's read-only preflight before showing an outbound approval card or sender picker. Must never send a
+ * message or mutate remote state.
  */
 export interface ConnectorOutboundPrepareParams {
   contribution: string;
@@ -4784,6 +4794,20 @@ export interface ConnectorOutboundPrepareParams {
   target: string;
   text: string;
   mentions?: ConnectorOutboundMention[];
+  /**
+   * Optional source message reference being replied to, so connectors can report quote-reply or thread-reply
+   * compatibility.
+   */
+  reply_to?: string;
+  /**
+   * Whether the reply must stay inside the original thread or topic. Connectors that cannot address reply_to must
+   * disable their options rather than posting a top-level message.
+   */
+  reply_in_thread?: boolean;
+  /**
+   * Optional originating account hint for multi-account connectors so options can be ordered or defaulted accurately.
+   */
+  source_account?: string;
 }
 
 /**
@@ -4809,6 +4833,11 @@ export interface ConnectorOutboundOption {
 export interface ConnectorOutboundPrepareResult {
   supported: boolean;
   options?: ConnectorOutboundOption[];
+  /**
+   * Optional canonical conversation target resolved from a connector-private target alias, allowing the hub to
+   * re-probe peer connectors in a second prepare phase.
+   */
+  canonical_target?: string;
 }
 
 /**
@@ -4825,6 +4854,13 @@ export interface ConnectorOutboundSendParams {
   resolved_target?: string;
   text: string;
   mentions?: ConnectorOutboundMention[];
+  /** Optional source message reference being replied to. */
+  reply_to?: string;
+  /**
+   * Whether the reply must stay inside the original thread or topic. Connectors that cannot address reply_to must
+   * refuse rather than posting a top-level message.
+   */
+  reply_in_thread?: boolean;
 }
 
 /**
@@ -5171,6 +5207,15 @@ export type ConnectorMentionUserID = string & { readonly __brand: "ConnectorMent
 /** A ConnectorMentionUserID from its raw string. */
 export function connectorMentionUserID(raw: string): ConnectorMentionUserID {
   return raw as ConnectorMentionUserID;
+}
+
+/**
+ * Canonical logical id of the calling assistant conversation.
+ */
+export type ConnectorConversationID = string & { readonly __brand: "ConnectorConversationID" };
+/** A ConnectorConversationID from its raw string. */
+export function connectorConversationID(raw: string): ConnectorConversationID {
+  return raw as ConnectorConversationID;
 }
 
 /**
@@ -7160,11 +7205,12 @@ export interface ModelRefusal {
  * error.code of the assistant calls besides permission_denied (data {scope: "assistant.read"}, or
  * "assistant.memory.read" for assistant.memory, or "assistant.entries.read" for assistant.entries.list, or
  * "assistant.events" for assistant.event): invalid_params; not_found (assistant.messages: no such conversation in the
- * assistant's own space); assistant_offline (the manager is away: try again); machine_offline (the assistant's
- * computer is not connected or not set up: try again); assistant.event only: no_main_conversation (the user has no
- * main conversation: nothing was started or changed, do not retry until they have one); rate_limited (data
- * {retry_after} in seconds: too many events from this extension); queue_full (this extension already has the most
- * events waiting behind a running turn: try again later).
+ * assistant's own space; assistant.event: explicit conversation_id does not match an active owner assistant
+ * conversation); assistant_offline (the manager is away: try again); machine_offline (the assistant's computer is not
+ * connected or not set up: try again); assistant.event only: no_main_conversation (the user has no main conversation:
+ * nothing was started or changed, do not retry until they have one); rate_limited (data {retry_after} in seconds: too
+ * many events from this extension); queue_full (this extension already has the most events waiting behind a running
+ * turn: try again later).
  */
 export type AssistantErrorCode = "invalid_params" | "not_found" | "assistant_offline" | "machine_offline" | "no_main_conversation" | "rate_limited" | "queue_full" | (string & {});
 export const ASSISTANT_ERROR_CODES = ["invalid_params", "not_found", "assistant_offline", "machine_offline", "no_main_conversation", "rate_limited", "queue_full"] as const;
@@ -7381,10 +7427,10 @@ export const ASSISTANT_EVENT_SEVERITIES = ["info", "warning", "critical"] as con
 export type AssistantEventState = string;
 
 /**
- * assistant.event (assistant.events): one event for the assistant's main conversation. The assistant gets it as
- * something an extension observed, never as the user's words, and decides what to tell the user. An event with the
- * same key as one of this extension's still waiting behind a running turn replaces it, unless replace is false.
- * Lengths are in characters.
+ * assistant.event (assistant.events): one event for the assistant's main conversation, or an explicit active owner
+ * assistant conversation when conversation_id is set. The assistant gets it as something an extension observed, never
+ * as the user's words, and decides what to tell the user. An event with the same key as one of this extension's still
+ * waiting behind a running turn replaces it, unless replace is false. Lengths are in characters.
  */
 export interface AssistantEventParams {
   /**
@@ -7402,6 +7448,17 @@ export interface AssistantEventParams {
   state?: AssistantEventState;
   /** false keeps an earlier event with the same key as its own message instead of replacing it. Absent is true. */
   replace?: boolean;
+  /** Optional target assistant conversation id. Absent delivers to the main conversation. */
+  conversation_id?: AssistantConversationID;
+}
+
+/**
+ * Canonical logical id of an assistant conversation targeted by assistant.event.
+ */
+export type AssistantConversationID = string & { readonly __brand: "AssistantConversationID" };
+/** A AssistantConversationID from its raw string. */
+export function assistantConversationID(raw: string): AssistantConversationID {
+  return raw as AssistantConversationID;
 }
 
 /**

@@ -11,6 +11,7 @@ import {
   launcherAgent, modelName, nativeOmpStart, terminalOmp, typedModelOffered, type AgentModel, type LauncherModels, type PickerTier,
   type UnavailableLauncher,
 } from "./launcher-models";
+import { isOrchestratorModelId } from "./orchestrator-models";
 import { launcherBlock } from "./launcher-health";
 import type { ModelBinding } from "./model-config";
 import { cleanSetup, type PanelConfig, type PanelModel, type PanelPreset, type PanelProvider, type PanelState } from "./model-panel";
@@ -124,7 +125,11 @@ export function newAgentPanel({ launchers, listOf, choice, configured, runs, tie
     // launcher that lists its permission modes (Paseo's other providers, #8261), which takes only what its model lists
     const terminal = terminalOmp(agent, l);
     const rule = terminal ? "none" : effortRule(agent, l);
-    const effortsOf = (m: AgentModel | undefined): string[] => (rule === "none" ? [] : m && !m.custom ? effortChoices(list, m.id, undefined, rule) : rule === "listed" ? [] : ALL_EFFORTS);
+    const effortsOf = (m: AgentModel | undefined): string[] => {
+      if (rule === "none") return [];
+      if (m && (m.orchestrator || isOrchestratorModelId(m.id))) return [];
+      return m && !m.custom ? effortChoices(list, m.id, undefined, rule) : rule === "listed" ? [] : ALL_EFFORTS;
+    };
     const all = list?.models ?? [];
     const d = defaultModel(all);
     // Claude Code's placeholder contributes its details to the Default row.
@@ -134,14 +139,16 @@ export function newAgentPanel({ launchers, listOf, choice, configured, runs, tie
     // stands for, the launcher's own --model when it fixes it); a launcher that fixes it says why under it
     const runsModel = defaultRuns(l, list, followed);
     p.defaultModel = runsModel;
+    const followsAgents = Boolean(!locked && followed.model);
     const first: PanelModel = {
       id: DEFAULT_ROW,
-      name: runsModel ? t("lib-launcher-models.default_named", { name: runsModel }) : t("lib-launcher-models.default"),
+      name: t(followsAgents ? "lib-new-agent-panel.follow_agents" : "lib-new-agent-panel.follow_launcher"),
       efforts: effortChoices(list, "", followed, rule),
       providerDefault: true,
     };
     const note = locked || folded?.description || (nativeOmp ? t("newagent.follow_launcher") : undefined);
-    if (note) first.description = note;
+    const detail = [runsModel, note].filter(Boolean).join(" · ");
+    if (detail) first.description = detail;
     const defaultEffort = settingsEffort(agent, choice, followed, l) || (agent === "codex" ? undefined : d?.default_effort);
     if (defaultEffort) first.defaultEffort = defaultEffort;
     if (folded?.resolved) first.resolved = folded.resolved;
@@ -152,6 +159,7 @@ export function newAgentPanel({ launchers, listOf, choice, configured, runs, tie
       for (const m of all) {
         if (m.id === DEFAULT_ROW) continue;
         const row: PanelModel = { id: m.id, name: modelName(m), efforts: effortsOf(m) };
+        if (m.default && !m.custom) row.currentDefault = true;
         if (m.description) row.description = m.description;
         if (m.resolved) row.resolved = m.resolved;
         if (m.aliases?.length) row.aliases = m.aliases;
@@ -180,13 +188,25 @@ export function newAgentPanel({ launchers, listOf, choice, configured, runs, tie
   // the row lit: the model picked, else the launcher's Default row (which says what it runs)
   const followed = followedBinding(runs, configured);
   const agent = launcherAgent(runs, launchers, listOf(runs).list);
-  const inheritedEffort = settingsEffort(agent, choice, followed, launchers.find((l) => l.name === runs));
+  const inheritedModel = listOf(runs).list ? defaultModel(listOf(runs).list!.models)?.id : undefined;
+  const activeIsOrch = agent === "agy" && isOrchestratorModelId(choice.model || followed.model || inheritedModel);
+  const inheritedEffort = activeIsOrch ? undefined : settingsEffort(agent, choice, followed, launchers.find((l) => l.name === runs));
   const state: PanelState = {
-    current: choice.runtime || choice.channel ? cleanSetup({ provider: providers.find((p) => p.runtime === choice.runtime && p.channel === choice.channel)?.id ?? runs, runtime: choice.runtime, channel: choice.channel, model: choice.model || DEFAULT_ROW, effort: choice.effort }) : runs ? cleanSetup({ provider: runs, model: choice.model || DEFAULT_ROW, effort: choice.effort || inheritedEffort }) : null,
+    current: choice.runtime || choice.channel
+      ? cleanSetup({
+          provider: providers.find((p) => p.runtime === choice.runtime && p.channel === choice.channel)?.id ?? runs,
+          runtime: choice.runtime,
+          channel: choice.channel,
+          model: choice.model || DEFAULT_ROW,
+          effort: activeIsOrch ? undefined : choice.effort,
+        })
+      : runs
+        ? cleanSetup({ provider: runs, model: choice.model || DEFAULT_ROW, effort: activeIsOrch ? undefined : (choice.effort || inheritedEffort) })
+        : null,
     recommended: [],
     starting: true,
   };
-  if (!choice.effort && inheritedEffort) state.currentEffortDisplayOnly = agent === "agy" ? "all" : "agy";
+  if (!activeIsOrch && !choice.effort && inheritedEffort) state.currentEffortDisplayOnly = agent === "agy" ? "all" : "agy";
 
   const presets = tiers.map((x): PanelPreset => {
     const list = listOf(x.launcher).list;
@@ -234,11 +254,13 @@ export function newAgentPill(o: { launchers: Launcher[]; runs: string; list: Mod
     failed: list === undefined && Boolean(e.error),
   };
   if (model) out.model = model;
-  const native = agent === "agy" ? listed(list, picked || followed.model || d?.id || l?.model || "") : undefined;
+  const effectivePickedId = picked || followed.model || d?.id || l?.model || "";
+  const isOrch = agent === "agy" && isOrchestratorModelId(effectivePickedId);
+  const native = agent === "agy" && !isOrch ? listed(list, effectivePickedId) : undefined;
   const encodedEffort = native && effortVariantBase(native.id, native.default_effort) ? native.default_effort : undefined;
   const rule = terminalOmp(agent, l) ? "none" : effortRule(agent, l);
   const pickedEffort = choice.effort || settingsEffort(agent, choice, followed, l);
-  const effort = (rule !== "none" && pickedEffort && (rule === "any" || effortChoices(list, picked, followed, rule).includes(pickedEffort)) ? pickedEffort : undefined) || encodedEffort;
+  const effort = isOrch ? undefined : ((rule !== "none" && pickedEffort && (rule === "any" || effortChoices(list, picked, followed, rule).includes(pickedEffort)) ? pickedEffort : undefined) || encodedEffort);
   if (effort) out.effort = effort;
   return out;
 }

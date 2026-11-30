@@ -20,13 +20,12 @@ final class TodoCalendarTests: XCTestCase {
         let pad = UIDevice.current.userInterfaceIdiom == .pad
         if pad { XCUIDevice.shared.orientation = .landscapeLeft }
         defer { if pad { XCUIDevice.shared.orientation = .portrait } }
-        // The view and the mode are switched here, not by launch arguments: a value in the argument domain could not be
-        // changed by the taps below.
-        start(hub)
+        // The view is switched here, not by a launch argument: a value in the argument domain could not be changed by
+        // the taps below (the level's `-calendarStartsAt` is applied once, as if picked).
+        start(hub, ["-calendarStartsAt", "day"])
         let calendarSwitch = app.buttons["日历"]
         XCTAssertTrue(calendarSwitch.waitForExistence(timeout: 60))
-        calendarSwitch.tap()
-        app.buttons["日"].tap()
+        if !calendarSwitch.isSelected { calendarSwitch.tap() }
 
         // The day: today's to-dos on the axis, the two at 18:00 folded into the first one's line ("and 1 more").
         let folded = entry("博客迁移到 Astro")
@@ -37,16 +36,14 @@ final class TodoCalendarTests: XCTestCase {
         XCTAssertTrue(app.descendants(matching: .any)["todo.calendar.undated"].exists)
         shot("calendar-day")
 
-        // The week, then a day of it.
-        app.buttons["周"].tap()
+        // The week (a phone's few days), then its month, whose day opens in the week again; its first day as a day.
+        level(.week)
         XCTAssertTrue(app.descendants(matching: .any)["todo.calendar.dayHeader"].firstMatch.waitForExistence(timeout: 10))
         shot("calendar-week")
-        // The month.
-        app.buttons["月"].tap()
+        level(.month)
         XCTAssertTrue(app.descendants(matching: .any)["todo.calendar.monthDay"].firstMatch.waitForExistence(timeout: 10))
         shot("calendar-month")
-        // Back to the week; its first day opens as a day.
-        app.buttons["周"].tap()
+        openToday()
         let header = app.descendants(matching: .any)["todo.calendar.dayHeader"].firstMatch
         XCTAssertTrue(header.waitForExistence(timeout: 10))
         header.tap()
@@ -108,11 +105,10 @@ final class TodoCalendarTests: XCTestCase {
         let ten = Calendar.current.date(bySettingHour: 10, minute: 0, second: 0, of: .now)!
         try resetReview(hub, to: ten)
         try send(hub, "PATCH", "/api/v1/todos/todo_review", ["done": false])
-        start(hub)
+        start(hub, ["-calendarStartsAt", "day"])
         let calendarSwitch = app.buttons["日历"]
         XCTAssertTrue(calendarSwitch.waitForExistence(timeout: 60))
         if !calendarSwitch.isSelected { calendarSwitch.tap() }
-        app.buttons["日"].tap()
         let review = entry("检查 PR #42")
         XCTAssertTrue(review.waitForExistence(timeout: 60))
         bringIntoView(review)
@@ -128,21 +124,21 @@ final class TodoCalendarTests: XCTestCase {
     }
 
     /// The system's Back from the screen's left edge (#18857, the owner's rule): on the to-dos page pushed over the
-    /// assistant, a swipe from the left edge goes back from the calendar's day, week and month alike; the calendar's own
-    /// sideways swipes, a to-do's hold and its scrolling never take a touch that starts there.
+    /// assistant, a swipe from the left edge goes back from the calendar's day, few days, month and year alike; the
+    /// calendar's own sideways swipes (its pages follow the finger), a to-do's hold and its scrolling never take a touch
+    /// that starts there.
     @MainActor func testLeftEdgeSwipeGoesBack() throws {
         guard let hub = ProcessInfo.processInfo.environment["PERSONA_MOCK_HUB"] else {
             throw XCTSkip("needs scripts/mock/mock_hub.py (PERSONA_MOCK_HUB)")
         }
         guard UIDevice.current.userInterfaceIdiom == .phone else { throw XCTSkip("a phone's pushed page") }
         continueAfterFailure = true
-        for mode in ["日", "周", "月"] {
-            start(hub)
+        for mode in ["day", "week", "month", "year"] {
+            start(hub, ["-calendarStartsAt", mode])
             let calendarSwitch = app.buttons["日历"]
             XCTAssertTrue(calendarSwitch.waitForExistence(timeout: 60), mode)
             if !calendarSwitch.isSelected { calendarSwitch.tap() }
-            app.buttons[mode].tap()
-            XCTAssertTrue(app.descendants(matching: .any)["todo.calendar.title"].waitForExistence(timeout: 10), mode)
+            XCTAssertTrue(app.buttons["todo.calendar.today"].waitForExistence(timeout: 10), mode)
             sleep(1)
             let from = app.coordinate(withNormalizedOffset: CGVector(dx: 0.005, dy: 0.6))
             from.press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.6)),
@@ -170,11 +166,10 @@ final class TodoCalendarTests: XCTestCase {
         let pad = UIDevice.current.userInterfaceIdiom == .pad
         if pad { XCUIDevice.shared.orientation = .landscapeLeft }
         defer { if pad { XCUIDevice.shared.orientation = .portrait } }
-        start(hub)
+        start(hub, ["-calendarStartsAt", "day"])
         let calendarSwitch = app.buttons["日历"]
         XCTAssertTrue(calendarSwitch.waitForExistence(timeout: 60))
-        calendarSwitch.tap()
-        app.buttons["日"].tap()
+        if !calendarSwitch.isSelected { calendarSwitch.tap() }
         let review = entry("检查 PR #42")
         XCTAssertTrue(review.waitForExistence(timeout: 60))
         /// Ready for the next move: due at 10:00 today again (a failed move leaves it wherever it went), the to-do's
@@ -240,8 +235,8 @@ final class TodoCalendarTests: XCTestCase {
             }
         }
 
-        // The week: the next day's column, at the same time (the day before on the week's last day).
-        app.buttons["周"].tap()
+        // The week (a phone's few days): the next day's column, at the same time (the day before on the last day).
+        level(.week)
         let headers = app.descendants(matching: .any).matching(identifier: "todo.calendar.dayHeader")
         XCTAssertTrue(headers.firstMatch.waitForExistence(timeout: 10))
         ready()
@@ -251,24 +246,44 @@ final class TodoCalendarTests: XCTestCase {
         drag(review, to: review.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).withOffset(CGVector(dx: next.frame.midX - review.frame.midX, dy: 0)))
         expectSaved("week", at: cal.date(byAdding: .day, value: step, to: ten))
 
-        // The month: the next day, at the same time. Today's first line is 10:00's (its chip, under the date). A phone's
-        // month day is one element, its chips not apart: they are found by where they are.
+        // The month: the day before (the next on a month's 1st), in sight above today, at the same time. Today's first
+        // line is 10:00's (under its date). A phone's month day is one element, its lines not apart: they are found by
+        // where they are.
         ready(false)
-        app.buttons["月"].tap()
+        level(.month)
         let days = app.descendants(matching: .any).matching(identifier: "todo.calendar.monthDay")
         XCTAssertTrue(days.firstMatch.waitForExistence(timeout: 10))
-        var monday = cal
-        monday.firstWeekday = 2 // the app's weeks start on Monday in Simplified Chinese (TodoCalendar.firstWeekday)
-        let first = monday.dateInterval(of: .weekOfYear, for: monday.dateInterval(of: .month, for: .now)!.start)!.start
-        let index = cal.dateComponents([.day], from: first, to: cal.startOfDay(for: .now)).day!
-        let today = days.element(boundBy: index), target = days.element(boundBy: index + 1 < days.count ? index + 1 : index - 1)
-        let monthStep = index + 1 < days.count ? 1 : -1
-        let chip = today.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: today.frame.width / 2, dy: Self.monthFirstLine))
-        let onTarget = chip.withOffset(CGVector(dx: target.frame.midX - today.frame.midX, dy: target.frame.minY - today.frame.minY))
+        let today = monthDay(.now)
+        XCTAssertTrue(today.waitForExistence(timeout: 10))
+        // the months come to this one once shown: read where today is when they have stopped
+        func settle() {
+            var last = today.frame
+            for _ in 0..<10 {
+                usleep(300_000)
+                if today.frame == last { return }
+                last = today.frame
+            }
+        }
+        settle()
+        // today's first line well inside the months (a row cut by the bar under them is scrolled up a little, by a
+        // quick drag that picks nothing up), pressed where it is on the screen: a press on a coordinate of a row out of
+        // sight would first have XCTest scroll it, and land while the months still move
+        let months = app.scrollViews["todo.calendar.months"].firstMatch
+        if today.frame.minY + Self.monthFirstLine > months.frame.maxY - Self.hour {
+            let mid = app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: months.frame.midX, dy: months.frame.midY))
+            mid.press(forDuration: 0.05, thenDragTo: mid.withOffset(CGVector(dx: 0, dy: -2 * Self.hour)), withVelocity: .slow,
+                      thenHoldForDuration: 0.3)
+            settle()
+        }
+        let monthStep = cal.component(.day, from: .now) > 1 ? -1 : 1
+        let target = monthDay(cal.date(byAdding: .day, value: monthStep, to: .now)!)
+        XCTAssertTrue(target.waitForExistence(timeout: 10))
+        let screen = app.coordinate(withNormalizedOffset: .zero)
+        let chip = screen.withOffset(CGVector(dx: today.frame.midX, dy: today.frame.minY + Self.monthFirstLine))
+        let onTarget = screen.withOffset(CGVector(dx: target.frame.midX, dy: target.frame.minY + Self.monthFirstLine))
         chip.press(forDuration: 0.6, thenDragTo: onTarget, withVelocity: .slow, thenHoldForDuration: 0.5)
         expectSaved("month", at: cal.date(byAdding: .day, value: monthStep, to: ten))
         shot("drag-month")
-        app.buttons["日"].tap()
     }
 
     /// An iPad's trackpad or mouse drags once it moves, with no hold (#2045): an hour later, then Undo.
@@ -281,11 +296,10 @@ final class TodoCalendarTests: XCTestCase {
         continueAfterFailure = false
         let ten = Calendar.current.date(bySettingHour: 10, minute: 0, second: 0, of: .now)!
         try resetReview(hub, to: ten)
-        start(hub)
+        start(hub, ["-calendarStartsAt", "day"])
         let calendarSwitch = app.buttons["日历"]
         XCTAssertTrue(calendarSwitch.waitForExistence(timeout: 60))
-        calendarSwitch.tap()
-        app.buttons["日"].tap()
+        if !calendarSwitch.isSelected { calendarSwitch.tap() }
         let review = entry("检查 PR #42")
         XCTAssertTrue(review.waitForExistence(timeout: 60))
         bringIntoView(review)
@@ -348,15 +362,162 @@ final class TodoCalendarTests: XCTestCase {
         XCTAssertLessThanOrEqual(due.frame.maxX, bar.frame.maxX + 1, "due picker \(due.frame), sheet \(bar.frame)")
         shot("large-sheet")
         app.terminate()
-        start(hub, ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"])
+        start(hub, ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL", "-calendarStartsAt", "day"])
         let calendar = app.buttons["日历"]
         XCTAssertTrue(calendar.waitForExistence(timeout: 60))
         if !calendar.isSelected { calendar.tap() }
-        for (mode, id) in [("日", "todo.calendar.strip"), ("周", "todo.calendar.dayHeader"), ("月", "todo.calendar.monthDay")] {
-            app.buttons[mode].tap()
-            XCTAssertTrue(app.descendants(matching: .any)[id].firstMatch.waitForExistence(timeout: 15), mode)
-            shot("large-" + ["日": "day", "周": "week", "月": "month"][mode]!)
+        XCTAssertTrue(app.descendants(matching: .any)["todo.calendar.strip"].firstMatch.waitForExistence(timeout: 15))
+        shot("large-day")
+        for (step, id) in [(Level.week, "todo.calendar.dayHeader"), (.month, "todo.calendar.monthDay"), (.year, "todo.calendar.yearMonth")] {
+            level(step)
+            XCTAssertTrue(app.descendants(matching: .any)[id].firstMatch.waitForExistence(timeout: 15), "\(step)")
+            shot("large-\(step)")
         }
+    }
+
+    /// Up and down the levels (#18857, as the system Calendar): the day's Back goes to its month, the month's to its
+    /// year; this month in the year opens it, and today in the month opens its day.
+    @MainActor func testLevelsUpAndDown() throws {
+        guard let hub = ProcessInfo.processInfo.environment["PERSONA_MOCK_HUB"] else {
+            throw XCTSkip("needs scripts/mock/mock_hub.py (PERSONA_MOCK_HUB)")
+        }
+        guard UIDevice.current.userInterfaceIdiom == .phone else { throw XCTSkip("a phone's levels") }
+        continueAfterFailure = false
+        start(hub, ["-calendarStartsAt", "day"])
+        let calendarSwitch = app.buttons["日历"]
+        XCTAssertTrue(calendarSwitch.waitForExistence(timeout: 60))
+        if !calendarSwitch.isSelected { calendarSwitch.tap() }
+        XCTAssertTrue(app.descendants(matching: .any)["todo.calendar.strip"].waitForExistence(timeout: 15))
+        level(.month)
+        XCTAssertTrue(app.descendants(matching: .any)["todo.calendar.monthDay"].firstMatch.waitForExistence(timeout: 10))
+        level(.year)
+        let months = app.descendants(matching: .any).matching(identifier: "todo.calendar.yearMonth")
+        XCTAssertTrue(months.firstMatch.waitForExistence(timeout: 10))
+        shot("calendar-year")
+        XCTAssertFalse(app.buttons["todo.calendar.up"].exists, "nothing above the year")
+        let name = DateFormatter()
+        name.locale = Locale(identifier: "zh_CN")
+        name.setLocalizedDateFormatFromTemplate("yMMMM")
+        let thisMonth = months.matching(NSPredicate(format: "label == %@", name.string(from: .now))).firstMatch
+        XCTAssertTrue(thisMonth.waitForExistence(timeout: 10), "no \(name.string(from: .now)) in the year")
+        thisMonth.tap()
+        XCTAssertTrue(app.descendants(matching: .any)["todo.calendar.monthDay"].firstMatch.waitForExistence(timeout: 10))
+        openToday()
+        XCTAssertTrue(app.descendants(matching: .any)["todo.calendar.strip"].waitForExistence(timeout: 10))
+    }
+
+    /// The day's pages follow the finger (#18857): swiped to the left from mid-screen it is tomorrow; swiped back to the
+    /// right from mid-screen it is today again, and the page is still up (that swipe is the calendar's, only the screen's
+    /// edge is the system's Back); the strip swiped to the left is the same weekday a week on.
+    @MainActor func testSwipesTurnPages() throws {
+        guard let hub = ProcessInfo.processInfo.environment["PERSONA_MOCK_HUB"] else {
+            throw XCTSkip("needs scripts/mock/mock_hub.py (PERSONA_MOCK_HUB)")
+        }
+        guard UIDevice.current.userInterfaceIdiom == .phone else { throw XCTSkip("a phone's day") }
+        continueAfterFailure = false
+        start(hub, ["-calendarStartsAt", "day"])
+        let calendarSwitch = app.buttons["日历"]
+        XCTAssertTrue(calendarSwitch.waitForExistence(timeout: 60))
+        if !calendarSwitch.isSelected { calendarSwitch.tap() }
+        let line = app.descendants(matching: .any)["todo.calendar.dateLine"]
+        XCTAssertTrue(line.waitForExistence(timeout: 15))
+        let today = line.label
+        func swipe(from x0: CGFloat, to x1: CGFloat, at y: CGFloat) {
+            app.coordinate(withNormalizedOffset: CGVector(dx: x0, dy: y))
+                .press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: x1, dy: y)))
+        }
+        swipe(from: 0.8, to: 0.15, at: 0.65)
+        XCTAssertTrue(wait { line.label != today }, "the day did not turn")
+        let tomorrow = line.label
+        swipe(from: 0.25, to: 0.9, at: 0.65)
+        XCTAssertTrue(wait { line.label == today }, "the day did not turn back: \(line.label)")
+        XCTAssertTrue(calendarSwitch.exists, "a swipe from mid-screen left the page")
+        let strip = app.descendants(matching: .any)["todo.calendar.strip"].firstMatch
+        let y = strip.frame.midY / app.frame.height
+        swipe(from: 0.8, to: 0.15, at: y)
+        XCTAssertTrue(wait { line.label != today && line.label != tomorrow }, "the strip did not turn a week: \(line.label)")
+    }
+
+    /// The months (#18857): they scroll on, up and down, into the months after; the list style lists the picked day's
+    /// to-dos under them, today's when Today is tapped; a listed to-do opens.
+    @MainActor func testMonthsScrollAndList() throws {
+        guard let hub = ProcessInfo.processInfo.environment["PERSONA_MOCK_HUB"] else {
+            throw XCTSkip("needs scripts/mock/mock_hub.py (PERSONA_MOCK_HUB)")
+        }
+        continueAfterFailure = false
+        start(hub, ["-calendarStartsAt", "month"])
+        let calendarSwitch = app.buttons["日历"]
+        XCTAssertTrue(calendarSwitch.waitForExistence(timeout: 60))
+        if !calendarSwitch.isSelected { calendarSwitch.tap() }
+        XCTAssertTrue(monthDay(.now).waitForExistence(timeout: 15))
+        shot("month-stacked")
+        let cal = Calendar.current
+        let later = cal.date(byAdding: .month, value: 2, to: cal.date(bySetting: .day, value: 15, of: .now) ?? .now)!
+        let months = app.scrollViews["todo.calendar.months"].firstMatch
+        XCTAssertTrue(months.waitForExistence(timeout: 5))
+        for _ in 0..<6 where !monthDay(later).exists { months.swipeUp() }
+        XCTAssertTrue(monthDay(later).waitForExistence(timeout: 5), "the months did not scroll on")
+        XCTAssertTrue(app.buttons["todo.calendar.monthStyle"].exists, "no month style menu")
+        // the list style (its menu item shares List | Calendar's name, so set at launch): today picked, its to-dos under
+        // the months
+        app.terminate()
+        start(hub, ["-calendarStartsAt", "month", "-calendarMonthStyle", "list"])
+        XCTAssertTrue(calendarSwitch.waitForExistence(timeout: 60))
+        if !calendarSwitch.isSelected { calendarSwitch.tap() }
+        XCTAssertTrue(app.buttons["todo.calendar.today"].waitForExistence(timeout: 15))
+        app.buttons["todo.calendar.today"].tap()
+        let listed = app.descendants(matching: .any)
+            .matching(NSPredicate(format: "identifier == 'todo.calendar.stackEntry' AND label BEGINSWITH %@", "检查 PR #42,")).firstMatch
+        XCTAssertTrue(listed.waitForExistence(timeout: 10), "today's list")
+        shot("month-list")
+        listed.tap()
+        XCTAssertTrue(app.switches["todo.plan.due"].waitForExistence(timeout: 15))
+    }
+
+    /// A calendar level (#18857).
+    enum Level: CustomStringConvertible {
+        case day, week, month, year
+        /// An iPad's segment.
+        var segment: String { switch self { case .day: "日"; case .week: "周"; case .month: "月"; case .year: "年" } }
+        var description: String { switch self { case .day: "day"; case .week: "week"; case .month: "month"; case .year: "year" } }
+    }
+
+    /// Shows a level: an iPad's segmented control; on a phone the day level's menu (Single Day, Multi-Day), and the
+    /// Back above for the month (from the day level) and the year (from the month).
+    @MainActor private func level(_ level: Level) {
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            app.buttons[level.segment].tap()
+            return
+        }
+        switch level {
+        case .day, .week:
+            let menu = app.buttons["todo.calendar.dayLevel"]
+            XCTAssertTrue(menu.waitForExistence(timeout: 10), "no day level's menu")
+            menu.tap()
+            let item = app.buttons[level == .day ? "单日" : "多日"]
+            XCTAssertTrue(item.waitForExistence(timeout: 5), "no \(level) in the menu")
+            item.tap()
+        case .month, .year:
+            let up = app.buttons["todo.calendar.up"]
+            XCTAssertTrue(up.waitForExistence(timeout: 10), "no Back above")
+            up.tap()
+        }
+    }
+
+    /// Today in the month opens its day level (as a day of the month is tapped).
+    @MainActor private func openToday() {
+        let today = monthDay(.now)
+        XCTAssertTrue(today.waitForExistence(timeout: 10), "no today in the month")
+        today.tap()
+    }
+
+    /// A day of the months, by its label (the app's Simplified Chinese date).
+    @MainActor private func monthDay(_ date: Date) -> XCUIElement {
+        let name = DateFormatter()
+        name.locale = Locale(identifier: "zh_CN")
+        name.dateStyle = .full
+        return app.descendants(matching: .any).matching(identifier: "todo.calendar.monthDay")
+            .matching(NSPredicate(format: "label == %@", name.string(from: date))).firstMatch
     }
 
     /// The `-openRescheduleTitled` sheet is up. It opens with the calendar, asked again for a few seconds when the
@@ -371,10 +532,10 @@ final class TodoCalendarTests: XCTestCase {
         return sheet.waitForExistence(timeout: 20)
     }
 
-    /// An hour on the axis (`Theme.CalendarGrid.hour`), and where a month day's first line is from its top (its date,
-    /// `Theme.Size.iconS`, under `Theme.Space.xs`, then half a line).
+    /// An hour on the axis (`Theme.CalendarGrid.hour`), and where a month day's first line is from its top (its date and
+    /// the Chinese calendar's day in `Theme.Size.wellS`, under `Theme.Space.xs`, then half a line).
     private static let hour: CGFloat = 52
-    private static let monthFirstLine: CGFloat = 36
+    private static let monthFirstLine: CGFloat = 44
 
     /// Launches the app paired with the mock on the to-dos page, in Simplified Chinese and the run's appearance
     /// (PERSONA_APPEARANCE, set for every test: the first one in a configuration doesn't inherit it). A first launch on a
@@ -387,8 +548,10 @@ final class TodoCalendarTests: XCTestCase {
         }
         app = XCUIApplication()
         let pair = "persona://pair?url=" + hub.addingPercentEncoding(withAllowedCharacters: .alphanumerics)! + "&token=mock"
+        // the month stacked unless a test says otherwise: the style is kept on the device from run to run
+        let style = extra.contains("-calendarMonthStyle") ? [] : ["-calendarMonthStyle", "stacked"]
         app.launchArguments = ["-pairURL", pair, "-tab", "assistant", "-openAssistantPage", "todos",
-                               "-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"] + extra
+                               "-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"] + style + extra
         app.launchPinned()
         if !app.buttons["日历"].waitForExistence(timeout: 45) {
             app.terminate()
@@ -396,15 +559,18 @@ final class TodoCalendarTests: XCTestCase {
         }
     }
 
-    /// The block put an hour under the All Day row, whatever the time: the axis opens on the hour it is now, so a
-    /// 10:00 block can be above or below the part in sight (and swipes fling on). The axis is dragged by its hours'
-    /// column (under All Day's label) and held at the end, so it stops where it was let go; long ways take a few drags.
+    /// The block put two hours under the All Day row, whatever the time: the axis opens on the hour it is now, so a
+    /// 10:00 block can be above or below the part in sight (and swipes fling on). Two, not one: held within a finger of
+    /// the axis's top a carried block scrolls the axis up (#2045), which an hour under the row could be once it stopped
+    /// half an hour short (after midnight the axis opens at 0:00 and the block comes a long way). The axis is dragged by
+    /// its hours' column (under All Day's label) and held at the end, so it stops where it was let go; long ways take a
+    /// few drags.
     @MainActor private func bringIntoView(_ element: XCUIElement) {
         let allDay = app.staticTexts["全天"].firstMatch
         let bar = app.descendants(matching: .any)["todo.calendar.undated"]
         guard allDay.waitForExistence(timeout: 10), bar.exists else { return }
         let top = allDay.frame.maxY, bottom = bar.frame.minY
-        let target = top + Self.hour, room = bottom - top - Self.hour
+        let target = top + 2 * Self.hour, room = bottom - top - 2 * Self.hour
         // frames are the screen's; an iPad's app can sit in a window away from its corner
         let origin = app.coordinate(withNormalizedOffset: .zero), window = app.frame
         var last = CGFloat.nan

@@ -1105,6 +1105,7 @@ Long assistant chats can grow to hundreds of thousands of tokens. After the prom
 - **What a start writes**: only for a managed launcher. Its environment is Persona's (`providerEnv`), and an assistant start leaves the compact window out of the launch (`perStartEnv`), so the node writes the launcher's declared `AUTO_COMPACT_WINDOW` / `MAX_CONTEXT_TOKENS` into the process environment and the merged Claude settings, preserving launcher settings and hooks. `providerEnv` follows the same rule for agents and assistant conversations: `CompactWindow`, else the model's window, else nothing. Any other launcher (a shell function such as one that only exports a gateway URL and runs `claude --model opus`) gets nothing written: what it declares reaches Claude Code as it is, and when it declares nothing, Claude Code compacts by the window it knows the model to have (2.1.321: `min(model window, AUTO_COMPACT_WINDOW)`; `result.modelUsage.<model>.contextWindow` reports it, 1M for `opus`). Confirmed previously in `-p` stream-json: compaction before the next message emits `system/status` `compacting` → `compact_boundary`, `trigger: auto`; that turn waits for the summary.
 - **Main conversation and lead window (#7314, #15318)**: the manager sends `main_compact_window` (the setting in effect) with the main conversation's starts and messages, next to `is_main`, and with a current lead's (a conversation in `assistant.leaders`; an outside direction's Agent is no assistant conversation and gets none): `sendModel` (the apps' messages), relays, the manager's internal `session.send` messages (a lead's supervision digests among them) and the main chat's warm spare in `Service.call`, and the node's own messages through `assistant.model`. No other conversation's carries it, and a value a caller set for one is dropped. Which conversations get it is the manager's call: the node applies the window that comes with any assistant conversation but a guest, only on a managed launcher. When the declared window (the compaction window, else the context window) is larger, the compaction window becomes the setting's, written as `CLAUDE_CODE_AUTO_COMPACT_WINDOW` (Claude Code) or `model_auto_compact_token_limit` (Codex); the context window stays as declared, a smaller declared window stays, and nothing declared stays nothing. On a managed launcher the window is part of the execution fingerprint, so a process started with another window is resumed in a fresh one on the conversation's next message while it is idle: a conversation made a lead takes the window that way, and a lead that ends (Unpin) goes back to the launcher's window from its next message. On any other launcher the node drops it before the fingerprint, so sending it restarts nothing there. The warm spare drops it the same way, so the main conversation's next start still adopts it. A message the node sends by itself gets the window from the manager through `assistant.model`; the node also keeps it, like `is_main`, with the conversation's in-memory record for a Compact context with no process running, and the context meter's auto-compact threshold follows it. Absent or `0` means no cap: an older manager with a newer node, or the reverse, keeps the launcher's window (a node before #15318 applies a window only with `is_main`, so a lead there keeps the launcher's window). Change it with `persona_settings` `assistant.main_compact_window` (`0` or 100,000–10,000,000; below 100k it would compact every few turns, since the fixed part of the conversation is tens of thousands of tokens and Claude Code compacts about 33k short of the window) or `PUT /api/v1/assistant` `{"main_compact_window": N}`; it is one setting for the main conversation and the leads. A conversation already past the window compacts on its first message after the change (1–6 minutes); a Compact context while it is idle avoids that wait.
 - **Idle compaction**: Claude Code's own idle compaction runs only interactively, not `-p`. Before reclaiming an idle process, the node sends `/compact` once the context reaches 75% of the conversation's window: the declared one, else the window Claude Code reports at the end of each turn for the conversation's model (the last reply's model, else the entry that read the most; a later report moves it up or down), and the smaller of the two when both are known. A 1M model is compacted at 750k, a 200k one at 150k, the main conversation and the leads held to 400k at 300k. Until a window is known the threshold is 150k (75% of 200k, the smallest window Claude Code holds a current model to, and the one it assumes for a model it does not know); Claude Code reports the window at the end of every turn, before a process can be idle, so the default only stands for an agent that reports none. For the main chat, `assistant.idle_release_minutes` and a saved `assistant.idle_auto_compact_tokens` move the reclaim time and replace this threshold ("Main chat release time and threshold" below). Don't compact this process again; reclaim normally next idle. This isn't a chat turn: App state unchanged, no push; transcript `/compact` displays "Compact context".
+- **Antigravity**: `assistant.main_compact_window` also sets the soft threshold for silent compaction between turns in the main and direction lead conversations (#18825). At `0` only the Antigravity idle backstop and native compaction apply. See "Antigravity idle compaction" below.
 - **Codex**: a managed launcher's declared window is passed as `-c model_auto_compact_token_limit`, capped by declared `model_context_window` values (launcher arguments, `config.toml`; the smallest across profiles); for the main conversation and the leads, also held to `assistant.main_compact_window` (above), which is passed even when the launcher declares only a context window. Otherwise nothing is passed, and Codex compacts by what the launcher's own flags and `config.toml` set, else its model's default. Do not raise Codex's `model_context_window`. `thread/compact/start` exists; idle compaction is still not integrated. **A turn whose compactions make no room is stopped (#10278)**: when what survives a compaction (instructions, tool declarations, the retained request) is above the model's compaction limit, Codex compacts before every step and the turn never ends (one recorded turn: 42 compactions in 31 minutes, each request after one 166–173k tokens against a 124,518-token window). The node reads each request's usage (`thread/tokenUsage/updated`: `last.inputTokens`, `modelContextWindow`); a request right after an automatic compaction that still takes 90% of the window or more made no room, and the second such compaction in a row interrupts the turn (`turn/interrupt`, as Stop) and ends it as the user's to act on (`turn_error_kind: user`, the reason in `node-codex-assistant.compaction_loop_stopped`). If the turn ran on a model the bounded recovery switched to, that switch is dropped, so the next message goes to the configured model instead of the same fallback (`assistant_codex_compaction_loop.go`). A compaction that made room resets the count; the user's own Compact context is not counted.
 - **Scope history (#6481, #3008, #3028, #7314, #15318)**: the assistant manager still sends `is_main` with starts and messages (relays get it in `Service.call`). Alone it changes no compaction limit; the main conversation's window comes with `main_compact_window` (above), and since #15318 a lead's comes the same way without `is_main`. The node records both with the conversation, and both are part of the execution fingerprint (the window only on a managed launcher), so warm spares and restarts still match by main scope and window.
 - **Rolling upgrades and activation**: the rule is the node's; the main conversation's and the leads' window also needs the manager that sends it, and a lead's needs a node from #15318 on. Update **the resident node's personad binary**; the new limits apply on the next assistant-process start; an idle existing process is resumed with the new policy on its next marked message, while active background tasks are not killed. A hub-only deploy or a download-channel publication without installing the node update is not enough. Publishing and deployment remain separate, approval-gated operations.
@@ -1202,15 +1203,23 @@ The prior defaults could compact the main chat during an ordinary pause after th
 (#17260). Turning off `assistant.agy_idle_auto_compact` stops both groups. The node records which chats it runs as
 assistant conversations so that a restart preserves their policy even when they run from a project directory.
 
+For the current main conversation and direction lead conversations, the proactive sweep can also send a silent
+`/compact` at `assistant.main_compact_window` (400,000 tokens by default), after one minute of continuous observed
+safe idle and within three minutes of the last session activity (#18825). This usually runs one to two minutes
+after a turn settles, when the provider's prompt cache may still be warm. Both switches in the assistant row above
+apply. A window of `0` turns off this early trigger. The table's idle thresholds still govern the regular sweep and
+pre-input backstop. All automatic attempts share the same safety checks and two concurrent slots per node.
+
 The manager sends `agy_idle_compaction` in `node.configure` on connect and when policy changes. The `enabled` switch
 applies to both groups. `idle_minutes` and `context_tokens` carry the task agent thresholds. The optional
-`assistant_off`, `assistant_idle_minutes` and `assistant_context_tokens` carry the assistant settings. A new node uses
-the assistant defaults for missing assistant fields from an older manager. An older node reads the original fields
-for every session.
+`assistant_off`, `assistant_idle_minutes` and `assistant_context_tokens` carry the assistant settings. The optional
+`main_compact_window` and `main_compact_sessions` carry the early threshold and the eligible active session IDs on
+the receiving node. An older manager's policy without these two fields uses the regular idle thresholds. An older
+node reads the policy fields it supports.
 
 After a failed attempt the node waits 5 minutes before retrying. The delay doubles after each consecutive failure,
-up to 4 hours. This also covers historical sessions the runtime can no longer load. New activity or context falling
-below the threshold clears the failure count and cooldown.
+up to 4 hours. Sessions the runtime reports as permanently unreadable wait for new activity or for context to fall
+below the threshold. Those events also clear the failure count and cooldown.
 
 ### Impossible gateway usage (2026-11-06, #3300)
 
@@ -1346,6 +1355,8 @@ Now one `Task` table (`assistant/schedule.go`, settings `assistant.tasks`), four
 - `daily`: daily / selected weekday time; over 30 minutes late skips with a record;
 - `interval`: every N minutes (5 minutes–7 days), `at` is next run, advanced on original cadence; missed during downtime runs once on return, then counts from now.
 - `cron`: a standard 5-field cron expression (`minute hour day-of-month month day-of-week`, or `@hourly` / `@daily` / `@midnight` / `@weekly` / `@monthly` / `@yearly` / `@annually`) in `cron`, read in the user's time zone (`assistant/schedule_cron.go`, #4399). Runs like `daily`: the times missed during downtime count once, as the latest of them, which runs when it is under 30 minutes late and is skipped with a record otherwise.
+
+A recurring check-in sent back to a direction's lead conversation includes up to 20 open to-dos in that direction with no active Agent, no assigned person or external session, and no due date or time. It skips work set aside for later and shows how many additional items matched. The list is context to help the lead plan its next work.
 
 **Cron expressions** are parsed by `github.com/robfig/cron/v3`; the hub adds the rest:
 
@@ -3116,7 +3127,10 @@ The handoff summary never holds a switch up: `summarizeLogicalHandoff` makes one
 within `logicalSummaryTimeout` (20 seconds). When that model is paused, not set up, fails, returns nothing or does not
 answer in time, the switch goes on at once with the recent turns, the earlier summary if any, and the handoff marked
 partial, so the new session is told some history is missing. Waiting out a paused model used to keep switches
-`preparing` for hours while their conversations refused every message.
+`preparing` for hours while their conversations refused every message. The summary prompt names open or in-flight work,
+unresolved decisions or waits, tool evidence and key file references. Before the handoff is persisted, its summary is
+capped at 12,000 UTF-8 bytes; truncation is valid UTF-8, keeps the trailing ellipsis and marks the handoff partial.
+The existing recent-turn count and text bounds still apply independently.
 
 A switch that has not activated its target (`preparing`, `prepared`, or a preparation whose receipt stays unknown,
 `in_doubt` at the expected epoch) is bounded (#15317). Its retries keep the latest failure on the operation; 5 minutes
@@ -3131,7 +3145,14 @@ epoch fence with activation, so an activation that wins is left alone. Activated
 ambiguous input delivery are never timed out.
 
 The batch response distinguishes queued, switching, switched and refused items; one refusal does not cancel independent
-items. `restore_batch_id` creates a new, itself-restorable batch toward the original per-conversation settings rather
+items. A forward request with `fresh_segment: true` explicitly selects the handoff path even when every execution
+dimension is unchanged, including on `agy`. It prepares an empty new segment under the same public conversation. A fresh
+item requires strict idleness: active or starting work, a blocked turn, background work, queued input, running
+compaction or a pending interaction returns `refused` with `code: "busy"` instead of entering the ordinary busy queue.
+The per-item intent is durable, so `restore_batch_id` also makes a real handoff segment toward the saved before-image
+rather than turning a same-execution restore into an in-place pick. Omitting `fresh_segment` preserves the ordinary
+classifier and queue behavior.
+`restore_batch_id` creates a new, itself-restorable batch toward the original per-conversation settings rather
 than a global default. It only includes completed items whose current epoch and execution still match that batch's
 target. An item still `switching` whose operation has not activated is restored by cancelling that operation instead:
 only while the conversation is at the item's expected epoch, on its saved before-image, with the operation's source
