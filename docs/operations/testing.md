@@ -138,7 +138,7 @@ Compose state are periodically reclaimed instead of stalling in Full GC. A two-w
 
 | Platform / reusable workflow | Local entry | Checks | Hosted runner | Planning duration (warm / cold) |
 | --- | --- | --- | --- | --- |
-| Server / `.github/workflows/server-test.yml` | `scripts/ci/server.sh` | gofmt, vet, complete Go tests against disposable Postgres 18, build, Windows cross-build/vet, the programs and tunnel tests with `server/build-tags.txt`, extension schema/examples/SDK bundle, Go SDK tests; hub route/architecture, prompts and hub i18n guards are Go tests | ubuntu-latest | 8–15 / 15–30 min |
+| Server / `.github/workflows/server-test.yml` | `scripts/ci/server.sh` | gofmt, vet, complete Go tests against disposable Postgres 18, build, Windows cross-build/vet, six-target deployment cross-build and tunnel tests with `server/build-tags.txt`, extension schema/examples/SDK bundle, Go SDK tests; hub route/architecture, prompts and hub i18n guards are Go tests | ubuntu-latest | 8–15 / 15–30 min |
 | Web / `.github/workflows/web-test.yml` | `scripts/ci/web.sh` | npm ci, scoped ESLint, TypeScript, complete Vitest in two disjoint native file shards, production build and privacy; the core-only build and suite use the same two shards | ubuntu-latest, two lanes | 2–4 / 4–7 min |
 | Android / `.github/workflows/android-test.yml` | `scripts/ci/android.sh` | i18n/token/motion/Compose-budget/nested-exception checker tests, translations/literals, token, motion and Compose budget ratchets, nested exception name rules, all-module lint and unit-test variants, debug APK | ubuntu-latest, two lanes | 8–15 / 15–30 min (branch runs with main's caches measured 15–18 min, #3056); each shard's job timeout is 90 minutes, while individual checks retain their own timeout and final verdict |
 | Apple / `.github/workflows/apple-test.yml` | `scripts/ci/apple.sh ios` and `scripts/ci/apple.sh macos` | PersonaKit/iOS/Watch/HTML and Mac build/unit tests, and in the iOS lane the isolation lint with its own tests (`scripts/test/isolation-lint.sh`; `docs/apple/performance.md`, "Isolation lint") and the no-CallKit check of the device and simulator apps (`scripts/release/check_no_callkit.py`; `docs/operations/release.md`, "No CallKit"); synthetic configuration, no distribution signing; real results remain visible | macos-26 runners, Xcode 26.0.1 (Swift 6.2) | queue and execution measured separately |
@@ -290,7 +290,10 @@ elsewhere (the gate runs web on a second slot when one is free).
   every package whose tests import any of those (`go list` in `server/`, under a second). check-fast's plan adds the
   packages whose tests read a changed fixture, schema, doc or client source, and the repo-wide guard tests. They run
   against a disposable Postgres the way a server shard does (`scripts/ci/server-shards.py affected`, the partitioned
-  packages in their partitions), with `go vet` for Linux and Windows.
+  packages in their partitions), with `go vet` for Linux and Windows. Changes to production Go source also run
+  `scripts/ci/server.sh deploy-build` before the affected check passes. This shard links the command packages for
+  Linux, Darwin and Windows on both AMD64 and ARM64 with `server/build-tags.txt` and `CGO_ENABLED=0`, matching
+  `scripts/deploy/deploy.sh`. The hosted workflow runs it in a separate 20-minute job.
 - **Everything else** is check-fast's own plan for the same diff (`scripts/test/check-fast.sh --base <ref> --no-server-go`):
   the privacy scan, the scripts suites a path selects, the web tests `vitest related` picks, site, sdk/ts, integrations,
   the ratchets.
@@ -305,7 +308,7 @@ bash scripts/ci/affected.sh                             # run it (Docker for Pos
 bash scripts/ci/full.sh [server-node web ...]           # every lane, or some, one per eight CPUs at a time
 ```
 
-`gates` names the existing lanes (`server-build`, `server-managers`, `server-node`, `server-other`, `web`, `scripts`,
+`gates` names the existing lanes (`server-build`, `server-deploy-build`, `server-managers`, `server-node`, `server-other`, `web`, `scripts`,
 `runtimes`) for a runner that takes whole lanes: the server shards holding an affected package, `web` and `runtimes`
 when the lane selection picks them, and `scripts` when check-fast plans more than the server's Go checks; `all` for a
 full run. The test Postgres runs with `fsync`, `synchronous_commit` and `full_page_writes` off: a disposable database

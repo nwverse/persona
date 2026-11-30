@@ -14,7 +14,8 @@ class ServerModuleSteps(unittest.TestCase):
     def test_portable_jobs_and_hosted_jobs_cover_the_same_checks_once(self):
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)
-            for name in ("scripts/ci/server.sh", "scripts/ci/full.sh", "scripts/test/go_trimpath.sh"):
+            for name in ("scripts/ci/server.sh", "scripts/ci/full.sh", "scripts/test/go_trimpath.sh",
+                         "server/build-tags.txt"):
                 (root / name).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(ROOT / name, root / name)
             (root / "scripts/ci/common.sh").write_text('''CI_IMPLEMENTATION_ROOT=$PWD
@@ -46,10 +47,15 @@ ci_run_step() {
 
             def actual_checks(rows):
                 setup = {"Postgres 18 fixture", "Postgres readiness", "Browser runner resources"}
-                return Counter((label, seconds, flags, re.sub(r"(--database-file )\S+", r"\1<fixture>", cmd))
+                return Counter((label, seconds, flags, re.sub(r"(--database-file |-o )\S+", r"\1<fixture>", cmd))
                                for _, label, seconds, flags, cmd in rows if label not in setup)
 
-            normal = ("build", "node", "managers", "other")
+            deploy = (ROOT / "scripts/deploy/deploy.sh").read_text()
+            targets = {target.replace("-", "/") for line in re.findall(r"^(?:WINDOWS_)?PLATFORMS=\(([^)]+)\)$", deploy, re.M)
+                       for target in line.split()}
+            unix_programs, windows_programs = re.findall(r"^  for p in ([^;\n]+); do$", deploy, re.M)
+            tags = (root / "server/build-tags.txt").read_text().strip()
+            normal = ("build", "deploy-build", "node", "managers", "other")
             hosted = (*normal, "core-node", "core-managers", "core-other")
             for expanded in (False, True):
                 if expanded:
@@ -63,6 +69,17 @@ ci_run_step() {
                     self.assertEqual(actual_checks(local), together)
                     self.assertTrue(all(n == 1 for n in together.values()))
                     where = {label: lane for lane, label, *_ in remote}
+                    self.assertTrue(targets)
+                    cross_builds = {label: cmd for lane, label, _, _, cmd in remote if lane == "deploy-build"}
+                    self.assertEqual(cross_builds.keys(), {f"Deploy programs ({target})" for target in targets})
+                    for target in targets:
+                        goos, goarch = target.split("/")
+                        cmd = cross_builds[f"Deploy programs ({target})"]
+                        self.assertIn(f"env GOOS={goos} GOARCH={goarch} CGO_ENABLED=0 go build -tags {tags} ", cmd)
+                        self.assertRegex(cmd, r" -o \S+/ \./cmd/\.\.\. ")
+                        programs = windows_programs if goos == "windows" else unix_programs
+                        self.assertEqual(set(cmd.split(" ./cmd/... ", 1)[1].split()),
+                                         {f"./cmd/{program}" for program in programs.split()})
                     self.assertEqual(where["Core-only and module-less builds"], "node")
                     self.assertEqual(where["Builds without the mail module"], "node")
                     self.assertEqual(where["Builds without the speech modules"], "core-node")

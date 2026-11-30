@@ -94,8 +94,16 @@ class GoPackageTests(unittest.TestCase):
                                                       M + "internal/hubtest", M + "internal/lone"}))
         self.assertTrue(plan["go_guards"])
         groups = affected.gate_groups(plan)
-        self.assertEqual(groups[:3], ["server-build", "server-managers", "server-other"])
+        self.assertEqual(groups[:4], ["server-build", "server-deploy-build", "server-managers", "server-other"])
         self.assertIn("scripts", groups)  # the privacy scan is a check-fast check beyond the server's Go ones
+
+    def test_deploy_builds_cover_platform_only_source_outside_the_host_graph(self):
+        for source, expected in (("server/internal/unlisted/loader_windows.go", True),
+                                 ("server/internal/lone/loader_test.go", False)):
+            with self.subTest(source=source):
+                plan = affected.make_plan([source], graph=GRAPH, fast=fast())
+                self.assertEqual(plan["deploy_build"], expected)
+                self.assertEqual("server-deploy-build" in affected.gate_groups(plan), expected)
 
     def test_a_change_outside_go_runs_only_check_fast(self):
         plan = affected.make_plan(["web/src/lib/api.ts"], graph=GRAPH,

@@ -11,7 +11,8 @@ works the change out from the diff against the merge base:
   tests read a changed file outside the module (a fixture, schema, doc or client source) come from check-fast's plan
   (scripts/test/check-fast.sh: its "server go test ./<group>/..." lines), as does whether the repo-wide guard tests
   run. These packages are tested against Postgres the way scripts/ci/server-shards.py tests a shard (the partitioned
-  packages in their partitions), and vetted for Linux and Windows.
+  packages in their partitions), and vetted for Linux and Windows. Production Go source changes also build the
+  deployment command matrix, even if the host's package graph omits the changed platform.
 - Everything else (privacy scan, the scripts suites a path selects, web tests vitest related picks, site, sdk/ts,
   integrations, the ratchets) is check-fast's own plan for the same diff, run by check-fast with --no-server-go.
 - A change to what decides or runs the checks themselves (FULL: the CI scripts, the workflows, go.mod, the test
@@ -21,7 +22,7 @@ works the change out from the diff against the merge base:
     python3 scripts/ci/affected.py packages [--base REF] [--changed-from FILE|-]   # the Go packages, one per line
     python3 scripts/ci/affected.py gates [--base REF] [--changed-from FILE|-]      # the gate groups to submit
 
-`gates` names the existing gate groups (server-build, server-managers, server-node, server-other, web, scripts,
+`gates` names the existing gate groups (server-build, server-deploy-build, server-managers, server-node, server-other, web, scripts,
 runtimes) the change needs, for a gate that runs whole lanes: the server shards that hold an affected package
 (scripts/ci/server-shards.py's split), web and runtimes when CI's lane selection picks them, scripts when check-fast
 plans any check beyond the server's Go ones; `all` for a change that runs the full lanes. The gate's own `affected`
@@ -154,7 +155,7 @@ def check_fast_plan(changed, root=ROOT):
 
 
 def make_plan(changed, root=ROOT, graph=None, fast=None):
-    plan = {"changed": changed, "full": False, "reason": "", "go_packages": [], "go_guards": False,
+    plan = {"changed": changed, "full": False, "reason": "", "go_packages": [], "go_guards": False, "deploy_build": False,
             "check_fast": [], "lanes": []}
     if not changed:
         plan["reason"] = "no change against the base"
@@ -176,6 +177,8 @@ def make_plan(changed, root=ROOT, graph=None, fast=None):
     packages = affected_packages(owned, graph) | expand_groups(groups, graph)
     plan["go_packages"] = sorted(packages)
     plan["go_guards"] = guards
+    plan["deploy_build"] = any(name.startswith(("server/", "sdk/go/")) and name.endswith(".go")
+                               and not name.endswith("_test.go") for name in changed)
     sys.path.insert(0, str(root / "scripts/ci"))
     import paths as lanes  # noqa: E402  (CI's lane selection, for the report)
     selected = lanes.select(changed)
@@ -202,6 +205,8 @@ def gate_groups(plan, root=ROOT):
             wanted |= {"server-managers", "server-other"}
     elif "server" in plan["lanes"]:
         wanted.add("server-build")
+    if plan["deploy_build"]:
+        wanted.add("server-deploy-build")
     if "web" in plan["lanes"]:
         wanted.add("web")
     if "runtimes" in plan["lanes"]:
@@ -209,7 +214,8 @@ def gate_groups(plan, root=ROOT):
     if any(line.startswith("queued:") and "server go" not in line and "repo-wide guards" not in line
            and "gofmt" not in line for line in plan["check_fast"]):
         wanted.add("scripts")
-    order = ["server-build", "server-managers", "server-node", "server-other", "web", "scripts", "runtimes"]
+    order = ["server-build", "server-deploy-build", "server-managers", "server-node", "server-other",
+             "web", "scripts", "runtimes"]
     return [group for group in order if group in wanted]
 
 
@@ -246,6 +252,8 @@ def main():
           + (" (and the repo-wide guard tests)" if plan["go_guards"] else ""))
     for package in plan["go_packages"]:
         print(f"    {package}")
+    if plan["deploy_build"]:
+        print("  Deploy programs: Linux, Darwin and Windows on AMD64 and ARM64")
     print("  check-fast (with --no-server-go):")
     for line in plan["check_fast"]:
         if "server go" not in line and "repo-wide guards" not in line:

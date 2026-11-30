@@ -1,9 +1,9 @@
 #!/bin/bash
-# full.sh — every portable Linux lane: the server build and its three test shards, web and scripts
+# full.sh — every portable Linux lane: server builds and test shards, web and scripts
 # (docs/operations/testing.md, "Affected checks"). For main after a merge and the nightly run; a PR runs
 # scripts/ci/affected.sh, which comes here only when the change touches what selects or runs the checks.
 #
-#   bash scripts/ci/full.sh                  # all six lanes
+#   bash scripts/ci/full.sh                  # all lanes
 #   bash scripts/ci/full.sh server-node web  # some of them
 #
 # Each lane keeps about eight CPUs busy by itself (the Go partitions, -p, vitest's workers and the Python suites in
@@ -16,11 +16,11 @@
 # lane's in the listed order.
 set -uo pipefail
 cd "$(dirname "$0")/../.." || exit 2
-LANES=(server-build server-managers server-node server-other server-core-node server-core-managers server-core-other web scripts)
+LANES=(server-build server-deploy-build server-managers server-node server-other server-core-node server-core-managers server-core-other web scripts)
 [ "$#" -eq 0 ] || LANES=("$@")
 include=" ${PERSONA_CI_FULL_INCLUDE:-} " exclude=" ${PERSONA_CI_FULL_EXCLUDE:-} "
 include=${include//,/ } exclude=${exclude//,/ }
-ALL_LANES=" server-build server-managers server-node server-other server-core-node server-core-managers server-core-other web scripts "
+ALL_LANES=" server-build server-deploy-build server-managers server-node server-other server-core-node server-core-managers server-core-other web scripts "
 # shellcheck disable=SC2086
 for name in $include $exclude; do
   case "$ALL_LANES" in *" $name "*) ;; *) printf 'full.sh: unknown lane %s in PERSONA_CI_FULL_INCLUDE or PERSONA_CI_FULL_EXCLUDE\n' "$name" >&2; exit 2 ;; esac
@@ -48,6 +48,7 @@ trap 'rm -rf "${work:?}"' EXIT
 command_for() {
   case "$1" in
     server-build) echo "scripts/ci/server.sh build" ;;
+    server-deploy-build) echo "scripts/ci/server.sh deploy-build" ;;
     server-managers) echo "scripts/ci/server.sh managers" ;;
     server-node) echo "scripts/ci/server.sh node" ;;
     server-other) echo "scripts/ci/server.sh other" ;;
@@ -60,7 +61,7 @@ command_for() {
   esac
 }
 for lane in "${LANES[@]}"; do
-  command_for "$lane" >/dev/null || { printf 'full.sh: unknown lane %s (one of server-build server-managers server-node server-other server-core-node server-core-managers server-core-other web scripts)\n' "$lane" >&2; exit 2; }
+  command_for "$lane" >/dev/null || { printf 'full.sh: unknown lane %s (one of%s)\n' "$lane" "${ALL_LANES% }" >&2; exit 2; }
 done
 # A portable ordinary server lane includes its core-only counterpart, so it covers the same module checks and Postgres
 # fixtures as the hosted core lane rather than only the ordinary test shard.

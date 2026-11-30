@@ -7,7 +7,7 @@
 #
 # The Go packages the change reaches run against a disposable Postgres, as a server shard does, with the repo-wide
 # guard tests; their go vet for Linux and Windows and check-fast's plan for everything else in the same diff run
-# beside them. A change to what selects or runs the checks runs full.sh instead.
+# beside them. Production Go changes also run the deploy builds. A change to the checks themselves runs full.sh.
 set -euo pipefail
 source "$(dirname "$0")/common.sh"
 GOFLAGS=$(sh scripts/test/go_trimpath.sh)
@@ -23,7 +23,7 @@ trap cleanup EXIT
 
 ci_run 'Affected plan' 300 python3 scripts/ci/affected.py plan --base "$base"
 python3 scripts/ci/affected.py plan --base "$base" --json > "$work/plan.json"
-read -r full nothing < <(python3 -c 'import json,sys; p=json.load(open(sys.argv[1])); print(int(p["full"]), int(not p["changed"]))' "$work/plan.json")
+read -r full nothing deploy_build < <(python3 -c 'import json,sys; p=json.load(open(sys.argv[1])); print(int(p["full"]), int(not p["changed"]), int(p["deploy_build"]))' "$work/plan.json")
 if [ "$full" = 1 ]; then
   trap - EXIT; cleanup
   exec bash scripts/ci/full.sh
@@ -86,4 +86,7 @@ echo "::endgroup::"
 if [ "$fast_rc" -eq 0 ]; then echo "PASS check-fast --no-server-go"; else echo "FAIL check-fast --no-server-go (exit $fast_rc)"; fi
 if [ "$server_rc" -ne 0 ]; then exit "$server_rc"; fi
 if [ "$vet_rc" -ne 0 ]; then exit "$vet_rc"; fi
-exit "$fast_rc"
+if [ "$fast_rc" -ne 0 ]; then exit "$fast_rc"; fi
+if [ "$deploy_build" = 1 ]; then
+  bash scripts/ci/server.sh deploy-build
+fi
