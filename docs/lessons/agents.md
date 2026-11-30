@@ -428,7 +428,8 @@ may legitimately repeat an earlier answer, so retirement follows the landed stre
 - Agents herdr doesn't recognize (such as TRAE CLI): herdr reports only built-in recognized Agents, and `agent prompt` returns not found for other panes. node uses owner files (pid → session)
   plus `HERDR_PANE_ID` from the pid's environment (pid → pane) to identify them itself, and reads spinner title characters and screens for state (`docs/integrations/codex.md`, the TRAE CLI section).
 - Claude Code's config directory isn't necessarily `~/.claude`: with a launcher's `CLAUDE_CONFIG_DIR` (multiple profiles), transcripts, `sessions/<pid>.json`, and `settings.json`
-  all live there. Every 30 seconds, node scans running claude process environments (Linux `/proc`, one `ps -E` on macOS), searches all directories together,
+  all live there. Every 30 seconds, node scans running claude process environments (one in-process walk of the user's processes that the Codex scan shares: Linux `/proc`,
+  macOS `kern.proc.uid` + `kern.procargs2`, #19113; only claude and codex processes' environments are read, and never logged), searches all directories together,
   and records discovered directories in the database. Put rarely running profiles in `machines[].claude_config_dirs` in `hub.json` (`server/internal/node/claudedirs.go`).
   The old workaround symlinked `~/.claude/projects` and `sessions` to a profile; existing symlinks are fine (deduped by real path), but no more are needed.
   Symptoms of a missed directory: assistant resume says "Session ID … is already in use", transcript not found in the App, herdr Agents can't be mapped to sessions.
@@ -1958,3 +1959,18 @@ and credential replacements. Exclude the requesting turn and other waiting start
 request delays itself and concurrent cold wakes form a cycle. Stop must abort a pre-spawn wait; startup must remain
 single flight before a child exists. Native model discovery is another process start and needs the same courtesy
 window. Timeout must still admit the user's message, so upstream liveness locking remains necessary.
+
+## A non-Assistant ACP worker belongs to one resolved working directory (#18977)
+
+A resident `agy acp` retains workspace rule context as it loads sessions. A channel-only pool therefore mixes
+`AGENTS.md` instructions and grows the first prompt when Agents work in different directories. Key non-Assistant
+workers by channel plus resolved cwd, not by session id: same-directory sessions still share, while a process per
+session would multiply resident memory without improving directory isolation. Normalize the cwd sent to ACP as well
+as the cwd in the key so `..` aliases cannot create two logical workspaces.
+
+`PERSONA_AGY_SHARED_IDLE_MS` defaults to five minutes (zero disables idle expiry), and `PERSONA_AGY_SHARED_MAX`
+defaults to four resident non-Assistant workers (clamped to 1–64). At capacity, retire the least recently used idle
+worker; active turns, permissions, exports and native background work pin their worker, so a new start waits instead
+of interrupting work or exceeding the cap. Count pre-spawn reservations and processes still exiting as resident, and
+abort queued starts on runtime shutdown. A failed start must release its reservation. Assistant workers retain their
+separate per-conversation lifecycle and limits.

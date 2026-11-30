@@ -1468,7 +1468,8 @@ Android's `JMenu` takes a choice list in groups: an action can open a group with
   semibold `--ink`), account count and newest sample age (11 px `--ink-3`); every account inside, soonest 7d reset first,
   each with a `5h` and a `7d` row: a bar filled left to right to `r%`, `r%` in the bar's colour, and the reset text. The
   colour comes from the headroom over the protection reserve, `h = r − R` (`R = 100 − protect_percent`, 0 without one;
-  `remainingTone`): `--green` from 20, `--orange` from 5, `--red` under 5. A protected window draws a hatched `--orange`
+  `remainingTone`): `--green` from the alert level (20 by default; Settings › General, browser-local), `--orange` from 5, `--red`
+  under 5. A protected window draws a hatched `--orange`
   zone on the left `[0, R]`, a 2 px `--orange` line at `R` and a "Keep R%" flag; at `r ≤ R` scheduling is paused: the
   bar is red and the reset reads "Paused · …". The pace tick sits at `100 − expected used`; a bar shorter than it is
   "Ahead of pace". The collapsed strip shows the two accounts with the least headroom as "N% left". Under the cards,
@@ -2883,12 +2884,24 @@ For everyday Assistant users on the web (#16313), Open on a personal verificatio
 The worker transcript is one secondary action away. Follow up in chat places a removable task quote above the
 existing draft in the originating conversation. Opening or removing the quote leaves the Pass action available.
 
+**When a Needs you row started waiting** (web, #18758): a folded Needs you row has a third line under its summary,
+`text-xs` in `--ink-3`: when it started waiting, then its deadline when it has one. The time is the card's `created_at`,
+an open ask's `asked_at` (for an expired ask_user to-do the question's own time, never when it became a to-do), a
+personal verification's latest review, or a plan's or message card's own time; relative within a day ("12 minutes
+ago"), the date and time past it, the exact time on hover; a question or decision says it was asked. A deadline reads
+"due 18:00", "40 min left" in `--orange` under the last hour, and "1 day past due" in `--red` past it, followed by
+"still waiting for you" when the recommendation is never taken by default. A row with no time it can trust has no
+line. Order, kicker and the source label (#18618) are unchanged, and an opened row drops the line with its summary.
+Why a line of its own and not the kicker column: the kicker says what kind of wait it is, and a time of several parts
+would push it off a narrow row. iOS follows; Android after it, as #17115 does.
+
 The task cards follow `docs/design/task-cards.md`, which holds the state tables and the reasons.
 
-An automatically approved plan enters the conversation as a hand-off, with a link to its task or Agent. Start,
-Edit, Dismiss and the trust checkbox belong to plans waiting for the owner. Start on an older copy of an already
-started plan returns its hand-off. An open web plan labels the ultracode control as default, on or off, and known Codex launches
-omit this Claude Code control.
+An automatically approved plan enters the conversation as a hand-off. When it cannot start before a task is created,
+the hand-off shows the reason in plain words. An admitted retry of the same failed task updates that card in place.
+Start, Edit, Dismiss and the trust checkbox belong to plans waiting for the owner. A stale Start on an admitted or
+failed automatic plan returns its current hand-off. An open web plan labels the ultracode control as default, on or off, and
+known Codex launches omit this Claude Code control.
 
 - **One card per task, when it is handed out** (#8237, replacing #5569's conclusion cards): the hand-off card is a task's only card in the chat, and it updates in place: its state word follows the task, and a start that failed or a turn the model service cut off reads as such on it, in the danger color, with why in plain words (a raw error stays in the task's details; one naming no known cause reads "Didn't start. Open it for details."). Receipts (done, stopped, failed to start, interrupted), reviews and reports are not drawn, old ones in the history neither, and nothing in the chat says where progress went. The task's row says it: In Progress and Needs You below. iOS, the web and Android since #8237 (Android: #8312). A failed start's and an interrupted task's Needs you row keeps `--danger-wash` with `--ink` words, as the conclusion cards had (contrast in D10 of `docs/design/task-cards.md`).
 - **Waiting for a computer** (#18034): when an approved task waits for automatic placement, the hand-off card and In Progress row show the hub's latest placement reason in the existing secondary line. A capacity or connection wait keeps its usual place in In Progress. Starting and failure take over once the wait ends. The Assistant snapshot and `todo_get` use the same reason.
