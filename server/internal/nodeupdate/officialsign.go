@@ -96,10 +96,16 @@ func macLaunchdUpdateReason(ctx context.Context, goos string, launchd bool, exe 
 }
 
 func macLaunchdStageAllowed(ctx context.Context, goos string, launchd bool, signer Signer, allowAdHoc bool, stage string, officialSigned func(context.Context, string) bool) error {
-	if goos == "darwin" && launchd && signer == nil && !allowAdHoc && (officialSigned == nil || !officialSigned(ctx, stage)) {
-		return errors.New(macLaunchdAdHocUpdate)
+	if goos != "darwin" || !launchd || allowAdHoc {
+		return nil
 	}
-	return nil
+	if officialSigned != nil && officialSigned(ctx, stage) {
+		return nil
+	}
+	if signer != nil && signer.Meets(ctx, stage) {
+		return nil
+	}
+	return errors.New(macLaunchdAdHocUpdate)
 }
 
 var errOfficialSignature = errors.New("the official signed binary did not verify")

@@ -109,19 +109,37 @@ func TestMacLaunchdUpdateGuards(t *testing.T) {
 	})
 
 	t.Run("stage-signature-guard", func(t *testing.T) {
-		if err := macLaunchdStageAllowed(t.Context(), "darwin", true, nil, false, "/tmp/stage", adhoc); err == nil || err.Error() != macLaunchdAdHocUpdate {
+		dir := t.TempDir()
+		certStage := filepath.Join(dir, "cert-stage")
+		adhocStage := filepath.Join(dir, "adhoc-stage")
+		if err := os.WriteFile(certStage, trailer("cert"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(adhocStage, trailer("adhoc"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := macLaunchdStageAllowed(t.Context(), "darwin", true, nil, false, adhocStage, adhoc); err == nil || err.Error() != macLaunchdAdHocUpdate {
 			t.Fatalf("ad-hoc stage allowed error = %v, want %q", err, macLaunchdAdHocUpdate)
 		}
-		if err := macLaunchdStageAllowed(t.Context(), "darwin", true, nil, true, "/tmp/stage", adhoc); err != nil {
+		if err := macLaunchdStageAllowed(t.Context(), "darwin", true, nil, true, adhocStage, adhoc); err != nil {
 			t.Fatalf("ad-hoc stage opt-in failed: %v", err)
 		}
-		if err := macLaunchdStageAllowed(t.Context(), "darwin", true, nil, false, "/tmp/stage", cert); err != nil {
+		if err := macLaunchdStageAllowed(t.Context(), "darwin", true, nil, false, adhocStage, cert); err != nil {
 			t.Fatalf("officially signed stage failed: %v", err)
 		}
-		if err := macLaunchdStageAllowed(t.Context(), "darwin", true, &fakeSigner{}, false, "/tmp/stage", adhoc); err != nil {
-			t.Fatalf("signer stage failed: %v", err)
+		if err := macLaunchdStageAllowed(t.Context(), "darwin", true, &fakeSigner{}, false, certStage, adhoc); err != nil {
+			t.Fatalf("configured-signer cert stage failed: %v", err)
 		}
-		if err := macLaunchdStageAllowed(t.Context(), "linux", true, nil, false, "/tmp/stage", adhoc); err != nil {
+		if err := macLaunchdStageAllowed(t.Context(), "darwin", true, &fakeSigner{}, false, adhocStage, adhoc); err == nil || err.Error() != macLaunchdAdHocUpdate {
+			t.Fatalf("configured-signer ad-hoc fallback allowed error = %v, want %q", err, macLaunchdAdHocUpdate)
+		}
+		if err := macLaunchdStageAllowed(t.Context(), "darwin", true, &fakeSigner{}, true, adhocStage, adhoc); err != nil {
+			t.Fatalf("configured-signer ad-hoc opt-in failed: %v", err)
+		}
+		if err := macLaunchdStageAllowed(t.Context(), "darwin", true, &fakeSigner{}, false, adhocStage, cert); err != nil {
+			t.Fatalf("configured-signer official stage failed: %v", err)
+		}
+		if err := macLaunchdStageAllowed(t.Context(), "linux", true, nil, false, adhocStage, adhoc); err != nil {
 			t.Fatalf("non-darwin stage failed: %v", err)
 		}
 	})
@@ -240,6 +258,57 @@ func TestMacLaunchdNewAndCommitBehavior(t *testing.T) {
 		}
 		if _, err := official.Commit(t.Context(), id, nil); err == nil || err.Error() != macLaunchdAdHocUpdate {
 			t.Fatalf("ad-hoc stage Commit() = %v, want %q", err, macLaunchdAdHocUpdate)
+		}
+	})
+
+	t.Run("signer-fallback-refused-without-opt-in", func(t *testing.T) {
+		tmp := t.TempDir()
+		exe := filepath.Join(tmp, "persona-node")
+		if err := copyFile(old, exe); err != nil {
+			t.Fatal(err)
+		}
+		oldHash := hash(t, exe)
+		currentExecutable = func() (string, error) { return exe, nil }
+		t.Setenv("XPC_SERVICE_NAME", "com.persona.node")
+		t.Setenv(allowAdHocMacUpdateEnv, "")
+		setOfficial(false)
+
+		m := New("old", func(string) {}, Options{
+			Signer: &fakeSigner{certErr: errors.New("certificate unavailable")},
+		})
+		t.Cleanup(m.Close)
+		if ok, reason := m.Capability(); !ok {
+			t.Fatalf("Capability() = (false, %q), want true", reason)
+		}
+		data, err := os.ReadFile(next)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := receive(t, m, data, spec(data, "next"))
+		if _, err := m.Commit(t.Context(), id, nil); err == nil || err.Error() != macLaunchdAdHocUpdate {
+			t.Fatalf("signer ad-hoc fallback Commit() = %v, want %q", err, macLaunchdAdHocUpdate)
+		}
+		if hash(t, exe) != oldHash {
+			t.Fatal("refused fallback altered installed executable")
+		}
+		if _, err := os.Stat(markerPath(exe)); !os.IsNotExist(err) {
+			t.Fatalf("refused fallback created pending marker: %v", err)
+		}
+		if left := stages(t, m); len(left) != 1 || left[0] != m.upload.Path {
+			t.Fatalf("refused fallback left extra staged files: %v", left)
+		}
+
+		// With explicit development opt-in, retrying the same upload installs the ad-hoc fallback cleanly.
+		t.Setenv(allowAdHocMacUpdateEnv, "1")
+		res, err := m.Commit(t.Context(), id, nil)
+		if err != nil || !res.Accepted {
+			t.Fatalf("opt-in fallback Commit() = %+v, %v", res, err)
+		}
+		if !signedAs(exe, "adhoc") {
+			t.Fatal("opt-in fallback did not install ad-hoc copy")
+		}
+		if err := m.RollbackKeepCurrent(id); err != nil {
+			t.Fatalf("cleanup opt-in fallback: %v", err)
 		}
 	})
 }
