@@ -7,9 +7,11 @@ import (
 )
 
 type Launcher struct {
-	Name    string `json:"name"`
-	BaseURL string `json:"base_url"`
-	Model   string `json:"model"`
+	Name string `json:"name"`
+	// QuotaScope is the opaque execution account instance advertised by the node.
+	QuotaScope string `json:"quota_scope,omitempty"`
+	BaseURL    string `json:"base_url"`
+	Model      string `json:"model"`
 	// Source: "zshrc" (a function in the machine's ~/.zshrc), "path" (a wrapper script on its PATH, node/pathlaunchers.go), "persona" (managed in Settings › Models, the manager's assistant/models_launchers.go) "claude_desktop" (claude-desktop, a new session in Claude's desktop app, node/claudedesktop_new.go) or "codex_app" (codex-app, a new chat in the Codex App, node/codexapp_new.go). Empty
 	// from an older node: zshrc.
 	Source string `json:"source,omitempty"`
@@ -97,12 +99,13 @@ type LauncherDetail struct {
 
 // LauncherCheck is one "Test" run: a real one-word request through the launcher.
 type LauncherCheck struct {
-	OK     bool   `json:"ok"`
-	Agent  string `json:"agent,omitempty"`
-	Model  string `json:"model,omitempty"` // which model answered
-	Answer string `json:"answer,omitempty"`
-	Millis int    `json:"millis"`
-	Error  string `json:"error,omitempty"`
+	QuotaScope string `json:"quota_scope,omitempty"`
+	OK         bool   `json:"ok"`
+	Agent      string `json:"agent,omitempty"`
+	Model      string `json:"model,omitempty"` // which model answered
+	Answer     string `json:"answer,omitempty"`
+	Millis     int    `json:"millis"`
+	Error      string `json:"error,omitempty"`
 	// AssistantTurn: the check ran as the assistant runs a turn of conversation (launchers.check assistant_turn, a node
 	// with launcher_check_assistant_turn, Claude Code launchers only); absent, it was the plain check.
 	AssistantTurn bool `json:"assistant_turn,omitempty"`
@@ -246,8 +249,17 @@ type ManagedLauncher struct {
 	// Code tier, and the gateway's own needs. All optional; an older launcher reads as before.
 	//
 	// Models: the gateway's models with their context window and thinking levels (the first is not the default; Model
-	// is). A model whose window is over 200K runs as "<id>[1m]" (CLI and SDK), its compact window capped to it.
+	// is). A model whose window is over 200K runs as "<id>[1m]" (CLI and SDK), its compact window capped to it, unless
+	// DisableOneMillionSuffix turns the name marker off for a relay whose catalog names bare IDs.
 	Models []ProviderModel `json:"models,omitempty"`
+	// DisableOneMillionSuffix opts out of Persona's automatic "[1m]" model-name marker (node sdkModel/tierModel).
+	// False (the zero value, and every record saved before this field) keeps the historical behavior: the session model
+	// gets the marker when its declared window is over 200K, and an explicit tier/small/subagent model when its window is
+	// 1M or more. Set it for a gateway whose model catalog lists bare IDs with the window as a numeric field and does not
+	// route the marked spelling: the stored IDs pass through unchanged, while the context window is still sent
+	// numerically (CLAUDE_CODE_MAX_CONTEXT_TOKENS / CLAUDE_CODE_AUTO_COMPACT_WINDOW from MaxContext, CompactWindow and
+	// Models[].ContextWindow). An ID that already ends in "[1m]" is always kept as written.
+	DisableOneMillionSuffix bool `json:"disable_one_million_suffix,omitempty"`
 	// The model of each Claude Code tier (ANTHROPIC_DEFAULT_*_MODEL); "" is Model.
 	OpusModel   string `json:"opus_model,omitempty"`
 	SonnetModel string `json:"sonnet_model,omitempty"`

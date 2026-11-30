@@ -183,7 +183,8 @@ var modelRoutes = []string{
 	"PUT /api/v1/execution/channels/{name}",
 	"DELETE /api/v1/execution/channels/{name}",
 	"POST /api/v1/execution/channels/rollback",
-	"POST /api/v1/execution/channels/{name}/rotate-key", // read a channel key's reference again (execution_channel_credentials.go)
+	"POST /api/v1/execution/channels/{name}/refresh-models", // explicit bounded model discovery (execution_discover.go)
+	"POST /api/v1/execution/channels/{name}/rotate-key",     // read a channel key's reference again (execution_channel_credentials.go)
 	"GET /api/v1/execution/catalog",
 	"POST /api/v1/execution/validate",
 	"GET /api/v1/execution/pools", // execution pools across machines (execution_pools_routes.go)
@@ -192,7 +193,6 @@ var modelRoutes = []string{
 	"DELETE /api/v1/execution/pools/{id}",
 	"POST /api/v1/execution/pools/rollback",
 	"POST /api/v1/execution/pools/resolve",
-	"PUT /api/v1/execution/pools/slots",
 	"GET /api/v1/execution/topology", // network device topology zones and project placement rules (execution_topology.go)
 	"PUT /api/v1/execution/topology",
 	"GET /api/v1/assistant/conversations/{id}/model/last-good", // a conversation's last known good execution (execution_lastgood.go)

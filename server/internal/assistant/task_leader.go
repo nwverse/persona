@@ -815,7 +815,7 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 	}
 	if a.Verdict == reviewAccepted || a.Verdict == reviewCancelled {
 		if err := s.taskCloseActivityError(ctx, t, time.Now()); err != nil {
-			return "", s.taskCloseToolError(ctx, s.deferTaskReview(ctx, t.ID, err))
+			return "", s.taskCloseToolError(ctx, s.deferTaskReview(ctx, t.ID, err), taskCloseGuideLeader)
 		}
 	}
 	var up string // the conversation a needs_user goes to: whoever handed the leader its task
@@ -864,14 +864,20 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 			return findingErr == nil
 		}
 	}
+	modelLed := s.modelLedOrchestration(ctx)
 	v, _, err := s.updateSupervisionGuardedWithClose(ctx, t.ID, guard, func(v *Supervision) bool {
 		if verdict == reviewAccepted {
-			if criteriaErr = completeReviewCriteriaError(v.DoneWhen, a.Checks); criteriaErr != nil {
+			if modelLed {
+				criteriaErr = modelLedReviewCriteriaError(v.DoneWhen, note, a.Checks)
+			} else {
+				criteriaErr = completeReviewCriteriaError(v.DoneWhen, a.Checks)
+			}
+			if criteriaErr != nil {
 				return false
 			}
 		}
 		if verdict == reviewRework {
-			if blocked, safetyCap, count := v.reworkBlocked(a.ReworkKind); blocked {
+			if blocked, safetyCap, count := v.reworkBlockedForPolicy(a.ReworkKind, modelLed); blocked {
 				verdict, over, overSafetyCap, overCount = reviewNeedsUser, true, safetyCap, count
 			}
 		}
@@ -894,7 +900,7 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 		return true
 	}, closing)
 	if err != nil {
-		return "", s.taskCloseToolError(ctx, s.deferTaskReview(ctx, t.ID, err))
+		return "", s.taskCloseToolError(ctx, s.deferTaskReview(ctx, t.ID, err), taskCloseGuideLeader)
 	}
 	if findingErr != nil {
 		return "", findingErr

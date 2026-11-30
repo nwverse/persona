@@ -117,6 +117,35 @@ Nothing is ever taken away by a failure. "No new information" means the fold cha
 - This PR's first commit (a6d5d78dfb) wrote `limit_models` without `limit_resets`. It was never merged to `main` nor deployed; the same rule happens to read it.
 - Of that draft format, a record with several families and one shared `resets_at` would read as every family resetting then. That gives a reset to a family whose reset was unknown. As the format never reached `main`, it is not handled.
 
+Before an availability decision, the manager also reconciles cached sessions that name the launcher and report
+`usage_limit` with a future reset. This covers limits already present when the hub reconnects, without another
+model request. Expired limits are ignored, and an old stopped turn cannot override a newer successful check.
+Tier dispatch records and synchronous task-plan responses include skipped candidates' reasons and known resets.
+Antigravity's `Individual quota reached` check output is a subscription limit; its `Resets in 72h` duration is
+anchored to the check time and kept within the existing maximum recovery horizon.
+
+### Account-aware tier dispatch
+
+A model profile groups model settings and tiers. Its ID is independent of the account a candidate runs on.
+A tier candidate addresses an execution through its launcher or runtime and channel. The node publishes one
+launcher per name on each computer. Configure two sign-ins as separately startable aliases or instances, or on
+different computers. Fixed tasks consider only candidates on their chosen computer. Flexible tasks can use the
+same launcher on another suitable computer if its account is available.
+
+When a node can identify the account instance on both the launcher and the turn, tier dispatch matches the
+computer and the node's opaque quota scope. A literal Claude Code configuration directory or Codex home uses
+a digest of its canonical path. A registered runtime such as the Antigravity companion uses its registration
+identity and launcher. Aliases pointing to the same known profile share its quota evidence. An older node or a
+launcher with no known scope uses the existing machine-and-launcher evidence. Subscription Usage row IDs and
+gateway sources describe reporting. They do not select credentials for a start. Provider-wide headroom cannot
+exclude a known account instance. An explicitly configured gateway pool still uses its own capacity.
+
+The hub retains observed account resets in its existing health settings even after a session closes. A
+confirmed limit with a future reset excludes that account. The dispatch card carries the localized choice and
+estimated wait at dispatch time. When every eligible candidate is unavailable and at least one reset is
+known, the refusal gives the earliest known recovery. A queued receipt may carry the estimate before
+dispatch, and the card refreshes from the actual decision.
+
 ## Error categories (`classifyLauncherError`)
 
 | Category | Matches | Automatic repair |
@@ -269,16 +298,20 @@ A direction override takes precedence over a project override. A retained comput
 (older than 30 seconds), unknown cores or ambiguous memory fails admission. Missing optional load or process readings
 skip their respective lines. A computer outside the resource layer skips machine checks.
 
-The swap line (#16757) refuses a computer whose swap is at least `max_swap_percent` used (80 by default, settable for
+The swap line (#16757, #18742) refuses a computer whose swap reaches `max_swap_percent` (80 by default, settable for
 every computer and in `machines.<id>`; a value outside 0–100 keeps the default) while less than a quarter of its memory
 is available. Past physical memory a computer falls off a cliff rather than slowing down evenly: each new Agent's
 builds swap, and load1 only crosses its line long after. The memory condition keeps a computer whose swap holds stale
-pages but whose memory is free admitting, which is common on long-running Linux machines; on macOS, where swap grows
-in files as it is needed, available memory is usually under a quarter anyway and the swap reading decides. A sample
-with no swap (none configured, or not readable) or a swap reading out of range skips the line; it never refuses. The
-load multiplier stays four for every computer: memory is the swap line's job, and a load line scaled by memory size
-would also hold back CPU-light Agents on a small computer that has room. A computer that needs a tighter load line
-sets `machines.<id>.load_per_core`.
+pages but whose memory is free admitting, which is common on long-running Linux machines. On fixed-swap platforms
+(Linux, Windows), `max_swap_percent` compares `swap_used` against `swap_total`. On macOS (`darwin`), `sysctl vm.swapusage`
+reports dynamically sized 1 GiB swapfiles whose `total` tracks `used` closely (so `used / total` routinely exceeds 80%
+under normal pressure and can even rise when swap is freed); there, `max_swap_percent` scales a reference swap budget of
+40% of physical memory (32% of physical memory at the default 80%, e.g. 5.1 GiB on a 16 GiB Mac or 11.5 GiB on a 36 GiB
+Mac), keeping the check monotonic in `swap_used` and responsive to global and per-machine overrides. A sample with no
+swap (none configured, or not readable) or a swap reading out of range skips the line; it never refuses. The load
+multiplier stays four for every computer: memory is the swap line's job, and a load line scaled by memory size would
+also hold back CPU-light Agents on a small computer that has room. A computer that needs a tighter load line sets
+`machines.<id>.load_per_core`.
 
 `persona_settings` changes `assistant.admission` behind an approval card. The card lists each line that changes, one per
 row, with the old value and the new one in words: what the number bounds, on which computer, direction, project or

@@ -788,6 +788,15 @@ nonisolated enum Theme {
         static let monthLines = 3
         /// Where a new to-do's time snaps to when the empty axis is tapped, in minutes.
         static let snapMinutes = 30
+        /// A to-do's row on the axis (#18857): half an hour high, as the system Calendar draws a reminder, so two half an
+        /// hour apart sit one above the other; those whose rows would overlap fold into one. Hit as a finger's row
+        /// (`tapTargetOutset`), not drawn as one.
+        static let rowMinutes: Double = 30
+        /// The All Day row of a day: its entries in this many columns, at most `allDayRows` rows before "N more".
+        static let allDayColumns = 2
+        static let allDayRows = 2
+        /// The moment's line across a week's other days: faint, the full line on today's.
+        static let nowElsewhere: Double = 0.3
         /// The calendar's ground under the page's controls: white on the grouped gray in the glass styles, as the list's
         /// rows are; the style's card otherwise.
         static var ground: Color { StyleSpec.current.usesGlass ? Theme.groupedCard : Theme.card }

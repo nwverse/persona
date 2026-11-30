@@ -183,10 +183,11 @@ struct NewChatView: View {
 
     /// The launcher runs Codex: it starts with its first message (Codex makes the thread then) and the start waits for it.
     private var codex: Bool { launchers.first(where: { $0.name == runLauncher })?.isCodex == true }
-    /// The launcher runs omp (docs/integrations/omp.md): no modes, effort, ultracode or model (`StartModes`), and its
-    /// first message goes with the start, which the node types into omp's command; sent afterwards, a message to an omp
-    /// whose extension has not connected yet is refused, and the first message would be lost.
-    private var omp: Bool { runEntry?.isOmp == true }
+    /// The launcher starts omp natively (`Launcher.startsOmp`, docs/integrations/omp.md "Starting from the apps"): no modes,
+    /// effort or ultracode (`StartModes`), the model picked for it if any (#11964), and its first message goes with the
+    /// start, which the node types into omp's command; sent afterwards, a message to an omp whose extension has not
+    /// connected yet is refused, and the first message would be lost.
+    private var omp: Bool { runEntry?.startsOmp == true }
     /// The first message goes with the start, as text only: a Codex's or an omp's.
     private var inlineFirst: Bool { codex || omp }
 
@@ -254,7 +255,6 @@ struct NewChatView: View {
 
     /// The `model` the start sends: the pick (from the list or typed), or an ID typed while the list couldn't be read.
     private var sentModel: String? {
-        if omp { return nil } // omp's own config picks its model; the node refuses a start that names one
         if let c = modelChoice { return c.sent }
         return typesWithoutList && ModelID.isValid(pickedModel) ? pickedModel : nil
     }

@@ -421,6 +421,12 @@ func (d execDecl) judge(in proto.ExecutionSpec, machine string) execVerdict {
 		v.add(proto.ReasonChannelUnknown, "channel", i18n.Args{"channel": s.Channel})
 		return v
 	}
+	// "default" is a UI placeholder unless this channel explicitly offers that ID.
+	if s.Model == "default" {
+		if _, _, listed := findModel(ch, s.Model); !listed {
+			s.Model, v.spec.Model = "", ""
+		}
+	}
 	label := cmp.Or(ch.DisplayName, ch.Name)
 	m, suffixEffort, listed := findModel(ch, s.Model)
 	if listed {
@@ -571,15 +577,20 @@ func (d execDecl) judgeMachine(v *execVerdict, ch proto.ChannelSupply, label, ma
 	if ch.Kind == proto.ChannelManaged && !slices.Contains(mr.Channels, ch.Name) {
 		v.add(proto.ReasonChannelOutOfScope, "channel", i18n.Args{"channel": label, "machine": name})
 	}
+	hasRuntime := slices.Contains(mr.Runtimes, v.spec.Runtime)
+	hasChannel := ch.Kind == proto.ChannelManaged || slices.Contains(mr.Channels, ch.Name)
 	if !mr.Known {
+		if hasRuntime && hasChannel {
+			return
+		}
 		v.add(proto.ReasonReadinessUnknown, "machine", i18n.Args{"machine": name})
 		return
 	}
-	if !slices.Contains(mr.Runtimes, v.spec.Runtime) {
+	if !hasRuntime {
 		v.add(proto.ReasonRuntimeNotReady, "runtime", i18n.Args{"runtime": v.spec.Runtime, "machine": name})
 		return
 	}
-	if ch.Kind != proto.ChannelManaged && !slices.Contains(mr.Channels, ch.Name) {
+	if !hasChannel {
 		v.add(proto.ReasonChannelNotReady, "channel", i18n.Args{"runtime": v.spec.Runtime, "machine": name})
 	}
 }

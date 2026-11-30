@@ -59,6 +59,7 @@ type Hub struct {
 	// development snapshot (quiesce.go).
 	quiesce       writeQuiescer
 	assistantProc assistantGate
+	healthMon     healthMonitor // readiness & four-threshold self-heal circuit (#18578 PR-3)
 	// deviceFinishes: device sessions that ended while a snapshot paused
 	// writes, written on resume (devicesessions.go).
 	deviceFinishesMu      sync.Mutex
@@ -107,6 +108,9 @@ type Hub struct {
 	mutesMu   sync.Mutex
 	mutesSend sync.Mutex // one send of the mutes to the managers at a time (fleet_link.go)
 	mutes     *Pins      // muted spaces / agents (no pushes); loaded from settings on first use
+	pinsMu    sync.Mutex
+	pinsSend  sync.Mutex // one send of the pins to the managers at a time (fleet_link.go)
+	pins      *Pins      // pinned spaces / agents; loaded from settings on first use
 
 	todoOwnersMu sync.RWMutex
 	todoOwners   map[string]string // todo id -> manager id
@@ -388,6 +392,7 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 		defer h.nodeWorkers.Done()
 		h.superviseAssistant(ctx)
 	}()
+	go h.healthMonitorLoop(ctx)
 	h.loadAssistantProfile(ctx) // the user's zone and the main conversation before the assistant reports (assistant_profile.go)
 	h.loadExtReport(ctx)        // what the apps saw of the extensions, until the manager reports (extensions_link.go)
 	go h.personaTiersLoop(ctx)

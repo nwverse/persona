@@ -1,3 +1,4 @@
+import type { TodoReadMetadata } from "./todo-board-wire";
 import type { AgentPhase, AgentView } from "./agent-view-wire";
 import type { PromptCache } from "./prompt-cache-wire";
 import type { UsageCard } from "./tokens";
@@ -36,7 +37,8 @@ export interface Machine {
   deploying?: boolean;
   can_deploy?: boolean;
   deploy_reason?: string;
-  deploy_phase?: "waiting_idle" | "transferring" | "draining" | "restarting" | "confirming";
+  legacy_runners?: number;
+  deploy_phase?: "switching" | "waiting_idle" | "transferring" | "draining" | "restarting" | "confirming";
   deploy_error?: string;
   /** Where the owning assistant obtained the program for this deployment, when known. */
   deploy_source?: "hub_package" | "local_build";
@@ -894,6 +896,8 @@ export interface ItemsPage {
   history?: string;
   to_seq?: number;
   from_seq?: number;
+  /** Degraded durable-history fallback when the live source read failed or the machine is offline. */
+  partial?: boolean;
 }
 
 export interface Question {
@@ -975,6 +979,19 @@ export function isSessionReview(ix: Pick<Interaction, "kind" | "tool_name">): bo
   return ix.kind === "question" && ix.tool_name === SESSION_REVIEW_TOOL;
 }
 
+/** One manager-prepared sender choice on an outbound approval card (proto.SenderOption). */
+export interface SenderOption {
+  key: string;
+  label: string;
+  detail?: string;
+  connector: string;
+  identity: "bot" | "user";
+  chat_scope?: "group" | "owner_dm" | "bot_dm" | "unknown";
+  disabled?: boolean;
+  unavailable_reason?: string;
+  hint?: string;
+}
+
 export interface Interaction {
   id: string;
   can_queue_answer?: boolean;
@@ -1004,8 +1021,11 @@ export interface Interaction {
   tool_input?: Record<string, unknown>;
   /** A trusted connector gate marked this as an outward write on behalf of the owner. */
   outward_write?: boolean;
-  /** The outgoing text the server lets the user edit before Allow, only for a Claude Code Lark send/reply card. */
+  /** The outgoing text the server lets the user edit before Allow, only for an eligible outbound send/reply card. */
   editable_text?: string;
+  /** Manager-prepared sender choices for an outbound approval card, and the initial default matching the owner's configured channel identity (never auto-promoted from bot to user or to another connector's personal option). */
+  sender_options?: SenderOption[];
+  default_sender?: string;
   /** Script asks opt into Markdown for their summary or question; absent and unknown values stay plain (#10857). */
   format?: "markdown" | (string & {});
   summary?: string;
@@ -1148,7 +1168,7 @@ export interface TodosV2AttentionPrefs {
   todos_v2_digest_window_minutes?: TodosV2DigestWindowMinutes;
 }
 
-export interface AssistantInfo {
+export interface AssistantInfo extends TodoReadMetadata {
   /** The assistant can save and track an owner-confirmed move in its main chat. */
   machine_handoffs?: boolean;
   /** The manager that answered, including the default whose request carried no manager header. */
@@ -1198,6 +1218,10 @@ export interface AssistantInfo {
   todos_v2_digest_window_minutes?: TodosV2DigestWindowMinutes;
   /** Unified experimental Integrations & Extensions Labs toggle (#14802, #14805); off by default and absent from older hubs. */
   integrations_v2?: boolean;
+  /** Experimental chat timeline highlights Labs toggle (#18813, #18863); off by default and absent from older hubs. */
+  timeline_highlights?: boolean;
+  /** Experimental Agents Highlights tab Labs toggle (#18803, #18807); off by default and absent from older hubs. */
+  agents_highlights?: boolean;
   work_guide?: boolean;
   /** Additive receipts for Labs experiments. Older managers omit the field. */
   labs_seen?: string[];

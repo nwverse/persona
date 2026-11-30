@@ -178,6 +178,8 @@
   A transport's already-delivered ID proves only a prior send, not delivery of a
   new attempted text; audit that outcome separately and never report a fresh send.
 
+- Never use a held Postgres transaction or pooled connection as a lock across RPCs, human waits, or same-pool queries (#18578). `WithConversationEpoch`, `WithTodoRecoverySweep`, and `WithExternalInboxSweep` each held a transaction (row `FOR SHARE` or `pg_try_advisory_xact_lock`) without passing `tx` to their callback, causing callbacks to re-enter the same `MaxConns=8` pool and deadlock permanently under concurrent load; `Peer.Serve` synchronous DB writes, `AutoDoneTodo`/`ReviewTodo` transaction guards calling `logicalIndex()` / `ListTodoDecisions`, `SetTodoDecisionSupersedes` keeping a pooled `*pgxpool.Conn` across `ListTodoDecisions`, `LockKeyRotation`/`LockManagerMove` borrowing pooled slots, and `InboxItems` invoking callbacks over open `pgx.Rows` shared the same failure class. Replace callback lock wrappers with short-transaction durable leases (`conversation_execution_leases`, `manager_background_leases`) + compile-time I/O gates (`PhysicalCtx`) + node-side monotonic epoch fences (`RetiredAtEpoch`), isolate manager pools (`:fg`/`:bg`/`:ctl`) with bounded acquires and per-pool `idle_in_transaction_session_timeout`/`lock_timeout`, decouple `Peer.Serve` events via a per-machine ordered async queue with a `state.load` flush barrier, enforce R1/R2 in `internal/archguard`, keep `/api/v1/health` pure in-memory 200 (separate from `/api/v1/ready` and `/api/v1/health/deep`), and test every new path under `MaxConns=1` + `WithStrictReentrant()` + `TestPoolFreeAtIOBoundary`.
+
 - Rechecking an Inbox task link must not replay event handling (#5680). Existing processing conversations and saved
   drafts skip the initial task judge; resetting their processing fields to force another pass can duplicate work.
   Use the task-link maintenance action instead: validate the message and candidate after judgment, persist through
@@ -614,6 +616,12 @@ For an Agent's permission without an open to-do (#16093), use the active relay q
 in the app once its hold ends. Tie the queued message to the card's current route. A queued wake can outlive its card
 or the manager that routed it, so check the route before sending and drop stale wakes even if their target stays offline.
 
+A later reviewer route brought it back (#18719): the main conversation's own Bash approval, asked while the owner was
+chatting with it, went to the background reviewer, which declines tool permissions as the owner's and had no to-do to
+`ask_escalate` to, so the card sat without buttons for a day. A route for a supervising conversation's own card has to
+ask who started the turn (`permissionTurnInput`), and a route with no way up needs a hold that returns the card to
+the app, not a park.
+
 For an internal question that outlives its manager (#17823), restore the task and its worker link before publishing
 the question in the restart fixture. The real store already has that assignment. Capture the relay while its send is
 blocked and again after the queue removal is durable. A pending card gets a fresh wake in both cases. Check the queued
@@ -801,6 +809,11 @@ panic can leave wrong is given back with `defer`; a random walk over the events 
 checks the orders a stress test meets only by chance; and a status that says "at its limit" needs a number in the log
 that can say otherwise: the requests out, the cap, and how long the longest has been out, since none outlives its
 caller's deadline.
+
+## Outbound commitments (#9754)
+
+- An outward promise belongs to the actual source topic, not the task's work topic (#9754). A request forwarded from one group can have a separate Lark work thread, and a GitHub Inbox comment can be associated with that same task. Keep the original source thread identity; never substitute the work thread or use an update there as proof that the other person received a follow-up. An intent without a saved delivery receipt requires source readback, not a resend.
+- Keep local reply deduplication, provider readback, and receipt attachment distinct (#9754). Validate a source and check local duplicates before preparing an intent, require explicit receipts to match the original topic for every source, and retain the first confirmation until task attachment is durable. A retry repairs the original receipt; it cannot invent a send, advance its time, or fulfill a newer promise. Only real reply content enters this bookkeeping: automatic bot status notes, especially a deferred missing-pieces warning, must stay outside it.
 
 ## Channel image downloads reuse the bytes already read (#12654)
 
@@ -1264,3 +1277,20 @@ response body. The line is written for every purpose, so Agent naming's failed c
 which its failure logs promise never to show (#7337), and its two tests went red on every run (#18514). A log line
 shared by every purpose has to keep the strictest of their rules: an HTTP failure is logged as its status and the
 gateway's error code (`ai.LogReason`), and a code that is not a short identifier is left out too.
+
+## A status read for a handover is not a routing fact (#18782)
+
+`sideConversationStatus` says a side conversation is "gone" when the machine's session list is complete and does
+not have it. That inference is enough to hand its tasks over to main, and #18661 reused the same status to hold
+supervision digests until the handover (`sideDigestWaits`). Holding on the inference took the queue away from two
+paths that exist for exactly that conversation: the 30-minute escalation of a supervisor missing from the list
+(#14937) read the held target as a reassignment and never fired, and with no main conversation set the digest waited
+for a handover that cannot run. Eight tests on main said so, but the change had only run its own. A digest waits only
+on what is known about the conversation (Inbox origin, archived, deleted, no longer an assistant conversation, an
+unreadable origin book); absence from a list keeps the routing it had. When a predicate gains a second caller, list
+which of its answers are facts and which are inferences, and run the whole package: `go test ./internal/assistant/`
+catches what a focused set cannot.
+
+One of the eight was the fixture gap of "A node's own session rows never carry the assistant mark" above: its side
+conversations had no `Cwd`, so the manager's own device layer read them as listed but not assistant conversations,
+which the hold rightly waits on. Give such sessions `fleetMachine.assistantCwd`.

@@ -909,6 +909,9 @@ func (s *Service) digestEntryForCurrentSignal(ctx context.Context, g superviseSi
 	if g.todoV2Wake() {
 		return s.todoV2WakeDigestEntry(ctx, g, web)
 	}
+	if g.inboxForwardFailed() {
+		return s.inboxForwardWakeEntry(ctx, g, web)
+	}
 	switch g.Kind {
 	case sigTodoReady:
 		return s.todoReadyDigestEntry(ctx, g, web)
@@ -999,6 +1002,10 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 		e, ok, _ := s.todoV2WakeDigestEntry(ctx, g, web)
 		return e, ok
 	}
+	if g.inboxForwardFailed() {
+		e, ok, _ := s.inboxForwardWakeEntry(ctx, g, web)
+		return e, ok
+	}
 	switch g.Kind {
 	case sigTopicFollowup:
 		e, ok, _ := s.topicFollowupDigestEntry(ctx, g, web)
@@ -1032,6 +1039,9 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 	st := v.state(t)
 	var replyAsk acceptAsk
 	var draft *TodoPRStatus
+	if g.Kind == sigReport && strings.HasPrefix(g.Key, "promise:") && !s.outboundSignalHolds(ctx, g) {
+		return prompts.SuperviseEntry{}, false
+	}
 	var estimateBrief *TaskBrief
 	var outageRecoveryText string
 	switch g.Kind {

@@ -380,6 +380,9 @@ func (b *BusHub) onHello(res json.RawMessage) error {
 	if svc != nil && h.Mutes != nil {
 		svc.setMutes(*h.Mutes) // the hub's, before anything is pushed (fleet_mutes.go)
 	}
+	if svc != nil && h.Pins != nil {
+		svc.setPins(*h.Pins) // the hub's, for Agents Highlights ranking (fleet_pins.go)
+	}
 	if svc != nil {
 		svc.workReconnected() // turns that ended while it was away are looked for at the next tick (agents_work.go)
 		// The whole snapshot goes once the connection counts as up (after this returns): before that it is offline,
@@ -677,6 +680,10 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 		return nil
 	}
 	switch method {
+	case assistantwire.MethodOutboundPrivacy:
+		return handleBusRequest(ctx, assistantwire.OutboundPrivacyMethod, decode, func(ctx context.Context, p assistantwire.OutboundPrivacyParams) (assistantwire.OutboundPrivacyResult, error) {
+			return assistantwire.OutboundPrivacyResult{Clear: !s.outboundPrivacyNeedsOwner(ctx, p.Text)}, nil
+		})
 	case assistantwire.MethodHTTP:
 		return handleBusRequest(ctx, assistantwire.HTTPMethod, decode, func(ctx context.Context, p assistantwire.HTTPRequest) (assistantwire.HTTPResponse, error) {
 			defer memtrim.AfterLarge(len(p.Body)) // a large upload's buffers go back to the system after it
@@ -862,6 +869,11 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 	case assistantwire.MethodAssistantLarkInvalidate:
 		return handleBusRequest(ctx, assistantwire.AssistantLarkInvalidateMethod, decode,
 			func(ctx context.Context, _ buswire.None) (buswire.None, error) { return s.invalidateAssistantLark(ctx) })
+	case assistantwire.MethodHealthDeep:
+		return handleBusRequest(ctx, assistantwire.HealthDeepMethod, decode,
+			func(ctx context.Context, _ buswire.None) (assistantwire.HealthDeepReport, error) {
+				return s.healthDeepReport(ctx, b.opts.Extensions), nil
+			})
 	}
 	if out, ok, err := s.kbRequest(ctx, method, params); ok { // the knowledge base's (kb_bus.go)
 		return out, err
@@ -899,10 +911,13 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 		return out, err
 	}
 	if d := b.opts.Devices; d != nil {
-		if method == devicewire.MethodCall {
+		if method == devicewire.MethodCall || method == devicewire.MethodReadCall {
 			var p devicewire.NodeCall
 			if err := json.Unmarshal(params, &p); err != nil {
 				return nil, err
+			}
+			if method == devicewire.MethodReadCall && !devicewire.IsReadCallMethod(p.Method) {
+				return nil, &rpc.Error{Code: bus.CodeInvalidParams, Message: "devices.read_call requires a read-only node method"}
 			}
 			// The caller's time bounds the manager's own steps before the node call too (#18578): a database that
 			// cannot answer the checks below answers CodeDeadline in time instead of holding the caller past its own
@@ -935,10 +950,29 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 				finish := s.beginPlacementBind(ctx, machine, p.Params)
 				defer func() { raw, _ := reply.(json.RawMessage); finish(raw) }()
 			}
+			var highlightReq highlightRequestParams
+			var highlightOn bool
+			if p.Method == DeviceSessionItems {
+				if hp, ok := parseHighlightRequest(p.Params); ok {
+					highlightReq, highlightOn = hp, true
+					if enriched := s.prepareHighlightParams(pre, machine, hp, p.Params); len(enriched) != len(p.Params) || string(enriched) != string(p.Params) {
+						p.Params = enriched
+						if re, err := json.Marshal(p); err == nil {
+							params = re
+						}
+					}
+				}
+			}
 			if out, handled, err := s.logicalCall(context.WithValue(pre, logicalTransportKey{}, p), machine, p.Method, p.Params); handled {
+				if err == nil && highlightOn {
+					out = s.overlayTimelineHighlights(pre, machine, highlightReq.SessionID, out)
+				}
 				return out, entryDeadline(pre, err)
 			}
 			if out, handled, err := s.historyCall(pre, machine, p.Method, p.Params); handled {
+				if err == nil && highlightOn {
+					out = s.overlayTimelineHighlights(pre, machine, highlightReq.SessionID, out)
+				}
 				return out, entryDeadline(pre, err)
 			}
 		}
@@ -949,6 +983,16 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 				if p.Method != "session.unwatch" {
 					if err := s.conversationParamsAvailable(ctx, d.Canonical(p.MachineID), p.Params); err != nil {
 						return nil, err
+					}
+				}
+			}
+			if err == nil && (method == devicewire.MethodCall || method == devicewire.MethodReadCall) {
+				var p devicewire.NodeCall
+				if json.Unmarshal(params, &p) == nil && p.Method == DeviceSessionItems {
+					if hp, ok := parseHighlightRequest(p.Params); ok {
+						if raw, ok := out.(json.RawMessage); ok {
+							out = s.overlayTimelineHighlights(ctx, d.Canonical(p.MachineID), hp.SessionID, raw)
+						}
 					}
 				}
 			}
