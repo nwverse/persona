@@ -318,7 +318,7 @@ func TestAutomaticExactMergeWakeWithOtherDeliveryOutstanding(t *testing.T) {
 	_, _, err := s.updateSupervision(ctx, task.ID, func(v *Supervision) bool {
 		v.State = reviewParked
 		v.Reviews = append(v.Reviews, TaskReview{At: at, Until: at.Add(time.Hour), Verdict: reviewParked,
-			WaitingOn: parkExternalEvent, Reason: "Waiting on the published pull request",
+			WaitingOn: parkExternalEvent, Reason: "Waiting for the published pull request to merge",
 			Automatic: &automaticPark{}, Evidence: &ParkEvidence{Kind: parkExternalEvent, URL: source}})
 		return true
 	})
