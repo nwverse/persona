@@ -17,7 +17,7 @@ function document(manager: string, state: Settings, saved = false): Configuratio
     revision: String(state.work_guide),
     title: t("settings-labs.work_area"),
     groups: [{ id: "work", title: t("settings-labs.trial"), fields: [{
-      id: field, kind: "toggle", default: false,
+      id: field, kind: "toggle", default: true,
       title: t("settings-labs.work_title"), description: t("settings-labs.work_hint"),
       ...(!supported && { read_only: true, disabled_reason: t("settings-labs.work_unsupported") }),
       details: [
@@ -40,7 +40,7 @@ export function workGuideLabsSource(manager: string): ConfigurationSource {
       const expected = update.revision === "true";
       const refused = checkUpdate(document(manager, { manager, work_guide: expected }), update);
       if (refused) throw refused;
-      const value = update.reset?.includes(field) ? false : update.changes?.[field];
+      const value = update.reset?.includes(field) ? true : update.changes?.[field];
       try {
         const state = await api<Settings>("/assistant", { method: "PUT", headers, signal,
           json: { work_guide: value, expected_work_guide: expected } });
