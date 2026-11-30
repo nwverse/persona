@@ -223,7 +223,8 @@ describe("New agent's model panel (#5104)", () => {
     // the row lit is the launcher's Default row, named after the model the settings run
     const lit = row("model:claude\ndefault");
     expect(lit.getAttribute("aria-pressed")).toBe("true");
-    expect(lit.textContent).toContain("默认：Opus 5.5");
+    expect(lit.textContent).toContain("跟随 Agents 设置");
+    expect(lit.textContent).toContain("Opus 5.5");
     act(() => pill().click());
     start();
     expect(launched).toHaveLength(1);
@@ -546,11 +547,11 @@ describe("Codex reasoning effort in New Agent (#13764)", () => {
     LISTS.codex = codexCatalog;
     localStorage.setItem("new.mode.mac", "plan");
     await open();
-    await pick("model:codex\ngpt-5.5");
+    await pick("model:codex\ndefault");
     expect(pill().title).toBe("Codex · GPT-5.5");
     expect(radio("计划模式")).toBeUndefined();
     await openPanel();
-    await customize("model:codex\ngpt-5.5");
+    await customize("model:codex\ndefault");
     expect(flyout()!.querySelector('[role="slider"]')!.getAttribute("aria-valuetext")).toBe("模型默认");
     act(() => pill().click());
     start();
@@ -627,7 +628,7 @@ describe("Codex reasoning effort in New Agent (#13764)", () => {
     expect(pill().title).toBe("Codex · GPT-5.5 · Medium");
     act(() => pill().click());
     start();
-    expect(launched[0]).toMatchObject({ launcher: "codex", agentType: "codex", inlinePrompt: true, effort: "medium" });
+    expect(launched[0]).toMatchObject({ launcher: "codex", agentType: "codex", inlinePrompt: true, model: "gpt-5.5", effort: "medium" });
   });
 
   it("preserves a Codex preset's reported effort while its model catalog loads", async () => {
@@ -701,6 +702,35 @@ describe("Codex start speed", () => {
     act(() => pill().click());
     start();
     expect(launched[0].serviceTier).toBeUndefined();
+  });
+
+  it("distinguishes Follow launcher default from pinning a concrete default model on Codex", async () => {
+    const prev = LISTS.codex;
+    LISTS.codex = {
+      agent: "codex",
+      models: [
+        { id: "gpt-6.2-sol", name: "GPT-6.2 Sol", default: true },
+        { id: "gpt-6.2-astra", name: "GPT-6.2 Astra" },
+      ],
+    };
+    try {
+      await open();
+      await openPanel();
+      const followCodex = row("model:codex\ndefault");
+      expect(followCodex.textContent).toContain("跟随启动器默认");
+      expect(followCodex.textContent).toContain("GPT-6.2 Sol");
+      expect(followCodex.textContent).not.toContain("default");
+      expect(followCodex.querySelector("[data-current-default-badge]")).toBeNull();
+      const concrete = row("model:codex\ngpt-6.2-sol");
+      expect(concrete.querySelector("[data-current-default-badge]")?.textContent).toBe("当前默认");
+      expect(row("model:codex\ngpt-6.2-astra").querySelector("[data-current-default-badge]")).toBeNull();
+      act(() => concrete.click());
+      await flush();
+      start();
+      expect(launched[0]).toMatchObject({ launcher: "codex", model: "gpt-6.2-sol" });
+    } finally {
+      LISTS.codex = prev;
+    }
   });
 
   it("clears a tier when the user switches to a model with no tiers", async () => {

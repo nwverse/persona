@@ -242,6 +242,7 @@ struct SettingsView: View {
             }
         }
         else if d.bool(forKey: "openAdvancedSettings") { p.append(SettingsPage.advanced) } // Settings › Advanced (#13395)
+        else if d.bool(forKey: "openLabsSettings") { p.append(SettingsPage.advanced); p.append(SettingsPage.labs) } // Settings › Advanced › Labs (#18885)
         else if d.bool(forKey: "openStorage") { p.append(SettingsPage.storage) }
         else if d.bool(forKey: "openNotificationSettings") { p.append(SettingsPage.notifications) }
         else if let page = d.string(forKey: "openAssistantPage") {
@@ -380,7 +381,7 @@ enum SettingsPage: Hashable {
     /// Settings › Connectors › the chat connector; `manager`: whose (Messages' Settings names the default's, whose
     /// account its chats follow; nil: the current assistant's).
     case feishu(manager: String? = nil)
-    case models, agents, appearance, about, pairing, computers
+    case models, agents, labs, appearance, about, pairing, computers
     /// Settings › Advanced (#13395): the rows Settings home leaves out (`SettingsCatalog.advanced`).
     case advanced
     /// Settings › Templates (#17129): shared JSON/link preview and the opt-in native Agent console.
@@ -496,6 +497,7 @@ private struct SettingsDestinations: ViewModifier {
         case .advanced: SettingsAdvancedPage()
         case .templates: NativeTemplatesView()
         case .agents: SettingsAgentView()
+        case .labs: LabsSettingsView()
         case .appearance: AppearanceSettingsPage()
         case .about: SettingsAboutPage()
         case .devExport: DevExportPage()
@@ -728,6 +730,9 @@ struct PhoneDataView: View {
             s.isEnabled = true
             enabled[s] = true
             Haptics.tap()
+        } else if st == .unavailable {
+            s.isEnabled = false
+            enabled[s] = false
         } else {
             // Refused: iOS asks only once, so the rest is in its Settings; the switch stays off until it is allowed there.
             model.toast = Toast(String(localized: "Allow Persona to access \(s.title) in Settings"), style: .info)
