@@ -238,7 +238,12 @@ sign_release_bundle() {
   codesign "${common[@]}" "$sparkle_cur/Updater.app"
   codesign "${common[@]}" "$sparkle"
   codesign --verify --strict --verbose=2 "$sparkle"
-  codesign -d --entitlements - --xml "$sparkle_cur/XPCServices/Downloader.xpc" >/dev/null
+  local dl_entitlements=""
+  dl_entitlements="$(codesign -d --entitlements - --xml "$sparkle_cur/XPCServices/Downloader.xpc")"
+  if ! grep -q 'com.apple.security.network.client' <<< "$dl_entitlements"; then
+    echo "PersonaLink: Downloader.xpc is missing com.apple.security.network.client entitlement after signing" >&2
+    exit 1
+  fi
 
   codesign "${common[@]}" --identifier "$ID.helper" "$APP/Contents/Helpers/persona-link"
   codesign "${common[@]}" --identifier "$ID.persona-node" "$APP/Contents/Helpers/persona-node"

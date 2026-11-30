@@ -33,7 +33,31 @@ COPIED_TREES = ('apple/PersonaLink/Sources/PersonaScreen', 'apple/Packages/Perso
 STUBS = {
     'go': 'while [ $# -gt 0 ]; do [ "$1" = -o ] && : > "$2"; shift; done',
     'lipo': 'while [ $# -gt 0 ]; do [ "$1" = -output ] && : > "$2"; shift; done',
-    'codesign': 'echo "$*" >> "$CODESIGN_LOG"',
+    'codesign': 'echo "$*" >> "$CODESIGN_LOG"\n'
+                'if [ "${1:-}" = -d ]; then\n'
+                '  target="${!#}"\n'
+                '  case "$target" in\n'
+                '    *Downloader.xpc)\n'
+                '      if [ -f "${target}.dropped_ent" ]; then\n'
+                '        echo \'<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict></dict></plist>\'\n'
+                '      else\n'
+                '        echo \'<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>com.apple.security.app-sandbox</key><true/><key>com.apple.security.network.client</key><true/></dict></plist>\'\n'
+                '      fi\n'
+                '      ;;\n'
+                '    *)\n'
+                '      echo \'<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict></dict></plist>\'\n'
+                '      ;;\n'
+                '  esac\n'
+                'elif [ "${1:-}" = --force ]; then\n'
+                '  target="${!#}"\n'
+                '  case "$target" in\n'
+                '    *Downloader.xpc)\n'
+                '      if [ "${MOCK_DROP_DOWNLOADER_ENTITLEMENTS:-0}" = 1 ] || [[ " $* " != *" --preserve-metadata=entitlements "* ]]; then\n'
+                '        : > "${target}.dropped_ent"\n'
+                '      fi\n'
+                '      ;;\n'
+                '  esac\n'
+                'fi',
     'git': 'echo v0.0.0-test',
     'xcodebuild': 'while [ $# -gt 0 ]; do case $1 in -derivedDataPath) d=$2;; esac; shift; done\n'
                   'p="$d/Build/Products/Release"; mkdir -p "$p/PersonaLink_PersonaLink.bundle"; '
@@ -332,6 +356,20 @@ class MacLinkBundleIdTests(unittest.TestCase):
         )
         self.assertEqual(nested_ok.returncode, 0, nested_ok.stderr)
         self.assertTrue((self.root / 'apple/PersonaLink/build/Persona Link.app/Contents/Frameworks/Sparkle.framework').is_dir())
+
+    def test_release_signing_fails_closed_if_downloader_network_entitlement_missing(self):
+        dropped = self.build(
+            {'app': {'bundle_id': 'org.sample.assistant'}},
+            PERSONA_LINK_RELEASE_SIGNING='1',
+            PERSONA_LINK_SIGNING_IDENTITY='Developer ID Application: Sample (TEAM123)',
+            PERSONA_LINK_VERSION='1.2.3',
+            PERSONA_LINK_BUILD='202611301200',
+            PERSONA_LINK_SPARKLE_FEED_URL='https://github.com/nwverse/persona/releases/latest/download/appcast.xml',
+            PERSONA_LINK_SPARKLE_PUBLIC_ED_KEY='dGVzdC1wdWJsaWMta2V5',
+            MOCK_DROP_DOWNLOADER_ENTITLEMENTS='1',
+        )
+        self.assertNotEqual(dropped.returncode, 0)
+        self.assertIn('com.apple.security.network.client', dropped.stderr)
 
 
 if __name__ == '__main__':

@@ -441,82 +441,57 @@ nonisolated struct BundleUpdateCoordinator: Sendable {
             }
             return true
         }
-        func matchesNewNode(_ reply: NodeSockBundleClient.PingReply) -> Bool {
+        var knownOldPID = freshHandoff.oldPID
+        func isConfirmedNewNode(_ reply: NodeSockBundleClient.PingReply, hasCommitted: Bool) -> Bool {
             guard reply.ok == true else { return false }
-            if let old = freshHandoff.oldPID {
+            if let old = knownOldPID {
                 guard let current = reply.pid, current != old else { return false }
+                return versionMatches(reply)
             }
-            return versionMatches(reply)
-        }
-
-        if let oldPID = freshHandoff.oldPID,
-           let reply = client.ping(),
-           reply.ok == true,
-           let current = reply.pid,
-           current != oldPID,
-           versionMatches(reply) {
-            return .reconciled(
-                registeredAgents: didRegisterAgents,
-                verifiedNodeVersion: reply.version,
-                snapshot: serviceManager.snapshot()
-            )
+            if let expectedVersion, !expectedVersion.isEmpty {
+                guard reply.version == expectedVersion else { return false }
+                return freshHandoff.oldVersion != expectedVersion || hasCommitted
+            }
+            return hasCommitted
         }
 
         var activeToken = freshHandoff.token
         var lastCommitSuccessAt: Date?
         let deadline = Date().addingTimeInterval(max(0.1, pollTimeout))
         while Date() < deadline {
-            if lastCommitSuccessAt == nil {
-                if let oldPID = freshHandoff.oldPID,
-                   let reply = client.ping(),
-                   reply.ok == true,
-                   let current = reply.pid,
-                   current != oldPID,
-                   versionMatches(reply) {
+            if let currentPing = client.ping(), currentPing.ok == true {
+                if isConfirmedNewNode(currentPing, hasCommitted: lastCommitSuccessAt != nil) {
                     return .reconciled(
                         registeredAgents: didRegisterAgents,
-                        verifiedNodeVersion: reply.version,
+                        verifiedNodeVersion: currentPing.version,
                         snapshot: serviceManager.snapshot()
                     )
                 }
-            }
 
-            let shouldCommit: Bool
-            if let committedAt = lastCommitSuccessAt {
-                shouldCommit = Date().timeIntervalSince(committedAt) >= 2.0
-            } else {
-                shouldCommit = true
-            }
-
-            if shouldCommit, FileManager.default.fileExists(atPath: socketURL.path) {
-                if let reply = try? client.commitBundleExit(token: activeToken.isEmpty ? nil : activeToken), reply.ok {
-                    lastCommitSuccessAt = Date()
-                } else {
-                    let remaining = max(1, Int(deadline.timeIntervalSinceNow.rounded(.down)))
-                    if let prep = try? client.prepareBundleUpdate(
-                        handoffGraceSeconds: min(5, remaining),
-                        parkTTLSeconds: min(15, max(5, remaining))
-                    ), prep.ok, let freshToken = prep.token, !freshToken.isEmpty {
-                        activeToken = freshToken
-                        if let retryReply = try? client.commitBundleExit(token: activeToken), retryReply.ok {
-                            lastCommitSuccessAt = Date()
-                        }
-                    } else if !activeToken.isEmpty,
-                              let idleReply = try? client.commitBundleExit(token: nil),
-                              idleReply.ok {
-                        activeToken = ""
+                // Confirmed old node (or stale version) is still serving `node.sock`: commit exit (or re-park if busy)
+                // on a cooldown so a slow launchd respawn never triggers blind re-commits on a freshly started node.
+                let shouldCommit = lastCommitSuccessAt.map { Date().timeIntervalSince($0) >= 2.0 } ?? true
+                if shouldCommit, FileManager.default.fileExists(atPath: socketURL.path) {
+                    if knownOldPID == nil, let observedPID = currentPing.pid {
+                        knownOldPID = observedPID
+                    }
+                    if let reply = try? client.commitBundleExit(token: activeToken.isEmpty ? nil : activeToken), reply.ok {
                         lastCommitSuccessAt = Date()
+                    } else {
+                        let remaining = max(1, Int(deadline.timeIntervalSinceNow.rounded(.down)))
+                        if let prep = try? client.prepareBundleUpdate(
+                            handoffGraceSeconds: min(5, remaining),
+                            parkTTLSeconds: min(15, max(5, remaining))
+                        ), prep.ok, let freshToken = prep.token, !freshToken.isEmpty {
+                            activeToken = freshToken
+                            if let retryReply = try? client.commitBundleExit(token: activeToken), retryReply.ok {
+                                lastCommitSuccessAt = Date()
+                            }
+                        }
                     }
                 }
             }
 
-            if lastCommitSuccessAt != nil, let reply = client.ping(), matchesNewNode(reply) {
-                return .reconciled(
-                    registeredAgents: didRegisterAgents,
-                    verifiedNodeVersion: reply.version,
-                    snapshot: serviceManager.snapshot()
-                )
-            }
             Thread.sleep(forTimeInterval: max(0.02, pollInterval))
         }
 
@@ -803,7 +778,7 @@ nonisolated struct BundleUpdateCoordinator: Sendable {
     }
 
     func handleUpdateCycleFinished(error: Error?) {
-        if error != nil || hasPendingInstall || postponeRetryTask != nil {
+        if error != nil {
             cancelPendingInstall()
         }
         canCheckForUpdates = controller?.updater.canCheckForUpdates ?? false
