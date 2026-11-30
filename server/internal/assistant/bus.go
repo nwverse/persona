@@ -862,6 +862,11 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 	case assistantwire.MethodAssistantLarkInvalidate:
 		return handleBusRequest(ctx, assistantwire.AssistantLarkInvalidateMethod, decode,
 			func(ctx context.Context, _ buswire.None) (buswire.None, error) { return s.invalidateAssistantLark(ctx) })
+	case assistantwire.MethodHealthDeep:
+		return handleBusRequest(ctx, assistantwire.HealthDeepMethod, decode,
+			func(ctx context.Context, _ buswire.None) (assistantwire.HealthDeepReport, error) {
+				return s.healthDeepReport(ctx, b.opts.Extensions), nil
+			})
 	}
 	if out, ok, err := s.kbRequest(ctx, method, params); ok { // the knowledge base's (kb_bus.go)
 		return out, err
@@ -899,10 +904,13 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 		return out, err
 	}
 	if d := b.opts.Devices; d != nil {
-		if method == devicewire.MethodCall {
+		if method == devicewire.MethodCall || method == devicewire.MethodReadCall {
 			var p devicewire.NodeCall
 			if err := json.Unmarshal(params, &p); err != nil {
 				return nil, err
+			}
+			if method == devicewire.MethodReadCall && !devicewire.IsReadCallMethod(p.Method) {
+				return nil, &rpc.Error{Code: bus.CodeInvalidParams, Message: "devices.read_call requires a read-only node method"}
 			}
 			// The caller's time bounds the manager's own steps before the node call too (#18578): a database that
 			// cannot answer the checks below answers CodeDeadline in time instead of holding the caller past its own

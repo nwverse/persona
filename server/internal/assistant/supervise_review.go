@@ -1057,6 +1057,7 @@ func (s *Service) reviewInvestigationCloseError(ctx context.Context, t Todo, all
 
 // reviewDoneTodoLocked commits the closure while todos.writing is held and returns its post-commit effects.
 func (s *Service) reviewDoneTodoLocked(ctx context.Context, id string, close *taskReviewClose, ledger *Supervision, ownerPass bool) (*db.TodoRow, func(), error) {
+	s.refreshLogicalIndex()
 	guard := func() error {
 		if t, ok := s.todoNow(id); ok {
 			if !ownerPass {

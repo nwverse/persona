@@ -89,6 +89,10 @@ const (
 	// MethodRetireCall forwards only session.stop_if_idle and propagates cancellation.
 	// An old manager refuses it; unlike a file call, it has no unconditional fallback.
 	MethodRetireCall = "devices.retire_call"
+	// MethodReadCall forwards strictly idempotent read-only node queries and propagates
+	// caller cancellation end-to-end (hub -> manager -> node), falling back to MethodCall
+	// only when an older manager returns unknown method (#18578 PR-3).
+	MethodReadCall = "devices.read_call"
 	// EventNotify {machine_id, event, params}: a one-way event to a node (terminal input, a port's bytes).
 	EventNotify = "devices.notify"
 	// EventConfig Config: what the hub hands the manager changed (an entry added on the admin page, the mesh, the
@@ -130,6 +134,7 @@ var (
 	CallMethod                 = buswire.Method[NodeCall, json.RawMessage]{Name: MethodCall}
 	FileCallMethod             = buswire.Method[NodeCall, json.RawMessage]{Name: MethodFileCall}
 	RetireCallMethod           = buswire.Method[NodeCall, json.RawMessage]{Name: MethodRetireCall}
+	ReadCallMethod             = buswire.Method[NodeCall, json.RawMessage]{Name: MethodReadCall}
 	AcceptMethod               = buswire.Method[Accept, buswire.None]{Name: MethodAccept}
 	UpdateNodesMethod          = buswire.Method[buswire.None, buswire.None]{Name: MethodUpdateNodes}
 	PairConnectorMethod        = buswire.Method[PairConnector, PairConnectorReply]{Name: MethodPairConnector}
@@ -146,6 +151,46 @@ var (
 type MachineEngine struct {
 	MachineID string              `json:"machine_id"`
 	Choice    *proto.EngineChoice `json:"choice,omitempty"`
+}
+
+var readCallMethodList = []string{
+	"session.items",
+	"session.get",
+	"sessions.list",
+	"session.transcript",
+	"file.list",
+	"file.read",
+	"file.stat",
+	"file.search",
+	"git.status",
+	"git.diff",
+	"git.log",
+	"worktree.status",
+	"node.info",
+	"node.doctor",
+	"proc.list",
+	"services.list",
+	"storage.list",
+	"network.list",
+	"skills.list",
+}
+
+// IsReadCallMethod reports whether a node RPC method is a side-effect-free read that is safe to
+// route over devices.read_call with end-to-end cancellation propagation (#18578 PR-3).
+func IsReadCallMethod(method string) bool {
+	for _, m := range readCallMethodList {
+		if m == method {
+			return true
+		}
+	}
+	return false
+}
+
+// ReadCallMethods returns the allowlisted read-only node methods that accept cancellation.
+func ReadCallMethods() []string {
+	out := make([]string, len(readCallMethodList))
+	copy(out, readCallMethodList)
+	return out
 }
 
 // CodeNotOwnList: the manager does not keep its own list of computers (the hub did not hand it MachinesOwn, or its
