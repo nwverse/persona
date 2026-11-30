@@ -46,11 +46,11 @@ describe("where picked words sit in the transcript", () => {
   });
 
   it("matches a literal shared by both versions only when it names one passage", () => {
-    const source = scope('<div data-items="m1" data-comment-text-version="original"><p>Read ABC.</p></div>');
+    const source = scope('<div data-items="m1"><p>Read ABC.</p></div>');
     const anchor = anchorOf(select(source.querySelector("p")!.firstChild!, 5, 8))!;
-    const translated = scope('<div data-items="m1" data-comment-text-version="zh-Hans"><p>请阅读 ABC。</p></div>');
+    const translated = scope('<div data-items="m1" data-reply-translation="zh-Hans"><p>请阅读 ABC。</p></div>');
     expect(rangeFor(translated, anchor)?.toString()).toBe("ABC");
-    const repeated = scope('<div data-items="m1" data-comment-text-version="zh-Hans"><p>查看 ABC 或重新加载 ABC。</p></div>');
+    const repeated = scope('<div data-items="m1" data-reply-translation="zh-Hans"><p>查看 ABC 或重新加载 ABC。</p></div>');
     expect(rangeFor(repeated, anchor)).toBeNull();
   });
 

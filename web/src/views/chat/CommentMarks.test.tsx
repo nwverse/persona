@@ -45,7 +45,7 @@ function makeActions(draftKey: string): ChatActions {
 function makeAnchor(itemId: string, fullText: string, target: string, version?: string) {
   const host = document.createElement("div");
   host.setAttribute("data-items", itemId);
-  if (version) host.dataset.commentTextVersion = version;
+  if (version && version !== "original") host.dataset.replyTranslation = version;
   const p = document.createElement("p");
   p.textContent = fullText;
   host.append(p);
@@ -88,7 +88,7 @@ function ChatPane({
     <ChatActionsContext.Provider value={makeActions(draftKey)}>
       <div ref={scroller} style={{ position: "relative" }}>
         <div>
-          {hidden ? <div data-segment-placeholder /> : <div data-items={itemId} data-comment-text-version={version}>
+          {hidden ? <div data-segment-placeholder /> : <div data-items={itemId} data-reply-translation={version === "original" ? undefined : version}>
             <p>{text}</p>
           </div>}
         </div>

@@ -42,7 +42,7 @@ export function anchorOf(range: Range): TextAnchor | null {
   const item = (root.dataset.items ?? "").split(/\s+/)[0];
   if (!item) return null;
   const text = textOf(root);
-  return { item, version: root.dataset.commentTextVersion, start, end, exact: text.slice(start, end), before: text.slice(Math.max(0, start - BEFORE), start) };
+  return { item, version: root.dataset.replyTranslation ?? "original", start, end, exact: text.slice(start, end), before: text.slice(Math.max(0, start - BEFORE), start) };
 }
 
 /** The offset of `exact` in `text` for an anchor that was at `near` with `before` in front of it: the matches that still
@@ -72,7 +72,7 @@ export function rangeInMessage(root: HTMLElement, a: TextAnchor): Range | null {
   const nodes = textNodes(root);
   const text = nodes.map((n) => n.data).join("");
   // Offsets and preceding text describe one language version. Across versions only an unambiguous literal match is safe.
-  const differentVersion = a.version !== undefined && a.version !== root.dataset.commentTextVersion;
+  const differentVersion = a.version !== undefined && a.version !== (root.dataset.replyTranslation ?? "original");
   const start = differentVersion
     ? text.indexOf(a.exact)
     : text.slice(a.start, a.end) === a.exact ? a.start : nearest(text, a.exact, a.start, a.before);

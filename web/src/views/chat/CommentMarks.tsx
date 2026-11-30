@@ -286,16 +286,12 @@ export function CommentMarks({ scroller, jump, visitMessage, onAddImages }: {
       if (!key || cur.quote.cancelled) return;
       if (cur.quote.id) return cur.quote.id;
       // The selection is the user's quote even if translation or streaming replaced the DOM before Save.
-      const el = scroller.current;
-      const live = el && cur.anchor ? rangeFor(el, cur.anchor) : null;
-      const updated = live ? anchorOf(live) : null;
-      const anchor = updated && updated.version === cur.anchor?.version ? updated : cur.anchor;
-      const q = textQuote(cur.text, anchor ?? undefined);
+      const q = textQuote(cur.text, cur.anchor ?? undefined);
       if (note) q.comment!.body = note;
       // write = false: note was already written in the floating bar; focus never jumps to the bottom composer
       return cur.quote.id = addQuote(key, q, false);
     },
-    [key, scroller],
+    [key],
   );
 
   const saveDraft = (note: string) => {

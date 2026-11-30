@@ -272,8 +272,8 @@ export function MessageActions({
         }}
       >
         {interactive && canTranslate && translation.shown ? (
-          <div data-reply-translation data-answer="true" data-items={itemId} data-source-fingerprint={starSource?.fingerprint}
-            data-comment-text-version={currentLanguage()} className="[&_.prose-j]:text-[length:var(--chat-body)]! [&_.prose-j]:leading-[1.6]!">
+          <div data-reply-translation={currentLanguage()} data-answer="true" data-items={itemId} data-source-fingerprint={starSource?.fingerprint}
+            className="[&_.prose-j]:text-[length:var(--chat-body)]! [&_.prose-j]:leading-[1.6]!">
             <Markdown text={translation.text!} lineBreaks />
           </div>
         ) : children}
