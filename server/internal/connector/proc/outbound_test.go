@@ -2,6 +2,7 @@ package proc
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"strings"
@@ -203,10 +204,16 @@ func TestProcOutboundOutcomeNormalizationAndUndeclaredCapability(t *testing.T) {
 				return connector.OutboundSendResult{Outcome: connector.OutboundOutcome("made_up")}, nil
 			case "signed-out":
 				return connector.OutboundSendResult{}, &rpc.Error{Code: serve.CodeNotSignedIn, Message: "sign in first"}
+			case "no-contrib":
+				return connector.OutboundSendResult{}, &rpc.Error{Code: extension.CodeNoContribution, Message: "missing contribution"}
 			case "timeout":
 				return connector.OutboundSendResult{}, &rpc.Error{Code: extension.CodeTimeout, Message: "timed out"}
-			case "refused":
-				return connector.OutboundSendResult{}, errors.New("chat closed\nsecond line")
+			case "perm-denied":
+				return connector.OutboundSendResult{}, &rpc.Error{Code: serve.CodeNotPermitted, Message: "not allowed\nsecond line"}
+			case "structured-refused":
+				return connector.OutboundSendResult{Outcome: connector.OutboundOutcomeRefused, Reason: "chat closed\nsecond line"}, nil
+			case "go-err":
+				return connector.OutboundSendResult{}, errors.New("post-send error\nsecond line")
 			default:
 				return connector.OutboundSendResult{Outcome: connector.OutboundOutcomeUnknown}, nil
 			}
@@ -220,17 +227,65 @@ func TestProcOutboundOutcomeNormalizationAndUndeclaredCapability(t *testing.T) {
 	}{
 		{"bogus", connector.OutboundOutcomeUnknown, "known outbound send outcome"},
 		{"signed-out", connector.OutboundOutcomeUnavailable, "sign in first"},
+		{"no-contrib", connector.OutboundOutcomeUnavailable, "missing contribution"},
 		{"timeout", connector.OutboundOutcomeUnknown, "timed out"},
-		{"refused", connector.OutboundOutcomeRefused, "chat closed"},
+		{"perm-denied", connector.OutboundOutcomeRefused, "not allowed"},
+		{"structured-refused", connector.OutboundOutcomeRefused, "chat closed"},
+		{"go-err", connector.OutboundOutcomeUnknown, "post-send error"},
 	} {
 		got, err := c.SendOutbound(context.Background(), connector.OutboundSend{
 			RequestKey: tc.key, OptionKey: "user", Channel: "lark", Target: "oc_example_1", Text: "hi",
 		})
-		if err != nil || got.Outcome != tc.wantOutcome || !strings.Contains(got.Reason, tc.wantSubstr) {
+		if err != nil || got.Outcome != tc.wantOutcome || (tc.wantSubstr != "" && !strings.Contains(got.Reason, tc.wantSubstr)) {
 			t.Fatalf("%s: got %+v (err=%v), want outcome=%s substr=%q", tc.key, got, err, tc.wantOutcome, tc.wantSubstr)
 		}
 		if strings.Contains(got.Reason, "\n") {
 			t.Fatalf("%s: multiline reason not truncated: %q", tc.key, got.Reason)
 		}
+	}
+
+	// Post-send oversized RPC reply exceeding Peer.WriteLimit returns an uncoded
+	// *rpc.Error from rpc.Peer.handle and must map to OutboundOutcomeUnknown, never refused.
+	toSrvR, toSrvW := io.Pipe()
+	fromSrvR, fromSrvW := io.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	srvPeer := rpc.New("p", fromSrvW)
+	srvPeer.WriteLimit = 512
+	srvPeer.OnRequest = func(_ context.Context, method string, _ json.RawMessage) (any, error) {
+		if method == serve.MOutboundSend {
+			return serve.OutboundSendResult{
+				Outcome: connector.OutboundOutcomeSent,
+				Target:  map[string]string{"blob": strings.Repeat("x", 1024)},
+			}, nil
+		}
+		return nil, &rpc.Error{Code: serve.CodeUnknownMethod, Message: "unknown"}
+	}
+	cliPeer := rpc.New("h", toSrvW)
+	srvDone := make(chan struct{})
+	go func() { defer close(srvDone); _ = srvPeer.Serve(ctx, toSrvR) }()
+	cliDone := make(chan struct{})
+	go func() { defer close(cliDone); _ = cliPeer.Serve(ctx, fromSrvR) }()
+	t.Cleanup(func() {
+		cancel()
+		_ = toSrvW.Close()
+		_ = fromSrvW.Close()
+		_ = toSrvR.Close()
+		_ = fromSrvR.Close()
+		<-srvDone
+		<-cliDone
+	})
+	oversizeConn := New(Config{
+		ID:       "oversize",
+		Name:     "Oversize Plugin",
+		Manifest: connector.Manifest{Capabilities: []connector.Capability{connector.CapOutboundSend}, Proxy: true},
+	})
+	oversizeConn.mu.Lock()
+	oversizeConn.peer = cliPeer
+	oversizeConn.mu.Unlock()
+	got, err := oversizeConn.SendOutbound(context.Background(), connector.OutboundSend{
+		RequestKey: "oversized-1", OptionKey: "user", Channel: "lark", Target: "oc_example_1", Text: "hi",
+	})
+	if err != nil || got.Outcome != connector.OutboundOutcomeUnknown || !strings.Contains(got.Reason, "limit 512") {
+		t.Fatalf("oversized post-send reply = %+v (err=%v), want outcome=unknown with limit 512 reason", got, err)
 	}
 }

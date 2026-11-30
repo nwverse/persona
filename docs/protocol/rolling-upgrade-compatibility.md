@@ -561,11 +561,11 @@ Both the node (`nodeproto.Announced`) and the devices manager (`NodeInfoQuery.Ma
 
 | Pair | Behavior |
 | --- | --- |
-| New hub/manager and older client | Older clients ignore `sender_options` and `default_sender`, and resolve Allow without `selected_sender`. The manager defaults empty `selected_sender` to `default_sender`: if the non-personal default is enabled it sends through it; if the default is disabled or empty (for example a bot not in a group), the manager never auto-promotes to a personal (`user`) option and rejects the resolve with HTTP 400 while keeping the card pending. |
+| New hub/manager and older client | Older clients ignore `sender_options` and `default_sender`, and resolve Allow without `selected_sender`. The manager defaults empty `selected_sender` to `default_sender` (matching the owner's configured channel identity): if that configured default is enabled it sends through it; if the default is disabled or empty (for example a bot not in a group), the manager never auto-promotes from `bot` to `user` or to another connector's personal option and rejects the resolve with HTTP 400 while keeping the card pending. |
 | New client and older hub/manager | Older cards omit `sender_options` and `default_sender`; new clients hide any sender picker and omit `selected_sender` on resolution. |
 | New hub and older extension without `outbound_send` | The hub calls `outbound.prepare` only on connectors that declare `outbound_send`; older extensions are skipped without error and keep existing `inbox` / `actions` behavior. |
 | New extension declaring `outbound_send` and older hub | Hubs built since `#1680` drop the unknown extension capability once with a log while keeping the extension's other capabilities running; extensions that depend on `outbound_send` should pin `engines.persona` to a build that includes it. |
-| New hub and older manager | An older manager does not invoke `inbox.outbound.prepare` / `inbox.outbound.send` and continues using its existing single-connector outbound send path. |
+| New hub and older manager | An older manager does not invoke `inbox.outbound_prepare` / `inbox.outbound_send` and continues using its existing single-connector outbound send path. |
 
 ## Apple 端交接
 

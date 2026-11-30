@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -214,7 +215,10 @@ func (s *Service) auditedOutboundMessage(ctx context.Context, source, target, te
 			through["edited_from"] = editedFrom
 		}
 	}
-	targetMeta := map[string]string{"chat": target, "thread": a.Thread, "identity": a.Identity}
+	targetMeta := map[string]string{"chat": target, "identity": a.Identity}
+	if a.Thread != "" {
+		targetMeta["thread"] = a.Thread
+	}
 	if a.SelectedSender != "" {
 		targetMeta["connector"] = source
 	}
@@ -235,9 +239,10 @@ func (s *Service) auditedOutboundMessage(ctx context.Context, source, target, te
 	var targetMerge map[string]string
 	if err != nil {
 		outcome = "failed_or_unknown"
-	} else if settled.already {
-		outcome = "already_delivered"
 	} else {
+		if settled.already {
+			outcome = "already_delivered"
+		}
 		ref = proto.CleanMessageRef(settled.messageRef)
 		recallAction = settled.recallAction
 		targetMerge = settled.target
@@ -400,7 +405,7 @@ func chooseDefaultSender(options []assistantwire.InboxOutboundOption, preferredC
 		return ""
 	}
 	for _, opt := range options {
-		if opt.Connector == preferredChannel && opt.OptionKey == preferredIdentity {
+		if opt.Connector == preferredChannel && opt.OptionKey == preferredIdentity && string(opt.Identity) == preferredIdentity {
 			return opt.Key
 		}
 	}
@@ -564,51 +569,17 @@ func (s *Service) toolMessageSend(ctx context.Context, machine, session string, 
 				recordFailure(err)
 				return "", fmt.Errorf("%w: %w", approvalops.ErrNotApplied, err)
 			}
-			finalWireText := prepared.wireText
-			finalEditableText := prepared.editableText
-			survivingMentions := preparedOutboundMentions(prepared.bindings)
-			edited := false
-			if res.EditedText != "" {
-				if res.Remembered || !res.PlainAllowWithEditedText() {
-					recordFailure(errInvalidEditedAnswer)
-					return "", fmt.Errorf("%w: %w", approvalops.ErrNotApplied, errInvalidEditedAnswer)
-				}
-				wire, changed, editErr := applyEditedOutboundText(prepared, res.EditedText)
-				if editErr != nil {
-					recordFailure(editErr)
-					return "", fmt.Errorf("%w: %w", approvalops.ErrNotApplied, editErr)
-				}
-				finalWireText = wire
-				finalEditableText = res.EditedText
-				if res.EditedText != prepared.editableText {
-					survivingMentions = survivingOutboundMentions(res.EditedText, prepared.bindings)
-				}
-				edited = changed
-			}
-			var (
-				already bool
-				sendErr error
-			)
+			var chosen *assistantwire.InboxOutboundOption
 			if len(prepOptions) == 0 {
 				if res.SelectedSender != "" {
 					recordFailure(errInvalidSenderSelection)
 					return "", fmt.Errorf("%w: %w", approvalops.ErrNotApplied, errInvalidSenderSelection)
 				}
-				sendApproval := a
-				if edited {
-					sendApproval.EditedFrom = prepared.wireText
-				}
-				// The owner approved the sender on this card, not a later default.
-				s.standingMu.Lock()
-				sendCtx := context.WithValue(applyCtx, outboundApprovalKey{}, sendApproval)
-				already, sendErr = s.connectorReply(sendCtx, in.Channel, connectorMessage(in.Target, finalWireText), sendID)
-				s.standingMu.Unlock()
 			} else {
 				selectedKey := res.SelectedSender
 				if selectedKey == "" {
 					selectedKey = defaultSender
 				}
-				var chosen *assistantwire.InboxOutboundOption
 				for i := range prepOptions {
 					if prepOptions[i].Key == selectedKey {
 						chosen = &prepOptions[i]
@@ -619,6 +590,63 @@ func (s *Service) toolMessageSend(ctx context.Context, machine, session string, 
 					recordFailure(errInvalidSenderSelection)
 					return "", fmt.Errorf("%w: %w", approvalops.ErrNotApplied, errInvalidSenderSelection)
 				}
+			}
+			finalWireText := prepared.wireText
+			finalEditableText := prepared.editableText
+			survivingMentions := preparedOutboundMentions(prepared.bindings)
+			edited := false
+			if res.EditedText != "" {
+				if res.Remembered || !res.PlainAllowWithEditedText() {
+					recordFailure(errInvalidEditedAnswer)
+					return "", fmt.Errorf("%w: %w", approvalops.ErrNotApplied, errInvalidEditedAnswer)
+				}
+				if chosen != nil && chosen.Connector != "larkcli" {
+					if !utf8.ValidString(res.EditedText) {
+						recordFailure(errOutboundEditedUTF8)
+						return "", fmt.Errorf("%w: %w", approvalops.ErrNotApplied, errOutboundEditedUTF8)
+					}
+					if strings.TrimSpace(res.EditedText) == "" {
+						recordFailure(errOutboundEditedEmpty)
+						return "", fmt.Errorf("%w: %w", approvalops.ErrNotApplied, errOutboundEditedEmpty)
+					}
+					if len(res.EditedText) > maxOutboundMessageBytes {
+						recordFailure(errOutboundEditedLimit)
+						return "", fmt.Errorf("%w: %w", approvalops.ErrNotApplied, errOutboundEditedLimit)
+					}
+					finalEditableText = res.EditedText
+					edited = finalEditableText != prepared.editableText
+					if edited {
+						survivingMentions = survivingOutboundMentions(res.EditedText, prepared.bindings)
+					}
+				} else {
+					wire, changed, editErr := applyEditedOutboundText(prepared, res.EditedText)
+					if editErr != nil {
+						recordFailure(editErr)
+						return "", fmt.Errorf("%w: %w", approvalops.ErrNotApplied, editErr)
+					}
+					finalWireText = wire
+					finalEditableText = res.EditedText
+					if res.EditedText != prepared.editableText {
+						survivingMentions = survivingOutboundMentions(res.EditedText, prepared.bindings)
+					}
+					edited = changed
+				}
+			}
+			var (
+				already bool
+				sendErr error
+			)
+			if len(prepOptions) == 0 {
+				sendApproval := a
+				if edited {
+					sendApproval.EditedFrom = prepared.wireText
+				}
+				// The owner approved the sender on this card, not a later default.
+				s.standingMu.Lock()
+				sendCtx := context.WithValue(applyCtx, outboundApprovalKey{}, sendApproval)
+				already, sendErr = s.connectorReply(sendCtx, in.Channel, connectorMessage(in.Target, finalWireText), sendID)
+				s.standingMu.Unlock()
+			} else {
 				if res.SelectedSender == "" {
 					// An older client relying on the card's default must fail closed if the
 					// owner's default outward-message identity changed while the card waited.
@@ -649,13 +677,16 @@ func (s *Service) toolMessageSend(ctx context.Context, machine, session string, 
 				if edited {
 					sendApproval.EditedFrom = editedFrom
 				}
-				requestKey := "outbound:" + namedClientID(machine+"\n"+session+"\n"+in.Key+"\n"+string(chosen.Key))
-				already, sendErr = s.auditedOutboundMessage(applyCtx, chosen.Connector, in.Target, auditText, requestKey, sendApproval, func() (outboundSendSettlement, error) {
+				// Scope both audit idempotency and transport request_key to the intent-level
+				// sendID (machine, session, idempotency_key) so retrying under a different
+				// sender or across standing-grant / prepare-fallback transitions can never
+				// double-send or bypass SendStateUnknown.
+				already, sendErr = s.auditedOutboundMessage(applyCtx, chosen.Connector, in.Target, auditText, sendID, sendApproval, func() (outboundSendSettlement, error) {
 					var out assistantwire.InboxOutboundSendResult
 					if callErr := s.appCall(applyCtx, AppInbox, assistantwire.InboxOutboundSend, assistantwire.InboxOutboundSendParams{
 						Connector:      chosen.Connector,
 						OptionKey:      chosen.OptionKey,
-						RequestKey:     requestKey,
+						RequestKey:     sendID,
 						Channel:        in.Channel,
 						Target:         in.Target,
 						ResolvedTarget: chosen.ResolvedTarget,
@@ -672,7 +703,12 @@ func (s *Service) toolMessageSend(ctx context.Context, machine, session string, 
 							target:       out.Target,
 						}, nil
 					case connectorwire.OutboundOutcomeAlreadyDelivered:
-						return outboundSendSettlement{already: true}, nil
+						return outboundSendSettlement{
+							already:      true,
+							messageRef:   out.MessageRef,
+							recallAction: out.RecallAction,
+							target:       out.Target,
+						}, nil
 					case connectorwire.OutboundOutcomeRefused:
 						reason := sanitizeOutboundDisplay(out.Reason, 240)
 						if reason == "" {

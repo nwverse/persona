@@ -143,8 +143,9 @@ type Interaction struct {
 	// before allowing. Only those command gates set it; untrusted runtimes and other cards cannot declare it.
 	EditableText string `json:"editable_text,omitempty"`
 	// SenderOptions lists manager-prepared sender choices for an outbound approval card, and DefaultSender names
-	// the initial non-personal default (never auto-promoted to a user identity). Only the manager sets these fields;
-	// untrusted runtimes and nodes cannot declare them.
+	// the initial default matching the owner's configured channel identity (never auto-promoted from bot to user
+	// or to another connector's personal option). Only manager-internal outbound send preparation sets these fields;
+	// untrusted runtimes, nodes, and hub/extension bridges cannot declare them.
 	SenderOptions []SenderOption `json:"sender_options,omitempty"`
 	DefaultSender SenderKey      `json:"default_sender,omitempty"`
 	// OutwardWrite marks a permission card raised by a trusted connector gate for an outward write acting as

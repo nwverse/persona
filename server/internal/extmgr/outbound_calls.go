@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -96,6 +97,16 @@ func (h *Manager) outboundPrepare(ctx context.Context, p assistantwire.InboxOutb
 		wg.Add(1)
 		go func(idx int, cand candidate) {
 			defer wg.Done()
+			defer func() {
+				if rec := recover(); rec != nil {
+					if h != nil && h.opts.Logf != nil {
+						h.logf("extmgr: outbound prepare panicked in connector %s: %T", cand.conn.ID(), rec)
+					}
+					perConnector[idx] = []assistantwire.InboxOutboundOption{
+						degradedOutboundOption(cand.conn, errors.New("sender preparation failed unexpectedly")),
+					}
+				}
+			}()
 			res, err := cand.sender.PrepareOutbound(prepCtx, req)
 			if err != nil {
 				perConnector[idx] = []assistantwire.InboxOutboundOption{degradedOutboundOption(cand.conn, err)}
@@ -150,7 +161,7 @@ func (h *Manager) outboundSend(ctx context.Context, p assistantwire.InboxOutboun
 	sendCtx, cancel := context.WithTimeout(ctx, outboundSendTimeout)
 	defer cancel()
 
-	res, err := sender.SendOutbound(sendCtx, connectorwire.OutboundSend{
+	res, err := h.invokeOutboundSendSafe(sendCtx, connID, sender, connectorwire.OutboundSend{
 		RequestKey:     reqKey,
 		OptionKey:      optKey,
 		Channel:        channel,
@@ -175,10 +186,26 @@ func (h *Manager) outboundSend(ctx context.Context, p assistantwire.InboxOutboun
 	}
 	if outcome == connectorwire.OutboundOutcomeSent || outcome == connectorwire.OutboundOutcomeAlreadyDelivered {
 		out.MessageRef = proto.CleanMessageRef(res.MessageRef)
-		out.RecallAction = sanitizeOutboundToken(res.RecallAction, maxOutboundActionBytes)
+		out.RecallAction = sanitizeOutboundRecallAction(res.RecallAction)
 		out.Target = sanitizeOutboundTargetMap(res.Target)
 	}
 	return out, nil
+}
+
+func (h *Manager) invokeOutboundSendSafe(ctx context.Context, connID string, sender connector.OutboundSender, req connectorwire.OutboundSend) (res connectorwire.OutboundSendResult, err error) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			if h != nil && h.opts.Logf != nil {
+				h.logf("extmgr: outbound send panicked in connector %s: %T", connID, rec)
+			}
+			res = connectorwire.OutboundSendResult{
+				Outcome: connectorwire.OutboundOutcomeUnknown,
+				Reason:  "could not confirm whether the message was sent",
+			}
+			err = nil
+		}
+	}()
+	return sender.SendOutbound(ctx, req)
 }
 
 func degradedOutboundOption(c connector.Connector, err error) assistantwire.InboxOutboundOption {
@@ -365,11 +392,39 @@ func sanitizeOutboundOptionKey(raw string) string {
 		return ""
 	}
 	for _, r := range key {
-		if r <= 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) || isUnsafeOutboundBidi(r) {
+		if r <= 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) || unicode.IsSpace(r) || r == 0x2028 || r == 0x2029 || isUnsafeOutboundBidi(r) {
 			return ""
 		}
 	}
 	return key
+}
+
+// sanitizeOutboundRecallAction enforces a strict non-gate action token
+// matching ^[A-Za-z0-9._:-]+$ (no whitespace, no '/') so no plugin can ever
+// emit "METHOD /path" and collide with sent_recall_gate.go:isGateCall.
+func sanitizeOutboundRecallAction(raw string) string {
+	val := strings.TrimSpace(raw)
+	if val == "" || len(val) > maxOutboundActionBytes {
+		return ""
+	}
+	for i := 0; i < len(val); i++ {
+		ch := val[i]
+		ok := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') ||
+			ch == '.' || ch == '_' || ch == ':' || ch == '-'
+		if !ok {
+			return ""
+		}
+	}
+	return val
+}
+
+func isReservedOutboundTargetKey(key string) bool {
+	switch strings.ToLower(key) {
+	case "command", "chat", "identity", "connector":
+		return true
+	default:
+		return false
+	}
 }
 
 func sanitizeOutboundToken(raw string, maxBytes int) string {
@@ -378,7 +433,7 @@ func sanitizeOutboundToken(raw string, maxBytes int) string {
 		return ""
 	}
 	for _, r := range val {
-		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) || isUnsafeOutboundBidi(r) {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) || r == 0x2028 || r == 0x2029 || isUnsafeOutboundBidi(r) {
 			return ""
 		}
 	}
@@ -400,7 +455,7 @@ func sanitizeOutboundTargetMap(in map[string]string) map[string]string {
 			break
 		}
 		ck := sanitizeOutboundToken(k, maxOutboundTargetKeyBytes)
-		if ck == "" {
+		if ck == "" || isReservedOutboundTargetKey(ck) {
 			continue
 		}
 		cv := sanitizeOutboundToken(in[k], maxOutboundTargetValueBytes)

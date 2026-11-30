@@ -1022,7 +1022,7 @@ export interface Interaction {
   outward_write?: boolean;
   /** The outgoing text the server lets the user edit before Allow, only for an eligible outbound send/reply card. */
   editable_text?: string;
-  /** Manager-prepared sender choices for an outbound approval card, and the initial non-personal default key. */
+  /** Manager-prepared sender choices for an outbound approval card, and the initial default matching the owner's configured channel identity (never auto-promoted from bot to user or to another connector's personal option). */
   sender_options?: SenderOption[];
   default_sender?: string;
   /** Script asks opt into Markdown for their summary or question; absent and unknown values stay plain (#10857). */

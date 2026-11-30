@@ -1,6 +1,7 @@
 package serve
 
 import (
+	"errors"
 	"maps"
 	"sync"
 
@@ -43,6 +44,20 @@ func (w *outboundRuns) do(key string, run func() (OutboundSendResult, error)) (O
 	w.runs[key] = cur
 	w.mu.Unlock()
 
+	completed := false
+	defer func() {
+		if completed {
+			return
+		}
+		cur.res = OutboundSendResult{Outcome: connector.OutboundOutcomeUnknown}
+		cur.err = errors.New("outbound send panicked")
+		w.mu.Lock()
+		cur.finished = true
+		delete(w.runs, key)
+		w.mu.Unlock()
+		close(cur.done)
+	}()
+
 	res, err := run()
 	cur.res = cloneOutboundSendResult(res)
 	cur.err = err
@@ -59,6 +74,7 @@ func (w *outboundRuns) do(key string, run func() (OutboundSendResult, error)) (O
 		delete(w.runs, key)
 	}
 	w.mu.Unlock()
+	completed = true
 	close(cur.done)
 	return cloneOutboundSendResult(cur.res), cur.err
 }

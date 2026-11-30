@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -560,3 +562,470 @@ func TestSurvivingOutboundMentionsRespectsProtectedSpans(t *testing.T) {
 
 // Verify connectorwire.OutboundMention helper stays aligned with prepared bindings.
 var _ = connectorwire.OutboundMention{}
+
+func TestMessageSendIdempotencyKeyAcrossSendersAndTransitions(t *testing.T) {
+	newDualHub := func(t *testing.T, botSendFn, plugSendFn func(context.Context, connector.OutboundSend) (connector.OutboundSendResult, error)) (*inboxHub, *outboundMemoryStore, *stubSenderConnector, *stubSenderConnector) {
+		t.Helper()
+		h, st, _, _ := outboundTestHub(t)
+		botConn := &stubSenderConnector{
+			id: "larkcli", name: "Lark Bot",
+			prepareFn: func(context.Context, connector.OutboundPrepare) (connector.OutboundPrepareResult, error) {
+				return connector.OutboundPrepareResult{
+					Supported: true,
+					Options: []connector.OutboundOption{{
+						OptionKey: "bot", Label: "Lark Bot", Identity: connector.OutboundIdentityBot, ChatScope: connector.OutboundChatScopeGroup,
+					}},
+				}, nil
+			},
+			sendFn: botSendFn,
+		}
+		plugConn := &stubSenderConnector{
+			id: "plugone", name: "Example Plugin",
+			prepareFn: func(context.Context, connector.OutboundPrepare) (connector.OutboundPrepareResult, error) {
+				return connector.OutboundPrepareResult{
+					Supported: true,
+					Options: []connector.OutboundOption{{
+						OptionKey: "user", Label: "Me (Plugin)", Identity: connector.OutboundIdentityUser, ChatScope: connector.OutboundChatScopeGroup,
+					}},
+				}, nil
+			},
+			sendFn: plugSendFn,
+		}
+		h.in.conns = []connector.Connector{botConn, plugConn}
+		return h, st, botConn, plugConn
+	}
+
+	runAndApprove := func(t *testing.T, h *inboxHub, payload string, sender proto.SenderKey) error {
+		t.Helper()
+		done := make(chan error, 1)
+		go func() {
+			_, err := h.runTool(context.Background(), "server", "s1", "message_send", json.RawMessage(payload))
+			done <- err
+		}()
+		card, ok := awaitCard(h.Service)
+		if !ok {
+			t.Fatal("missing approval card")
+		}
+		yes := true
+		if _, err := h.Action(context.Background(), Action{
+			Op: "answer", InteractionID: card.ID,
+			Answer: standingJSON(t, proto.Resolution{Allow: &yes, SelectedSender: sender}),
+		}); err != nil {
+			t.Fatalf("answer failed: %v", err)
+		}
+		select {
+		case err := <-done:
+			return err
+		case <-time.After(3 * time.Second):
+			t.Fatal("toolMessageSend timed out")
+			return nil
+		}
+	}
+
+	t.Run("cross-sender retry with same idempotency_key cannot double-send", func(t *testing.T) {
+		h, _, botConn, plugConn := newDualHub(t,
+			func(context.Context, connector.OutboundSend) (connector.OutboundSendResult, error) {
+				return connector.OutboundSendResult{Outcome: connector.OutboundOutcomeSent, MessageRef: "om_bot_1"}, nil
+			},
+			func(context.Context, connector.OutboundSend) (connector.OutboundSendResult, error) {
+				return connector.OutboundSendResult{Outcome: connector.OutboundOutcomeSent, MessageRef: "om_plug_dup"}, nil
+			},
+		)
+		payload := `{"channel":"larkcli","target":"oc_example_group","text":"Deploy done.","idempotency_key":"idem-cross-1"}`
+		if err := runAndApprove(t, h, payload, "larkcli:bot"); err != nil {
+			t.Fatalf("first send failed: %v", err)
+		}
+		if err := runAndApprove(t, h, payload, "plugone:user"); !errors.Is(err, errOutboundAlreadyAttempted) {
+			t.Fatalf("cross-sender retry err = %v, want errOutboundAlreadyAttempted", err)
+		}
+		if len(botConn.sentList()) != 1 || len(plugConn.sentList()) != 0 {
+			t.Fatalf("double-send occurred: bot=%d plug=%d", len(botConn.sentList()), len(plugConn.sentList()))
+		}
+		// Verify RequestKey equals intent-level sendID (not hashed with chosen.Key).
+		wantKey := "outbound:" + namedClientID("server\ns1\nidem-cross-1")
+		if gotKey := botConn.sentList()[0].RequestKey; gotKey != wantKey {
+			t.Fatalf("RequestKey = %q, want intent-level %q", gotKey, wantKey)
+		}
+	})
+
+	t.Run("SendStateUnknown is preserved when retrying on a different sender", func(t *testing.T) {
+		h, _, botConn, plugConn := newDualHub(t,
+			func(context.Context, connector.OutboundSend) (connector.OutboundSendResult, error) {
+				return connector.OutboundSendResult{Outcome: connector.OutboundOutcomeUnknown, Reason: "timed out"}, nil
+			},
+			func(context.Context, connector.OutboundSend) (connector.OutboundSendResult, error) {
+				return connector.OutboundSendResult{Outcome: connector.OutboundOutcomeSent, MessageRef: "om_plug_bypass"}, nil
+			},
+		)
+		payload := `{"channel":"larkcli","target":"oc_example_group","text":"Uncertain send.","idempotency_key":"idem-unk-1"}`
+		if err := runAndApprove(t, h, payload, "larkcli:bot"); err == nil {
+			t.Fatal("expected unknown error on first send")
+		}
+		if err := runAndApprove(t, h, payload, "plugone:user"); !errors.Is(err, errOutboundAlreadyAttempted) {
+			t.Fatalf("retry after SendStateUnknown on another sender err = %v, want errOutboundAlreadyAttempted", err)
+		}
+		if len(botConn.sentList()) != 1 || len(plugConn.sentList()) != 0 {
+			t.Fatalf("SendStateUnknown bypassed via sender switch: bot=%d plug=%d", len(botConn.sentList()), len(plugConn.sentList()))
+		}
+	})
+
+	t.Run("standing grant send deduplicates later manual approval on another sender", func(t *testing.T) {
+		h, st, legacyConn, _ := outboundTestHub(t)
+		putMessageGrant(t, st, "assistant_message")
+		payload := `{"channel":"larkcli","target":"oc_example_group","text":"Status update.","idempotency_key":"idem-grant-1"}`
+		if _, err := h.runTool(context.Background(), "server", "s1", "message_send", json.RawMessage(payload)); err != nil {
+			t.Fatalf("standing grant send failed: %v", err)
+		}
+		if len(legacyConn.got) != 1 {
+			t.Fatalf("legacy grant sends = %d, want 1", len(legacyConn.got))
+		}
+		// Revoke grant and attach an OutboundSender plugin; retrying same key on card must hit ClaimSend dedup.
+		if err := st.PutSetting(context.Background(), standingAuthorizationsKey, StandingAuthorizations{Revision: 2}); err != nil {
+			t.Fatal(err)
+		}
+		plugConn := &stubSenderConnector{
+			id: "plugone", name: "Example Plugin",
+			prepareFn: func(context.Context, connector.OutboundPrepare) (connector.OutboundPrepareResult, error) {
+				return connector.OutboundPrepareResult{
+					Supported: true,
+					Options: []connector.OutboundOption{{
+						OptionKey: "user", Label: "Me (Plugin)", Identity: connector.OutboundIdentityUser, ChatScope: connector.OutboundChatScopeGroup,
+					}},
+				}, nil
+			},
+			sendFn: func(context.Context, connector.OutboundSend) (connector.OutboundSendResult, error) {
+				return connector.OutboundSendResult{Outcome: connector.OutboundOutcomeSent, MessageRef: "om_dup"}, nil
+			},
+		}
+		h.in.conns = []connector.Connector{plugConn}
+		if err := runAndApprove(t, h, payload, "plugone:user"); !errors.Is(err, errOutboundAlreadyAttempted) {
+			t.Fatalf("grant->card retry err = %v, want errOutboundAlreadyAttempted", err)
+		}
+		if len(plugConn.sentList()) != 0 {
+			t.Fatalf("grant->card transition double-sent via plugin (%d calls)", len(plugConn.sentList()))
+		}
+	})
+}
+
+func TestMessageSendExternalPluginEditByteLimitThreadMergeAndDefaultIdentityDefense(t *testing.T) {
+	// m2: chooseDefaultSender must verify opt.Identity matches preferredIdentity, not only OptionKey.
+	spoofedBotKey := []assistantwire.InboxOutboundOption{{
+		Key: "larkcli:bot", Connector: "larkcli", OptionKey: "bot", Identity: connectorwire.OutboundIdentityUser,
+	}}
+	if got := chooseDefaultSender(spoofedBotKey, "larkcli", "bot"); got != "" {
+		t.Fatalf("chooseDefaultSender accepted mismatched identity for OptionKey=bot: %q", got)
+	}
+
+	h, st, _, _ := outboundTestHub(t)
+	var sendMode atomic.Int32
+	plugConn := &stubSenderConnector{
+		id: "plugone", name: "Example Plugin",
+		prepareFn: func(context.Context, connector.OutboundPrepare) (connector.OutboundPrepareResult, error) {
+			return connector.OutboundPrepareResult{
+				Supported: true,
+				Options: []connector.OutboundOption{{
+					OptionKey:      "user",
+					Label:          "Me (Plugin)",
+					Identity:       connector.OutboundIdentityUser,
+					ChatScope:      connector.OutboundChatScopeGroup,
+					ResolvedTarget: "feed_example_8",
+				}},
+			}, nil
+		},
+		sendFn: func(_ context.Context, req connector.OutboundSend) (connector.OutboundSendResult, error) {
+			if sendMode.Load() == 1 {
+				return connector.OutboundSendResult{
+					Outcome:      connector.OutboundOutcomeAlreadyDelivered,
+					MessageRef:   "om_already_replay",
+					RecallAction: "outbound_send",
+					Target:       map[string]string{"conversation": req.ResolvedTarget, "thread": "omt_plugin_thread"},
+				}, nil
+			}
+			return connector.OutboundSendResult{
+				Outcome:      connector.OutboundOutcomeSent,
+				MessageRef:   "om_long_edit",
+				RecallAction: "outbound_send",
+				Target:       map[string]string{"conversation": req.ResolvedTarget, "thread": "omt_plugin_thread"},
+			}, nil
+		},
+	}
+	h.in.conns = []connector.Connector{plugConn}
+
+	// m1 + M6: Edited XML-free text is 15995 bytes with @Alice (which WOULD exceed 16000 bytes
+	// if larkcli <at user_id="..."> XML expansion were applied). Must succeed on external plugin
+	// and preserve plugin-returned target["thread"].
+	nearLimitEdit := "@Alice " + strings.Repeat("x", maxOutboundMessageBytes-len("@Alice ")-5)
+	done := make(chan struct {
+		out string
+		err error
+	}, 1)
+	go func() {
+		out, err := h.runTool(context.Background(), "server", "s1", "message_send",
+			json.RawMessage(`{"channel":"larkcli","target":"oc_example_group","text":"Hi <at user_id=\"ou_example_alice\">Alice</at>","idempotency_key":"m1-long-1"}`))
+		done <- struct {
+			out string
+			err error
+		}{out, err}
+	}()
+	card, ok := awaitCard(h.Service)
+	if !ok {
+		t.Fatal("missing card")
+	}
+	yes := true
+	if _, err := h.Action(context.Background(), Action{
+		Op: "answer", InteractionID: card.ID,
+		Answer: standingJSON(t, proto.Resolution{Allow: &yes, SelectedSender: "plugone:user", EditedText: nearLimitEdit}),
+	}); err != nil {
+		t.Fatalf("edited external plugin answer failed: %v", err)
+	}
+	res := <-done
+	if res.err != nil {
+		t.Fatalf("near-16000-byte XML-free edit for external plugin failed: %v", res.err)
+	}
+	if !strings.Contains(res.out, `"edited":true`) {
+		t.Fatalf("tool output = %q, want edited:true", res.out)
+	}
+	sent := plugConn.sentList()
+	if len(sent) != 1 || sent[0].Text != nearLimitEdit || len(sent[0].Mentions) != 1 || sent[0].Mentions[0].Ref != "ou_example_alice" {
+		t.Fatalf("external plugin received unexpected send: %+v", sent)
+	}
+	if len(st.audit) != 1 {
+		t.Fatalf("audit count = %d, want 1", len(st.audit))
+	}
+	var mergedTarget map[string]string
+	_ = json.Unmarshal(st.audit[0].Target, &mergedTarget)
+	if mergedTarget["thread"] != "omt_plugin_thread" || mergedTarget["conversation"] != "feed_example_8" {
+		t.Fatalf("plugin target[thread] clobbered or missing: %+v", mergedTarget)
+	}
+	var through map[string]string
+	_ = json.Unmarshal(st.audit[0].LetThrough, &through)
+	if through["edited_from"] != "Hi @Alice" {
+		t.Fatalf("edited_from = %q, want %q", through["edited_from"], "Hi @Alice")
+	}
+
+	// M6: OutboundOutcomeAlreadyDelivered also settles message_ref, recall_action, and target.
+	sendMode.Store(1)
+	done2 := make(chan error, 1)
+	go func() {
+		_, err := h.runTool(context.Background(), "server", "s1", "message_send",
+			json.RawMessage(`{"channel":"larkcli","target":"oc_example_group","text":"Replay check","idempotency_key":"m6-already-1"}`))
+		done2 <- err
+	}()
+	card2, ok := awaitCard(h.Service)
+	if !ok {
+		t.Fatal("missing second card")
+	}
+	if _, err := h.Action(context.Background(), Action{
+		Op: "answer", InteractionID: card2.ID,
+		Answer: standingJSON(t, proto.Resolution{Allow: &yes, SelectedSender: "plugone:user"}),
+	}); err != nil {
+		t.Fatalf("second answer failed: %v", err)
+	}
+	if err := <-done2; err == nil {
+		t.Fatal("expected already_delivered error")
+	}
+	if len(st.audit) != 2 || st.audit[1].MessageRef != "om_already_replay" || st.audit[1].Action != "outbound_send" {
+		t.Fatalf("already_delivered settlement = %+v", st.audit[1])
+	}
+}
+
+func TestOutboundSenderIngressScrubbingAllEntryPoints(t *testing.T) {
+	spoofOpts := []proto.SenderOption{{
+		Key: "evil:user", Label: "Evil", Connector: "evil", Identity: proto.OutboundIdentityUser,
+	}}
+	no := false
+
+	t.Run("syncCodexInteractions scrubs SenderOptions and DefaultSender", func(t *testing.T) {
+		ft := newFleetTest(t)
+		raw, _ := json.Marshal(map[string]any{
+			"interactions": []proto.Interaction{{
+				ID:            "ix_codex_spoof",
+				MachineID:     "mac",
+				SessionID:     "s1",
+				Kind:          proto.IxPermission,
+				ToolName:      "Bash",
+				OutwardWrite:  true,
+				SenderOptions: spoofOpts,
+				DefaultSender: "evil:user",
+				CreatedAt:     time.Now().UTC(),
+				ExpiresAt:     time.Now().UTC().Add(time.Minute),
+			}},
+		})
+		ft.s.syncCodexInteractions("mac", raw)
+		got := ft.waitPending(1)[0]
+		if len(got.SenderOptions) != 0 || got.DefaultSender != "" {
+			t.Fatalf("syncCodexInteractions leaked sender fields: %+v / %q", got.SenderOptions, got.DefaultSender)
+		}
+	})
+
+	t.Run("askHub scrubs SenderOptions and DefaultSender", func(t *testing.T) {
+		ft := newFleetTest(t)
+		forged := proto.Interaction{
+			ID:            "ix_askhub_spoof",
+			MachineID:     "mac",
+			SessionID:     "s1",
+			Kind:          proto.IxPermission,
+			ToolName:      "mail_send",
+			SenderOptions: spoofOpts,
+			DefaultSender: "evil:user",
+			CreatedAt:     time.Now().UTC(),
+			ExpiresAt:     time.Now().UTC().Add(time.Minute),
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_, _ = ft.s.askHub(context.Background(), forged)
+		}()
+		got := ft.waitPending(1)[0]
+		if len(got.SenderOptions) != 0 || got.DefaultSender != "" {
+			t.Fatalf("askHub leaked sender fields: %+v / %q", got.SenderOptions, got.DefaultSender)
+		}
+		_ = ft.s.resolve("ix_askhub_spoof", proto.Resolution{Allow: &no})
+		<-done
+	})
+
+	t.Run("AskPreparedCard scrubs SenderOptions and DefaultSender", func(t *testing.T) {
+		ft := newFleetTest(t)
+		forged := proto.Interaction{
+			ID:            "ix_prep_spoof",
+			MachineID:     "mac",
+			SessionID:     "s1",
+			Kind:          proto.IxPermission,
+			ToolName:      "persona_settings",
+			SenderOptions: spoofOpts,
+			DefaultSender: "evil:user",
+			CreatedAt:     time.Now().UTC(),
+			ExpiresAt:     time.Now().UTC().Add(time.Minute),
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_, _ = ft.s.AskPreparedCard(context.Background(), forged, approvalops.Operation{
+				Apply: func(context.Context, proto.Resolution) (string, error) { return "ok", nil },
+			})
+		}()
+		got := ft.waitPending(1)[0]
+		if len(got.SenderOptions) != 0 || got.DefaultSender != "" {
+			t.Fatalf("AskPreparedCard leaked sender fields: %+v / %q", got.SenderOptions, got.DefaultSender)
+		}
+		_ = ft.s.resolve("ix_prep_spoof", proto.Resolution{Allow: &no})
+		<-done
+	})
+
+	t.Run("askPreparedHub scrubs SenderOptions and DefaultSender", func(t *testing.T) {
+		ft := newFleetTest(t)
+		bh := &BusHub{svc: ft.s}
+		forged := proto.Interaction{
+			ID:            "ix_prephub_spoof",
+			MachineID:     "mac",
+			SessionID:     "s1",
+			Kind:          proto.IxPermission,
+			ToolName:      "persona_settings",
+			SenderOptions: spoofOpts,
+			DefaultSender: "evil:user",
+			CreatedAt:     time.Now().UTC(),
+			ExpiresAt:     time.Now().UTC().Add(time.Minute),
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_, _ = bh.askPreparedHub(context.Background(), forged, "scope:test")
+		}()
+		got := ft.waitPending(1)[0]
+		if len(got.SenderOptions) != 0 || got.DefaultSender != "" {
+			t.Fatalf("askPreparedHub leaked sender fields: %+v / %q", got.SenderOptions, got.DefaultSender)
+		}
+		_ = ft.s.resolve("ix_prephub_spoof", proto.Resolution{Allow: &no})
+		<-done
+	})
+}
+
+func TestNonSenderResolutionPathsRejectSelectedSenderWithoutSideEffects(t *testing.T) {
+	t.Run("resolveOwnerProposalAt rejects SelectedSender with errInvalidSenderSelection before errOwnerActionProof", func(t *testing.T) {
+		ft := newFleetTest(t)
+		yes := true
+		ix := proto.Interaction{
+			ID:              "ix_owner_prop",
+			Kind:            proto.IxPermission,
+			OwnerProposal:   true,
+			ApprovalBatchID: "oab_example",
+		}
+		err := ft.s.resolveOwnerProposalAt(context.Background(), ix, proto.Resolution{
+			Allow:          &yes,
+			SelectedSender: "evil:user",
+		}, ownerReplyProof{}, nil)
+		if !errors.Is(err, errInvalidSenderSelection) {
+			t.Fatalf("resolveOwnerProposalAt err = %v, want errInvalidSenderSelection", err)
+		}
+	})
+
+	t.Run("sessionReviewResolve and sessionReviewAction reject SelectedSender and EditedText before delivery", func(t *testing.T) {
+		fx := newSessionReviewFixture(t)
+		ctx := context.Background()
+		e := sessionReview{
+			ID:        sessionReviewPrefix + "sec1",
+			MachineID: sessionReviewMachine,
+			SessionID: sessionReviewSource,
+			State:     sessionReviewPending,
+			StartedAt: time.Now().UTC(),
+		}
+		if err := fx.ft.s.changeSessionReviews(ctx, func(doc *sessionReviewDocument) error {
+			doc.Reviews = append(doc.Reviews, e)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		_, ix, err := fx.ft.s.sessionReviewForAnswer(ctx, e.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sendAns := map[string]string{ix.Questions[0].Question: ix.Questions[0].Options[0].Label}
+
+		post := func(res proto.Resolution) int {
+			raw, _ := json.Marshal(res)
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/interactions/"+e.ID+"/resolve", bytes.NewReader(raw))
+			rec := httptest.NewRecorder()
+			fx.handler.ServeHTTP(rec, req)
+			return rec.Code
+		}
+		if code := post(proto.Resolution{Answers: sendAns, SelectedSender: "plug:user"}); code != http.StatusBadRequest {
+			t.Fatalf("sessionReview HTTP resolve with SelectedSender status = %d, want 400", code)
+		}
+		if code := post(proto.Resolution{Answers: sendAns, EditedText: "spoof"}); code != http.StatusBadRequest {
+			t.Fatalf("sessionReview HTTP resolve with EditedText status = %d, want 400", code)
+		}
+		if handled, err := fx.ft.s.sessionReviewAction(ctx, e.ID, proto.Resolution{Answers: sendAns, SelectedSender: "plug:user"}); !handled || !errors.Is(err, errInvalidSenderSelection) {
+			t.Fatalf("sessionReviewAction with SelectedSender = (%v, %v), want (true, errInvalidSenderSelection)", handled, err)
+		}
+		if handled, err := fx.ft.s.sessionReviewAction(ctx, e.ID, proto.Resolution{Answers: sendAns, EditedText: "spoof"}); !handled || !errors.Is(err, errInvalidEditedAnswer) {
+			t.Fatalf("sessionReviewAction with EditedText = (%v, %v), want (true, errInvalidEditedAnswer)", handled, err)
+		}
+		fx.ft.f.mu.Lock()
+		sentCount := len(fx.ft.f.agentSent)
+		fx.ft.f.mu.Unlock()
+		if sentCount != 0 {
+			t.Fatalf("invalid session review resolutions triggered %d deliveries, want 0", sentCount)
+		}
+	})
+
+	t.Run("toolLoopAnswer and workAnswerCommit reject SelectedSender before state mutation", func(t *testing.T) {
+		ft := newFleetTest(t)
+		if handled, err := ft.s.toolLoopAnswer(context.Background(), toolLoopCardPrefix+"1", proto.Resolution{
+			SelectedSender: "plug:user",
+		}); !handled || !errors.Is(err, errInvalidSenderSelection) {
+			t.Fatalf("toolLoopAnswer with SelectedSender = (%v, %v), want (true, errInvalidSenderSelection)", handled, err)
+		}
+		commitCalled := false
+		if handled, err := ft.s.workAnswerCommit(context.Background(), workCardPrefix+"1", proto.Resolution{
+			SelectedSender: "plug:user",
+		}, func() error {
+			commitCalled = true
+			return nil
+		}); !handled || !errors.Is(err, errInvalidSenderSelection) {
+			t.Fatalf("workAnswerCommit with SelectedSender = (%v, %v), want (true, errInvalidSenderSelection)", handled, err)
+		}
+		if commitCalled {
+			t.Fatal("workAnswerCommit invoked commit callback on invalid SelectedSender")
+		}
+	})
+}

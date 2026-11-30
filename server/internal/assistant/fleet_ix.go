@@ -2119,6 +2119,8 @@ func (s *Service) askHub(ctx context.Context, ix proto.Interaction) (proto.Resol
 	if reservedCard(ix) {
 		return proto.Resolution{}, errReservedCard
 	}
+	// SenderOptions and DefaultSender are populated exclusively by manager-internal toolMessageSend.
+	ix.SenderOptions, ix.DefaultSender = nil, ""
 	if ix.ID == "" {
 		ix.ID = "ix_" + randomHex(6)
 	}

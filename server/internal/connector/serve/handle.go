@@ -391,7 +391,9 @@ func (s *server) handle(ctx context.Context, method string, params json.RawMessa
 		if err := json.Unmarshal(params, &p); err != nil {
 			return nil, err
 		}
-		if strings.TrimSpace(p.Channel) == "" || strings.TrimSpace(p.Target) == "" {
+		p.Channel = strings.TrimSpace(p.Channel)
+		p.Target = strings.TrimSpace(p.Target)
+		if p.Channel == "" || p.Target == "" {
 			return nil, errors.New("outbound.prepare needs channel and target")
 		}
 		return o.PrepareOutbound(ctx, p)
@@ -404,8 +406,11 @@ func (s *server) handle(ctx context.Context, method string, params json.RawMessa
 		if err := json.Unmarshal(params, &p); err != nil {
 			return nil, err
 		}
-		if strings.TrimSpace(p.RequestKey) == "" || strings.TrimSpace(p.OptionKey) == "" ||
-			strings.TrimSpace(p.Channel) == "" || strings.TrimSpace(p.Target) == "" || p.Text == "" {
+		p.RequestKey = strings.TrimSpace(p.RequestKey)
+		p.OptionKey = strings.TrimSpace(p.OptionKey)
+		p.Channel = strings.TrimSpace(p.Channel)
+		p.Target = strings.TrimSpace(p.Target)
+		if p.RequestKey == "" || p.OptionKey == "" || p.Channel == "" || p.Target == "" || p.Text == "" {
 			return nil, errors.New("outbound.send needs request_key, option_key, channel, target and text")
 		}
 		return s.outbound.do(p.RequestKey, func() (OutboundSendResult, error) {

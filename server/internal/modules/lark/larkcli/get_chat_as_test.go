@@ -22,6 +22,9 @@ chat=""
 ident=""
 prev=""
 for arg in "$@"; do
+  case "$arg" in
+    --chat-id=*) chat="${arg#--chat-id=}" ;;
+  esac
   if [ "$prev" = "--chat-id" ]; then chat="$arg"; fi
   if [ "$prev" = "--as" ]; then ident="$arg"; fi
   prev="$arg"
@@ -30,6 +33,18 @@ case "$ident:$chat" in
   bot:oc_example_not_in_chat)
     printf '%s\n' '{"code":230002,"msg":"Bot not in the chat"}' >&2
     exit 1
+    ;;
+  bot:oc_example_exit0_not_in_chat)
+    printf '%s\n' '{"ok":false,"code":230002,"msg":"Bot not in the chat"}'
+    exit 0
+    ;;
+  user:oc_example_exit0_user_230002)
+    printf '%s\n' '{"ok":false,"code":230002,"msg":"Bot not in the chat"}'
+    exit 0
+    ;;
+  bot:oc_example_exit0_error_other)
+    printf '%s\n' '{"ok":false,"error":{"type":"rate_limit","subtype":"rate_limited","message":"slow down"}}'
+    exit 0
     ;;
   bot:oc_example_transient)
     printf '%s\n' '{"error":{"type":"rate_limit","subtype":"rate_limited","message":"slow down"}}' >&2
@@ -63,14 +78,31 @@ func TestGetChatAsValidationClassificationAndBoundedCache(t *testing.T) {
 		},
 	})
 
-	// Rejects invalid identities without spawning CLI.
+	// Rejects invalid identities and adversarial chat IDs without spawning CLI.
 	for _, bad := range []string{"", "admin", "owner", "bot "} {
 		if _, err := r.GetChatAs(context.Background(), bad, "oc_example_group"); !errors.Is(err, ErrInvalidIdentity) {
 			t.Fatalf("GetChatAs(%q) err = %v, want ErrInvalidIdentity", bad, err)
 		}
 	}
-	if _, err := r.GetChatAs(context.Background(), "bot", " "); err == nil {
-		t.Fatal("expected error for blank chat_id")
+	for _, badChat := range []string{
+		"",
+		" ",
+		"--help",
+		"-v",
+		"_leading_underscore",
+		"oc_example\x00group",
+		"oc_example group",
+		"oc_example\ngroup",
+		"../etc/passwd",
+		"oc_example/sub",
+		strings.Repeat("a", maxChatIDLen+1),
+	} {
+		if _, err := r.GetChatAs(context.Background(), "bot", badChat); !errors.Is(err, ErrInvalidChatID) {
+			t.Fatalf("GetChatAs(bot, %q) err = %v, want ErrInvalidChatID", badChat, err)
+		}
+	}
+	if _, err := os.Stat(logPath); err == nil {
+		t.Fatal("invalid identity/chat_id must not spawn CLI")
 	}
 
 	// Success is cached within TTL and keyed by identity.
@@ -146,6 +178,49 @@ func TestGetChatAsValidationClassificationAndBoundedCache(t *testing.T) {
 	}
 	if got := lines(); got != 7 {
 		t.Fatalf("invalidated entry should re-fetch: invocations = %d, want 7", got)
+	}
+
+	// Exit-0 JSON error envelopes must never poison the cache as a valid chat.
+	_, err = r.GetChatAs(context.Background(), "bot", "oc_example_exit0_not_in_chat")
+	if KindOf(err) != KindBotNotInChat {
+		t.Fatalf("exit-0 230002 kind = %v, err=%v, want KindBotNotInChat", KindOf(err), err)
+	}
+	// Cached as KindBotNotInChat for bot, never as a valid Chat.
+	_, err = r.GetChatAs(context.Background(), "bot", "oc_example_exit0_not_in_chat")
+	if KindOf(err) != KindBotNotInChat {
+		t.Fatalf("cached exit-0 230002 kind = %v, err=%v, want KindBotNotInChat", KindOf(err), err)
+	}
+	if got := lines(); got != 8 {
+		t.Fatalf("exit-0 bot_not_in_chat cached hit invocations = %d, want 8", got)
+	}
+	// Exit-0 230002 under user identity must NOT cache KindBotNotInChat.
+	_, err = r.GetChatAs(context.Background(), "user", "oc_example_exit0_user_230002")
+	if KindOf(err) != KindBotNotInChat {
+		t.Fatalf("user exit-0 230002 kind = %v, err=%v", KindOf(err), err)
+	}
+	_, err = r.GetChatAs(context.Background(), "user", "oc_example_exit0_user_230002")
+	if KindOf(err) != KindBotNotInChat {
+		t.Fatalf("second user exit-0 230002 kind = %v, err=%v", KindOf(err), err)
+	}
+	if got := lines(); got != 10 {
+		t.Fatalf("user identity must not cache KindBotNotInChat: invocations = %d, want 10", got)
+	}
+	// Exit-0 rate-limit error JSON is classified and never cached.
+	_, err = r.GetChatAs(context.Background(), "bot", "oc_example_exit0_error_other")
+	if KindOf(err) != KindRateLimited {
+		t.Fatalf("exit-0 rate_limited kind = %v, err=%v", KindOf(err), err)
+	}
+	_, err = r.GetChatAs(context.Background(), "bot", "oc_example_exit0_error_other")
+	if KindOf(err) != KindRateLimited {
+		t.Fatalf("second exit-0 rate_limited kind = %v, err=%v", KindOf(err), err)
+	}
+	if got := lines(); got != 12 {
+		t.Fatalf("exit-0 rate_limited must not cache: invocations = %d, want 12", got)
+	}
+
+	// Verify CLI was invoked with --chat-id=<id> flag form.
+	if rawLog, readErr := os.ReadFile(logPath); readErr != nil || !strings.Contains(string(rawLog), "--chat-id=oc_example_group") {
+		t.Fatalf("expected --chat-id=oc_example_group in cli log, got %q (err=%v)", string(rawLog), readErr)
 	}
 
 	// Bounded cache evicts oldest entries at chatAsCacheLimit.

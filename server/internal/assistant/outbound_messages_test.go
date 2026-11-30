@@ -99,12 +99,13 @@ func (st *outboundMemoryStore) SetSentAsUserSettlement(_ context.Context, id int
 	}
 	var through map[string]string
 	_ = json.Unmarshal(st.audit[id-1].LetThrough, &through)
+	wasPending := through["outcome"] == "" || through["outcome"] == "pending"
 	through["outcome"] = outcome
 	st.audit[id-1].LetThrough, _ = json.Marshal(through)
 	if ref := proto.CleanMessageRef(messageRef); ref != "" && st.audit[id-1].MessageRef == "" {
 		st.audit[id-1].MessageRef = ref
 	}
-	if act := strings.TrimSpace(action); act != "" {
+	if act := strings.TrimSpace(action); act != "" && wasPending {
 		st.audit[id-1].Action = act
 	}
 	if len(targetMerge) > 0 {

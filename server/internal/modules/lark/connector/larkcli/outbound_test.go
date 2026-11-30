@@ -40,6 +40,9 @@ if [ "${1:-}" = "im" ] && [ "${2:-}" = "chats" ] && [ "${3:-}" = "get" ]; then
   ident=""
   prev=""
   for arg in "$@"; do
+    case "$arg" in
+      --chat-id=*) chat="${arg#--chat-id=}" ;;
+    esac
     if [ "$prev" = "--chat-id" ]; then chat="$arg"; fi
     if [ "$prev" = "--as" ]; then ident="$arg"; fi
     prev="$arg"

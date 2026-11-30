@@ -69,15 +69,46 @@ const (
 // with hub-recorded identity/chat/connector fields.
 func (d *DB) SetSentAsUserSettlement(ctx context.Context, id int64, outcome, messageRef, action string, targetMerge map[string]string) error {
 	ref := proto.CleanMessageRef(messageRef)
-	act := cleanSentAsUserToken(action, sentAsUserActionMaxBytes)
+	act := cleanSentAsUserRecallAction(action)
 	mergeJSON := cleanSentAsUserTargetMerge(targetMerge)
 	_, err := d.pool.Exec(ctx, `UPDATE sent_as_user
 		SET let_through = let_through || jsonb_build_object('outcome', $2::text),
 			message_ref = CASE WHEN $3 <> '' AND message_ref = '' THEN $3 ELSE message_ref END,
-			action = CASE WHEN $4 <> '' THEN $4 ELSE action END,
+			action = CASE WHEN $4 <> '' AND COALESCE(let_through->>'outcome', 'pending') = 'pending' THEN $4 ELSE action END,
 			target = CASE WHEN $5::jsonb <> '{}'::jsonb THEN $5::jsonb || target ELSE target END
 		WHERE id = $1`, id, outcome, ref, act, mergeJSON)
 	return err
+}
+
+func isUnsafeSentAsUserBidi(r rune) bool {
+	return r == 0x061C || r == 0x200E || r == 0x200F ||
+		(r >= 0x202A && r <= 0x202E) ||
+		(r >= 0x2066 && r <= 0x2069)
+}
+
+func cleanSentAsUserRecallAction(raw string) string {
+	val := strings.TrimSpace(raw)
+	if val == "" || len(val) > sentAsUserActionMaxBytes {
+		return ""
+	}
+	for i := 0; i < len(val); i++ {
+		ch := val[i]
+		ok := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') ||
+			ch == '.' || ch == '_' || ch == ':' || ch == '-'
+		if !ok {
+			return ""
+		}
+	}
+	return val
+}
+
+func isReservedSentAsUserTargetKey(key string) bool {
+	switch strings.ToLower(key) {
+	case "command", "chat", "identity", "connector":
+		return true
+	default:
+		return false
+	}
 }
 
 func cleanSentAsUserToken(raw string, maxBytes int) string {
@@ -86,7 +117,7 @@ func cleanSentAsUserToken(raw string, maxBytes int) string {
 		return ""
 	}
 	for _, r := range val {
-		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) || r == 0x2028 || r == 0x2029 || isUnsafeSentAsUserBidi(r) {
 			return ""
 		}
 	}
@@ -108,7 +139,7 @@ func cleanSentAsUserTargetMerge(in map[string]string) []byte {
 			break
 		}
 		ck := cleanSentAsUserToken(k, sentAsUserTargetKeyMax)
-		if ck == "" {
+		if ck == "" || isReservedSentAsUserTargetKey(ck) {
 			continue
 		}
 		cv := cleanSentAsUserToken(in[k], sentAsUserTargetValMax)

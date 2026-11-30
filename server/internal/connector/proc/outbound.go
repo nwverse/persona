@@ -101,12 +101,16 @@ func outboundSendFailure(name string, err error) connector.OutboundSendResult {
 	case errors.As(err, &re):
 		msg := outboundReason(name, re.Message, true)
 		switch re.Code {
-		case serve.CodeNotSignedIn, serve.CodeOffline, serve.CodeRateLimited, serve.CodeNoCapability, serve.CodeUnknownMethod:
+		case serve.CodeNotSignedIn, serve.CodeOffline, serve.CodeRateLimited, serve.CodeNoCapability,
+			serve.CodeUnknownMethod, serve.CodeNotInitialized, extension.CodeNoContribution, extension.CodeWrongProtocol:
 			return connector.OutboundSendResult{Outcome: connector.OutboundOutcomeUnavailable, Reason: msg}
-		case extension.CodeTimeout:
-			return connector.OutboundSendResult{Outcome: connector.OutboundOutcomeUnknown, Reason: msg}
-		default:
+		case serve.CodeNotPermitted:
 			return connector.OutboundSendResult{Outcome: connector.OutboundOutcomeRefused, Reason: msg}
+		default:
+			// Uncoded or unrecognized RPC errors (including post-send write-budget errors,
+			// ordinary Go handler errors, and extension.CodeTimeout) may have occurred
+			// after the message was already delivered upstream: report unknown, never refused.
+			return connector.OutboundSendResult{Outcome: connector.OutboundOutcomeUnknown, Reason: msg}
 		}
 	default:
 		return connector.OutboundSendResult{

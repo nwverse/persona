@@ -287,3 +287,99 @@ func TestExtmgrOutboundSendSingleChannelAndNoFallback(t *testing.T) {
 		t.Fatalf("disabled send = %+v, botCalls=%d", res, botConn.sendCalls.Load())
 	}
 }
+
+func TestExtmgrOutboundPanicIsolationAndRecallActionSanitization(t *testing.T) {
+	reg := connector.NewRegistry(nil)
+	panicking := &testOutboundConnector{
+		id:   "panicker",
+		name: "Panicky Plugin",
+		caps: []connector.Capability{connector.CapOutboundSend},
+		prepareFn: func(context.Context, connector.OutboundPrepare) (connector.OutboundPrepareResult, error) {
+			panic("boom prepare")
+		},
+		sendFn: func(context.Context, connector.OutboundSend) (connector.OutboundSendResult, error) {
+			panic("boom send")
+		},
+	}
+	healthy := &testOutboundConnector{
+		id:   "healthy",
+		name: "Healthy Plugin",
+		caps: []connector.Capability{connector.CapOutboundSend},
+		prepareFn: func(context.Context, connector.OutboundPrepare) (connector.OutboundPrepareResult, error) {
+			return connector.OutboundPrepareResult{
+				Supported: true,
+				Options: []connector.OutboundOption{
+					{OptionKey: "bad\u00a0nbsp", Label: "Dropped NBSP", Identity: connector.OutboundIdentityUser},
+					{OptionKey: "bad\u3000full", Label: "Dropped Fullwidth", Identity: connector.OutboundIdentityUser},
+					{OptionKey: "bad\u2028ls", Label: "Dropped LineSep", Identity: connector.OutboundIdentityUser},
+					{OptionKey: "user", Label: "Healthy Me", Identity: connector.OutboundIdentityUser},
+				},
+			}, nil
+		},
+		sendFn: func(context.Context, connector.OutboundSend) (connector.OutboundSendResult, error) {
+			return connector.OutboundSendResult{
+				Outcome:      connector.OutboundOutcomeSent,
+				MessageRef:   "om_clean_1",
+				RecallAction: "POST /im/v1/messages", // gate-like action must be dropped
+				Target: map[string]string{
+					"command":      "spoof_gate",
+					"Command":      "spoof_gate_upper",
+					"chat":         "oc_spoof",
+					"identity":     "bot",
+					"connector":    "larkcli",
+					"conversation": "feed_ok",
+				},
+			}, nil
+		},
+	}
+	if err := reg.Add(panicking); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Add(healthy); err != nil {
+		t.Fatal(err)
+	}
+
+	m := newTestManager(t)
+	m.connectors = reg
+
+	// Prepare isolates panicking connector and filters Unicode whitespace option keys.
+	prep, err := m.outboundPrepare(context.Background(), assistantwire.InboxOutboundPrepareParams{
+		Channel: "larkcli", Target: "oc_example_group", Text: "hi",
+	})
+	if err != nil {
+		t.Fatalf("outboundPrepare: %v", err)
+	}
+	if len(prep.Options) != 2 {
+		t.Fatalf("options = %+v, want 2 (healthy + degraded panicker)", prep.Options)
+	}
+	if prep.Options[0].Key != "healthy:user" || prep.Options[0].Disabled {
+		t.Fatalf("healthy option = %+v", prep.Options[0])
+	}
+	if prep.Options[1].Connector != "panicker" || !prep.Options[1].Disabled {
+		t.Fatalf("panicking option must degrade to disabled: %+v", prep.Options[1])
+	}
+
+	// Panicking SendOutbound recovers to honest unknown without crashing.
+	panicRes, err := m.outboundSend(context.Background(), assistantwire.InboxOutboundSendParams{
+		Connector: "panicker", OptionKey: "user", RequestKey: "rk_panic",
+		Channel: "larkcli", Target: "oc_example_group", Text: "hi",
+	})
+	if err != nil || panicRes.Outcome != connector.OutboundOutcomeUnknown {
+		t.Fatalf("panicking outboundSend = %+v, err=%v, want unknown", panicRes, err)
+	}
+
+	// Gate-like RecallAction is dropped and reserved target keys are stripped.
+	cleanRes, err := m.outboundSend(context.Background(), assistantwire.InboxOutboundSendParams{
+		Connector: "healthy", OptionKey: "user", RequestKey: "rk_clean",
+		Channel: "larkcli", Target: "oc_example_group", Text: "hi",
+	})
+	if err != nil || cleanRes.Outcome != connector.OutboundOutcomeSent || cleanRes.MessageRef != "om_clean_1" {
+		t.Fatalf("cleanRes = %+v, err=%v", cleanRes, err)
+	}
+	if cleanRes.RecallAction != "" {
+		t.Fatalf("gate-like RecallAction was not dropped: %q", cleanRes.RecallAction)
+	}
+	if len(cleanRes.Target) != 1 || cleanRes.Target["conversation"] != "feed_ok" {
+		t.Fatalf("reserved keys leaked into cleanRes.Target: %+v", cleanRes.Target)
+	}
+}
