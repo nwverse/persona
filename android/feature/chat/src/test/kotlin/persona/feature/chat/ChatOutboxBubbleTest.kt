@@ -1,17 +1,27 @@
 package persona.feature.chat
 
 import android.content.Context
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshots.Snapshot
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onFirst
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.junit.Assert.assertEquals
@@ -72,23 +82,89 @@ class ChatOutboxBubbleTest {
         assertEquals("Delete", last(MessageExtras(delete = true, dontSend = true), waiting.copy(pending = DeliveryState.Refused)))
     }
 
-    /** A freshly queued message shows the quiet Sending clock without "Sends when connected" or the waiting menu. */
+    /** A freshly queued message hides the Sending clock for 500ms, reveals it if still unaccepted, hides it on hub receipt, and shows Waiting immediately. */
     @Test fun aQueuedBubbleRendersAsSendingUntilWaitingForNetwork() {
         var state by mutableStateOf(DeliveryState.Queued)
+        var accepted by mutableStateOf(false)
+        rule.mainClock.autoAdvance = false
         rule.setContent {
             PersonaTheme(darkTheme = false, reduceMotion = true, style = AppStyle.Glass) {
-                OutboxBubble("Just tapped send", "m-queued", state, busy = false) {}
+                OutboxBubble("Just tapped send", "m-queued", state, busy = false, accepted = accepted) {}
             }
         }
+        fun advanceFrames() {
+            Snapshot.sendApplyNotifications()
+            repeat(3) { rule.mainClock.advanceTimeByFrame() }
+        }
+        advanceFrames()
         rule.onNodeWithText("Sends when connected").assertDoesNotExist()
+        rule.onAllNodesWithContentDescription("Sending").assertCountEquals(0)
+
+        rule.mainClock.advanceTimeBy(SEND_MARK_DELAY_MS - 100L)
+        advanceFrames()
+        rule.onAllNodesWithContentDescription("Sending").assertCountEquals(0)
+
+        rule.mainClock.advanceTimeBy(150L)
+        advanceFrames()
         val sendingMark = rule.onNodeWithContentDescription("Sending")
         sendingMark.assertExists()
         assertNull(sendingMark.fetchSemanticsNode().config.getOrNull(SemanticsActions.OnClick))
 
-        rule.runOnIdle { state = DeliveryState.WaitingForNetwork }
-        rule.waitForIdle()
+        accepted = true
+        advanceFrames()
+        rule.onAllNodesWithContentDescription("Sending").assertCountEquals(0)
+
+        state = DeliveryState.WaitingForNetwork
+        advanceFrames()
         rule.onNodeWithText("Sends when connected").assertExists()
         rule.onNodeWithContentDescription("Waiting for network, will send once connected").assertExists()
+    }
+
+    /** Multi-line bubble width, height, and horizontal bounds never shift across markless, delayed sending, waiting, and failed states. */
+    @Test fun outboxBubbleKeepsInvariantBoundsAcrossStatesAndMultiLineWrapping() {
+        var state by mutableStateOf(DeliveryState.Sent)
+        var accepted by mutableStateOf(false)
+        rule.mainClock.autoAdvance = false
+        rule.setContent {
+            PersonaTheme(darkTheme = false, reduceMotion = true, style = AppStyle.Glass) {
+                Box(Modifier.width(360.dp)) {
+                    OutboxBubble(
+                        text = "This multi-line message wraps identically across every send state with zero horizontal or vertical reflow.",
+                        id = "m-bounds",
+                        state = state,
+                        busy = false,
+                        accepted = accepted,
+                        bubbleModifier = Modifier.testTag("invariant-bubble"),
+                        onAction = {},
+                    )
+                }
+            }
+        }
+        fun advanceFrames() {
+            Snapshot.sendApplyNotifications()
+            repeat(3) { rule.mainClock.advanceTimeByFrame() }
+        }
+        advanceFrames()
+        val baseline = rule.onNodeWithTag("invariant-bubble").getBoundsInRoot()
+
+        state = DeliveryState.Sending
+        advanceFrames()
+        assertEquals(baseline, rule.onNodeWithTag("invariant-bubble").getBoundsInRoot())
+
+        rule.mainClock.advanceTimeBy(SEND_MARK_DELAY_MS + 50L)
+        advanceFrames()
+        rule.onNodeWithContentDescription("Sending").assertExists()
+        assertEquals(baseline, rule.onNodeWithTag("invariant-bubble").getBoundsInRoot())
+
+        state = DeliveryState.WaitingForNetwork
+        advanceFrames()
+        rule.onNodeWithContentDescription("Waiting for network, will send once connected").assertExists()
+        assertEquals(baseline, rule.onNodeWithTag("invariant-bubble").getBoundsInRoot())
+
+        state = DeliveryState.Refused
+        advanceFrames()
+        rule.onNodeWithContentDescription("Failed to send. Resend or delete.").assertExists()
+        assertEquals(baseline, rule.onNodeWithTag("invariant-bubble").getBoundsInRoot())
     }
 
     /** The waiting mark's menu: Retry now, then Don't send; also TalkBack's actions on the mark. */

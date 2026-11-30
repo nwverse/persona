@@ -9,6 +9,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
@@ -327,6 +328,7 @@ class ChatDeliveryUiTest {
             override fun write(key: ChatReadingKey, position: ChatReadingPosition) = Unit
         }
         var style by mutableStateOf(AppStyle.Glass)
+        rule.mainClock.autoAdvance = false
         rule.setContent {
             PersonaTheme(reduceMotion = true, style = style) {
                 ChatScreen(
@@ -339,24 +341,34 @@ class ChatDeliveryUiTest {
                 )
             }
         }
+        fun settle() {
+            Snapshot.sendApplyNotifications()
+            repeat(4) { rule.mainClock.advanceTimeByFrame() }
+        }
         // 1. Visible Queued or Sending bubble: Brief/Board show PendingBadge once (never duplicated by bottom StatusLine);
-        //    Glass shows OutboxBubble's mark with no redundant bottom StatusLine "发送中" text or "连上后自动发送".
+        //    Glass keeps bottom StatusLine as the single immediate "发送中" text, hides the outer clock for 500ms, then
+        //    reveals it if still unaccepted without duplicating text ("连上后自动发送" never appears).
         for (initialState in listOf(DeliveryState.Queued, DeliveryState.Sending)) {
             outboxFlow.value = listOf(OutboxMessage("m1", key, "正在发的消息", initialState))
             for (s in AppStyle.entries) {
-                rule.runOnIdle { style = s; Snapshot.sendApplyNotifications() }
-                rule.waitForIdle()
-                val expectedTextNodes = if (s == AppStyle.Glass) 0 else 1
-                rule.onAllNodesWithText("发送中").assertCountEquals(expectedTextNodes)
+                style = s
+                settle()
+                rule.onAllNodesWithText("发送中").assertCountEquals(1)
                 rule.onAllNodesWithText("连上后自动发送").assertCountEquals(0)
-                if (s == AppStyle.Glass) rule.onNodeWithContentDescription("发送中").assertExists()
+                if (s == AppStyle.Glass) {
+                    rule.onAllNodesWithContentDescription("发送中").assertCountEquals(0)
+                    rule.mainClock.advanceTimeBy(SEND_MARK_DELAY_MS + 50L)
+                    settle()
+                    rule.onNodeWithContentDescription("发送中").assertExists()
+                    rule.onAllNodesWithText("发送中").assertCountEquals(1)
+                }
             }
         }
-        // 2. Unconfirmed receipt stays visible in bottom StatusLine even while a Sending bubble suppresses Submitting.
+        // 2. Unconfirmed receipt stays visible in bottom StatusLine even while a Sending bubble is present.
         receiptsFlow.value = listOf(MessageSendReceipt(key, "older", "unknown", Instant.now()))
         for (s in AppStyle.entries) {
-            rule.runOnIdle { style = s; Snapshot.sendApplyNotifications() }
-            rule.waitForIdle()
+            style = s
+            settle()
             rule.onNodeWithText("上次操作结果待确认").assertExists()
             val expectedTextNodes = if (s == AppStyle.Glass) 0 else 1
             rule.onAllNodesWithText("发送中").assertCountEquals(expectedTextNodes)
@@ -365,8 +377,8 @@ class ChatDeliveryUiTest {
         outboxFlow.value = emptyList()
         receiptsFlow.value = listOf(MessageSendReceipt(key, "m1", "sending", Instant.now()))
         for (s in AppStyle.entries) {
-            rule.runOnIdle { style = s; Snapshot.sendApplyNotifications() }
-            rule.waitForIdle()
+            style = s
+            settle()
             rule.onAllNodesWithText("发送中").assertCountEquals(1)
         }
     }

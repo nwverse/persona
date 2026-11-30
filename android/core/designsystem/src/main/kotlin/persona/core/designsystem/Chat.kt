@@ -39,6 +39,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -47,9 +48,11 @@ import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.offset
+import kotlin.math.roundToInt
 import persona.core.designsystem.icons.PhIcon
 import persona.core.designsystem.icons.PhIcons
 
@@ -149,9 +152,9 @@ fun ChatTopBar(
 }
 
 /** The user's message: a neutral glass bubble, wash bubble or bordered box. Right-aligned, at most 86% wide.
- *  [own] uses the user's bubble color; forwarded messages keep the ordinary surface. [leading]: a mark before the bubble,
- *  level with its last line (an unsent message's state, iOS `PendingBubble`), inside the 86%; [faded]: the bubble at
- *  [UnsentBubbleAlpha], a message that waits or did not go. */
+ *  [own] uses the user's bubble color; forwarded messages keep the ordinary surface. [leading]: a mark in the outer
+ *  left gutter outside the 86% bubble width allocation, level with its last line (an unsent message's state, iOS
+ *  `PendingBubble`); [faded]: the bubble at [UnsentBubbleAlpha], a message that waits or did not go. */
 @Composable
 fun UserBubbleFrame(modifier: Modifier = Modifier, footer: (@Composable () -> Unit)? = null, own: Boolean = true,
     faded: Boolean = false, leading: (@Composable () -> Unit)? = null, bubbleModifier: Modifier = Modifier,
@@ -175,11 +178,40 @@ fun UserBubbleFrame(modifier: Modifier = Modifier, footer: (@Composable () -> Un
             .then(bubbleModifier)
             .padding(horizontal = Tokens.Space.l, vertical = Tokens.Space.m)
     }
+    val density = LocalDensity.current
+    val lastLineAnchorPx = with(density) { (Tokens.Space.l + Tokens.Space.s).roundToPx() }
     Column(modifier.fillMaxWidth().padding(vertical = Tokens.Space.sm), horizontalAlignment = Alignment.End) {
-        if (leading == null && !faded) Column(bubble(Modifier.fillMaxWidth(0.86f).wrapContentWidth(Alignment.End))) { content() }
-        else Row(Modifier.fillMaxWidth(0.86f).wrapContentWidth(Alignment.End), verticalAlignment = Alignment.Bottom) {
-            leading?.invoke()
-            Column(bubble(Modifier.weight(1f, fill = false).stableAlpha(if (faded) UnsentBubbleAlpha else 1f))) { content() }
+        // Measure the bubble first at a fixed 86% max width, then place any leading mark in the outer gutter so
+        // state transitions never alter bubble width, line wrapping, or row height.
+        Layout(
+            content = {
+                Column(bubble(Modifier.stableAlpha(if (faded) UnsentBubbleAlpha else 1f))) { content() }
+                if (leading != null) {
+                    Box { leading() }
+                }
+            },
+        ) { measurables, constraints ->
+            val maxBubbleWidth = if (constraints.hasBoundedWidth) {
+                (constraints.maxWidth * 0.86f).roundToInt().coerceAtLeast(0)
+            } else {
+                constraints.maxWidth
+            }
+            val bubbleConstraints = constraints.copy(minWidth = 0, maxWidth = maxBubbleWidth, minHeight = 0)
+            val bubblePlaceable = measurables[0].measure(bubbleConstraints)
+            val leadingPlaceable = measurables.getOrNull(1)?.measure(
+                Constraints(minWidth = 0, maxWidth = constraints.maxWidth, minHeight = 0, maxHeight = constraints.maxHeight),
+            )
+            val rowWidth = if (constraints.hasBoundedWidth) constraints.maxWidth else bubblePlaceable.width
+            val bubbleX = (rowWidth - bubblePlaceable.width).coerceAtLeast(0)
+            layout(rowWidth, bubblePlaceable.height) {
+                if (leadingPlaceable != null) {
+                    val anchorY = maxOf(bubblePlaceable.height / 2, bubblePlaceable.height - lastLineAnchorPx)
+                    val leadingX = (bubbleX - leadingPlaceable.width).coerceAtLeast(0)
+                    val leadingY = anchorY - leadingPlaceable.height / 2
+                    leadingPlaceable.placeRelative(leadingX, leadingY)
+                }
+                bubblePlaceable.placeRelative(bubbleX, 0)
+            }
         }
         footer?.let { Spacer(Modifier.height(4.dp.dense)); it() }
     }
