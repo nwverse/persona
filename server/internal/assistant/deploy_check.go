@@ -479,7 +479,7 @@ func (s *Service) sweepDeploys(now time.Time) {
 		s.logf("deploys: the hub's health: %v", err)
 		return
 	}
-	s.sweepParkDeployments(ctx, now, hub)
+	defer s.sweepParkDeployments(now, hub)
 	s.sweepPRs(ctx, now, hub, watches)
 	if len(watches) == 0 {
 		return

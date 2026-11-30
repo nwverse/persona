@@ -1,20 +1,29 @@
 package assistant
 
 import (
+	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 )
 
 func TestParkDeploymentWakesOnlyOnServingCommitEvidence(t *testing.T) {
-	t.Setenv("PERSONA_DEPLOY_ANCESTRY_REPO", "")
+
 	s, _, task := newSupervisedService(t)
 	holdDigest(s)
 	commit := strings.Repeat("a", 40)
 	before, after := strings.Repeat("b", 40), strings.Repeat("c", 40)
 	hub := &runningHub{commit: before}
 	s.deploy.hubBuild = hub.build
-	s.deploy.forge = &fakeForge{sha: commit, contains: map[string]bool{before: false, after: true}}
+	s.deploy.forge = &fakeForge{sha: commit, contains: map[string]bool{before: false}}
+	manifest := filepath.Join(t.TempDir(), deployedCommitsName)
+	if err := os.WriteFile(manifest, []byte(fmt.Sprintf("%s\n# repo: nwverse/persona\n%s Running build\n%s Ancestor\n",
+		deployedCommitsHeader, after, commit)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s.deploy.listPaths = []string{manifest}
 	args := externalPRParkArgs("")
 	evidence := args["evidence"].(map[string]any)
 	delete(evidence, "pr_event")

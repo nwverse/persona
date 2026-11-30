@@ -3,8 +3,7 @@ package assistant
 import (
 	"context"
 	"fmt"
-	"os"
-	"os/exec"
+	"strings"
 	"time"
 )
 
@@ -16,7 +15,7 @@ type parkDeployment struct {
 }
 
 func (d parkDeployment) valid() bool {
-	// The local hub only serves Persona builds. A fork's commits can be checked in the trusted local checkout.
+	// The local hub only serves Persona builds. A fork's commits can be checked in the serving build manifest.
 	return d.Environment == "local_hub" && d.Repository == "nwverse/persona" && fullDeployCommit(d.Commit)
 }
 
@@ -36,17 +35,9 @@ func parkedDeployment(p *TaskReview) (parkDeployment, bool) {
 	return d, d.valid()
 }
 
-// An explicitly configured local checkout can prove ancestry for development builds absent from GitHub.
-func localDeploymentContains(ctx context.Context, dir, base, head string) bool {
-	if dir == "" || !fullDeployCommit(base) || !fullDeployCommit(head) {
-		return false
-	}
-	cmd := exec.CommandContext(ctx, "git", "--no-replace-objects", "-C", dir, "merge-base", "--is-ancestor", base, head)
-	cmd.Env = append(cmd.Environ(), "GIT_GRAFT_FILE="+os.DevNull, "GIT_NO_LAZY_FETCH=1", "GIT_TERMINAL_PROMPT=0")
-	return cmd.Run() == nil
-}
-
-func (s *Service) sweepParkDeployments(ctx context.Context, now time.Time, hub string) {
+func (s *Service) sweepParkDeployments(now time.Time, hub string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
 	if hub == "" || s.ensureTodosLoaded(ctx) != nil {
 		return
 	}
@@ -58,6 +49,10 @@ func (s *Service) sweepParkDeployments(ctx context.Context, now time.Time, hub s
 		}
 	}
 	s.todos.mu.RUnlock()
+	if len(tasks) == 0 {
+		return
+	}
+	manifest := s.deployedListFor(hub)
 	results := map[parkDeployment]bool{}
 	for _, t := range tasks {
 		if ctx.Err() != nil {
@@ -71,7 +66,7 @@ func (s *Service) sweepParkDeployments(ctx context.Context, now time.Time, hub s
 				continue
 			}
 			cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-			contains = hub == d.Commit || localDeploymentContains(cctx, os.Getenv("PERSONA_DEPLOY_ANCESTRY_REPO"), d.Commit, hub)
+			contains = hub == d.Commit || manifest != nil && strings.EqualFold(manifest.repo, d.Repository) && manifest.commits[d.Commit]
 			if !contains {
 				in, found, err := s.forge().Contains(cctx, d.Repository, d.Commit, hub)
 				contains = in && found && err == nil

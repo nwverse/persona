@@ -1264,8 +1264,8 @@ the PR is still ready and unreviewed before the supervisor is told, once per par
 **Serving version wait (#18954).** An `external_event` can supply `evidence.deploy_contains` instead of a URL.
 Its fields are `environment: "local_hub"`, `repository: "nwverse/persona"` and `commit` (a full 40-digit hex SHA).
 The existing deployment pass takes the serving hub's build commit, then verifies equality or Git ancestry. For
-a development build that has not been pushed, the hub operator can set `PERSONA_DEPLOY_ANCESTRY_REPO` to a trusted
-local checkout that contains both commits. Otherwise the provider must be able to compare them. The review ledger
+a development build that has not been pushed, the hub can use the installed commit manifest for the serving build.
+Otherwise the provider must be able to compare both commits. The review ledger
 records the running commit and observation time, ends the current park and wakes its supervisor for review.
 
 (#3804, `assistant/parked.go`, `assistant/park_evidence.go`.) Parking is for an evidenced external wait, not a way to defer work or ask the owner a question. A new park must say what is awaited and include source-backed evidence.
