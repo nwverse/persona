@@ -389,6 +389,7 @@ const logicalSweepAdvanceLimit = 4
 // The loop is independent of the switch-enable setting: disabling new switches
 // must not strand existing routing, queued messages or deferred closures.
 func (s *Service) logicalSweep(ctx context.Context) {
+	ctx = db.Background(ctx) // the manager's own work: the background pool (#18578)
 	st, ok := s.store().(logicalSwitchStore)
 	if !ok {
 		return
