@@ -187,8 +187,9 @@ struct CallSourceTests {
         #expect(start.contains("ownCall: calls.isOwnerCallConversation(key)"))
 
         let car = try Self.lines("Persona/CarPlay/CarPlayVoiceSession.swift")
-        for name in ["static func start()", "static func resume()"] {
+        for name in ["static func start(", "static func resume("] {
             let body = try #require(Self.body(car, name), "\(name)")
+            #expect(body.contains("onPhoneCall: @MainActor () -> String? = Self.onPhoneCall"), "\(name)")
             #expect(body.contains("if let onPhone = onPhoneCall() { return onPhone }"), "\(name)")
         }
         let talk = try Self.lines("Persona/Intents/TalkToPersonaIntent.swift").joined(separator: "\n")
@@ -238,9 +239,11 @@ struct CallSourceTests {
                 && start.contains("case .urgentCall:\n            return .said(PersonaCalls.urgentNote)"))
         let strip = try #require(Self.body(try Self.lines("Modules/Voice/VoiceComposer.swift"), "struct VoiceEndedStrip"))
         #expect(strip.contains("refusal = await VoiceCalls.shared.resume(") && strip.contains(".voiceUnavailableAlert($refusal"))
-        let car = try Self.lines("Persona/CarPlay/CarPlayVoiceSession.swift").joined(separator: "\n")
-        #expect(car.contains("if let refused = await VoiceCalls.shared.start("))
-        #expect(car.contains("if let refused = await VoiceCalls.shared.resume("))
+        let carLines = try Self.lines("Persona/CarPlay/CarPlayVoiceSession.swift")
+        let carStart = try #require(Self.body(carLines, "static func start("))
+        #expect(carStart.contains("calls: VoiceCalls = .shared") && carStart.contains("if let refused = await calls.start("))
+        let carResume = try #require(Self.body(carLines, "static func resume("))
+        #expect(carResume.contains("calls: VoiceCalls = .shared") && carResume.contains("if let refused = await calls.resume("))
         let calls = try Self.lines("Persona/Calls/PersonaCalls.swift").joined(separator: "\n")
         #expect(calls.contains("voiceCalls.urgentCallOn = { [weak self] in self?.urgentInProgress ?? false }"))
         // Every way in waits for a call to Persona to let its audio go, in `VoiceCalls` itself (CarPlay too).

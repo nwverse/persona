@@ -50,6 +50,8 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
     private var starting = false
     /// Watches `VoiceCalls` / the car call for phase changes.
     private var watchTask: Task<Void, Never>?
+    /// In-flight start or resume (`beginCall` / `resumeCall`), cancelled if CarPlay leaves the screen or disconnects.
+    private var startTask: Task<Void, Never>?
 
     // MARK: CarPlay connection
 
@@ -68,6 +70,8 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
 
     func templateApplicationScene(_ templateApplicationScene: CPTemplateApplicationScene,
                                   didDisconnectInterfaceController interfaceController: CPInterfaceController) {
+        startTask?.cancel()
+        startTask = nil
         watchTask?.cancel()
         watchTask = nil
         CarPlayVoiceSession.endFromBackground()
@@ -96,14 +100,18 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
         guard #available(iOS 26.4, *) else { return }
         CarPlayVoicePresence.isForeground = true
         if autoStart.takeOnBecomingActive(), !CarPlayVoiceSession.isRunning {
+            startTask?.cancel()
             starting = true
-            Task { await self.beginCall() }
+            startTask = Task { await self.beginCall() }
         }
     }
 
     func sceneDidEnterBackground(_ scene: UIScene) {
         // Apple: the voice screen must be on screen while voice is active, so the audio session is given up here.
         CarPlayVoicePresence.isForeground = false
+        startTask?.cancel()
+        startTask = nil
+        starting = false
         CarPlayVoiceSession.endFromBackground()
         startFailure = CarPlayVoiceScreen.endedHeadline(for: .left)
         if #available(iOS 26.4, *) { showEndedOrCall() }
@@ -147,20 +155,24 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
     private func beginCall() async {
         starting = true
         startFailure = nil
-        defer { starting = false }
+        defer { if !Task.isCancelled { starting = false } }
         if let failure = await CarPlayVoiceSession.start() {
+            guard !Task.isCancelled else { return }
             startFailure = failure
         }
+        guard !Task.isCancelled else { return }
         if #available(iOS 26.4, *) { showEndedOrCall() }
     }
 
     private func resumeCall() async {
         starting = true
         startFailure = nil
-        defer { starting = false }
+        defer { if !Task.isCancelled { starting = false } }
         if let failure = await CarPlayVoiceSession.resume() {
+            guard !Task.isCancelled else { return }
             startFailure = failure
         }
+        guard !Task.isCancelled else { return }
         if #available(iOS 26.4, *) { showEndedOrCall() }
     }
 
@@ -268,7 +280,9 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
                 Task { _ = await CarPlayVoiceSession.resume() }
                 return
             }
-            Task { await delegate.resumeCall() }
+            delegate.startTask?.cancel()
+            delegate.starting = true
+            delegate.startTask = Task { await delegate.resumeCall() }
         }
     }
 
