@@ -237,6 +237,15 @@ describe("the settings search's index", () => {
     }));
   });
 
+  it.each(languages)("finds the on-demand work skill and tools in Labs in $lang", ({ t, searchSettings }) => {
+    const title = t("settings-labs.work_title");
+    expect(searchSettings(title).groups).toContainEqual(expect.objectContaining({
+      tab: "labs",
+      anchor: "configuration-assistant-work-work_guide",
+      group: `${t("settings-labs.work_area")} › ${title}`,
+    }));
+  });
+
   it("lands every entry on something a page draws, and lists each once", () => {
     const { SEARCH_INDEX } = english;
     // anchors a page writes from a value: each one's source, and the values it takes

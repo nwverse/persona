@@ -333,7 +333,7 @@ type Service struct {
 	conversationsOut     conversationInflight // conversation_inflight.go
 
 	modelPicks modelPickBook // model_pick.go
-	// execChannels caches the managed channels for reads (execution_channels.go); execPools caches materialized
+	// execChannels caches the managed channels for reads (execution_channels.go); execPools caches saved
 	// execution pools (execution_pools.go); lastGood is the conversations' last known good execution (execution_lastgood.go).
 	execChannels execChannelBook
 	execPools    execPoolBook

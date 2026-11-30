@@ -1182,6 +1182,11 @@ permissions and questions go to its supervising conversation (the main conversat
   conversation's own internal cards use an independent background reviewer; if none is registered, the manager starts
   that reviewer through the existing audited conversation lifecycle. Failure to obtain a reviewer closes the request
   unanswered. This does not grant a new task supervisor or authorize the source to answer its own card.
+  A supervising conversation's (main, background supervisor, leader) tool permission raised in a turn the owner started
+  is the owner's at once: shown with Allow/Deny and pushed, never routed to a reviewer
+  (`ownerStartedSupervisorPermission`, #18719). In a background round it still goes to the reviewer, but it has no
+  to-do to escalate to, so it takes the standalone hold below: once the reviewer lets it pass, it is answerable in the
+  app instead of parked until it expires. No route lists the asker itself as a rung (`askLadder`).
   An extension source label is not maintenance authority: routing and execution use the same explicit operation
   predicate. Unknown operations retain their owner gate. Before Assistant setup, manual node questions keep their
   existing interaction; manager-owned internal questions never use that fallback.

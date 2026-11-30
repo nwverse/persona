@@ -229,8 +229,9 @@ describe("assistant-overview", () => {
       expect(prGroup.externalWaiting).toBe(true);
       expect(prGroup.summary).toBe(t("assistant-tasks.pr_blocker_conflicts"));
 
-      const noteGroup = overview.queued.find((g) => g.todoId === "t-note")!;
-      expect(noteGroup.queued).toBe(true);
+      // nobody dispatched it: Not started, an active group, not Queued (#7552)
+      const noteGroup = overview.active.find((g) => g.todoId === "t-note")!;
+      expect(noteGroup.queued).toBeFalsy();
       expect(noteGroup.summary).toBe("Check header spacing on");
       expect(noteGroup.summary).not.toContain("ses_1234567890");
     });
@@ -278,12 +279,11 @@ describe("assistant-overview", () => {
   describe("native queued state classification and boundaries", () => {
     const relativeIso = (offsetMs: number) => new Date(Date.now() + offsetMs).toISOString();
 
-    it("classifies unstarted, unmet-after, server-queued, and non-external waiting tasks as queued with prerequisite hints", () => {
+    it("classifies unmet-after, server-queued, and non-external waiting tasks as queued with prerequisite hints", () => {
       const prereqA = makeTodo({ id: "dep-a", title: "Prepare schema", created_at: relativeIso(-60_000), updated_at: relativeIso(-30_000) });
       const prereqB = makeTodo({ id: "dep-b", title: "Publish SDK", created_at: relativeIso(-60_000), updated_at: relativeIso(-30_000) });
       const prereqDone = makeTodo({ id: "dep-done", title: "Finished step", done_at: relativeIso(-10_000), created_at: relativeIso(-60_000), updated_at: relativeIso(-10_000) });
 
-      const unstarted = makeTodo({ id: "q-unstarted", title: "Wait for slot", created_at: relativeIso(-20_000), updated_at: relativeIso(-20_000) });
       const afterSingle = makeTodo({ id: "q-after-1", title: "Run migrations", after: ["dep-a", "dep-done"], created_at: relativeIso(-15_000), updated_at: relativeIso(-15_000) });
       const afterMulti = makeTodo({ id: "q-after-2", title: "Deploy web", after: ["dep-a", "dep-b"], created_at: relativeIso(-10_000), updated_at: relativeIso(-10_000) });
       const serverQueued = makeTodo({
@@ -295,7 +295,7 @@ describe("assistant-overview", () => {
       });
       const waitingNonExternal = makeTodo({ id: "q-waiting", title: "Queued placement wait", created_at: relativeIso(-4_000), updated_at: relativeIso(-4_000) });
 
-      const allTodos = [prereqA, prereqB, prereqDone, unstarted, afterSingle, afterMulti, serverQueued, waitingNonExternal];
+      const allTodos = [prereqA, prereqB, prereqDone, afterSingle, afterMulti, serverQueued, waitingNonExternal];
       const byId = new Map(allTodos.map((td) => [td.id, td]));
       const lookup = makeSessionLookup([]);
 
@@ -309,7 +309,6 @@ describe("assistant-overview", () => {
       );
 
       for (const [td, status] of [
-        [unstarted, "not_started"],
         [afterSingle, "not_started"],
         [afterMulti, "follow_up"],
         [serverQueued, "follow_up"],
@@ -319,7 +318,6 @@ describe("assistant-overview", () => {
       }
 
       const running = [
-        makeRunningTask(unstarted, { status: "not_started" }),
         makeRunningTask(afterSingle, { status: "not_started" }),
         makeRunningTask(afterMulti, { status: "follow_up" }),
         makeRunningTask(serverQueued, { status: "follow_up" }),
@@ -329,16 +327,41 @@ describe("assistant-overview", () => {
       const overview = buildRunningOverview({ running, todos: allTodos, sessions: [] });
       expect(overview.active).toHaveLength(0);
       expect(overview.external).toHaveLength(0);
-      expect(overview.queued.map((g) => g.todoId)).toEqual(["q-unstarted", "q-after-1", "q-after-2", "q-server", "q-waiting"]);
-      expect(overview.queued[1].waitingOnTitles).toEqual(["Prepare schema"]);
-      expect(overview.queued[1].summary).toBe(t("assistant-tasks.overview_waiting_after", { title: "Prepare schema" }));
-      expect(overview.queued[2].summary).toBe(t("assistant-tasks.overview_waiting_after_more", { title: "Prepare schema", count: 1 }));
+      expect(overview.queued.map((g) => g.todoId)).toEqual(["q-after-1", "q-after-2", "q-server", "q-waiting"]);
+      expect(overview.queued[0].waitingOnTitles).toEqual(["Prepare schema"]);
+      expect(overview.queued[0].summary).toBe(t("assistant-tasks.overview_waiting_after", { title: "Prepare schema" }));
+      expect(overview.queued[1].summary).toBe(t("assistant-tasks.overview_waiting_after_more", { title: "Prepare schema", count: 1 }));
 
       const details = partitionRunningDetails({ running, todos: allTodos, sessions: [] });
       expect(details.working).toHaveLength(0);
-      expect(details.queued).toHaveLength(5);
-      expect(details.queued[1].waitingAfter).toBe(t("assistant-tasks.overview_waiting_after", { title: "Prepare schema" }));
-      expect(details.queued[2].waitingAfter).toBe(t("assistant-tasks.overview_waiting_after_more", { title: "Prepare schema", count: 1 }));
+      expect(details.queued).toHaveLength(4);
+      expect(details.queued[0].waitingAfter).toBe(t("assistant-tasks.overview_waiting_after", { title: "Prepare schema" }));
+      expect(details.queued[1].waitingAfter).toBe(t("assistant-tasks.overview_waiting_after_more", { title: "Prepare schema", count: 1 }));
+    });
+
+    it("keeps a to-do nobody dispatched out of Queued: it is Not started (#7552)", () => {
+      // todo_create, a leader's piece not handed out, one made by hand: no Agent, no plan, no queue signal
+      const undispatched = makeTodo({ id: "q-undispatched", title: "Decide the release", created_at: relativeIso(-20_000), updated_at: relativeIso(-20_000) });
+      const byId = new Map([[undispatched.id, undispatched]]);
+      const lookup = makeSessionLookup([]);
+      const running = [makeRunningTask(undispatched, { status: "not_started" })];
+      expect(isQueuedTodo(undispatched, { runningItem: running[0], byId, lookup, plans: {} })).toBe(false);
+      expect(isQueuedTodo(undispatched, { runningItem: running[0], byId, lookup })).toBe(false);
+
+      const overview = buildRunningOverview({ running, todos: [undispatched], sessions: [], plans: {} });
+      expect(overview.queued).toHaveLength(0);
+      expect(overview.active.map((g) => g.todoId)).toEqual(["q-undispatched"]);
+      const details = partitionRunningDetails({ running, todos: [undispatched], sessions: [], plans: {} });
+      expect(details.queued).toHaveLength(0);
+      expect(details.working).toHaveLength(1);
+
+      // a prerequisite the hub names but this client has not loaded still holds it: Queued, with no title to show
+      const blocked = makeTodo({ id: "q-unloaded", title: "Ship the build", prerequisite_blockers: ["dep-unloaded"], created_at: relativeIso(-10_000), updated_at: relativeIso(-10_000) });
+      expect(isQueuedTodo(blocked, { runningItem: makeRunningTask(blocked, { status: "not_started" }), byId: new Map([[blocked.id, blocked]]), lookup, plans: {} })).toBe(true);
+      // and so does a loaded one whose title has nothing to show
+      const untitled = makeTodo({ id: "dep-untitled", title: "   ", created_at: relativeIso(-30_000), updated_at: relativeIso(-30_000) });
+      const blockedByUntitled = makeTodo({ id: "q-untitled", title: "Ship the docs", prerequisite_blockers: ["dep-untitled"], created_at: relativeIso(-10_000), updated_at: relativeIso(-10_000) });
+      expect(isQueuedTodo(blockedByUntitled, { runningItem: makeRunningTask(blockedByUntitled, { status: "not_started" }), byId: new Map([[untitled.id, untitled], [blockedByUntitled.id, blockedByUntitled]]), lookup, plans: {} })).toBe(true);
     });
 
     it("keeps Working, Needs Start, starting-in-flight, and Parked strictly excluded from Queued", () => {

@@ -14,7 +14,7 @@ import {
 } from "../../lib/todos";
 
 /** Maps a server `board.status_groups[*].key` to the Web To-dos section identifier. */
-export function boardSectionToTriageSection(key: TodoBoardSectionKey): TriageSection {
+export function boardSectionToTriageSection(key: string): TriageSection {
   switch (key) {
     case "can_wait": return "can_wait";
     case "todo": return "todo";

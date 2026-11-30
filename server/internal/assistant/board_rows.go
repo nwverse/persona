@@ -61,7 +61,7 @@ func (s *Service) boardRows(ctx context.Context, l i18n.Lang, web string, now ti
 	}
 	for _, a := range s.awaitingAcceptance(ctx) {
 		summary := i18n.T(l, "assistant-feishu_cards.board_verify", i18n.Args{"title": clip(oneLine(a.title), 40)})
-		verdict := verdictText(l, &a.ask, a.delivery)
+		verdict := clip(oneLine(verdictText(l, &a.ask, a.delivery)), decisionSummaryMaxRunes)
 		if a.ask.Conclusion { // the task's conclusion, as its card says it
 			summary = i18n.T(l, "assistant-feishu_cards.board_verdict", i18n.Args{"title": clip(oneLine(a.title), 40), "verdict": verdict})
 		}

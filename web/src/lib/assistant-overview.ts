@@ -397,7 +397,8 @@ export interface QueuedCheckOptions {
  * Classifies whether an open to-do is natively Queued in the In progress drawer:
  * open, no active running agent, not waiting for the user to click Start (`needs_start`),
  * not parked / externally waiting / shelved, and either waiting on unmet prerequisites,
- * queued on an execution slot (`PlanTask.queue` or `view.reason === "queued"`), or unstarted.
+ * queued on an execution slot (`PlanTask.queue` or `view.reason === "queued"`), or a non-external `waiting` status.
+ * A bare `not_started` to-do nobody dispatched is Not started, not Queued (#7552).
  */
 export function isQueuedTodo(todo: Todo, { runningItem, byId, lookup, plans, shelvedIds, now }: QueuedCheckOptions): boolean {
   if (isTodoDone(todo) || isCancelled(todo)) return false;
@@ -413,8 +414,11 @@ export function isQueuedTodo(todo: Todo, { runningItem, byId, lookup, plans, she
   if (todo.view?.reason === "queued") return true;
   if (planTaskQueue(todo, plans)) return true;
   if (plans && startInFlight(todo, plans)) return false;
+  // A concern without a queue signal tracks a matter; it is not waiting for a slot.
   if (todo.kind === "concern") return false;
-  return status === "not_started" || status === "waiting";
+  // A bare not_started is a to-do nobody dispatched (todo_create, a leader's piece, one made by hand): it says Not
+  // started, not Queued, since nothing will start it (#7552, docs/assistant/unified-entry.md).
+  return status === "waiting";
 }
 
 function activeActivitySummary(

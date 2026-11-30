@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { t } from "../../../i18n";
 import { credentialOwner, errorText } from "../../../lib/api";
-import { dropTodo, refreshTodos } from "../../../lib/store";
+import { refreshTodos } from "../../../lib/store";
 import type { OwnerNeed, TriageGroup } from "../../../lib/todo-triage";
 import { deleteTodo, type Todo } from "../../../lib/todos";
 import { toast } from "../../../ui/atoms";
 import type { MenuAt } from "../../../ui/menu-model";
 import type { CalendarSlot } from "../../../views/TodoCalendar";
+import { dropTodo } from "../todo-actions";
 
 import { decisionQueueCandidates } from "./decision-queue-candidates";
 
