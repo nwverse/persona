@@ -2714,6 +2714,52 @@
         }
       }
     },
+    "%@ (HTTP %lld)": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ (HTTP %2$lld)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@（HTTP %2$lld）"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@（HTTP %2$lld）"
+          }
+        }
+      }
+    },
+    "%@ (HTTP %lld, request %@)": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ (HTTP %2$lld, request %3$@)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@（HTTP %2$lld、リクエスト %3$@）"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@（HTTP %2$lld，请求 %3$@）"
+          }
+        }
+      }
+    },
     "%@ (Recommended)": {
       "localizations": {
         "en": {

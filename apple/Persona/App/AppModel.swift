@@ -4837,7 +4837,11 @@ final class AppModel {
             Haptics.success()
             return true
         } catch {
-            show(error)
+            if let api = error as? APIError, api.userMessage != nil, error.isTimeout {
+                toast = Toast(api.localizedDescription, style: .error)
+            } else {
+                show(error)
+            }
             Haptics.error()
             return false
         }
@@ -4860,9 +4864,13 @@ final class AppModel {
             return true
         } catch {
             if !error.isCancellation {
-                let reason = error.isTimeout
-                    ? String(localized: "The hub didn't respond. Try again later.")
-                    : error.localizedDescription
+                let reason = if let api = error as? APIError, api.userMessage != nil {
+                    api.localizedDescription
+                } else if error.isTimeout {
+                    String(localized: "The hub didn't respond. Try again later.")
+                } else {
+                    error.localizedDescription
+                }
                 toast = Toast(String(localized: "Couldn't change Speed: \(reason)"), style: .error)
                 Haptics.error()
             }
@@ -5966,7 +5974,7 @@ final class AppModel {
                 if fromWorktreeSubmenu { toast = Toast(String(localized: "Renamed"), style: .success) }
             } catch {
                 // This action was requested explicitly, so even a timeout needs an explanation.
-                let reason = (error as? APIError)?.message ?? error.localizedDescription
+                let reason = (error as? APIError).map { $0.userMessage != nil ? $0.localizedDescription : $0.message } ?? error.localizedDescription
                 toast = Toast(String(localized: "\(reason) · \(session.displayTitle)"), style: .error)
             }
         }
