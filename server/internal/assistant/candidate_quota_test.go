@@ -162,7 +162,8 @@ func TestScopedCandidateIsNotExcludedByProviderWideHeadroom(t *testing.T) {
 	s, _ := pickerService(t, map[string]ModelTier{})
 	ctx := context.Background()
 	now := time.Now()
-	accounts := []proto.UsageAccount{{Provider: "codex", Windows: []proto.UsageWindow{
+	s.recordHealth(ctx, "server", "codex", healthResult{ok: true, agent: "codex", source: healthSourceCheck})
+	accounts := []proto.UsageAccount{{Provider: "codex", SampledAt: now, Windows: []proto.UsageWindow{
 		paceAt(now, "5h", 300, time.Hour, 100, ""),
 	}}}
 	candidate := TierCandidate{Launcher: "codex"}
