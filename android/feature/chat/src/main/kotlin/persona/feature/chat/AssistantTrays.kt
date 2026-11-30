@@ -11,6 +11,11 @@ import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.Text
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.ime
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.layout.Layout
@@ -35,6 +40,7 @@ import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.Lifecycle
@@ -407,6 +413,23 @@ internal fun AssistantTrays(host: AssistantTaskHost, state: AssistantTrayState,
     val cardPadding = Tokens.Space.xs
     val listBottomPadding = Tokens.Space.xs
     val minimumListHeight = Tokens.MinTouch.android
+    val expandedDecisions = remember { mutableStateMapOf<String, Boolean>() }
+    LaunchedEffect(state.expanded) {
+        if (state.expanded != AssistantTray.NeedsYou) expandedDecisions.clear()
+    }
+    val hasExpandedDecision = state.expanded == AssistantTray.NeedsYou && expandedDecisions.isNotEmpty()
+    val density = LocalDensity.current
+    val imeOpen = WindowInsets.ime.getBottom(density) > 0
+    val screenHeight = LocalConfiguration.current.screenHeightDp.dp
+    val expandedTargetCap = minOf(
+        screenHeight * AssistantTrayTokens.expandedMaximumHeightFraction,
+        AssistantTrayTokens.expandedMaximumHeight,
+    )
+    val effectiveCap by animateDpAsState(
+        targetValue = if (hasExpandedDecision && !imeOpen) expandedTargetCap else AssistantTrayTokens.maximumHeight,
+        animationSpec = if (PersonaTheme.reduceMotion) SharedMotion.instant() else SharedMotion.reveal(),
+        label = "assistant-tray-cap",
+    )
     AssistantTrayLayout(
         modifier = modifier,
         horizontalPadding = horizontalPadding,
@@ -416,8 +439,10 @@ internal fun AssistantTrays(host: AssistantTaskHost, state: AssistantTrayState,
         verticalGap = verticalGap,
         cardPadding = cardPadding,
         minimumListHeight = minimumListHeight,
+        maximumCap = effectiveCap,
         maximumListHeight = { trayChromeHeight ->
-            maximumHeightForChrome?.invoke(trayChromeHeight) ?: maximumHeight()
+            val base = maximumHeightForChrome?.invoke(trayChromeHeight) ?: maximumHeight()
+            if (hasExpandedDecision && !imeOpen) maxOf(base, effectiveCap) else base
         },
     ) {
         state.expanded?.let { tray ->
@@ -503,7 +528,16 @@ internal fun AssistantTrays(host: AssistantTaskHost, state: AssistantTrayState,
                                     val row = progressByTodo[todo.id]
                                     val gate = todo.hold?.takeIf { it.unblock == HoldUnblock.User }?.gate
                                     when {
-                                        todo.ask?.outcome == "decide" -> TaskDecisionCard(todo, host, enabled) { openTask(host, todo) }
+                                        todo.ask?.outcome == "decide" -> TaskDecisionCard(
+                                            todo = todo,
+                                            host = host,
+                                            enabled = enabled,
+                                            onOpen = { openTask(host, todo) },
+                                            onExpandedChange = { isExpanded ->
+                                                if (isExpanded) expandedDecisions[todo.id] = true
+                                                else expandedDecisions.remove(todo.id)
+                                            },
+                                        )
                                         todo.reviewState == "user_check" && todo.ask?.askedAt?.isNotBlank() == true ->
                                             TaskOwnerDecision(todo, host, enabled = enabled, onOpen = { openTask(host, todo) })
                                         entry.status == TriageStatus.Failed || entry.status == TriageStatus.Interrupted ->
@@ -748,18 +782,20 @@ private inline fun AssistantTrayLayout(
     verticalGap: Dp,
     cardPadding: Dp,
     minimumListHeight: Dp,
+    maximumCap: Dp = AssistantTrayTokens.maximumHeight,
     noinline maximumListHeight: (Dp) -> Dp,
     content: @Composable () -> Unit,
 ) {
     val latestMax by rememberUpdatedState(maximumListHeight)
+    val latestCap by rememberUpdatedState(maximumCap)
     val policy = remember(
         horizontalPadding, expandedTopPadding, collapsedTopPadding, bottomPadding, verticalGap, cardPadding, minimumListHeight,
     ) {
         assistantTrayMeasurePolicy(
             horizontalPadding, expandedTopPadding, collapsedTopPadding, bottomPadding, verticalGap, cardPadding, minimumListHeight,
-        ) {
-            latestMax(it)
-        }
+            maximumCap = { latestCap },
+            maximumListHeight = { latestMax(it) },
+        )
     }
     Layout(content = content, modifier = modifier, measurePolicy = policy)
 }
@@ -772,6 +808,7 @@ private fun assistantTrayMeasurePolicy(
     verticalGap: Dp,
     cardPadding: Dp,
     minimumListHeight: Dp,
+    maximumCap: () -> Dp = { AssistantTrayTokens.maximumHeight },
     maximumListHeight: (Dp) -> Dp,
 ) = MeasurePolicy { measurables, constraints ->
     val horizontalPadPx = horizontalPadding.roundToPx()
@@ -810,7 +847,7 @@ private fun assistantTrayMeasurePolicy(
     if (cardIndex >= 0) {
         val cardGapPx = if (nonCardCount > 0) gapPx else 0
         val trayChromeHeightPx = nonCardHeight + expandedTopPadPx + bottomPadPx + cardGapPx + cardVertPadPx
-        val requestedCapPx = minOf(maximumListHeight(trayChromeHeightPx.toDp()), AssistantTrayTokens.maximumHeight)
+        val requestedCapPx = minOf(maximumListHeight(trayChromeHeightPx.toDp()), maximumCap())
             .roundToPx().coerceAtLeast(0)
         val constraintListRoomPx = if (constraints.hasBoundedHeight) {
             (constraints.maxHeight - trayChromeHeightPx).coerceAtLeast(0)

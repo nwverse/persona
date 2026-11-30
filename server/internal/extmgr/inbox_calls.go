@@ -121,6 +121,19 @@ func (h *Manager) inboxAppCall(ctx context.Context, p assistantwire.AppCall) (js
 		}
 	case assistantwire.AppInbox + " " + assistantwire.InboxMessagePolicy:
 		out = map[string]bool{"sender_identity": true}
+	case assistantwire.AppInbox + " " + assistantwire.InboxChatTitle:
+		var a assistantwire.InboxChatTitleParams
+		if err = json.Unmarshal(p.Params, &a); err == nil {
+			var res assistantwire.InboxChatTitleResult
+			if h.connectors != nil && h.connectors.Enabled(a.Source) {
+				if reader, ok := connector.ChatTitleReaderOf(h.connectorOf(a.Source)); ok {
+					if title, lookupErr := reader.ChatTitle(ctx, a.Target); lookupErr == nil {
+						res.Title = strings.TrimSpace(title)
+					}
+				}
+			}
+			out = res
+		}
 	case assistantwire.AppInbox + " " + assistantwire.InboxReplyMail:
 		var a struct {
 			assistantwire.InboxMailRef

@@ -343,6 +343,16 @@ func (in *fakeInbox) answer(ctx context.Context, p AppCall) (json.RawMessage, bo
 		out = sent
 	case assistantwire.InboxMessagePolicy:
 		out = map[string]bool{"sender_identity": true}
+	case assistantwire.InboxChatTitle:
+		var a assistantwire.InboxChatTitleParams
+		_ = json.Unmarshal(p.Params, &a)
+		var res assistantwire.InboxChatTitleResult
+		if reader, ok := connector.ChatTitleReaderOf(in.conn(a.Source)); ok {
+			if title, lookupErr := reader.ChatTitle(ctx, a.Target); lookupErr == nil {
+				res.Title = strings.TrimSpace(title)
+			}
+		}
+		out = res
 	case assistantwire.InboxSettle:
 		var a struct {
 			Source  string   `json:"source"`
