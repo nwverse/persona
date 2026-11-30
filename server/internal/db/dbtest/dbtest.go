@@ -100,8 +100,10 @@ func Own(ctx context.Context, base string) (string, func(), error) {
 		}
 		return base, func() { _ = admin.Close(context.Background()) }, nil // closing the session releases the lock
 	}
+	// The run's own database is made: the connection goes back until done needs one. Held for the whole run it was one
+	// idle connection per test binary, 20 to 30 of them in a deploy's test run, out of the slots the hub shares.
+	_ = admin.Close(ctx)
 	if err != nil {
-		_ = admin.Close(ctx)
 		return "", nil, fmt.Errorf("create database: %w", err)
 	}
 	own := *u
@@ -109,6 +111,10 @@ func Own(ctx context.Context, base string) (string, func(), error) {
 	return own.String(), func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
+		admin, err := pgx.Connect(ctx, base)
+		if err != nil {
+			return // the run's databases stay until a later run's sweep
+		}
 		drop(ctx, admin, name+"_manager")
 		for _, next := range madeNextTo(ctx, admin, name) {
 			drop(ctx, admin, next)
