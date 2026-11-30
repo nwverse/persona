@@ -307,9 +307,11 @@ func (s *Service) clearSupervisionHold(ctx context.Context, id string, endedAt t
 		return supervisionHold{}, err
 	}
 	h, held := b.holds[id]
+	if pending, ok := b.pendingHold[id]; ok && (endedAt.IsZero() || !pending.hold.At.After(endedAt)) {
+		delete(b.pendingHold, id)
+	}
 	if endedAt.IsZero() {
 		delete(b.sideLinks, id)
-		delete(b.pendingHold, id)
 	} else if h.At.After(endedAt) {
 		h, held = supervisionHold{}, false
 	}

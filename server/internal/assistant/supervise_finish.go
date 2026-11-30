@@ -144,9 +144,9 @@ func (s *Service) toolSupervisionFinish(ctx context.Context, self string, args j
 		b.mu.Lock()
 		hold = b.holds[key]
 		latest := b.pendingHold[key]
-		if current && !hold.active(time.Now()) && latest.hold.At.Equal(pending.hold.At) &&
-			latest.hold.Visible == pending.hold.Visible && latest.clientID == pending.clientID && latest.machine == pending.machine {
-			hold = pending.hold
+		if current && !hold.active(time.Now()) && latest.hold.active(time.Now()) &&
+			latest.hold.At.Equal(pending.hold.At) && latest.clientID == pending.clientID && latest.machine == pending.machine {
+			hold = latest.hold
 			b.holds[key] = hold
 			b.holdsDirty = true
 			if err := s.saveSupervisionHoldsLocked(ctx); err != nil {
@@ -156,6 +156,9 @@ func (s *Service) toolSupervisionFinish(ctx context.Context, self string, args j
 			}
 			delete(b.pendingHold, key)
 			defer s.publish(ctx)
+		}
+		if !hold.At.Equal(pending.hold.At) {
+			hold = supervisionHold{}
 		}
 	}
 	if !hold.active(time.Now()) || a.Visibility == "silent" && hold.Visible {
