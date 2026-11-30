@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -638,8 +639,9 @@ func (s *Service) confirmSuggestionReplyLocked(ctx context.Context, it *InboxIte
 		policySnap = finalSnap
 	}
 	var (
-		resolvedSender *assistantwire.InboxOutboundOption
-		resolvedSpec   inboxOutboundSpec
+		resolvedSender       *assistantwire.InboxOutboundOption
+		resolvedSpec         inboxOutboundSpec
+		selectedAlreadySaved bool
 	)
 	if in.SelectedSender != "" {
 		if len(g.Changes) > 0 || it.Mail != nil || g.MailTarget != nil {
@@ -660,25 +662,60 @@ func (s *Service) confirmSuggestionReplyLocked(ctx context.Context, it *InboxIte
 		if a != nil && (a.MentionsSet || len(a.Mentions) > 0) {
 			activeMentions = slices.Clone(a.Mentions)
 		}
-		b.mu.Unlock()
-		chosen, resolveErr := s.resolveSelectedInboxSender(ctx, spec, text, activeMentions, in.SelectedSender)
-		if resolveErr != nil {
-			b.mu.Lock()
-			var out InboxItem
-			if live := b.items[expectedID]; live != nil {
-				out = live.listed()
+		candClientID := ""
+		if a != nil {
+			candClientID = a.ClientID
+		} else {
+			candClientID = strings.ToLower(strings.TrimSpace(in.ClientID))
+			if !validClientID(candClientID) {
+				candClientID = namedClientID(fmt.Sprintf("suggestion\n%s\n%d", it.ID, g.Version))
 			}
-			b.mu.Unlock()
-			return out, resolveErr
 		}
-		if _, _, _, payloadErr := prepareInboxOutboundPayload(text, activeMentions, chosen.Connector); payloadErr != nil {
+		candSendID := replySendID(it.ID, text, candClientID, nil, activeMentions...)
+		b.mu.Unlock()
+		prevState, stateErr := s.userDirectSendState(ctx, candSendID)
+		if stateErr != nil {
 			b.mu.Lock()
 			var out InboxItem
 			if live := b.items[expectedID]; live != nil {
 				out = live.listed()
 			}
 			b.mu.Unlock()
-			return out, errInboxInvalidSender
+			return out, unrecordedSuggestionReply()
+		}
+		if prevState != "" && prevState != db.SendStateDelivered {
+			b.mu.Lock()
+			var out InboxItem
+			if live := b.items[expectedID]; live != nil {
+				out = live.listed()
+			}
+			b.mu.Unlock()
+			return out, unknownSuggestionReply()
+		}
+		var chosen assistantwire.InboxOutboundOption
+		if prevState == db.SendStateDelivered {
+			selectedAlreadySaved = true
+		} else {
+			var resolveErr error
+			chosen, resolveErr = s.resolveSelectedInboxSender(ctx, spec, text, activeMentions, in.SelectedSender)
+			if resolveErr != nil {
+				b.mu.Lock()
+				var out InboxItem
+				if live := b.items[expectedID]; live != nil {
+					out = live.listed()
+				}
+				b.mu.Unlock()
+				return out, resolveErr
+			}
+			if _, _, _, payloadErr := prepareInboxOutboundPayload(text, activeMentions, chosen.Connector); payloadErr != nil {
+				b.mu.Lock()
+				var out InboxItem
+				if live := b.items[expectedID]; live != nil {
+					out = live.listed()
+				}
+				b.mu.Unlock()
+				return out, errInboxInvalidSender
+			}
 		}
 		b.mu.Lock()
 		if b.items[expectedID] != it {
@@ -754,8 +791,10 @@ func (s *Service) confirmSuggestionReplyLocked(ctx context.Context, it *InboxIte
 			b.mu.Unlock()
 			return out, unknownSuggestionReply()
 		}
-		resolvedSender = &chosen
-		resolvedSpec = spec
+		if !selectedAlreadySaved {
+			resolvedSender = &chosen
+			resolvedSpec = spec
+		}
 	}
 	if a == nil {
 		id := strings.ToLower(strings.TrimSpace(in.ClientID))
@@ -818,14 +857,18 @@ func (s *Service) confirmSuggestionReplyLocked(ctx context.Context, it *InboxIte
 	}
 	sendCtx := context.WithValue(ctx, suggestionReplyOnly{}, a)
 	sendCtx = context.WithValue(sendCtx, suggestionReplyPolicyBeforeSend{}, cloneReplyPolicyForSend(freshCfg.ReplyPolicy))
-	if resolvedSender != nil {
+	if resolvedSender != nil || selectedAlreadySaved {
 		surface := inboxSurfaceSuggestion
 		if a.Conversation != nil {
 			surface = inboxSurfaceHandoff
 		} else if existing := inboxSelectedSenderFromCtx(ctx); existing != nil && existing.surface != "" {
 			surface = existing.surface
 		}
-		sendCtx = withResolvedInboxSender(sendCtx, in.SelectedSender, surface, resolvedSpec, *resolvedSender)
+		if resolvedSender != nil {
+			sendCtx = withResolvedInboxSender(sendCtx, in.SelectedSender, surface, resolvedSpec, *resolvedSender)
+		} else {
+			sendCtx = withInboxSelectedSender(sendCtx, in.SelectedSender, surface)
+		}
 	}
 	var err error
 	if target := a.Proposal.MailTarget; target != nil {

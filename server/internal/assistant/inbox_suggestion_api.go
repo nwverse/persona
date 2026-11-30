@@ -65,6 +65,10 @@ func (s *Service) inboxSuggestionRoutes() {
 			apierr.Write(w, http.StatusBadRequest, i18n.ErrEnglish("inbox-errors.suggestion_action"))
 			return
 		}
+		if in.SelectedSender != "" && !ownFullDevice(r) {
+			apierr.Write(w, http.StatusForbidden, errAnswerOnly)
+			return
+		}
 		it, err := s.actOnSuggestion(r.Context(), r.PathValue("id"), in, fullRole(r))
 		l := i18n.OfWriter(w)
 		switch {

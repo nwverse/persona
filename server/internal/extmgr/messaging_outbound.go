@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -31,6 +32,20 @@ const (
 	maxMessagingMentionRefBytes   = 128
 	maxMessagingMentionNameRunes  = 80
 	maxMessagingSenderKeyBytes    = 200
+)
+
+var (
+	// messagingRawAtTagRe rejects any raw <at ...> or </at> XML markup in
+	// user-supplied text so untrusted markup can never smuggle <at user_id="all">
+	// into lark-cli or leak raw XML to external plugins.
+	messagingRawAtTagRe = lazyre.New(`(?i)<\s*/?\s*at(?:\s|/|>|$)`)
+
+	messagingFenceOpenRe  = lazyre.New("^\\s*```")
+	messagingFenceCloseRe = lazyre.New("^\\s*```\\s*$")
+
+	// messagingNonFencedSkipRe skips inline code spans, Markdown HTTP(S) links,
+	// and bare HTTP(S) URLs so @Name mentions are matched strictly in prose.
+	messagingNonFencedSkipRe = lazyre.New("`[^`\\r\\n]+`|\\[[^\\]\\r\\n]+\\]\\((?i:https?)://[^\\s<>()]+\\)|(?i:https?)://[^\\s<>()]+")
 )
 
 type messagingSendersResponse struct {
@@ -53,13 +68,17 @@ type messagingOutboundResponse struct {
 	MessageRefAlias string                        `json:"message_id,omitempty"`
 	Already         bool                          `json:"already,omitempty"`
 	Outcome         connectorwire.OutboundOutcome `json:"outcome"`
-	Connector       string                        `json:"connector"`
+	Connector       string                        `json:"connector,omitempty"`
 	LedgerRow       int64                         `json:"ledger_row,omitempty"`
 }
 
 type messagingOutboundAuditStore interface {
 	sendStore
 	RecordSentAsUser(ctx context.Context, s db.SentAsUser) (int64, error)
+}
+
+type messagingSendStateReader interface {
+	SendState(ctx context.Context, id string) (string, error)
 }
 
 type messagingOutboundSettlementStore interface {
@@ -72,6 +91,7 @@ type messagingOutboundOutcomeStore interface {
 
 var (
 	_ messagingOutboundAuditStore      = (*db.DB)(nil)
+	_ messagingSendStateReader         = (*db.DB)(nil)
 	_ messagingOutboundSettlementStore = (*db.DB)(nil)
 	_ messagingOutboundOutcomeStore    = (*db.DB)(nil)
 )
@@ -97,6 +117,24 @@ func messagingOptionMatchesAccount(optionKey, account string) bool {
 		return false
 	}
 	return optionKey == account || optionKey == "acct:"+account || strings.HasPrefix(optionKey, "acct:"+account+":")
+}
+
+// enforceMessagingCrossChannelThreadGuard marks cross-connector options
+// disabled when replying inside a thread whose reply_to belongs to source, so
+// GET /senders surfaces the disabled reason and POST /outbound rejects with
+// 400 before claiming or recording a SentAsUser row.
+func enforceMessagingCrossChannelThreadGuard(opts []assistantwire.InboxOutboundOption, source string, replyInThread bool, lang i18n.Lang) {
+	if !replyInThread || source == "" {
+		return
+	}
+	reason := i18n.T(lang, "assistant-outbound.larkcli_cross_channel_thread_unsupported")
+	for i := range opts {
+		if opts[i].Connector != source && !opts[i].Disabled {
+			opts[i].Disabled = true
+			opts[i].UnavailableReason = reason
+			opts[i].Hint = ""
+		}
+	}
 }
 
 // chooseMessagingDefaultSender selects the initial default sender for a
@@ -190,7 +228,7 @@ func validateMessagingOutboundPath(r *http.Request) (source, convID string, ok b
 }
 
 func parseMessagingThreadParam(raw string) (bool, bool) {
-	switch strings.TrimSpace(raw) {
+	switch raw {
 	case "", "0", "false":
 		return false, true
 	case "1", "true":
@@ -203,9 +241,8 @@ func parseMessagingThreadParam(raw string) (bool, bool) {
 // serveMessagingSenders handles
 // GET /api/v1/messaging/{source}/conversations/{id}/senders.
 func (h *Manager) serveMessagingSenders(w http.ResponseWriter, r *http.Request) {
-	p := principalOf(r.Context())
-	if p.Role != roleFull || p.Extension != "" {
-		writeErr(w, http.StatusForbidden, errors.New("only a full credential may inspect messaging senders"))
+	if !byUsersOwnHand(r.Context()) {
+		writeErrCode(w, http.StatusForbidden, codeMessagingWriteNeedsDevice, errMessagingWriteNeedsDevice)
 		return
 	}
 	source, convID, ok := validateMessagingOutboundPath(r)
@@ -214,18 +251,20 @@ func (h *Manager) serveMessagingSenders(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	q := r.URL.Query()
-	account := strings.TrimSpace(q.Get("account"))
-	if account != "" {
-		account = sanitizeOutboundSourceAccount(account)
-		if account == "" {
+	rawAccount := q.Get("account")
+	account := ""
+	if rawAccount != "" {
+		account = sanitizeOutboundSourceAccount(rawAccount)
+		if account == "" || account != rawAccount {
 			writeErrCode(w, http.StatusBadRequest, "bad_request", errors.New("invalid account parameter"))
 			return
 		}
 	}
-	replyTo := strings.TrimSpace(q.Get("reply_to"))
-	if replyTo != "" {
-		replyTo = sanitizeOutboundReplyTo(replyTo)
-		if replyTo == "" {
+	rawReplyTo := q.Get("reply_to")
+	replyTo := ""
+	if rawReplyTo != "" {
+		replyTo = sanitizeOutboundReplyTo(rawReplyTo)
+		if replyTo == "" || replyTo != rawReplyTo {
 			writeErrCode(w, http.StatusBadRequest, "bad_request", errors.New("invalid reply_to parameter"))
 			return
 		}
@@ -233,6 +272,10 @@ func (h *Manager) serveMessagingSenders(w http.ResponseWriter, r *http.Request) 
 	replyInThread, threadOK := parseMessagingThreadParam(q.Get("thread"))
 	if !threadOK {
 		writeErrCode(w, http.StatusBadRequest, "bad_request", errors.New("thread must be 0 or 1"))
+		return
+	}
+	if replyInThread && replyTo == "" {
+		writeErrCode(w, http.StatusBadRequest, "bad_request", errors.New("reply_to is required when thread is true"))
 		return
 	}
 	ownerIdentity := h.messagingOwnerOutboundIdentity(r.Context())
@@ -248,40 +291,60 @@ func (h *Manager) serveMessagingSenders(w http.ResponseWriter, r *http.Request) 
 		writeErrCode(w, http.StatusBadRequest, "bad_request", err)
 		return
 	}
+	enforceMessagingCrossChannelThreadGuard(res.Options, source, replyInThread, i18n.OfWriter(w))
 	writeJSON(w, messagingSendersResponse{
 		Options:       toMessagingProtoSenderOptions(res.Options),
 		DefaultSender: chooseMessagingDefaultSender(res.Options, source, account, ownerIdentity),
 	})
 }
 
-func sanitizeMessagingMentions(raw []connectorwire.OutboundMention) ([]connectorwire.OutboundMention, error) {
+type validatedMessagingMention struct {
+	ref       string
+	name      string
+	larkCanon string
+}
+
+func sanitizeMessagingMentions(raw []connectorwire.OutboundMention) ([]validatedMessagingMention, error) {
 	if len(raw) == 0 {
 		return nil, nil
 	}
 	if len(raw) > maxMessagingOutboundMentions {
 		return nil, errors.New("too many mentions")
 	}
-	out := make([]connectorwire.OutboundMention, 0, len(raw))
-	seen := make(map[string]struct{}, len(raw))
+	out := make([]validatedMessagingMention, 0, len(raw))
+	byRef := make(map[string]string, len(raw))
+	byName := make(map[string]string, len(raw))
 	for _, m := range raw {
 		ref := sanitizeOutboundNoSpaceToken(m.Ref, maxMessagingMentionRefBytes)
-		if ref == "" {
+		if ref == "" || ref != m.Ref {
 			return nil, errors.New("invalid mention ref")
 		}
-		if !utf8.ValidString(m.Name) {
+		if m.Name == "" || strings.TrimSpace(m.Name) != m.Name || !utf8.ValidString(m.Name) ||
+			strings.Contains(m.Name, "@") || utf8.RuneCountInString(m.Name) > maxMessagingMentionNameRunes ||
+			hasUnsafeMessagingMentionName(m.Name) {
 			return nil, errors.New("invalid mention name")
 		}
-		name := strings.TrimSpace(m.Name)
-		if name != "" {
-			if utf8.RuneCountInString(name) > maxMessagingMentionNameRunes || hasUnsafeMessagingMentionName(name) {
-				return nil, errors.New("invalid mention name")
-			}
+		canon, isLark := validLarkCLIMentionRef(ref)
+		dedupeKey := ref
+		if isLark {
+			dedupeKey = canon
 		}
-		if _, dup := seen[ref]; dup {
+		if prevName, exists := byRef[dedupeKey]; exists {
+			if prevName != m.Name {
+				return nil, errors.New("conflicting mention names for ref")
+			}
 			continue
 		}
-		seen[ref] = struct{}{}
-		out = append(out, connectorwire.OutboundMention{Ref: ref, Name: name})
+		if prevRef, exists := byName[m.Name]; exists && prevRef != dedupeKey {
+			return nil, errors.New("conflicting mention refs for name")
+		}
+		byRef[dedupeKey] = m.Name
+		byName[m.Name] = dedupeKey
+		vm := validatedMessagingMention{ref: ref, name: m.Name}
+		if isLark {
+			vm.larkCanon = canon
+		}
+		out = append(out, vm)
 	}
 	return out, nil
 }
@@ -328,58 +391,144 @@ func isMessagingMentionBoundary(rest string) bool {
 	return !(unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' || r == '-')
 }
 
-// formatMessagingTextForLarkCLI rewrites matched @Name mentions with validated
-// ou_/all refs into XML-escaped <at user_id="...">...</at> tags for lark-cli.
-func formatMessagingTextForLarkCLI(text string, mentions []connectorwire.OutboundMention) string {
-	if len(mentions) == 0 || !strings.ContainsRune(text, '@') {
-		return text
-	}
-	type entry struct {
-		name string
-		tag  string
-	}
-	var list []entry
-	for _, m := range mentions {
-		if m.Name == "" || strings.Contains(m.Name, "@") {
-			continue
+type messagingRawLine struct {
+	start int
+	end   int
+	body  string
+}
+
+func splitMessagingLines(text string) []messagingRawLine {
+	var lines []messagingRawLine
+	for start := 0; start < len(text); {
+		i := start
+		for i < len(text) && text[i] != '\n' && text[i] != '\r' {
+			i++
 		}
-		canon, ok := validLarkCLIMentionRef(m.Ref)
-		if !ok {
-			continue
+		if i >= len(text) {
+			lines = append(lines, messagingRawLine{start: start, end: len(text), body: text[start:]})
+			break
 		}
-		list = append(list, entry{
-			name: m.Name,
-			tag:  `<at user_id="` + canon + `">` + messagingXMLEscaper.Replace(m.Name) + `</at>`,
-		})
+		next := i + 1
+		if text[i] == '\r' && i+1 < len(text) && text[i+1] == '\n' {
+			next = i + 2
+		}
+		lines = append(lines, messagingRawLine{start: start, end: next, body: text[start:i]})
+		start = next
 	}
-	if len(list) == 0 {
-		return text
+	return lines
+}
+
+type messagingSpan struct {
+	start int
+	end   int
+}
+
+func findMessagingProtectedSpans(text string) []messagingSpan {
+	if text == "" {
+		return nil
 	}
-	sort.SliceStable(list, func(i, j int) bool {
-		return len(list[i].name) > len(list[j].name)
-	})
-	var b strings.Builder
-	b.Grow(len(text))
-	for i := 0; i < len(text); {
-		if text[i] == '@' && (i == 0 || !isMessagingEmailLocalChar(text[i-1])) {
-			rest := text[i+1:]
-			matched := false
-			for _, e := range list {
-				if strings.HasPrefix(rest, e.name) && isMessagingMentionBoundary(rest[len(e.name):]) {
-					b.WriteString(e.tag)
-					i += 1 + len(e.name)
-					matched = true
-					break
-				}
+	lines := splitMessagingLines(text)
+	var spans []messagingSpan
+	scanNonFenced := func(chunkStart, chunkEnd int) {
+		if chunkEnd <= chunkStart {
+			return
+		}
+		for _, loc := range messagingNonFencedSkipRe.FindAllStringIndex(text[chunkStart:chunkEnd], -1) {
+			spans = append(spans, messagingSpan{start: chunkStart + loc[0], end: chunkStart + loc[1]})
+		}
+	}
+	chunkStart := 0
+	for i := 0; i < len(lines); {
+		if messagingFenceOpenRe.MatchString(lines[i].body) {
+			j := i + 1
+			for j < len(lines) && !messagingFenceCloseRe.MatchString(lines[j].body) {
+				j++
 			}
-			if matched {
+			if j < len(lines) {
+				scanNonFenced(chunkStart, lines[i].start)
+				spans = append(spans, messagingSpan{start: lines[i].start, end: lines[j].end})
+				chunkStart = lines[j].end
+				i = j + 1
 				continue
 			}
 		}
-		b.WriteByte(text[i])
 		i++
 	}
-	return b.String()
+	scanNonFenced(chunkStart, len(text))
+	return spans
+}
+
+// scanMessagingProseMentions performs a single-pass prose scan over text,
+// skipping fenced code blocks, inline code spans, Markdown HTTP(S) links, bare
+// HTTP(S) URLs, and email addresses. Only prose-matched mentions survive (never
+// prepended). When emitLarkXML is true, valid ou_/all mentions become
+// XML-escaped <at user_id="...">...</at> tags.
+func scanMessagingProseMentions(text string, mentions []validatedMessagingMention, emitLarkXML bool) (string, []connectorwire.OutboundMention) {
+	if len(mentions) == 0 || !strings.ContainsRune(text, '@') {
+		return text, nil
+	}
+	candidates := append([]validatedMessagingMention(nil), mentions...)
+	sort.SliceStable(candidates, func(i, j int) bool {
+		return len(candidates[i].name) > len(candidates[j].name)
+	})
+	spans := findMessagingProtectedSpans(text)
+	var (
+		b       strings.Builder
+		matched []connectorwire.OutboundMention
+		seen    = map[string]struct{}{}
+	)
+	b.Grow(len(text))
+
+	scanChunk := func(chunkStart, chunkEnd int) {
+		for i := chunkStart; i < chunkEnd; {
+			if text[i] == '@' && (i == 0 || !isMessagingEmailLocalChar(text[i-1])) {
+				rest := text[i+1 : chunkEnd]
+				hit := false
+				for _, c := range candidates {
+					if strings.HasPrefix(rest, c.name) && isMessagingMentionBoundary(rest[len(c.name):]) {
+						if emitLarkXML {
+							if c.larkCanon != "" {
+								b.WriteString(`<at user_id="` + c.larkCanon + `">` + messagingXMLEscaper.Replace(c.name) + `</at>`)
+								if _, dup := seen[c.larkCanon]; !dup {
+									seen[c.larkCanon] = struct{}{}
+									matched = append(matched, connectorwire.OutboundMention{Ref: c.larkCanon, Name: c.name})
+								}
+							} else {
+								b.WriteString(text[i : i+1+len(c.name)])
+							}
+						} else {
+							b.WriteString(text[i : i+1+len(c.name)])
+							if _, dup := seen[c.ref]; !dup {
+								seen[c.ref] = struct{}{}
+								matched = append(matched, connectorwire.OutboundMention{Ref: c.ref, Name: c.name})
+							}
+						}
+						i += 1 + len(c.name)
+						hit = true
+						break
+					}
+				}
+				if hit {
+					continue
+				}
+			}
+			b.WriteByte(text[i])
+			i++
+		}
+	}
+
+	pos := 0
+	for _, sp := range spans {
+		if sp.start > pos {
+			scanChunk(pos, sp.start)
+		}
+		b.WriteString(text[sp.start:sp.end])
+		pos = sp.end
+	}
+	if pos < len(text) {
+		scanChunk(pos, len(text))
+	}
+	return b.String(), matched
 }
 
 func messagingOutboundRequestKey(source, convID, clientID string) string {
@@ -390,9 +539,9 @@ func messagingOutboundRequestKey(source, convID, clientID string) string {
 // serveMessagingOutbound handles
 // POST /api/v1/messaging/{source}/conversations/{id}/outbound.
 // Strictly gated by refuseMessagingWrite (user's own signed-in device only),
-// live server-side prepare whitelist validation, single-channel dispatch with
-// zero fallback, and atomic SentAsUser + sent_messages settlement for recall
-// parity.
+// pre-prepare persistent receipt check, live server-side prepare whitelist
+// validation, single-channel dispatch with zero fallback, and atomic
+// SentAsUser + sent_messages settlement for recall parity.
 func (h *Manager) serveMessagingOutbound(w http.ResponseWriter, r *http.Request) {
 	if refuseMessagingWrite(w, r) {
 		return
@@ -422,24 +571,28 @@ func (h *Manager) serveMessagingOutbound(w http.ResponseWriter, r *http.Request)
 		writeErrCode(w, http.StatusBadRequest, "bad_request", errors.New("text must be non-empty UTF-8 within 16000 bytes"))
 		return
 	}
+	if messagingRawAtTagRe.MatchString(in.Text) {
+		writeErrCode(w, http.StatusBadRequest, "bad_request", errors.New("raw <at> markup is not allowed in outbound message text"))
+		return
+	}
 	rawClientID := in.ClientKey
 	clientID := sanitizeOutboundNoSpaceToken(rawClientID, maxMessagingOutboundClientLen)
 	if clientID == "" || clientID != rawClientID {
 		writeErrCode(w, http.StatusBadRequest, "bad_request", errors.New("client_id is required"))
 		return
 	}
-	account := strings.TrimSpace(in.Account)
-	if account != "" {
-		account = sanitizeOutboundSourceAccount(account)
-		if account == "" {
+	account := ""
+	if in.Account != "" {
+		account = sanitizeOutboundSourceAccount(in.Account)
+		if account == "" || account != in.Account {
 			writeErrCode(w, http.StatusBadRequest, "bad_request", errors.New("invalid account"))
 			return
 		}
 	}
-	replyTo := strings.TrimSpace(in.ReplyTo)
-	if replyTo != "" {
-		replyTo = sanitizeOutboundReplyTo(replyTo)
-		if replyTo == "" {
+	replyTo := ""
+	if in.ReplyTo != "" {
+		replyTo = sanitizeOutboundReplyTo(in.ReplyTo)
+		if replyTo == "" || replyTo != in.ReplyTo {
 			writeErrCode(w, http.StatusBadRequest, "bad_request", errors.New("invalid reply_to"))
 			return
 		}
@@ -448,19 +601,65 @@ func (h *Manager) serveMessagingOutbound(w http.ResponseWriter, r *http.Request)
 		writeErrCode(w, http.StatusBadRequest, "bad_request", errors.New("reply_to is required when thread is true"))
 		return
 	}
-	cleanMentions, err := sanitizeMessagingMentions(in.Mentions)
+	validatedMentions, err := sanitizeMessagingMentions(in.Mentions)
 	if err != nil {
 		writeErrCode(w, http.StatusBadRequest, "bad_request", err)
 		return
 	}
 
+	st, ok := h.store.(messagingOutboundAuditStore)
+	if !ok {
+		writeErrorBody(w, http.StatusServiceUnavailable, map[string]any{
+			"code":      assistantwire.CodeInboxSendUnrecorded,
+			"error":     i18n.T(lang, "inbox-errors.send_unrecorded"),
+			"delivered": "none",
+			"retryable": true,
+		})
+		return
+	}
+
+	requestKey := messagingOutboundRequestKey(source, convID, clientID)
+	claimKey := "messaging-outbound:" + requestKey
+	// Check existing persistent send receipt BEFORE running outboundPrepare so a
+	// previously delivered or uncertain intent is never misreported as
+	// delivered: "none" when a sender later becomes unavailable or changes.
+	if sr, ok := h.store.(messagingSendStateReader); ok {
+		prevState, stateErr := sr.SendState(r.Context(), claimKey)
+		if stateErr != nil {
+			writeErrorBody(w, http.StatusServiceUnavailable, map[string]any{
+				"code":      assistantwire.CodeInboxSendUnrecorded,
+				"error":     i18n.T(lang, "inbox-errors.send_unrecorded"),
+				"delivered": "none",
+				"retryable": true,
+			})
+			return
+		}
+		if prevState == db.SendStateDelivered {
+			writeJSON(w, messagingOutboundResponse{
+				Already: true,
+				Outcome: connectorwire.OutboundOutcomeAlreadyDelivered,
+			})
+			return
+		}
+		if prevState != "" {
+			writeErrorBody(w, http.StatusBadGateway, map[string]any{
+				"code":      assistantwire.CodeAssistantInDoubt,
+				"error":     i18n.T(lang, "rpc-errors.in_doubt"),
+				"delivered": "unknown",
+				"retryable": false,
+			})
+			return
+		}
+	}
+
+	_, prepareMentions := scanMessagingProseMentions(in.Text, validatedMentions, false)
 	// Live server-side whitelist verification before claiming send or calling transport.
 	ownerIdentity := h.messagingOwnerOutboundIdentity(r.Context())
 	prep, err := h.outboundPrepare(r.Context(), assistantwire.InboxOutboundPrepareParams{
 		Channel:         source,
 		Target:          convID,
 		Text:            in.Text,
-		Mentions:        cleanMentions,
+		Mentions:        prepareMentions,
 		DefaultIdentity: connectorwire.OutboundIdentity(ownerIdentity),
 		ReplyTo:         replyTo,
 		ReplyInThread:   in.Thread,
@@ -475,6 +674,7 @@ func (h *Manager) serveMessagingOutbound(w http.ResponseWriter, r *http.Request)
 		})
 		return
 	}
+	enforceMessagingCrossChannelThreadGuard(prep.Options, source, in.Thread, lang)
 	var chosen *assistantwire.InboxOutboundOption
 	for i := range prep.Options {
 		if prep.Options[i].Key == in.SelectedSender {
@@ -492,28 +692,12 @@ func (h *Manager) serveMessagingOutbound(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	sendText := in.Text
-	if chosen.Connector == "larkcli" {
-		sendText = formatMessagingTextForLarkCLI(in.Text, cleanMentions)
-		if len(sendText) > maxMessagingOutboundTextBytes {
-			writeErrCode(w, http.StatusBadRequest, "bad_request", errors.New("formatted message exceeds 16000 bytes"))
-			return
-		}
-	}
-
-	st, ok := h.store.(messagingOutboundAuditStore)
-	if !ok {
-		writeErrorBody(w, http.StatusServiceUnavailable, map[string]any{
-			"code":      assistantwire.CodeInboxSendUnrecorded,
-			"error":     i18n.T(lang, "inbox-errors.send_unrecorded"),
-			"delivered": "none",
-			"retryable": true,
-		})
+	sendText, survivingMentions := scanMessagingProseMentions(in.Text, validatedMentions, chosen.Connector == "larkcli")
+	if len(sendText) > maxMessagingOutboundTextBytes {
+		writeErrCode(w, http.StatusBadRequest, "bad_request", errors.New("formatted message exceeds 16000 bytes"))
 		return
 	}
 
-	requestKey := messagingOutboundRequestKey(source, convID, clientID)
-	claimKey := "messaging-outbound:" + requestKey
 	state, err := st.ClaimSend(r.Context(), claimKey, "messaging", source+"/"+convID)
 	if err != nil {
 		writeErrorBody(w, http.StatusServiceUnavailable, map[string]any{
@@ -526,9 +710,8 @@ func (h *Manager) serveMessagingOutbound(w http.ResponseWriter, r *http.Request)
 	}
 	if state == db.SendStateDelivered {
 		writeJSON(w, messagingOutboundResponse{
-			Already:   true,
-			Outcome:   connectorwire.OutboundOutcomeAlreadyDelivered,
-			Connector: chosen.Connector,
+			Already: true,
+			Outcome: connectorwire.OutboundOutcomeAlreadyDelivered,
 		})
 		return
 	}
@@ -573,7 +756,9 @@ func (h *Manager) serveMessagingOutbound(w http.ResponseWriter, r *http.Request)
 		LetThrough: marshal(through),
 	})
 	if err != nil {
-		_ = st.SettleSend(context.WithoutCancel(r.Context()), claimKey, "")
+		relCtx, relCancel := context.WithTimeout(context.WithoutCancel(r.Context()), 10*time.Second)
+		_ = st.SettleSend(relCtx, claimKey, "")
+		relCancel()
 		writeErrorBody(w, http.StatusServiceUnavailable, map[string]any{
 			"code":      assistantwire.CodeInboxSendUnrecorded,
 			"error":     i18n.T(lang, "inbox-errors.send_unrecorded"),
@@ -600,7 +785,7 @@ func (h *Manager) serveMessagingOutbound(w http.ResponseWriter, r *http.Request)
 		Target:         dispatchTarget,
 		ResolvedTarget: chosen.ResolvedTarget,
 		Text:           sendText,
-		Mentions:       cleanMentions,
+		Mentions:       survivingMentions,
 		ReplyTo:        sendReplyTo,
 		ReplyInThread:  in.Thread,
 	})

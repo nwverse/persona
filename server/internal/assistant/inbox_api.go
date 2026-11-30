@@ -180,6 +180,10 @@ func (s *Service) inboxRoutes() {
 			}
 		}
 		if in.SelectedSender != "" {
+			if !ownFullDevice(r) {
+				apierr.Write(w, http.StatusForbidden, i18n.ErrEnglish("inbox-errors.reply_text_only"))
+				return
+			}
 			if len(in.Changes) > 0 || !validSelectedSenderKey(in.SelectedSender) || !utf8.ValidString(in.Text) || len(strings.TrimSpace(in.Text)) > maxOutboundMessageBytes {
 				apierr.WriteBody(w, http.StatusBadRequest, map[string]any{
 					"code":      "invalid_sender_selection",

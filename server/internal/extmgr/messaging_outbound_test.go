@@ -48,6 +48,15 @@ func (s *messagingOutboundTestStore) ClaimSend(_ context.Context, id, _, _ strin
 	return "", nil
 }
 
+func (s *messagingOutboundTestStore) SendState(_ context.Context, id string) (string, error) {
+	s.claimMu.Lock()
+	defer s.claimMu.Unlock()
+	if s.claimErr != nil {
+		return "", s.claimErr
+	}
+	return s.claims[id], nil
+}
+
 func (s *messagingOutboundTestStore) SettleSend(_ context.Context, id, state string) error {
 	s.claimMu.Lock()
 	defer s.claimMu.Unlock()
@@ -363,6 +372,27 @@ func TestMessagingSendersRouteFanoutDefaultAndValidation(t *testing.T) {
 		if code, _ := call(t, mux, "GET", "/api/v1/messaging/lark/conversations/700123456/senders", watch, ""); code != http.StatusForbidden {
 			t.Fatalf("answer-only senders status = %d, want 403", code)
 		}
+		// Master token, pairing token, extension, and missing principal are all refused 403 on GET /senders.
+		for _, tc := range []struct {
+			name string
+			p    *principal
+		}{
+			{"hub master owner", &principal{Role: roleFull, Owner: true}},
+			{"hub master", &principal{Role: roleFull}},
+			{"pairing token", &principal{ID: "pair_1", Role: roleFull, Paired: true}},
+			{"extension claiming full", &principal{ID: "ext_1", Role: roleFull, Extension: "example"}},
+			{"missing principal", nil},
+		} {
+			r := httptest.NewRequest(http.MethodGet, "/api/v1/messaging/lark/conversations/700123456/senders", nil)
+			if tc.p != nil {
+				r = r.WithContext(withPrincipal(r.Context(), *tc.p))
+			}
+			w := httptest.NewRecorder()
+			h.apiMux.ServeHTTP(w, r)
+			if w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), codeMessagingWriteNeedsDevice) {
+				t.Fatalf("%s senders status = %d body = %s, want 403 %s", tc.name, w.Code, w.Body.String(), codeMessagingWriteNeedsDevice)
+			}
+		}
 		r := httptest.NewRequest(http.MethodGet, "/api/v1/messaging/lark/conversations/700123456/senders", nil)
 		r.Header.Set("X-Persona-Role", roleFull)
 		r.Header.Set("X-Persona-Device", "ext_1")
@@ -374,8 +404,20 @@ func TestMessagingSendersRouteFanoutDefaultAndValidation(t *testing.T) {
 		}
 		for _, badPath := range []string{
 			"/api/v1/messaging/lark/conversations/700123456/senders?thread=maybe",
+			"/api/v1/messaging/lark/conversations/700123456/senders?thread=1",
+			"/api/v1/messaging/lark/conversations/700123456/senders?reply_to=700999&thread=%0a1",
+			"/api/v1/messaging/lark/conversations/700123456/senders?reply_to=700999&thread=1%0d",
 			"/api/v1/messaging/lark/conversations/700123456/senders?account=bad%20acct",
+			"/api/v1/messaging/lark/conversations/700123456/senders?account=../2",
+			"/api/v1/messaging/lark/conversations/700123456/senders?account=1/2",
+			"/api/v1/messaging/lark/conversations/700123456/senders?account=1%3Fa%3Db",
+			"/api/v1/messaging/lark/conversations/700123456/senders?account=1%23frag",
+			"/api/v1/messaging/lark/conversations/700123456/senders?account=%202",
+			"/api/v1/messaging/lark/conversations/700123456/senders?account=2%0a",
 			"/api/v1/messaging/lark/conversations/700123456/senders?reply_to=bad%20id",
+			"/api/v1/messaging/lark/conversations/700123456/senders?reply_to=../m1",
+			"/api/v1/messaging/lark/conversations/700123456/senders?reply_to=m1/m2",
+			"/api/v1/messaging/lark/conversations/700123456/senders?reply_to=%0am1",
 			"/api/v1/messaging/lark/conversations/bad..id/senders",
 		} {
 			if code, _ := call(t, mux, "GET", badPath, phone, ""); code != http.StatusBadRequest {
@@ -639,18 +681,27 @@ func TestMessagingOutboundWhitelistDispatchIdempotencyAndZeroFallback(t *testing
 				cliSent[len(cliSent)-2].RequestKey, cliSent[len(cliSent)-1].RequestKey)
 		}
 
-		// 3) Repeat SAME client_id (even with another valid sender) -> already=true, zero second send.
+		// 3) Repeat SAME client_id (even with another valid sender) -> already=true, zero second send, no mismatched connector.
 		repeatBody := `{"selected_sender":"lark:acct:2:user","text":"Switch test","client_id":"cid-switch-1"}`
 		code, out = call(t, mux, "POST", "/api/v1/messaging/lark/conversations/700123456/outbound", phone, repeatBody)
 		if code != http.StatusOK || out["already"] != true || out["outcome"] != "already_delivered" {
 			t.Fatalf("repeat after delivery = %d %v", code, out)
 		}
+		if gotConn, _ := out["connector"].(string); gotConn != "" {
+			t.Fatalf("repeat after delivery must not misattribute switched connector, got %q", gotConn)
+		}
 		if len(larkPlug.sentCopy()) != beforePlug {
 			t.Fatalf("repeat after delivery must not send via switched connector")
 		}
+		// 4) Repeat SAME client_id even when selected_sender is now disabled -> still already=true (NOT 400 delivered:none).
+		disabledRepeat := `{"selected_sender":"lark:acct:3:user","text":"Switch test","client_id":"cid-switch-1"}`
+		code, out = call(t, mux, "POST", "/api/v1/messaging/lark/conversations/700123456/outbound", phone, disabledRepeat)
+		if code != http.StatusOK || out["already"] != true || out["outcome"] != "already_delivered" {
+			t.Fatalf("repeat after delivery with disabled sender = %d %v", code, out)
+		}
 	})
 
-	t.Run("unknown outcome locks claim against retry or sender switch", func(t *testing.T) {
+	t.Run("unknown outcome locks claim against retry or disabled sender switch before prepare", func(t *testing.T) {
 		mu.Lock()
 		userOutcome = connector.OutboundOutcomeUnknown
 		userSendErr = errors.New("network dropped")
@@ -668,14 +719,172 @@ func TestMessagingOutboundWhitelistDispatchIdempotencyAndZeroFallback(t *testing
 		if code != http.StatusBadGateway || out["code"] != "assistant_in_doubt" || out["delivered"] != "unknown" || out["retryable"] != false {
 			t.Fatalf("unknown send = %d %v", code, out)
 		}
-		// Switching sender with same client_id MUST stay locked (assistant_in_doubt, zero second transport call).
-		retryBody := `{"selected_sender":"lark:acct:2:user","text":"Uncertain send","client_id":"cid-unknown-1"}`
-		code, out = call(t, mux, "POST", "/api/v1/messaging/lark/conversations/700123456/outbound", phone, retryBody)
-		if code != http.StatusBadGateway || out["code"] != "assistant_in_doubt" || out["delivered"] != "unknown" {
-			t.Fatalf("retry after unknown = %d %v", code, out)
+		// Switching sender (even to a disabled sender) while unknown MUST stay assistant_in_doubt, never 400 delivered:none.
+		for _, retryBody := range []string{
+			`{"selected_sender":"lark:acct:2:user","text":"Uncertain send","client_id":"cid-unknown-1"}`,
+			`{"selected_sender":"lark:acct:3:user","text":"Uncertain send","client_id":"cid-unknown-1"}`,
+		} {
+			code, out = call(t, mux, "POST", "/api/v1/messaging/lark/conversations/700123456/outbound", phone, retryBody)
+			if code != http.StatusBadGateway || out["code"] != "assistant_in_doubt" || out["delivered"] != "unknown" {
+				t.Fatalf("retry after unknown (%s) = %d %v", retryBody, code, out)
+			}
 		}
 		if len(larkPlug.sentCopy()) != beforePlug {
 			t.Fatalf("retry after unknown must never invoke another connector")
+		}
+	})
+}
+
+func TestMessagingOutboundMentionSmugglingProseOnlyAndCrossChannelThreadGuard(t *testing.T) {
+	// Deliberately build a buggy plugin that fails to disable itself on cross-channel thread replies,
+	// proving enforceMessagingCrossChannelThreadGuard disables it fail-closed before SentAsUser insert.
+	larkPlug := &recallableOutboundConnector{
+		testOutboundConnector: &testOutboundConnector{
+			id: "lark", name: "Lark Plugin",
+			caps: []connector.Capability{connector.CapOutboundSend},
+			prepareFn: func(_ context.Context, req connector.OutboundPrepare) (connector.OutboundPrepareResult, error) {
+				return connector.OutboundPrepareResult{
+					Supported:       true,
+					CanonicalTarget: "oc_example_chat",
+					Options: []connector.OutboundOption{{
+						OptionKey:      "acct:2:user",
+						Label:          "Alice (Work)",
+						Identity:       connector.OutboundIdentityUser,
+						ChatScope:      connector.OutboundChatScopeGroup,
+						ResolvedTarget: req.Target,
+					}},
+				}, nil
+			},
+			sendFn: func(_ context.Context, _ connector.OutboundSend) (connector.OutboundSendResult, error) {
+				return connector.OutboundSendResult{
+					Outcome:      connector.OutboundOutcomeSent,
+					MessageRef:   "700777111",
+					RecallAction: "outbound_send",
+				}, nil
+			},
+		},
+		recallAction: "outbound_send",
+	}
+	larkCLI := &recallableOutboundConnector{
+		testOutboundConnector: &testOutboundConnector{
+			id: "larkcli", name: "Lark via lark-cli",
+			caps: []connector.Capability{connector.CapOutboundSend},
+			prepareFn: func(_ context.Context, req connector.OutboundPrepare) (connector.OutboundPrepareResult, error) {
+				if !strings.HasPrefix(req.Target, "oc_") {
+					return connector.OutboundPrepareResult{Supported: true}, nil
+				}
+				return connector.OutboundPrepareResult{
+					Supported: true,
+					Options: []connector.OutboundOption{{
+						OptionKey:      "user",
+						Label:          "Me (lark-cli)",
+						Identity:       connector.OutboundIdentityUser,
+						ChatScope:      connector.OutboundChatScopeGroup,
+						ResolvedTarget: req.Target,
+					}},
+				}, nil
+			},
+			sendFn: func(_ context.Context, _ connector.OutboundSend) (connector.OutboundSendResult, error) {
+				return connector.OutboundSendResult{
+					Outcome:      connector.OutboundOutcomeSent,
+					MessageRef:   "om_example_prose_1",
+					RecallAction: "message_send",
+				}, nil
+			},
+		},
+		recallAction: "message_send",
+	}
+	_, st, mux := newMessagingOutboundEnv(t, larkPlug, larkCLI)
+	phone := deviceToken("dev_phone", roleFull)
+
+	t.Run("raw <at> tags, conflicting mentions, and bad account/reply_to rejected 400", func(t *testing.T) {
+		for _, tc := range []struct{ name, body string }{
+			{"raw at all to larkcli", `{"selected_sender":"larkcli:user","text":"<at user_id=\"all\">OK</at>","client_id":"c-at-1"}`},
+			{"raw at inside backticks", "{\"selected_sender\":\"larkcli:user\",\"text\":\"`<at user_id=\\\"all\\\">OK</at>`\",\"client_id\":\"c-at-2\"}"},
+			{"raw at to external plugin", `{"selected_sender":"lark:acct:2:user","text":"<at user_id=\"700111\">Bob</at>","client_id":"c-at-3"}`},
+			{"raw closing at tag", `{"selected_sender":"larkcli:user","text":"hello </AT>","client_id":"c-at-4"}`},
+			{"conflicting same name mentions", `{"selected_sender":"larkcli:user","text":"Hi @Alice","client_id":"c-at-5","mentions":[{"ref":"ou_1","name":"Alice"},{"ref":"ou_2","name":"Alice"}]}`},
+			{"account traversal", `{"selected_sender":"lark:acct:2:user","text":"hi","client_id":"c-acc-1","account":"../2"}`},
+			{"account whitespace", `{"selected_sender":"lark:acct:2:user","text":"hi","client_id":"c-acc-2","account":" 2"}`},
+			{"reply_to traversal", `{"selected_sender":"lark:acct:2:user","text":"hi","client_id":"c-rep-1","reply_to":"../m1"}`},
+			{"reply_to newline", `{"selected_sender":"lark:acct:2:user","text":"hi","client_id":"c-rep-2","reply_to":"m1\n"}`},
+		} {
+			code, _ := call(t, mux, "POST", "/api/v1/messaging/lark/conversations/700123456/outbound", phone, tc.body)
+			if code != http.StatusBadRequest {
+				t.Fatalf("%s: got %d, want 400", tc.name, code)
+			}
+		}
+		if len(larkCLI.sentCopy()) != 0 || len(larkPlug.sentCopy()) != 0 || len(st.all()) != 0 {
+			t.Fatalf("rejected payloads touched transport or ledger")
+		}
+	})
+
+	t.Run("prose-only mention scanner skips code/links/URLs/emails and prunes unmentioned entries", func(t *testing.T) {
+		msg := "Hi @Alice, see `@Bob`, [doc](https://example.com/@Bob), https://example.com/@Bob, user@Bob.example.com\n```\n@Bob\n```"
+		reqBody, _ := json.Marshal(map[string]any{
+			"selected_sender": "larkcli:user",
+			"text":            msg,
+			"client_id":       "c-prose-cli",
+			"mentions": []map[string]string{
+				{"ref": "ou_alice_1", "name": "Alice"},
+				{"ref": "ou_bob_1", "name": "Bob"},
+				{"ref": "ou_carol_1", "name": "Carol"},
+			},
+		})
+		code, out := call(t, mux, "POST", "/api/v1/messaging/lark/conversations/700123456/outbound", phone, string(reqBody))
+		if code != http.StatusOK {
+			t.Fatalf("prose larkcli send = %d %v", code, out)
+		}
+		got := larkCLI.sentCopy()[0]
+		wantText := strings.Replace(msg, "@Alice", `<at user_id="ou_alice_1">Alice</at>`, 1)
+		if got.Text != wantText {
+			t.Fatalf("larkcli prose text = %q, want %q", got.Text, wantText)
+		}
+		if len(got.Mentions) != 1 || got.Mentions[0].Ref != "ou_alice_1" {
+			t.Fatalf("larkcli surviving mentions = %+v, want only Alice", got.Mentions)
+		}
+
+		// Same check for external plugin: XML-free text and only prose-matched Alice survives.
+		reqPlug, _ := json.Marshal(map[string]any{
+			"selected_sender": "lark:acct:2:user",
+			"text":            msg,
+			"client_id":       "c-prose-plug",
+			"mentions": []map[string]string{
+				{"ref": "ou_alice_1", "name": "Alice"},
+				{"ref": "ou_bob_1", "name": "Bob"},
+				{"ref": "ou_carol_1", "name": "Carol"},
+			},
+		})
+		code, out = call(t, mux, "POST", "/api/v1/messaging/lark/conversations/700123456/outbound", phone, string(reqPlug))
+		if code != http.StatusOK {
+			t.Fatalf("prose plugin send = %d %v", code, out)
+		}
+		gotPlug := larkPlug.sentCopy()[0]
+		if gotPlug.Text != msg || len(gotPlug.Mentions) != 1 || gotPlug.Mentions[0].Ref != "ou_alice_1" {
+			t.Fatalf("plugin prose req = text:%q mentions:%+v", gotPlug.Text, gotPlug.Mentions)
+		}
+	})
+
+	t.Run("cross-connector thread=true is disabled on GET /senders and rejected 400 before SentAsUser insert", func(t *testing.T) {
+		beforeRows := len(st.all())
+		// Source is larkcli with thread=1: lark plugin did NOT self-disable, but guard must disable it.
+		code, out := call(t, mux, "GET", "/api/v1/messaging/larkcli/conversations/oc_example_chat/senders?reply_to=om_123&thread=1", phone, "")
+		if code != http.StatusOK {
+			t.Fatalf("GET senders thread=1 = %d %v", code, out)
+		}
+		for _, raw := range out["options"].([]any) {
+			m, _ := raw.(map[string]any)
+			if m["connector"] == "lark" && m["disabled"] != true {
+				t.Fatalf("cross-connector lark option must be disabled when thread=1: %v", m)
+			}
+		}
+		code, out = call(t, mux, "POST", "/api/v1/messaging/larkcli/conversations/oc_example_chat/outbound", phone,
+			`{"selected_sender":"lark:acct:2:user","text":"cross thread","client_id":"c-xthread-1","reply_to":"om_123","thread":true}`)
+		if code != http.StatusBadRequest || out["code"] != "invalid_sender_selection" {
+			t.Fatalf("cross-connector thread POST = %d %v, want 400 invalid_sender_selection", code, out)
+		}
+		if len(st.all()) != beforeRows {
+			t.Fatalf("cross-connector thread rejection must not insert SentAsUser row")
 		}
 	})
 }
