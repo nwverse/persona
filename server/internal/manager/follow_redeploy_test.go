@@ -518,6 +518,10 @@ func TestManagerRunUnsupervisedReexecsWhenIdle(t *testing.T) {
 // current binary instead of exiting and does not retry that broken file.
 func TestManagerRunReverifyFailureAfterStopResumes(t *testing.T) {
 	dir, _, write := boundBinaryEnv(t)
+	// Idle breaks the file before it answers. An answer later than idleCheck counts as no answer, and waitIdle's
+	// own next look would then see the broken file and give up before the manager stops, so the check after the
+	// stop, the one this test is about, would never run (#18701): the production value leaves the answer time.
+	idleCheck = 10 * time.Second
 	var swapped atomic.Bool
 	release := make(chan struct{})
 	out, runs, err := runBoundInTest(
