@@ -20,13 +20,12 @@ import (
 const unobservedExternalWait = 2 * time.Hour
 
 // Match an explicit next actor. A mention such as "the supervisor said to wait for CI" is not a handoff.
-// i18n-ignore: matches Agent report inputs.
 var supervisorWaitReason = lazyre.New(`(?i)^(?:` +
 	`(?:wait(?:ing)? (?:for|on)|need|needs|ask|asked) (?:the |my |our )?(?:supervisor|task leader)\b|` +
 	`(?:the |my |our )?(?:supervisor|task leader) (?:must|needs? to|has to|to)\b|` +
-	`(?:等待?|由|需要|请)(?:当前|本任务的)?(?:主管|督办)(?:来|先|启动|开|派|继续|处理|决定|确认|批准|接手|操作|回复)|` +
-	`(?:主管|督办)(?:需要|必须|需|来|将)(?:先|启动|开|派|继续|处理|决定|确认|批准|接手|操作|回复)|` +
-	`(?:監督者|タスクリーダー)(?:の対応待ち|の判断待ち|が対応する必要))`)
+	`(?:等待?|由|需要|请)(?:当前|本任务的)?(?:主管|督办)(?:来|先|启动|开|派|继续|处理|决定|确认|批准|接手|操作|回复)|` + // i18n-ignore: matches Agent input.
+	`(?:主管|督办)(?:需要|必须|需|来|将)(?:先|启动|开|派|继续|处理|决定|确认|批准|接手|操作|回复)|` + // i18n-ignore: matches Agent input.
+	`(?:監督者|タスクリーダー)(?:の対応待ち|の判断待ち|が対応する必要))`) // i18n-ignore: matches Agent input.
 
 func waitsForSupervisor(t Todo, w *assistantwire.TaskWaitState) bool {
 	if w == nil || w.WaitingOn != assistantwire.WaitExternal {
