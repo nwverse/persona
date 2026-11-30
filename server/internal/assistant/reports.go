@@ -400,6 +400,7 @@ type todoStage struct {
 	RuntimeAt       time.Time                    `json:"runtime_at,omitzero"` // most recent report or observed start
 	MergeTrain      map[string]mergeTrainTiming  `json:"merge_train,omitempty"`
 	ObservedWait    bool                         `json:"observed_wait,omitempty"` // wait supplied by a provider
+	BlockedReport   *taskRuntimeBlock            `json:"blocked_report,omitempty"`
 }
 
 // otherPRFacts are st's facts for its earlier PRs, newest first: what Todo.OtherPRs carries.
@@ -619,7 +620,14 @@ func (s *Service) writeTaskStage(ctx context.Context, id, stage, pr, kind string
 		}
 	}
 	var completionMode assistantwire.CompletionMode
+	var excluded map[string]bool
 	if pr != "" {
+		var err error
+		excluded, err = s.stagePRExclusions(ctx, id)
+		if err != nil {
+			s.logf("task %s: read PR roles for stage: %v", id, err)
+			return false
+		}
 		brief, _ := s.committedBriefOfTodo(id)
 		completionMode = brief.CompletionModeNow
 	}
@@ -684,7 +692,7 @@ func (s *Service) writeTaskStage(ctx context.Context, id, stage, pr, kind string
 	if cur.bindPR(pr) {
 		changed = true
 		if cur.hasTaskRuntime() {
-			cur.refreshRuntimeDelivery(time.Now(), completionMode)
+			cur.refreshRuntimeDelivery(time.Now(), completionMode, excluded)
 		}
 	}
 	if changed {

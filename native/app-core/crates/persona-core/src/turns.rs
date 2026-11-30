@@ -158,14 +158,14 @@ fn find_balanced_context_end(text: &str) -> Option<(usize, usize)> {
         let slice = &text[i..];
         let mut matched_close: Option<usize> = None;
         for tag in CONTEXT_TAGS {
-            if let Some(after_slash) = slice.strip_prefix("</") {
-                if let Some(after_tag) = after_slash.strip_prefix(tag) {
-                    let trimmed = after_tag.trim_start_matches(|c: char| c.is_ascii_whitespace());
-                    if trimmed.starts_with('>') {
-                        let consumed = 2 + tag.len() + (after_tag.len() - trimmed.len()) + 1;
-                        matched_close = Some(consumed);
-                        break;
-                    }
+            if let Some(after_slash) = slice.strip_prefix("</")
+                && let Some(after_tag) = after_slash.strip_prefix(tag)
+            {
+                let trimmed = after_tag.trim_start_matches(|c: char| c.is_ascii_whitespace());
+                if trimmed.starts_with('>') {
+                    let consumed = 2 + tag.len() + (after_tag.len() - trimmed.len()) + 1;
+                    matched_close = Some(consumed);
+                    break;
                 }
             }
         }
@@ -183,17 +183,16 @@ fn find_balanced_context_end(text: &str) -> Option<(usize, usize)> {
             i = close_end;
             continue;
         }
-        if let Some((tag, after_open)) = context_prefix(slice) {
-            if let Some(gt) = after_open.find('>') {
-                if !after_open[..gt].contains('<') {
-                    let tag_end = i + 1 + tag.len() + gt + 1;
-                    if !after_open[..gt].ends_with('/') {
-                        depth += 1;
-                    }
-                    i = tag_end;
-                    continue;
-                }
+        if let Some((tag, after_open)) = context_prefix(slice)
+            && let Some(gt) = after_open.find('>')
+            && !after_open[..gt].contains('<')
+        {
+            let tag_end = i + 1 + tag.len() + gt + 1;
+            if !after_open[..gt].ends_with('/') {
+                depth += 1;
             }
+            i = tag_end;
+            continue;
         }
         i += 1;
     }
