@@ -1,5 +1,8 @@
 # Lessons: assistant (headless Claude / Codex)
 
+- A terminal PR can leave the poll set at the same commit that records its new state (#18464). Save its previous state and wait evidence with that commit so a restart can still enqueue the wake. Treat the relay queue as proof of transport admission. A matching recipient transcript acknowledges the delivery.
+- A recovery reservation survives only when its delivery identity is stored before the node call (#18464). Reuse that identity after a crash and check the recipient's receipt before spending an attempt. In both owner and planned handoffs, commit the context snapshot while the predecessor still runs. Inject a PostgreSQL write failure at that boundary and verify that the stop never goes out.
+
 - A channel topic may have two routing keys during a Labs rollback (#17664). Reserve both keys at admission, use the active
   binding under the other key on a lookup miss, and refresh both known bindings after delivery. A `/new` can supply only one
   key. Clear the other bindings for the same conversation so the next message starts fresh.
@@ -1069,10 +1072,10 @@ same repository as another delivery still cannot claim its PR. Recheck the saved
 role after a forge read so a stage mirror cannot act on a PR switched to reference
 while the poll was in flight.
 
-Before emitting a queue promotion, keep the first open and departure times with the saved PR
-observation (#18342). Refreshing the observation must preserve queue order. A blocker dismissal is
-a departure for that observed head, and a follower that joined after the departure has no promotion
-to recover. Test all three departures after rebuilding a manager from PostgreSQL.
+For PR conflicts, retain the forge observation independently of old queue rows (#18464). The compatibility view
+keeps its first-observed order across refresh and rollback. Exclude retired merge-train receipts before selecting the
+latest blocker receipt per to-do so they cannot displace an explicit blocker wake. Test both facts and receipts after
+reloading PostgreSQL.
 
 ## Manual compaction is not a main-only policy (#10064)
 
@@ -1198,8 +1201,10 @@ Agent. Record uncertain delivery against that recipient so a restarted worker do
 
 ## Recovery attempts follow the checkpointed session (#18343)
 
-A to-do can have several live Agents. An automatic resume reserves the exact checkpoint before contacting its
-node. Refund a definite refusal against that same reservation. Keep the reservation when delivery is uncertain.
+A to-do can have several live Agents. An automatic resume records its delivery intent against the exact checkpoint
+before contacting the node. A definite refusal leaves the attempt budget intact. Keep the same delivery identity
+when reconciling an uncertain send after a crash. The causal trace only needs a checkpoint reader (#18464). Seed
+that reader in the trace fixture so it can still assert both recovery events without an execution store.
 
 ## Concern wake receipts follow the delivered evidence (#18343)
 
@@ -1253,3 +1258,9 @@ sentence (`model_refused`, `model_quota`); the rest stay 502. Neither failure le
 the manager's body as bytes, so its request line has no `detail`, and `model_usage` said only `result=error`. Whoever
 turns an error into a status logs it, and a counted failure carries its reason
 (`server/internal/assistant/translate_failure_test.go`).
+
+That reason first went into `model_usage` as the error's whole text, and an HTTP error's text is the upstream's
+response body. The line is written for every purpose, so Agent naming's failed calls logged the provider's body too,
+which its failure logs promise never to show (#7337), and its two tests went red on every run (#18514). A log line
+shared by every purpose has to keep the strictest of their rules: an HTTP failure is logged as its status and the
+gateway's error code (`ai.LogReason`), and a code that is not a short identifier is left out too.

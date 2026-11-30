@@ -407,3 +407,44 @@ it("keeps unsupported supervision connections visible with a reason", () => {
   const ordinary = assistantPanel(setup, catalog, listOf, { running: true, switching: true }).providers;
   expect(ordinary.find((p) => p.id === "plugin")?.unavailable).toBeUndefined();
 });
+
+describe("non-ID display names advertised in launcher.model (#18503)", () => {
+  const agyDisplayLauncher: AssistantLaunchers = {
+    launchers: [{ name: "agy", source: "agy", agent: "agy", assistant: true, model: "Gemini 4 Neon (XHigh)" }],
+    def: { provider: "agy" },
+    unavailable: [],
+  };
+
+  it("ignores an invalid display name from launcher.model when the catalog is empty or unloaded", () => {
+    const setup = assistantSetup(chat({ session: undefined }), agyDisplayLauncher);
+    const unloaded = assistantPanel(setup, agyDisplayLauncher, () => ({}));
+    expect(unloaded.state.current).toBeNull();
+
+    const empty = assistantPanel(setup, agyDisplayLauncher, () => ({ list: { agent: "agy", models: [] } }));
+    expect(empty.providers[0].models).toEqual([]);
+    expect(empty.providers[0].defaultModel).toBe("Gemini 4 Neon (XHigh)");
+    expect(empty.state.current).toBeNull();
+  });
+
+  it("resolves to the concrete model ID once the agy catalog loads", () => {
+    const setup = assistantSetup(chat({ session: undefined }), agyDisplayLauncher);
+    const loaded = assistantPanel(setup, agyDisplayLauncher, () => ({
+      list: {
+        agent: "agy",
+        models: [
+          { id: "gemini-4-neon-xhigh", name: "Gemini 4 Neon (XHigh)", default: true, efforts: ["low", "medium", "high", "xhigh"], default_effort: "xhigh" },
+        ],
+      },
+    }));
+    expect(loaded.state.current).toEqual({ provider: "agy", model: "gemini-4-neon-xhigh" });
+  });
+
+  it("refuses non-ID display names in assistantPickOf even if present in a list", () => {
+    const corrupted: LauncherModels = {
+      agent: "agy",
+      models: [{ id: "Gemini 4 Neon (XHigh)", name: "Gemini 4 Neon (XHigh)", default: true }],
+    };
+    expect(assistantPickOf({ provider: "agy", model: "Gemini 4 Neon (XHigh)" }, corrupted, null)).toBeNull();
+    expect(assistantPickOf({ provider: "agy", model: "gemini-4-neon-xhigh" }, corrupted, null)).toEqual({ launcher: "agy", model: "gemini-4-neon-xhigh" });
+  });
+});

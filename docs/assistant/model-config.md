@@ -215,8 +215,11 @@ only the prompt and the answer travel.
 - **Counting**: these runs leave no transcript on the computer, so the manager logs one `model_usage` line per
   completed purpose call on any route (`api`, `api_via_node`, `cli`): purpose, operation (Inbox event grouping is
   `inbox_group`), provider, model, result and input / output / cache read / cache write tokens (#10492), and for a
-  failed call `error="…"` with the reason on one line (the upstream's or the CLI's words, never the prompt or the
-  answer; #18444). A call that never ran (paused, nothing configured) is not logged. Extensions' `model.complete` calls are logged the same way, one
+  failed call `error="…"`, its reason on one line (#18444). A failed HTTP answer gives only its status and, when it is
+  a short identifier, the gateway's error code or type (`ai: HTTP 429 account_quota_exhausted`), never the response
+  body or message, which can echo the request (`ai.LogReason`, #18514; Agent naming's failure logs never show the
+  provider's words, #7337). Other failures (a declined text, a launcher's error line) keep their words; never the
+  prompt or the answer. A call that never ran (paused, nothing configured) is not logged. Extensions' `model.complete` calls are logged the same way, one
   line per request to the model. Each logged call is also added to the manager's `model_usage` table, one row per UTC
   day, purpose, route, provider and model (calls, failures, the four token sums); a write drops the days older than 60.
   `GET /api/v1/model-config` gives each listed purpose its last 7 UTC days as `usage` (its own calls and those of the
@@ -458,7 +461,7 @@ Creating or normally editing a task through the tasks API or the app does not ac
 
 ## Tier candidates are not a silent change
 
-An Agent preset (a model profile's tier) may list several ordered candidates (`docs/assistant/model-profiles.md` "Candidates and aliases"). Choosing a later one at dispatch, by quota headroom or past results, is not a silent model change: the user listed every candidate and ordered them, nothing outside the list is ever chosen, and each dispatch says on the plan card which candidate ran and why (`dispatch.reason`: `score`, `quota`, `unavailable`, `over_pace`, `kept`, `switched`). A tier with one candidate, and every configuration outside presets, still never switches providers on its own.
+An Agent preset (a model profile's tier) may list several ordered candidates (`docs/assistant/model-profiles.md` "Candidates and aliases"). Choosing a later one at dispatch, by quota headroom or past results, is not a silent model change: the user listed every candidate and ordered them, nothing outside the list is ever chosen, and each dispatch says on the plan card which candidate ran and why (`dispatch.reason`: `score`, `quota`, `unavailable`, `over_pace`, `kept`, `switched`). The default `candidate_policy: "pace"` uses the existing linear weekly/short-window pace and scoring. An opt-in `candidate_policy: "ordered"` skips scoring and keeps the first usable declared candidate until an applicable window reaches its 15 % short-window or 10 % weekly reserve; the non-default policy appears as `dispatch.args.policy` and `model_routing.detail.policy`. A tier with one candidate, and every configuration outside presets, still never switches providers on its own.
 
 ## Who owns models (2026-11-05)
 

@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // delegationMachineTrust gives s devices with machine at trust. The environment's todo link started a token send to
@@ -129,19 +130,41 @@ func TestInboxResumesOnLegacyWorkMachine(t *testing.T) {
 	h := agentHub(t)
 	h.setConfig(func(c *assistantwire.InboxConfig) { c.Agent.Enabled = true })
 	ctx := context.Background()
+	twin := proto.Session{SessionID: "twin-session", MachineID: "work", Assistant: true, Status: proto.StatusIdle}
+	h.f.setSessions("work", twin)
 	delegationMachineTrust(t, h.Service, "work", "work")
-	it := actionItem("event", time.Now())
-	it.Agent = &InboxAgent{State: AgentRunning, MachineID: "work", SessionID: "twin-session"}
+	h.Service.devs.(*fleetDevs).setSessions("work", []proto.Session{twin})
+	if m, ok := h.fleetMachine("work"); !ok || m.ID != "work" {
+		t.Fatalf("legacy work machine missing from fleet: m=%+v ok=%v", m, ok)
+	}
+	now := time.Now()
+	it := actionItem("event", now)
+	it.Agent = &InboxAgent{State: AgentRunning, MachineID: "work", SessionID: "twin-session", StartedAt: &now}
+	it.Handling = &InboxHandling{Owner: HandlingOwner, State: HandlingLooking, MachineID: "work", SessionID: "twin-session"}
 	h.inbox.mu.Lock()
 	h.inbox.items[it.ID] = it
+	h.inbox.tell(it, inboxNote{Name: prompts.NoteInstructed, Text: "Update"}, true, now)
 	h.inbox.mu.Unlock()
-	h.inbox.tell(it, inboxNote{Name: prompts.NoteInstructed, Text: "Update"}, true, time.Now())
 	h.originSet(ctx, "work", "twin-session", OriginInbox, it.ID, "")
 	if _, found := h.conversationsByEvent(ctx)[it.ID]; !found {
 		t.Fatal("legacy work conversation not eligible for adoption")
 	}
 	h.deliverNotes(ctx, it)
-	if len(h.f.sends) == 0 || (it.Handling != nil && it.Handling.State == HandlingFailed) {
-		t.Fatalf("failed to resume legacy work conversation: sends=%v, handling=%+v", h.f.sends, it.Handling)
+	h.f.mu.Lock()
+	sent := append([]map[string]any(nil), h.f.agentSent...)
+	h.f.mu.Unlock()
+	if len(sent) != 1 || sent[0]["session_id"] != "twin-session" || !strings.Contains(sent[0]["text"].(string), "Update") {
+		t.Fatalf("failed to resume legacy work conversation: agentSent=%+v, handling=%+v", sent, it.Handling)
+	}
+	if it.Agent == nil || it.Agent.MachineID != "work" || it.Agent.SessionID != "twin-session" || len(it.Agent.Lost) != 0 || len(it.Agent.Pending) != 0 {
+		t.Fatalf("legacy work conversation lost or undelivered: agent=%+v", it.Agent)
+	}
+	if it.Handling == nil || it.Handling.State == HandlingFailed {
+		t.Fatalf("legacy work conversation failed: handling=%+v", it.Handling)
+	}
+	// A running twin on a legacy work computer stays listed and active across sweeps.
+	h.sweepInboxAgents(ctx, InboxAgentConfig{Enabled: true}, now)
+	if it.Handling == nil || it.Handling.State != HandlingLooking || it.Agent.MachineID != "work" || it.Agent.SessionID != "twin-session" {
+		t.Fatalf("sweep dropped legacy work conversation: agent=%+v handling=%+v", it.Agent, it.Handling)
 	}
 }
