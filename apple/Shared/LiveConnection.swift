@@ -684,6 +684,16 @@ final class LiveConnection {
         }
     }
 
+    /// Adopts a route selected while this socket is idle (for example, a CarPlay start while the phone app is in the
+    /// background), so `HubLink.api` and `VoiceDeps.live` target that hub without opening the main WebSocket while
+    /// suspended.
+    func adoptRoute(_ picked: ServerConfig) {
+        guard state == .idle, picked != config else { return }
+        cursor = EventCursor()
+        config = picked
+        onRoute?(picked)
+    }
+
     private func finishRoute(_ result: Result<ServerConfig?, Error>) {
         let waiting = routeWaiters
         routeWaiters.removeAll()

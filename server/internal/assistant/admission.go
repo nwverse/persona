@@ -564,10 +564,6 @@ func (s *Service) rerouteTarget(ctx context.Context, t *PlanTask) (Device, bool)
 		return Device{}, false
 	}
 	return s.recommendMachine(ctx, t.Machine, func(alt Device) bool {
-		if t.Role == roleLeader && s.isWorkMachine(alt.ID) {
-			placementOf(ctx).hit(alt.ID, "leader_work_machine", nil)
-			return false
-		}
 		// A reroute must land where the task's launcher can actually run, or fitTaskLauncher later turns a detour into a
 		// hard failure on a machine the plan never named.
 		if !s.launcherOn(ctx, alt.ID, s.startLauncher(ctx, t.Launcher)) {

@@ -38,6 +38,8 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		TranscriptionMode      json.RawMessage `json:"meeting_transcription_default"`
 		Glossary               json.RawMessage `json:"meeting_glossary"`
 		TranscriptionExtension json.RawMessage `json:"meeting_transcription_extension"`
+		DictationMode          json.RawMessage `json:"dictation_transcription_mode"`
+		DictationExtension     json.RawMessage `json:"dictation_transcription_extension"`
 		TodosV2QuietHoursPatch json.RawMessage `json:"todos_v2_quiet_hours"`
 	}
 	var raw json.RawMessage
@@ -75,7 +77,8 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		in.TodosV2AutoSeen != "" || in.TodosV2PendingReviewSLAHours != nil ||
 		in.TodosV2CanWaitSLAHours != nil || in.TodosV2FoldChildren != nil ||
 		in.TodosV2QuietHoursPatch != nil || in.TodosV2DigestWindowMinutes != nil ||
-		in.IntegrationsV2 != nil || in.MemoryExtensionStandingBytes != nil) && !s.explicitSettingsTarget(w, r) {
+		in.IntegrationsV2 != nil || in.MemoryExtensionStandingBytes != nil ||
+		in.MemoryDreaming != nil) && !s.explicitSettingsTarget(w, r) {
 		return
 	}
 	if in.Readonly != nil {
@@ -125,10 +128,6 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		machine = in.MachineID
-	}
-	if s.isWorkMachine(machine) {
-		apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-start.work_machine"))
-		return
 	}
 	if in.Launcher != "" {
 		if err := s.checkLauncher(ctx, machine, in.Launcher); err != nil {
@@ -249,6 +248,10 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if code := s.readMeetingTranscriptionSettings(&in.Settings, in.TranscriptionMode, in.Glossary, in.TranscriptionExtension); code != "" {
 		apierr.WriteCode(w, http.StatusBadRequest, code, i18n.Err("assistant-meeting."+code))
+		return
+	}
+	if code := s.readDictationSettings(&in.Settings, in.DictationMode, in.DictationExtension); code != "" {
+		apierr.WriteCode(w, http.StatusBadRequest, code, errors.New(code))
 		return
 	}
 	if p := in.ReviewSamplePercent; p != nil && (*p < 0 || *p > 100) {
@@ -498,6 +501,13 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 			v.MeetingTranscriptionExtension = in.MeetingTranscriptionExtension
 			v.MeetingTranscriptionInstall = in.MeetingTranscriptionInstall // readMeetingTranscriptionSettings's, never the body's
 		}
+		if in.DictationTranscriptionMode != nil {
+			v.DictationTranscriptionMode = in.DictationTranscriptionMode
+		}
+		if in.DictationTranscriptionExtension != nil {
+			v.DictationTranscriptionExtension = in.DictationTranscriptionExtension
+			v.DictationTranscriptionInstall = in.DictationTranscriptionInstall
+		}
 		if in.IdleCloseHours != nil {
 			v.IdleCloseHours = in.IdleCloseHours
 		}
@@ -534,6 +544,9 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		if in.TaskLessons != nil {
 			v.TaskLessons = in.TaskLessons
+		}
+		if in.MemoryDreaming != nil {
+			v.MemoryDreaming = in.MemoryDreaming
 		}
 		if in.CloseEndedTerminals != nil {
 			v.CloseEndedTerminals = in.CloseEndedTerminals
@@ -644,7 +657,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	if in.SupervisionBatchMinutes != nil && supervisionBatchMinutesOf(s.settings(ctx)) != supervisionBatchMinutesOf(before) {
 		s.rescheduleSupervision()
 	}
-	if in.MeetingTranscriptionExtension != nil {
+	if in.MeetingTranscriptionExtension != nil || in.DictationTranscriptionExtension != nil {
 		s.transcriptionReadinessChanged() // named again: probed again (the answer stands meanwhile)
 	}
 	if after := s.settings(ctx).Dashboards; in.Dashboards != nil && (before.Dashboards != nil && *before.Dashboards) != (after != nil && *after) {

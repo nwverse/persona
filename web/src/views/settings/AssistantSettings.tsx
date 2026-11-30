@@ -9,6 +9,8 @@ import { settingsHref } from "./nav";
 import { integrationHref, integrationScope } from "./integrations-route";
 import { SUPERVISE_PURPOSE } from "../../lib/background-supervisor";
 import { api, credentialOwner, errorText, subscribeCredentialOwner } from "../../lib/api";
+import { applyAssistantDictationConfig, type DictationMode } from "../../lib/dictation-config";
+import type { HubExtension } from "../../lib/extensions";
 import { MANAGER_HEADER, useKnownDefault } from "../../lib/manager-choice";
 import { useInboxSourcesShown } from "../../lib/subscriptions";
 import { mainRuntimeDetails, type MainExecution } from "../../lib/main-runtime";
@@ -41,6 +43,9 @@ const Repositories = lazyPage(() => import("./Repositories").then((m) => m.Repos
 const WorkspaceNaming = lazyPage(() => import("../../ui/WorkspaceNaming").then((m) => m.WorkspaceNamingSettingsGroup));
 
 interface AssistantState extends AgentAutoNamingState, CacheKeepaliveState {
+  dictation_transcription_mode?: DictationMode;
+  dictation_transcription_extension?: string;
+  dictation_transcription_ready?: boolean;
   manager?: string;
   default_permission_mode?: string;
   readonly_mode?: "sandbox" | "prompt";
@@ -132,6 +137,9 @@ interface AssistantState extends AgentAutoNamingState, CacheKeepaliveState {
   /** How many bytes of a memory extension's always-in-context entries every chat carries (docs/assistant/health.md
    *  "Budgets"): 4096 (4 KB, the default), 8192 (8 KB) or 16384 (16 KB); unset from a hub before it. */
   memory_extension_standing_bytes?: number;
+  /** Consolidate durable preferences and explicit corrections from the idle main chat into dreaming.md (#18472):
+   *  off by default (or follows manager.json); unset from a hub before it. */
+  memory_dreaming?: boolean;
 }
 
 /** `archive_closed_days`' upper bound, the hub's (assistant/profile_write.go). */
@@ -183,6 +191,28 @@ function AssistantSettingsForManager({ manager, owner, bare }: { manager: string
   const hasInboxSources = useInboxSourcesShown() === true;
   const machines = useStore((s) => s.machines);
   const [info, setInfo] = useState<AssistantState | null>(null);
+  const [dictationBusy, setDictationBusy] = useState(false);
+  const [speechServices, setSpeechServices] = useState<HubExtension[]>([]);
+  useEffect(() => {
+    if (info && info.manager === manager && manager === defaultId && owner === credentialOwner()) applyAssistantDictationConfig(info);
+  }, [info?.manager, info?.dictation_transcription_mode, info?.dictation_transcription_extension, info?.dictation_transcription_ready, manager, defaultId, owner]);
+  useEffect(() => {
+    if (typeof info?.dictation_transcription_mode !== "string") return;
+    let live = true;
+    void scopedApi<{ extensions?: HubExtension[] }>("/extensions").then(r => { if (live) setSpeechServices(r.extensions ?? []); }, () => { if (live) setSpeechServices([]); });
+    return () => { live = false; };
+  // The page remounts when its manager changes.
+  }, [info?.dictation_transcription_mode !== undefined]);
+  const setDictation = async (field: "dictation_transcription_mode" | "dictation_transcription_extension", value: string) => {
+    setDictationBusy(true);
+    try {
+      const r = await scopedApi<AssistantState>("/assistant", { method: "PUT", json: { [field]: value } });
+      if (r.manager !== manager || r[field] !== value) throw new Error(t("settings-assistantsettings.dictation_unconfirmed"));
+      setInfo(i => i ? { ...i, dictation_transcription_mode: r.dictation_transcription_mode, dictation_transcription_extension: r.dictation_transcription_extension, dictation_transcription_ready: r.dictation_transcription_ready } : i);
+      if (manager === defaultId && owner === credentialOwner()) applyAssistantDictationConfig(r);
+    } catch (e) { toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error"); }
+    finally { setDictationBusy(false); }
+  };
   // where and with what the main chat runs (docs/assistant/assistant.md "Main conversation execution on the web"): kept
   // here, out of the Assistant screen's line (audit item 80); nothing when the hub does not report it
   const [execution, setExecution] = useState<MainExecution | null>(null);
@@ -476,6 +506,23 @@ function AssistantSettingsForManager({ manager, owner, bare }: { manager: string
     }
   };
 
+  const [dreamingBusy, setDreamingBusy] = useState(false);
+  const setMemoryDreaming = async (on: boolean) => {
+    const before = info?.memory_dreaming;
+    setDreamingBusy(true);
+    setInfo((i) => (i ? { ...i, memory_dreaming: on } : i));
+    try {
+      const r = await scopedApi<AssistantState>("/assistant", { method: "PUT", json: { memory_dreaming: on } });
+      if (r.manager !== manager || r.memory_dreaming !== on) throw new Error(t("settings-assistantsettings.memory_dreaming_unconfirmed"));
+      setInfo((i) => (i ? { ...i, memory_dreaming: r.memory_dreaming } : i));
+    } catch (e) {
+      setInfo((i) => (i && typeof before === "boolean" ? { ...i, memory_dreaming: before } : i));
+      toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
+    } finally {
+      setDreamingBusy(false);
+    }
+  };
+
   const [agentsBusy, setAgentsBusy] = useState(false);
   // One field of the Agents group (#3617, #3618, #4293, #5082, #12492): shown as chosen at once, taken back with the reason when the hub refuses.
   const setAgents = async (patch: { agent_tasks: boolean } | { close_ended_terminals: boolean } | { inbox_signals: boolean } | { inbox_todo_forward: boolean } | { main_supervises_own_tasks: boolean } | { archive_closed_days: number } | { idle_close_hours: number }) => {
@@ -521,7 +568,7 @@ function AssistantSettingsForManager({ manager, owner, bare }: { manager: string
 
   const load = () => {
     setError("");
-    scopedApi<AssistantState>("/assistant").then(setInfo, (e) => setError(errorText(e)));
+    scopedApi<AssistantState>("/assistant").then(r => { setInfo(r); if (r.manager === manager && manager === defaultId && owner === credentialOwner()) applyAssistantDictationConfig(r); }, (e) => setError(errorText(e)));
     scopedApi<MainExecution>("/assistant?view=main-runtime").then(setExecution, () => setExecution(null));
     scopedApi<{ tasks: Task[] }>("/assistant/tasks").then((r) => setTasks(r.tasks ?? []), () => setTasks([]));
     void loadMemory();
@@ -540,7 +587,7 @@ function AssistantSettingsForManager({ manager, owner, bare }: { manager: string
   const inboxForwardSourcesHref = `${integrationHref({ scope: integrationScope(manager), view: { kind: "data-flow", tab: "rules" }, filter: "all" })}#inbox-todo-forward`;
 
   const hasMeetingsOrRecordings =
-    typeof info?.meeting_attendance_default === "string" ||
+    typeof info?.dictation_transcription_mode === "string" || typeof info?.meeting_attendance_default === "string" ||
     (typeof info?.recording_text_days === "number" && typeof info.recording_audio_days === "number") ||
     typeof info?.recording_days === "number";
 
@@ -823,6 +870,21 @@ function AssistantSettingsForManager({ manager, owner, bare }: { manager: string
 
       {hasMeetingsOrRecordings && (
         <SettingsChapter id="meetings-recordings" title={t("settings-toc.assistant_meetings_recordings")}>
+          {typeof info?.dictation_transcription_mode === "string" && <Group anchor="voice-dictation" title={t("settings-assistantsettings.dictation_title")}
+            footer={info.dictation_transcription_mode === "device" ? undefined : t(info.dictation_transcription_ready ? "settings-assistantsettings.dictation_ready" : info.dictation_transcription_mode === "hub" ? "settings-assistantsettings.dictation_not_ready_hub" : "settings-assistantsettings.dictation_not_ready")}>
+            <Row label={t("settings-assistantsettings.dictation_engine")}>
+              <select aria-label={t("settings-assistantsettings.dictation_engine")} className={settingsInputClass} disabled={info.manager !== manager || dictationBusy} value={info.dictation_transcription_mode} onChange={e => void setDictation("dictation_transcription_mode", e.target.value)}>
+                {(["auto", "hub", "device"] as const).map(mode => <option key={mode} value={mode}>{t(`settings-assistantsettings.dictation_${mode}`)}</option>)}
+              </select>
+            </Row>
+            {info.dictation_transcription_mode !== "device" && <Row label={t("settings-assistantsettings.dictation_service")}>
+              <select aria-label={t("settings-assistantsettings.dictation_service")} className={settingsInputClass} disabled={info.manager !== manager || dictationBusy} value={info.dictation_transcription_extension ?? ""} onChange={e => void setDictation("dictation_transcription_extension", e.target.value)}>
+                <option value="">{t("settings-assistantsettings.dictation_default")}</option>
+                {speechServices.filter(ext => !ext.manager || ext.manager === manager).flatMap(ext => (ext.contributes?.transcription ?? []).map(id => <option key={`${ext.id}/${id}`} value={`${ext.id}/${id}`}>{ext.name}{(ext.contributes?.transcription?.length ?? 0) > 1 ? ` · ${id}` : ""}</option>))}
+                {!!info.dictation_transcription_extension && !speechServices.some(ext => `${ext.id}/` === info.dictation_transcription_extension?.split("/")[0] + "/" && ext.contributes?.transcription?.includes(info.dictation_transcription_extension?.split("/")[1] ?? "")) && <option value={info.dictation_transcription_extension}>{t("settings-assistantsettings.dictation_service_missing")}</option>}
+              </select>
+            </Row>}
+          </Group>}
           {typeof info?.meeting_attendance_default === "string" && (
             <Group anchor="meetings" title={t("settings-assistantsettings.meetings_title")} footer={t("settings-assistantsettings.meeting_attendance_footer")}>
               <Row label={t("settings-assistantsettings.meeting_attendance")}>
@@ -878,6 +940,19 @@ function AssistantSettingsForManager({ manager, owner, bare }: { manager: string
           entries.map((e) => <MemoryRow key={e.file.name} e={e} onOpen={() => setOpen(e)} />)
         )}
       </Group>
+
+      {typeof info?.memory_dreaming === "boolean" && (
+        <Group anchor="memory-dreaming" footer={t("settings-assistantsettings.memory_dreaming_footer")}>
+          <Row label={t("settings-assistantsettings.memory_dreaming")} hint={t("settings-assistantsettings.memory_dreaming_hint")} wrapHint>
+            <Switch
+              on={info.memory_dreaming}
+              onChange={(on) => void setMemoryDreaming(on)}
+              disabled={dreamingBusy || info.manager !== manager}
+              label={t("settings-assistantsettings.memory_dreaming")}
+            />
+          </Row>
+        </Group>
+      )}
 
       {/* The memory extension's always-included memory (docs/assistant/health.md "Budgets"): only from a hub that has the choice. */}
       {typeof info?.memory_extension_standing_bytes === "number" && (

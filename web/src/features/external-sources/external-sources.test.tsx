@@ -530,8 +530,8 @@ describe("external sources in Settings", () => {
     expect(host.querySelectorAll("[data-external-source-settings] ul li")).toHaveLength(15);
     await click("Show finished work (2)", host);
     expect(requests).toEqual([
-      { query: "?provider=github&channel=work", manager: "other-assistant" },
-      { query: "?provider=github&channel=work&done_only=true", manager: "other-assistant" },
+      { query: "?provider=github&channel=work&limit=5&offset=0", manager: "other-assistant" },
+      { query: "?provider=github&channel=work&done_only=true&limit=5&offset=0", manager: "other-assistant" },
     ]);
     expect(host.querySelectorAll("[data-external-source-settings] ul li")).toHaveLength(15);
     expect(button("Hide finished work", host)).toBeTruthy();

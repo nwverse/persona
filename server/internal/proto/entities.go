@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -70,7 +71,8 @@ const (
 	EntityLinkRelates    EntityLinkRelation = "relates"
 )
 
-var entitySlugPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
+// Compiled on first use with the standard library: a contract imports no internal/lazyre (#18475).
+var entitySlugPattern = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`) })
 
 // SessionEntityRef builds the canonical EntityRef for a Core Session.
 func SessionEntityRef(machine, session string) EntityRef {
@@ -85,7 +87,7 @@ func ResourceEntityRef(id ResourceEntityID) EntityRef {
 // ValidateEntitySlug validates a ResourceEntityID or EntityLinkID slug.
 func ValidateEntitySlug(raw string) (string, error) {
 	s := strings.ToLower(strings.TrimSpace(raw))
-	if !entitySlugPattern.MatchString(s) {
+	if !entitySlugPattern().MatchString(s) {
 		return "", fmt.Errorf("invalid entity identifier %q", raw)
 	}
 	return s, nil

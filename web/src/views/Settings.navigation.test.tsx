@@ -220,7 +220,10 @@ describe("remembering the last Settings page", () => {
     await enter();
     // back on the page the use was on (By use), with its dialog closed (#18442)
     expect(currentHref()).toBe("/settings?tab=models&view=uses");
+    expect(host.querySelector("[data-models-page]")?.getAttribute("data-models-page")).toBe("uses");
     expect(host.querySelector('[data-page="model-config"]')?.hasAttribute("data-open")).toBe(false);
+    expect(host.querySelector('[data-page="model-config"][data-open]')).toBeNull();
+    expect(location.hash).toBe("");
   });
 
   it("restores an explicitly owned integration without replaying its prefill or sign-in link", async () => {
@@ -282,6 +285,7 @@ describe("remembering the last Settings page", () => {
     await act(async () => root.render(settings()));
     expect(currentHref()).toBe("/settings?tab=models#settings-providers");
     // Models opened on the page that holds the providers (#18378)
+    expect(host.querySelector("[data-models-page]")?.getAttribute("data-models-page")).toBe("connections");
     expect(document.getElementById("settings-providers")).not.toBeNull();
   });
 
@@ -1221,8 +1225,23 @@ describe("Settings category navigation", () => {
     expect(profileReads).toHaveBeenCalledWith("work");
     expect(host.querySelector('[data-page="extensions"], [data-page="integrations"]')).toBeNull();
     expect(host.textContent).toContain(t("settings.start_page_unavailable"));
+    expect(host.querySelector("[data-retry-integrations-mode]")).not.toBeNull();
     await act(async () => host.querySelector<HTMLButtonElement>('[role="region"] button')!.click());
     expect(host.querySelector('[data-page="integrations"]')?.getAttribute("data-view")).toBe("list");
+  });
+
+  it("offers an in-place Retry button when another assistant is unavailable and opens the page after recovery", async () => {
+    viewport.integrationsV2 = true;
+    viewport.otherModes.work = null;
+    await mount("/settings?tab=extensions&manager=work&extension=example");
+    expect(host.textContent).toContain(t("settings.start_page_unavailable"));
+    const retry = host.querySelector<HTMLButtonElement>("[data-retry-integrations-mode]");
+    expect(retry).not.toBeNull();
+
+    viewport.otherModes.work = true;
+    await act(async () => retry!.click());
+    expect(host.querySelector('[data-page="integrations"]')?.getAttribute("data-manager")).toBe("work");
+    expect(host.querySelector('[data-page="integrations"]')?.getAttribute("data-open")).toBe("ext:example@work");
   });
 
   it("keeps a complete parent across a same-address filter replacement and browser Forward", async () => {

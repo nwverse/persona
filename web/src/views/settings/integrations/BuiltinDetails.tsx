@@ -16,7 +16,7 @@ import { capabilityText, channelStateText, settingsTarget, type ChannelDetail } 
 import {
   connectorState, connectorTone, deleteConnectorArchive, deleteConnectorData, deletedLine,
   feedsFooter, githubAuth, githubMachineLine, githubMachineWarns, githubOptions, githubScopeAdvice,
-  imessageAIFooter, isEnabled, isSignedIn, setConnector, setGitHubAuth,
+  imessageAIFooter, isCalmConnectorNotice, isEnabled, isSignedIn, setConnector, setGitHubAuth,
   signsInHere, storesData, switchFooter, switchLabel, undescribed,
   type ConnectorTone, type GitHubAuth, type HubConnector,
 } from "../../../lib/connectors";
@@ -304,7 +304,8 @@ export function GitHubBuiltinDetail({
   const ghOpts = connector ? githubOptions(connector.options) : null;
   const missing = auth?.missing ?? [];
   const rateLimited = connector?.status === "rate_limited";
-  const hasGuide = Boolean(connector && connector.status !== "ok" && connector.guide?.length);
+  const startingState = connector?.status === "starting";
+  const hasGuide = Boolean(connector && connector.status !== "ok" && !startingState && connector.guide?.length);
   const hasMissingScopes = Boolean(auth && missing.length > 0 && connected);
 
   const selectedMachineName = auth?.source === "machine"
@@ -352,12 +353,12 @@ export function GitHubBuiltinDetail({
   let heroActionStrip: React.ReactNode = undefined;
   let heroActionTone: "neutral" | "caution" | "danger" = "neutral";
   if (connector && (connector.error || hasGuide)) {
-    heroActionTone = rateLimited || connector.status === "not_signed_in" ? "caution" : "danger";
+    heroActionTone = startingState ? "neutral" : rateLimited || connector.status === "not_signed_in" ? "caution" : "danger";
     heroActionStrip = (
       <div data-github-alert-strip className="flex flex-col gap-2">
         {connector.error && (
-          <div role="alert" className={cx("flex items-start gap-2 text-label leading-relaxed", heroActionTone === "danger" ? "text-red" : "text-ink")}>
-            <Icon name="info" size={14} className={cx("mt-0.5 shrink-0", heroActionTone === "danger" ? "text-red" : "text-orange")} />
+          <div role={isCalmConnectorNotice(connector) ? "status" : "alert"} className={cx("flex items-start gap-2 text-label leading-relaxed", heroActionTone === "danger" ? "text-red" : heroActionTone === "neutral" ? "text-ink-2" : "text-ink")}>
+            <Icon name="info" size={14} className={cx("mt-0.5 shrink-0", heroActionTone === "danger" ? "text-red" : heroActionTone === "neutral" ? "text-ink-3" : "text-orange")} />
             <span className="min-w-0 flex-1 break-words select-text">{connector.error}</span>
           </div>
         )}
@@ -1231,12 +1232,15 @@ export function IMessageBuiltinDetail({
       headerBody={<p className="text-meta leading-relaxed text-ink-2">{t("settings-hubconnector.imessage_read_only")}</p>}
       heroControl={heroControl}
       heroActionStrip={connector?.error ? (
-        <div role="alert" className="flex items-start gap-2 text-label text-red">
-          <Icon name="info" size={14} className="mt-0.5 shrink-0" />
+        <div
+          role={isCalmConnectorNotice(connector) ? "status" : "alert"}
+          className={cx("flex items-start gap-2 text-label leading-relaxed", isCalmConnectorNotice(connector) ? "text-ink-2" : "text-red")}
+        >
+          <Icon name="info" size={14} className={cx("mt-0.5 shrink-0", connector.status === "rate_limited" ? "text-orange" : connector.status === "starting" ? "text-ink-3" : "")} />
           <span className="min-w-0 break-words select-text">{connector.error}</span>
         </div>
       ) : undefined}
-      heroActionTone={connector?.error ? "danger" : undefined}
+      heroActionTone={connector?.error ? (connector.status === "starting" ? "neutral" : connector.status === "rate_limited" ? "caution" : "danger") : undefined}
       readOnlyNotice={readOnlyNotice}
       projection={projection}
       slots={{
