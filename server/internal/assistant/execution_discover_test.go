@@ -469,3 +469,179 @@ func TestSavedDefaultPlaceholderDoesNotReachExecutionWire(t *testing.T) {
 		t.Fatal("legacy binding forwarded a placeholder")
 	}
 }
+
+func TestLegacyClientSavePreservesPassthroughAndDiscoverWithDiscoveredModels(t *testing.T) {
+	s, _ := launcherTestService(t)
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"data":[{"id":"recommended-a"},{"id":"recommended-b"}]}`)
+	}))
+	defer gateway.Close()
+
+	// 1. Implicit passthrough channel gains discovered models, then an older client (ModelPolicy == nil)
+	// saves it back carrying the discovered models list. It must stay passthrough, not flip to fixed.
+	implicit := proto.ChannelConfig{
+		Name:      "gw-implicit",
+		BaseURL:   gateway.URL,
+		Endpoints: []proto.ChannelEndpoint{{Protocol: proto.ProtocolOpenAIResponses}},
+	}
+	if err := s.saveChannel(t.Context(), implicit, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.refreshChannelModels(t.Context(), "gw-implicit", nil); err != nil {
+		t.Fatal(err)
+	}
+	before := storedChannelNamed(t, s, "gw-implicit")
+	if before.ModelPolicy == nil || before.ModelPolicy.Mode != proto.ModelPolicyPassthrough || len(before.Models) != 2 {
+		t.Fatalf("after discovery = %+v", before)
+	}
+	legacySave := implicit
+	legacySave.DisplayName = "Legacy Edit"
+	legacySave.Models = before.Models
+	legacySave.ModelPolicy = nil
+	if err := s.saveChannel(t.Context(), legacySave, nil); err != nil {
+		t.Fatal(err)
+	}
+	after := storedChannelNamed(t, s, "gw-implicit")
+	if after.ModelPolicy == nil || after.ModelPolicy.Mode != proto.ModelPolicyPassthrough || !after.ModelPolicy.DiscoveredAt.Equal(before.ModelPolicy.DiscoveredAt) {
+		t.Fatalf("legacy save flipped or cleared policy: %+v", after.ModelPolicy)
+	}
+	if v := s.execDecl(t.Context()).judge(proto.ExecutionSpec{Runtime: "codex", Channel: "gw-implicit", Model: "custom-unlisted"}, ""); v.blocked() {
+		t.Fatalf("legacy save blocked custom passthrough model: %+v", v)
+	}
+
+	// 2. Explicit passthrough channel with custom Discover config keeps both Mode and Discover across a legacy save.
+	explicit := proto.ChannelConfig{
+		Name:      "gw-explicit",
+		BaseURL:   gateway.URL,
+		Endpoints: []proto.ChannelEndpoint{{Protocol: proto.ProtocolOpenAIResponses}},
+		ModelPolicy: &proto.ModelPolicy{
+			Mode:     proto.ModelPolicyPassthrough,
+			Discover: &proto.ModelDiscover{Path: "/custom/models", Protocol: proto.ProtocolOpenAIResponses, Refresh: "manual"},
+		},
+	}
+	if err := s.saveChannel(t.Context(), explicit, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.refreshChannelModels(t.Context(), "gw-explicit", nil); err != nil {
+		t.Fatal(err)
+	}
+	beforeExp := storedChannelNamed(t, s, "gw-explicit")
+	legacyExp := explicit
+	legacyExp.DisplayName = "Legacy Edit 2"
+	legacyExp.Models = beforeExp.Models
+	legacyExp.ModelPolicy = nil
+	if err := s.saveChannel(t.Context(), legacyExp, nil); err != nil {
+		t.Fatal(err)
+	}
+	afterExp := storedChannelNamed(t, s, "gw-explicit")
+	if afterExp.ModelPolicy == nil || afterExp.ModelPolicy.Mode != proto.ModelPolicyPassthrough ||
+		afterExp.ModelPolicy.Discover == nil || afterExp.ModelPolicy.Discover.Path != "/custom/models" ||
+		afterExp.ModelPolicy.Discover.Protocol != proto.ProtocolOpenAIResponses ||
+		afterExp.ModelPolicy.Discover.Refresh != "manual" ||
+		!afterExp.ModelPolicy.DiscoveredAt.Equal(beforeExp.ModelPolicy.DiscoveredAt) {
+		t.Fatalf("legacy save lost explicit policy/discover: %+v", afterExp.ModelPolicy)
+	}
+}
+
+func TestDiscoveryEndpointDeepSeekOfficialMessagesBase(t *testing.T) {
+	cases := []struct {
+		name     string
+		channel  storedChannel
+		expected string
+	}{
+		{
+			name: "deepseek anthropic default path",
+			channel: storedChannel{
+				BaseURL:   "https://api.deepseek.com/anthropic",
+				Endpoints: []proto.ChannelEndpoint{{Protocol: proto.ProtocolAnthropicMessages}},
+			},
+			expected: "https://api.deepseek.com/models",
+		},
+		{
+			name: "deepseek anthropic v1 default path",
+			channel: storedChannel{
+				BaseURL:   "https://api.deepseek.com/anthropic/v1",
+				Endpoints: []proto.ChannelEndpoint{{Protocol: proto.ProtocolAnthropicMessages}},
+			},
+			expected: "https://api.deepseek.com/models",
+		},
+		{
+			name: "deepseek anthropic trailing slash with query",
+			channel: storedChannel{
+				BaseURL:     "https://api.deepseek.com/anthropic/",
+				Endpoints:   []proto.ChannelEndpoint{{Protocol: proto.ProtocolAnthropicMessages}},
+				ModelPolicy: &proto.ModelPolicy{Mode: proto.ModelPolicyPassthrough, Discover: &proto.ModelDiscover{Path: "/v1/models?limit=50"}},
+			},
+			expected: "https://api.deepseek.com/models?limit=50",
+		},
+		{
+			name: "deepseek explicit custom path stays origin-relative",
+			channel: storedChannel{
+				BaseURL:     "https://api.deepseek.com/anthropic",
+				Endpoints:   []proto.ChannelEndpoint{{Protocol: proto.ProtocolAnthropicMessages}},
+				ModelPolicy: &proto.ModelPolicy{Mode: proto.ModelPolicyPassthrough, Discover: &proto.ModelDiscover{Path: "/custom/models"}},
+			},
+			expected: "https://api.deepseek.com/custom/models",
+		},
+		{
+			name: "other gateway anthropic prefix stays untouched",
+			channel: storedChannel{
+				BaseURL:   "https://gateway.example.com/anthropic",
+				Endpoints: []proto.ChannelEndpoint{{Protocol: proto.ProtocolAnthropicMessages}},
+			},
+			expected: "https://gateway.example.com/anthropic/v1/models",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := discoveryEndpoint(tc.channel)
+			if err != nil {
+				t.Fatalf("discoveryEndpoint(%s): %v", tc.name, err)
+			}
+			if got != tc.expected {
+				t.Fatalf("discoveryEndpoint(%s) = %q, want %q", tc.name, got, tc.expected)
+			}
+		})
+	}
+}
+
+func TestStartOnWritesModelPickOnlyWithoutPurposeOrGuestTools(t *testing.T) {
+	cases := []struct {
+		name       string
+		purpose    string
+		guestTools []string
+		wantPick   bool
+	}{
+		{name: "main conversation writes pick", wantPick: true},
+		{name: "purpose conversation skips pick", purpose: purposeAgent, wantPick: false},
+		{name: "guest conversation skips pick", guestTools: []string{"web_search"}, wantPick: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, f := mainChatFixture(t)
+			ctx := t.Context()
+			f.devices = []Device{{ID: "server", Name: "Server", Online: true, Reachable: true, ClaudeVersion: "2.1.322"}}
+			_ = s.modelProviders(ctx)
+			sess, err := s.startOn(ctx, "server", StartParams{
+				Text:       "hello",
+				Runtime:    "claude",
+				Channel:    proto.NativeChannel("claude"),
+				Purpose:    tc.purpose,
+				GuestTools: tc.guestTools,
+			}, tc.purpose == "" && tc.guestTools == nil)
+			if err != nil {
+				t.Fatalf("startOn: %v", err)
+			}
+			got, ok, err := s.readModelPick(ctx, "server", sess.SessionID)
+			if err != nil {
+				t.Fatalf("readModelPick: %v", err)
+			}
+			if tc.wantPick && (sess.ModelPick == nil || !ok || got.Runtime != "claude" || got.Channel != proto.NativeChannel("claude")) {
+				t.Fatalf("expected persisted model_pick, got sess=%+v ok=%v stored=%+v", sess.ModelPick, ok, got)
+			}
+			if !tc.wantPick && (sess.ModelPick != nil || ok) {
+				t.Fatalf("unexpected model_pick for %s: sess=%+v ok=%v stored=%+v", tc.name, sess.ModelPick, ok, got)
+			}
+		})
+	}
+}

@@ -580,7 +580,7 @@ func (s *Service) startOn(ctx context.Context, machine string, p StartParams, ma
 	}
 	sess.Effort, _ = params["effort"].(string)
 	sess.Model, _ = params["model"].(string) // what it was started with ("": the launcher's default)
-	if p.Runtime != "" || p.Channel != "" {
+	if (p.Runtime != "" || p.Channel != "") && p.Purpose == "" && p.GuestTools == nil {
 		// An explicit route remains this conversation's choice, including a new Space conversation.
 		pick := modelPick{MachineID: machine, Launcher: used, Runtime: p.Runtime, Channel: p.Channel, Model: p.Model, Effort: p.Effort, At: time.Now().UTC()}
 		if err := s.setModelPick(ctx, sess.SessionID, &pick); err != nil {

@@ -359,6 +359,33 @@ describe("a combination's three levels", () => {
     expect(onPick).toHaveBeenCalledWith({ launcher: "", runtime: "claude", channel: "solo", model: "m9" });
   });
 
+  it("validates launcher-only legacy callers without catalog aliases", async () => {
+    validate = (body) => {
+      const spec = body.spec as CombinationVerdict["spec"];
+      return spec.channel === "gw" && spec.runtime === "codex"
+        ? { spec, level: "blocked", recommended: false, reasons: [{ code: "model_not_offered", text: "The channel doesn't offer m9." }] }
+        : { spec, level: "allowed", recommended: true };
+    };
+    const onBlocked = vi.fn();
+    await act(async () => root.render(<ExecutionCheck machine="mac" launcher="gw-codex" model="m9" catalog={catalog} onBlocked={onBlocked} onPick={vi.fn()} />));
+    await settle();
+    expect(calls.filter((c) => c.url.includes("/execution/validate"))[0]?.body).toEqual({
+      spec: { runtime: "codex", channel: "gw", model: "m9" },
+      machine: "mac",
+    });
+    expect(onBlocked).toHaveBeenLastCalledWith(true);
+    expect(host.textContent).toContain("The channel doesn't offer m9.");
+
+    calls = [];
+    await act(async () => root.render(<ExecutionCheck machine="mac" launcher="claude" model="opus" catalog={catalog} onBlocked={onBlocked} onPick={vi.fn()} />));
+    await settle();
+    expect(calls.filter((c) => c.url.includes("/execution/validate"))[0]?.body).toEqual({
+      spec: { runtime: "claude", channel: "native:claude", model: "opus" },
+      machine: "mac",
+    });
+    expect(onBlocked).toHaveBeenLastCalledWith(false);
+  });
+
   it("checks nothing for a launcher the hub doesn't know as an alias", async () => {
     await act(async () => root.render(<ExecutionCheck machine="mac" launcher="old-wrapper" model="x" catalog={catalog} onPick={vi.fn()} />));
     await settle();

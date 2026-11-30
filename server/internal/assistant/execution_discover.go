@@ -249,8 +249,7 @@ func mergeDiscoveredModels(current, previous, next []proto.ChannelModel) []proto
 	return out
 }
 
-func (s *Service) discoverChannel(ctx context.Context, c *storedChannel) error {
-	mode := proto.EffectiveModelPolicy(c.ModelPolicy, c.Models)
+func discoveryEndpoint(c storedChannel) (string, error) {
 	d := proto.ModelDiscover{Path: "/v1/models"}
 	if c.ModelPolicy != nil && c.ModelPolicy.Discover != nil {
 		d = *c.ModelPolicy.Discover
@@ -260,7 +259,7 @@ func (s *Service) discoverChannel(ctx context.Context, c *storedChannel) error {
 	}
 	path, err := url.Parse(d.Path)
 	if err != nil || !strings.HasPrefix(d.Path, "/") || path.IsAbs() || path.Host != "" || path.Fragment != "" {
-		return errModelDiscovery
+		return "", errModelDiscovery
 	}
 	base := c.BaseURL
 	if d.Protocol == "" && len(c.Endpoints) > 0 {
@@ -269,7 +268,7 @@ func (s *Service) discoverChannel(ctx context.Context, c *storedChannel) error {
 	if d.Protocol != "" {
 		i := c.endpoint(d.Protocol)
 		if i < 0 {
-			return errModelDiscovery
+			return "", errModelDiscovery
 		}
 		if c.Endpoints[i].BaseURL != "" {
 			base = c.Endpoints[i].BaseURL
@@ -277,19 +276,28 @@ func (s *Service) discoverChannel(ctx context.Context, c *storedChannel) error {
 	}
 	u, err := url.Parse(base)
 	if err != nil {
-		return errModelDiscovery
+		return "", errModelDiscovery
 	}
 	// The standard model path follows the configured API prefix, using the same normalization as a probe.
 	// Other explicitly configured paths are origin-relative. No credential ever goes to a different authority.
 	address := u.ResolveReference(path).String()
 	if path.Path == "/v1/models" {
-		target := (probeTarget{base: base, api: apiWord(d.Protocol)}).endpoint("models")
+		target := (probeTarget{base: strings.TrimRight(strings.TrimSpace(base), "/"), api: apiWord(d.Protocol)}).modelsEndpoint()
 		targetURL, parseErr := url.Parse(target)
 		if parseErr != nil {
-			return errModelDiscovery
+			return "", errModelDiscovery
 		}
 		targetURL.RawQuery = path.RawQuery
 		address = targetURL.String()
+	}
+	return address, nil
+}
+
+func (s *Service) discoverChannel(ctx context.Context, c *storedChannel) error {
+	mode := proto.EffectiveModelPolicy(c.ModelPolicy, c.Models)
+	address, err := discoveryEndpoint(*c)
+	if err != nil {
+		return err
 	}
 	key, err := s.openKey(c.KeySealed)
 	if err != nil || looksLikeReference(key) {

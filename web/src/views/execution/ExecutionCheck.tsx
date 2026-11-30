@@ -34,11 +34,40 @@ export interface ExecutionCheckProps {
   catalog?: ExecutionCatalog | null;
 }
 
-export function ExecutionCheck({ machine, model, effort, runtime, channel, scope, part, onBlocked, onPick, disabled, catalog: controlled }: ExecutionCheckProps) {
+function launcherFallbackSpec(catalog: ExecutionCatalog | null, launcher: string): ExecutionSpec | null {
+  const name = launcher.trim();
+  if (!catalog || !name) return null;
+  for (const c of catalog.channels) {
+    if (c.kind === "native" && (c.name === `native:${name}` || c.runtime === name)) {
+      return { runtime: c.runtime || name, channel: c.name };
+    }
+    if (c.kind === "external_shell" && c.name === `shell:${name}`) {
+      return c.runtime ? { runtime: c.runtime, channel: c.name } : { channel: c.name };
+    }
+  }
+  for (const c of catalog.channels) {
+    if (c.kind !== "managed") continue;
+    const runtimes = c.runtimes ?? [];
+    if (c.name === name && runtimes.length === 1) {
+      return { runtime: runtimes[0], channel: c.name };
+    }
+    for (const r of runtimes) {
+      if (name === `${c.name}-${r}`) {
+        return { runtime: r, channel: c.name };
+      }
+    }
+  }
+  return null;
+}
+
+export function ExecutionCheck({ machine, launcher, model, effort, runtime, channel, scope, part, onBlocked, onPick, disabled, catalog: controlled }: ExecutionCheckProps) {
   const { catalog } = useExecutionCatalog(machine || undefined, true, controlled);
-  // Explicit dimensions belong to the hub; launcher-only legacy forms stay unchecked until a route is chosen.
-  const known = Boolean(catalog && (runtime || channel));
-  const spec: ExecutionSpec | null = known ? cleanSpec({ runtime, channel, model, effort }) : null;
+  // Explicit dimensions win; callers that still pass a known launcher keep compatibility validation without catalog aliases.
+  const fallback = !runtime && !channel ? launcherFallbackSpec(catalog, launcher) : null;
+  const known = Boolean(catalog && (runtime || channel || fallback));
+  const spec: ExecutionSpec | null = known
+    ? cleanSpec({ runtime: runtime || fallback?.runtime, channel: channel || fallback?.channel, model, effort })
+    : null;
   const { verdict } = useVerdict(spec, machine);
   const blocked = verdictBlocks(verdict);
   const [open, setOpen] = useState(false);
