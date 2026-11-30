@@ -80,10 +80,12 @@ data class FeedItem(
     val id: String,
     val conversation: String = "",
     @WireTime val at: String? = null,
-    @WireEnum("plan", "task", "answered", "receipt", "review", "report", "routed", "today", "brief", "message", "view", "notice", "unknown")
+    @WireEnum("plan", "task", "answered", "receipt", "review", "report", "routed", "today", "brief", "message", "view", "notice", "conclusion", "unknown")
     val kind: String = "unknown",
     val ref: String? = null,
     val body: JsonElement? = null,
+    /** Anchor transcript item id when projected alongside branch history (#18238); absent on older hubs. */
+    @SerialName("after_item_id") val afterItemId: String? = null,
 ) {
     /** A plan card carries the plan in its body: drawn even when the `task_plan` event for it was missed or raced. */
     val plan: TaskPlan? get() = ((body as? JsonObject)?.get("plan"))?.let { runCatching { Json.decodeFromJsonElement<TaskPlan>(it) }.getOrNull() }
