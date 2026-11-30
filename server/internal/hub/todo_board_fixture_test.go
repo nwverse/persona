@@ -81,6 +81,7 @@ func TestTodoBoardWireFixtures(t *testing.T) {
 				if single["boards_by_manager"] != nil {
 					t.Fatal("a scoped read returned the multi-manager map")
 				}
+				assertTodoBoardFixtureJSON(t, single["board"], scoped["assistant"])
 
 				var decisions assistantwire.TodoDecisionGroupsResponse
 				decodeTodoBoardFixture(t, c.Expected.Decisions, &decisions)
