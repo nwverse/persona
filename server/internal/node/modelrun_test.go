@@ -264,6 +264,25 @@ printf '{"type":"turn.completed","usage":{"input_tokens":1000,"cached_input_toke
 			wantCode:   "",
 			wantSubstr: "4290ms",
 		},
+		{
+			name: "streamed item content mentioning quota and 429 does not classify transient turn.failed",
+			script: `printf '{"type":"thread.started","thread_id":"t-1"}\n'
+printf '{"type":"item.completed","item":{"id":"i-0","type":"reasoning","text":"Checking mail about quota, rate limit, too many requests, and 429."}}\n'
+printf '{"type":"item.completed","item":{"id":"i-1","type":"agent_message","text":"The user asked about their quota and 429 rate_limit."}}\n'
+printf '{"type":"turn.failed","error":{"message":"stream disconnected before completion"}}\n'
+exit 1`,
+			wantCode:   "",
+			wantSubstr: "stream disconnected before completion",
+		},
+		{
+			name: "streamed item content mentioning quota does not leak into non-JSON crash error",
+			script: `printf '{"type":"thread.started","thread_id":"t-2"}\n'
+printf '{"type":"item.completed","item":{"id":"i-1","type":"agent_message","text":"Translating quota and 429 rate limit notice."}}\n'
+echo "Error: connection reset by peer" >&2
+exit 1`,
+			wantCode:   "",
+			wantSubstr: "connection reset by peer",
+		},
 	} {
 		fakeModelRunCLIHome(t, "codex", "codex", tc.script)
 		_, err := runModel(t, proto.ModelRunParams{Launcher: "codex", Prompt: "ping"})
@@ -342,8 +361,8 @@ func TestModelRunCodexQuotaAndRateLimitOnBash(t *testing.T) {
 			wantSubstr: "429 Too Many Requests",
 		},
 		{
-			name:       "400 client error is not rate limit",
-			script:     `printf '{"type":"turn.failed","error":{"message":"API Error: 400 invalid request"}}\n'; exit 1`,
+			name:       "400 client error mentioning quota or rate limit is not paused",
+			script:     `printf '{"type":"turn.failed","error":{"message":"API Error: 400 invalid request: quota or rate limit field unknown"}}\n'; exit 1`,
 			wantCode:   "",
 			wantSubstr: "400 invalid request",
 		},
@@ -353,6 +372,25 @@ func TestModelRunCodexQuotaAndRateLimitOnBash(t *testing.T) {
 			wantCode:   "",
 			wantSubstr: "4290ms",
 		},
+		{
+			name: "streamed item content mentioning quota and 429 does not classify transient turn.failed",
+			script: `printf '{"type":"thread.started","thread_id":"t-1"}\n'
+printf '{"type":"item.completed","item":{"id":"i-0","type":"reasoning","text":"Checking mail about quota, rate limit, too many requests, and 429."}}\n'
+printf '{"type":"item.completed","item":{"id":"i-1","type":"agent_message","text":"The user asked about their quota and 429 rate_limit."}}\n'
+printf '{"type":"turn.failed","error":{"message":"stream disconnected before completion"}}\n'
+exit 1`,
+			wantCode:   "",
+			wantSubstr: "stream disconnected before completion",
+		},
+		{
+			name: "streamed item content mentioning quota does not leak into non-JSON crash error",
+			script: `printf '{"type":"thread.started","thread_id":"t-2"}\n'
+printf '{"type":"item.completed","item":{"id":"i-1","type":"agent_message","text":"Translating quota and 429 rate limit notice."}}\n'
+echo "Error: connection reset by peer" >&2
+exit 1`,
+			wantCode:   "",
+			wantSubstr: "connection reset by peer",
+		},
 	} {
 		if err := os.WriteFile(exe, []byte("#!/bin/sh\n"+tc.script+"\n"), 0o755); err != nil {
 			t.Fatal(err)
@@ -361,6 +399,14 @@ func TestModelRunCodexQuotaAndRateLimitOnBash(t *testing.T) {
 		if err == nil || runCode(err) != tc.wantCode || !strings.Contains(err.Error(), tc.wantSubstr) {
 			t.Fatalf("codex %s: err=%v code=%q, want code=%q substr=%q", tc.name, err, runCode(err), tc.wantCode, tc.wantSubstr)
 		}
+	}
+	// Silent non-zero exit after streamed item.completed content must neither set a limit code nor leak item text.
+	silentExit := "#!/bin/sh\nprintf '{\"type\":\"thread.started\",\"thread_id\":\"t-3\"}\\n'\nprintf '{\"type\":\"item.completed\",\"item\":{\"id\":\"i-1\",\"type\":\"agent_message\",\"text\":\"Quota and 429 rate limit summary.\"}}\\n'\nexit 1\n"
+	if err := os.WriteFile(exe, []byte(silentExit), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runModel(t, proto.ModelRunParams{Launcher: "codex", Prompt: "ping"}); err == nil || runCode(err) != "" || strings.Contains(err.Error(), "Quota") || strings.Contains(err.Error(), "429") {
+		t.Fatalf("codex silent exit after item content: err=%v code=%q", err, runCode(err))
 	}
 }
 

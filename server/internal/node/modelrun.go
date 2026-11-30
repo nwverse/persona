@@ -333,19 +333,22 @@ func (n *Node) modelRunCodex(ctx context.Context, p proto.ModelRunParams, dir st
 	if res.completed && !res.failed && runErr == nil {
 		return proto.ModelRunAnswer{Text: res.text, Model: p.Model, Usage: res.usage}, nil
 	}
-	errText := cmp.Or(res.errMsg, text)
-	if isCodexLoggedOut(errText) || isCodexLoggedOut(text) {
+	errText := cmp.Or(res.errMsg, res.nonEvent)
+	if isCodexLoggedOut(errText) {
 		return proto.ModelRunAnswer{}, &rpc.Error{Code: proto.CodeModelRunLoggedOut, Message: "model.run: " + p.Launcher + " is not logged in here"}
 	}
 	// Fail closed if the installed codex CLI rejects any required isolation flag or feature toggle.
-	if isIsolationFlagError(errText) || isIsolationFlagError(text) {
+	if isIsolationFlagError(errText) {
 		return proto.ModelRunAnswer{}, fmt.Errorf("model.run: %s CLI does not support required isolation flags; update codex: %s", p.Launcher, checkOutput(errText))
 	}
 	msg := checkOutput(errText)
 	if msg == "" && runErr != nil {
 		msg = clipText(redactCheck(runErr.Error()), 400)
 	}
-	if code := codexLimitCode(res.errCode, errText, text); code != "" {
+	if msg == "" {
+		msg = "incomplete codex output"
+	}
+	if code := codexLimitCode(res.errCode, cmp.Or(res.errMsg, msg)); code != "" {
 		return proto.ModelRunAnswer{}, &rpc.Error{Code: code, Message: "model.run: " + msg}
 	}
 	return proto.ModelRunAnswer{}, errors.New("model.run: " + msg)
@@ -358,6 +361,7 @@ type codexExecOut struct {
 	failed    bool
 	errCode   string
 	errMsg    string
+	nonEvent  string
 }
 
 // parseCodexExecOutput reads `codex exec --json` JSONL events, ignoring interactive shell noise and non-fatal
@@ -365,10 +369,15 @@ type codexExecOut struct {
 func parseCodexExecOutput(out string) codexExecOut {
 	var res codexExecOut
 	var lastTopErr, lastTopCode string
+	var nonEvents []string
 	for line := range strings.SplitSeq(textfmt.StripTerminalEscapes(out), "\n") {
 		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
 		i := strings.IndexByte(line, '{')
 		if i < 0 {
+			nonEvents = append(nonEvents, line)
 			continue
 		}
 		var ev struct {
@@ -393,6 +402,15 @@ func parseCodexExecOutput(out string) codexExecOut {
 			} `json:"error"`
 		}
 		if json.Unmarshal([]byte(line[i:]), &ev) != nil || ev.Type == "" {
+			nonEvents = append(nonEvents, line)
+			continue
+		}
+		isCodexEvent := ev.Type == "error" ||
+			strings.HasPrefix(ev.Type, "thread.") ||
+			strings.HasPrefix(ev.Type, "turn.") ||
+			strings.HasPrefix(ev.Type, "item.")
+		if !isCodexEvent {
+			nonEvents = append(nonEvents, line)
 			continue
 		}
 		switch ev.Type {
@@ -421,6 +439,9 @@ func parseCodexExecOutput(out string) codexExecOut {
 					res.errCode = code
 				}
 			}
+			if res.errMsg == "" && strings.TrimSpace(ev.Message) != "" {
+				res.errMsg = strings.TrimSpace(ev.Message)
+			}
 		case "error":
 			if msg := strings.TrimSpace(ev.Message); msg != "" {
 				lastTopErr = msg
@@ -436,6 +457,7 @@ func parseCodexExecOutput(out string) codexExecOut {
 	if res.errCode == "" && (!res.completed || res.failed) {
 		res.errCode = lastTopCode
 	}
+	res.nonEvent = strings.Join(nonEvents, "\n")
 	return res
 }
 
@@ -462,52 +484,66 @@ func codexErrorInfoCode(code, typ string, raw json.RawMessage) string {
 	return ""
 }
 
-func codexLimitCode(errCode, errText, fullText string) string {
+// codexLimitCode classifies structured Codex failure codes/messages without scanning streamed item.* content.
+func codexLimitCode(errCode, errMsg string) string {
 	codeLow := strings.ToLower(strings.TrimSpace(errCode))
-	for _, sample := range []string{codeLow, errText, fullText} {
-		if sample == "" {
-			continue
-		}
-		if assistantwire.UsageLimitText(sample) {
+	if codeLow != "" {
+		if codexQuotaString(codeLow, false) {
 			return proto.CodeModelRunQuota
 		}
-		low := strings.ToLower(sample)
-		for _, needle := range []string{
-			"usage_limit",
-			"usage limit",
-			"insufficient_quota",
-			"account_quota_exhausted",
-			"quota_exhausted",
-			"credit_balance_exhausted",
-			"spend_limit_exceeded",
-			"budget_exhausted",
-			"billing_hard_limit",
-		} {
-			if strings.Contains(low, needle) {
-				return proto.CodeModelRunQuota
-			}
-		}
-		if strings.Contains(low, "quota") && !strings.Contains(low, "disk quota") {
-			return proto.CodeModelRunQuota
-		}
-	}
-	for _, sample := range []string{codeLow, errText, fullText} {
-		if sample == "" {
-			continue
-		}
-		low := strings.ToLower(sample)
-		if codeLow == "" && assistantClientError.MatchString(low) {
-			continue
-		}
-		if assistantRateLimit.MatchString(low) ||
-			strings.Contains(low, "rate_limit") ||
-			strings.Contains(low, "rate limit") ||
-			strings.Contains(low, "too many requests") ||
-			strings.Contains(low, "slow_down") {
+		if codexRateLimitString(codeLow, false) {
 			return proto.CodeModelRunRateLimit
 		}
 	}
+	msg := strings.TrimSpace(errMsg)
+	if msg == "" {
+		return ""
+	}
+	if assistantwire.UsageLimitText(msg) {
+		return proto.CodeModelRunQuota
+	}
+	low := strings.ToLower(msg)
+	client4xx := codeLow == "" && assistantClientError.MatchString(low) && !assistantRateLimit.MatchString(low)
+	if codexQuotaString(low, client4xx) {
+		return proto.CodeModelRunQuota
+	}
+	if !client4xx && codexRateLimitString(low, true) {
+		return proto.CodeModelRunRateLimit
+	}
 	return ""
+}
+
+func codexQuotaString(low string, client4xx bool) bool {
+	for _, needle := range []string{
+		"usage_limit",
+		"usage limit",
+		"insufficient_quota",
+		"account_quota_exhausted",
+		"quota_exhausted",
+		"exceeded your current quota",
+		"credit_balance_exhausted",
+		"spend_limit_exceeded",
+		"budget_exhausted",
+		"billing_hard_limit",
+	} {
+		if strings.Contains(low, needle) {
+			return true
+		}
+	}
+	if client4xx {
+		return false
+	}
+	return strings.Contains(low, "quota") && !strings.Contains(low, "disk quota")
+}
+
+func codexRateLimitString(low string, checkStatus429 bool) bool {
+	if checkStatus429 && assistantRateLimit.MatchString(low) {
+		return true
+	}
+	return strings.Contains(low, "rate_limit") ||
+		strings.Contains(low, "rate limit") ||
+		strings.Contains(low, "too many requests") ||
+		strings.Contains(low, "slow_down")
 }
 
 func isCodexLoggedOut(text string) bool {
