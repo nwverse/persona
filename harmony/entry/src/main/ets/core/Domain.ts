@@ -81,7 +81,6 @@ export interface SessionCapabilityFlags {
   readonly rewind?: boolean;
   readonly rewind_code?: boolean;
   readonly edit_in_place?: boolean;
-  readonly rewind_impact?: boolean;
 }
 
 export interface SessionCapabilityInput {
