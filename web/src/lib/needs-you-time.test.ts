@@ -39,6 +39,10 @@ describe("needsYouTime", () => {
     expect(needsYouTime({ kind: "message", key: "message:m", item: { id: "m", conversation: "c", kind: "message", at: "2026-11-10T07:00:00Z" } })?.since).toBe("2026-11-10T07:00:00Z");
     const check = task({ supervision: { supervisor: "c", state: "user_check", reviews: [{ at: "2026-11-10T06:00:00Z", verdict: "accepted" }] } as never });
     expect(needsYouTime(check)?.since).toBe("2026-11-10T06:00:00Z");
+    // an older Pass ask kept through a newer review: the review dates the row
+    const kept = task({ ask: { verdict: "Please verify", asked_at: "2026-11-08T06:00:00Z" }, supervision: { supervisor: "c", state: "user_check", reviews: [{ at: "2026-11-10T06:00:00Z", verdict: "accepted" }] } as never });
+    expect(needsYouTime(kept)?.since).toBe("2026-11-10T06:00:00Z");
+    expect(needsYouTime(task({ ask: { verdict: "Please verify", asked_at: "2026-11-08T06:00:00Z" }, supervision: { supervisor: "c", state: "user_check" } as never }))?.since).toBe("2026-11-08T06:00:00Z");
   });
 
   it("goes by a review-raised decision's round when it has no structured ask", () => {

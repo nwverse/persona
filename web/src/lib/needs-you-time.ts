@@ -16,8 +16,8 @@ export interface NeedsYouTime {
 
 /** The times a Needs you row shows; none when it has nothing to tell. A task's card asks first (the row shows that
  *  card), with its own deadline when it has one; then its open ask: an expired ask_user's own `asked_at` (the
- *  question's time, not the to-do's), a decision's round, a verification's Pass round. A task waiting for the owner's
- *  check without one goes by its latest review. */
+ *  question's time, not the to-do's), a decision's round. A task waiting for the owner's check goes by its latest
+ *  review, else its Pass round. */
 export function needsYouTime(item: NeedsYouItem): NeedsYouTime | undefined {
   let time: NeedsYouTime | undefined;
   if (item.kind === "plan") time = { since: item.plan.created_at, asked: false, holds: false };
@@ -30,10 +30,13 @@ export function needsYouTime(item: NeedsYouItem): NeedsYouTime | undefined {
     time = { since: ix.created_at, asked: ix.kind === "question", deadline, holds: !!ix.deadline && ix.reversible === false };
   } else if (item.kind === "task") {
     const ask = openAsk(item.todo);
-    if (ask) {
+    const review = item.todo.supervision?.reviews?.at(-1)?.at;
+    if (reviewState(item.todo) === "user_check") {
+      // a verification goes by its latest review, as the row's round does: an unanswered Pass ask can outlive newer
+      // reviews that asked again (askAcceptanceRound keeps it)
+      time = { since: review || ask?.asked_at, asked: false, deadline: ask?.deadline, holds: ask?.default === "never" };
+    } else if (ask) {
       time = { since: ask.asked_at, asked: ask.outcome === "decide", deadline: ask.deadline, holds: ask.default === "never" };
-    } else if (reviewState(item.todo) === "user_check") {
-      time = { since: item.todo.supervision?.reviews?.at(-1)?.at, asked: false, holds: false };
     } else if (item.todo.supervision?.state === "needs_user") {
       // a decision raised by a review without a structured ask: its round, as the decision row reads it
       time = { since: decisionRound(item.todo), asked: true, holds: false };
