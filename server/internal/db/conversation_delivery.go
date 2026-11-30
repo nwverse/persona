@@ -68,7 +68,7 @@ func lockConversationDelivery(ctx context.Context, tx pgx.Tx, machine, session s
 }
 
 func (d *DB) NoteConversationInputBlocked(ctx context.Context, machine, session string, epoch int64, input ConversationInput, reason string) error {
-	return conversationTransaction(ctx, d, func(tx pgx.Tx) error {
+	return conversationTransaction(ctx, d, func(ctx context.Context, tx pgx.Tx) error {
 		if err := lockConversationDelivery(ctx, tx, machine, session, epoch, input); err != nil {
 			return err
 		}
@@ -85,7 +85,7 @@ func (d *DB) ResolveHistoricalConversationDelivery(ctx context.Context, machine,
 	if outcome != "accepted" && outcome != "rejected" {
 		return errors.New("invalid historical delivery outcome")
 	}
-	return conversationTransaction(ctx, d, func(tx pgx.Tx) error {
+	return conversationTransaction(ctx, d, func(ctx context.Context, tx pgx.Tx) error {
 		if err := lockConversationDelivery(ctx, tx, machine, session, epoch, input); err != nil {
 			return err
 		}
@@ -143,7 +143,7 @@ func (d *DB) ResolveConversationInputManually(ctx context.Context, machine, sess
 	if err != nil {
 		return err
 	}
-	return conversationTransaction(ctx, d, func(tx pgx.Tx) error {
+	return conversationTransaction(ctx, d, func(ctx context.Context, tx pgx.Tx) error {
 		// Serialize idempotency with this root, even after the input settles.
 		var epoch int64
 		if err := tx.QueryRow(ctx, `SELECT epoch FROM logical_conversations WHERE machine_id=$1 AND session_id=$2 AND deleted_at IS NULL FOR UPDATE NOWAIT`, machine, session).Scan(&epoch); err != nil {
