@@ -896,6 +896,10 @@ describe("Assistant Needs you / In progress trays", () => {
     // an opened row answers in place: its time line is folded away with its summary line
     await openRows("task:tray-task");
     expect(host.querySelector("[data-needs-time]")).toBeNull();
+    // folded again later, it reads the clock at once rather than a minute later
+    vi.setSystemTime(new Date("2026-11-10T11:00:00Z"));
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-needs-open] button[aria-expanded="true"]')!.click());
+    expect(row()?.textContent).toContain(t("assistant-tasks.time_overdue", { span: t("assistant-tasks.time_hours", { count: 4 }) }));
   });
 
   it("dates a Needs you row by its card, and an expired question by when it was asked, not when it became a to-do (#18758)", async () => {

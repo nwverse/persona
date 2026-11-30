@@ -19,6 +19,14 @@ describe("needsYouTime", () => {
     expect(needsYouTime({ kind: "agent", key: "agent:s1", session, asks: [{ ...card, kind: "permission" }] })).toEqual({ since: "2026-11-10T08:30:00Z", asked: false, holds: false });
   });
 
+  it("takes a live card's own deadline: an ask_user's, holding when it cannot be undone, or a terminal countdown's", () => {
+    const card = { id: "i1", machine_id: "mac", session_id: "s1", kind: "question", created_at: "2026-11-10T08:30:00Z", deadline: "2026-11-10T09:20:00Z" } as Interaction;
+    expect(needsYouTime(task({}, [{ ...card, reversible: false }]))).toEqual({ since: "2026-11-10T08:30:00Z", asked: true, deadline: "2026-11-10T09:20:00Z", holds: true });
+    expect(needsYouTime(task({}, [{ ...card, reversible: true }]))?.holds).toBe(false);
+    const screen = { id: "i2", machine_id: "mac", session_id: "s1", kind: "screen", created_at: "2026-11-10T08:59:00Z", dialog: { question: "Proceed?", deadline_at: "2026-11-10T09:01:30Z" } } as unknown as Interaction;
+    expect(needsYouTime(task({}, [screen]))).toEqual({ since: "2026-11-10T08:59:00Z", asked: false, deadline: "2026-11-10T09:01:30Z", holds: false });
+  });
+
   it("goes by an open ask's round and deadline, not the to-do's creation", () => {
     const ask = { outcome: "decide", verdict: "Merge?", asked_at: "2026-11-08T14:05:00Z", deadline: "2026-11-10T08:00:00Z", default: "never" };
     expect(needsYouTime(task({ ask }))).toEqual({ since: "2026-11-08T14:05:00Z", asked: true, deadline: "2026-11-10T08:00:00Z", holds: true });

@@ -22,7 +22,7 @@ import { conversationTitle } from "./conversations";
 import { RunningModeToggle, RunningOverviewList } from "./RunningOverview";
 import { SOURCE_INLINE, SOURCE_NARROW, taskSourceId } from "../../lib/task-source";
 import { TaskSourceLabel } from "./TaskSourceLabel";
-import { needsYouTime, needsYouTimeParts, type TimePart } from "../../lib/needs-you-time";
+import { needsYouTime, needsYouTimeParts, type NeedsYouTime } from "../../lib/needs-you-time";
 
 /** What a Needs you row says folded (#5569): its mark, the title and, under it, what it waits for, with the kind at the
  *  end. None for the rows that are one line already (an Agent with no question, a task that only waits, a failed start). */
@@ -47,7 +47,11 @@ function foldedRow(item: NeedsYouItem, calmVerify = false): { title: string; lin
 
 /** A folded Needs you row's time line (#18758): when it started waiting, then its deadline, amber under an hour before
  *  it and red past it; the exact time on hover. */
-function NeedsYouTimeLine({ parts }: { parts: TimePart[] }) {
+function NeedsYouTimeLine({ time }: { time: NeedsYouTime }) {
+  // mounted while the row is folded, so a row folded again reads the clock at once; then once a minute
+  const now = useNow(60_000);
+  const parts = needsYouTimeParts(time, now);
+  if (!parts.length) return null;
   return (
     <span data-needs-time className="block truncate text-xs text-ink-3">
       {parts.map((part, i) => (
@@ -77,8 +81,6 @@ function openKey(item: NeedsYouItem): string {
 function NeedsYouRow({ item, conversation, group, open, onToggle, onOpenChat, verify = false }: { item: NeedsYouItem; conversation: string; group?: string; open: boolean; onToggle: () => void; onOpenChat?: () => void; verify?: boolean }) {
   const ref = useRef<HTMLDivElement>(null);
   const opened = useRef(open);
-  // the time line's "12 minutes ago" and "40 min left" move on while the tray is open
-  const now = useNow(60_000, !open);
   useEffect(() => {
     const row = ref.current;
     const first = open && !opened.current;
@@ -119,7 +121,6 @@ function NeedsYouRow({ item, conversation, group, open, onToggle, onOpenChat, ve
     } : undefined;
   const line = !open && folded.line && folded.line !== folded.kicker ? folded.line : undefined;
   const time = !open ? needsYouTime(shown) : undefined;
-  const timeParts = time ? needsYouTimeParts(time, now) : [];
   const label = <>
     {verify ? <span aria-hidden className="size-2 shrink-0 rounded-full bg-orange" /> : <StatusMark state="needs_you" />}
     {sourceTodo ? (
@@ -133,13 +134,13 @@ function NeedsYouRow({ item, conversation, group, open, onToggle, onOpenChat, ve
           <TaskSourceLabel todo={sourceTodo} conversation={conversation} className={SOURCE_NARROW} />
           {line && <span className="min-w-0 flex-1 truncate text-xs text-ink-2">{line}</span>}
         </span>
-        {timeParts.length > 0 && <NeedsYouTimeLine parts={timeParts} />}
+        {time && <NeedsYouTimeLine time={time} />}
       </span>
     ) : (
       <span className="min-w-0 flex-1">
         <span className="block truncate font-semibold">{folded.title}</span>
         {line && <span className="block truncate text-xs text-ink-2">{line}</span>}
-        {timeParts.length > 0 && <NeedsYouTimeLine parts={timeParts} />}
+        {time && <NeedsYouTimeLine time={time} />}
       </span>
     )}
   </>;

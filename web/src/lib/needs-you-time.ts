@@ -14,16 +14,19 @@ export interface NeedsYouTime {
   holds: boolean;
 }
 
-/** The times a Needs you row shows; none when it has nothing to tell. A task's card asks first (the row shows that card),
- *  then its open ask: an expired ask_user's own `asked_at` (the question's time, not the to-do's), a decision's round, a
- *  verification's Pass round. A task waiting for the owner's check without one goes by its latest review. */
+/** The times a Needs you row shows; none when it has nothing to tell. A task's card asks first (the row shows that
+ *  card), with its own deadline when it has one; then its open ask: an expired ask_user's own `asked_at` (the
+ *  question's time, not the to-do's), a decision's round, a verification's Pass round. A task waiting for the owner's
+ *  check without one goes by its latest review. */
 export function needsYouTime(item: NeedsYouItem): NeedsYouTime | undefined {
   let time: NeedsYouTime | undefined;
   if (item.kind === "plan") time = { since: item.plan.created_at, asked: false, holds: false };
   else if (item.kind === "message") time = { since: item.item.at, asked: false, holds: false };
   else if (item.asks.length) {
+    // its deadline: an ask_user's own, or a terminal dialog's countdown end; never guessed from the card's expiry
     const ix = item.asks[0];
-    time = { since: ix.created_at, asked: ix.kind === "question", holds: false };
+    const deadline = ix.deadline ?? ix.dialog?.deadline_at;
+    time = { since: ix.created_at, asked: ix.kind === "question", deadline, holds: !!ix.deadline && ix.reversible === false };
   } else if (item.kind === "task") {
     const ask = openAsk(item.todo);
     if (ask) {
