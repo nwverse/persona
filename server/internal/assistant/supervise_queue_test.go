@@ -114,7 +114,17 @@ func TestQueuedDigestUsesCurrentSupervisor(t *testing.T) {
 	s.todos.mu.Lock()
 	s.todos.todos[tasks[0].ID].Supervision.Supervisor = "conv2"
 	s.todos.mu.Unlock()
-	drainQueuedDigest(t, s, f)
+	// The current supervisor must exist while the old recipient drains its queue.
+	// Missing side conversations now wait for handover instead of receiving a digest.
+	old := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
+	current := proto.Session{SessionID: "conv2", MachineID: "server", Assistant: true, Status: proto.StatusWorking}
+	f.setSessions("server", old, current)
+	s.drainRelays("server", []proto.Session{old, current})
+	waitFor(t, "old recipient drain completed", func() bool {
+		s.relays.mu.Lock()
+		defer s.relays.mu.Unlock()
+		return !s.relays.draining["conv1"]
+	})
 	if len(f.notices()) != 0 || s.queuedFor("conv1") != 0 || s.queuedFor("conv2") != 1 {
 		t.Fatalf("wrong routing: sends=%q old=%d new=%d", f.notices(), s.queuedFor("conv1"), s.queuedFor("conv2"))
 	}
