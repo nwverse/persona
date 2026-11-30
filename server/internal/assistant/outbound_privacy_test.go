@@ -22,6 +22,10 @@ func TestOwnedSupervisorFollowUpSkipsPrivacyCard(t *testing.T) {
 			}
 			// The old gate classifies the follow-up as sensitive and waits for a card.
 			e.s.noInfoTag = false
+			e.f.fakeModel(t)
+			if !e.s.infoTagConfigured(t.Context()) {
+				t.Fatal("the existing privacy model must be active in this fixture")
+			}
 			e.f.mu.Lock()
 			e.f.infoTag = `{"categories":["finance"]}`
 			e.f.mu.Unlock()
