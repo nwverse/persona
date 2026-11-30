@@ -1,0 +1,177 @@
+package assistant
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/proto"
+)
+
+type conversationTopicIntegrationModel struct {
+	mu      sync.Mutex
+	results []conversationTopicModelResult
+	calls   int
+}
+
+func (m *conversationTopicIntegrationModel) JSONMax(_ context.Context, _, _ string, _ int, out any) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.calls >= len(m.results) {
+		m.results = append(m.results, conversationTopicModelResult{})
+	}
+	result := m.results[m.calls]
+	m.calls++
+	raw, err := json.Marshal(result)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(raw, out)
+}
+
+func (m *conversationTopicIntegrationModel) Calls() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.calls
+}
+
+func conversationTopicIntegrationFixture(t *testing.T) (*Service, *fakeHub, *db.DB, *historyRuntime, *conversationTopicIntegrationModel) {
+	t.Helper()
+	s, f, d, runtime := historyFixture(t)
+	if err := d.AdoptConversation(t.Context(), "server", "side-chat", "one", "claude", "h1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.NoteConversationSpaces(t.Context(), []db.ConversationSpace{{MachineID: "server", SessionID: "side-chat", Space: ""}}); err != nil {
+		t.Fatal(err)
+	}
+	model := &conversationTopicIntegrationModel{}
+	s.conversationTopicJSON = model
+	runtime.items = []proto.Item{{ID: "item-1", Seq: 1, TS: time.Now().UTC(), Role: "user", Kind: proto.KindText, Text: "Choose the release date"}}
+	return s, f, d, runtime, model
+}
+
+func conversationTopicHTTP(t *testing.T, s *Service, method, path, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	r := httptest.NewRequest(method, path, strings.NewReader(body))
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, r)
+	return w
+}
+
+func conversationTopicReadHTTP(t *testing.T, s *Service) assistantwire.ConversationTopicsRead {
+	t.Helper()
+	w := conversationTopicHTTP(t, s, http.MethodGet, "/api/v1/assistant/conversations/side-chat/topics", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET topics: %d %s", w.Code, w.Body)
+	}
+	var read assistantwire.ConversationTopicsRead
+	if err := json.Unmarshal(w.Body.Bytes(), &read); err != nil {
+		t.Fatal(err)
+	}
+	return read
+}
+
+func TestConversationTopicsRealPostgresManagerEndToEnd(t *testing.T) {
+	s, _, d, runtime, model := conversationTopicIntegrationFixture(t)
+	ctx := t.Context()
+	model.results = []conversationTopicModelResult{
+		{Goal: "Plan the release", Topics: []conversationTopicModelTopic{{ID: "topic-a", Title: "Choose the release date", Status: "needs_action", SourceItemID: "item-1"}}},
+		{Goal: "Plan the release", Topics: []conversationTopicModelTopic{{ID: "topic-b", Title: "Confirm the release owner", Status: "needs_action", SourceItemID: "item-2"}}},
+		{Goal: "Late replacement", Topics: []conversationTopicModelTopic{{ID: "topic-a", Title: "Late model wording", Status: "needs_action", SourceItemID: "item-3"}}},
+		{Goal: "Late replacement", Topics: []conversationTopicModelTopic{{ID: "topic-a", Title: "Resurrected", Status: "needs_action", SourceItemID: "item-4"}}},
+		{Goal: "Plan the release", Topics: []conversationTopicModelTopic{{ID: "topic-c", Title: "Ask the release conversation", Status: "handed_off", TargetConversationID: "target-chat", SourceItemID: "call-1"}}},
+	}
+	resolved, err := s.resolveConversationTopics(ctx, "server", "side-chat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	organize := func() {
+		t.Helper()
+		latest, err := s.resolveConversationTopics(ctx, "server", "side-chat")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.organizeConversationTopics(ctx, latest); err != nil {
+			t.Fatal(err)
+		}
+	}
+	organize()
+	read := conversationTopicReadHTTP(t, s)
+	if read.Capability != assistantwire.ConversationTopicsAvailable || read.Board == nil || read.Board.Version != 1 || read.Board.Freshness != "fresh" ||
+		read.Board.Counts.NeedsAction != 1 || len(read.Board.Topics) != 1 || read.Board.Topics[0].SourceState != "available" || read.Board.Topics[0].SourcePath == "" {
+		t.Fatalf("first organization read = %+v", read)
+	}
+
+	runtime.mu.Lock()
+	runtime.items = append(runtime.items, proto.Item{ID: "item-2", Seq: 2, TS: time.Now().UTC(), Role: "assistant", Kind: proto.KindText, Text: "We still need a release owner"})
+	runtime.mu.Unlock()
+	organize()
+	if read = conversationTopicReadHTTP(t, s); read.Board.Version != 2 || len(read.Board.Topics) != 2 || read.Board.Topics[0].Status != "needs_action" {
+		t.Fatalf("incremental organization read = %+v", read)
+	}
+
+	runtime.mu.Lock()
+	runtime.items = append(runtime.items, proto.Item{ID: "item-3", Seq: 3, TS: time.Now().UTC(), Role: "user", Kind: proto.KindText, Text: "The owner corrected the decision"})
+	runtime.mu.Unlock()
+	w := conversationTopicHTTP(t, s, http.MethodPatch, "/api/v1/assistant/conversations/side-chat/topics/items/topic-a",
+		`{"expected_version":2,"status":"resolved","title":"Owner wording","resolution":"The owner decided not to proceed."}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("owner correction: %d %s", w.Code, w.Body)
+	}
+	organize()
+	snapshot, err := d.AssistantConversationTopics(ctx, resolved.key)
+	if err != nil || snapshot.Board.Version != 4 {
+		t.Fatalf("late correction snapshot = %+v, %v", snapshot, err)
+	}
+	if snapshot.Topics[0].Title != "Owner wording" || snapshot.Topics[0].Status != "resolved" || !snapshot.Topics[0].UserOverride {
+		t.Fatalf("late model write replaced the owner correction: %+v", snapshot.Topics[0])
+	}
+
+	runtime.mu.Lock()
+	runtime.items = append(runtime.items, proto.Item{ID: "item-4", Seq: 4, TS: time.Now().UTC(), Role: "assistant", Kind: proto.KindText, Text: "The deleted topic must stay deleted"})
+	runtime.mu.Unlock()
+	w = conversationTopicHTTP(t, s, http.MethodPatch, "/api/v1/assistant/conversations/side-chat/topics/items/topic-a", `{"expected_version":4,"deleted":true}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("owner deletion: %d %s", w.Code, w.Body)
+	}
+	organize()
+	snapshot, err = d.AssistantConversationTopics(ctx, resolved.key)
+	if err != nil || snapshot.Topics[0].DeletedAt == nil || snapshot.Topics[0].Title != "Owner wording" {
+		t.Fatalf("late model write revived the tombstone: %+v, %v", snapshot, err)
+	}
+
+	runtime.mu.Lock()
+	runtime.items = append(runtime.items, proto.Item{ID: "call-1", Seq: 5, TS: time.Now().UTC(), Role: "assistant", Kind: proto.KindToolUse,
+		ToolName: "mcp__persona__conversation_send", ToolInput: json.RawMessage(`{"id":"target-chat","text":"Please own the release","wake":false}`)})
+	runtime.mu.Unlock()
+	organize()
+	snapshot, err = d.AssistantConversationTopics(ctx, resolved.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var queued db.AssistantConversationTopicRow
+	for _, row := range snapshot.Topics {
+		if row.ID == "topic-c" {
+			queued = row
+		}
+	}
+	if queued.Status != "needs_action" {
+		t.Fatalf("wake:false handoff became %q", queued.Status)
+	}
+	before := snapshot.Board.Version
+	s.conversationTopicsItems("server", json.RawMessage(`{"session_id":"side-chat"}`))
+	snapshot, err = d.AssistantConversationTopics(ctx, resolved.key)
+	if err != nil || snapshot.Board.Freshness != "stale" || snapshot.Board.Version != before+1 {
+		t.Fatalf("raw new-message invalidation = %+v, %v", snapshot, err)
+	}
+	if model.Calls() != 5 {
+		t.Fatalf("model calls = %d, want one for each of the five organization passes", model.Calls())
+	}
+}
