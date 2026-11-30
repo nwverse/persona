@@ -320,6 +320,7 @@ enum LinkText {
 
     var updaterConfigured: Bool { updater.isConfigured }
     var canCheckForUpdates: Bool { updater.canCheckForUpdates }
+    var automaticallyUpdates: Bool { updater.automaticallyUpdates }
     var updateNote: String? { updater.note }
 
     /// The programs the App carries: persona-link, to install the background service, and persona-node, the resident
@@ -407,13 +408,28 @@ enum LinkText {
         let manager = serviceManager
         Task { @MainActor [weak self] in
             guard let self else { return }
-            if let outcome = await self.runBundledMigration(autoOnly: true) {
-                self.applyMigrationOutcome(note: Self.migrationNote(for: outcome))
-            }
-            let postLaunch = await Task.detached(priority: .utility) {
-                BundleUpdateCoordinator(serviceManager: manager).reconcileAfterLaunch()
+            let hasFreshHandoff = await Task.detached(priority: .userInitiated) {
+                BundleUpdateCoordinator(serviceManager: manager).hasFreshHandoff()
             }.value
-            self.applyPostLaunchOutcome(postLaunch)
+            if hasFreshHandoff {
+                let postLaunch = await Task.detached(priority: .userInitiated) {
+                    let bundledVersion = BundleUpdateCoordinator.readBundledNodeVersion(bundleURL: manager.bundleURL)
+                    return BundleUpdateCoordinator(serviceManager: manager).reconcileAfterLaunch(bundledNodeVersion: bundledVersion)
+                }.value
+                self.applyPostLaunchOutcome(postLaunch)
+                if let outcome = await self.runBundledMigration(autoOnly: true) {
+                    self.applyMigrationOutcome(note: Self.migrationNote(for: outcome))
+                }
+            } else {
+                if let outcome = await self.runBundledMigration(autoOnly: true) {
+                    self.applyMigrationOutcome(note: Self.migrationNote(for: outcome))
+                }
+                let postLaunch = await Task.detached(priority: .utility) {
+                    let bundledVersion = BundleUpdateCoordinator.readBundledNodeVersion(bundleURL: manager.bundleURL)
+                    return BundleUpdateCoordinator(serviceManager: manager).reconcileAfterLaunch(bundledNodeVersion: bundledVersion)
+                }.value
+                self.applyPostLaunchOutcome(postLaunch)
+            }
         }
         // Every 1.5 s, off the main actor: two small files and a kill(pid, 0) (docs/apple/performance.md P1).
         poller = Task.detached(priority: .utility) { [weak self] in
@@ -454,6 +470,10 @@ enum LinkText {
 
     func checkForUpdates(channel: String? = nil, userInitiated: Bool = true) {
         updater.checkForUpdates(channel: channel, userInitiated: userInitiated)
+    }
+
+    func setAutomaticallyUpdates(_ on: Bool) {
+        updater.setAutomaticallyUpdates(on)
     }
 
     func registerOpenPairWindow(_ handler: @escaping () -> Void) {

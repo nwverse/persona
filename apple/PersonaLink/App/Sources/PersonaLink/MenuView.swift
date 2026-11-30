@@ -59,6 +59,12 @@ struct MenuView: View {
                     MenuRow(title: linkText("Check for Updates…"), symbol: "arrow.down.circle", disabled: !model.canCheckForUpdates) {
                         model.checkForUpdates()
                     }
+                    MenuRow(
+                        title: linkText("Install Updates Automatically"),
+                        symbol: model.automaticallyUpdates ? "checkmark.square" : "square"
+                    ) {
+                        model.setAutomaticallyUpdates(!model.automaticallyUpdates)
+                    }
                 }
                 MenuRow(title: linkText("Open Log Folder"), symbol: "folder") { model.openLogs() }
                 LoginRow(model: model)
