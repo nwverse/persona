@@ -29,3 +29,24 @@ func TestToolsListLeavesNoEmptyEnumForGemini(t *testing.T) {
 		t.Fatalf("the listed schema still has %q: %s", p, schema)
 	}
 }
+
+func TestToolsListSanitizesRequiredMissingFromPropertiesForGemini(t *testing.T) {
+	t.Setenv("PERSONA_ASSISTANT", "1")
+	fakeNode(t, func(int) ([]byte, error) {
+		return []byte(`{"tools":[{"name":"todo_repository_links_set","description":"links","input_schema":{"type":"object","required":["id","links"],"properties":{` +
+			`"id":{"type":"string"},"links":{"type":"array","items":{"type":"object","properties":{"url":{"type":"string"},"kind":{"type":"string"},"number":{"type":"string"}},` +
+			`"oneOf":[{"required":["url"],"not":{"anyOf":[{"required":["kind"]},{"required":["number"]}]}},{"required":["kind","number"],"not":{"required":["url"]}}]}}}}}]}`), nil
+	})
+	res, rerr := handle(context.Background(), "test", listRequest())
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	tools := res.(map[string]any)["tools"].([]map[string]any)
+	schema, _ := tools[0]["inputSchema"].(json.RawMessage)
+	if len(schema) == 0 {
+		t.Fatalf("no schema: %+v", tools[0])
+	}
+	if p := toolschema.Problems(schema); len(p) != 0 {
+		t.Fatalf("the listed schema still has %q: %s", p, schema)
+	}
+}
