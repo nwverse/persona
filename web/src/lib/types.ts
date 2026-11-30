@@ -1217,6 +1217,8 @@ export interface AssistantInfo extends TodoReadMetadata {
   todos_v2_digest_window_minutes?: TodosV2DigestWindowMinutes;
   /** Unified experimental Integrations & Extensions Labs toggle (#14802, #14805); off by default and absent from older hubs. */
   integrations_v2?: boolean;
+  /** Experimental chat timeline highlights Labs toggle (#18813, #18863); off by default and absent from older hubs. */
+  timeline_highlights?: boolean;
   work_guide?: boolean;
   /** Additive receipts for Labs experiments. Older managers omit the field. */
   labs_seen?: string[];

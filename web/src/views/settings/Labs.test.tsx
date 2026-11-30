@@ -295,6 +295,7 @@ describe("Settings › Labs", () => {
       for (const [field, hint] of [
         ["work_guide", t("settings-labs.work_unsupported")],
         ["integrations_v2", t("settings-labs.integrations_v2_unsupported")],
+        ["timeline_highlights", t("settings-labs.timeline_highlights_unsupported")],
       ]) {
         const row = host.querySelector<HTMLElement>(`[data-configuration-field="${field}"]`)!;
         expect(row.textContent).toContain(hint);
@@ -302,6 +303,49 @@ describe("Settings › Labs", () => {
         expect(toggle.disabled).toBe(true);
         expect(toggle.getAttribute("aria-checked")).toBe("false");
       }
+    } finally {
+      act(() => chooseManager(null));
+    }
+  });
+
+  it("mounts the assistant-scoped Chat timeline highlights toggle and persists optimistic updates", async () => {
+    let enabled = false;
+    const writes: unknown[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (!url.endsWith("/api/v1/assistant")) return new Response("{}", { status: 404 });
+      if (init?.method === "PUT") {
+        const body = JSON.parse(String(init.body ?? "{}")) as { timeline_highlights?: boolean };
+        writes.push(body);
+        expect(new Headers(init.headers).get(MANAGER_HEADER)).toBe("example");
+        enabled = body.timeline_highlights === true;
+      }
+      return Response.json({ manager: "example", work_guide: true, todos_v2: false, integrations_v2: true, timeline_highlights: enabled });
+    });
+    chooseManager("example");
+    try {
+      await render();
+      const form = host.querySelector<HTMLElement>('[data-configuration="assistant-timeline-highlights"]')!;
+      expect(form).not.toBeNull();
+      const row = form.querySelector<HTMLElement>('[data-configuration-field="timeline_highlights"]')!;
+      expect(row.textContent).toContain(t("settings-labs.timeline_highlights_title"));
+      expect(row.textContent).toContain(t("settings-labs.timeline_highlights_hint"));
+      expect([...row.querySelectorAll("dd")].map((d) => d.textContent)).toEqual([
+        t("settings-labs.timeline_highlights_scope"),
+        t("settings-labs.timeline_highlights_activation"),
+        t("settings-labs.timeline_highlights_rollback"),
+      ]);
+      const toggle = row.querySelector<HTMLButtonElement>('[role="switch"]')!;
+      expect(toggle.getAttribute("aria-checked")).toBe("false");
+      await click(toggle);
+      expect(toggle.getAttribute("aria-checked")).toBe("true");
+      expect(row.textContent).toContain(t("settings-labs.timeline_highlights_saved"));
+      await click(toggle);
+      expect(toggle.getAttribute("aria-checked")).toBe("false");
+      expect(writes).toEqual([
+        { timeline_highlights: true, expected_timeline_highlights: false },
+        { timeline_highlights: false, expected_timeline_highlights: true },
+      ]);
     } finally {
       act(() => chooseManager(null));
     }

@@ -2435,6 +2435,13 @@ request; switching it off restores the standard experience with zero data migrat
 not expose boolean `todos_v2` degrade gracefully to a read-only row with an update hint. Graduation (making the new
 experience the default for at least one release with rollback kept) or removal is tracked in #14538.
 
+**Chat timeline highlights** (#18813, #18863, `web/src/lib/labs-timeline-highlights.ts`). This assistant-scoped switch
+applies to the selected Assistant and defaults to off (`timeline_highlights` on `GET`/`PUT /api/v1/assistant`, guarded
+by `expected_timeline_highlights` optimistic locking and explicit manager targeting). Changes take effect immediately on
+open and newly opened chats and broadcast `assistant_settings` to keep other open tabs in sync; turning it off restores
+the uniform timeline rail immediately with zero effect on messages, stars, or history. Older hubs that omit boolean
+`timeline_highlights` degrade to a read-only row with an update hint. Graduation or removal is tracked in #18813.
+
 **Unified Integrations & Extensions** (#14802, #14805, #14868, #14874, #15423, #15424, `web/src/lib/labs-integrations-v2.ts`,
 `web/src/views/settings/Integrations.tsx`, `web/src/views/settings/IntegrationDetail.tsx`). This single assistant-scoped
 switch applies to the selected Assistant across devices and defaults to on (`integrations_v2` on `GET`/`PUT /api/v1/assistant`,
