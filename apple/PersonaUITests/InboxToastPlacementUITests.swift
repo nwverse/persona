@@ -72,9 +72,11 @@ final class InboxToastPlacementUITests: XCTestCase {
         if search.exists, search.frame.minY > window.midY {
             XCTAssertLessThanOrEqual(t.maxY, search.frame.minY + 0.5, "the toast \(t) covers the search field \(search.frame) (\(what))")
         }
-        // Over the list's column: the bar spans it, less the page's margins.
-        XCTAssertGreaterThanOrEqual(t.minX, b.minX - 17, "the toast \(t) runs past the list's column \(b) (\(what))")
-        XCTAssertLessThanOrEqual(t.maxX, b.maxX + 17, "the toast \(t) runs past the list's column \(b) (\(what))")
+        // Over the list's column, in its middle (on an iPad the column beside the app's sidebar).
+        let list = app.collectionViews.containing(.any, identifier: "inbox.bar").firstMatch.frame
+        XCTAssertGreaterThanOrEqual(t.minX, list.minX - 0.5, "the toast \(t) runs past the list's column \(list) (\(what))")
+        XCTAssertLessThanOrEqual(t.maxX, list.maxX + 0.5, "the toast \(t) runs past the list's column \(list) (\(what))")
+        XCTAssertEqual(t.midX, list.midX, accuracy: 1, "the toast \(t) is not in the middle of the list's column \(list) (\(what))")
     }
 
     /// Done on rows picked in the list (FYI chosen, as the owner had it): the toast with Undo at the list's bottom.
@@ -89,27 +91,32 @@ final class InboxToastPlacementUITests: XCTestCase {
         app.terminate()
     }
 
-    /// Done on an item's page: the page closes, the list comes back, and the toast lands at the list's bottom, whether
-    /// the hub answered before the list was back or after.
-    @MainActor func testDoneOnAnItemsPageLandsItsToastAtTheListsBottom() throws {
+    /// Add to To-Dos on an item's page: the toast with Undo comes as the page closes, before the list is back, and moves
+    /// to the list's bottom once it is.
+    @MainActor func testAToastRaisedAsAnItemsPageClosesLandsAtTheListsBottom() throws {
         let title = try fyiTitle()
         let app = try launch(["-showInboxSection", "fyi"])
         // Opened from its row, as a finger does: the item's page over the list in the list's own stack.
         let row = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", String(title.prefix(6)))).firstMatch
         XCTAssertTrue(row.waitForExistence(timeout: 20), "no row 「\(title)」 in FYI:\n\(app.debugDescription)")
         row.tap()
-        let done = app.buttons["inbox.detail.done"].firstMatch, more = app.buttons["inbox.detail.more"].firstMatch
+        let more = app.buttons["inbox.detail.more"].firstMatch
         XCTAssertTrue(more.waitForExistence(timeout: 10), "the item did not open:\n\(app.debugDescription)")
-        // An iPad has Done in the bar; the iPhone keeps it in the item's ⋯.
-        if !done.waitForExistence(timeout: 2) { more.tap() }
-        XCTAssertTrue(done.waitForExistence(timeout: 5), "no Done on the item's page")
-        done.tap()
+        more.tap()
+        let add = app.buttons["加入待办"].firstMatch
+        XCTAssertTrue(add.waitForExistence(timeout: 5), "no 加入待办 in the item's ⋯")
+        add.tap()
+        let today = app.buttons["今天，全天"].firstMatch
+        XCTAssertTrue(today.waitForExistence(timeout: 5), "no 今天，全天 under 加入待办")
+        today.tap()
         let toast = toast(app)
-        XCTAssertTrue(toast.waitForExistence(timeout: 20), "no toast after Done:\n\(app.debugDescription)")
+        XCTAssertTrue(toast.waitForExistence(timeout: 20), "no toast after 加入待办:\n\(app.debugDescription)")
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "已加入待办")).firstMatch.exists,
+                      "not the to-do's toast:\n\(toast.debugDescription)")
         XCTAssertTrue(app.descendants(matching: .any)["inbox.bar"].firstMatch.waitForExistence(timeout: 5), "the list did not come back")
-        usleep(700_000) // the page's close and the toast's slide
+        sleep(1) // the page's close and the toast's move
         shot(app, "inbox-toast-from-item")
-        expectClearOfTheTop(app, "Done on the item's page")
+        expectClearOfTheTop(app, "Add to To-Dos on the item's page")
         app.terminate()
     }
 }
