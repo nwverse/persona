@@ -216864,6 +216864,29 @@
       },
       "extractionState": "manual"
     },
+    "Unavailable": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unavailable"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "利用できません"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "不可用"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Unavailable Extension": {
       "localizations": {
         "en": {

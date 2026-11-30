@@ -728,6 +728,9 @@ struct PhoneDataView: View {
             s.isEnabled = true
             enabled[s] = true
             Haptics.tap()
+        } else if st == .unavailable {
+            s.isEnabled = false
+            enabled[s] = false
         } else {
             // Refused: iOS asks only once, so the rest is in its Settings; the switch stays off until it is allowed there.
             model.toast = Toast(String(localized: "Allow Persona to access \(s.title) in Settings"), style: .info)
