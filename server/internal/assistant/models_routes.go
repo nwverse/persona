@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -91,12 +92,19 @@ func (s *Service) modelPurpose(ctx context.Context, id string, providers []Model
 		p.Status = room // it follows a main chat on Codex, say: no room starts until a Claude Code launcher is picked here
 	} else if scope := s.purposeScopeStatus(ctx, l, p.Effective.Provider, p.MachineID); p.Kind == "launcher" && scope != "" {
 		p.Status = scope // the provider is out of the main chat's computer's scope: why it does not run there
-	} else if !slices.Contains(p.ProviderIDs, p.Effective.Provider) && !s.mainChatOffers(ctx, p) {
-		// The provider list leaves out a runtime's launchers: one the main chat's picker offers on its computer is not
-		// incompatible (#11772); one gone from that computer, or one there that can't run the assistant, still is.
-		p.Status = mc(l, "status_provider_incompatible")
-		if p.Kind == "api" && strings.HasPrefix(p.Effective.Provider, "legacy.") && s.legacyModelConfig(ctx, p.Effective.Provider).BaseURL == "" {
-			p.Status = mc(l, s.noAPIStatus(ctx))
+	} else if !slices.Contains(p.ProviderIDs, p.Effective.Provider) && !s.purposeMachineOffers(ctx, p) {
+		// The provider list leaves out a runtime's launchers: one the machine's picker offers for this headless purpose
+		// is not incompatible (#11772); one gone from that computer, or one there that can't run this purpose, still is.
+		switch p.ID {
+		case purposeAgent:
+			p.Status = s.inboxIncompatibleStatus(ctx, l, p, providers)
+		case purposeLarkAgent:
+			p.Status = s.larkAgentIncompatibleStatus(ctx, l, p, providers)
+		default:
+			p.Status = mc(l, "status_provider_incompatible")
+			if p.Kind == "api" && strings.HasPrefix(p.Effective.Provider, "legacy.") && s.legacyModelConfig(ctx, p.Effective.Provider).BaseURL == "" {
+				p.Status = mc(l, s.noAPIStatus(ctx))
+			}
 		}
 	} else if p.Kind == "api" {
 		config, e := s.apiConfig(ctx, p.Effective)
@@ -145,6 +153,43 @@ func (s *Service) modelPurpose(ctx context.Context, id string, providers []Model
 	}
 	p.EffectiveResolved = s.resolvePurposeBinding(ctx, l, p, base, from, providers)
 	return p, nil
+}
+
+func (s *Service) launcherStatusLabel(ctx context.Context, machine, providerID string, providers []ModelProvider) string {
+	for _, v := range providers {
+		if v.ID == providerID {
+			return cmp.Or(v.Name, strings.TrimPrefix(v.ID, "launcher."), v.ID)
+		}
+	}
+	name, ok := strings.CutPrefix(providerID, "launcher.")
+	if ok && machine != "" {
+		snapshot, _ := s.zshrcLaunchersLastSeen(ctx)
+		for _, m := range snapshot {
+			if m.MachineID != machine {
+				continue
+			}
+			for _, l := range m.Launchers {
+				if l.Name == name {
+					return cmp.Or(l.DisplayName, l.Name)
+				}
+			}
+		}
+	}
+	return cmp.Or(name, providerID)
+}
+
+func (s *Service) inboxIncompatibleStatus(ctx context.Context, l i18n.Lang, p ModelPurpose, providers []ModelProvider) string {
+	if p.Effective.Provider == "" {
+		return mc(l, "status_provider_incompatible")
+	}
+	return mc(l, "status_inbox_agent_incompatible", i18n.Args{"launcher": s.launcherStatusLabel(ctx, p.MachineID, p.Effective.Provider, providers)})
+}
+
+func (s *Service) larkAgentIncompatibleStatus(ctx context.Context, l i18n.Lang, p ModelPurpose, providers []ModelProvider) string {
+	if p.Effective.Provider == "" {
+		return mc(l, "status_provider_incompatible")
+	}
+	return mc(l, "status_lark_agent_incompatible", i18n.Args{"launcher": s.launcherStatusLabel(ctx, p.MachineID, p.Effective.Provider, providers)})
 }
 
 func (s *Service) modelConfigRoutes() {

@@ -57,11 +57,13 @@ type ModelProvider struct {
 	Models          []proto.ProviderModel   `json:"models,omitempty"`
 	ModelAliases    map[string]string       `json:"model_aliases,omitempty"`
 	Status          string                  `json:"status,omitempty"`
-	// Internal provenance for model.run and assistant compatibility checks (never serialized).
+	// Internal provenance for model.run, assistant, and inbox compatibility checks (never serialized).
 	builtinCompanion         bool
 	modelRunMachines         []string
 	assistantMachines        []string
 	assistantCheckedMachines []string
+	inboxMachines            []string
+	inboxCheckedMachines     []string
 }
 
 type ModelChoice = assistantwire.ModelChoice
@@ -464,7 +466,7 @@ func (s *Service) voicePlugins(ctx context.Context) []assistantwire.VoicePlugin 
 
 // viewAgent is the CLI a launcher runs, its name telling when it says none.
 func viewAgent(v LauncherView) string {
-	if v.Agent == "" && slices.Contains([]string{"codex", "traex", "agy", "omp"}, v.Name) {
+	if v.Agent == "" && slices.Contains([]string{"codex", "traex", "agy", "omp", "pi", "cursor"}, v.Name) {
 		return v.Name
 	}
 	return v.Agent
@@ -512,7 +514,7 @@ func (s *Service) modelProviders(ctx context.Context) []ModelProvider {
 				}
 			}
 		}
-		out = append(out, ModelProvider{ID: "launcher." + v.Name, Name: cmp.Or(v.DisplayName, v.Name), Kind: kind, Source: v.Source, Agent: agent, API: apiName, ChatEffort: kind == "api" && apiName == "chat", Effort: v.Effort, Model: v.Model, Machines: v.Machines, Hidden: v.Hidden, HasKey: v.HasKey, PermissionModes: v.PermissionModes, Models: v.Models, ModelAliases: aliases, builtinCompanion: v.builtinCompanion, modelRunMachines: v.modelRunMachines, assistantMachines: v.assistantMachines, assistantCheckedMachines: v.assistantCheckedMachines})
+		out = append(out, ModelProvider{ID: "launcher." + v.Name, Name: cmp.Or(v.DisplayName, v.Name), Kind: kind, Source: v.Source, Agent: agent, API: apiName, ChatEffort: kind == "api" && apiName == "chat", Effort: v.Effort, Model: v.Model, Machines: v.Machines, Hidden: v.Hidden, HasKey: v.HasKey, PermissionModes: v.PermissionModes, Models: v.Models, ModelAliases: aliases, builtinCompanion: v.builtinCompanion, modelRunMachines: v.modelRunMachines, assistantMachines: v.assistantMachines, assistantCheckedMachines: v.assistantCheckedMachines, inboxMachines: v.inboxMachines, inboxCheckedMachines: v.inboxCheckedMachines})
 	}
 	if !slices.ContainsFunc(out, func(p ModelProvider) bool { return p.ID == "launcher.claude" }) {
 		p := ModelProvider{ID: "launcher.claude", Name: mc(l, "provider_claude_default"), Kind: "launcher", Source: "builtin", Agent: "claude"}

@@ -4,13 +4,17 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"reflect"
 	"slices"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 func TestTraexIsOfferedForTerminalAgentsAndInboxExecution(t *testing.T) {
@@ -263,4 +267,153 @@ func changedSettings(before, after map[string][]byte) []string {
 	}
 	slices.Sort(changed)
 	return slices.Compact(changed)
+}
+
+func TestInboxAgentModelConfigCompatibilityAndInheritance(t *testing.T) {
+	s, f, _ := modelService(t)
+	ctx := context.Background()
+	l := s.requestCtxLang(ctx)
+	f.mu.Lock()
+	f.hello.Models.AI.API = "messages"
+	f.hello.Models.AI.BaseURL = "https://api.example.invalid"
+	f.hello.Models.AI.Model = "legacy-model"
+	f.devices = []Device{
+		{ID: "server", Name: "server", Online: true, Reachable: true, ClaudeVersion: "2.1.0"},
+		{ID: "m2", Name: "m2", Online: true, Reachable: true, ClaudeVersion: "2.1.0"},
+	}
+	f.sessions["m2"] = nil
+	f.hello.Assistant.Machines = []string{"server", "m2"}
+	f.zshrc = map[string][]proto.Launcher{
+		"server": {
+			{Name: "claude", Source: "zshrc", Agent: "claude"},
+			{Name: "codex", Source: "zshrc", Agent: "codex"},
+			{Name: "traex", Source: "zshrc", Agent: "traex"},
+			{Name: "omp", Source: "zshrc", Agent: "omp"},
+			{Name: "pi", Source: "zshrc", Agent: "pi"},
+			{Name: "cursor", Source: "zshrc", Agent: "cursor"},
+			{Name: "codex-app", Source: proto.SourceCodexApp, Agent: "codex"},
+			{Name: "claude-desktop", Source: proto.SourceClaudeDesktop, Agent: "claude"},
+			{Name: "agy", Source: "agy", Agent: "agy", DisplayName: "Antigravity", Assistant: true, BuiltinCompanion: true, InboxPolicy: false},
+			{Name: "agy-ext", Source: "agy-ext", Agent: "agy", DisplayName: "External AGY", Assistant: true, BuiltinCompanion: false, InboxPolicy: true},
+			{Name: "grok", Source: "paseo", Agent: "paseo", DisplayName: "Grok", Assistant: true},
+		},
+		"m2": {
+			{Name: "claude", Source: "zshrc", Agent: "claude"},
+			{Name: "agy", Source: "agy", Agent: "agy", DisplayName: "Antigravity", Assistant: true, BuiltinCompanion: true, InboxPolicy: false},
+		},
+	}
+	f.mu.Unlock()
+	putLaunchers(t, s,
+		apiProvider(t, s, "msgs", "messages"),
+		apiProvider(t, s, "resp", "responses"),
+		storedLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "agy-gw", Agent: "agy", BaseURL: "https://gw.example.invalid", Model: "m1"}},
+		storedLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "omp-gw", Agent: "omp", BaseURL: "https://gw.example.invalid", Model: "m1"}},
+	)
+
+	p := purposeOf(t, s, purposeAgent)
+	for _, want := range []string{"launcher.claude", "launcher.codex", "launcher.traex", "launcher.msgs"} {
+		if !slices.Contains(p.ProviderIDs, want) {
+			t.Fatalf("inbox.agent missing compatible provider %s: %v", want, p.ProviderIDs)
+		}
+	}
+	for _, forbid := range []string{"launcher.omp", "launcher.pi", "launcher.cursor", "launcher.codex-app", "launcher.claude-desktop", "launcher.agy", "launcher.agy-ext", "launcher.agy-gw", "launcher.omp-gw", "launcher.resp", "legacy.ai"} {
+		if slices.Contains(p.ProviderIDs, forbid) {
+			t.Fatalf("inbox.agent offered incompatible provider %s: %v", forbid, p.ProviderIDs)
+		}
+	}
+
+	wantErr := i18n.T(l, "assistant-models.err_inbox_agent_launcher")
+	// Direct save with empty model must reject every incompatible provider with localized 400.
+	for _, bad := range []string{"launcher.omp", "launcher.pi", "launcher.cursor", "launcher.agy", "launcher.agy-ext", "launcher.agy-gw", "launcher.omp-gw", "launcher.grok", "launcher.resp", "legacy.ai"} {
+		w := modelRequest(s, http.MethodPatch, purposeAgent, fmt.Sprintf(`{"revision":0,"provider":%q}`, bad))
+		if w.Code != http.StatusBadRequest || errorOf(t, w.Body.Bytes()) != wantErr {
+			t.Fatalf("save %s on inbox.agent = %d %s; want 400 %q", bad, w.Code, w.Body.String(), wantErr)
+		}
+	}
+
+	// Online modelCheck must also reject a wrapper whose probed agent is incompatible with inbox.agent.
+	f.mu.Lock()
+	f.zshrc["server"] = append(f.zshrc["server"], proto.Launcher{Name: "mystery-wrap", Source: "zshrc"})
+	f.mu.Unlock()
+	s.invalidateLauncherListCache("server")
+	s.zshrcLaunchers(ctx, true)
+	for _, probedAgent := range []string{"omp", "pi", "agy"} {
+		f.answerNode(assistantwire.DeviceLaunchersModelCheck, func(string, json.RawMessage) (any, error) {
+			return map[string]any{"agent": probedAgent}, nil
+		})
+		w := modelRequest(s, http.MethodPatch, purposeAgent, `{"revision":0,"provider":"launcher.mystery-wrap","model":"m1"}`)
+		if w.Code != http.StatusBadRequest || errorOf(t, w.Body.Bytes()) != wantErr {
+			t.Fatalf("modelCheck agent=%s on inbox.agent = %d %s; want 400 %q", probedAgent, w.Code, w.Body.String(), wantErr)
+		}
+	}
+	f.answerNode(assistantwire.DeviceLaunchersModelCheck, nil)
+
+	// Inheriting an incompatible launcher from agent.new preserves transparency and surfaces a clear status (never "未验证"),
+	// and startOn fails fast with CodeLauncherIncompatible before reaching the node.
+	for _, tc := range []struct {
+		provider string
+		label    string
+	}{
+		{"launcher.omp", "omp"},
+		{"launcher.agy", "Antigravity"},
+		{"launcher.grok", "Grok"},
+	} {
+		setModel(t, s, "agent.new", ModelBinding{Provider: tc.provider})
+		got := purposeOf(t, s, purposeAgent)
+		wantStatus := mc(l, "status_inbox_agent_incompatible", i18n.Args{"launcher": tc.label})
+		if got.Effective.Provider != tc.provider || got.Status != wantStatus || got.Status == modelUnverified {
+			t.Fatalf("inherited %s: effective=%+v status=%q, want %q", tc.provider, got.Effective, got.Status, wantStatus)
+		}
+		before := len(f.sends)
+		_, err := s.startOn(ctx, "server", StartParams{Text: "handle inbox", Purpose: purposeAgent, Origin: OriginInbox}, false)
+		var re *rpc.Error
+		if !errors.Is(err, errInboxLauncherIncompatible) || !errors.As(err, &re) || re.Code != proto.CodeLauncherIncompatible {
+			t.Fatalf("startOn inbox with %s returned %v, want CodeLauncherIncompatible", tc.provider, err)
+		}
+		if len(f.sends) != before {
+			t.Fatalf("incompatible inbox start with %s sent RPC to node", tc.provider)
+		}
+	}
+
+	// Once server's verified built-in agy advertises InboxPolicy=true, both agy and managed agy-gw unlock automatically on server
+	// while remaining excluded on m2 (where InboxPolicy is still false).
+	f.mu.Lock()
+	for i := range f.zshrc["server"] {
+		if f.zshrc["server"][i].Name == "agy" {
+			f.zshrc["server"][i].InboxPolicy = true
+		}
+	}
+	f.mu.Unlock()
+	s.invalidateLauncherListCache("server")
+	s.zshrcLaunchers(ctx, true)
+	setModel(t, s, "agent.new", ModelBinding{Provider: "launcher.agy"})
+	unlocked := purposeOf(t, s, purposeAgent)
+	for _, id := range []string{"launcher.agy", "launcher.agy-gw"} {
+		if !slices.Contains(unlocked.ProviderIDs, id) {
+			t.Fatalf("verified built-in agy with InboxPolicy missing %s: %v", id, unlocked.ProviderIDs)
+		}
+	}
+	if slices.Contains(unlocked.ProviderIDs, "launcher.agy-ext") {
+		t.Fatalf("external agy without BuiltinCompanion must stay excluded: %v", unlocked.ProviderIDs)
+	}
+	if unlocked.Status != modelUnverified {
+		t.Fatalf("unlocked inbox.agent status = %q, want %q", unlocked.Status, modelUnverified)
+	}
+	if w := modelRequest(s, http.MethodPatch, purposeAgent, `{"revision":0,"provider":"launcher.agy"}`); w.Code != http.StatusOK {
+		t.Fatalf("save verified built-in agy on inbox.agent: %d %s", w.Code, w.Body.String())
+	}
+	if w := modelRequest(s, http.MethodPatch, purposeAgent, `{"revision":1,"provider":"launcher.agy-gw"}`); w.Code != http.StatusOK {
+		t.Fatalf("save managed agy-gw with InboxPolicy companion on inbox.agent: %d %s", w.Code, w.Body.String())
+	}
+	// Switching inbox machine to m2 (no InboxPolicy) excludes both agy and managed agy-gw again.
+	f.mu.Lock()
+	f.hello.Models.InboxAgentMachine = "m2"
+	f.mu.Unlock()
+	onM2 := purposeOf(t, s, purposeAgent)
+	if slices.Contains(onM2.ProviderIDs, "launcher.agy") || slices.Contains(onM2.ProviderIDs, "launcher.agy-gw") {
+		t.Fatalf("m2 without InboxPolicy offered agy: %v", onM2.ProviderIDs)
+	}
+	if onM2.Status == modelUnverified {
+		t.Fatalf("m2 without InboxPolicy left status unverified: %+v", onM2)
+	}
 }

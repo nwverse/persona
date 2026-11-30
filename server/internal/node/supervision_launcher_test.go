@@ -3,6 +3,8 @@ package node
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -73,5 +75,83 @@ func TestRuntimeSupervisionRefusalPreservesDeliveryEvidence(t *testing.T) {
 				t.Fatalf("not localized: %v", got)
 			}
 		}
+	}
+}
+
+func TestRuntimeLauncherInboxPolicyGating(t *testing.T) {
+	base := func() *runtimeConn {
+		h := &runtimeConn{builtinAgy: true}
+		h.hello.Runtime = agyRuntimeID
+		h.hello.Agent = agyAgent
+		h.hello.Launcher = agyAgent
+		h.hello.Caps.Assistant = true
+		h.hello.Caps.InboxPolicy = true
+		h.hello.Caps.AssistantEnvironment = true
+		h.hello.Caps.RemoteAgent = false
+		return h
+	}
+	l := runtimeLauncher{Name: agyAgent, Agent: agyAgent}
+	if got := base().formLauncherLocked(l); !got.BuiltinCompanion || !got.Assistant || !got.InboxPolicy {
+		t.Fatalf("verified built-in agy with full caps did not advertise InboxPolicy: %+v", got)
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(*runtimeConn)
+		target runtimeLauncher
+	}{
+		{"not builtin companion", func(h *runtimeConn) { h.builtinAgy = false }, l},
+		{"daemon connection", func(h *runtimeConn) { h.daemon = "remote-daemon" }, l},
+		{"non-agy runtime", func(h *runtimeConn) { h.hello.Runtime = "opencode" }, l},
+		{"non-assistant cap", func(h *runtimeConn) { h.hello.Caps.Assistant = false }, l},
+		{"secondary launcher", func(h *runtimeConn) {}, runtimeLauncher{Name: "other", Agent: agyAgent}},
+		{"missing inbox_policy cap", func(h *runtimeConn) { h.hello.Caps.InboxPolicy = false }, l},
+		{"missing assistant_environment cap", func(h *runtimeConn) { h.hello.Caps.AssistantEnvironment = false }, l},
+		{"remote_agent cap", func(h *runtimeConn) { h.hello.Caps.RemoteAgent = true }, l},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := base()
+			tc.mutate(h)
+			if got := h.formLauncherLocked(tc.target); got.InboxPolicy {
+				t.Fatalf("%s unexpectedly advertised InboxPolicy: %+v", tc.name, got)
+			}
+		})
+	}
+}
+
+func TestNodeAssistantInboxRuntimeAndTraexReturnLauncherIncompatible(t *testing.T) {
+	n, hub := runtimeNode(t)
+	assistantHub(hub)
+	host := dialRuntime(t, n, assistantRuntimeHello())
+	called := false
+	host.answer = func(method string, _ json.RawMessage) (any, error) {
+		called = true
+		return map[string]any{"ok": true}, nil
+	}
+	_, err := n.assistantSend(context.Background(), "", filepath.Join(n.home, ".persona", "assistant"), "dsh", "Inbox fixture", nil, proto.ModeDefault, "", modelExecution{Origin: originInbox, OriginKnown: true})
+	var re *rpc.Error
+	if !errors.As(err, &re) || re.Code != proto.CodeLauncherIncompatible {
+		t.Fatalf("runtime inbox refusal = %v, want CodeLauncherIncompatible", err)
+	}
+	var data map[string]any
+	if err := json.Unmarshal(re.Data, &data); err != nil {
+		t.Fatalf("refusal data %s: %v", re.Data, err)
+	}
+	if data["delivered"] != deliveredNone || data["retryable"] != false || data["reason"] != "inbox_launcher_unsupported" {
+		t.Fatalf("unexpected runtime inbox refusal data: %+v", data)
+	}
+	if called {
+		t.Fatal("refused runtime inbox start unexpectedly invoked runtime")
+	}
+
+	var traexErr *rpc.Error
+	if !errors.As(errTraexAssistantOrigin, &traexErr) || traexErr.Code != proto.CodeLauncherIncompatible {
+		t.Fatalf("errTraexAssistantOrigin = %v, want CodeLauncherIncompatible", errTraexAssistantOrigin)
+	}
+	data = nil
+	if err := json.Unmarshal(traexErr.Data, &data); err != nil {
+		t.Fatalf("traex refusal data %s: %v", traexErr.Data, err)
+	}
+	if data["delivered"] != deliveredNone || data["retryable"] != false || data["reason"] != "traex_inbox_only" {
+		t.Fatalf("unexpected traex refusal data: %+v", data)
 	}
 }

@@ -405,6 +405,53 @@ describe("a provider this use can't pick", () => {
     await open();
     expect(picked()).toBe(t("settings-modelconfiguration.provider_unavailable", { id: "launcher.gone" }));
   });
+
+  it.each([LARK, TWIN])("surfaces incompatible inherited status and blocks save on $name until a compatible launcher is chosen", async (target) => {
+    use = target;
+    readonly = { ...child(), ...(target === LARK ? TWIN : LARK), fields: [] };
+    const statusText = `${target.name}: Antigravity incompatible — pick another launcher.`;
+    current = {
+      ...child(),
+      effective: { provider: "launcher.agy" },
+      provider_ids: ["launcher.default", "launcher.codex"],
+      fields: ["provider", "model", "effort", "permission_mode"],
+      status: statusText,
+    };
+    await render();
+    expect(row().textContent).toContain(statusText);
+    expect(row().querySelector(".text-red")?.textContent).toBe(statusText);
+
+    await open();
+    const banner = dialog().querySelector<HTMLElement>("[data-incompatible-provider-status]");
+    expect(banner?.getAttribute("role")).toBe("alert");
+    expect(banner?.textContent).toBe(statusText);
+    expect(button(t("common.save"), dialog()).disabled).toBe(true);
+    expect(dialog().querySelector("[data-permission-mode-select]")).toBeNull();
+    expect(effort()).toBeUndefined();
+    const modelFetches = () => vi.mocked(fetch).mock.calls.map(([input]) => String(input).split("?")[0]).filter((p) => p.endsWith("/models"));
+    expect(modelFetches()).toEqual([]);
+
+    await choose("launcher.default");
+    expect(dialog().querySelector("[data-incompatible-provider-status]")).toBeNull();
+    expect(button(t("common.save"), dialog()).disabled).toBe(false);
+    expect(dialog().querySelector("[data-permission-mode-select]")).not.toBeNull();
+  });
+
+  it("blocks save for an explicit incompatible override on Lark /agent until switched", async () => {
+    use = LARK;
+    readonly = { ...child(), id: TWIN.id, name: "Inbox Agent", fields: [] };
+    const statusText = "Custom launcher can't run Lark /agent.";
+    current = {
+      ...child({ provider: "launcher.custom" }),
+      provider_ids: ["launcher.default"],
+      status: statusText,
+    };
+    await render();
+    await open();
+    expect(dialog().querySelector("select")!.selectedOptions[0].disabled).toBe(true);
+    expect(dialog().querySelector("[data-incompatible-provider-status]")?.textContent).toBe(statusText);
+    expect(button(t("common.save"), dialog()).disabled).toBe(true);
+  });
 });
 
 describe("API-kind purpose CLI backend badges (#12027)", () => {
