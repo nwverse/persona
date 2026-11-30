@@ -13,12 +13,11 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/agentprompt"
-	"github.com/nwverse/persona/server/internal/compat"
-
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/todo/topology"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
@@ -1192,7 +1191,7 @@ func (s *Service) todoRoutes() {
 			}
 		}
 		var sharedBlockers []assistantwire.TodoSharedBlocker
-		var board *todoBoardProjection
+		var board *assistantwire.TodoBoardProjection
 		var metadata assistantwire.TodoReadMetadata
 		var countRevision string
 		if !isExtension {
@@ -1232,13 +1231,12 @@ func (s *Service) todoRoutes() {
 		}
 		apierr.WriteJSON(w, todosList{
 			TodoReadMetadata: metadata,
-			CountRevision:    countRevision,
+			TodoBoardRead: assistantwire.TodoBoardRead{
+				CountRevision: countRevision, SharedBlockers: sharedBlockers, Board: board,
+			},
+			TodoClosedWindow: assistantwire.TodoClosedWindow{ClosedNextCursor: closedNext, ClosedHasMore: closedHasMore},
 			Todos:            list,
 			Counts:           counts,
-			SharedBlockers:   sharedBlockers,
-			Board:            board,
-			ClosedNextCursor: closedNext,
-			ClosedHasMore:    closedHasMore,
 			Partial:          partial,
 		})
 	})
@@ -2399,15 +2397,16 @@ func (s *Service) autoDoneTodo(ctx context.Context, id, reason string, work time
 		}
 	}
 	defer unlock()
+	s.refreshLogicalIndex()
+	if t, ok := s.todoNow(id); ok && t.DoneAt == nil {
+		if err := s.investigationCloseError(ctx, t); err != nil {
+			return false, err
+		}
+	}
 	guard := func() error {
 		if t, ok := s.todoNow(id); ok {
 			if err := s.taskCloseSnapshotError(t, time.Now()); err != nil {
 				return err
-			}
-			if t.DoneAt == nil {
-				if err := s.investigationCloseError(ctx, t); err != nil {
-					return err
-				}
 			}
 		}
 		return nil

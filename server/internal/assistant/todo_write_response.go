@@ -9,27 +9,16 @@ import (
 )
 
 type todoWriteResponse struct {
-	Todo              *Todo             `json:"todo,omitempty"`
-	OK                bool              `json:"ok,omitempty"`
-	Summary           *todoWriteSummary `json:"summary,omitempty"`
-	Counts            *todoBoardCounts  `json:"counts,omitempty"`
-	BaseCountRevision string            `json:"base_count_revision,omitempty"`
-	CountRevision     string            `json:"count_revision,omitempty"`
-}
-
-type todoWriteSummary struct {
-	TodoID      wireids.TodoID                 `json:"todo_id"`
-	Deleted     bool                           `json:"deleted,omitempty"`
-	Section     string                         `json:"section,omitempty"`
-	View        *assistantwire.TodoSummary     `json:"view,omitempty"`
-	PrimaryWait *assistantwire.TodoPrimaryWait `json:"primary_wait,omitempty"`
+	Todo *Todo `json:"todo,omitempty"`
+	OK   bool  `json:"ok,omitempty"`
+	assistantwire.TodoWriteDelta
 }
 
 type todoWriteObservation struct {
 	cfg    Settings
 	now    time.Time
 	ids    map[string]bool
-	counts todoBoardCounts
+	counts assistantwire.TodoBoardCounts
 	writes uint64
 	valid  bool
 }
@@ -86,7 +75,7 @@ func (s *Service) todoWriteReply(ctx context.Context, id string, obs *todoWriteO
 		return out
 	}
 	if t == nil {
-		out.Summary = &todoWriteSummary{TodoID: wireids.TodoID(id), Deleted: true}
+		out.Summary = &assistantwire.TodoWriteSummary{TodoID: wireids.TodoID(id), Deleted: true}
 	}
 	if obs.ids == nil {
 		return out
@@ -100,7 +89,7 @@ func (s *Service) todoWriteReply(ctx context.Context, id string, obs *todoWriteO
 		if row.ID == id && t != nil {
 			section, _ := classifyBoardSection(row)
 			row.View.Rank = 0
-			out.Summary = &todoWriteSummary{TodoID: wireids.TodoID(id), Section: section, View: row.View, PrimaryWait: row.PrimaryWait}
+			out.Summary = &assistantwire.TodoWriteSummary{TodoID: wireids.TodoID(id), Section: section, View: row.View, PrimaryWait: row.PrimaryWait}
 			break
 		}
 	}
@@ -116,14 +105,14 @@ func (s *Service) todoWriteReply(ctx context.Context, id string, obs *todoWriteO
 	return out
 }
 
-func todoWriteCounts(rows []listedTodo, p todoProjection) todoBoardCounts {
-	sections := make(map[string]string, len(rows))
+func todoWriteCounts(rows []listedTodo, p todoProjection) assistantwire.TodoBoardCounts {
+	sections := make(map[string]assistantwire.TodoBoardSectionKey, len(rows))
 	byID := make(map[string]listedTodo, len(rows))
 	for _, row := range rows {
 		sections[row.ID], _ = classifyBoardSection(row)
 		byID[row.ID] = row
 	}
-	counted := make(map[string]int, len(boardSectionOrder))
+	counted := make(map[assistantwire.TodoBoardSectionKey]int, len(assistantwire.TodoBoardSectionKeys))
 	for _, row := range rows {
 		parent, has := byID[row.PartOf]
 		if !has || !todoBoardCarried(row, parent, sections[parent.ID]) {
@@ -133,8 +122,8 @@ func todoWriteCounts(rows []listedTodo, p todoProjection) todoBoardCounts {
 	return boardCountsFromSections(counted, p.counts())
 }
 
-func subtractBoardCounts(a, b todoBoardCounts) todoBoardCounts {
-	return todoBoardCounts{
+func subtractBoardCounts(a, b assistantwire.TodoBoardCounts) assistantwire.TodoBoardCounts {
+	return assistantwire.TodoBoardCounts{
 		NeedsYou: a.NeedsYou - b.NeedsYou, CanWait: a.CanWait - b.CanWait,
 		InProgress: a.InProgress - b.InProgress, PendingReview: a.PendingReview - b.PendingReview,
 		Waiting: a.Waiting - b.Waiting, Todo: a.Todo - b.Todo, Someday: a.Someday - b.Someday,

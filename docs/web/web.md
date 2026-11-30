@@ -2420,8 +2420,8 @@ Keep selectors disjoint. Overlapping matches or missing confirmation text block 
 selector disables its field. The writer still enforces authorization and revision checks for every client. Guidance
 belongs to the Web module registration and adds nothing to the portable configuration document or update.
 
-**Work management guide on demand** (#11055, `web/src/lib/labs-work-guide.ts`). This switch applies to the selected
-Assistant across devices and defaults to off. Enabling it moves the workflows for to-dos, delegation, supervision and
+**On-demand work skill and MCP tools** (#11055, #18743, `web/src/lib/labs-work-guide.ts`). This switch applies to the selected
+Assistant across devices and defaults to on. It moves the workflows for to-dos, delegation, supervision and
 review into the built-in `persona-work` skill. On a fresh chat, the MCP server offers `work_tools_search` and adds
 only the work tools requested by name to that connection. Switching it off restores the full startup instructions
 and the original MCP list, including the existing load-all or deferred-loading preference. After either

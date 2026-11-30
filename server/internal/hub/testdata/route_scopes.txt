@@ -300,6 +300,7 @@ machines.read        GET /api/v1/execution/topology
 -                    GET /api/v1/extensions/{id}/-/{$}
 -                    GET /api/v1/fleet
 -                    GET /api/v1/health
+-                    GET /api/v1/health/deep
 -                    GET /api/v1/hub/recovery
 -                    GET /api/v1/hub/update
 -                    GET /api/v1/hub/update/backup-scope
@@ -434,6 +435,7 @@ notify               GET /api/v1/push/ln-mode
 notify               GET /api/v1/push/stats/daily
 -                    GET /api/v1/push/web
 -                    GET /api/v1/push/web/{device}
+-                    GET /api/v1/ready
 -                    GET /api/v1/recordings
 -                    GET /api/v1/recordings/{id}/audio
 -                    GET /api/v1/recordings/{id}/live

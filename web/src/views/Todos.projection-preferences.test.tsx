@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { conversationID, todoID } from "../lib/ids-wire";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -44,8 +45,8 @@ const todos = [
   todo("finished", { done_at: at }),
   todo("abandoned", { done_at: at, cancelled_at: at }),
 ];
-const group = (key: string, ...ids: string[]) => ({
-  key, total_count: ids.length, visible_count: ids.length, entries: ids.map((todo_id) => ({ todo_id })),
+const group = (key: TodoBoardProjection["status_groups"][number]["key"], ...ids: string[]) => ({
+  key, total_count: ids.length, visible_count: ids.length, entries: ids.map((id) => ({ todo_id: todoID(id) })),
 });
 const board: TodoBoardProjection = {
   status_groups: [
@@ -56,10 +57,10 @@ const board: TodoBoardProjection = {
     group("cancelled", "abandoned"),
   ],
   direction_groups: [{
-    direction_id: "product",
+    direction_id: conversationID("product"),
     label: "Product",
     counts: { needs_you: 2, in_progress: 0, pending_review: 0, waiting: 0, done: 1, total: todos.length },
-    todo_ids: todos.map(({ id }) => id),
+    todo_ids: todos.map(({ id }) => todoID(id)),
   }],
   sidebar_tree: [],
   counts: { needs_you: 2, can_wait: 1, in_progress: 0, pending_review: 0, waiting: 0, todo: 1, someday: 0, done: 1, cancelled: 1, open_total: 5 },

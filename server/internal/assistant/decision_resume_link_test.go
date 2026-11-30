@@ -204,7 +204,7 @@ func TestDecisionTerminalUserCheckReopensForThisDecision(t *testing.T) {
 		t.Fatalf("terminal lost on user-check escalation: %v", row)
 	}
 	// The projection is returned to callers; changing it must not change the persisted ask in memory.
-	s.todoAsks(t.Context())[todo.ID].Terminal.SessionID = "another-session"
+	s.todoAsks(t.Context())[todo.ID].ResumeTerminal.SessionID = "another-session"
 	if a := askOf(s, todo.ID); a.ResumeTerminal.SessionID != ag.SessionID {
 		t.Fatal("projection changed the stored terminal")
 	}

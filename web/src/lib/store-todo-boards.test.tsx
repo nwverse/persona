@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { conversationID, todoID } from "./ids-wire";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -6,27 +7,28 @@ import { MANAGER_HEADER } from "./manager-choice";
 import { todosV2LabsSource } from "./labs-todos-v2";
 import { setTodoSeen } from "./todo-seen";
 import { useTodoBoard } from "./todo-owner-needs";
-import { connect, dropTodo, getState, putTodo, refreshAssistant, refreshTodos, reset } from "./store";
-import type { Todo, TodoBoardProjection } from "./todos";
+import { dropTodo } from "../features/todos/todo-actions";
+import { connect, getState, putTodo, refreshAssistant, refreshTodos, reset } from "./store";
+import type { Todo, TodoBoardProjection, TodoBoardSectionKey } from "./todos";
 
 const row = (id: string, manager = "assistant", fields: Partial<Todo> = {}): Todo =>
   ({ id, manager, title: id, created_at: "", updated_at: "", ...fields });
 
 function board(open: Todo[], review: Todo[] = [], needs: Todo[] = []): TodoBoardProjection {
   const rows = [...open, ...review, ...needs];
-  const group = (key: string, todos: Todo[]) =>
-    ({ key, total_count: todos.length, visible_count: todos.length, entries: todos.map((t) => ({ todo_id: t.id })) });
+  const group = (key: TodoBoardSectionKey, todos: Todo[]) =>
+    ({ key, total_count: todos.length, visible_count: todos.length, entries: todos.map((t) => ({ todo_id: todoID(t.id) })) });
   return {
     status_groups: [group("needs_you", needs), group("pending_review", review), group("todo", open), group("done", [])],
     direction_groups: [{
-      direction_id: "", todo_ids: rows.map((t) => t.id),
+      direction_id: conversationID(""), todo_ids: rows.map((t) => todoID(t.id)),
       counts: { needs_you: needs.length, pending_review: review.length, total: rows.length, in_progress: 0, waiting: 0, done: 0 },
     }],
     sidebar_tree: rows.map((t) => ({
-      todo_id: t.id, section: review.includes(t) ? "pending_review" : needs.includes(t) ? "needs_you" : "todo",
+      todo_id: todoID(t.id), section: review.includes(t) ? "pending_review" : needs.includes(t) ? "needs_you" : "todo",
       item_type: "personal", folded_count: 0, active_count: Number(review.includes(t)), needs_you_count: Number(needs.includes(t)),
     })),
-    counts: {
+    counts: { can_wait: 0, cancelled: 0,
       needs_you: needs.length, pending_review: review.length, open_total: rows.length,
       todo: open.length, in_progress: 0, waiting: 0, someday: 0, done: 0,
     },
@@ -141,8 +143,8 @@ it("updates local rows, counts and membership for the owning assistant and the m
     assistant: board([a]), other: board([], [], [b]),
   })));
   await refreshTodos();
-  const other = () => getState().boardsByManager?.get("other");
-  const primary = getState().boardsByManager?.get("assistant");
+  const other = () => getState().boardsByManager?.other;
+  const primary = getState().boardsByManager?.assistant;
   putTodo(created, true);
   expect(other()?.status_groups.find((g) => g.key === "todo")?.entries).toEqual([{ todo_id: created.id }]);
   expect(other()?.counts.open_total).toBe(2);
@@ -151,7 +153,7 @@ it("updates local rows, counts and membership for the owning assistant and the m
   expect(other()?.direction_groups[0].todo_ids).toEqual([created.id]);
   expect(other()?.sidebar_tree.map((n) => n.todo_id)).toEqual([created.id]);
   expect(getState().todoBoard?.counts).toMatchObject({ open_total: 2, needs_you: 0 });
-  expect(getState().boardsByManager?.get("assistant")).toBe(primary);
+  expect(getState().boardsByManager?.assistant).toBe(primary);
 });
 
 it("retains an in-flight Seen mark across list reads and rolls it back to the latest confirmed row and board", async () => {
@@ -164,7 +166,7 @@ it("retains an in-flight Seen mark across list reads and rolls it back to the la
   await refreshTodos();
   const mark = setTodoSeen(a.id, true);
   const failed = expect(mark).rejects.toThrow("Write failed");
-  const counts = () => getState().boardsByManager?.get("assistant")?.counts;
+  const counts = () => getState().boardsByManager?.assistant?.counts;
   expect(counts()).toMatchObject({ pending_review: 0, done: 1 });
   const renamed = { ...a, title: "New title" };
   reply = combined("2", [renamed, b], board([b], [renamed]), { assistant: board([b], [renamed]) });
