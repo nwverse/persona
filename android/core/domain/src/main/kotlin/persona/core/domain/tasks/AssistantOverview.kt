@@ -158,8 +158,12 @@ fun unmetPrerequisiteTitles(todo: Todo, byId: Map<String, Todo>): List<String> {
 
 private fun hasUnmetPrerequisites(todo: Todo, byId: Map<String, Todo>): Boolean {
     if (todo.isDone || todo.isCancelled) return false
-    if (unmetPrerequisiteTitles(todo, byId).isNotEmpty()) return true
-    return todo.prerequisiteBlockers.orEmpty().any { raw ->
+    return todo.after.any { raw ->
+        val id = raw.trim()
+        if (id.isEmpty()) return@any false
+        val dep = byId[id] ?: return@any false
+        !dep.isDone && !dep.isCancelled
+    } || todo.prerequisiteBlockers.orEmpty().any { raw ->
         val id = raw.trim()
         if (id.isEmpty()) return@any false
         val dep = byId[id]
@@ -269,8 +273,7 @@ private fun todoHasRunningOrWaitingAgent(
 /**
  * Classifies whether an open to-do should be shown in the native **Queued** state in the In progress drawer:
  * open, no active running/background-waiting Agent, not waiting for the user to click Start (`needs_start`),
- * not parked or externally waiting, and either unstarted, waiting on unmet `after` prerequisites, or carrying
- * server-projected `view.reason == TodoReason.Queued`.
+ * not parked or externally waiting, with an unmet prerequisite, a projected queue state, or a plan start queue.
  */
 fun isQueuedTodo(
     todo: Todo,
@@ -298,12 +301,9 @@ fun isQueuedTodo(
         return false
     }
 
-    if (hasUnmetPrerequisites(todo, byId)) return true
-    if (todo.view?.reason == TodoReason.Queued) return true
-    if (planStartQueueFor(todo, plans) != null) return true
-    if (todo.orphaned != null) return false
-    if (todo.kind == "concern" || restStatus == TodoRestStatus.ConcernTracking) return false
-    return status == TriageStatus.NotStarted
+    return hasUnmetPrerequisites(todo, byId) ||
+        todo.view?.reason == TodoReason.Queued ||
+        planStartQueueFor(todo, plans) != null
 }
 
 /**

@@ -191,11 +191,10 @@ class AssistantOverviewTest {
             now = now,
         )
 
-        assertEquals(0, overview.activeItems.size)
-        assertEquals(1, overview.queuedItems.size)
-        assertEquals("t-note", overview.queuedItems.single().id)
-        assertTrue(overview.queuedItems.single().queued)
-        assertEquals(OverviewSummary.NoteLine("Outline caching strategy"), overview.queuedItems.single().summary)
+        assertEquals(listOf("t-note"), overview.activeItems.map { it.id })
+        assertTrue(overview.queuedItems.isEmpty())
+        assertFalse(overview.activeItems.single().active)
+        assertEquals(OverviewSummary.NoteLine("Outline caching strategy"), overview.activeItems.single().summary)
 
         assertEquals(2, overview.externalItems.size)
         val prItem = overview.externalItems.first { it.id == "t-pr" }
@@ -209,8 +208,8 @@ class AssistantOverviewTest {
 
         assertEquals(1, overview.standaloneAgents.size)
         assertEquals("manual-1", overview.standaloneAgents.single().session.sessionId)
-        assertEquals(1, overview.activeCount)
-        assertEquals(1, overview.queuedCount)
+        assertEquals(2, overview.activeCount)
+        assertEquals(0, overview.queuedCount)
         assertEquals(2, overview.externalCount)
     }
 
@@ -332,8 +331,8 @@ class AssistantOverviewTest {
             createdAt = recent,
             updatedAt = recent,
         )
-        val queuedUnstartedTask = Todo(
-            id = "t-queued-unstarted",
+        val undispatchedTask = Todo(
+            id = "t-undispatched",
             title = "Publish release notes",
             createdAt = earlier,
             updatedAt = earlier,
@@ -381,7 +380,7 @@ class AssistantOverviewTest {
             activeTask,
             bgWaitingTask,
             queuedAfterTask,
-            queuedUnstartedTask,
+            undispatchedTask,
             queuedServerViewTask,
             needsStartViewTask,
             needsStartPlanTask,
@@ -392,7 +391,7 @@ class AssistantOverviewTest {
             RunningEntry.Task(activeTask, TriageStatus.Working),
             RunningEntry.Task(bgWaitingTask, TriageStatus.Waiting, waiting = true),
             RunningEntry.Task(queuedAfterTask, TriageStatus.NotStarted),
-            RunningEntry.Task(queuedUnstartedTask, TriageStatus.NotStarted),
+            RunningEntry.Task(undispatchedTask, TriageStatus.NotStarted),
             RunningEntry.Task(queuedServerViewTask, TriageStatus.FollowUp),
             RunningEntry.Task(needsStartViewTask, TriageStatus.NotStarted),
             RunningEntry.Task(needsStartPlanTask, TriageStatus.NotStarted),
@@ -408,9 +407,9 @@ class AssistantOverviewTest {
             plans = listOf(openPlan),
         )
 
-        assertEquals(3, overview.queuedCount)
+        assertEquals(2, overview.queuedCount)
         assertEquals(
-            setOf("t-queued-after", "t-queued-unstarted", "t-queued-view"),
+            setOf("t-queued-after", "t-queued-view"),
             overview.queuedItems.map { it.id }.toSet(),
         )
         assertTrue(overview.queuedItems.all { it.queued && !it.active && !it.passiveExternal })
@@ -421,11 +420,11 @@ class AssistantOverviewTest {
         assertEquals(1, overview.externalCount)
         assertEquals(listOf("t-parked"), overview.externalItems.map { it.id })
 
-        // Active items include working, bg-waiting, needs_start (excluded from queued), and orphaned (excluded from queued)
         assertEquals(
-            setOf("t-active", "t-bg-wait", "t-needs-start-view", "t-needs-start-plan", "t-orphaned"),
+            setOf("t-active", "t-bg-wait", "t-undispatched", "t-needs-start-view", "t-needs-start-plan", "t-orphaned"),
             overview.activeItems.map { it.id }.toSet(),
         )
+        assertEquals(TriageStatus.NotStarted, overview.activeItems.first { it.id == "t-undispatched" }.steps.single().status)
 
         val details = partitionRunningDetails(
             running = running,
@@ -434,16 +433,28 @@ class AssistantOverviewTest {
             now = now,
             plans = listOf(openPlan),
         )
-        assertEquals(3, details.queued.size)
+        assertEquals(2, details.queued.size)
         assertEquals(
-            setOf("t-queued-after", "t-queued-unstarted", "t-queued-view"),
+            setOf("t-queued-after", "t-queued-view"),
             details.queued.map { it.entry.todo.id }.toSet(),
         )
+        assertEquals(TriageStatus.NotStarted, details.active.filterIsInstance<RunningEntry.Task>().first { it.todo.id == "t-undispatched" }.status)
         assertEquals(
             listOf("Build core package"),
             details.queued.first { it.entry.todo.id == "t-queued-after" }.waitingOnTitles,
         )
         assertEquals(running.size, details.active.size + details.queued.size)
+    }
+
+    @Test
+    fun `blocker IDs keep a task queued without a display title`() {
+        val blocker = Todo(id = "t-dep", title = " ", createdAt = recent, updatedAt = recent)
+        val legacy = Todo(id = "t-legacy", title = "Run checks", after = listOf(blocker.id), createdAt = recent, updatedAt = recent)
+        val projected = legacy.copy(id = "t-projected", after = emptyList(), prerequisiteBlockers = listOf("t-not-in-inventory"))
+        assertTrue(unmetPrerequisiteTitles(legacy, mapOf(blocker.id to blocker)).isEmpty())
+        assertTrue(isQueuedTodo(legacy, byId = mapOf(blocker.id to blocker), lookup = { null }, now = now))
+        assertFalse(isQueuedTodo(legacy, lookup = { null }, now = now))
+        assertTrue(isQueuedTodo(projected, lookup = { null }, now = now))
     }
 
     @Test
