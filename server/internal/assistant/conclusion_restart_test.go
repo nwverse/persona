@@ -30,9 +30,8 @@ func TestSupervisionConclusionSurvivesManagerRestart(t *testing.T) {
 		rawURL = newMigratedDatabase(t, db.ManagerSet)
 	} else {
 		dsn, err := url.Parse(rawURL)
-		// The parent's is a test's own database under the run's (dbtest.Scratch), whose database the child inherits.
-		run := db.DatabaseName(os.Getenv(dbtest.Env))
-		if err != nil || dsn.Scheme != "postgres" || run == "" || !strings.HasPrefix(dsn.Path, "/"+run+"_t_") {
+		// The parent's is a test's own database (dbtest.Scratch); the child is given only its URL.
+		if err != nil || dsn.Scheme != "postgres" || !dbtest.IsScratch(rawURL) {
 			t.Fatal("child requires the parent's disposable database")
 		}
 	}

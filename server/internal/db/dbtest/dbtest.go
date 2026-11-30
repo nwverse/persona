@@ -44,6 +44,13 @@ var ownName = lazyre.New(`^persona_test_(\d{10})_[0-9a-f]{8}$`)
 // "<database>_t_<random>"). Each outlives the run unless dropped.
 var ownLeftover = lazyre.New(`^persona_test_(\d{10})_[0-9a-f]{8}(_manager|_tpl_[0-9a-f]{8}|_t_[0-9a-f]{8})?$`)
 
+// scratchName is a test's own database next to its run's (Scratch).
+var scratchName = lazyre.New(`^persona_test_\d{10}_[0-9a-f]{8}_t_[0-9a-f]{8}$`)
+
+// IsScratch says whether u names a test's own database (Scratch): a test binary a test started again with only that URL
+// can tell it is a throwaway one.
+func IsScratch(u string) bool { return scratchName.MatchString(databaseOf(u)) }
+
 // ownedBy says whether u is already a run's own database (set by a parent test binary).
 func ownedBy(u string) bool {
 	return ownName.MatchString(databaseOf(u))

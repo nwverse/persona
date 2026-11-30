@@ -158,9 +158,17 @@ func TestScratchIsTheRunsLeftover(t *testing.T) {
 		if ownName.MatchString(n) || ownedBy("postgres://u@h/"+n) {
 			t.Fatalf("%q reads as a run's own database", n)
 		}
+		if !IsScratch("postgres://u@h/" + n + "?sslmode=disable") {
+			t.Fatalf("%q is not a test's own database", n)
+		}
 	}
 	if a == b {
 		t.Fatalf("two names alike: %q", a)
+	}
+	for _, u := range []string{run, "postgres://u@h/persona_owndb_t_0123abcd", "postgres://u@h/persona_test_t_0123abcd"} {
+		if IsScratch(u) {
+			t.Fatalf("%s reads as a test's own database", u)
+		}
 	}
 }
 
