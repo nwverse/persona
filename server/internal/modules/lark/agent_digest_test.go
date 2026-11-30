@@ -641,7 +641,7 @@ func TestAgentDoneDigestConcurrentSafe(t *testing.T) {
 		defer wg.Done()
 		for range 4 {
 			s.fireLater()
-			time.Sleep(time.Millisecond)
+			time.Sleep(time.Millisecond) // sleep-ok: let the timer-firing goroutine interleave with concurrent AgentDone calls under -race
 		}
 	}()
 	wg.Wait()
@@ -674,7 +674,7 @@ func TestAgentDoneDigestSerializesRenotifyBoundary(t *testing.T) {
 	var postCount int
 	var postMu sync.Mutex
 	f.answerAppBlocking(AppFeishu, FeishuPost, func(json.RawMessage) (any, error) {
-		time.Sleep(2 * time.Millisecond)
+		time.Sleep(2 * time.Millisecond) // sleep-ok: simulate Feishu post latency to exercise postMu serialization ordering
 		postMu.Lock()
 		postCount++
 		n := postCount
