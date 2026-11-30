@@ -59,7 +59,8 @@ func TestGoldenAssistantClaudeMD(t *testing.T) {
 	// lark-cli (docs/plans/plan-lark-cli.md).
 	golden(t, "assistant_claude_md.lark_cli", s.claudeMD(ctx, "server", true))
 
-	// prepare writes it with what the hub says of lark-cli, for the machine it prepares.
+	// With the work guide off, prepare writes the views-only guide with the machine's lark-cli setting.
+	setSettings(t, s, func(v *Settings) { v.WorkGuide = ptr(false) })
 	bare.larkCLI = true
 	if _, err := s.prepare(ctx, "server"); err != nil {
 		t.Fatal(err)
