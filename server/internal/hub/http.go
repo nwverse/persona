@@ -55,6 +55,8 @@ func (h *Hub) nodeOutdated(w http.ResponseWriter, r *http.Request, err error, ke
 func (h *Hub) routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/v1/health", h.health)
+	mux.HandleFunc("GET /api/v1/ready", h.ready)
+	mux.HandleFunc("GET /api/v1/health/deep", h.healthDeep)
 	h.passwordLoginRoutes(mux)
 	h.browserLoginRoutes(mux)
 	h.extensionLoopbackAuthRoutes(mux)
