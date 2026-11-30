@@ -20,14 +20,14 @@ try {
     for (const [width, lang] of [[1440, "en"], [390, "zh-Hans"], [320, "ja"]]) {
       const strings = JSON.parse(await readFile(new URL(`../src/i18n/locales/${lang}/settings-outbound.json`, import.meta.url), "utf8"));
       const standing = JSON.parse(await readFile(new URL(`../src/i18n/locales/${lang}/settings-standing.json`, import.meta.url), "utf8"));
-      const context = await browser.newContext({ viewport: { width, height: 1100 }, colorScheme: theme, reducedMotion: "reduce" });
+      const context = await browser.newContext({ viewport: { width, height: 1100 }, colorScheme: theme, reducedMotion: "reduce", serviceWorkers: "block" });
       await context.addInitScript(({ theme, lang, textSize }) => {
         localStorage.setItem("persona.token", "synthetic-token");
         localStorage.setItem("persona.theme", theme);
         localStorage.setItem("persona.language", lang);
         localStorage.setItem("persona.text-size", textSize);
       }, { theme, lang, textSize });
-      let grants = [], status, requested;
+      let grants = [], status, requested, approvalID, nextApproval = 0;
       let privacy = "rules_and_model";
       const errors = [];
       await context.route("**/*", route => new URL(route.request().url()).origin === base.origin ? route.continue() : route.abort());
@@ -38,10 +38,11 @@ try {
           if (req.method() === "POST") {
             requested = req.postDataJSON();
             status = "pending";
-            return route.fulfill({ status: 202, json: { approval_id: "ix_example", status } });
+            approvalID = `ix_example_${++nextApproval}`;
+            return route.fulfill({ status: 202, json: { approval_id: approvalID, status } });
           }
           if (new URL(req.url()).searchParams.get("approval")) return route.fulfill({ json: { status } });
-          return route.fulfill({ json: { identity: "bot", privacy, approval_id: status === "pending" ? "ix_example" : undefined } });
+          return route.fulfill({ json: { identity: "bot", privacy, approval_id: status === "pending" ? approvalID : undefined } });
         }
         if (path.startsWith("/assistant/standing-authorizations")) {
           if (req.method() === "DELETE") { grants = []; return route.fulfill({ json: { ok: true, revision: 2 } }); }
