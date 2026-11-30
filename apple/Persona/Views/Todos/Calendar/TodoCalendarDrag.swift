@@ -121,8 +121,9 @@ nonisolated struct MonthDropMap: Equatable {
 }
 
 /// The months' geometry, kept out of SwiftUI's sight: it changes on every frame of a scroll, and only a drag reads it.
+/// Lazy, so making the holder (a view's `@State`) costs nothing (P3).
 @MainActor final class MonthDropHolder {
-    var map = MonthDropMap()
+    lazy var map = MonthDropMap()
 }
 
 /// Saving a moved to-do: drawn there at once (the store), a toast that says where it went with Undo, and a failed save
