@@ -303,20 +303,25 @@ func (p tierPick) dispatch() *TaskDispatch {
 	}
 	if p.Reason == tierReasonUnavailable || p.Reason == dispatchQuota {
 		var passed []string
-		var reasons []string
 		for _, c := range p.Checks[:p.Candidate] {
 			passed = append(passed, c.Launcher)
-			if c.Reason != "" {
-				reasons = append(reasons, c.Reason)
-			}
 		}
 		if d.Args == nil {
 			d.Args = map[string]any{}
 		}
 		d.Args["passed_over"] = passed
-		if len(reasons) > 0 {
-			d.Args["passed_over_reasons"] = reasons
+	}
+	var reasons []string
+	for _, c := range p.Checks {
+		if !c.Available && c.Reason != "" {
+			reasons = append(reasons, c.Reason)
 		}
+	}
+	if len(reasons) > 0 {
+		if d.Args == nil {
+			d.Args = map[string]any{}
+		}
+		d.Args["passed_over_reasons"] = reasons
 	}
 	if len(p.Args) > 0 || len(p.Scores) > 0 && p.Reason != tierReasonFirst {
 		if d.Args == nil {
