@@ -31,8 +31,10 @@ func desktopNamingFixture(t *testing.T, answer func(http.ResponseWriter, *http.R
 }
 
 func desktopRow(title string) proto.Session {
-	return proto.Session{SessionID: "d1", Title: title, TitleSource: proto.TitleSourceManual, TitleManual: true, Cwd: "/src/report",
-		Agent: "claude", SourceKind: proto.SourceClaudeDesktop, Status: proto.StatusWorking, UpdatedAt: time.Now(), OutputTokens: 7}
+	c := proto.Session{SessionID: "d1", Title: title, TitleSource: proto.TitleSourceManual, TitleManual: true, Cwd: "/src/report",
+		Agent: "claude", SourceKind: proto.SourceClaudeDesktop, Status: proto.StatusWorking, UpdatedAt: time.Now()}
+	c.SetOutputTokens(7)
+	return c
 }
 
 // desktopStarted is the hub's session.start_ended for an app's start that made d1 in Claude's desktop app under seeded,

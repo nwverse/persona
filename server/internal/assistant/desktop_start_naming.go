@@ -114,7 +114,7 @@ func (s *Service) nameDesktopStartNow(ctx context.Context, machine, sid, seeded,
 	r.Title, r.RawTitle = title, raw
 	// An automatic name over a custom title, as a requested one: it holds until the native title changes.
 	r.Manual, r.Requested = false, true
-	r.NamedAt, r.NamedOutput = time.Now(), current.OutputTokens
+	r.NamedAt, r.NamedOutput = time.Now(), int(current.OutputTokensValue())
 	r.Failures, r.LastFailure, r.NextAttempt = 0, "", time.Time{}
 	err := s.putAgentNameLocked(ctx, key, r)
 	b.mu.Unlock()
