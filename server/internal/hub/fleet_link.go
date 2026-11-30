@@ -48,6 +48,8 @@ type fleetCache struct {
 	lives        map[string]*assistantwire.FleetLive // the other managers' (manager_state.go)
 	clients      assistantwire.Clients               // what fleet.clients said last
 	clientsSent  map[string]*busConn                 // the connections that received the current clients snapshot
+	// spaces: machine → its Agents list's spaces, as its manager ordered them (sessions_space_order.go).
+	spaces map[string][]assistantwire.FleetSpace
 	// clientsSend holds one fleet.clients from working out what is true to telling it (fleetClientsChanged).
 	clientsSend sync.Mutex
 }
@@ -293,6 +295,10 @@ func (h *Hub) takeFleetSessionsFrom(m *Machine, p assistantwire.FleetSessions, r
 		f.muted = map[string][]string{}
 	}
 	f.muted[m.cfg.ID] = p.Muted
+	if f.spaces == nil {
+		f.spaces = map[string][]assistantwire.FleetSpace{}
+	}
+	f.spaces[m.cfg.ID] = p.Spaces // none from an older manager, or when nothing there runs
 	f.mu.Unlock()
 	for _, id := range newlyDeleted {
 		h.conversationDeletedPush(m, id)
