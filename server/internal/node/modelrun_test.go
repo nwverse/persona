@@ -391,6 +391,21 @@ exit 1`,
 			wantCode:   "",
 			wantSubstr: "connection reset by peer",
 		},
+		{
+			name: "only plain stderr is considered when stdout contains no structured failure",
+			script: `printf '%s\n' '429 Too Many Requests' '{"type":"item.completed","item":{"type":"agent_message","text":"usage_limit_reached'
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"insufficient_quota"}}' >&2
+echo 'Error: connection reset by peer' >&2
+exit 1`,
+			wantCode:   "",
+			wantSubstr: "connection reset by peer",
+		},
+		{
+			name:       "plain stderr rate limit",
+			script:     `echo 'Error: HTTP 429 Too Many Requests' >&2; exit 1`,
+			wantCode:   proto.CodeModelRunRateLimit,
+			wantSubstr: "429 Too Many Requests",
+		},
 	} {
 		if err := os.WriteFile(exe, []byte("#!/bin/sh\n"+tc.script+"\n"), 0o755); err != nil {
 			t.Fatal(err)

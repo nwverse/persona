@@ -323,17 +323,22 @@ func (n *Node) modelRunCodex(ctx context.Context, p proto.ModelRunParams, dir st
 	}
 	cmd := loginShell(ctx, "cd "+scriptPath(dir)+" && "+codexShellWith(n.launcherForScript(p.Launcher)+b.String(), "")+" < "+scriptPath(in))
 	cmd.Env = append(cmd.Environ(), modelSourceEnvironment(modelhttp.Source{Role: "background"}, n.bin)...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
 	killGroupOnCancel(cmd)
-	raw, runErr := cmd.CombinedOutput()
-	text := strings.TrimSpace(string(raw))
+	raw, runErr := cmd.Output()
 	if ctx.Err() != nil {
 		return proto.ModelRunAnswer{}, timedOut
 	}
-	res := parseCodexExecOutput(text)
+	res := parseCodexExecOutput(string(raw))
 	if res.completed && !res.failed && runErr == nil {
 		return proto.ModelRunAnswer{Text: res.text, Model: p.Model, Usage: res.usage}, nil
 	}
-	errText := cmp.Or(res.errMsg, res.nonEvent)
+	// Stdout carries model content as well as events. Only stderr can supply a plain-text diagnostic.
+	errText := res.errMsg
+	if errText == "" && res.errCode == "" {
+		errText = codexStderrText(stderr.String())
+	}
 	if isCodexLoggedOut(errText) {
 		return proto.ModelRunAnswer{}, &rpc.Error{Code: proto.CodeModelRunLoggedOut, Message: "model.run: " + p.Launcher + " is not logged in here"}
 	}
@@ -342,13 +347,14 @@ func (n *Node) modelRunCodex(ctx context.Context, p proto.ModelRunParams, dir st
 		return proto.ModelRunAnswer{}, fmt.Errorf("model.run: %s CLI does not support required isolation flags; update codex: %s", p.Launcher, checkOutput(errText))
 	}
 	msg := checkOutput(errText)
+	code := codexLimitCode(res.errCode, cmp.Or(res.errMsg, msg))
 	if msg == "" && runErr != nil {
 		msg = clipText(redactCheck(runErr.Error()), 400)
 	}
 	if msg == "" {
 		msg = "incomplete codex output"
 	}
-	if code := codexLimitCode(res.errCode, cmp.Or(res.errMsg, msg)); code != "" {
+	if code != "" {
 		return proto.ModelRunAnswer{}, &rpc.Error{Code: code, Message: "model.run: " + msg}
 	}
 	return proto.ModelRunAnswer{}, errors.New("model.run: " + msg)
@@ -361,7 +367,6 @@ type codexExecOut struct {
 	failed    bool
 	errCode   string
 	errMsg    string
-	nonEvent  string
 }
 
 // parseCodexExecOutput reads `codex exec --json` JSONL events, ignoring interactive shell noise and non-fatal
@@ -369,15 +374,9 @@ type codexExecOut struct {
 func parseCodexExecOutput(out string) codexExecOut {
 	var res codexExecOut
 	var lastTopErr, lastTopCode string
-	var nonEvents []string
 	for line := range strings.SplitSeq(textfmt.StripTerminalEscapes(out), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
 		i := strings.IndexByte(line, '{')
 		if i < 0 {
-			nonEvents = append(nonEvents, line)
 			continue
 		}
 		var ev struct {
@@ -401,16 +400,7 @@ func parseCodexExecOutput(out string) codexExecOut {
 				CodexErrorInfo json.RawMessage `json:"codex_error_info"`
 			} `json:"error"`
 		}
-		if json.Unmarshal([]byte(line[i:]), &ev) != nil || ev.Type == "" {
-			nonEvents = append(nonEvents, line)
-			continue
-		}
-		isCodexEvent := ev.Type == "error" ||
-			strings.HasPrefix(ev.Type, "thread.") ||
-			strings.HasPrefix(ev.Type, "turn.") ||
-			strings.HasPrefix(ev.Type, "item.")
-		if !isCodexEvent {
-			nonEvents = append(nonEvents, line)
+		if json.Unmarshal([]byte(line[i:]), &ev) != nil {
 			continue
 		}
 		switch ev.Type {
@@ -457,8 +447,18 @@ func parseCodexExecOutput(out string) codexExecOut {
 	if res.errCode == "" && (!res.completed || res.failed) {
 		res.errCode = lastTopCode
 	}
-	res.nonEvent = strings.Join(nonEvents, "\n")
 	return res
+}
+
+func codexStderrText(out string) string {
+	var lines []string
+	for line := range strings.SplitSeq(textfmt.StripTerminalEscapes(out), "\n") {
+		line = strings.TrimSpace(line)
+		if line != "" && !json.Valid([]byte(line)) {
+			lines = append(lines, line)
+		}
+	}
+	return strings.Join(lines, "\n")
 }
 
 func codexErrorInfoCode(code, typ string, raw json.RawMessage) string {
