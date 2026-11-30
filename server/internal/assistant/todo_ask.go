@@ -76,6 +76,9 @@ const (
 // the routes, its view (todo_view_routes.go).
 type listedTodo struct {
 	Todo
+	stateSection           string
+	blockerReadFailed      bool
+	PrimaryWait            *assistantwire.TodoPrimaryWait `json:"primary_wait,omitempty"`
 	readinessWaits         []assistantwire.TodoWait
 	PrerequisiteBlockers   []string                          `json:"prerequisite_blockers,omitzero"`
 	ActiveBlockers         []assistantwire.TodoActiveBlocker `json:"active_blockers,omitempty"`
@@ -155,13 +158,13 @@ func (w awaitingAccept) verificationDetails(web, verdict string) (summary, link 
 // todoAsks are the open asks by to-do id, in the request's language: the ones the briefing lists (not passed, not ended,
 // not from before the to-do's latest reopen).
 func (s *Service) todoAsks(ctx context.Context) map[string]todoAsk {
-	return s.todoAsksInZone(ctx, s.location(ctx))
+	return s.todoAsksInZone(ctx, s.location(ctx), nil)
 }
 
-func (s *Service) todoAsksInZone(ctx context.Context, loc *time.Location) map[string]todoAsk {
+func (s *Service) todoAsksInZone(ctx context.Context, loc *time.Location, ids map[string]bool) map[string]todoAsk {
 	l, web := s.botLang(ctx), s.webBase(ctx)
 	out := map[string]todoAsk{}
-	for _, w := range s.awaitingAcceptance(ctx) {
+	for _, w := range s.acceptanceRoundsOf(ctx, false, ids) {
 		a := todoAsk{Outcome: w.ask.Outcome, Verdict: verdictText(l, &w.ask, w.delivery), AskedAt: w.ask.AskedAt}
 		var agents []TodoAgent
 		if !w.ask.Conclusion {
@@ -209,7 +212,7 @@ func (s *Service) todoAsksInZone(ctx context.Context, loc *time.Location) map[st
 		a.Risk = askRisk(&w.ask, agents)
 		out[w.todo] = a
 	}
-	s.addExpiredQuestionAsks(ctx, out)
+	s.addExpiredQuestionAsks(ctx, ids, out)
 	return out
 }
 

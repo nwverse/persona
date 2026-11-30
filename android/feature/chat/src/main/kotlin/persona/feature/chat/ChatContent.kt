@@ -157,14 +157,19 @@ private fun ChatMarkdownBody(text: String, id: String, bodyStyle: TextStyle, col
     }
     if (fences.isNotEmpty()) return ChatMarkdownCards(text, id, fences, bodyStyle, color, viewKeys, streaming)
     val cache = LocalChatMarkdownCache.current ?: remember { ChatMarkdownCache() }
-    // The paths there on the session's machine become links that open the files pane (PathLinks.kt).
+    // The paths there on the session's machine become links that open the files pane (PathLinks.kt) or image gallery.
     val actions = LocalChatRowActions.current
     val presence = actions?.paths
     val open = actions?.openPath
+    val gallery = LocalReplyGallery.current
+    val galleryLinks = gallery?.linkableLocalPaths().orEmpty()
     val asked = if (presence == null) emptyList() else ancillary?.paths ?:
         remember(text, presence) { PathLinks.asked(text) }
     if (presence != null && asked.isNotEmpty()) LaunchedEffect(presence, asked) { presence.ask(asked) }
-    val linkable = if (presence == null || open == null) emptySet() else asked.filterTo(LinkedHashSet(), presence::linkable)
+    val linkable = buildSet {
+        if (presence != null && open != null) asked.filterTo(this, presence::linkable)
+        if (presence == null) addAll(galleryLinks) else galleryLinks.filterTo(this, presence::linkable)
+    }
     val source = if (streaming == true) ancillaryStream.update(text, linkable = linkable).linkedMarkdown
         else remember(text, linkable) { PathLinks.markdown(text, linkable) }
     // Keep this message's rendered Markdown while its next parse runs. Falling back to raw text on each delta
@@ -178,7 +183,10 @@ private fun ChatMarkdownBody(text: String, id: String, bodyStyle: TextStyle, col
     val palette = PersonaTheme.palette
     val type = PersonaTheme.type
     val outer = LocalUriHandler.current
-    val uriHandler = remember(outer, open) { if (open == null) outer else PathLinks.handler(outer, open) }
+    val openImage: ((String) -> Boolean)? = gallery?.let { g -> g::openLocalPath }
+    val uriHandler = remember(outer, open, openImage) {
+        if (open == null && openImage == null) outer else PathLinks.handler(outer, open, openImage)
+    }
     // Linked code opens its target; elsewhere a tap copies the code.
     val copy = rememberCopy()
     val codeInk = if (color == palette.ink) palette.replyCodeInk else Color.Unspecified
@@ -191,7 +199,6 @@ private fun ChatMarkdownBody(text: String, id: String, bodyStyle: TextStyle, col
     annotator.delegate = remember(root, codeInk, copy, selecting) {
         copyingCode(root, codeInk, if (selecting) null else { words: String -> copy(words, null) })
     }
-    val gallery = LocalReplyGallery.current
     val inlinePictures = rememberInlineReplyPictures(gallery, bodyStyle)
     val components = remember(color, bodyStyle, palette, type, gallery) {
         markdownComponents(
@@ -214,7 +221,7 @@ private fun ChatMarkdownBody(text: String, id: String, bodyStyle: TextStyle, col
                 enabled = !LocalInPicture.current) },
             codeFence = { model ->
                 val raw = model.content.substring(model.node.startOffset, model.node.endOffset)
-                val group = gallery?.document?.group(raw)
+                val group = gallery?.document?.groupIndices(raw)
                 if (group != null) ReplyPictureRun(gallery, group) else MarkdownFence(raw, color, bodyStyle) {
                     // A card fence the hub's rules do not take as standalone (in a list or a quote): an example, drawn as
                     // code. Standalone ones never get here (ChatMarkdownCards).
