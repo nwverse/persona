@@ -617,7 +617,7 @@ describe("Integrations server catalog", () => {
     expect(host.querySelector('[data-testid="integrations-market-entry"]')).not.toBeNull();
     expect(fetcher.mock.calls.every(([url]) => /\/managers$|\/integrations$|\/-\/markets$/.test(url))).toBe(true);
     await act(async () => row.click());
-    expect(onOpen).toHaveBeenCalledWith({ scope: { kind: "owned", manager: "assistant" }, view: { kind: "extension", id: "gateway" }, filter: "all" }, "push");
+    expect(onOpen).toHaveBeenCalledWith({ scope: { kind: "current" }, view: { kind: "extension", id: "gateway" }, filter: "all" }, "push");
   });
 
   it("keeps successful rows and lets the user retry a partial capability failure", async () => {
@@ -685,7 +685,7 @@ describe("Integrations server catalog", () => {
     expect(row.closest('[data-integration-group="flat"]')).not.toBeNull();
     await act(async () => row.click());
     const opened = onOpen.mock.calls[0]![0];
-    expect(opened.scope).toEqual({ kind: "owned", manager: "assistant" });
+    expect(opened.scope).toEqual({ kind: "current" });
     await act(async () => root.render(<Integrations route={opened} onOpen={onOpen} onBack={() => {}} />));
     await flush();
     expect(host.querySelector('[data-integration-detail="standalone"] h1')?.textContent).toBe(item.name);
@@ -1038,7 +1038,7 @@ describe("Integrations unified list view", () => {
     const larkxRow = rows().find((r) => r.dataset.integrationId === "larkx")!;
     await act(async () => larkxRow.click());
     await flush();
-    expect(currentSub).toBe("ext:larkx@assistant");
+    expect(currentSub).toBe("ext:larkx");
     const split = host.querySelector<HTMLElement>("[data-integrations-split]")!;
     expect(split).not.toBeNull();
     expect(split.classList.contains("overflow-hidden")).toBe(true);
@@ -1381,7 +1381,7 @@ describe("Integrations unified list view", () => {
     expect(openSettingsBtn).not.toBeNull();
     await act(async () => openSettingsBtn.click());
     expect(onOpen).toHaveBeenCalledWith(
-      { scope: integrationScope("assistant"), view: { kind: "extension", id: "larkx" }, filter: "all" },
+      { scope: integrationScope(), view: { kind: "extension", id: "larkx" }, filter: "all" },
       undefined,
     );
     expect(onBack).not.toHaveBeenCalled();
@@ -1982,7 +1982,7 @@ describe("Settings navigation collapse and bidirectional redirects under integra
 
     await act(async () => host.querySelector<HTMLButtonElement>("[data-mock-detail-upgrade]")!.click());
     await flush();
-    expect(new URLSearchParams(location.search).get("integration")).toBe("-market/official/larkx@assistant");
+    expect(new URLSearchParams(location.search).get("integration")).toBe("-market/official/larkx");
     expect(host.querySelector("[data-mock-market-item]")?.getAttribute("data-id")).toBe("larkx");
 
     await waitPop(() => host.querySelector<HTMLButtonElement>("[data-mock-item-back]")!.click());
@@ -1990,7 +1990,7 @@ describe("Settings navigation collapse and bidirectional redirects under integra
     expect(new URLSearchParams(location.search).get("integration")).toBe("ext:larkx");
     expect(host.querySelector("[data-mock-integration-detail]")?.getAttribute("data-id")).toBe("larkx");
 
-    // 2. Non-default assistant: ext:larkx@work -> Upgrade -> Back returns to ext:larkx@work.
+    // 2. A deep link to another assistant keeps that owner through Upgrade and Back.
     await act(async () => root.render(null));
     history.replaceState(null, "", "/settings?tab=integrations&integration=ext%3Alarkx%40work");
     await act(async () => {
@@ -2015,7 +2015,7 @@ describe("Settings navigation collapse and bidirectional redirects under integra
     await flush();
     await act(async () => host.querySelector<HTMLButtonElement>("[data-mock-detail-upgrade]")!.click());
     await flush();
-    expect(new URLSearchParams(location.search).get("integration")).toBe("-market/official/larkx@assistant");
+    expect(new URLSearchParams(location.search).get("integration")).toBe("-market/official/larkx");
     await waitPop(() => host.querySelector<HTMLButtonElement>("header button")!.click());
     await flush();
     expect(new URLSearchParams(location.search).get("integration")).toBe("ext:larkx");
@@ -2030,7 +2030,7 @@ describe("Settings navigation collapse and bidirectional redirects under integra
     await flush();
     await act(async () => host.querySelector<HTMLButtonElement>("[data-mock-market-open]")!.click());
     await flush();
-    expect(new URLSearchParams(location.search).get("integration")).toBe("-market/official/demo-ext@assistant");
+    expect(new URLSearchParams(location.search).get("integration")).toBe("-market/official/demo-ext");
     await waitPop(() => host.querySelector<HTMLButtonElement>("[data-mock-item-back]")!.click());
     await flush();
     expect(new URLSearchParams(location.search).get("integration")).toBe("-market");
@@ -2062,7 +2062,7 @@ describe("Settings navigation collapse and bidirectional redirects under integra
 
     await act(async () => host.querySelector<HTMLButtonElement>('[data-integration-id="larkx"]')!.click());
     await flush();
-    expect(new URLSearchParams(location.search).get("integration")).toBe("ext:larkx@assistant");
+    expect(new URLSearchParams(location.search).get("integration")).toBe("ext:larkx");
 
     await act(async () => host.querySelector<HTMLButtonElement>("[data-mock-detail-sources]")!.click());
     await flush();
@@ -2073,7 +2073,7 @@ describe("Settings navigation collapse and bidirectional redirects under integra
 
     await waitPop(() => pushBackBtn.click());
     await flush();
-    expect(new URLSearchParams(location.search).get("integration")).toBe("ext:larkx@assistant");
+    expect(new URLSearchParams(location.search).get("integration")).toBe("ext:larkx");
     expect(host.querySelector("[data-mock-integration-detail]")?.getAttribute("data-id")).toBe("larkx");
 
     // Back from ext:larkx returns cleanly to the Integrations list.
@@ -2113,6 +2113,46 @@ describe("assistant isolation across integration routes", () => {
   beforeEach(() => {
     state.features.push("source_subscriptions", "inbox_sources", "inbox_sources_graph");
     stubFullHubFetch();
+  });
+
+  it.each([["assistant", "work"], ["work", "assistant"]])(
+    "opens %s's items on the current scope and shows %s's list after switching", async (manager, nextManager) => {
+      chooseManager(manager);
+      state.assistant = manager;
+      const [first, second] = SAMPLE_EXTENSIONS;
+      stubFullHubFetch({ extensions: [{ ...first!, manager }, { ...second!, manager: nextManager }], channels: [], connectors: [] });
+      const row = (id: string) => host.querySelector<HTMLButtonElement>(`[data-integration-id="${id}"]`);
+
+      await act(async () => root.render(<Settings onToggleSidebar={() => {}} />));
+      await flush();
+      expect(row("wechat")).toBeNull();
+      await act(async () => row("larkx")!.click());
+      expect(location.search).toBe("?tab=integrations&integration=ext%3Alarkx");
+      expect(host.querySelector("[data-mock-integration-detail]")?.getAttribute("data-manager")).toBe(manager);
+
+      state.assistant = nextManager;
+      await act(async () => chooseManager(nextManager));
+      expect(location.search).toBe("?tab=integrations");
+      expect(host.querySelector("[data-mock-integration-detail]")).toBeNull();
+      await flush();
+      expect(row("larkx")).toBeNull();
+      expect(row("wechat")).not.toBeNull();
+    },
+  );
+
+  it("reads legacy integration lists from the current or explicitly linked assistant", async () => {
+    chooseManager("work");
+    const fetcher = vi.mocked(fetch);
+    await act(async () => root.render(show(null)));
+    await flush();
+    expect(headersFor("/plugins", "GET")).toEqual(["work"]);
+    expect(headersFor("/connectors", "GET")).toEqual(["work"]);
+
+    fetcher.mockClear();
+    await act(async () => root.render(show("ext:larkx@assistant")));
+    await flush();
+    expect(headersFor("/plugins", "GET")).toEqual(["assistant"]);
+    expect(headersFor("/connectors", "GET")).toEqual(["assistant"]);
   });
 
   it.each(["graph", "source"])("sends Set Up from the owned %s to its assistant's main conversation", async (view) => {
@@ -2161,7 +2201,7 @@ describe("assistant isolation across integration routes", () => {
     history.replaceState(null, "", "/settings?tab=integrations");
     await act(async () => root.render(<Settings onToggleSidebar={() => {}} />));
     await clickOption("[data-integrations-view-switch]", t("settings-integrations.view_sources"));
-    expect(new URLSearchParams(location.search).get("integration")).toBe("-sources@work");
+    expect(location.search).toBe("?tab=integrations&integration=-sources");
     expect(headersFor("/subscriptions/-/graph", "GET")).toEqual(["work"]);
     const returned = new Promise<void>((resolve) => addEventListener("popstate", () => resolve(), { once: true }));
     await clickOption("[data-integrations-view-switch]", t("settings-integrations.view_list"));
@@ -2185,7 +2225,7 @@ describe("assistant isolation across integration routes", () => {
     await flush();
     await act(async () => host.querySelector<HTMLButtonElement>("[data-mock-item-install]")!.click());
     expect(onOpen).toHaveBeenCalledWith({
-      scope: integrationScope("work"), view: { kind: "extension", id: "demo-ext" }, filter: "all",
+      scope: integrationScope(), view: { kind: "extension", id: "demo-ext" }, filter: "all",
     }, "replace");
   });
 

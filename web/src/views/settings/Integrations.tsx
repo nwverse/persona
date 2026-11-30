@@ -414,9 +414,11 @@ function IntegrationsForManager({
   const scope = useScope();
   const shownOffline = useShownOffline();
   const offline = shownOffline?.manager.id === (owner ?? current) ? shownOffline : null;
-  const resourceOwner = owner ?? (roster ? current : undefined);
-  const go = (view: IntegrationView, manager = resourceOwner, action?: "push" | "replace" | "root") =>
-    onOpen({ scope: integrationScope(manager), view, filter }, action);
+  const named = integrationManager(route.scope);
+  const navigationOwner = named === current ? undefined : named;
+  const go = useCallback((view: IntegrationView, action?: "push" | "replace" | "root") => {
+    onOpen({ scope: integrationScope(navigationOwner), view, filter }, action);
+  }, [navigationOwner, onOpen, filter]);
 
   const hasExtensions = useStore((s) => hubHasExt(s.features, "manager"));
   const hasChannels = useStore((s) => s.features.includes("channels"));
@@ -461,7 +463,7 @@ function IntegrationsForManager({
       return;
     }
     setAttentionFilter(false);
-    onOpen({ ...route, filter: next }, "replace");
+    onOpen({ scope: integrationScope(navigationOwner), view, filter: next }, "replace");
   };
 
   const [extensions, setExtensions] = useState<HubExtension[]>([]);
@@ -513,10 +515,10 @@ function IntegrationsForManager({
     };
     await Promise.all([
       hasExtensions
-        ? listExtensionsInfo().then(publish((result) => applyExtensions(result.extensions, result.markets)), report)
+        ? listExtensionsInfo(undefined, client).then(publish((result) => applyExtensions(result.extensions, result.markets)), report)
         : applyExtensions([], false),
       hasChannels ? listChannels(owner).then(publish(setChannels), report) : setChannels([]),
-      hasConnectors ? listConnectors().then(publish(setConnectors), report) : setConnectors([]),
+      hasConnectors ? listConnectors(false, client).then(publish(setConnectors), report) : setConnectors([]),
       hasMail ? client.request<{ accounts?: MailAccount[] }>("/mail/accounts").then(publish((result) => setMailAccounts(result.accounts ?? [])), (error) => {
         report(error);
         publish(setMailAccounts)(null);
@@ -596,7 +598,6 @@ function IntegrationsForManager({
 
   useEffect(() => onHubEvent("hello", (m) => !isResumed(m) && reloadList()), [reloadList]);
 
-  const named = integrationManager(route.scope);
   const assistantDefault = defaultManager();
   const ownExtensions = useMemo(() => named
     ? extensions.filter((item) => (item.manager || assistantDefault) === named)
@@ -671,9 +672,8 @@ function IntegrationsForManager({
   const viewKey = view.kind === "source" ? view.state : "id" in view ? `${view.kind}:${view.id}` : view.kind;
 
   const closeDetail = useCallback(() => {
-    const nextScope = named && named !== current ? route.scope : integrationScope();
-    onOpen({ scope: nextScope, view: { kind: "list" }, filter }, "replace");
-  }, [named, current, route.scope, onOpen, filter]);
+    go({ kind: "list" }, "replace");
+  }, [go]);
 
   useLayoutEffect(() => {
     if (compactList && detailScrollRef.current) {
@@ -726,11 +726,11 @@ function IntegrationsForManager({
           onBack={headerBack ? undefined : onBack}
           onOpenSettings={(id) => {
             if (parentView?.kind === "extension" && parentView.id === id) onBack();
-            else go({ kind: "extension", id }, resourceOwner);
+            else go({ kind: "extension", id });
           }}
           onInstalled={(id) => {
             if (parentView?.kind === "extension" && parentView.id === id) onBack();
-            else go({ kind: "extension", id }, resourceOwner, "replace");
+            else go({ kind: "extension", id }, "replace");
           }}
         />
       </Suspense>
@@ -822,7 +822,7 @@ function IntegrationsForManager({
         data-integration-sub-alert={item.subscriptionAlert?.state}
         data-integration-stacked={stackedRow ? "" : undefined}
         aria-current={selected || undefined}
-        onClick={() => go(item.view, item.manager ?? resourceOwner, compactList ? "replace" : "push")}
+        onClick={() => go(item.view, compactList ? "replace" : "push")}
         className={cx(
           "relative flex w-full items-center gap-3 px-4 py-2.5 text-left transition-colors",
           selected ? "bg-hover ring-1 ring-inset ring-line-strong" : "hover:bg-hover",
@@ -884,7 +884,7 @@ function IntegrationsForManager({
         onChange={(v) => {
           if (v === "sources") go({ kind: "data-flow" });
           else if (parentView?.kind === "list") onBack();
-          else go({ kind: "list" }, resourceOwner, "root");
+          else go({ kind: "list" }, "root");
         }}
       />
     </div>
@@ -959,7 +959,7 @@ function IntegrationsForManager({
           manager={managerId}
           reloadKey={sourcesReload}
           tab={view.tab}
-          onTabChange={(tab) => go({ kind: "data-flow", tab }, resourceOwner, "replace")}
+          onTabChange={(tab) => go({ kind: "data-flow", tab }, "replace")}
           onOpenSource={(state) => go({ kind: "source", state })}
           onOpenSent={() => go({ kind: "sent" })}
         />
@@ -1250,7 +1250,7 @@ function IntegrationsForManager({
     : undefined;
 
   const openSourceDataFlow = !compactList && hasInboxSources && parentView?.kind !== "data-flow"
-    ? () => go({ kind: "data-flow" }, detailOwner ?? resourceOwner)
+    ? () => go({ kind: "data-flow" })
     : undefined;
   const detailClose = compactList ? closeDetail : undefined;
 
@@ -1307,18 +1307,18 @@ function IntegrationsForManager({
         onUnavailableBack={headerBack ? undefined : onBack}
         onSwitchAssistant={switchDetailAssistant}
         onUninstalled={onBack}
-        onPage={(id, ui) => go({ kind: "page", id, ui }, detailOwner)}
-        onUpgrade={(market, id) => go({ kind: "item", market, id }, detailOwner)}
+        onPage={(id, ui) => go({ kind: "page", id, ui })}
+        onUpgrade={(market, id) => go({ kind: "item", market, id })}
         onSettings={onSettings && ((url) => onSettings(url, detailOwner))}
-        onOpenConnector={(id) => go({ kind: "connector", id }, detailOwner)}
-        onOpenBuiltin={(id) => go({ kind: "builtin", id }, detailOwner)}
+        onOpenConnector={(id) => go({ kind: "connector", id })}
+        onOpenBuiltin={(id) => go({ kind: "builtin", id })}
         hasFeishuBot={
           loaded
             ? items.some((it) => it.kind === "builtin" && it.id === "feishu-bot" && sameManager(it.manager, detailOwner))
             : undefined
         }
-        onOpenChannel={(id) => go({ kind: "channel", id }, detailOwner)}
-        onOpenSources={(state) => go(state ? { kind: "source", state } : { kind: "data-flow" }, detailOwner)}
+        onOpenChannel={(id) => go({ kind: "channel", id })}
+        onOpenSources={(state) => go(state ? { kind: "source", state } : { kind: "data-flow" })}
       />
     </Suspense>
   ) : null;
