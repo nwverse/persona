@@ -45,19 +45,25 @@ function foldedRow(item: NeedsYouItem, calmVerify = false): { title: string; lin
   return undefined;
 }
 
+/** The next of `deadline`'s turns after `now` (an hour before it, a minute before it, the deadline), where the time line
+ *  reads differently; none (Infinity) past it or without one. */
+function nextTurn(deadline: string | undefined, now: number): number {
+  const at = deadline ? Date.parse(deadline) : NaN;
+  return [at - 3600_000, at - 60_000, at].find((turn) => turn > now) ?? Infinity;
+}
+
 /** A folded Needs you row's time line (#18758): when it started waiting, then its deadline, amber under an hour before
  *  it and red past it; the exact time on hover. */
 function NeedsYouTimeLine({ time }: { time: NeedsYouTime }) {
   // mounted while the row is folded and again for each new round or deadline (its key), so the clock is read at once
-  // then; after that once a minute, and at the deadline itself, so "1 min left" turns to "past due" when it passes
-  // rather than up to a minute later
+  // then; after that once a minute, and at each of the deadline's turns (an hour before, a minute before, the deadline),
+  // so the line changes when they pass rather than up to a minute later
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
-    const tick = window.setInterval(() => setNow(Date.now()), 60_000);
-    const left = time.deadline ? Date.parse(time.deadline) - Date.now() : 0;
-    const due = left > 0 && left < 2 ** 31 - 1 ? window.setTimeout(() => setNow(Date.now()), left + 50) : undefined;
-    return () => { window.clearInterval(tick); window.clearTimeout(due); };
-  }, [time.deadline]);
+    const wait = Math.min(60_000, nextTurn(time.deadline, now) - now);
+    const tick = window.setTimeout(() => setNow(Date.now()), Math.max(0, wait) + 50);
+    return () => window.clearTimeout(tick);
+  }, [time.deadline, now]);
   const parts = needsYouTimeParts(time, now);
   if (!parts.length) return null;
   return (

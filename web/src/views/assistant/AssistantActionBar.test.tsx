@@ -904,11 +904,18 @@ describe("Assistant Needs you / In progress trays", () => {
 
   it("turns a folded row's last minute to past due when its deadline passes, without reopening it (#18758)", async () => {
     const row = () => host.querySelector<HTMLElement>('button[data-needs-row="task:tray-task"] [data-needs-time]');
-    todo = { ...todo, ask: { outcome: "decide" as const, verdict: "Choose", recommend: "A", asked_at: at, deadline: "2026-11-10T09:00:00.300Z", default: "never" }, supervision: { ...todo.supervision!, state: "needs_user" } };
+    // 61 s before: a whole minute left; it turns to under a minute at the minute's turn, not at the next tick
+    todo = { ...todo, ask: { outcome: "decide" as const, verdict: "Choose", recommend: "A", asked_at: at, deadline: "2026-11-10T09:01:00.300Z", default: "never" }, supervision: { ...todo.supervision!, state: "needs_user" } };
     await act(async () => putTodo(todo));
     await act(async () => entry("needs").click());
-    expect(row()?.querySelector('[data-time-tone="soon"]')).not.toBeNull();
-    vi.setSystemTime(new Date("2026-11-10T09:00:01Z"));
+    expect(row()?.querySelector('[data-time-tone="soon"]')?.textContent).toBe(t("assistant-tasks.time_left", { span: t("assistant-tasks.time_minutes", { count: 1 }) }));
+    vi.setSystemTime(new Date("2026-11-10T09:00:10Z"));
+    await act(() => new Promise((done) => setTimeout(done, 600)));
+    expect(row()?.querySelector('[data-time-tone="soon"]')?.textContent).toBe(t("assistant-tasks.time_left_under_minute"));
+    // and at the deadline itself to past due (a deadline 0.3 s ahead, so the turn's timer fires within the test)
+    todo = { ...todo, ask: { ...todo.ask!, deadline: "2026-11-10T09:00:10.300Z" } };
+    await act(async () => putTodo(todo));
+    vi.setSystemTime(new Date("2026-11-10T09:00:11Z"));
     await act(() => new Promise((done) => setTimeout(done, 600)));
     expect(row()?.querySelector('[data-time-tone="overdue"]')?.textContent).toBe(t("assistant-tasks.time_just_overdue"));
     // a refresh that brings a deadline already passed reads the clock then, not at the last minute's tick
