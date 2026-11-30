@@ -547,6 +547,51 @@ func (r *Runner) GetChat(ctx context.Context, chatID string) (Chat, error) {
 	return chat, nil
 }
 
+// GetChatAs reads one chat's metadata (`im chats get`) under an explicit
+// identity ("bot" or "user") with a short bounded cache for definitive outcomes
+// (success and KindBotNotInChat) so repeated outbound prepares do not hammer
+// lark-cli.
+func (r *Runner) GetChatAs(ctx context.Context, identity, chatID string) (Chat, error) {
+	if r == nil {
+		return Chat{}, &Error{Kind: KindNotInstalled}
+	}
+	if identity != "bot" && identity != "user" {
+		return Chat{}, ErrInvalidIdentity
+	}
+	chatID = strings.TrimSpace(chatID)
+	if chatID == "" {
+		return Chat{}, errors.New("chat_id is required")
+	}
+	profile, err := r.resolveProfile(ctx)
+	if err != nil {
+		return Chat{}, err
+	}
+	cacheKey := profile + "\x00" + identity + "\x00" + chatID
+	now := r.cacheNow()
+	if chat, cachedErr, ok := r.cachedChatAs(cacheKey, now); ok {
+		return chat, cachedErr
+	}
+	r.cache.mu.Lock()
+	gen := r.cache.authGen
+	r.cache.mu.Unlock()
+	out, err := r.executeAs(ctx, []string{"im", "chats", "get", "--chat-id", chatID}, outputJSON, identity)
+	if err != nil {
+		if KindOf(err) == KindBotNotInChat && ctx.Err() == nil {
+			r.storeChatAs(cacheKey, gen, Chat{}, err, r.cacheNow())
+		}
+		return Chat{}, err
+	}
+	var chat Chat
+	if err := decodeData(out, &chat); err != nil {
+		return Chat{}, cliError(KindOther, errors.New("invalid chat JSON"))
+	}
+	chat.ChatID = chatID
+	if ctx.Err() == nil {
+		r.storeChatAs(cacheKey, gen, chat, nil, r.cacheNow())
+	}
+	return chat, nil
+}
+
 // ListDirectChats lists the user's direct (p2p) chats, most recently active
 // first. It needs the user identity, like every Inbox read.
 func (r *Runner) ListDirectChats(ctx context.Context, limit int) (ChatList, error) {

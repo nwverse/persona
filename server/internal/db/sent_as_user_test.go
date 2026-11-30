@@ -375,3 +375,56 @@ func TestSentAsUserSetResult(t *testing.T) {
 		t.Fatalf("oversize ref was persisted: %+v %v", row2, err)
 	}
 }
+
+func TestSentAsUserSetSettlement(t *testing.T) {
+	d := open(t)
+	ctx := context.Background()
+	id, err := d.RecordSentAsUser(ctx, SentAsUser{
+		Connector:  "plugone",
+		Action:     "message_send",
+		Target:     json.RawMessage(`{"chat":"oc_example_group","identity":"user","connector":"plugone"}`),
+		Text:       "hello plugin",
+		LetThrough: json.RawMessage(`{"kind":"card","selected_sender":"plugone:user","outcome":"pending"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Merge new recall metadata while preserving hub-owned identity/chat/connector keys.
+	if err := d.SetSentAsUserSettlement(ctx, id, "sent", "om_plug_123", "outbound_send", map[string]string{
+		"conversation": "feed_example_42",
+		"account":      "1",
+		"identity":     "bot",      // must NOT overwrite existing hub key "user"
+		"chat":         "oc_other", // must NOT overwrite existing hub key
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	row, ok, err := d.SentAsUserByID(ctx, id)
+	if err != nil || !ok {
+		t.Fatalf("read back: ok=%v err=%v", ok, err)
+	}
+	if row.MessageRef != "om_plug_123" || row.Action != "outbound_send" {
+		t.Fatalf("settled row = %+v", row)
+	}
+	var through map[string]string
+	_ = json.Unmarshal(row.LetThrough, &through)
+	if through["outcome"] != "sent" || through["selected_sender"] != "plugone:user" {
+		t.Fatalf("let_through = %s", row.LetThrough)
+	}
+	var target map[string]string
+	_ = json.Unmarshal(row.Target, &target)
+	if target["conversation"] != "feed_example_42" || target["account"] != "1" ||
+		target["chat"] != "oc_example_group" || target["identity"] != "user" || target["connector"] != "plugone" {
+		t.Fatalf("merged target = %+v", target)
+	}
+
+	// Subsequent call with empty action/target leaves them intact and never overwrites message_ref.
+	if err := d.SetSentAsUserSettlement(ctx, id, "sent", "om_other", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	row, _, err = d.SentAsUserByID(ctx, id)
+	if err != nil || row.MessageRef != "om_plug_123" || row.Action != "outbound_send" {
+		t.Fatalf("after second settlement: %+v err=%v", row, err)
+	}
+}

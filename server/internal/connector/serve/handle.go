@@ -382,6 +382,35 @@ func (s *server) handle(ctx context.Context, method string, params json.RawMessa
 			return nil, recallError(err)
 		}
 		return RecallResult{Recalled: true}, nil
+	case MOutboundPrepare:
+		o, ok := connector.As[connector.OutboundSender](c)
+		if !ok {
+			return nil, noCapability(c, "outbound_send")
+		}
+		var p OutboundPrepareParams
+		if err := json.Unmarshal(params, &p); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(p.Channel) == "" || strings.TrimSpace(p.Target) == "" {
+			return nil, errors.New("outbound.prepare needs channel and target")
+		}
+		return o.PrepareOutbound(ctx, p)
+	case MOutboundSend:
+		o, ok := connector.As[connector.OutboundSender](c)
+		if !ok {
+			return nil, noCapability(c, "outbound_send")
+		}
+		var p OutboundSendParams
+		if err := json.Unmarshal(params, &p); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(p.RequestKey) == "" || strings.TrimSpace(p.OptionKey) == "" ||
+			strings.TrimSpace(p.Channel) == "" || strings.TrimSpace(p.Target) == "" || p.Text == "" {
+			return nil, errors.New("outbound.send needs request_key, option_key, channel, target and text")
+		}
+		return s.outbound.do(p.RequestKey, func() (OutboundSendResult, error) {
+			return o.SendOutbound(ctx, p)
+		})
 	}
 	return nil, &rpc.Error{Code: CodeUnknownMethod, Message: "unknown method " + method}
 }
