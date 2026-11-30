@@ -26,7 +26,19 @@ func (r *reading) canonicalPlace() placement {
 	f, state := r.f, r.f.Canonical
 	section := string(state.Section)
 	blocker := -1
-	if state.Lifecycle == "open" && (state.ExecutionState == "idle" || state.ExecutionState == "queued") {
+	// Generic bindings record their run status separately from local execution. Only an open, idle local
+	// axis can read from that binding. A persisted local review, wait or close keeps its canonical section.
+	external := f.TodosV2 && f.ExternalRun != nil && state.Lifecycle == "open" && state.ExecutionState == "idle"
+	externalDone := external && f.ExternalRun.Status == assistantwire.TodoExternalRunStatusDone
+	externalSeen := externalDone && r.seenSince(f.ExternalRun.UpdatedAt)
+	switch {
+	case external && externalRunActive(f):
+		section = "working"
+	case externalDone:
+		if !externalSeen || r.now.Before(f.SeenAt.Add(justFinishedFor)) {
+			section = "pending_review"
+		}
+	case state.Lifecycle == "open" && (state.ExecutionState == "idle" || state.ExecutionState == "queued"):
 		blocker = slices.IndexFunc(f.ActiveBlockers, func(b assistantwire.TodoActiveBlocker) bool {
 			return b.State == assistantwire.TodoBlockerStateActive
 		})
@@ -35,6 +47,10 @@ func (r *reading) canonicalPlace() placement {
 		}
 	}
 	display := canonicalListSections[section]
+	if externalDone && section == "pending_review" {
+		display.phase, display.section, display.reason = assistantwire.TodoPhaseReady,
+			assistantwire.TodoListSectionJustFinished, assistantwire.TodoReasonFinishedUnseen
+	}
 	p := r.at(display.phase, display.section, display.reason)
 	p.boardSection = section
 	if len(f.Steps) > 0 {
@@ -64,7 +80,16 @@ func (r *reading) canonicalPlace() placement {
 	case "working":
 		r.canonicalWork(&p)
 	case "pending_review":
-		p.Line, p.Since = line(assistantwire.TodoLineKeyPersonaWorking), utc(pendingReviewSince(f))
+		if externalDone {
+			p.Line, p.Since = line(assistantwire.TodoLineKeyFinished, "run", f.ExternalRun.Source), utc(f.ExternalRun.UpdatedAt)
+			p.Seen = externalSeen
+			if externalSeen {
+				p.Reason = assistantwire.TodoReasonFinishedRecent
+				p.NextChangeAt = utc(f.SeenAt.Add(justFinishedFor))
+			}
+		} else {
+			p.Line, p.Since = line(assistantwire.TodoLineKeyPersonaWorking), utc(pendingReviewSince(f))
+		}
 	case "done", "cancelled":
 		p.Since = utc(r.completionTime())
 		p.Seen = r.seenSince(p.Since)
@@ -84,6 +109,12 @@ func (r *reading) canonicalPlace() placement {
 		}
 	case "todo":
 		r.markInactive(&p)
+		if externalDone {
+			p.Reason, p.Since, p.Seen = assistantwire.TodoReasonFinishedSeen, utc(f.ExternalRun.UpdatedAt), true
+			p.Line = line(assistantwire.TodoLineKeyFinishedSeen, assistantwire.TodoLineArgAt, stamp(p.Since))
+		} else if external {
+			r.externalRunEndLine(&p)
+		}
 	}
 	return p
 }
@@ -140,9 +171,9 @@ func (r *reading) canonicalWork(p *placement) {
 		p.Reason, p.Line = assistantwire.TodoReasonStarting, line(assistantwire.TodoLineKeyStarting)
 	case "waiting_agent_input":
 		p.Reason, p.Line = assistantwire.TodoReasonPersonaWorking, line(assistantwire.TodoLineKeyPersonaWorking)
-	case "running":
-		if external := f.ExternalRun; external != nil {
-			p.Line, p.Since = line(assistantwire.TodoLineKeyWorking, "run", external.Source, "text", external.Summary), utc(external.UpdatedAt)
+	case "idle", "running":
+		if externalRunActive(f) {
+			r.externalRunWorkLine(p)
 		} else if i := slices.IndexFunc(r.runs, func(rn run) bool { return rn.found }); i >= 0 {
 			rn := r.runs[i]
 			p.Line = line(assistantwire.TodoLineKeyWorking, "run", rn.title(), "text", cmp.Or(rn.s.Activity, firstLine(rn.s.LastText)))

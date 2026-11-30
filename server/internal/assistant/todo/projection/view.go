@@ -581,14 +581,9 @@ func (r *reading) canWait() (placement, bool) {
 // retries its moment's model failure; within each kind the first such run in the list's order (the newest link first)
 // decides. queued needs the start's admission queue, which the plan keeps and the list does not carry yet.
 func (r *reading) working() (placement, bool) {
-	if r.f.TodosV2 && r.f.ExternalRun != nil &&
-		(r.f.ExternalRun.Status == assistantwire.TodoExternalRunStatusRunning || r.f.ExternalRun.Status == assistantwire.TodoExternalRunStatusWaiting) {
-		text := r.f.ExternalRun.Summary
-		if text == "" {
-			text = string(r.f.ExternalRun.Status)
-		}
+	if externalRunActive(r.f) {
 		p := r.at(assistantwire.TodoPhaseWorking, assistantwire.TodoListSectionWorking, assistantwire.TodoReasonAgentRunning)
-		p.Line, p.Since = line(assistantwire.TodoLineKeyWorking, "run", r.f.ExternalRun.Source, "text", text), utc(r.f.ExternalRun.UpdatedAt)
+		r.externalRunWorkLine(&p)
 		return p, true
 	}
 	for _, rn := range r.runs {
@@ -833,12 +828,8 @@ func (r *reading) someday() (placement, bool) {
 // conversation handed it out) with no due date ahead, never an open concern, or any failed start, that nothing moved
 // for 48 hours; never while a computer one of its runs is on did not answer.
 func (r *reading) rest() placement {
-	f := r.f
 	p := r.at(assistantwire.TodoPhaseTodo, assistantwire.TodoListSectionTodo, assistantwire.TodoReasonRest)
-	if f.TodosV2 && f.ExternalRun != nil &&
-		(f.ExternalRun.Status == assistantwire.TodoExternalRunStatusFailed || f.ExternalRun.Status == assistantwire.TodoExternalRunStatusCancelled) {
-		p.Line, p.Since = line(assistantwire.TodoLineKeyFinished, "run", f.ExternalRun.Source), utc(f.ExternalRun.UpdatedAt)
-	}
+	r.externalRunEndLine(&p)
 	r.markInactive(&p)
 	return p
 }

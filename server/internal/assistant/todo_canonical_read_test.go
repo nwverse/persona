@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -110,6 +111,36 @@ func TestTodoCanonicalDetailReadsOnlyNeighborhoodPostgres(t *testing.T) {
 		slices.Sort(batch)
 		if !slices.Equal(batch, wantIDs) {
 			t.Fatalf("detail read %v, want only %v", batch, wantIDs)
+		}
+	}
+}
+
+func TestTodoExternalRunWithStoredIdleStatePostgres(t *testing.T) {
+	e, st := topologyPostgres(t)
+	id := e.create("Follow a release workflow").ID
+	path := "/api/v1/todos/" + id
+	e.must(http.MethodPut, path+"/seen", "")
+	record, err := st.ReadTodoState(t.Context(), id)
+	if err != nil || record.State.ExecutionState != "idle" {
+		t.Fatalf("expected a materialized idle state, got %+v, %v", record.State, err)
+	}
+	at := time.Now().UTC()
+	for _, step := range []struct {
+		at     time.Time
+		status assistantwire.TodoExternalRunStatus
+		phase  string
+	}{
+		{at, assistantwire.TodoExternalRunStatusRunning, assistantwire.TodoPhaseWorking},
+		{at.Add(time.Second), assistantwire.TodoExternalRunStatusDone, assistantwire.TodoPhaseReady},
+	} {
+		e.must(http.MethodPut, path+"/external-run", externalRunBody("workflow", "run-1", step.status, step.at))
+		list := readTodoBoardForTest(t, e)
+		var item struct{ Todo listedTodo }
+		if err := json.Unmarshal(e.must(http.MethodGet, path, "").Body.Bytes(), &item); err != nil {
+			t.Fatal(err)
+		}
+		if list.Todos[0].View.Phase != step.phase || item.Todo.View.Phase != step.phase {
+			t.Fatalf("%s: list = %+v, detail = %+v, want %s", step.status, list.Todos[0].View, item.Todo.View, step.phase)
 		}
 	}
 }

@@ -213,6 +213,23 @@ func asksBefore(c, d *proto.Interaction) bool {
 	return c.ID < d.ID
 }
 
+func externalRunActive(f *Facts) bool {
+	return f.TodosV2 && f.ExternalRun != nil &&
+		(f.ExternalRun.Status == assistantwire.TodoExternalRunStatusRunning || f.ExternalRun.Status == assistantwire.TodoExternalRunStatusWaiting)
+}
+
+func (r *reading) externalRunWorkLine(p *placement) {
+	run := r.f.ExternalRun
+	p.Line, p.Since = line(assistantwire.TodoLineKeyWorking, "run", run.Source, "text", cmp.Or(run.Summary, string(run.Status))), utc(run.UpdatedAt)
+}
+
+func (r *reading) externalRunEndLine(p *placement) {
+	if run := r.f.ExternalRun; r.f.TodosV2 && run != nil &&
+		(run.Status == assistantwire.TodoExternalRunStatusFailed || run.Status == assistantwire.TodoExternalRunStatusCancelled) {
+		p.Line, p.Since = line(assistantwire.TodoLineKeyFinished, "run", run.Source), utc(run.UpdatedAt)
+	}
+}
+
 // runReading is how run r stands: the first that holds of offline, asks, a usage limit, interrupted, awaits a reply,
 // unread, waits on another Agent or a named outside event, background, starting, running.
 func runReading(r run, now time.Time) runKind {

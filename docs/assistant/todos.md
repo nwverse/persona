@@ -363,7 +363,8 @@ The internal `spawn_from` field carried in session reports is stripped before hu
 This contract serves to-do clients that render the same status, actions and counts across devices. For a row with
 stored state, the v2 projection uses the lifecycle and execution section table and the active blocker edges.
 Bound session data supplies display text and evidence for the current ask. The legacy view covers earlier rows
-without stored axes and the rollback layout. A detail read projects the target and its direct hierarchy, with
+without stored axes and the rollback layout. An open to-do with idle local execution can use its explicitly
+bound external run's recorded status. A detail read projects the target and its direct hierarchy, with
 blocker labels looked up by ID. Rank belongs to a list section, so a single detail has rank zero.
 
 - `board.project_groups` partitions the complete board by effective direction, then explicit project or the

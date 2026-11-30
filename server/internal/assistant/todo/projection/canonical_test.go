@@ -77,3 +77,26 @@ func TestCanonicalIdleReadsOnlyActiveBlocker(t *testing.T) {
 		t.Fatalf("placement = %+v, wait = %+v", p, p.wait)
 	}
 }
+
+func TestCanonicalIdleKeepsExternalRunPresentation(t *testing.T) {
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	f := Facts{TodosV2: true, CreatedAt: now.Add(-time.Hour), UpdatedAt: now, Canonical: &assistantwire.TodoDisplayState{
+		Section: "todo", Lifecycle: "open", ExecutionState: "idle",
+	}}
+	f.ExternalRun = &assistantwire.TodoExternalRun{Source: "workflow", RunID: "run-1", UpdatedAt: now, Summary: "Checks"}
+	for _, tc := range []struct {
+		status              assistantwire.TodoExternalRunStatus
+		phase, boardSection string
+	}{
+		{assistantwire.TodoExternalRunStatusRunning, assistantwire.TodoPhaseWorking, "working"},
+		{assistantwire.TodoExternalRunStatusWaiting, assistantwire.TodoPhaseWorking, "working"},
+		{assistantwire.TodoExternalRunStatusDone, assistantwire.TodoPhaseReady, "pending_review"},
+		{assistantwire.TodoExternalRunStatusFailed, assistantwire.TodoPhaseTodo, "todo"},
+	} {
+		f.ExternalRun.Status = tc.status
+		p := place(&f, now)
+		if p.Phase != tc.phase || p.boardSection != tc.boardSection {
+			t.Fatalf("%s: phase=%q section=%q, want %q/%q", tc.status, p.Phase, p.boardSection, tc.phase, tc.boardSection)
+		}
+	}
+}
