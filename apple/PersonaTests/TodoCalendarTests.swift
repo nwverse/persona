@@ -115,6 +115,42 @@ struct TodoCalendarTests {
         #expect(TodoCalendar.clusters([long, entry("x", at(9, 11))], minutes: rows).count == 1)
     }
 
+    @Test func theLevels() {
+        // A phone's week is a few days from the anchor, turned a day at a time; an iPad's the whole week (#18857).
+        #expect(TodoCalendar.days(.week, anchor: at(11, 15), calendar: cal, compact: true) == [at(11, 0), at(12, 0)])
+        #expect(TodoCalendar.step(at(11, 0), mode: .week, by: 1, calendar: cal, compact: true) == at(12, 0))
+        #expect(TodoCalendar.step(at(11, 0), mode: .week, by: 1, calendar: cal) == at(18, 0))
+        // The year: its months' first days, the year as its range, a year a step.
+        let months = TodoCalendar.days(.year, anchor: at(11, 0), calendar: cal)
+        #expect(months.count == 12 && months.first == cal.date(from: DateComponents(year: 2026, month: 1, day: 1)))
+        let year = TodoCalendar.range(.year, anchor: at(11, 0), calendar: cal)
+        #expect(year.start == months.first && year.end == cal.date(from: DateComponents(year: 2027, month: 1, day: 1)))
+        #expect(cal.component(.year, from: TodoCalendar.step(at(11, 0), mode: .year, by: 1, calendar: cal)) == 2027)
+        // Up: a day's and a week's month, a month's year, nothing above a year.
+        #expect(TodoCalendarMode.day.up == .month && TodoCalendarMode.week.up == .month)
+        #expect(TodoCalendarMode.month.up == .year && TodoCalendarMode.year.up == nil)
+        let en = Locale(identifier: "en_US")
+        #expect(TodoCalendar.upTitle(.day, anchor: at(11, 0), calendar: cal, locale: en) == "November")
+        #expect(TodoCalendar.upTitle(.month, anchor: at(11, 0), calendar: cal, locale: en) == "2026")
+        #expect(TodoCalendar.upTitle(.year, anchor: at(11, 0), calendar: cal, locale: en) == nil)
+        // A small month of the year: November 2026 starts on a Sunday, the seventh place of a Monday-first week.
+        let november = TodoCalendar.monthGrid(at(11, 0), calendar: cal)
+        #expect(november.lead == 6 && november.days.count == 30)
+    }
+
+    /// The Chinese calendar's day names come from the system (#18857): shown in Simplified Chinese, as the tests run.
+    @MainActor @Test func lunarDays() {
+        guard CalendarLunar.shown else { return }
+        var shanghai = Calendar(identifier: .gregorian)
+        shanghai.timeZone = TodoCalendar.userCalendar.timeZone
+        func noon(_ m: Int, _ d: Int) -> Date { shanghai.date(from: DateComponents(year: 2026, month: m, day: d, hour: 12))! }
+        #expect(CalendarLunar.day(noon(11, 30), calendar: shanghai) == "廿二") // i18n-ignore: the Chinese calendar's name
+        // the first day of a lunar month says the month's name
+        #expect(CalendarLunar.day(noon(12, 9), calendar: shanghai) == "冬月") // i18n-ignore: the Chinese calendar's name
+        #expect(CalendarLunar.date(noon(11, 30)) == "丙午年十月廿二") // i18n-ignore: the Chinese calendar's name
+        #expect(CalendarLunar.year(noon(11, 30)) == "丙午年") // i18n-ignore: the Chinese calendar's name
+    }
+
     @Test func aMonthDayFits() {
         let five = (0..<5).map { entry("t\($0)", at(20, 9 + $0)) }
         let fit = TodoCalendar.fit(five, lines: 3)
