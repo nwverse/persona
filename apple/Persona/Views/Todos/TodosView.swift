@@ -395,14 +395,14 @@ struct TodosView: View {
                 .tint(Theme.accent)
             } else if !open {
                 Button {
-                    setDoneWithUndo(todo, done: false)
+                    TodoDoneUndo.set(todo, done: false)
                 } label: {
                     Label("Reopen", systemImage: Theme.Icon.undo)
                 }
                 .tint(Theme.accent)
             } else {
                 Button {
-                    setDoneWithUndo(todo, done: true)
+                    TodoDoneUndo.set(todo, done: true)
                 } label: {
                     Label("Done [Extension System Presentation c0b3fb]", systemImage: Theme.Icon.done)
                 }
@@ -421,7 +421,7 @@ struct TodosView: View {
         .swipeActions(edge: .trailing) {
             if open, todo.doneAt == nil {
                 Button {
-                    setDoneWithUndo(todo, done: true)
+                    TodoDoneUndo.set(todo, done: true)
                 } label: {
                     Label("Done [Extension System Presentation c0b3fb]", systemImage: Theme.Icon.done)
                 }
@@ -464,23 +464,6 @@ struct TodosView: View {
                 }
             }
         })
-    }
-
-    /// Swipe changes the state at once. Undo waits for the first save so a late reply cannot undo the Undo.
-    private func setDoneWithUndo(_ todo: TodoItem, done: Bool) {
-        let write = store.toggleDone(todo, done: done)
-        // The legacy leading swipe can clear a failed start (#3713). Reopening cannot restore its failure details.
-        guard (todo.doneAt == nil) == done else { return }
-        let id = todo.id
-        let group = AppModel.shared.hub?.group
-        AppModel.shared.toast = Toast(done ? String(localized: "Moved to Done") : String(localized: "To-do reopened"), style: .success,
-                                      action: Toast.Action(title: String(localized: "Undo")) {
-            Task {
-                guard await write.value, AppModel.shared.hub?.group == group,
-                      let current = TodoStore.shared.todo(id: id), (current.doneAt != nil) == done else { return }
-                TodoStore.shared.toggleDone(current, done: !done)
-            }
-        }, duration: Theme.Motion.todoUndo)
     }
 
     /// Delete To-Do, once its confirmation said what goes (the row's menu; the swipe never deletes).
