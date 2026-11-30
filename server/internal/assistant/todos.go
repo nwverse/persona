@@ -493,6 +493,7 @@ func (s *Service) loadTodosLocked(ctx context.Context) error {
 	}
 
 	b.todos = tmap
+	b.childrenByTodo, b.closedByRelation = nil, nil
 	for _, todo := range tmap {
 		b.indexTodoLocked(todo, true)
 	}

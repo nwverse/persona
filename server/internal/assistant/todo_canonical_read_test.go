@@ -144,3 +144,22 @@ func TestTodoExternalRunWithStoredIdleStatePostgres(t *testing.T) {
 		}
 	}
 }
+
+func TestTodoDetailIndexRebuildsWithInventoryPostgres(t *testing.T) {
+	e, st := topologyPostgres(t)
+	root := e.create("Plan the release")
+	child := createRequestAndPiece(t, e.s, "", "Prepare the package", "", root.ID, nil)
+	if err := st.DeleteTodo(t.Context(), child.ID); err != nil {
+		t.Fatal(err)
+	}
+	e.s.todos.mu.Lock()
+	e.s.todos.loaded = false
+	e.s.todos.mu.Unlock()
+	var detail struct{ Todo listedTodo }
+	if err := json.Unmarshal(e.must(http.MethodGet, "/api/v1/todos/"+root.ID, "").Body.Bytes(), &detail); err != nil {
+		t.Fatal(err)
+	}
+	if detail.Todo.ID != root.ID || detail.Todo.ChildSummary != nil {
+		t.Fatalf("detail kept a deleted child after reloading: %+v", detail.Todo)
+	}
+}
