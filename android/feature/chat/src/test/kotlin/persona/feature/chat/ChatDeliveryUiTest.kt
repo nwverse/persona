@@ -7,7 +7,13 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshots.Snapshot
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -300,13 +306,15 @@ class ChatDeliveryUiTest {
     @Config(qualifiers = "zh-w400dp-h900dp")
     @Test fun assistantChatNeverDuplicatesSendingIndicatorAcrossStyles() {
         val session = Session(key.machineId, key.sessionId, title = "主对话", assistant = true, status = "idle")
+        val sessionsFlow = MutableStateFlow(listOf(session))
         val sessionsRepo = object : SessionsRepository {
             override val machines = MutableStateFlow(listOf(Machine(key.machineId, "Hub", online = true)))
-            override val sessions = MutableStateFlow(listOf(session))
+            override val sessions = sessionsFlow
             override suspend fun refresh() = Unit
         }
+        val chatFlow = MutableStateFlow(ChatSnapshot(items = emptyList(), loading = false))
         val chats = object : ChatRepository {
-            override fun observe(session: SessionKey) = MutableStateFlow(ChatSnapshot(items = emptyList(), loading = false))
+            override fun observe(session: SessionKey) = chatFlow
             override suspend fun loadOlder(session: SessionKey) = Unit
             override suspend fun expandFold(session: SessionKey, fromSeq: Int, toSeq: Int): List<Item> = emptyList()
         }
@@ -327,6 +335,7 @@ class ChatDeliveryUiTest {
             override fun write(key: ChatReadingKey, position: ChatReadingPosition) = Unit
         }
         var style by mutableStateOf(AppStyle.Glass)
+        var reportedLatest: Item? = null
         rule.setContent {
             PersonaTheme(reduceMotion = true, style = style) {
                 ChatScreen(
@@ -336,6 +345,7 @@ class ChatDeliveryUiTest {
                     anchorStore = anchors,
                     embedded = true,
                     showTopBar = false,
+                    onLatestItemChanged = { reportedLatest = it },
                 )
             }
         }
@@ -369,5 +379,30 @@ class ChatDeliveryUiTest {
             rule.waitForIdle()
             rule.onAllNodesWithText("发送中").assertCountEquals(1)
         }
+        // Receipt status belongs to the transcript tail, not the composer footer, in every style.
+        receiptsFlow.value = listOf(MessageSendReceipt(key, "m1", "processing", Instant.now()))
+        for (s in AppStyle.entries) {
+            rule.runOnIdle { style = s; Snapshot.sendApplyNotifications() }
+            rule.waitForIdle()
+            rule.onNodeWithText("处理中").assert(hasAnyAncestor(hasTestTag("chat-message-list")))
+        }
+        // Once a real work row takes over, its spinner is the only one; the old receipt never lingers beside it.
+        rule.runOnIdle {
+            sessionsFlow.value = listOf(session.copy(status = "working", state = "working"))
+            chatFlow.value = ChatSnapshot(items = listOf(
+                Item("u1", 1, role = "user", kind = "text", text = "请检查"),
+                Item("t1", 2, role = "assistant", kind = "tool_use", toolUseId = "call-1", toolName = "Bash"),
+            ), loading = false)
+            Snapshot.sendApplyNotifications()
+        }
+        for (s in AppStyle.entries) {
+            rule.runOnIdle { style = s; Snapshot.sendApplyNotifications() }
+            rule.waitForIdle()
+            rule.onAllNodesWithText("处理中").assertCountEquals(0)
+            assertEquals("running work indicator in $s", 1, rule.onAllNodes(SemanticsMatcher("running work indicator") { node ->
+                node.config.getOrNull(SemanticsProperties.ContentDescription).orEmpty().any { it == "加载中" }
+            }).fetchSemanticsNodes().size)
+        }
+        rule.runOnIdle { assertEquals("t1", reportedLatest?.id) }
     }
 }

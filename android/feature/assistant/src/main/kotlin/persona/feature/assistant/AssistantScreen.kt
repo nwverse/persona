@@ -389,8 +389,8 @@ fun AssistantScreen(
     val (foundChats, searchPartial) = conversationPreparation.foundChats to conversationPreparation.searchPartial
     // Persona's face (top bar and the conversation list) shows the conversation on screen, as on iOS: none on the
     // new-conversation page.
-    val faceState = personaState(active?.let { key -> snapshot.conversations.firstOrNull { it.key == key } }, hubOnline,
-        machines, assistantMachine)
+    val (faceState, onLatestItemChanged) = assistantFaceState(active,
+        active?.let { key -> snapshot.conversations.firstOrNull { it.key == key } }, hubOnline, machines, assistantMachine)
     SideEffect {
         sharedSidebar?.personaState = faceState
         sharedSidebar?.active = active
@@ -1103,7 +1103,7 @@ fun AssistantScreen(
                                 persona.feature.chat.LocalMainChatGuidance provides mainChatGuidance,
                                 persona.feature.chat.LocalComposerFocusAsk provides focusAsk) {
                                 if (assistantChatContent != null) assistantChatContent(active,
-                                    AssistantChatOptions(readOnlyNote = managers.offline, healthChat = onHealthChat))
+                                    AssistantChatOptions(readOnlyNote = managers.offline, healthChat = onHealthChat, onLatestItemChanged = onLatestItemChanged))
                                 else chatContent?.invoke(active)
                             }
                         }

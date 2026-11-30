@@ -15,6 +15,7 @@ import persona.core.contracts.api.MessageSendReceipt
 import persona.core.contracts.api.OutboxMessage
 import persona.core.contracts.resultUnknown
 import persona.core.designsystem.*
+import persona.core.domain.lines.ChatLine
 
 /**
  * Whether an outbox bubble in [ChatPageReaderContent] already renders its own sending indicator: Glass's [OutboxBubble]
@@ -33,9 +34,9 @@ internal fun outboxShowsSendingIndicator(
 }
 
 /**
- * Status line shown above an Assistant conversation's composer: suppresses [StatusLineState.submitting] once a visible
- * outbox bubble already renders a sending indicator, while keeping [StatusLineState.processing],
- * [StatusLineState.unconfirmed] receipts, and the no-bubble fallback before the message enters the outbox.
+ * Status line at an Assistant conversation's message-list tail: suppresses [StatusLineState.submitting] once a visible
+ * outbox bubble already renders a sending indicator, while keeping [StatusLineState.processing] until a visible work
+ * row takes over, [StatusLineState.unconfirmed] receipts, and the no-bubble fallback before the message enters the outbox.
  */
 internal fun assistantChatFooterStatus(
     status: StatusLineState,
@@ -44,6 +45,7 @@ internal fun assistantChatFooterStatus(
     sendReceipts: List<MessageSendReceipt>,
     keptMessages: List<UndeliveredMessage>,
     glass: Boolean,
+    workStarted: Boolean = false,
 ): StatusLineState? {
     val hasSendingBubble = messages.any { message ->
         val deliveryState = effectiveOutboxState(message.state, composerDeliveries[message.clientMessageId]?.state)
@@ -52,9 +54,29 @@ internal fun assistantChatFooterStatus(
     }
     val effective = if (hasSendingBubble) status.copy(submitting = false) else status
     val show = effective.submitting ||
-        (effective.processing && keptMessages.none { it.hasDeliveryReason }) ||
+        (effective.processing && !workStarted && keptMessages.none { it.hasDeliveryReason }) ||
         (effective.unconfirmed && sendReceipts.isNotEmpty())
     return effective.takeIf { show }
+}
+
+internal fun assistantListTailStatus(
+    status: StatusLineState,
+    renderStyle: ChatRenderStyle,
+    lines: List<ChatLine>,
+    glass: Boolean,
+    messages: List<OutboxMessage>,
+    composerDeliveries: Map<String, ComposerDelivery>,
+    sendReceipts: List<MessageSendReceipt>,
+    keptMessages: List<UndeliveredMessage>,
+): StatusLineState? {
+    if (renderStyle != ChatRenderStyle.Assistant) return null
+    // Brief / Board omit an empty compact work summary, so its receipt stays until the row actually takes over.
+    val liveWorkShown = lines.any { line ->
+        line is ChatLine.Work && line.live &&
+            (!renderStyle.compactToolSummary || glass || line.hasVisibleCompactSteps(renderStyle.hideThoughts && !glass))
+    }
+    return assistantChatFooterStatus(status, messages, composerDeliveries, sendReceipts, keptMessages, glass,
+        workStarted = liveWorkShown)
 }
 
 @Composable
