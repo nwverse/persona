@@ -117252,6 +117252,29 @@
         }
       }
     },
+    "New To-Do on %@ [To-dos Calendar]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "New To-Do on %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@に新しいToDo"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在%@新建待办"
+          }
+        }
+      }
+    },
     "New To-Do…": {
       "localizations": {
         "en": {
