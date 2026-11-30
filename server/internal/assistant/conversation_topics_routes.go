@@ -142,7 +142,7 @@ func (s *Service) conversationTopicsRead(ctx context.Context, resolved conversat
 	out := assistantwire.ConversationTopicsRead{Capability: assistantwire.ConversationTopicsAvailable, Labels: conversationTopicLabels(lang)}
 	cfg := s.settings(ctx)
 	board := &assistantwire.ConversationTopicBoard{
-		LogicalConversationID: resolved.key.LogicalConversationID,
+		LogicalConversationID: wireids.ConversationID(resolved.key.LogicalConversationID),
 		Persistent:            resolved.logical.MachineID == cfg.mainRouteMachine() && (resolved.logical.SessionID == cfg.Main || slices.Contains(cfg.Leaders, resolved.logical.SessionID)),
 		Freshness:             "unknown", Topics: []assistantwire.ConversationTopic{},
 	}
@@ -152,7 +152,7 @@ func (s *Service) conversationTopicsRead(ctx context.Context, resolved conversat
 	}
 	board.Goal = snapshot.Board.Goal
 	board.Version = snapshot.Board.Version
-	board.CoveredThroughItemID = snapshot.Board.CoveredThroughItemID
+	board.CoveredThroughItemID = assistantwire.ConversationItemID(snapshot.Board.CoveredThroughItemID)
 	board.Freshness = snapshot.Board.Freshness
 	board.LastError = snapshot.Board.LastError
 	board.UpdatedAt = snapshot.Board.UpdatedAt
@@ -161,10 +161,11 @@ func (s *Service) conversationTopicsRead(ctx context.Context, resolved conversat
 		if row.DeletedAt != nil {
 			continue
 		}
-		path, sourceState := s.conversationTopicSource(ctx, resolved, row.SourceItemID)
+		path, sourceState := s.conversationTopicSource(ctx, resolved, string(row.SourceItemID))
 		topic := assistantwire.ConversationTopic{
-			ID: row.ID, Title: row.Title, Status: row.Status, Resolution: row.Resolution, TodoID: row.TodoID,
-			TargetConversationID: row.TargetConversationID, SourceItemID: row.SourceItemID, SourcePath: path,
+			ID: assistantwire.ConversationTopicID(row.ID), Title: row.Title, Status: row.Status, Resolution: row.Resolution,
+			TodoID: wireids.TodoID(row.TodoID), TargetConversationID: wireids.ConversationID(row.TargetConversationID),
+			SourceItemID: assistantwire.ConversationItemID(row.SourceItemID), SourcePath: path,
 			SourceState: sourceState, UserOverride: row.UserOverride, UpdatedAt: row.UpdatedAt,
 		}
 		if row.TodoID != "" {
@@ -261,12 +262,12 @@ func (s *Service) conversationTopicRoutes() {
 			in.Status = "needs_action"
 		}
 		if in.ID == "" {
-			in.ID = "topic_" + randomHex(8)
+			in.ID = assistantwire.ConversationTopicID("topic_" + randomHex(8))
 		}
 		now := time.Now().UTC()
 		topic := db.AssistantConversationTopicRow{LogicalConversationID: resolved.key.LogicalConversationID,
-			ID: in.ID, Title: in.Title, Status: in.Status, Resolution: in.Resolution, TodoID: in.TodoID,
-			TargetConversationID: in.TargetConversationID, SourceItemID: in.SourceItemID, UserOverride: true, UpdatedAt: now}
+			ID: string(in.ID), Title: in.Title, Status: in.Status, Resolution: in.Resolution, TodoID: string(in.TodoID),
+			TargetConversationID: string(in.TargetConversationID), SourceItemID: string(in.SourceItemID), UserOverride: true, UpdatedAt: now}
 		proof, err := s.conversationTopicProof(r.Context(), resolved, nil, topic)
 		if err == nil {
 			err = conversationTopicUser(conversationTopicRecord(topic), proof)
@@ -325,13 +326,13 @@ func (s *Service) conversationTopicRoutes() {
 			topic.Resolution = *in.Resolution
 		}
 		if in.TodoID != nil {
-			topic.TodoID = *in.TodoID
+			topic.TodoID = string(*in.TodoID)
 		}
 		if in.TargetConversationID != nil {
-			topic.TargetConversationID = *in.TargetConversationID
+			topic.TargetConversationID = string(*in.TargetConversationID)
 		}
 		if in.SourceItemID != nil {
-			topic.SourceItemID = *in.SourceItemID
+			topic.SourceItemID = string(*in.SourceItemID)
 		}
 		now := time.Now().UTC()
 		if in.Deleted != nil {

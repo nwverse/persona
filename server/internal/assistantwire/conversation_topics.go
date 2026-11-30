@@ -54,15 +54,21 @@ type ConversationTopicTodoProjection struct {
 	Summary *TodoSummary `json:"summary,omitempty"`
 }
 
+// ConversationTopicID identifies one topic on a logical conversation's board.
+type ConversationTopicID string
+
+// ConversationItemID identifies one public item in a logical conversation's history.
+type ConversationItemID string
+
 // ConversationTopic is one live topic on the board.
 type ConversationTopic struct {
-	ID                   string                           `json:"id"`
+	ID                   ConversationTopicID              `json:"id"`
 	Title                string                           `json:"title"`
 	Status               string                           `json:"status"`
 	Resolution           string                           `json:"resolution,omitempty"`
-	TodoID               string                           `json:"todo_id,omitempty"`
-	TargetConversationID string                           `json:"target_conversation_id,omitempty"`
-	SourceItemID         string                           `json:"source_item_id,omitempty"`
+	TodoID               wireids.TodoID                   `json:"todo_id,omitempty"`
+	TargetConversationID wireids.ConversationID           `json:"target_conversation_id,omitempty"`
+	SourceItemID         ConversationItemID               `json:"source_item_id,omitempty"`
 	SourcePath           string                           `json:"source_path,omitempty"`
 	SourceState          string                           `json:"source_state"` // available, missing, or unknown
 	UserOverride         bool                             `json:"user_override"`
@@ -72,10 +78,10 @@ type ConversationTopic struct {
 
 // ConversationTopicBoard is the authoritative thin-client projection.
 type ConversationTopicBoard struct {
-	LogicalConversationID string                  `json:"logical_conversation_id"`
+	LogicalConversationID wireids.ConversationID  `json:"logical_conversation_id"`
 	Goal                  string                  `json:"goal"`
 	Version               int64                   `json:"version"`
-	CoveredThroughItemID  string                  `json:"covered_through_item_id,omitempty"`
+	CoveredThroughItemID  ConversationItemID      `json:"covered_through_item_id,omitempty"`
 	Freshness             string                  `json:"freshness"`
 	LastError             string                  `json:"last_error,omitempty"`
 	Persistent            bool                    `json:"persistent"`
@@ -93,26 +99,26 @@ type ConversationTopicsRead struct {
 
 // ConversationTopicAddInput adds an owner-authored topic without a model call. Version zero creates the first board.
 type ConversationTopicAddInput struct {
-	ExpectedVersion      int64  `json:"expected_version"`
-	ID                   string `json:"id,omitempty"`
-	Title                string `json:"title"`
-	Status               string `json:"status"`
-	Resolution           string `json:"resolution,omitempty"`
-	TodoID               string `json:"todo_id,omitempty"`
-	TargetConversationID string `json:"target_conversation_id,omitempty"`
-	SourceItemID         string `json:"source_item_id,omitempty"`
+	ExpectedVersion      int64                  `json:"expected_version"`
+	ID                   ConversationTopicID    `json:"id,omitempty"`
+	Title                string                 `json:"title"`
+	Status               string                 `json:"status"`
+	Resolution           string                 `json:"resolution,omitempty"`
+	TodoID               wireids.TodoID         `json:"todo_id,omitempty"`
+	TargetConversationID wireids.ConversationID `json:"target_conversation_id,omitempty"`
+	SourceItemID         ConversationItemID     `json:"source_item_id,omitempty"`
 }
 
 // ConversationTopicPatchInput is an owner's partial correction. Nil fields keep their stored values.
 type ConversationTopicPatchInput struct {
-	ExpectedVersion      int64   `json:"expected_version"`
-	Title                *string `json:"title,omitempty"`
-	Status               *string `json:"status,omitempty"`
-	Resolution           *string `json:"resolution,omitempty"`
-	TodoID               *string `json:"todo_id,omitempty"`
-	TargetConversationID *string `json:"target_conversation_id,omitempty"`
-	SourceItemID         *string `json:"source_item_id,omitempty"`
-	Deleted              *bool   `json:"deleted,omitempty"`
+	ExpectedVersion      int64                   `json:"expected_version"`
+	Title                *string                 `json:"title,omitempty"`
+	Status               *string                 `json:"status,omitempty"`
+	Resolution           *string                 `json:"resolution,omitempty"`
+	TodoID               *wireids.TodoID         `json:"todo_id,omitempty"`
+	TargetConversationID *wireids.ConversationID `json:"target_conversation_id,omitempty"`
+	SourceItemID         *ConversationItemID     `json:"source_item_id,omitempty"`
+	Deleted              *bool                   `json:"deleted,omitempty"`
 }
 
 // ConversationTopicsEventType names the invalidation event for one conversation's board.
