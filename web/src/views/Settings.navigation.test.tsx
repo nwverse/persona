@@ -1174,6 +1174,30 @@ describe("Settings category navigation", () => {
     await popped(() => host.querySelector<HTMLButtonElement>("[data-back-parent]")!.click());
     expect(location.href).toBe(parent);
     expect(host.querySelector('[data-page="integrations"]')?.getAttribute("data-parent")).toBe("");
+    // A second Back from the direct cross-assistant deep link returns to the current assistant's Integrations list.
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-back-parent]")!.click());
+    expect(location.search).toBe("?tab=integrations");
+    expect(host.querySelector('[data-page="integrations"]')?.getAttribute("data-view")).toBe("list");
+    expect(host.querySelector('[data-page="integrations"]')?.hasAttribute("data-manager")).toBe(false);
+  });
+
+  it("disables desktop split-pane host on cross-assistant integration deep links while keeping it for same-assistant details", async () => {
+    viewport.phone = false;
+    viewport.integrationsV2 = true;
+    const measure = vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(1100);
+    try {
+      await mount("/settings?tab=integrations&integration=ext%3Aexample%40work");
+      const crossRegion = host.querySelector<HTMLElement>('[role="region"]')!;
+      expect(crossRegion.hasAttribute("data-integrations-split-host")).toBe(false);
+      expect(crossRegion.classList.contains("overflow-y-auto")).toBe(true);
+
+      await act(async () => root.render(null));
+      await mount("/settings?tab=integrations&integration=ext%3Aexample");
+      const sameRegion = host.querySelector<HTMLElement>('[role="region"]')!;
+      expect(sameRegion.hasAttribute("data-integrations-split-host")).toBe(true);
+    } finally {
+      measure.mockRestore();
+    }
   });
 
   it.each([true, false])("shows conflicting owners without reading either assistant when the selected Labs flag is %s", async (enabled) => {
