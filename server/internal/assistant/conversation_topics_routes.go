@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -141,7 +142,7 @@ func (s *Service) conversationTopicsRead(ctx context.Context, resolved conversat
 	cfg := s.settings(ctx)
 	board := &assistantwire.ConversationTopicBoard{
 		LogicalConversationID: resolved.key.LogicalConversationID,
-		Persistent:            resolved.logical.MachineID == cfg.mainRouteMachine() && resolved.logical.SessionID == cfg.Main,
+		Persistent:            resolved.logical.MachineID == cfg.mainRouteMachine() && (resolved.logical.SessionID == cfg.Main || slices.Contains(cfg.Leaders, resolved.logical.SessionID)),
 		Freshness:             "unknown", Topics: []assistantwire.ConversationTopic{},
 	}
 	out.Board = board
@@ -389,11 +390,11 @@ func (s *Service) conversationTopicsItems(machine string, raw json.RawMessage) {
 	var in struct {
 		SessionID string `json:"session_id"`
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
 	if json.Unmarshal(raw, &in) != nil || strings.TrimSpace(in.SessionID) == "" || !s.historyEligible(ctx, machine, in.SessionID) {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
 	resolved, err := s.resolveConversationTopics(ctx, machine, in.SessionID)
 	if err != nil {
 		return

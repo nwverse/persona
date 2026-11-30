@@ -348,6 +348,14 @@ func (s *Service) organizeConversationTopics(ctx context.Context, resolved conve
 		}
 		now := time.Now().UTC()
 		for _, candidate := range result.Topics {
+			if candidate.ID == "" && candidate.SourceItemID != "" {
+				for _, existing := range current {
+					if existing.SourceItemID == candidate.SourceItemID {
+						candidate.ID = existing.ID
+						break
+					}
+				}
+			}
 			if candidate.ID == "" {
 				candidate.ID = conversationTopicDeterministicID(resolved.key.LogicalConversationID, candidate.SourceItemID, candidate.Title)
 			}

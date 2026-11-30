@@ -3459,7 +3459,7 @@ record: retry the same reminder and action, rather than minting another reminder
 
 ## Conversation Topics
 
-Feature `conversation_topics` exposes a manager-owned review of one public logical conversation, not of an individual runtime segment. The board survives model, runtime and compaction switches. It has `logical_conversation_id`, `goal`, `version`, `covered_through_item_id`, `freshness`, `last_error?`, `persistent`, `updated_at`, server-computed `counts`, and live `topics`. `persistent` marks the current main conversation so a client can keep its review in the main entry without deriving that identity itself.
+Feature `conversation_topics` exposes a manager-owned review of one public logical conversation, not of an individual runtime segment. The board survives model, runtime and compaction switches. It has `logical_conversation_id`, `goal`, `version`, `covered_through_item_id`, `freshness`, `last_error?`, `persistent`, `updated_at`, server-computed `counts`, and live `topics`. `persistent` marks the current main conversation or a conversation in `assistant.leaders`, so a client can keep its review in the appropriate long-lived entry without deriving that identity itself.
 
 `freshness` is `fresh`, `stale`, `incomplete`, or `error` for durable coverage. A new runtime item makes an existing board `stale` before the next organization pass. Partial or truncated history is `incomplete`; a failed attempt is `error` with a stable diagnostic code, never raw upstream or transcript text. A capable manager with no board yet returns `freshness: "unknown"` and a legitimate empty topic list. `capability: "unavailable"` returns no `board` and therefore no counts. Clients never turn either explicit state into a fake successful zero.
 

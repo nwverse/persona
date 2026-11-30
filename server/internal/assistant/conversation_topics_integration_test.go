@@ -85,8 +85,8 @@ func TestConversationTopicsRealPostgresManagerEndToEnd(t *testing.T) {
 	model.results = []conversationTopicModelResult{
 		{Goal: "Plan the release", Topics: []conversationTopicModelTopic{{ID: "topic-a", Title: "Choose the release date", Status: "needs_action", SourceItemID: "item-1"}}},
 		{Goal: "Plan the release", Topics: []conversationTopicModelTopic{{ID: "topic-b", Title: "Confirm the release owner", Status: "needs_action", SourceItemID: "item-2"}}},
-		{Goal: "Late replacement", Topics: []conversationTopicModelTopic{{ID: "topic-a", Title: "Late model wording", Status: "needs_action", SourceItemID: "item-3"}}},
-		{Goal: "Late replacement", Topics: []conversationTopicModelTopic{{ID: "topic-a", Title: "Resurrected", Status: "needs_action", SourceItemID: "item-4"}}},
+		{Goal: "Late replacement", Topics: []conversationTopicModelTopic{{Title: "Late model wording", Status: "needs_action", SourceItemID: "item-1"}}},
+		{Goal: "Late replacement", Topics: []conversationTopicModelTopic{{Title: "Resurrected", Status: "needs_action", SourceItemID: "item-1"}}},
 		{Goal: "Plan the release", Topics: []conversationTopicModelTopic{{ID: "topic-c", Title: "Ask the release conversation", Status: "handed_off", TargetConversationID: "target-chat", SourceItemID: "call-1"}}},
 	}
 	resolved, err := s.resolveConversationTopics(ctx, "server", "side-chat")
@@ -181,6 +181,22 @@ func TestConversationTopicsRealPostgresManagerEndToEnd(t *testing.T) {
 	}
 }
 
+func TestConversationTopicsPersistentIncludesMainAndLeaders(t *testing.T) {
+	s, _, _, _, _ := conversationTopicIntegrationFixture(t)
+	setSettings(t, s, func(cfg *Settings) { cfg.Main, cfg.Leaders = "main-chat", nil })
+	if read := conversationTopicReadHTTP(t, s); read.Board.Persistent {
+		t.Fatal("an ordinary side conversation was marked persistent")
+	}
+	setSettings(t, s, func(cfg *Settings) { cfg.Leaders = []string{"side-chat"} })
+	if read := conversationTopicReadHTTP(t, s); !read.Board.Persistent {
+		t.Fatal("a leader conversation was not marked persistent")
+	}
+	setSettings(t, s, func(cfg *Settings) { cfg.Main, cfg.Leaders = "side-chat", nil })
+	if read := conversationTopicReadHTTP(t, s); !read.Board.Persistent {
+		t.Fatal("the main conversation was not marked persistent")
+	}
+}
+
 func TestConversationTopicsManualAddAndRefresh(t *testing.T) {
 	s, _, d, _, model := conversationTopicIntegrationFixture(t)
 	w := conversationTopicHTTP(t, s, http.MethodPost, "/api/v1/assistant/conversations/side-chat/topics/items",
@@ -200,7 +216,7 @@ func TestConversationTopicsManualAddAndRefresh(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	eventually(t, 10*time.Second, "asynchronous topic refresh", func() bool {
+	waitForCondition(t, 10*time.Second, "asynchronous topic refresh", func() bool {
 		snapshot, err := d.AssistantConversationTopics(t.Context(), resolved.key)
 		return err == nil && snapshot != nil && snapshot.Board.Version == 2 && snapshot.Board.Freshness == "fresh" && model.Calls() == 1
 	})
