@@ -76,11 +76,12 @@ type bindingView struct {
 	Running       bool      `json:"running"`
 }
 
-// bindingMissingScopes returns the scopes required by tier that b is known to lack: for an authorized binding
-// with recorded GrantedScopes, every scope in ScopesFor(tier) absent from GrantedScopes; when health is
-// HealthScopeMissing, any required scope named in LastError is included too (covering legacy tokens without
-// recorded GrantedScopes or scopes revoked after issuance). Unauthorized bindings and healthy legacy bindings
-// without recorded GrantedScopes return nil to avoid false positives.
+// bindingMissingScopes returns the canonical preferred scopes required by tier that b is known to lack:
+// for an authorized binding with recorded GrantedScopes, every requirement in ScopesFor(tier) not satisfied
+// directly or via a verified equivalent read-only scope (larksyncwire.MissingScopes); when health is
+// HealthScopeMissing, any required scope named in LastError (directly or via a legacy equivalent scope) is
+// included too (covering legacy tokens without recorded GrantedScopes or scopes revoked after issuance).
+// Unauthorized bindings and healthy legacy bindings without recorded GrantedScopes return nil to avoid false positives.
 func bindingMissingScopes(tier string, b syncBinding, health string) []string {
 	if !b.authorized() {
 		return nil
@@ -92,10 +93,8 @@ func bindingMissingScopes(tier string, b syncBinding, health string) []string {
 		}
 	}
 	if health == larksyncwire.HealthScopeMissing && b.LastError != "" {
-		for _, s := range larksyncwire.ScopesFor(tier) {
-			if strings.Contains(b.LastError, s) {
-				missingSet[s] = true
-			}
+		for _, s := range larksyncwire.MissingScopesFromError(tier, b.LastError, b.GrantedScopes) {
+			missingSet[s] = true
 		}
 	}
 	if len(missingSet) == 0 {

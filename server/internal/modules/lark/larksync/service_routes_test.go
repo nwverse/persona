@@ -344,3 +344,131 @@ func TestLarkSyncAddScopesCurrentTierDocsStandardAndValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestLarkSyncViewAndAuthLegacyCoarseAndFineGrainedScopes(t *testing.T) {
+	w := newServiceWorld(t)
+	ctx := context.Background()
+	key, _ := w.adopt(t, larksyncwire.PrimaryBot, "ou_compat", "acc-c", "ref-c", time.Hour)
+
+	legacyCoarseDocs := []string{
+		"offline_access",
+		"search:message",
+		"drive:drive:readonly",
+		"drive:drive.metadata:readonly",
+		"docx:document:readonly",
+		"docs:document.content:read",
+		"bitable:app:readonly",
+		"wiki:wiki:readonly",
+		"minutes:minutes:readonly",
+		"minutes:minutes.transcript:export",
+		"search:docs:read",
+		"minutes:minutes.search:read",
+	}
+	if _, err := w.svc.change(ctx, func(st *syncState) error {
+		st.prefs.PrimaryTier = larksyncwire.TierDocs
+		st.prefs.PrimaryRedirect = testRedirect
+		b := st.binding(key)
+		b.Tier = larksyncwire.TierDocs
+		b.Health = larksyncwire.HealthOK
+		b.GrantedScopes = legacyCoarseDocs
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Legacy coarse-grained token reports no missing scopes and does not trigger unnecessary reconfigure on authorize;
+	// OAuth authorize preserves already-granted legacy coarse scopes to avoid 20027 on legacy apps.
+	_, view := w.do(t, "GET", "/api/v1/bots/feishu/sync", "")
+	if _, has := view["bindings"].([]any)[0].(map[string]any)["missing_scopes"]; has {
+		t.Fatalf("legacy coarse docs binding unexpectedly reported missing_scopes: %v", view["bindings"])
+	}
+	if _, has := view["bots"].([]any)[0].(map[string]any)["missing_scopes"]; has {
+		t.Fatalf("legacy coarse docs bot unexpectedly reported missing_scopes: %v", view["bots"])
+	}
+	w.ua.configured = nil
+	code, out := w.do(t, "POST", "/api/v1/bots/feishu/sync/bots/primary/authorize", `{"redirect_uri":"`+testRedirect+`","tier":"docs_standard"}`)
+	if code != 200 || out["mode"] != modeBrowser {
+		t.Fatalf("legacy reauth: %d %v", code, out)
+	}
+	if len(w.ua.configured) != 0 {
+		t.Fatalf("legacy coarse binding triggered unexpected reconfigure (%v)", w.ua.configured)
+	}
+	req := w.ua.authorized[len(w.ua.authorized)-1]
+	if !slices.Equal(req.Scopes, legacyCoarseDocs) {
+		t.Fatalf("legacy reauth scopes = %v, want preserved legacy %v", req.Scopes, legacyCoarseDocs)
+	}
+
+	// 2. Enterprise fine-grained read-only token (without any replaceable legacy coarse scopes) also reports no missing scopes.
+	fineDocs := []string{
+		"offline_access",
+		"search:message",
+		"space:document:retrieve",
+		"drive:file:readonly",
+		"drive:drive.metadata:readonly",
+		"docx:document:readonly",
+		"docs:document.content:read",
+		"sheets:spreadsheet:readonly",
+		"base:table:read",
+		"base:record:retrieve",
+		"wiki:node:read",
+		"wiki:node:retrieve",
+		"wiki:space:retrieve",
+		"minutes:minutes.basic:read",
+		"minutes:minute:download",
+		"search:docs:read",
+		"minutes:minutes.search:read",
+	}
+	if _, err := w.svc.change(ctx, func(st *syncState) error {
+		b := st.binding(key)
+		b.GrantedScopes = fineDocs
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, view = w.do(t, "GET", "/api/v1/bots/feishu/sync", "")
+	if _, has := view["bindings"].([]any)[0].(map[string]any)["missing_scopes"]; has {
+		t.Fatalf("fine-grained docs binding unexpectedly reported missing_scopes: %v", view["bindings"])
+	}
+
+	// 3. Partial fine-grained token reports only the exact missing preferred fine-grained scope(s), and add-scopes
+	// requests preferred fine-grained scopes without requesting banned legacy coarse scopes.
+	partialFine := slices.DeleteFunc(slices.Clone(fineDocs), func(s string) bool {
+		return s == "base:record:retrieve" || s == "wiki:node:read"
+	})
+	if _, err := w.svc.change(ctx, func(st *syncState) error {
+		b := st.binding(key)
+		b.GrantedScopes = partialFine
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, view = w.do(t, "GET", "/api/v1/bots/feishu/sync", "")
+	wantPartial := []string{"base:record:retrieve", "wiki:node:read"}
+	if got, ok := stringSliceField(t, view["bindings"].([]any)[0].(map[string]any), "missing_scopes"); !ok || !slices.Equal(got, wantPartial) {
+		t.Fatalf("partial fine-grained binding missing_scopes = %v (present=%v), want %v", got, ok, wantPartial)
+	}
+	if code, _ := w.do(t, "POST", "/api/v1/bots/feishu/sync/bots/primary/scopes", `{"tier":"docs_standard"}`); code != 200 {
+		t.Fatalf("add scopes for partial fine-grained binding: %d", code)
+	}
+	opts := w.reg.lastBegin(t)
+	for _, banned := range []string{"drive:drive:readonly", "bitable:app:readonly", "wiki:wiki:readonly", "minutes:minutes:readonly"} {
+		if slices.Contains(opts.UserScopes, banned) {
+			t.Fatalf("add-scopes requested replaceable legacy coarse scope %s: %v", banned, opts.UserScopes)
+		}
+	}
+
+	// 4. HealthScopeMissing with legacy coarse error maps cleanly without blaming unrelated readers.
+	if _, err := w.svc.change(ctx, func(st *syncState) error {
+		b := st.binding(key)
+		b.GrantedScopes = nil
+		b.Health = larksyncwire.HealthScopeMissing
+		b.LastError = "lark sheet values: scope Access denied. One of the following scopes is required: [drive:drive, drive:drive:readonly, sheets:spreadsheet, sheets:spreadsheet:readonly]"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, view = w.do(t, "GET", "/api/v1/bots/feishu/sync", "")
+	if got, ok := stringSliceField(t, view["bindings"].([]any)[0].(map[string]any), "missing_scopes"); !ok || !slices.Equal(got, []string{"sheets:spreadsheet:readonly"}) {
+		t.Fatalf("sheets 99991672 error missing_scopes = %v (present=%v), want [sheets:spreadsheet:readonly]", got, ok)
+	}
+}

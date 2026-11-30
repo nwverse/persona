@@ -90,7 +90,22 @@ func (s *Service) authorize(ctx context.Context, botID, redirect, tier string) (
 	if !larksyncwire.ValidTier(tier) {
 		tier = st.tierOf(botID)
 	}
-	scopes := larksyncwire.ScopesFor(tier)
+	// Preserve already-granted equivalent legacy coarse scopes on this bot's authorized bindings (excluding any
+	// scope named in a scope-missing error) so re-authorizing an existing legacy app does not fail with OAuth
+	// 20027 for unapproved fine-grained names, while missing or new requirements request fine-grained scopes.
+	var existingGranted []string
+	for _, b := range st.bindings {
+		if b.BotID != botID || !b.authorized() {
+			continue
+		}
+		for _, sc := range b.GrantedScopes {
+			if b.Health == larksyncwire.HealthScopeMissing && b.LastError != "" && larksyncwire.ContainsScopeToken(b.LastError, sc) {
+				continue
+			}
+			existingGranted = append(existingGranted, sc)
+		}
+	}
+	scopes := larksyncwire.RequestScopesFor(tier, existingGranted)
 	configured := st.prefs.PrimaryRedirect
 	if b := st.bot(botID); b != nil {
 		configured = b.Redirect
