@@ -172,9 +172,9 @@ func (s *Service) connectorReply(ctx context.Context, source string, r connector
 			return false, errors.New("message not sent: upgrade the extension manager before using outward-message settings")
 		}
 	}
-	send := func() (bool, error) {
+	send := func() (bool, string, error) {
 		err := s.appCall(ctx, AppInbox, inboxReplyMethod, params, &sent)
-		return sent.Already, err
+		return sent.Already, sent.MessageRef, err
 	}
 	var err error
 	var already bool
@@ -192,7 +192,7 @@ func (s *Service) connectorReply(ctx context.Context, source string, r connector
 			return false, unrecordedSuggestionReply()
 		}
 	} else {
-		already, err = send()
+		already, _, err = send()
 	}
 	s.inboxSent(sent, sendID)
 	return already, err
