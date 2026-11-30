@@ -33,6 +33,21 @@ func (s *Service) conversationTopicProofFromItems(ctx context.Context, resolved 
 	if topic.Status != "handed_off" {
 		return "none"
 	}
+	// A previously verified handoff stays verified when its source leaves the incremental page or the linked work later
+	// changes state. The read projection exposes that newer to-do state without rewriting the discussion's history.
+	if current != nil {
+		for _, old := range current.Topics {
+			if old.ID == topic.ID && old.Status == "handed_off" && old.TodoID == topic.TodoID &&
+				old.TargetConversationID == topic.TargetConversationID && old.SourceItemID == topic.SourceItemID && old.DeletedAt == nil {
+				if topic.TodoID != "" {
+					return "todo"
+				}
+				if topic.TargetConversationID != "" {
+					return "delivered"
+				}
+			}
+		}
+	}
 	if topic.TodoID != "" {
 		if err := s.ensureTodosLoaded(ctx); err == nil {
 			if todo, ok := s.todoNow(topic.TodoID); ok && todo.MergedInto == "" && todo.CancelledAt == nil {
@@ -42,15 +57,6 @@ func (s *Service) conversationTopicProofFromItems(ctx context.Context, resolved 
 	}
 	if topic.TargetConversationID == "" {
 		return "none"
-	}
-	// A previously verified handoff stays verified when an incremental page no longer contains its old source call.
-	if current != nil {
-		for _, old := range current.Topics {
-			if old.ID == topic.ID && old.Status == "handed_off" && old.TargetConversationID == topic.TargetConversationID &&
-				old.SourceItemID == topic.SourceItemID && old.DeletedAt == nil {
-				return "delivered"
-			}
-		}
 	}
 	space := resolved.key.Space
 	for _, item := range items {

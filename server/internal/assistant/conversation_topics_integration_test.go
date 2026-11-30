@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -108,6 +109,10 @@ func TestConversationTopicsRealPostgresManagerEndToEnd(t *testing.T) {
 		read.Board.Counts.NeedsAction != 1 || len(read.Board.Topics) != 1 || read.Board.Topics[0].SourceState != "available" || read.Board.Topics[0].SourcePath == "" {
 		t.Fatalf("first organization read = %+v", read)
 	}
+	organize() // an unchanged fresh board is idempotent: no model call, version bump or notification
+	if read = conversationTopicReadHTTP(t, s); read.Board.Version != 1 || model.Calls() != 1 {
+		t.Fatalf("unchanged refresh changed the board: %+v, calls=%d", read.Board, model.Calls())
+	}
 
 	runtime.mu.Lock()
 	runtime.items = append(runtime.items, proto.Item{ID: "item-2", Seq: 2, TS: time.Now().UTC(), Role: "assistant", Kind: proto.KindText, Text: "We still need a release owner"})
@@ -174,4 +179,88 @@ func TestConversationTopicsRealPostgresManagerEndToEnd(t *testing.T) {
 	if model.Calls() != 5 {
 		t.Fatalf("model calls = %d, want one for each of the five organization passes", model.Calls())
 	}
+}
+
+func TestConversationTopicsManualAddAndRefresh(t *testing.T) {
+	s, _, d, _, model := conversationTopicIntegrationFixture(t)
+	w := conversationTopicHTTP(t, s, http.MethodPost, "/api/v1/assistant/conversations/side-chat/topics/items",
+		`{"expected_version":0,"title":"Owner-added topic","status":"needs_action"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("manual add: %d %s", w.Code, w.Body)
+	}
+	read := conversationTopicReadHTTP(t, s)
+	if read.Board.Version != 1 || read.Board.Freshness != "stale" || len(read.Board.Topics) != 1 || !read.Board.Topics[0].UserOverride || model.Calls() != 0 {
+		t.Fatalf("manual add called the model or did not commit: %+v, calls=%d", read.Board, model.Calls())
+	}
+	w = conversationTopicHTTP(t, s, http.MethodPost, "/api/v1/assistant/conversations/side-chat/topics/refresh", "")
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("refresh: %d %s", w.Code, w.Body)
+	}
+	resolved, err := s.resolveConversationTopics(t.Context(), "server", "side-chat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, 10*time.Second, "asynchronous topic refresh", func() bool {
+		snapshot, err := d.AssistantConversationTopics(t.Context(), resolved.key)
+		return err == nil && snapshot != nil && snapshot.Board.Version == 2 && snapshot.Board.Freshness == "fresh" && model.Calls() == 1
+	})
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/assistant/conversations/side-chat/topics/refresh", nil)
+	r.Header.Set(RoleHeader, roleScoped)
+	w = httptest.NewRecorder()
+	s.ServeHTTP(w, r)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("read-only refresh = %d, want 403", w.Code)
+	}
+}
+
+func TestConversationTopicsUnavailableReadHasNoBoard(t *testing.T) {
+	s := newStorelessService(t, newFakeHub().withMachine())
+	w := conversationTopicHTTP(t, s, http.MethodGet, "/api/v1/assistant/conversations/side-chat/topics", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("unavailable GET: %d %s", w.Code, w.Body)
+	}
+	var read assistantwire.ConversationTopicsRead
+	if err := json.Unmarshal(w.Body.Bytes(), &read); err != nil {
+		t.Fatal(err)
+	}
+	if read.Capability != assistantwire.ConversationTopicsUnavailable || read.Board != nil {
+		t.Fatalf("unavailable read fabricated a board: %+v", read)
+	}
+}
+
+func TestConversationTopicsQuietFirstTurnsCreateNoBoard(t *testing.T) {
+	t.Run("greeting judged empty", func(t *testing.T) {
+		s, _, d, _, model := conversationTopicIntegrationFixture(t)
+		resolved, err := s.resolveConversationTopics(t.Context(), "server", "side-chat")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.organizeConversationTopics(t.Context(), resolved); err != nil {
+			t.Fatal(err)
+		}
+		snapshot, err := d.AssistantConversationTopics(t.Context(), resolved.key)
+		if err != nil || snapshot != nil || model.Calls() != 1 {
+			t.Fatalf("empty greeting created a board: %+v, calls=%d, err=%v", snapshot, model.Calls(), err)
+		}
+	})
+	t.Run("silent supervision skips the model", func(t *testing.T) {
+		s, _, d, runtime, model := conversationTopicIntegrationFixture(t)
+		runtime.items = []proto.Item{
+			{ID: "input", Seq: 1, Role: "user", Kind: proto.KindText, Text: prompts.MessageSourceText("Check the work", &proto.MessageSource{Kind: proto.SourceSupervision})},
+			{ID: "finish", Seq: 2, Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "finish", ToolName: "mcp__persona__supervision_finish"},
+			{ID: "receipt", Seq: 3, Role: "user", Kind: proto.KindToolResult, ToolUseID: "finish", Text: `{"visibility":"silent","summary":"Handled."}`},
+			{ID: "close", Seq: 4, Kind: "turn_duration", TS: time.Now().UTC()},
+		}
+		resolved, err := s.resolveConversationTopics(t.Context(), "server", "side-chat")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.organizeConversationTopics(t.Context(), resolved); err != nil {
+			t.Fatal(err)
+		}
+		snapshot, err := d.AssistantConversationTopics(t.Context(), resolved.key)
+		if err != nil || snapshot != nil || model.Calls() != 0 {
+			t.Fatalf("silent supervision created noise: %+v, calls=%d, err=%v", snapshot, model.Calls(), err)
+		}
+	})
 }

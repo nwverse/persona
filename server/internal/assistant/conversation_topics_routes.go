@@ -389,7 +389,7 @@ func (s *Service) conversationTopicsItems(machine string, raw json.RawMessage) {
 	var in struct {
 		SessionID string `json:"session_id"`
 	}
-	if json.Unmarshal(raw, &in) != nil || strings.TrimSpace(in.SessionID) == "" {
+	if json.Unmarshal(raw, &in) != nil || strings.TrimSpace(in.SessionID) == "" || !s.historyEligible(ctx, machine, in.SessionID) {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)

@@ -180,6 +180,25 @@ func TestAssistantConversationTopicsRealPostgresLimitAndOwnership(t *testing.T) 
 	}
 }
 
+func TestAssistantConversationTopicsRealPostgresDeleteCascades(t *testing.T) {
+	d, ctx := openConversationTopicDB(t), context.Background()
+	key := conversationTopicTestKey()
+	if _, err := d.ApplyAssistantConversationTopicsAutomatic(ctx, key, 0,
+		conversationTopicTestBoard(1, "item-1", "fresh"), []AssistantConversationTopicRow{conversationTopicTestTopic("topic-a")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.PutConversationDeletion(ctx, key.MachineID, key.LogicalConversationID,
+		[]byte(`{"machine_id":"root-machine","session_id":"root-chat","at":"2026-11-30T12:00:00Z"}`)); err != nil {
+		t.Fatal(err)
+	}
+	for _, table := range []string{"assistant_conversation_topic_boards", "assistant_conversation_topics"} {
+		var count int
+		if err := d.pool.QueryRow(ctx, `SELECT count(*) FROM `+table).Scan(&count); err != nil || count != 0 {
+			t.Fatalf("conversation deletion left %s rows: %d, %v", table, count, err)
+		}
+	}
+}
+
 func TestAssistantConversationTopicsRealPostgresNewMessageMarksStale(t *testing.T) {
 	d, ctx := openConversationTopicDB(t), context.Background()
 	key := conversationTopicTestKey()

@@ -70,6 +70,24 @@ func TestConversationTopicsLateModelWritePreservesOwnerCorrectionAndTombstone(t 
 	}
 }
 
+func TestConversationTopicsPreviouslyVerifiedHandoffSurvivesLinkChanges(t *testing.T) {
+	old := conversationTopicRow("topic-a", "Hand off the release", "handed_off")
+	old.TodoID = "todo-missing-now"
+	old.SourceItemID = "item-old"
+	current := &db.AssistantConversationTopicSnapshot{Topics: []db.AssistantConversationTopicRow{old}}
+	proof := (&Service{}).conversationTopicProofFromItems(t.Context(), conversationTopicResolved{}, current, old, nil)
+	if proof != "todo" {
+		t.Fatalf("an already verified to-do handoff was rejudged by its later deletion: %q", proof)
+	}
+	old.TodoID = ""
+	old.TargetConversationID = "conversation-b"
+	current.Topics[0] = old
+	proof = (&Service{}).conversationTopicProofFromItems(t.Context(), conversationTopicResolved{}, current, old, nil)
+	if proof != "delivered" {
+		t.Fatalf("an already verified conversation handoff left the incremental page: %q", proof)
+	}
+}
+
 func TestConversationTopicsQueuedConversationSendStaysNeedsAction(t *testing.T) {
 	queued := conversationTopicRow("topic-a", "Ask another conversation", "handed_off")
 	queued.TargetConversationID = "conversation-b"
@@ -164,5 +182,8 @@ func TestConversationTopicsFailureKeepsTheOldHistoryGeneration(t *testing.T) {
 	}
 	if got.Board.History != "old-history" || got.Board.Epoch != 4 || got.Board.ProjectionVersion != 9 || got.Board.CoveredThroughSeq != 12 {
 		t.Fatalf("failure rebound an old cursor to a new generation: %+v", got.Board)
+	}
+	if got.Board.Freshness != "error" || got.Board.LastError != "organization_failed" {
+		t.Fatalf("failure did not persist its stable diagnostic: %+v", got.Board)
 	}
 }

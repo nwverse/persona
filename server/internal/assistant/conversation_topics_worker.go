@@ -104,6 +104,9 @@ func (s *Service) runConversationTopicJob(job conversationTopicJob) {
 }
 
 func (s *Service) conversationTopicsTurnSettled(ctx context.Context, machine, sid string) {
+	if !s.historyEligible(ctx, machine, sid) {
+		return
+	}
 	resolved, err := s.resolveConversationTopics(ctx, machine, sid)
 	if err == nil {
 		s.scheduleConversationTopics(resolved)
@@ -304,6 +307,11 @@ func (s *Service) organizeConversationTopics(ctx context.Context, resolved conve
 	if len(history.items) == 0 && snapshot == nil {
 		return nil
 	}
+	if len(history.items) == 0 && snapshot != nil && snapshot.Board.Freshness == "fresh" &&
+		snapshot.Board.History == resolved.logical.History && snapshot.Board.Epoch == resolved.logical.Epoch &&
+		snapshot.Board.ProjectionVersion == resolved.logical.ProjectionVersion {
+		return nil
+	}
 	if len(history.materials) == 0 && snapshot == nil {
 		return nil // greetings and silent supervision do not create an empty board
 	}
@@ -366,7 +374,9 @@ func (s *Service) organizeConversationTopics(ctx context.Context, resolved conve
 		return s.commitConversationTopicFailure(ctx, resolved, snapshot)
 	}
 	freshness, err := conversationtopicsadapt.OrganizationFreshness("complete")
-	if history.incomplete {
+	if history.throughID == "" || history.throughSeq <= 0 {
+		freshness, err = conversationtopicsadapt.OrganizationFreshness("incomplete")
+	} else if history.incomplete {
 		freshness, err = conversationtopicsadapt.OrganizationFreshness("incomplete")
 	}
 	if err != nil {
