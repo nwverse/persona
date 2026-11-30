@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
@@ -104,17 +103,20 @@ func TestModelsResolvedChainWarningsAndDeduplicatedProbe(t *testing.T) {
 		{"zh-Hans", "请改用“gpt-6.2-sol”"},
 		{"ja", "代わりに「gpt-6.2-sol」"},
 	} {
-		lrec := httptest.NewRecorder()
-		lreq := httptest.NewRequest(http.MethodGet, "/api/v1/model-config", nil)
-		lreq.Header.Set("Accept-Language", tc.lang)
-		s.ServeHTTP(lrec, lreq)
-		if lrec.Code != http.StatusOK {
-			t.Fatalf("%s GET /model-config = %d %s", tc.lang, lrec.Code, lrec.Body.String())
+		lrec, err := serveHTTP(ctx, s, assistantwire.HTTPRequest{
+			Method: http.MethodGet, Path: "/api/v1/model-config",
+			Header: map[string][]string{"Accept-Language": {tc.lang}},
+		}, s.lang)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if lrec.Status != http.StatusOK {
+			t.Fatalf("%s GET /model-config = %d %s", tc.lang, lrec.Status, lrec.Body)
 		}
 		var lcat struct {
 			Purposes []ModelPurpose `json:"purposes"`
 		}
-		if err := json.Unmarshal(lrec.Body.Bytes(), &lcat); err != nil {
+		if err := json.Unmarshal(lrec.Body, &lcat); err != nil {
 			t.Fatal(err)
 		}
 		var localizedAssistant ModelPurpose
