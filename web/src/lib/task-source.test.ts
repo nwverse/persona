@@ -1,8 +1,7 @@
 import { describe, expect, it } from "vitest";
-import type { FeedItem } from "./feed";
-import { findTaskSource, shortSourceName, SOURCE_NAME_MAX, taskSourceAnchor, taskSourceId } from "./task-source";
+import { findTaskSource, shortSourceName, SOURCE_NAME_MAX, taskSourceId, type SourceRow } from "./task-source";
 
-const at = "2026-11-10T08:00:00Z";
+const row = (session_id: string, title: string, archived?: boolean): SourceRow => ({ session_id, machine_id: "demo", title, cwd: "/demo", status: "idle", ...(archived ? { archived } : {}) });
 
 describe("taskSourceId (#18618)", () => {
   it("is the conversation that opened the task", () => {
@@ -26,8 +25,8 @@ describe("taskSourceId (#18618)", () => {
 });
 
 describe("findTaskSource (#18618)", () => {
-  const conversations = [{ session_id: "side-chat", machine_id: "demo", title: "Release notes" }];
-  const sessions = [{ session_id: "old-chat", machine_id: "demo", title: "Last week", archived: true }];
+  const conversations = [row("side-chat", "Release notes")];
+  const sessions = [row("old-chat", "Last week", true)];
 
   it("names the main conversation as the main chat, row or not", () => {
     expect(findTaskSource("main", { main: "main", rows: [] })).toEqual({ id: "main", kind: "main", row: undefined, archived: false });
@@ -43,8 +42,9 @@ describe("findTaskSource (#18618)", () => {
     expect(findTaskSource("old-chat", { rows: [conversations, sessions] })).toMatchObject({ kind: "conversation", row: sessions[0], archived: true });
   });
 
-  it("marks the background supervisor", () => {
-    expect(findTaskSource("bg", { backgroundSupervisor: "bg", rows: [[{ session_id: "bg", machine_id: "demo", title: "" }]] }).kind).toBe("background");
+  it("marks the background supervisor, row or not", () => {
+    expect(findTaskSource("bg", { backgroundSupervisor: "bg", rows: [[row("bg", "")]] }).kind).toBe("background");
+    expect(findTaskSource("bg", { backgroundSupervisor: "bg", rows: [] })).toEqual({ id: "bg", kind: "background", row: undefined, archived: false });
   });
 
   it("knows nothing of a conversation it has no row or name for", () => {
@@ -55,34 +55,16 @@ describe("findTaskSource (#18618)", () => {
 describe("shortSourceName (#18618)", () => {
   it("keeps a name of up to 12 characters whole", () => {
     expect(shortSourceName("Release")).toBe("Release");
-    expect(shortSourceName("IT单国精排Libra实")).toBe("IT单国精排Libra实");
-    expect(Array.from("IT单国精排Libra实")).toHaveLength(SOURCE_NAME_MAX);
+    expect(shortSourceName("Q4定价Review调研")).toBe("Q4定价Review调研");
+    expect(Array.from("Q4定价Review调研")).toHaveLength(SOURCE_NAME_MAX);
   });
 
   it("cuts a longer one to 12 characters, the last an ellipsis", () => {
-    expect(shortSourceName("IT单国精排Libra实验调研")).toBe("IT单国精排Libra…");
+    expect(shortSourceName("Q4定价Review调研计划")).toBe("Q4定价Review调…");
     expect(Array.from(shortSourceName("A conversation with a long title"))).toHaveLength(SOURCE_NAME_MAX);
   });
 
   it("never splits a character outside the BMP", () => {
     expect(shortSourceName("😀".repeat(13))).toBe(`${"😀".repeat(11)}…`);
-  });
-});
-
-describe("taskSourceAnchor (#18618)", () => {
-  const feed: FeedItem[] = [
-    { id: "msg-task", conversation: "side-chat", at, kind: "task", ref: "todo-1" },
-    { id: "msg-plan", conversation: "side-chat", at, kind: "plan", ref: "plan-1" },
-  ];
-
-  it("is the plan card the task came from, else its task card", () => {
-    expect(taskSourceAnchor({ id: "todo-1", plan_id: "plan-1" }, feed)).toBe("msg-plan");
-    expect(taskSourceAnchor({ id: "todo-1" }, feed)).toBe("msg-task");
-    expect(taskSourceAnchor({ id: "todo-1", plan_id: "other-plan" }, feed)).toBe("msg-task");
-  });
-
-  it("is undefined when the page does not hold that message", () => {
-    expect(taskSourceAnchor({ id: "todo-2" }, feed)).toBeUndefined();
-    expect(taskSourceAnchor({ id: "todo-1", plan_id: "plan-1" }, undefined)).toBeUndefined();
   });
 });

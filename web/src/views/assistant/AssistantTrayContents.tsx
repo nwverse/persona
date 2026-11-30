@@ -58,10 +58,8 @@ function openKey(item: NeedsYouItem): string {
 /** A Needs you row. Open the folded line to answer in place; its expanded title opens the asking Agent (or the task
  *  for a task-level decision), while the chevron folds it again. `verify` draws calm non-attention styling for
  *  completed tasks awaiting optional owner verification (`user_check`). */
-function NeedsYouRow({ item, conversation, grouped = false, open, onToggle, onOpenChat, verify = false }: { item: NeedsYouItem; conversation: string; grouped?: boolean; open: boolean; onToggle: () => void; onOpenChat?: () => void; verify?: boolean }) {
+function NeedsYouRow({ item, conversation, group, open, onToggle, onOpenChat, verify = false }: { item: NeedsYouItem; conversation: string; group?: string; open: boolean; onToggle: () => void; onOpenChat?: () => void; verify?: boolean }) {
   const ref = useRef<HTMLDivElement>(null);
-  // a row under its conversation's own heading (a Needs you group) does not say where it came from again (#18618)
-  const sourceTodo = item.kind === "task" && !grouped && taskSourceId(item.todo, conversation) ? item.todo : undefined;
   const opened = useRef(open);
   useEffect(() => {
     const row = ref.current;
@@ -86,6 +84,9 @@ function NeedsYouRow({ item, conversation, grouped = false, open, onToggle, onOp
   const firstStep = steps?.[0];
   const showStep = firstStep && item.kind === "task" && !item.asks.length && !openAsk(item.todo) && !isDecision(item.todo);
   const shown = showStep ? firstStep : item;
+  // where the task the row shows came from (#18618), unless the Needs you group heading it sits under names that one
+  const source = shown.kind === "task" ? taskSourceId(shown.todo, conversation) : undefined;
+  const sourceTodo = shown.kind === "task" && source && source !== group ? shown.todo : undefined;
   const folded = foldedRow(shown, verify) ?? (steps?.length && shown.kind === "task" ?
     { title: shown.todo.title, kicker: stateName("needs_you") } : undefined);
   // Whether the To-dos page counts this to-do as open (#3331): no attribute on rows that are no to-do. The chip badge
@@ -236,9 +237,9 @@ export function AssistantTrayContents({ tray, id, label, expanded, toggleExpande
     const row = conversations?.find((c) => c.session_id === id);
     return row ? conversationTitle(row) : t("assistant-tasks.needs_group_another");
   };
-  const needsRow = (item: NeedsYouItem, grouped = false) => {
+  const needsRow = (item: NeedsYouItem, group?: string) => {
     const key = openKey(item);
-    return <NeedsYouRow key={item.key} item={item} conversation={conversation} grouped={grouped} open={openRows.has(key)} onToggle={() => toggleRow(key)} onOpenChat={close} />;
+    return <NeedsYouRow key={item.key} item={item} conversation={conversation} group={group} open={openRows.has(key)} onToggle={() => toggleRow(key)} onOpenChat={close} />;
   };
   return (
     // The header stays visible while the list and its sticky actions scroll below it.
@@ -299,7 +300,7 @@ export function AssistantTrayContents({ tray, id, label, expanded, toggleExpande
           {groups.slice(1).map((group) => (
             <section key={group.supervisor} data-needs-supervisor={group.supervisor} aria-label={supervisorTitle(group.supervisor)} className="flex flex-col gap-2">
               <h3 className="truncate px-1 pt-1 text-xs text-ink-2">{supervisorTitle(group.supervisor)}</h3>
-              {[...group.items.filter(isAsking), ...group.items.filter((item) => !isAsking(item))].map((item) => needsRow(item, true))}
+              {[...group.items.filter(isAsking), ...group.items.filter((item) => !isAsking(item))].map((item) => needsRow(item, group.supervisor))}
             </section>
           ))}
           {!needsCount && <p className="px-1 py-2 text-sm text-ink-2">{t("assistant-tasks.tray_empty_pending")}</p>}

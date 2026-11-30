@@ -1,13 +1,12 @@
 import { useMemo } from "react";
 import { t } from "../../i18n";
 import { backgroundSupervisorTitle } from "../../lib/background-supervisor";
-import { conversationPage } from "../../lib/conversation-page";
+import { conversationPage, conversationRoute } from "../../lib/conversation-page";
 import { conversationTitle } from "../../lib/conversations";
 import { useCachedDirectionNames } from "../../lib/direction-names";
-import { useFeed } from "../../lib/feed";
 import { navigate } from "../../lib/router";
 import { useStore } from "../../lib/store";
-import { findTaskSource, shortSourceName, taskSourceAnchor, taskSourceId, type TaskSource } from "../../lib/task-source";
+import { findTaskSource, shortSourceName, taskSourceId, type TaskSource } from "../../lib/task-source";
 import type { Todo } from "../../lib/todos";
 import { cx } from "../../ui/atoms";
 
@@ -46,14 +45,13 @@ function useTaskSource(todo: Todo | undefined, conversation: string): TaskSource
 
 /** "from <conversation>" on a task row another conversation opened (#18618): an outline pill lighter than the row's
  *  To-do chip, the name cut at 12 characters with the whole of it as the tooltip. `className` gives it its display
- *  (SOURCE_INLINE or SOURCE_NARROW). It opens that conversation at the
- *  message that opened the task when the page holds it; the row's own click is not run. Like the sidebar's Lark mark it
+ *  (SOURCE_INLINE or SOURCE_NARROW). It opens that conversation; the row's own click is not run. Like the sidebar's Lark mark it
  *  is a link inside the row's button, so it takes its click and Enter by hand. An unknown conversation's label is words
  *  only; an archived one's is dimmer and opens its archived page. Off the first screen: rows load it with the trays. */
 export function TaskSourceLabel({ todo, conversation, className }: { todo: Todo; conversation: string; className?: string }) {
   const source = useTaskSource(todo, conversation);
-  const feed = useFeed((s) => (source ? s.feeds[source.id] : undefined));
   const assistant = useStore((s) => s.assistant);
+  const byMachine = useStore((s) => s.sessions);
   if (!source) return null;
   const name = sourceName(source);
   // only a conversation's own name is cut; "Another conversation" is the page's word and stays whole
@@ -64,9 +62,13 @@ export function TaskSourceLabel({ todo, conversation, className }: { todo: Todo;
   const open = (e: React.SyntheticEvent) => {
     e.preventDefault();
     e.stopPropagation();
+    // a known row opens where the rest of the app opens it (a space's track, an Inbox chat on its computer); without
+    // one the page asks the hub for the conversation, as for a to-do's origin. The task names no message of the
+    // conversation's transcript, so the page opens where it opens.
     const row = source.row;
-    const mid = row?.machine_id ?? (source.kind === "main" ? assistant?.main_machine_id ?? assistant?.machine_id : undefined);
-    navigate(conversationPage(source.id, mid, row?.manager ?? todo.manager, taskSourceAnchor(todo, feed)));
+    if (row?.machine_id) return navigate(conversationRoute(row.machine_id, source.id, byMachine, assistant, row));
+    const mid = source.kind === "main" ? assistant?.main_machine_id ?? assistant?.machine_id : undefined;
+    navigate(conversationPage(source.id, mid, todo.manager));
   };
   return (
     <span data-task-source={source.id} role="link" tabIndex={0} title={full} aria-label={full} onClick={open}

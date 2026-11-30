@@ -1665,26 +1665,28 @@ describe("Assistant Needs you / In progress trays", () => {
 });
 
 describe("Task rows opened by another conversation (#18618)", () => {
-  const side = { machine_id: "demo", session_id: "side-chat", title: "IT single-country ranking research", cwd: "/demo", state: "idle", status: "idle", updated_at: at, assistant: true } as Session;
-  const shortName = "IT single-c…";
+  const side = { machine_id: "demo", session_id: "side-chat", title: "Quarterly pricing research", cwd: "/demo", state: "idle", status: "idle", updated_at: at, assistant: true } as Session;
+  const shortName = "Quarterly p…";
   const sources = (row: Element) => [...row.querySelectorAll<HTMLElement>("[data-task-source]")];
   const slot = (title: string) => [...host.querySelectorAll("[data-task-slot]")].find((r) => r.querySelector(".font-semibold")?.textContent === title)!;
   const needsRow = (id: string) => host.querySelector(`[data-needs-row="task:${id}"]`)!;
-  const decision = (id: string, origin: string): Todo => ({
+  const decision = (id: string, origin: string, supervisor = origin): Todo => ({
     id, title: `Decide ${id}`, origin, quiet: true, created_at: at, updated_at: at,
-    supervision: { state: "needs_user", supervisor: origin },
+    supervision: { state: "needs_user", supervisor },
     ask: { outcome: "decide", asked_at: at, verdict: "Needs your decision", question: "Which one?", options: [{ label: "A" }, { label: "B" }] },
     view: { phase: "needs_you", section: "needs_you", reason: "owner_decides", rank: 0 },
   });
 
   it("labels the main chat's In progress rows another conversation opened, before the To-do chip, and opens it there", async () => {
     mainChat = conversation;
-    moreConversations = [side];
+    const trip = { ...side, session_id: "trip-chat", title: "Trip", space: "trips" } as Session;
+    moreConversations = [side, trip];
     const agents = [{ machine_id: "demo", session_id: "quiet-worker", linked_at: at }];
     moreTodos = [
       { ...todo, id: "side-task", title: "Rank tuning", origin: "side-chat", plan_id: undefined, stage: "merge", agents, supervision: undefined },
       // no origin: the supervising conversation is the source
       { ...todo, id: "supervised-task", title: "Supervised elsewhere", origin: undefined, plan_id: undefined, agents, supervision: { supervisor: "side-chat" } },
+      { ...todo, id: "trip-task", title: "Book the trip", origin: "trip-chat", plan_id: undefined, agents, supervision: undefined },
     ];
     await act(async () => {
       await refresh();
@@ -1714,22 +1716,30 @@ describe("Task rows opened by another conversation (#18618)", () => {
     act(() => inline.click());
     expect(opened()).toContain("/side-chat");
     expect(getPanel()).toBeNull();
+    // a space's conversation opens on its track, where its tasks show
+    act(() => sources(slot("Book the trip"))[0].click());
+    expect(opened()).toContain("/tracks/trips/trip-chat");
+    expect(getPanel()).toBeNull();
   });
 
   it.each([true, false])("does not repeat the source inside a Needs you group headed by it (grouping on=%s)", async (folded) => {
     mainChat = conversation;
     moreConversations = [side];
     assistantExtra = { main_background_folded: folded };
-    moreTodos = [decision("side-review", "side-chat"), decision("gone-review", "gone-chat")];
+    // the third is supervised by another conversation than the one that opened it: its heading names the supervisor
+    moreTodos = [decision("side-review", "side-chat"), decision("gone-review", "gone-chat"), decision("handed-review", "side-chat", "gone-chat")];
     await act(async () => refresh());
     await act(async () => { entry("needs").click(); await import("./TaskDecision"); });
     const row = needsRow("side-review");
     expect(row).not.toBeNull();
     const gone = needsRow("gone-review");
+    const handed = needsRow("handed-review");
+    expect(sources(handed)[0]?.textContent).toBe(t("assistant-tasks.source_from", { name: shortName }));
     if (folded) {
       expect(row.closest("[data-needs-supervisor]")?.getAttribute("data-needs-supervisor")).toBe("side-chat");
       expect(sources(row)).toHaveLength(0);
       expect(sources(gone)).toHaveLength(0);
+      expect(handed.closest("[data-needs-supervisor]")?.getAttribute("data-needs-supervisor")).toBe("gone-chat");
     } else {
       expect(row.closest("[data-needs-supervisor]")).toBeNull();
       expect(sources(row)[0]?.textContent).toBe(t("assistant-tasks.source_from", { name: shortName }));

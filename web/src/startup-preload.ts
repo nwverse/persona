@@ -652,11 +652,11 @@ export async function brotliCopies(dir: string, files: string[]): Promise<{ file
 // one environment against main at 2443320510 (ja 488,035 B to 488,175 B; en 485,565 B to 485,705 B, zh-Hans
 // 486,567 B to 486,707 B). That main already measured over budget (tracked in #17695); the budget moves by these 140 B only.
 // #18618: the source label on Assistant task rows opened by another conversation (ProgressTaskRow's row-width container,
-// the lazy TaskSourceLabel and lib/task-source.ts's rule) adds 369 B to the ja first screen, measured in one environment
-// against main at 6a8f1d7990 (ja 488,092 B to 488,461 B; en 485,709 B to 486,078 B, zh-Hans 486,752 B to 487,121 B). The
+// the lazy TaskSourceLabel and lib/task-source.ts's rule) adds 336 B to the ja first screen, measured in one environment
+// against main at 6a8f1d7990 (ja 488,092 B to 488,428 B; en 485,709 B to 486,045 B, zh-Hans 486,752 B to 487,088 B). The
 // label itself and its words load with the trays. That main already measured over the budget there; the budget moves by
-// these 369 B only.
-export const FIRST_SCREEN_BUDGET = 488_236;
+// these 336 B only.
+export const FIRST_SCREEN_BUDGET = 488_203;
 // The hash in a built file's name: the 8 characters of Rollup's [hash] (url-safe base64) between "-" and the
 // extension, as vite.config.ts names every chunk and asset ("assets/[name]-[hash].js", "[name]-[hash][extname]").
 const NAME_HASH = /-([A-Za-z0-9_-]{8})\.[^./]+$/;

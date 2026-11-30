@@ -1,7 +1,6 @@
 // Where a task came from, as its tray row says it (#18618, the web part of #17115): a task another conversation opened is
 // labelled "from <that conversation>" before its To-do chip; one this conversation opened says nothing. Pure functions,
 // tested without a DOM; the label itself is views/assistant/TaskSourceLabel.tsx.
-import type { FeedItem } from "./feed";
 import type { Todo } from "./todos";
 import type { Session } from "./types";
 
@@ -22,7 +21,7 @@ export function taskSourceId(todo: Pick<Todo, "origin" | "supervision"> | undefi
   return source && source !== conversation ? source : undefined;
 }
 
-export type SourceRow = Pick<Session, "session_id" | "title" | "machine_id" | "manager"> & { archived?: boolean };
+export type SourceRow = Session & { archived?: boolean };
 
 export interface SourceLookup {
   /** The main conversation's id, named by the main chat's own name. */
@@ -59,8 +58,9 @@ export function findTaskSource(id: string, lookup: SourceLookup): TaskSource {
   if (id === lookup.main) return { id, kind: "main", row, archived };
   const direction = lookup.directions?.get(id)?.trim();
   if (direction) return { id, kind: "direction", direction, row, archived };
+  if (id === lookup.backgroundSupervisor) return { id, kind: "background", row, archived };
   if (!row) return { id, archived: false };
-  return { id, kind: id === lookup.backgroundSupervisor ? "background" : "conversation", row, archived };
+  return { id, kind: "conversation", row, archived };
 }
 
 /** `name` cut to SOURCE_NAME_MAX characters, the last of them "…" when it was longer (by code point, so a character
@@ -68,12 +68,4 @@ export function findTaskSource(id: string, lookup: SourceLookup): TaskSource {
 export function shortSourceName(name: string): string {
   const chars = Array.from(name.trim());
   return chars.length <= SOURCE_NAME_MAX ? chars.join("") : `${chars.slice(0, SOURCE_NAME_MAX - 1).join("")}…`;
-}
-
-/** The message in the source conversation that opened the task, when the page holds that conversation's feed: the
- *  plan card it came from, else its task card. Undefined otherwise: the conversation opens where it opens. */
-export function taskSourceAnchor(todo: Pick<Todo, "id" | "plan_id">, feed: readonly FeedItem[] | undefined): string | undefined {
-  if (!feed?.length) return undefined;
-  const plan = todo.plan_id ? feed.find((it) => it.kind === "plan" && it.ref === todo.plan_id) : undefined;
-  return (plan ?? feed.find((it) => it.kind === "task" && it.ref === todo.id))?.id;
 }
