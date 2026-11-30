@@ -54,7 +54,7 @@ def features():
     base = ["error_codes", "client_hello", "heartbeat", "app_ping", "client_msg_id", "send_refusals",
             "screen_dialog", "resumable_interactions", "secret_prompts", "request_id", "file_upload", "upload_attachment",
             "tls", "endpoints", "connectors", "lark_attachments", "file_stream", "file_thumb", "git_blob", "task_push", "task_inbox",
-            "machine_rename"] + ([] if os.environ.get("MOCK_MANAGERS") == "0" else ["sessions_manager"]) + (["git_write"] if os.environ.get("MOCK_GIT_WRITE") and os.environ.get("MOCK_GIT_WRITE_FEATURE") != "0" else []) + (["git_review"] if os.environ.get("MOCK_REVIEW") else []) + (["session_review"] if os.environ.get("MOCK_AGENT_REVIEW") else []) + (["terminal_stream"] if TERMINAL_STREAM else []) + (
+            "machine_rename"] + ([] if os.environ.get("MOCK_TOKENS") == "none" else ["usage_day"]) + ["kb_stats"] + ([] if os.environ.get("MOCK_MANAGERS") == "0" else ["sessions_manager"]) + (["git_write"] if os.environ.get("MOCK_GIT_WRITE") and os.environ.get("MOCK_GIT_WRITE_FEATURE") != "0" else []) + (["git_review"] if os.environ.get("MOCK_REVIEW") else []) + (["session_review"] if os.environ.get("MOCK_AGENT_REVIEW") else []) + (["terminal_stream"] if TERMINAL_STREAM else []) + (
                 ["terminal_control", "terminal_scroll", "terminal_click", "terminal_mouse"] if TERMINAL_CONTROL else []) + (
                 ["terminal_panes", "pane_new_space"] if os.environ.get("MOCK_TERMINAL_PANES") else []) + (["herdr_client"] + ([] if os.environ.get("MOCK_TERMINAL_FULL_NOFOCUS") else ["herdr_focus"]) if TERMINAL_FULL else []) + (
                 ["assistant_compact", "assistant_main_new", "assistant_main_clear"] if os.environ.get("MOCK_MAIN_ACTIONS") == "1" else []) + (
@@ -27599,6 +27599,19 @@ class H(BaseHTTPRequestHandler):
         if p == "/api/v1/usage/projects/detail":
             detail = usage_project_detail(q.get("key", [""])[0])
             return self.send_json({"usage": detail} if detail else {"error": "no such project"}, 200 if detail else 404)
+        if p == "/api/v1/usage/day":  # one day by computer and model (#19084): yesterday unless ?date=, out of the days above
+            days = usage_history_days(30)["days"]
+            want = q.get("date", [""])[0] or (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
+            day = next((d for d in days if d["date"] == want), {"date": want})
+            counts = {k: int(day.get(k, 0)) for k in ("in", "cache_write", "cache_read", "out", "req")}
+            split = lambda share: {k: int(v * share) for k, v in counts.items()}
+            return self.send_json({"usage": {"date": want, "zone": "Asia/Shanghai", "stored": True, "total": counts,
+                                             "machines": [{"key": "studio", "name": "Mac Studio", "tokens": split(.62)}, {"key": "server", "name": "服务器", "tokens": split(.38)}],
+                                             "models": [{"key": "claude-opus-5-5", "tokens": split(.71)}, {"key": "gpt-5.5", "tokens": split(.24)}, {"key": "claude-haiku-5-5", "tokens": split(.05)}]}})
+        if p == "/api/v1/kb/stats":  # the knowledge base's size (#19084)
+            return self.send_json({"entries": {"projects": 12, "topics": 4, "chats": 230, "people": 85, "docs": 40, "meetings": 18, "events": 9, "recordings": 6, "total": 404},
+                                   "disk": {"bytes": 734003200, "index_bytes": 155189248, "measured_at": datetime.now(timezone.utc).isoformat()},
+                                   "search_index": {"ready": True, "updated_at": (datetime.now(timezone.utc) - timedelta(minutes=42)).isoformat()}})
         if p == "/api/v1/usage/days":  # the token calendar's days (#9480, #9506); MOCK_TOKENS=empty has no usage
             return self.send_json({"usage": usage_history_days(int(q.get("days", ["140"])[0]))})
         if p == "/api/v1/usage/hours":

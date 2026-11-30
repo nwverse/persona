@@ -14,6 +14,8 @@ import { machineWithHub } from "../../lib/mesh";
 import { href, onLinkClick, type Route } from "../../lib/router";
 import { lastRunText, nextText, type Task } from "../../lib/routines";
 import { formatTokens } from "../../lib/tokens";
+import { ago, bytes } from "../../lib/format";
+import { useStore } from "../../lib/store";
 import { dayTotal, fetchUsageDays, type UsageDay } from "../../lib/usage-history";
 import { liveAccounts, remainingTone, tightestRemaining, useUsageWindows } from "../../lib/usage-windows";
 import type { Machine } from "../../lib/types";
@@ -109,6 +111,49 @@ export function Computers({ machines, offlineText }: { machines: Machine[]; offl
 
 const localDay = (d: Date) => d.toLocaleDateString("sv");
 
+type TokenCounts = Omit<UsageDay, "date">;
+type UsagePart = { key: string; name?: string; tokens: TokenCounts };
+type UsageDayAnswer = { usage: { date: string; total: TokenCounts; machines?: UsagePart[] | null; models?: UsagePart[] | null } };
+const partTotal = (t: TokenCounts) => dayTotal({ date: "", ...t });
+
+/** Yesterday's tokens by computer or by model (GET /usage/day, the hub's `usage_day`): the three largest, each a bar of
+ *  its share. Nothing from a hub without it. */
+function YesterdayParts() {
+  const has = useStore((st) => st.features.includes("usage_day"));
+  const [day, setDay] = useState<UsageDayAnswer["usage"] | null>(null);
+  const [by, setBy] = useState<"machines" | "models">("machines");
+  useEffect(() => {
+    if (!has) return;
+    let alive = true;
+    void api<UsageDayAnswer>("/usage/day").then((r) => { if (alive) setDay(r.usage); }, () => {});
+    return () => { alive = false; };
+  }, [has]);
+  const parts = day?.[by] ?? [];
+  const total = day ? partTotal(day.total) : 0;
+  if (!day || total === 0 || parts.length === 0) return null;
+  return (
+    <div className="mt-3">
+      <div className="mb-1.5 flex gap-3 text-label">
+        {(["machines", "models"] as const).map((k) => (
+          <button key={k} type="button" aria-pressed={by === k} onClick={() => setBy(k)} className={cx("font-medium", by === k ? "text-ink" : "text-ink-3 hover:text-ink-2")}>
+            {t(k === "machines" ? "overview-morning.by_computer" : "overview-morning.by_model")}
+          </button>
+        ))}
+      </div>
+      {parts.slice(0, 3).map((p) => {
+        const n = partTotal(p.tokens);
+        return (
+          <div key={p.key} className="flex items-center gap-2.5 py-1 text-tree-row">
+            <span className="w-24 shrink-0 truncate text-ink-2">{p.name || p.key}</span>
+            <span className="h-1 min-w-0 flex-1 overflow-hidden rounded-full bg-field"><i className="block h-full rounded-full bg-accent" style={{ width: `${Math.max(2, Math.round((n / total) * 100))}%` }} /></span>
+            <span className="w-14 shrink-0 text-right font-mono text-ink-2 tabular-nums">{formatTokens(n)}</span>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 /** Yesterday's tokens, against the six days before it, as seven bars; then each account's room left and when it resets. */
 export function Tokens() {
   const [days, setDays] = useState<UsageDay[] | null>(null);
@@ -155,6 +200,7 @@ export function Tokens() {
               </div>
             ))}
           </div>
+          <YesterdayParts />
         </>
       )}
       {accounts.slice(0, 3).map((a) => {
@@ -181,8 +227,18 @@ export function Tokens() {
 const KB_ICON: Record<KBKind, IconName> = { projects: "layers", topics: "light", chats: "chat", people: "person", docs: "read", meetings: "video", events: "calendar", recordings: "mic" };
 
 /** The knowledge base's last day: how many entries changed and the newest three. Read once when Overview opens. */
+type KBStats = { entries: { total: number }; disk?: { bytes: number }; search_index?: { ready: boolean; updated_at?: string } };
+
 export function Knowledge() {
   const [recent, setRecent] = useState<KBEntry[] | null>(null);
+  const hasStats = useStore((st) => st.features.includes("kb_stats"));
+  const [stats, setStats] = useState<KBStats | null>(null);
+  useEffect(() => {
+    if (!hasStats) return;
+    let alive = true;
+    void api<KBStats>("/kb/stats").then((r) => { if (alive) setStats(r); }, () => {});
+    return () => { alive = false; };
+  }, [hasStats]);
   useEffect(() => {
     const ctrl = new AbortController();
     const since = Date.now() - 86_400_000;
@@ -210,6 +266,11 @@ export function Knowledge() {
           })}
         </>
       ))}
+      {stats && (
+        <p className="mt-2 text-label text-ink-3">
+          {[t("overview-morning.kb_total", { count: stats.entries.total }), stats.disk && bytes(stats.disk.bytes), stats.search_index?.updated_at && t("overview-morning.kb_indexed", { time: ago(stats.search_index.updated_at) })].filter(Boolean).join(" · ")}
+        </p>
+      )}
     </section>
   );
 }
@@ -253,6 +314,13 @@ export function PersonaRunning({ routines, now }: { routines: Task[] | null; now
               <span aria-hidden className="size-1.5 rounded-full bg-red" />{t("overview-morning.extension_problem", { name: e.name })}
             </a>
           ))}
+          {update?.process?.started_at && (
+            <span className={cx("inline-flex items-center gap-1.5", (update.process.errors ?? 0) > 0 && "text-orange")}>
+              <span aria-hidden className={cx("size-1.5 rounded-full", (update.process.errors ?? 0) > 0 ? "bg-orange" : "bg-green")} />
+              {t("overview-morning.hub_started", { ago: ago(update.process.started_at) })}
+              {(update.process.errors ?? 0) > 0 && ` · ${t("overview-morning.hub_errors", { count: update.process.errors, hours: update.process.errors_hours ?? 24 })}`}
+            </span>
+          )}
           {update?.latest?.newer && (
             <a href={href({ name: "settings" })} onClick={(ev) => onLinkClick(ev, { name: "settings" })} className="inline-flex items-center gap-1.5 hover:underline">
               <span aria-hidden className="size-1.5 rounded-full bg-accent" />{t("overview-morning.hub_update")}
