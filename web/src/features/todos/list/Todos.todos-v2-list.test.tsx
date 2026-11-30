@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { conversationID, todoID } from "../../../lib/ids-wire";
 import { act } from "react";
 import { describe, expect, it } from "vitest";
 import type { Todo, TodoBoardProjection } from "../../../lib/todos";
@@ -624,43 +625,43 @@ describe("TodosView left-list density, direction header & readable shared blocke
         visible_count: 2,
         entries: [
           {
-            todo_id: "todo_e8acf635da201b7a",
-            folded_child_ids: ["todo_child_direct", "todo_grandchild"],
+            todo_id: todoID("todo_e8acf635da201b7a"),
+            folded_child_ids: [todoID("todo_child_direct"), todoID("todo_grandchild")],
             folded_count: 2,
           },
-          { todo_id: "todo_pr_dup" },
+          { todo_id: todoID("todo_pr_dup") },
         ],
       },
       {
         key: "pending_review",
         total_count: 1,
         visible_count: 1,
-        entries: [{ todo_id: "todo_delivered_ready" }],
+        entries: [{ todo_id: todoID("todo_delivered_ready") }],
       },
       {
         key: "done",
         total_count: 1,
         visible_count: 1,
-        entries: [{ todo_id: "todo_steam_done" }],
+        entries: [{ todo_id: todoID("todo_steam_done") }],
       },
     ],
     direction_groups: [
       {
-        direction_id: "dir-steam",
+        direction_id: conversationID("dir-steam"),
         label: "Steam Extension",
         counts: { needs_you: 0, in_progress: 3, pending_review: 1, waiting: 1, done: 1, total: 6 },
         todo_ids: [
-          "todo_e8acf635da201b7a",
-          "todo_child_direct",
-          "todo_grandchild",
-          "todo_pr_dup",
-          "todo_delivered_ready",
-          "todo_steam_done",
+          todoID("todo_e8acf635da201b7a"),
+          todoID("todo_child_direct"),
+          todoID("todo_grandchild"),
+          todoID("todo_pr_dup"),
+          todoID("todo_delivered_ready"),
+          todoID("todo_steam_done"),
         ],
       },
     ],
     sidebar_tree: [],
-    counts: {
+    counts: { can_wait: 0, todo: 0, cancelled: 0,
       needs_you: 0,
       in_progress: 3,
       pending_review: 1,
@@ -1026,19 +1027,19 @@ describe("TodosView badge deduplication across direction, project, status, and c
         total_count: 3,
         visible_count: 2,
         entries: [
-          { todo_id: "dir_same_task", folded_child_ids: ["dir_same_child"], folded_count: 1 },
-          { todo_id: "dir_diff_proj" },
+          { todo_id: todoID("dir_same_task"), folded_child_ids: [todoID("dir_same_child")], folded_count: 1 },
+          { todo_id: todoID("dir_diff_proj") },
         ],
       },
       {
-        key: "not_started",
+        key: "todo",
         total_count: 4,
         visible_count: 4,
         entries: [
-          { todo_id: "dir_same_personal" },
-          { todo_id: "diff_dir_and_proj" },
-          { todo_id: "unsorted_with_dir" },
-          { todo_id: "uncat_dir_with_proj" },
+          { todo_id: todoID("dir_same_personal") },
+          { todo_id: todoID("diff_dir_and_proj") },
+          { todo_id: todoID("unsorted_with_dir") },
+          { todo_id: todoID("uncat_dir_with_proj") },
         ],
       },
       {
@@ -1046,40 +1047,43 @@ describe("TodosView badge deduplication across direction, project, status, and c
         total_count: 3,
         visible_count: 3,
         entries: [
-          { todo_id: "done_same_proj" },
-          { todo_id: "done_diff_proj" },
-          { todo_id: "done_uncat_with_proj" },
+          { todo_id: todoID("done_same_proj") },
+          { todo_id: todoID("done_diff_proj") },
+          { todo_id: todoID("done_uncat_with_proj") },
         ],
       },
     ],
     direction_groups: [
       {
-        direction_id: "dir-persona",
+        direction_id: conversationID("dir-persona"),
         label: "Persona Core",
         counts: { needs_you: 0, in_progress: 3, pending_review: 0, waiting: 1, done: 2, total: 6 },
-        todo_ids: ["dir_same_task", "dir_same_child", "dir_same_personal", "dir_diff_proj", "done_same_proj", "done_diff_proj"],
+        todo_ids: ["dir_same_task", "dir_same_child", "dir_same_personal", "dir_diff_proj", "done_same_proj", "done_diff_proj"].map(todoID),
       },
       {
-        direction_id: "dir-growth",
+        direction_id: conversationID("dir-growth"),
         label: "Growth",
         counts: { needs_you: 0, in_progress: 0, pending_review: 0, waiting: 0, done: 0, total: 2 },
-        todo_ids: ["diff_dir_and_proj", "unsorted_with_dir"],
+        todo_ids: ["diff_dir_and_proj", "unsorted_with_dir"].map(todoID),
       },
       {
-        direction_id: "",
+        direction_id: conversationID(""),
         label: "",
         counts: { needs_you: 0, in_progress: 0, pending_review: 0, waiting: 0, done: 1, total: 2 },
-        todo_ids: ["uncat_dir_with_proj", "done_uncat_with_proj"],
+        todo_ids: ["uncat_dir_with_proj", "done_uncat_with_proj"].map(todoID),
       },
     ],
     sidebar_tree: [],
     counts: {
       needs_you: 0,
+      can_wait: 0,
       in_progress: 3,
       pending_review: 0,
       waiting: 1,
+      todo: 4,
       someday: 0,
       done: 3,
+      cancelled: 0,
       open_total: 7,
     },
   };

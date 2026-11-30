@@ -1,10 +1,24 @@
 import { useCallback, useRef } from "react";
 import { t } from "../../i18n";
 import { credentialOwner, errorText } from "../../lib/api";
-import { sameManager } from "../../lib/manager-choice";
-import { getState, putTodo, refreshTodos } from "../../lib/store";
+import { noteItemManager, sameManager } from "../../lib/manager-choice";
+import { getState, putTodo, refreshTodos, updateTodoCache } from "../../lib/store";
 import { updateTodo, type Todo, type TodoPatch } from "../../lib/todos";
 import { toast } from "../../ui/atoms";
+
+/** Takes a confirmed deletion out of the rows and both boards in one update. */
+export function dropTodo(id: string, manager?: string) {
+  noteItemManager(`/todos/${encodeURIComponent(id)}`, undefined);
+  updateTodoCache((cache, patchBoards) => {
+    const matches = (todo: Todo) => todo.id === id && (!manager || sameManager(todo.manager, manager));
+    const before = cache.todos.find(matches);
+    return {
+      todos: cache.todos.filter((todo) => !matches(todo)),
+      olderClosedTodos: cache.olderClosedTodos.filter((todo) => !matches(todo)),
+      ...(before && patchBoards?.(cache, before, undefined)),
+    };
+  }, true);
+}
 
 export function useTodoCompletion(owner: string, setReportingConcern: (todo: Todo) => void) {
   // `open`: the row's checkbox shows it open (`checksAsOpen`): a failed start waiting on the owner is ticked to close it

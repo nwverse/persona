@@ -232,7 +232,7 @@ func (s *Service) snapshotTasks(ctx context.Context, web string) []prompts.Snaps
 				st = "done"
 			}
 			if st == "not_started" || st == "followup" {
-				var gate *repoGate
+				var gate *assistantwire.RepoGate
 				if bound := reposByTodo[t.ID]; len(bound) > 0 {
 					gate = snapshotRepoGate(t, bound, cfg.todosV2On())
 				}

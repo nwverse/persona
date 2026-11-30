@@ -103,6 +103,7 @@ describe("the Labs read receipt", () => {
 
     await act(async () => labs().click());
     await vi.waitFor(() => expect(newCards()).toEqual(["assistant-todos-v2", "terminal"]));
+    expect(host.querySelector('[data-configuration-field="work_guide"] [role="switch"]')?.getAttribute("aria-checked")).toBe("true");
     expect(settings().getAttribute("aria-label")).toBeNull();
     expect(settingsDot()).toBeNull();
     expect(labs().getAttribute("aria-label")).toBeNull();

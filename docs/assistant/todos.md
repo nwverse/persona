@@ -382,6 +382,12 @@ blocker labels looked up by ID. Rank belongs to a list section, so a single deta
   only when `base_count_revision` matches that manager's loaded count revision, then keep `count_revision`.
   A merged board lists `count_revisions_by_manager`. A missing delta calls for a list refresh.
 
+The board and its row projections, decisions, cursors and write deltas come from
+[`schema/wire/todo-board.schema.json`](../../schema/wire/todo-board.schema.json). The hub combines the managers'
+typed groups and counts in manager order. It retains unknown enum strings on the wire. Omitted project groups or
+pending decisions on a contributing board mean the merged read cannot supply that field. Go and Web share
+[response fixtures](../../spec/fixtures/todo-board/README.md) for the board and closed history.
+
 ## Whole-project linking and automatic linking
 
 ### Whole-project linking

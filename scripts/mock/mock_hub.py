@@ -2842,8 +2842,9 @@ def assistant_state(space="", archived=False):
         out["machine_handoffs"] = True
     if not os.environ.get("MOCK_LEGACY_HUB"):
         out.update(dictation_transcription_mode=cfg["dictation_transcription_mode"], dictation_transcription_extension=cfg["dictation_transcription_extension"], dictation_transcription_ready=True)
+        out["work_guide"] = MANAGER_WORK_GUIDES.get(MANAGERS["default"], WORK_GUIDE_DEFAULT)
         out["integrations_v2"] = MANAGER_INTEGRATIONS_V2.get(MANAGERS["default"], INTEGRATIONS_V2_DEFAULT)
-        out.update(work_guide=MANAGER_WORK_GUIDES.get(MANAGERS["default"], False), agent_tasks=cfg["agent_tasks"], task_lessons=cfg["task_lessons"], memory_dreaming=cfg["memory_dreaming"], close_ended_terminals=cfg["close_ended_terminals"], inbox_signals=cfg["inbox_signals"], archive_closed_days=cfg["archive_closed_days"],
+        out.update(agent_tasks=cfg["agent_tasks"], task_lessons=cfg["task_lessons"], memory_dreaming=cfg["memory_dreaming"], close_ended_terminals=cfg["close_ended_terminals"], inbox_signals=cfg["inbox_signals"], archive_closed_days=cfg["archive_closed_days"],
                    idle_close_hours=cfg["idle_close_hours"], kb_topics=cfg["kb_topics"],
                    main_supervises_own_tasks=cfg["main_supervises_own_tasks"], next_suggestions=cfg["next_suggestions"],
                    auto_supervision_mode=cfg["auto_supervision_mode"], auto_supervision_messages=cfg["auto_supervision_mode"] != "off",
@@ -4903,7 +4904,7 @@ def assistant_for_manager(h):
                                                            "meeting_transcription_default", "meeting_glossary", "meeting_transcription_extension", "meeting_transcription_ready",
                                                            "dictation_transcription_mode", "dictation_transcription_extension", "dictation_transcription_ready")}
     if "work_guide" in st:
-        st["work_guide"] = MANAGER_WORK_GUIDES.get(mid, False)
+        st["work_guide"] = MANAGER_WORK_GUIDES.get(mid, WORK_GUIDE_DEFAULT)
         st["integrations_v2"] = MANAGER_INTEGRATIONS_V2.get(mid, INTEGRATIONS_V2_DEFAULT)
     if "memory_dreaming" in st:
         st["memory_dreaming"] = MANAGER_MEMORY_DREAMING.get(mid, False)
@@ -4914,7 +4915,7 @@ def update_labs(h, body):
     if os.environ.get("MOCK_LEGACY_HUB"):
         return None
     labs = [(key, state, default) for key, state, default in (
-        ("work_guide", MANAGER_WORK_GUIDES, False),
+        ("work_guide", MANAGER_WORK_GUIDES, WORK_GUIDE_DEFAULT),
         ("integrations_v2", MANAGER_INTEGRATIONS_V2, INTEGRATIONS_V2_DEFAULT),
     ) if body.get(key) is not None]
     if labs:
@@ -4950,6 +4951,7 @@ def other_manager(h):
 
 # Each other manager's own 说明 (设置 › 助手 with its X-Persona-Manager): a whole assistant has its own.
 MANAGER_WORK_GUIDES = {}
+WORK_GUIDE_DEFAULT = True
 MANAGER_INTEGRATIONS_V2 = {}
 INTEGRATIONS_V2_DEFAULT = True
 MANAGER_LABS_LOCK = threading.Lock()
