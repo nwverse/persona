@@ -95,20 +95,25 @@ func TestSettings(t *testing.T) {
 func TestWindowAndDue(t *testing.T) {
 	shanghai, _ := time.LoadLocation("Asia/Shanghai")
 	ny, _ := time.LoadLocation("America/New_York")
-	// Friday 2026-12-04 17:00 in Shanghai is in ISO week 49.
+	// Friday 2026-12-04 17:00 in Shanghai is in ISO week 49: the window is Saturday 00:00 to then, seven dates.
 	end := time.Date(2026, 12, 4, 17, 0, 30, 0, shanghai)
 	from, to, id, week := windowAt(end, shanghai)
 	if id != "2026-W49" || week != 49 || !to.Equal(time.Date(2026, 12, 4, 17, 0, 0, 0, shanghai)) ||
-		!from.Equal(time.Date(2026, 11, 27, 17, 0, 0, 0, shanghai)) {
+		!from.Equal(time.Date(2026, 11, 28, 0, 0, 0, 0, shanghai)) {
 		t.Fatalf("window %v–%v %s %d", from, to, id, week)
+	}
+	// Prepared exactly at midnight, the window ends with the day before: Monday 00:00 closes the week before it.
+	from, _, id, _ = windowAt(time.Date(2026, 12, 7, 0, 0, 0, 0, shanghai), shanghai)
+	if id != "2026-W49" || !from.Equal(time.Date(2026, 11, 30, 0, 0, 0, 0, shanghai)) {
+		t.Fatalf("at midnight: from %v, %s", from, id)
 	}
 	// The first days of January can be the last ISO week of the year before.
 	if _, _, id, _ := windowAt(time.Date(2027, 1, 1, 12, 0, 0, 0, shanghai), shanghai); id != "2026-W53" {
 		t.Fatalf("new year's day: %s", id)
 	}
-	// Seven calendar days across a daylight-saving change are not 168 hours.
+	// Across a daylight-saving change the window still starts at midnight, six dates before the last.
 	from, to, _, _ = windowAt(time.Date(2026, 11, 6, 12, 0, 0, 0, ny), ny)
-	if to.Sub(from) != 7*24*time.Hour+time.Hour || from.In(ny).Hour() != 12 {
+	if !from.Equal(time.Date(2026, 10, 31, 0, 0, 0, 0, ny)) || to.Sub(from) != 6*24*time.Hour+13*time.Hour {
 		t.Fatalf("across the change: %v to %v (%v)", from, to, to.Sub(from))
 	}
 	// The due moment of a week, from any day of it.

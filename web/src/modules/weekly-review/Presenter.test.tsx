@@ -4,7 +4,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { t } from "../../i18n";
+import { formatLocale, t } from "../../i18n";
 import type { WeeklyReview } from "../../lib/weekly-review-wire";
 import { Presenter } from "./Presenter";
 import samples from "../../../../spec/fixtures/weekly-review/cases.json";
@@ -72,6 +72,17 @@ describe("the presenter", () => {
     expect(kind()).toBe("summary");
     press("ArrowLeft"); // and the first
     expect(kind()).toBe("summary");
+  });
+
+  it("shows the window as seven dates, the last inclusive", () => {
+    const day = new Intl.DateTimeFormat(formatLocale(), { month: "short", day: "numeric" });
+    const seven = t("weekly-review.window", { from: day.format(new Date("2026-11-28T00:00:00+08:00")), to: day.format(new Date("2026-12-04T12:00:00+08:00")) });
+    // ends Friday 17:00: Saturday to Friday
+    act(() => root.render(<Presenter review={{ ...ready, from: "2026-11-28T00:00:00+08:00", to: "2026-12-04T17:00:00+08:00" }} />));
+    expect(host.querySelector("header p")?.textContent).toBe(seven);
+    // ends at midnight: the day before is the last
+    act(() => root.render(<Presenter review={{ ...ready, from: "2026-11-28T00:00:00+08:00", to: "2026-12-05T00:00:00+08:00" }} />));
+    expect(host.querySelector("header p")?.textContent).toBe(seven);
   });
 
   it("turns with the dots and the buttons", () => {

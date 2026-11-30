@@ -18,12 +18,15 @@ const scheduledLate = 12 * time.Hour
 // idPattern is a review id as windowAt writes it.
 var idPattern = lazyre.New(`^[0-9]{4}-W[0-9]{2}$`)
 
-// windowAt is the window of a review whose look back ends at end, in the owner's zone loc: the seven calendar days
-// before end (to the minute), and the id and number of the ISO week end falls in.
+// windowAt is the window of a review whose look back ends at end, in the owner's zone loc: seven whole calendar days,
+// from midnight six days before the window's last day to end (to the minute), so a review prepared on Friday afternoon
+// covers Saturday to Friday, today's work included. The last day is the day of the window's last instant: one prepared
+// exactly at midnight ends with the day before. The id and number are that last day's ISO week.
 func windowAt(end time.Time, loc *time.Location) (from, to time.Time, id assistantwire.WeeklyReviewID, week int) {
 	to = end.In(loc).Truncate(time.Minute)
-	from = to.AddDate(0, 0, -windowDays)
-	year, week := to.ISOWeek()
+	last := to.Add(-time.Nanosecond)
+	from = time.Date(last.Year(), last.Month(), last.Day()-(windowDays-1), 0, 0, 0, 0, loc)
+	year, week := last.ISOWeek()
 	return from, to, assistantwire.WeeklyReviewID(fmt.Sprintf("%04d-W%02d", year, week)), week
 }
 

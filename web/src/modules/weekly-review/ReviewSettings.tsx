@@ -127,9 +127,10 @@ function weekdayName(d: number): string {
   return new Intl.DateTimeFormat(formatLocale(), { weekday: "long", timeZone: "UTC" }).format(new Date(Date.UTC(2024, 0, d)));
 }
 
+/** The window as its dates, the last inclusive (the day of its last instant: `to` is exclusive). */
 function rangeText(from: string, to: string): string {
   const f = new Date(from);
-  const e = new Date(to);
+  const e = new Date(new Date(to).getTime() - 1);
   if (Number.isNaN(f.getTime()) || Number.isNaN(e.getTime())) return "";
   const day = new Intl.DateTimeFormat(formatLocale(), { month: "short", day: "numeric" });
   return t("weekly-review.window", { from: day.format(f), to: day.format(e) });

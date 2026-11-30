@@ -68,7 +68,7 @@ export function Presenter({ review, onToggleSidebar }: { review: WeeklyReview; o
         {canFull && <IconButton icon={full ? "collapse" : "expand"} label={t(full ? "weekly-review.exit_full_screen" : "weekly-review.full_screen")} onClick={toggleFull} />}
       </header>
       <main
-        className="flex min-h-0 flex-1 touch-pan-y justify-center overflow-y-auto px-5 py-6 sm:px-10"
+        className="flex min-h-0 flex-1 touch-pan-y flex-col overflow-y-auto px-5 py-6 sm:px-12 sm:py-10"
         onPointerDown={(e) => { startX.current = e.clientX; }}
         onPointerUp={(e) => {
           const from = startX.current;
@@ -77,7 +77,7 @@ export function Presenter({ review, onToggleSidebar }: { review: WeeklyReview; o
           go(index + (e.clientX < from ? 1 : -1));
         }}
       >
-        {page ? <Slide page={page} /> : <p className="self-center text-meta text-ink-2">{t("weekly-review.no_pages")}</p>}
+        {page ? <Slide page={page} /> : <p className="m-auto text-meta text-ink-2">{t("weekly-review.no_pages")}</p>}
       </main>
       {pages.length > 1 && (
         <footer className="flex shrink-0 items-center justify-center gap-3 px-4 pb-4">
@@ -99,10 +99,10 @@ export function Presenter({ review, onToggleSidebar }: { review: WeeklyReview; o
 export function Slide({ page }: { page: WeeklyReviewPage }) {
   const kind = parseWeeklyReviewPageKind(page.kind);
   return (
-    <section className="flex w-full max-w-2xl flex-col gap-5" data-kind={page.kind}>
-      <div className="flex flex-col gap-2">
-        <h2 className="text-2xl font-semibold text-ink">{page.title}</h2>
-        {page.lead && <p className="text-card-title text-ink-2">{page.lead}</p>}
+    <section className="m-auto flex w-full max-w-3xl flex-col gap-6 sm:gap-8" data-kind={page.kind}>
+      <div className="flex flex-col gap-3">
+        <h2 className="text-3xl font-semibold text-ink sm:text-4xl">{page.title}</h2>
+        {page.lead && <p className="text-lg text-ink-2 sm:text-xl">{page.lead}</p>}
       </div>
       {kind === "summary" && <Numbers measures={page.measures ?? []} />}
       {kind === "effort" && <Bars measures={page.measures ?? []} />}
@@ -119,11 +119,11 @@ export function Slide({ page }: { page: WeeklyReviewPage }) {
 
 function Numbers({ measures }: { measures: WeeklyReviewMeasure[] }) {
   return (
-    <dl className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+    <dl className="grid grid-cols-2 gap-3 sm:grid-cols-3 sm:gap-4">
       {measures.map((m, i) => (
-        <div key={i} className="flex flex-col gap-1 rounded-xl border border-line bg-surface p-4">
-          <dd className="text-2xl font-semibold tabular-nums text-ink">{m.value}</dd>
-          <dt className="text-meta text-ink-2">{m.label}</dt>
+        <div key={i} className="flex flex-col gap-2 rounded-2xl border border-line bg-surface p-5 sm:p-6">
+          <dd className="text-4xl font-semibold tabular-nums text-ink sm:text-5xl">{m.value}</dd>
+          <dt className="text-base text-ink-2">{m.label}</dt>
         </div>
       ))}
     </dl>
@@ -133,17 +133,17 @@ function Numbers({ measures }: { measures: WeeklyReviewMeasure[] }) {
 function Items({ items, more }: { items: WeeklyReviewItem[]; more: number }) {
   if (!items.length && !more) return null;
   return (
-    <ul className="flex flex-col divide-y divide-line rounded-xl border border-line bg-surface">
+    <ul className="flex flex-col divide-y divide-line rounded-2xl border border-line bg-surface">
       {items.map((it, i) => {
         const meta = [it.detail, it.project, it.at ? timeText(it.at) : ""].filter(Boolean).join(" · ");
         return (
-          <li key={i} className="flex flex-col gap-0.5 px-4 py-3">
-            <span className="text-card-title break-words text-ink">{it.text}</span>
+          <li key={i} className="flex flex-col gap-1 px-5 py-4">
+            <span className="text-lg break-words text-ink">{it.text}</span>
             {meta && <span className="text-meta text-ink-3">{meta}</span>}
           </li>
         );
       })}
-      {more > 0 && <li className="px-4 py-3 text-meta text-ink-3">{t("weekly-review.more", { count: more })}</li>}
+      {more > 0 && <li className="px-5 py-4 text-meta text-ink-3">{t("weekly-review.more", { count: more })}</li>}
     </ul>
   );
 }
@@ -152,14 +152,14 @@ function Items({ items, more }: { items: WeeklyReviewItem[]; more: number }) {
 function Bars({ measures }: { measures: WeeklyReviewMeasure[] }) {
   const top = Math.max(1, ...measures.map((m) => m.value));
   return (
-    <ul className="flex flex-col gap-3">
+    <ul className="flex flex-col gap-5">
       {measures.map((m, i) => (
-        <li key={i} className="flex flex-col gap-1">
+        <li key={i} className="flex flex-col gap-2">
           <div className="flex items-baseline justify-between gap-3">
-            <span className="min-w-0 truncate text-meta text-ink">{m.label}</span>
-            <span className="shrink-0 text-meta tabular-nums text-ink-2">{unitText(m)}</span>
+            <span className="min-w-0 truncate text-lg text-ink">{m.label}</span>
+            <span className="shrink-0 text-base tabular-nums text-ink-2">{unitText(m)}</span>
           </div>
-          <div className="h-2 overflow-hidden rounded-full bg-inset">
+          <div className="h-3 overflow-hidden rounded-full bg-inset sm:h-4">
             <div data-bar className="h-full rounded-full bg-accent" style={{ width: `${(m.value / top) * 100}%` }} />
           </div>
         </li>
@@ -173,22 +173,22 @@ const HOURS = Array.from({ length: 24 }, (_, h) => h);
 /** The owner's messages by day (rows) and hour (columns), each cell as strong as its count against the busiest. */
 function Rhythm({ days }: { days: WeeklyReviewDay[] }) {
   const top = Math.max(1, ...days.flatMap((d) => d.hours));
-  const grid = { display: "grid", gridTemplateColumns: "3rem repeat(24, minmax(0, 1fr))", gap: "3px" } as const;
+  const grid = { display: "grid", gridTemplateColumns: "3.5rem repeat(24, minmax(0, 1fr))", gap: "4px" } as const;
   return (
-    <div className="flex flex-col gap-1" role="img" aria-label={t("weekly-review.rhythm_label")}>
+    <div className="flex flex-col gap-1.5" role="img" aria-label={t("weekly-review.rhythm_label")}>
       {days.map((d) => (
         <div key={d.date} style={grid}>
-          <span className="truncate text-label text-ink-3">{weekdayText(d.date)}</span>
+          <span className="truncate text-meta text-ink-3">{weekdayText(d.date)}</span>
           {HOURS.map((h) => {
             const n = d.hours[h] ?? 0;
             return <span key={h} title={t("weekly-review.rhythm_cell", { day: weekdayText(d.date), hour: hourText(h), count: n })}
-              className={`h-4 rounded ${n ? "bg-accent" : "bg-inset"}`} style={n ? { opacity: 0.25 + (0.75 * n) / top } : undefined} />;
+              className={`h-5 rounded sm:h-7 ${n ? "bg-accent" : "bg-inset"}`} style={n ? { opacity: 0.25 + (0.75 * n) / top } : undefined} />;
           })}
         </div>
       ))}
       <div style={grid} aria-hidden>
         <span />
-        {HOURS.map((h) => <span key={h} className="text-label text-ink-3">{h % 6 === 0 ? hourText(h) : ""}</span>)}
+        {HOURS.map((h) => <span key={h} className="whitespace-nowrap text-meta text-ink-3">{h % 6 === 0 ? hourText(h) : ""}</span>)}
       </div>
     </div>
   );
@@ -201,9 +201,10 @@ function unitText(m: WeeklyReviewMeasure): string {
   return String(m.value);
 }
 
+/** The window as its dates, the last inclusive: the day of the window's last instant (`to` is exclusive). */
 function windowText(from: string, to: string): string {
   const f = new Date(from);
-  const e = new Date(to);
+  const e = new Date(new Date(to).getTime() - 1);
   if (Number.isNaN(f.getTime()) || Number.isNaN(e.getTime())) return "";
   const day = new Intl.DateTimeFormat(formatLocale(), { month: "short", day: "numeric" });
   return t("weekly-review.window", { from: day.format(f), to: day.format(e) });
