@@ -761,6 +761,9 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		if execution.ConfigDir != "" {
 			return "", errors.New(assistantwire.ConfigDirClaudeOnly)
 		}
+		if !execution.Orchestrator.Empty() && (onRuntime == nil || onRuntime.agent() != agyAgent) {
+			return "", errors.New("orchestrator settings require an Antigravity runtime")
+		}
 		if id != "" && (onRuntime == nil || !runs) && !(runs && launcher == "") { // another kind of agent than its own
 			return "", errors.New("换到另一种 Agent 需要新建对话")
 		}
@@ -773,8 +776,12 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		if eff == "" {
 			eff = execution.Effort
 		}
+		ctx = withRuntimeOrchestrator(ctx, execution.Orchestrator)
 		superviseRoundFrom(ctx).set(roundKept, roundWhyUnsupported) // a runtime keeps its own context (assistant_round.go)
 		return n.assistantSendRuntime(ctx, onRuntime, id, cwd, rl, text, images, mode, execution.Public, execution.Strict, callerModeExplicit, selected, previousStopAt, execution.Model, eff, policy)
+	}
+	if !execution.Orchestrator.Empty() {
+		return "", errors.New("orchestrator settings require an Antigravity runtime")
 	}
 	if len(options) == 0 || (execution.Fingerprint == "" && execution.Model == "") {
 		if launcher == "" || launcher == st.Launcher {
@@ -1959,12 +1966,21 @@ func (p *assistantProc) effortNeedsRestartLocked(effort string) bool {
 // rememberTasks keeps a conversation's running background tasks in the session state (the hub's Postgres), so a
 // node restart — which kills them with their process — can tell the conversation what it lost (recoverAssistantTasks).
 func (n *Node) rememberTasks(id string, tasks []string) {
-	st, ok := n.state.get(id)
-	if !ok || slices.Equal(st.Tasks, tasks) || (len(st.Tasks) == 0 && len(tasks) == 0) {
-		return
-	}
-	st.Tasks = tasks
-	n.state.put(id, st)
+	n.mu.Lock()
+	process := n.procs[id]
+	n.mu.Unlock()
+	n.state.update(id, func(st *sessionState) bool {
+		cwd, launcher := st.Cwd, st.Launcher
+		if process != nil {
+			st.Cwd = cmp.Or(st.Cwd, process.cwd)
+			st.Launcher = cmp.Or(st.Launcher, process.launcher)
+		}
+		if slices.Equal(st.Tasks, tasks) && st.Cwd == cwd && st.Launcher == launcher {
+			return false
+		}
+		st.Tasks = tasks
+		return true
+	})
 }
 
 // recoverAssistantTasks runs once the session state is loaded: conversations whose background tasks or monitors
