@@ -229,6 +229,8 @@ func (g superviseSignal) userLevel() bool {
 		sigUndecidable, sigDeliveryHold, sigOwnerCannot, sigNeedsUserExternalInfo,
 		sigParkDecided, sigParkedDue, sigFailed, sigInterrupted, sigOrphaned, sigTimedOut, sigAllStopped:
 		return true
+	case sigStalled:
+		return g.reportedBlock()
 	case sigReport:
 		return g.Report == upReportQuestion || g.Report == upReportBlocked || g.Report == upReportDone
 	case sigCheck:
@@ -1350,11 +1352,20 @@ func watchSignals(t Todo, agents []proto.Session, now time.Time, groups ...super
 			return nil
 		}
 		return []superviseSignal{{Todo: t.ID, Kind: sigReview, Key: reviewKey(v)}}
-	case reviewParked: // nothing until its time, then that it came (parked.go)
+	case reviewParked:
+		signals := parkFollowUpSignals(t, now)
 		if g, ok := parkedDueSignal(t, now); ok {
-			return []superviseSignal{g}
+			signals = append(signals, g)
 		}
-		return nil
+		return signals
+	}
+	if b := t.stoppedRuntimeBlock(agents); b != nil && !b.Due.IsZero() && v.state(t) != reviewNeedsUser {
+		if !now.Before(b.Due) {
+			return []superviseSignal{b.stalledSignal(t, now)}
+		}
+		if len(currentTaskAgents(agents, supersededAgents(t, agents))) == 1 {
+			return nil // this worker has a bounded recheck already
+		}
 	}
 	group := superviseGroup{tasks: []Todo{t}, sessions: agents}
 	if len(groups) > 0 {
@@ -1563,7 +1574,9 @@ func (s *Service) superviseWatch(ctx context.Context, now time.Time) {
 		allStopped := false
 		stalled := map[string]bool{}
 		for _, g := range watchSignals(t, agents, now, group) {
-			s.projectReviewStall(ctx, g, agents)
+			if !g.reportedBlock() {
+				s.projectReviewStall(ctx, g, agents)
+			}
 			allStopped = allStopped || g.Kind == sigAllStopped
 			stalled[g.Session] = stalled[g.Session] || g.Kind == sigStalled
 			if g.Kind == sigStalled {
