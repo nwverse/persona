@@ -179,6 +179,9 @@ func (s *Service) view(ctx context.Context) (syncView, error) {
 	}
 	allScopes := larksyncwire.ScopesFor(larksyncwire.TierFull)
 	for i := range v.Bots {
+		if v.Bots[i].Approval == larksyncwire.ApprovalDegraded && st.botScopesVerified(v.Bots[i].BotID) {
+			v.Bots[i].Approval = larksyncwire.ApprovalReady
+		}
 		set := botMissing[v.Bots[i].BotID]
 		if len(set) == 0 {
 			continue

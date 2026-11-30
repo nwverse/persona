@@ -438,6 +438,7 @@ func (s *Service) adopt(ctx context.Context, botID, pending, tier string, app la
 		b.Health, b.LastError, b.Failures, b.RemindedDays = larksyncwire.HealthOK, "", 0, nil
 		b.NextRunAt = now
 		b.NextIMRunAt = now
+		st.clearDegradedIfVerified(botID)
 		return nil
 	})
 	if err != nil {
