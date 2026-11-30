@@ -1,11 +1,51 @@
 import { describe, expect, it } from "vitest";
 import fixture from "../../../spec/fixtures/entries/cases.json";
 import { assistantEntries, decisionLaterKey, needsYouBySupervisor, taskRequestRouting, type NeedsYouItem } from "./assistant-entries";
-import { triageTodos } from "./todo-triage";
+import { ownerBadge, triageTodos } from "./todo-triage";
 import { makeSessionLookup } from "./todos";
 import type { FeedItem, TaskPlan } from "./feed";
 import type { Todo } from "./todos";
 import type { Interaction, Session } from "./types";
+
+it("keeps a closed to-do with a stale Needs you view out of the tray", () => {
+  const at = "2026-11-10T08:00:00Z";
+  const closed: Todo = {
+    id: "closed", title: "Finished task", origin: "main", created_at: at, updated_at: at, done_at: at, agents: [],
+    view: { phase: "needs_you", section: "needs_you", reason: "owner_decides", rank: 0 },
+  };
+  const got = assistantEntries({ conversation: "main", main: "main", todos: [closed], sessions: [], interactions: [], plans: {}, feed: [], now: Date.parse(at) });
+  expect(got.needsYou).toEqual([]);
+  expect(got.verify).toEqual([]);
+  expect(got.running).toEqual([]);
+});
+
+it("keeps an actionable failed start in Needs you despite done_at", () => {
+  const at = "2026-11-10T08:00:00Z";
+  const failed: Todo = {
+    id: "failed", title: "Start the worker", origin: "main", created_at: at, updated_at: at, done_at: at, agents: [],
+    start_error: "The computer is offline",
+    view: { phase: "needs_you", section: "needs_you", reason: "failed_start", rank: 0 },
+  };
+  const got = assistantEntries({ conversation: "main", main: "main", todos: [failed], sessions: [], interactions: [], plans: {}, feed: [], now: Date.parse(at) });
+  expect(got.needsYou.map((item) => item.key)).toEqual(["task:failed"]);
+});
+
+it("does not let a closed parent's stale view hide its open child from the tray or badge", () => {
+  const at = "2026-11-10T08:00:00Z";
+  const parent: Todo = {
+    id: "parent", title: "Closed parent", origin: "main", created_at: at, updated_at: at, done_at: at, agents: [],
+    view: { phase: "needs_you", section: "needs_you", reason: "owner_decides", rank: 0 },
+  };
+  const child: Todo = {
+    id: "child", title: "Open child", origin: "main", part_of: parent.id, created_at: at, updated_at: at, agents: [],
+    ask: { verdict: "Choose the next step", outcome: "decide", asked_at: at },
+    view: { phase: "needs_you", section: "needs_you", reason: "owner_decides", rank: 1 },
+  };
+  const todos = [parent, child];
+  const got = assistantEntries({ conversation: "main", main: "main", todos, sessions: [], interactions: [], plans: {}, feed: [], now: Date.parse(at) });
+  expect(got.needsYou.map((item) => item.key)).toEqual(["task:child"]);
+  expect([...ownerBadge(todos, undefined, Date.parse(at))]).toEqual(["child"]);
+});
 
 it("keeps an Agent interaction on a verifying task under its original conversation in Main", () => {
   const at = "2026-11-10T08:00:00Z";
