@@ -7,7 +7,7 @@
 // go through POST /todos/{id}/accept (lib/feed acceptBrief), as the recommendation's OK always did; a written answer uses
 // the decision's ask or routed answer on an older hub (DecisionReply).
 import { openTask } from "../../lib/handoff";
-import { useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { t } from "../../i18n";
 import { ApiError, errorText } from "../../lib/api";
 import { EvidenceLink } from "./EvidenceLink";
@@ -107,10 +107,15 @@ export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, onAnsw
   const options = askOptions(ask);
   const responses = askResponses(ask);
   const [answering, setAnswering] = useState<Answering>({ state: "idle" });
-  const [replyBusy, setReplyBusy] = useState(false);
+  const [replyBusyRound, setReplyBusyRound] = useState<string | null>(null);
   const [replyUncertainRound, setReplyUncertainRound] = useState<string | null>(null);
   const [replyActive, setReplyActive] = useState(false);
+  const [pointerInActions, setPointerInActions] = useState(false);
+  const holdingPointer = useRef(false);
+  const releaseFrame = useRef<number | null>(null);
+  const clearPointerHold = useRef<() => void>(() => {});
   const [replyDoneRound, setReplyDoneRound] = useState<string | null>(null);
+  const replyBusy = replyBusyRound === ask.asked_at;
   const replyUncertain = replyUncertainRound === ask.asked_at;
   const replyDone = replyDoneRound === ask.asked_at;
   const [blocker, setBlocker] = useState<Blocker>();
@@ -125,6 +130,43 @@ export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, onAnsw
   const busy = answering.state === "busy";
   const disabled = busy || blocked || replyBusy || replyUncertain;
   const open = () => openTask(todo.id);
+
+  // Hold sticky off while a pointer press started inside the unstuck action area so textarea blur on mousedown
+  // never jumps sibling buttons away before mouseup/click completes.
+  const holdStickyDuringPointer = () => {
+    if (!footer || (!replyActive && !holdingPointer.current)) return;
+    if (releaseFrame.current !== null) {
+      cancelAnimationFrame(releaseFrame.current);
+      releaseFrame.current = null;
+    }
+    if (holdingPointer.current) return;
+    holdingPointer.current = true;
+    setPointerInActions(true);
+    const scheduleRelease = () => {
+      if (releaseFrame.current !== null) return;
+      releaseFrame.current = requestAnimationFrame(() => {
+        clearPointerHold.current();
+        setPointerInActions(false);
+      });
+    };
+    const detach = () => {
+      window.removeEventListener("pointerup", scheduleRelease, true);
+      window.removeEventListener("pointercancel", scheduleRelease, true);
+      window.removeEventListener("mouseup", scheduleRelease, true);
+      window.removeEventListener("blur", scheduleRelease);
+      if (releaseFrame.current !== null) {
+        cancelAnimationFrame(releaseFrame.current);
+        releaseFrame.current = null;
+      }
+      holdingPointer.current = false;
+    };
+    clearPointerHold.current = detach;
+    window.addEventListener("pointerup", scheduleRelease, true);
+    window.addEventListener("pointercancel", scheduleRelease, true);
+    window.addEventListener("mouseup", scheduleRelease, true);
+    window.addEventListener("blur", scheduleRelease);
+  };
+  useEffect(() => () => clearPointerHold.current(), []);
 
   const answer = (key: string, body: AskAnswer, done: string) => {
     if (disabled || admitted.current || answering.state !== "idle") return;
@@ -235,7 +277,11 @@ export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, onAnsw
           )}
         </div>
       )}
-      <div className={cx("flex min-w-0 flex-col gap-1.5", Boolean(footer) && !replyActive && "sticky -bottom-2.5 bg-field")}>
+      <div
+        onPointerDownCapture={holdStickyDuringPointer}
+        onMouseDownCapture={holdStickyDuringPointer}
+        className={cx("flex min-w-0 flex-col gap-1.5", Boolean(footer) && !replyActive && !pointerInActions && "sticky -bottom-2.5 bg-field")}
+      >
       {answering.state === "done" ? (
         <p data-decision-done className="truncate text-[12.5px] text-ink-2" title={answering.text}>
           {answering.text}
@@ -276,12 +322,14 @@ export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, onAnsw
               ask={ask}
               target={replyTarget}
               admission={admitted}
-              disabled={busy || blocked}
+              disabled={busy || (blocked && !replyBusy)}
               onBusyChange={(next) => {
-                setReplyBusy(next);
+                setReplyBusyRound((prev) => (next ? ask.asked_at : prev === ask.asked_at ? null : prev));
                 onBusyChange?.(next);
               }}
-              onUncertainChange={(next) => setReplyUncertainRound(next ? ask.asked_at : null)}
+              onUncertainChange={(next) =>
+                setReplyUncertainRound((prev) => (next ? ask.asked_at : prev === ask.asked_at ? null : prev))
+              }
               onActiveChange={setReplyActive}
               onFocus={() => setBlocker(undefined)}
               onAnswered={() => {

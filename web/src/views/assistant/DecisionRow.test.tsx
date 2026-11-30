@@ -15,6 +15,7 @@ import { storedValue } from "../../lib/compatibility";
 import { getQuotes, parseQuote, setQuotes, splitQuote, storeDraft, withQuoteBlock } from "../../lib/drafts";
 import { getState, putTodo, refresh, refreshTodos, reset } from "../../lib/store";
 import type { Todo, TodoAsk } from "../../lib/todos";
+import { DecisionRow } from "./DecisionRow";
 import { AssistantActionBar } from "./Tasks";
 import * as atoms from "../../ui/atoms";
 
@@ -375,15 +376,21 @@ describe("a decision in the Needs you tray", () => {
     const send = row().querySelector<HTMLButtonElement>('[data-decision-reply] button[type="submit"]')!;
     expect(send.disabled).toBe(true);
     act(() => {
+      input.focus();
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(input, "  Roll out on Thursday instead.  ");
       input.dispatchEvent(new Event("input", { bubbles: true }));
     });
     expect(send.disabled).toBe(false);
     expect(send.className).toContain("bg-ink");
     const firstOption = optionButtons()[0];
+    const footerButtons = () => [...row().querySelectorAll<HTMLButtonElement>("[data-decision-actions] button")];
     act(() => { send.click(); send.click(); firstOption.click(); });
     expect(row().querySelector("[role=status]")?.textContent).toBe(t("assistant-decisionrow.reply_sending"));
+    expect(input.disabled).toBe(false);
+    expect(input.readOnly).toBe(true);
+    expect(document.activeElement).toBe(input);
     expect(optionButtons().every((button) => button.disabled)).toBe(true);
+    expect(footerButtons().every((button) => button.disabled)).toBe(true);
     expect(posts).toEqual([{
       path: `/api/v1/assistant/conversations/${conversation}/route`,
       body: { todo_id: todo.id, asked_at: at, text: "Roll out on Thursday instead." },
@@ -391,26 +398,39 @@ describe("a decision in the Needs you tray", () => {
     await act(async () => release());
     expect(row().querySelector("[data-decision-done]")?.textContent).toBe(t("assistant-decisionrow.answer_recorded"));
     expect(optionButtons()).toEqual([]);
+    // Settled custom reply keeps footer actions disabled until the list refresh removes the row.
+    expect(footerButtons().every((button) => button.disabled)).toBe(true);
     expect(opened()).toBe("/todos");
     expect(getFeedState().routes[conversation]).toBe("another-task");
     expect(getPanel()).toBeNull();
   });
 
-  it("keeps the text and the current page after the hub refuses the reply", async () => {
+  it("keeps the text, focus, and the current page after the hub refuses the reply", async () => {
     setAgentOpenMode("page");
     await mount();
     status = 502;
     refusal = { code: "node_unreachable", delivered: "none", error: "The computer is offline" };
+    let release!: () => void;
+    postGate = new Promise<void>((done) => { release = done; });
     const input = row().querySelector<HTMLTextAreaElement>("[data-decision-reply] textarea")!;
     act(() => {
+      input.focus();
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(input, "Pause the rollout.");
       input.dispatchEvent(new Event("input", { bubbles: true }));
     });
     const send = row().querySelector<HTMLButtonElement>('[data-decision-reply] button[type="submit"]')!;
-    await act(async () => send.click());
+    act(() => send.click());
+    expect(input.disabled).toBe(false);
+    expect(input.readOnly).toBe(true);
+    expect(document.activeElement).toBe(input);
+    await act(async () => release());
     expect(input.value).toBe("Pause the rollout.");
+    expect(input.disabled).toBe(false);
+    expect(input.readOnly).toBe(false);
+    expect(document.activeElement).toBe(input);
     expect(send.disabled).toBe(false);
     expect(optionButtons().every((button) => !button.disabled)).toBe(true);
+    expect([...row().querySelectorAll<HTMLButtonElement>("[data-decision-actions] button")].every((button) => !button.disabled)).toBe(true);
     expect(row().querySelector("[role=alert]")?.textContent).toBe(t("assistant-decisionrow.failed", { error: t("lib-api.computer_offline") }));
     expect(opened()).toBe("/");
     expect(getPanel()).toBeNull();
@@ -486,9 +506,17 @@ describe("a decision in the Needs you tray", () => {
     await act(async () => row().querySelector<HTMLButtonElement>('[data-decision-reply] button[type="submit"]')!.click());
     expect(row().querySelector("[data-decision-done]")?.textContent).toBe(t("assistant-brief.handled"));
     expect(optionButtons()).toEqual([]);
+    expect([...row().querySelectorAll<HTMLButtonElement>("[data-decision-actions] button")].every((button) => button.disabled)).toBe(true);
   });
 
-  it("releases the sticky footer wrapper while the inline composer is active", async () => {
+  it("releases the sticky footer wrapper while the inline composer is active and holds sticky off across sibling button pointerdown", async () => {
+    const frames: FrameRequestCallback[] = [];
+    vi.stubGlobal("requestAnimationFrame", vi.fn((cb: FrameRequestCallback) => {
+      frames.push(cb);
+      return frames.length;
+    }));
+    vi.stubGlobal("cancelAnimationFrame", vi.fn());
+
     await mount();
     const input = row().querySelector<HTMLTextAreaElement>("[data-decision-reply] textarea")!;
     const wrapper = input.closest("[data-decision-reply]")!.parentElement!;
@@ -498,11 +526,92 @@ describe("a decision in the Needs you tray", () => {
       input.dispatchEvent(new FocusEvent("focus", { bubbles: true }));
     });
     expect(wrapper.className).not.toContain("sticky");
+
+    // Plain blur outside the action area restores sticky immediately.
     act(() => {
       input.blur();
       input.dispatchEvent(new FocusEvent("blur", { bubbles: true }));
     });
     expect(wrapper.className).toContain("sticky");
+
+    // Refocus, then press a sibling button in the action area: textarea blurs before mouseup/click,
+    // and sticky must stay off so the button cannot jump away before the click completes.
+    act(() => {
+      input.focus();
+      input.dispatchEvent(new FocusEvent("focus", { bubbles: true }));
+    });
+    expect(wrapper.className).not.toContain("sticky");
+    const firstOption = optionButtons()[0];
+    act(() => {
+      firstOption.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+      input.blur();
+      input.dispatchEvent(new FocusEvent("blur", { bubbles: true }));
+    });
+    expect(wrapper.className).not.toContain("sticky");
+
+    // Releasing the mouse schedules sticky restoration on the next animation frame (after click).
+    act(() => {
+      window.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+    });
+    expect(wrapper.className).not.toContain("sticky");
+
+    const pending = frames.splice(0);
+    expect(pending.length).toBeGreaterThan(0);
+    act(() => {
+      for (const cb of pending) cb(16);
+    });
+    expect(wrapper.className).toContain("sticky");
+  });
+
+  it("does not let an in-flight custom reply from an earlier round freeze the next round on the same DecisionRow", async () => {
+    const AT_2 = "2026-11-11T09:00:00Z";
+    const resolvers: Array<(res: Response) => void> = [];
+    vi.stubGlobal("fetch", vi.fn((_url: string, init?: RequestInit) => {
+      if (init?.method === "POST") {
+        return new Promise<Response>((resolve) => { resolvers.push(resolve); });
+      }
+      return Promise.resolve(new Response(JSON.stringify({ todos: [] }), { headers: { "Content-Type": "application/json" } }));
+    }));
+
+    host = document.createElement("div");
+    document.body.append(host);
+    root = createRoot(host);
+    todo = { id: "decision-direct", title: "Direct task", origin: conversation, created_at: at, updated_at: at };
+    const admission = { current: false };
+    const onBusyChange = vi.fn();
+
+    act(() => root.render(
+      <DecisionRow todo={todo} ask={decision} admission={admission} onBusyChange={onBusyChange} />,
+    ));
+
+    const input1 = host.querySelector<HTMLTextAreaElement>("[data-decision-reply] textarea")!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(input1, "Round 1 reply");
+      input1.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    act(() => host.querySelector<HTMLButtonElement>('[data-decision-reply] button[type="submit"]')!.click());
+    expect(admission.current).toBe(true);
+    expect(onBusyChange).toHaveBeenLastCalledWith(true);
+
+    // Switch ask round on the same DecisionRow without re-keying DecisionRow.
+    act(() => root.render(
+      <DecisionRow todo={todo} ask={{ ...decision, asked_at: AT_2 }} admission={admission} onBusyChange={onBusyChange} />,
+    ));
+
+    expect(admission.current).toBe(false);
+    expect(onBusyChange).toHaveBeenLastCalledWith(false);
+    const buttons2 = [...host.querySelectorAll<HTMLElement>("[data-decision-option]")].map((s) => s.closest("button")!);
+    expect(buttons2.every((b) => !b.disabled)).toBe(true);
+    const input2 = host.querySelector<HTMLTextAreaElement>("[data-decision-reply] textarea")!;
+    expect(input2.disabled).toBe(false);
+    expect(input2.readOnly).toBe(false);
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(input2, "Round 2 reply");
+      input2.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    act(() => host.querySelector<HTMLButtonElement>('[data-decision-reply] button[type="submit"]')!.click());
+    expect(resolvers).toHaveLength(2);
+    expect(admission.current).toBe(true);
   });
 
   it("falls back to todo:decision@<asked_at> when origin and view are absent on a todo_asks-capable hub", async () => {

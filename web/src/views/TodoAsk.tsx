@@ -228,9 +228,10 @@ export function TodoAskPanel({ todo, todosV2, hideBriefingMark, ...controls }: T
 function AskPanel({ todo, ask, onOpenConversation, ...controls }: TodoAskPanelProps & { ask: TodoAsk }) {
   const admission = useRef(false);
   const { taking, take } = useTakeAsk(todo, ask, controls, admission);
-  const [replyBusy, setReplyBusy] = useState(false);
+  const [replyBusyRound, setReplyBusyRound] = useState<string | null>(null);
   const [replyUncertainRound, setReplyUncertainRound] = useState<string | null>(null);
   const [replyDoneRound, setReplyDoneRound] = useState<string | null>(null);
+  const replyBusy = replyBusyRound === ask.asked_at;
   const replyUncertain = replyUncertainRound === ask.asked_at;
   const replyDone = replyDoneRound === ask.asked_at;
   const replyId = useId();
@@ -284,8 +285,12 @@ function AskPanel({ todo, ask, onOpenConversation, ...controls }: TodoAskPanelPr
             target={target}
             admission={admission}
             disabled={taking === "busy"}
-            onBusyChange={setReplyBusy}
-            onUncertainChange={(next) => setReplyUncertainRound(next ? ask.asked_at : null)}
+            onBusyChange={(next) =>
+              setReplyBusyRound((prev) => (next ? ask.asked_at : prev === ask.asked_at ? null : prev))
+            }
+            onUncertainChange={(next) =>
+              setReplyUncertainRound((prev) => (next ? ask.asked_at : prev === ask.asked_at ? null : prev))
+            }
             onAnswered={() => {
               setReplyDoneRound(ask.asked_at);
               controls.onAnswered?.(ask.asked_at);

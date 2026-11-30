@@ -7,7 +7,7 @@ import { ApiError, errorText } from "../../lib/api";
 import { COMPOSITION_TAIL_MS } from "../../lib/ime";
 import { getState, reset } from "../../lib/store";
 import type { TodoAsk } from "../../lib/todos";
-import { DecisionReply, decisionReplyTarget, type ReplyTodo } from "./DecisionReply";
+import { DecisionReply, decisionReplyTarget, sameAskRound, type ReplyTodo } from "./DecisionReply";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -146,6 +146,26 @@ describe("decisionReplyTarget", () => {
 
     Object.assign(getState() as unknown as Record<string, unknown>, { features: ["todo_asks"] });
     expect(decisionReplyTarget(standalone, ASK)).toEqual({ askId: `todo:decision@${AT}` });
+  });
+
+  it("rejects whitespace-only asked_at and trims surrounding whitespace in fallback targets", () => {
+    const standalone = makeTodo({ origin: undefined, view: undefined });
+    expect(decisionReplyTarget(standalone, { ...ASK, asked_at: "   " }, true)).toBeUndefined();
+    expect(decisionReplyTarget(standalone, { ...ASK, asked_at: `  ${AT}  ` }, true)).toEqual({
+      askId: `todo:decision@${AT}`,
+    });
+  });
+
+  it("rejects calendar-rollover or invalid RFC3339 timestamps and accepts lowercase t/z and leap days", () => {
+    expect(sameAskRound("2026-02-29T00:00:00Z", "2026-03-01T00:00:00Z")).toBe(false);
+    expect(sameAskRound("2026-02-30T00:00:00Z", "2026-03-02T00:00:00Z")).toBe(false);
+    expect(sameAskRound("2026-04-31T00:00:00Z", "2026-05-01T00:00:00Z")).toBe(false);
+    expect(sameAskRound("2026-11-10T24:00:00Z", "2026-11-11T00:00:00Z")).toBe(false);
+    expect(sameAskRound("2026-11-10T08:00:00+25:00", "2026-11-09T07:00:00Z")).toBe(false);
+
+    expect(sameAskRound("2024-02-29T00:00:00Z", "2024-02-29T08:00:00+08:00")).toBe(true);
+    expect(sameAskRound("2026-11-10t08:00:00z", "2026-11-10T08:00:00Z")).toBe(true);
+    expect(sameAskRound("2026-11-10t16:00:00+08:00", "2026-11-10T08:00:00.000z")).toBe(true);
   });
 });
 
@@ -353,5 +373,246 @@ describe("DecisionReply keyboard, IME safety, and error handling", () => {
     expect(host.querySelector("[role=alert]")?.textContent).toBe(
       t("assistant-decisionrow.failed", { error: errorText(new ApiError(502, "Agent unavailable", { code: "accept_not_taken" })) }),
     );
+  });
+
+  it("resets round state, releases its own lock, and ignores stale completions on round switch", async () => {
+    const AT_2 = "2026-11-11T09:00:00Z";
+    const resolvers: Array<(res: Response) => void> = [];
+    const rejecters: Array<(err: unknown) => void> = [];
+    vi.stubGlobal("fetch", vi.fn((_url: string, init?: RequestInit) => {
+      if (init?.method === "POST") {
+        return new Promise<Response>((resolve, reject) => {
+          resolvers.push(resolve);
+          rejecters.push(reject);
+        });
+      }
+      return Promise.resolve(new Response(JSON.stringify({ todos: [] }), { headers: { "Content-Type": "application/json" } }));
+    }));
+
+    const admission = { current: false };
+    const onBusyChange = vi.fn();
+    const onAnswered = vi.fn();
+    const onUncertainChange = vi.fn();
+    const todo = makeTodo();
+
+    act(() => root.render(
+      <DecisionReply
+        id="reply-epoch"
+        todo={todo}
+        ask={ASK}
+        target={{ conversation: "conv-main" }}
+        admission={admission}
+        onBusyChange={onBusyChange}
+        onAnswered={onAnswered}
+        onUncertainChange={onUncertainChange}
+      />,
+    ));
+
+    const textarea = host.querySelector<HTMLTextAreaElement>("[data-decision-reply] textarea")!;
+    setTextarea(textarea, "Round 1 reply");
+    act(() => host.querySelector<HTMLButtonElement>('button[type="submit"]')!.click());
+    expect(admission.current).toBe(true);
+    expect(onBusyChange).toHaveBeenLastCalledWith(true);
+
+    // Switch ask round on the same instance while round 1 is still in flight.
+    act(() => root.render(
+      <DecisionReply
+        id="reply-epoch"
+        todo={todo}
+        ask={{ ...ASK, asked_at: AT_2 }}
+        target={{ conversation: "conv-main" }}
+        admission={admission}
+        onBusyChange={onBusyChange}
+        onAnswered={onAnswered}
+        onUncertainChange={onUncertainChange}
+      />,
+    ));
+
+    expect(admission.current).toBe(false);
+    expect(onBusyChange).toHaveBeenLastCalledWith(false);
+    const textarea2 = host.querySelector<HTMLTextAreaElement>("[data-decision-reply] textarea")!;
+    expect(textarea2.value).toBe("");
+    expect(textarea2.readOnly).toBe(false);
+
+    // Submit round 2 while round 1 is still pending.
+    setTextarea(textarea2, "Round 2 reply");
+    act(() => host.querySelector<HTMLButtonElement>('button[type="submit"]')!.click());
+    expect(resolvers).toHaveLength(2);
+    expect(admission.current).toBe(true);
+    expect(onBusyChange).toHaveBeenLastCalledWith(true);
+
+    // Stale round 1 resolves: must not settle round 2, fire callbacks, or clear round 2's admission lock.
+    resolvers[0](new Response(JSON.stringify({ item: { id: "r1" } }), { headers: { "Content-Type": "application/json" } }));
+    await flush();
+    expect(onAnswered).not.toHaveBeenCalled();
+    expect(onUncertainChange).not.toHaveBeenCalled();
+    expect(host.querySelector("[data-decision-done]")).toBeNull();
+    expect(admission.current).toBe(true);
+    expect(onBusyChange).toHaveBeenLastCalledWith(true);
+
+    // Round 2 resolves: settles cleanly and keeps admission held until unmount.
+    resolvers[1](new Response(JSON.stringify({ item: { id: "r2" } }), { headers: { "Content-Type": "application/json" } }));
+    await flush();
+    expect(onAnswered).toHaveBeenCalledTimes(1);
+    expect(host.querySelector("[data-decision-done]")?.textContent).toBe(t("assistant-decisionrow.answer_recorded"));
+    expect(admission.current).toBe(true);
+    expect(onBusyChange).toHaveBeenLastCalledWith(true);
+
+    // Unmount cleans up the settled lock so a shared parent admission cannot stay stuck.
+    act(() => root.unmount());
+    expect(admission.current).toBe(false);
+    expect(onBusyChange).toHaveBeenLastCalledWith(false);
+    expect(onUncertainChange).not.toHaveBeenCalled();
+  });
+
+  it("ignores stale rejection after unmount without clearing a newer owner's admission lock", async () => {
+    let rejectReq!: (err: unknown) => void;
+    vi.stubGlobal("fetch", vi.fn((_url: string, init?: RequestInit) => {
+      if (init?.method === "POST") {
+        return new Promise<Response>((_resolve, reject) => { rejectReq = reject; });
+      }
+      return Promise.resolve(new Response(JSON.stringify({ todos: [] }), { headers: { "Content-Type": "application/json" } }));
+    }));
+
+    const admission = { current: false };
+    const onBusyChange = vi.fn();
+    const onAnswered = vi.fn();
+    const onUncertainChange = vi.fn();
+
+    act(() => root.render(
+      <DecisionReply
+        id="reply-unmount"
+        todo={makeTodo()}
+        ask={ASK}
+        target={{ conversation: "conv-main" }}
+        admission={admission}
+        onBusyChange={onBusyChange}
+        onAnswered={onAnswered}
+        onUncertainChange={onUncertainChange}
+      />,
+    ));
+
+    const textarea = host.querySelector<HTMLTextAreaElement>("[data-decision-reply] textarea")!;
+    setTextarea(textarea, "Pending before unmount");
+    act(() => host.querySelector<HTMLButtonElement>('button[type="submit"]')!.click());
+    expect(admission.current).toBe(true);
+
+    act(() => root.unmount());
+    expect(admission.current).toBe(false);
+    expect(onBusyChange).toHaveBeenLastCalledWith(false);
+
+    // Another action acquires the shared admission lock before the old request fails.
+    admission.current = true;
+    rejectReq(new TypeError("Failed to fetch"));
+    await flush();
+
+    expect(admission.current).toBe(true);
+    expect(onAnswered).not.toHaveBeenCalled();
+    expect(onUncertainChange).not.toHaveBeenCalled();
+  });
+
+  it("scrolls the textarea into view on focus and cancels pending rAF follow-up on blur", () => {
+    const frames: FrameRequestCallback[] = [];
+    vi.stubGlobal("requestAnimationFrame", vi.fn((cb: FrameRequestCallback) => {
+      frames.push(cb);
+      return frames.length;
+    }));
+    const cancelSpy = vi.fn();
+    vi.stubGlobal("cancelAnimationFrame", cancelSpy);
+
+    act(() => root.render(
+      <DecisionReply
+        id="reply-scroll"
+        todo={makeTodo()}
+        ask={ASK}
+        target={{ conversation: "conv-main" }}
+      />,
+    ));
+
+    const textarea = host.querySelector<HTMLTextAreaElement>("[data-decision-reply] textarea")!;
+    const scrollIntoView = vi.fn();
+    textarea.scrollIntoView = scrollIntoView;
+
+    act(() => {
+      textarea.focus();
+      textarea.dispatchEvent(new FocusEvent("focus", { bubbles: true }));
+    });
+    expect(scrollIntoView).toHaveBeenCalledWith({ block: "nearest" });
+    expect(frames).toHaveLength(1);
+
+    // While still focused, the post-paint rAF follow-up runs scrollIntoView once more.
+    act(() => frames[0](16));
+    expect(scrollIntoView).toHaveBeenCalledTimes(2);
+
+    // Focusing again then blurring cancels the scheduled rAF follow-up.
+    act(() => {
+      textarea.blur();
+      textarea.dispatchEvent(new FocusEvent("blur", { bubbles: true }));
+    });
+    act(() => {
+      textarea.focus();
+      textarea.dispatchEvent(new FocusEvent("focus", { bubbles: true }));
+    });
+    act(() => {
+      textarea.blur();
+      textarea.dispatchEvent(new FocusEvent("blur", { bubbles: true }));
+    });
+    expect(cancelSpy).toHaveBeenCalledWith(2);
+  });
+
+  it("adds border-box height, preserves scrollTop on long drafts, and skips 0px collapse during IME composition", () => {
+    act(() => root.render(
+      <DecisionReply
+        id="reply-resize"
+        todo={makeTodo()}
+        ask={ASK}
+        target={{ conversation: "conv-main" }}
+      />,
+    ));
+
+    const textarea = host.querySelector<HTMLTextAreaElement>("[data-decision-reply] textarea")!;
+    let mockScrollHeight = 54;
+    let mockClientHeight = 32;
+    let mockOffsetHeight = 34; // 2px border
+    Object.defineProperty(textarea, "scrollHeight", { configurable: true, get: () => mockScrollHeight });
+    Object.defineProperty(textarea, "clientHeight", { configurable: true, get: () => mockClientHeight });
+    Object.defineProperty(textarea, "offsetHeight", { configurable: true, get: () => mockOffsetHeight });
+
+    // Border (2px) is added to scrollHeight (54px -> 56px).
+    setTextarea(textarea, "Two lines\nof text");
+    expect(textarea.style.height).toBe("56px");
+
+    // Long draft past max height (112px) preserves scrollTop across measurement collapse.
+    mockScrollHeight = 180;
+    mockClientHeight = 110;
+    mockOffsetHeight = 112;
+    textarea.scrollTop = 42;
+    setTextarea(textarea, "Line 1\nLine 2\nLine 3\nLine 4\nLine 5\nLine 6");
+    expect(textarea.style.height).toBe("112px");
+    expect(textarea.scrollTop).toBe(42);
+
+    // During IME composition with content fitting inside clientHeight, height is never collapsed to 0px.
+    mockScrollHeight = 40;
+    mockClientHeight = 54;
+    mockOffsetHeight = 56;
+    const heightWrites: string[] = [];
+    const origDesc = Object.getOwnPropertyDescriptor(CSSStyleDeclaration.prototype, "height");
+    Object.defineProperty(textarea.style, "height", {
+      configurable: true,
+      get: () => origDesc?.get?.call(textarea.style) ?? "",
+      set: (v: string) => {
+        heightWrites.push(v);
+        origDesc?.set?.call(textarea.style, v);
+      },
+    });
+
+    act(() => { textarea.dispatchEvent(new Event("compositionstart", { bubbles: true })); });
+    setTextarea(textarea, "nihon");
+    expect(heightWrites).not.toContain("0px");
+
+    // Once composition ends, normal measurement runs and resizes cleanly.
+    act(() => { textarea.dispatchEvent(new Event("compositionend", { bubbles: true })); });
+    expect(heightWrites).toContain("0px");
+    expect(textarea.style.height).toBe("42px");
   });
 });

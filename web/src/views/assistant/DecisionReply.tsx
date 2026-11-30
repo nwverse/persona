@@ -13,19 +13,46 @@ import { Button } from "../../ui/atoms";
 export type ReplyTodo = Pick<Todo, "id" | "origin" | "manager" | "view"> & { title?: string };
 export type ReplyTarget = { askId: string } | { conversation: string };
 
-const RFC3339 = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:\d{2})$/i;
+const RFC3339 = /^(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(?:([Zz])|([+-])(\d{2}):(\d{2}))$/;
+const MAX_REPLY_HEIGHT = 112;
+
+function parseRFC3339(raw: string): { sec: number; frac: string } | undefined {
+  const m = RFC3339.exec(raw);
+  if (!m) return undefined;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const hour = Number(m[4]);
+  const minute = Number(m[5]);
+  const second = Number(m[6]);
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) return undefined;
+  let offsetMin = 0;
+  if (!m[8]) {
+    const offH = Number(m[10]);
+    const offM = Number(m[11]);
+    if (offH > 23 || offM > 59) return undefined;
+    offsetMin = (m[9] === "+" ? 1 : -1) * (offH * 60 + offM);
+  }
+  const utcMs = Date.UTC(year, month - 1, day, hour, minute, second);
+  const check = new Date(utcMs);
+  if (
+    check.getUTCFullYear() !== year ||
+    check.getUTCMonth() !== month - 1 ||
+    check.getUTCDate() !== day
+  ) {
+    return undefined;
+  }
+  return { sec: utcMs / 1000 - offsetMin * 60, frac: (m[7] ?? "").replace(/0+$/, "") };
+}
 
 /** Compare two ask round timestamps by exact instant (preserving sub-millisecond precision). */
-function sameAskRound(a?: string, b?: string): boolean {
+export function sameAskRound(a?: string, b?: string): boolean {
   if (!a || !b) return false;
   if (a === b) return true;
-  const ma = RFC3339.exec(a);
-  const mb = RFC3339.exec(b);
-  if (!ma || !mb) return false;
-  const secA = Date.parse(`${ma[1]}${ma[3]}`);
-  const secB = Date.parse(`${mb[1]}${mb[3]}`);
-  if (!Number.isFinite(secA) || secA !== secB) return false;
-  return (ma[2] ?? "").replace(/0+$/, "") === (mb[2] ?? "").replace(/0+$/, "");
+  const pa = parseRFC3339(a);
+  const pb = parseRFC3339(b);
+  if (!pa || !pb) return false;
+  return pa.sec === pb.sec && pa.frac === pb.frac;
 }
 
 export function decisionReplyTarget(
@@ -43,7 +70,8 @@ export function decisionReplyTarget(
   );
   if (projected) return { askId: projected.id };
   if (todo.origin) return { conversation: todo.origin };
-  if (supportsTodoAsks && ask.asked_at) return { askId: `todo:decision@${ask.asked_at}` };
+  const askedAt = ask.asked_at?.trim();
+  if (supportsTodoAsks && askedAt) return { askId: `todo:decision@${askedAt}` };
   return undefined;
 }
 
@@ -75,25 +103,76 @@ export function DecisionReply({
 }) {
   const ime = useComposition();
   const fieldRef = useRef<HTMLTextAreaElement>(null);
+  const roundKey = `${todo.id}\u0000${ask.asked_at}`;
+  const [scope, setScope] = useState<{ key: string; epoch: number }>(() => ({ key: roundKey, epoch: 1 }));
   const [draft, setDraft] = useState("");
   const [focused, setFocused] = useState(false);
   const [busy, setBusy] = useState(false);
   const [receipt, setReceipt] = useState("");
   const [error, setError] = useState("");
   const [uncertain, setUncertain] = useState(false);
+  if (scope.key !== roundKey) {
+    setScope({ key: roundKey, epoch: scope.epoch + 1 });
+    setDraft("");
+    setFocused(false);
+    setBusy(false);
+    setReceipt("");
+    setError("");
+    setUncertain(false);
+  }
   const ownAdmission = useRef(false);
   const sending = admission ?? ownAdmission;
+  const activeEpoch = useRef(0);
+  const requestSeq = useRef(0);
+  const ownedLock = useRef<{ epoch: number; seq: number; target: { current: boolean }; settled: boolean } | null>(null);
+  const reportedUncertain = useRef(false);
   const text = draft.trim();
   const active = !receipt && (focused || draft.length > 0 || busy || Boolean(error) || uncertain);
 
+  const onBusyChangeRef = useRef(onBusyChange);
+  const onUncertainChangeRef = useRef(onUncertainChange);
   const onActiveChangeRef = useRef(onActiveChange);
+  const onAnsweredRef = useRef(onAnswered);
   useLayoutEffect(() => {
+    onBusyChangeRef.current = onBusyChange;
+    onUncertainChangeRef.current = onUncertainChange;
     onActiveChangeRef.current = onActiveChange;
-  }, [onActiveChange]);
-  useEffect(() => {
+    onAnsweredRef.current = onAnswered;
+  }, [onBusyChange, onUncertainChange, onActiveChange, onAnswered]);
+
+  useLayoutEffect(() => {
+    activeEpoch.current = scope.epoch;
+    return () => {
+      activeEpoch.current = 0;
+      const held = ownedLock.current;
+      if (held && held.epoch === scope.epoch) {
+        ownedLock.current = null;
+        held.target.current = false;
+        onBusyChangeRef.current?.(false);
+      }
+      if (reportedUncertain.current) {
+        reportedUncertain.current = false;
+        onUncertainChangeRef.current?.(false);
+      }
+    };
+  }, [scope.epoch]);
+
+  useLayoutEffect(() => {
     onActiveChangeRef.current?.(active);
   }, [active]);
-  useEffect(() => () => onActiveChangeRef.current?.(false), []);
+  useLayoutEffect(() => () => onActiveChangeRef.current?.(false), []);
+
+  // Keep the focused input inside the scroll viewport after releasing sticky positioning.
+  useEffect(() => {
+    if (!focused) return;
+    fieldRef.current?.scrollIntoView?.({ block: "nearest" });
+    const frame = requestAnimationFrame(() => {
+      if (document.activeElement === fieldRef.current) {
+        fieldRef.current?.scrollIntoView?.({ block: "nearest" });
+      }
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [focused]);
 
   useLayoutEffect(() => {
     const el = fieldRef.current;
@@ -102,16 +181,37 @@ export function DecisionReply({
       el.style.height = "";
       return;
     }
-    el.style.height = "auto";
-    if (el.scrollHeight > 0) el.style.height = `${Math.min(el.scrollHeight, 112)}px`;
-  }, [draft]);
+    const border = Math.max(0, el.offsetHeight - el.clientHeight);
+    if (ime.composing) {
+      if (el.scrollHeight > el.clientHeight) {
+        el.style.height = `${Math.min(el.scrollHeight + border, MAX_REPLY_HEIGHT)}px`;
+      }
+      return;
+    }
+    const holder = el.parentElement;
+    const held = holder?.style.minHeight ?? "";
+    const holderHeight = holder?.getBoundingClientRect().height ?? 0;
+    if (holder && holderHeight > 0) holder.style.minHeight = `${holderHeight}px`;
+    const top = el.scrollTop;
+    el.style.height = "0px";
+    const measured = el.scrollHeight;
+    el.style.height = measured > 0 ? `${Math.min(measured + border, MAX_REPLY_HEIGHT)}px` : "";
+    el.scrollTop = top;
+    if (holder && holderHeight > 0) holder.style.minHeight = held;
+  }, [draft, ime.composing, scope.epoch]);
 
   const send = async () => {
-    if (!text || disabled || sending.current || receipt || uncertain) return;
-    sending.current = true;
+    const runEpoch = scope.epoch;
+    if (!text || disabled || sending.current || receipt || uncertain || activeEpoch.current !== runEpoch) return;
+    const runSeq = ++requestSeq.current;
+    const lockTarget = sending;
+    lockTarget.current = true;
+    ownedLock.current = { epoch: runEpoch, seq: runSeq, target: lockTarget, settled: false };
+    const isCurrent = () => activeEpoch.current === runEpoch && ownedLock.current?.seq === runSeq;
     setBusy(true);
     setError("");
-    onBusyChange?.(true);
+    onBusyChangeRef.current?.(true);
+    let settled = false;
     try {
       if ("askId" in target) {
         const owner = credentialOwner();
@@ -119,38 +219,54 @@ export function DecisionReply({
           method: "POST",
           headers: todo.manager ? { [MANAGER_HEADER]: todo.manager } : undefined,
           json: { text },
-          isAuthContextCurrent: () => credentialOwner() === owner,
+          isAuthContextCurrent: () => credentialOwner() === owner && isCurrent(),
         });
+        if (!isCurrent()) return;
+        settled = true;
+        if (ownedLock.current?.seq === runSeq) ownedLock.current.settled = true;
         setReceipt(t(result.delivered === "none" ? "assistant-brief.recorded_not_delivered" : "assistant-decisionrow.answer_recorded"));
-        onAnswered?.();
+        onAnsweredRef.current?.();
         void refreshTodos();
       } else {
         await sendRouted(target.conversation, text, { todoId: todo.id, askedAt: ask.asked_at, manager: todo.manager });
+        if (!isCurrent()) return;
+        settled = true;
+        if (ownedLock.current?.seq === runSeq) ownedLock.current.settled = true;
         setReceipt(t("assistant-decisionrow.answer_recorded"));
-        onAnswered?.();
+        onAnsweredRef.current?.();
       }
     } catch (e) {
+      if (!isCurrent()) return;
       if (e instanceof ApiError && e.code === "ask_stale") {
+        settled = true;
+        if (ownedLock.current?.seq === runSeq) ownedLock.current.settled = true;
         setReceipt(t("assistant-brief.handled"));
-        onAnswered?.();
+        onAnsweredRef.current?.();
         void refreshTodos();
       } else if (e instanceof ApiError && e.code === "send_in_doubt") {
         setError(errorText(e));
         setUncertain(true);
-        onUncertainChange?.(true);
+        reportedUncertain.current = true;
+        onUncertainChangeRef.current?.(true);
         void refreshTodos();
       } else if (isTransient(e)) {
         setError(t("assistant-decisionrow.reply_unconfirmed"));
         setUncertain(true);
-        onUncertainChange?.(true);
+        reportedUncertain.current = true;
+        onUncertainChangeRef.current?.(true);
         void refreshTodos();
       } else {
         setError(t("assistant-decisionrow.failed", { error: errorText(e) }));
       }
     } finally {
-      sending.current = false;
-      setBusy(false);
-      onBusyChange?.(false);
+      if (isCurrent()) {
+        setBusy(false);
+        if (!settled) {
+          ownedLock.current = null;
+          lockTarget.current = false;
+          onBusyChangeRef.current?.(false);
+        }
+      }
     }
   };
 
