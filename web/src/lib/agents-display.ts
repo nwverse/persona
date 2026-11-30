@@ -135,17 +135,17 @@ export function useHerdrTabName(): boolean {
 }
 
 /** How the Agents list orders its rows (#18750): `priority` the hub's rank (needs you, error, working, done, idle), then
- *  the latest update, as the iPhone's By Status; `updated` the latest update only; `structural` the stable order of
- *  computers, workspaces, tabs and panes (#11801), what a browser that never chose shows. */
+ *  the latest update, as the iPhone orders them, and what a browser that never chose shows (the hub keeping no choice);
+ *  `updated` the latest update only; `structural` the stable order of computers, workspaces, tabs and panes (#11801). */
 export type AgentSort = "priority" | "updated" | "structural";
 const AGENT_SORTS: readonly AgentSort[] = ["priority", "updated", "structural"];
 const LOCAL_SORT = "persona.agentSort";
 function readLocalSort(): AgentSort {
   try {
     const v = localStorage.getItem(LOCAL_SORT);
-    return v === "priority" ? "priority" : "structural";
+    return v === "structural" ? "structural" : "priority";
   } catch {
-    return "structural";
+    return "priority";
   }
 }
 let localSort: AgentSort | undefined;

@@ -1774,6 +1774,7 @@ const FilterBar = memo(function FilterBar({ selection, counts, onChoose }: { sel
             role="radio"
             aria-checked={on}
             aria-label={n === undefined ? f.label : `${f.label} ${n}`}
+            title={f.label}
             onClick={() => onChoose(k)}
             className={cx(
               "touch-hit relative z-10 flex h-6 items-center gap-1 whitespace-nowrap rounded-full px-[7px] text-[11.5px] transition-[background-color,color,box-shadow] duration-150",
@@ -1781,7 +1782,8 @@ const FilterBar = memo(function FilterBar({ selection, counts, onChoose }: { sel
             )}
           >
             {f.state && <StatusMark state={f.state} size="sm" waiting={k === "bg_waiting"} />}
-            {f.label}
+            {/* a state's chip is its mark and count until chosen, so every chip fits the line; its name is the tooltip */}
+            {(on || !f.state) && f.label}
             {n !== undefined && <span className={cx("tabular-nums", on ? "text-ink-2" : "text-ink-3")}>{n}</span>}
           </button>
         );

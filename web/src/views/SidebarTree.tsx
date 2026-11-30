@@ -6,6 +6,7 @@ import { isSpaceMuted } from "../lib/agent-filter";
 import { isQuiet, sessionHost, type AgentMutes, type Space } from "../lib/agent-groups";
 import { engineName } from "../lib/engine-names";
 import { sessionTitle } from "../lib/format";
+import { openNewAgent } from "../lib/new-agent";
 import { useHeldSeenOrder } from "../lib/seen-rows";
 import { showsWorktreeLevel, type RepoMachine, type RepoTree, type RepoWorktree } from "../lib/agent-repos-core";
 import { paneRoute, tabRowKeys, type ChildStates, type HerdrMachine, type HerdrSpace, type HerdrTab } from "../lib/herdr-tree";
@@ -550,9 +551,20 @@ const MENU_TOUCH_ROOM = "[@media(hover:none)]:mr-9";
 
 // A heading's ⋯ for what the heading stands for (a space By project, a lone workspace By repo): on hover with a pointer,
 // always on a touch screen.
-function HeadingMenuButton({ label, title = label, onOpen }: { label: string; title?: string; onOpen: (anchor: HTMLElement) => void }) {
+function HeadingMenuButton({ label, title = label, onOpen, add }: { label: string; title?: string; onOpen: (anchor: HTMLElement) => void; /** A "+" before the ⋯ (the phone's space row: New agent there), shown with it on hover; touch screens use the ⋯'s New agent. */ add?: { label: string; onClick: () => void } }) {
   return (
-    <span className="absolute top-1/2 right-2 z-10 -translate-y-1/2">
+    <span className="absolute top-1/2 right-2 z-10 flex -translate-y-1/2 items-center gap-0.5">
+      {add && (
+        <button
+          type="button"
+          aria-label={add.label}
+          title={add.label}
+          onClick={add.onClick}
+          className="touch-hit relative flex size-5 items-center justify-center rounded-[5px] text-ink-3 opacity-0 transition-opacity duration-150 group-hover/sec:opacity-100 hover:bg-hover-2 hover:text-ink focus-visible:opacity-100 [@media(hover:none)]:hidden"
+        >
+          <Icon name="plus" size={12} stroke={2} />
+        </button>
+      )}
       <button
         type="button"
         data-row-menu
@@ -569,8 +581,8 @@ function HeadingMenuButton({ label, title = label, onOpen }: { label: string; ti
 }
 
 // A space's ⋯ (rename, pin, mute, mark seen, link a todo).
-function SpaceMenuButton({ sp, onMenu }: { sp: Space; onMenu: (sp: Space, anchor: HTMLElement) => void }) {
-  return <HeadingMenuButton label={t("sidebar.space_actions_named", { name: sp.name })} title={t("sidebar.space_actions")} onOpen={(el) => onMenu(sp, el)} />;
+function SpaceMenuButton({ sp, onMenu, add }: { sp: Space; onMenu: (sp: Space, anchor: HTMLElement) => void; add?: () => void }) {
+  return <HeadingMenuButton label={t("sidebar.space_actions_named", { name: sp.name })} title={t("sidebar.space_actions")} onOpen={(el) => onMenu(sp, el)} add={add && { label: t("sidebar.new_agent"), onClick: add }} />;
 }
 
 export type SpaceMenuFn = (sp: Space, anchor: HTMLElement, at?: MenuAt, fold?: MenuNode["fold"]) => void;
@@ -735,6 +747,9 @@ function IdleSplit({ foldKey, items, off, ...p }: { foldKey: string; items: Tree
 function WorkspaceBlock({ sp, online, shellsBySpace, foldIdle, ...p }: { sp: HerdrSpace; online: boolean; shellsBySpace?: Map<string, TermSpace[]>; /** A busy space: its idle rows fold (IdleSplit). */ foldIdle?: boolean } & TreeProps) {
   const tabs = sp.tabs.length;
   const wsShells = shellsBySpace?.get(sp.key);
+  // New agent in this space: on its computer, in its folder (its terminal's, else where its agents work), as the ⋯ offers
+  const cwd = wsShells?.find((x) => x.cwd)?.cwd ?? sp.sessions.find((x) => x.cwd)?.cwd;
+  const add = online && cwd ? () => openNewAgent({ machineId: sp.machineId, cwd }) : undefined;
   return (
     <TreeBlock
       foldKey={sp.foldKey}
@@ -747,7 +762,7 @@ function WorkspaceBlock({ sp, online, shellsBySpace, foldIdle, ...p }: { sp: Her
       title={<><span className="min-w-0 truncate">{sp.name}</span><SpaceMarks pinned={sp.pinned} muted={isSpaceMuted(sp, p.mutes)} /></>}
       right={(folded) => (
         <>
-          <span className="flex shrink-0 items-center gap-1">
+          <span className={cx("flex shrink-0 items-center gap-1", add && MENU_STEP_ASIDE)}>
             <SpaceTodoTag sp={sp} onNavigate={p.onNavigate} />
             {sp.children.length > 0 && <ChildSummary counts={sp.childStates} />}
             <span>
@@ -758,7 +773,7 @@ function WorkspaceBlock({ sp, online, shellsBySpace, foldIdle, ...p }: { sp: Her
               )}
             </span>
           </span>
-          <SpaceMenuButton sp={sp} onMenu={p.onSpaceMenu} />
+          <SpaceMenuButton sp={sp} onMenu={p.onSpaceMenu} add={add} />
         </>
       )}
     >

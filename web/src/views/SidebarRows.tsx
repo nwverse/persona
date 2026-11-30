@@ -575,7 +575,7 @@ export const SessionRow = memo(function SessionRow({ s: row, k, reg, hover, acti
       {style === "avatar" ? (
         <span className="relative mt-0.5 flex shrink-0">
           <CodingAgentAvatar session={s} size={28} markSize={26} ring="canvas" />
-          <span className="absolute -top-1 -left-1 flex rounded-full bg-canvas p-px">{awaiting ? <StatusMark state="idle" /> : stateMark}</span>
+          <span className="absolute -top-1 -left-1 flex rounded-full bg-canvas p-px">{stateMark}</span>
         </span>
       ) : thin ? (
         <>
@@ -583,7 +583,7 @@ export const SessionRow = memo(function SessionRow({ s: row, k, reg, hover, acti
           {/* the state right after the agent's mark, before the title (the phone's row, Mail's unread dot): read down
               the left edge, and never under the ⋯. Nothing to do is the grey dot; an Agent waiting on your reply is grey
               here too and says "Awaiting reply" in green at the row's end, as the phone does, so it never reads as unread */}
-          <span className="flex size-3.5 shrink-0 items-center justify-center">{awaiting ? <StatusMark state="idle" /> : stateMark}</span>
+          <span className="flex size-3.5 shrink-0 items-center justify-center">{stateMark}</span>
         </>
       ) : chatRow ? (
         // a Persona chat's row reads as an Agent's without the brand mark: its state first (working, unread, else the
@@ -705,11 +705,12 @@ export const SessionRow = memo(function SessionRow({ s: row, k, reg, hover, acti
       {origin && <OriginMark origin={origin} size={16} className={aside} session={s} />}
       {/* the row's ⋯ takes the end on hover: what is there steps aside instead of showing half under it */}
       {tail && <span className={cx(hintFull ? "min-w-0 shrink-[20] truncate tabular-nums" : "max-w-[72px] min-w-6 shrink-[20] truncate", "text-[11px] text-ink-3", hintAside)}>{tail}</span>}
-      {/* the row's end says what waits on you when something does, else when it last moved (as the phone's list does);
+      {/* the row's end says one thing (S-D4): what waits on you when something does (a count, or Awaiting reply, its mark the
+          same green), else when it last moved (as the phone's list does);
           a Lark group or desktop app keeps its mark, which opens where it came from, while a terminal (most rows) needs none */}
       {source && source !== "terminal" && pendingCount === 0 && <SourceTag s={s} className={aside} />}
       {thin && awaiting && pendingCount === 0 && <span className={cx("shrink-0 whitespace-nowrap text-submeta font-medium text-green", aside)}>{stateName("awaits_reply")}</span>}
-      {showState && !s.assistant && pendingCount === 0 && s.updated_at && <time dateTime={s.updated_at} className={cx("shrink-0 whitespace-nowrap text-submeta text-ink-3 tabular-nums", aside)}>{shortTime(s.updated_at)}</time>}
+      {showState && !s.assistant && pendingCount === 0 && !(thin && awaiting) && s.updated_at && <time dateTime={s.updated_at} className={cx("shrink-0 whitespace-nowrap text-submeta text-ink-3 tabular-nums", aside)}>{shortTime(s.updated_at)}</time>}
       {pendingCount > 0 && <span className={cx("flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-field px-1 text-[10px] font-semibold text-attention tabular-nums", aside)}>{pendingCount}</span>}
       {chatRow && !tail && s.updated_at && <time dateTime={s.updated_at} className={cx("shrink-0 whitespace-nowrap text-submeta text-ink-3 tabular-nums", aside)}>{shortTime(s.updated_at)}</time>}
     </RowTag>

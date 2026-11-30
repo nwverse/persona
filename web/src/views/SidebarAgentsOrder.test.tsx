@@ -277,7 +277,9 @@ describe("the ⋯ menu's direct switches (#14398)", () => {
     const fetched = hub({ sort_by_activity: false, show_filter: false });
     await setup(fetched);
     await openMenu();
-    expect(radio(t("sidebar.sort_structural"))).toBe(true);
+    // nobody chose an order: priority, as the iPhone sorts
+    expect(radio(t("sidebar.sort_priority"))).toBe(true);
+    expect(radio(t("sidebar.sort_structural"))).toBe(false);
     expect(radio(t("sidebar.sort_updated"))).toBe(false);
     expect(checked(t("sidebar.show_list_filter"))).toBe(false);
 
@@ -313,11 +315,11 @@ describe("the ⋯ menu's direct switches (#14398)", () => {
     const menu = host.querySelector<HTMLButtonElement>('button[aria-label="Agent 列表选项"]');
     if (menu) {
       await openMenu();
-      expect(radio(t("sidebar.sort_structural"))).toBe(true);
-      await act(async () => menuRow(t("sidebar.sort_priority"))!.click());
+      expect(radio(t("sidebar.sort_priority"))).toBe(true);
+      await act(async () => menuRow(t("sidebar.sort_structural"))!.click());
       await flush();
       expect(puts(fetched)).toEqual([]);
-      expect(localStorage.getItem("persona.agentSort")).toBe("priority");
+      expect(localStorage.getItem("persona.agentSort")).toBe("structural");
       expect(menuRow(t("sidebar.show_list_filter"))).toBeUndefined();
     }
   });
