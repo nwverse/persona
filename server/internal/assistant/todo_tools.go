@@ -623,7 +623,8 @@ func (s *Service) toolTodoDone(ctx context.Context, machine, self, name string, 
 			}
 			// answered or dropped already (the owner reopened it): an ordinary close, nothing to claim or tell
 			if ok && a.AnsweredAt.IsZero() && a.DroppedAt.IsZero() {
-				askerClose = self != "" && a.MachineID == machine && a.SessionID == self
+				// not again once it closed it and the owner reopened it: then it closes as any to-do
+				askerClose = self != "" && a.MachineID == machine && a.SessionID == self && a.AskerClosedAt.IsZero()
 				if a.irreversible() {
 					needsConfirm, questionCard = true, true
 				}
@@ -645,8 +646,9 @@ func (s *Service) toolTodoDone(ctx context.Context, machine, self, name string, 
 	} else if ok, outcome, err := s.confirmOutbound(ctx, machine, self, name, "", t.Title, args); err != nil || !ok {
 		return todoNotAllowed(outcome, err)
 	}
-	claimedAt := time.Now()
+	ectx, mark := ctx, &askerCloseMark{id: t.ID}
 	if askerClose {
+		ectx = context.WithValue(ctx, askerCloseKey{}, mark)
 		// Claimed as an answer is: the deadline default, the owner's answer and this close go one at a time, and the
 		// close's own "dropped" notice is not told (an answer in flight owns the question's last message).
 		if _, claimed, err := s.claimAskTodoChecked(ctx, t.ID, true, false); err != nil {
@@ -655,13 +657,17 @@ func (s *Service) toolTodoDone(ctx context.Context, machine, self, name string, 
 			return "Nothing changed: the question " + t.ID + " is being answered or was handled already.", nil
 		}
 	}
-	editAt, askerNote := time.Now().UTC(), ""
-	out, err := s.editTodoWithCloseActivity(ctx, t.ID, db.TodoEdit{Done: &complete}, complete)
+	askerNote := ""
+	out, err := s.editTodoWithCloseActivity(ectx, t.ID, db.TodoEdit{Done: &complete}, complete)
 	if askerClose {
 		bg := context.WithoutCancel(ctx)
-		closedHere := err == nil && out.DoneAt != nil && !out.DoneAt.Before(editAt)
-		decision, decided := s.decidedDuring(bg, t.ID, claimedAt)
+		closedHere := err == nil && mark.closed // this edit turned it from open to done
+		decision, decided, readErr := s.undeliveredDecision(bg, t.ID)
 		switch {
+		case readErr != nil:
+			// can't tell whether the owner decided meanwhile: no asker's close is kept, the claim is given back
+			s.logf("ask_user to-do %s: read its decisions after the asker's close: %v", t.ID, readErr)
+			s.settleAskClaim(bg, t.ID, false)
 		case closedHere && !decided:
 			s.askerClosed(bg, t.ID)
 			askerNote = ` (your own question: no "dropped" message follows)`

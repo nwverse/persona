@@ -314,13 +314,15 @@ func TestAskTodoAnsweredAndReopenedClosesAsAnyOther(t *testing.T) {
 }
 
 // A decision the owner records while the asker's close holds the claim is kept back by that claim; afterwards the
-// close finds it (decidedDuring) and it still goes to the asking conversation, once.
+// close finds it (undeliveredDecision, whenever its request began) and it still goes to the asking conversation, once.
 func TestAskTodoDecisionDuringTheAskersCloseStillGoes(t *testing.T) {
 	e := newAskerEnv(t, todoTestDB(t))
 	ctx := context.Background()
 	e.expire()
 	todo := e.onlyAskTodo()
-	since := time.Now()
+	if _, ok, err := e.s.undeliveredDecision(ctx, todo.ID); ok || err != nil {
+		t.Fatalf("a decision before any: %t %v", ok, err)
+	}
 	if _, claimed, err := e.s.claimAskTodoChecked(ctx, todo.ID, true, false); err != nil || !claimed {
 		t.Fatalf("claim: %t %v", claimed, err)
 	}
@@ -329,18 +331,36 @@ func TestAskTodoDecisionDuringTheAskersCloseStillGoes(t *testing.T) {
 	if got := e.told("c1x1x1"); len(got) != 0 {
 		t.Fatalf("told during the claim: %q", got)
 	}
-	row, ok := e.s.decidedDuring(ctx, todo.ID, since)
-	if !ok || row.Choice != "Wait" {
-		t.Fatalf("decidedDuring: %+v %t", row, ok)
-	}
-	if _, old := e.s.decidedDuring(ctx, todo.ID, time.Now().Add(time.Minute)); old {
-		t.Fatal("a decision from before the claim counts")
+	row, ok, err := e.s.undeliveredDecision(ctx, todo.ID)
+	if err != nil || !ok || row.Choice != "Wait" {
+		t.Fatalf("undeliveredDecision: %+v %t %v", row, ok, err)
 	}
 	e.s.settleAskClaim(ctx, todo.ID, false)
 	e.s.relayAskDecision(ctx, row, todo.Title)
 	waitFor(t, "the owner's answer", func() bool { return len(e.told("c1x1x1")) > 0 })
 	if got := e.told("c1x1x1"); len(got) != 1 || !strings.Contains(got[0], "Wait") {
 		t.Fatalf("told %q, want the owner's answer once", got)
+	}
+}
+
+// Closed by its asker and reopened by the owner, the question is the owner's again: no snapshot marks it the asker's to
+// judge, and the asker's todo_complete is an ordinary close.
+func TestAskTodoReopenedAfterTheAskersCloseIsTheOwnersAgain(t *testing.T) {
+	e := newAskerEnv(t, nil)
+	ctx := context.Background()
+	e.expire()
+	todo := e.onlyAskTodo()
+	if res, err := runJSON(t, e.s, "c1x1x1", "todo_complete", map[string]any{"id": todo.ID}); err != nil || !strings.Contains(res, `no "dropped" message follows`) {
+		t.Fatalf("first close: %q, %v", res, err)
+	}
+	e.must("PATCH", "/api/v1/todos/"+todo.ID, `{"done":false}`)
+	e.s.snapshotStale()
+	if snap := e.s.contextSnapshotFor(ctx, "", "server", "c1x1x1", false, nil); !strings.Contains(snap, todo.ID) || strings.Contains(snap, "本对话问的，") {
+		t.Fatalf("the reopened question is marked the asker's again:\n%s", snap)
+	}
+	res, err := runJSON(t, e.s, "c1x1x1", "todo_complete", map[string]any{"id": todo.ID})
+	if err != nil || !strings.HasPrefix(res, "Completed: ") || strings.Contains(res, "dropped") {
+		t.Fatalf("second close: %q, %v", res, err)
 	}
 }
 

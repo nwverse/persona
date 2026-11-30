@@ -518,6 +518,10 @@ func (s *Service) askTodoTopicAnswer(ctx context.Context, t Todo, text string) (
 // askTodoClosed: to-do id was closed or deleted by the owner. When it came from a question not answered, the conversation
 // that asked is told, once, that it was dropped; not when that conversation closed it itself (its claim, askerClosed).
 func (s *Service) askTodoClosed(ctx context.Context, id, title string) {
+	if m, ok := ctx.Value(askerCloseKey{}).(*askerCloseMark); ok && m.id == id {
+		m.closed = true // the asking conversation's own close: nothing to tell it
+		return
+	}
 	a, ok := s.claimAskTodo(ctx, id, false)
 	if !ok {
 		return
@@ -601,25 +605,34 @@ func (s *Service) askerClosed(ctx context.Context, id string) {
 	}
 }
 
-// decidedDuring is the first decision the owner recorded on to-do id since since (the decision form, a topic reply),
-// which a claim held then kept from going to the asking conversation (askTodoDecided); false without one or without
-// the store.
-func (s *Service) decidedDuring(ctx context.Context, id string, since time.Time) (db.TodoDecisionRow, bool) {
+// undeliveredDecision is the last decision the owner recorded on to-do id (the decision form, a topic reply), for a
+// question still unanswered: one a claim held kept from going to the asking conversation (askTodoDecided), whenever
+// its request began. False without one or without the store; an error when the decisions can't be read.
+func (s *Service) undeliveredDecision(ctx context.Context, id string) (db.TodoDecisionRow, bool, error) {
 	st := s.todoDB()
 	if st == nil {
-		return db.TodoDecisionRow{}, false
+		return db.TodoDecisionRow{}, false, nil
 	}
-	rows, err := st.ListTodoDecisions(ctx, id, true)
+	rows, err := st.ListTodoDecisions(ctx, id, false)
 	if err != nil {
-		s.logf("ask_user to-do %s: read its decisions after the asker's close: %v", id, err)
-		return db.TodoDecisionRow{}, false
+		return db.TodoDecisionRow{}, false, err
 	}
-	for _, r := range rows {
-		if r.Source == db.DecisionManual && !r.CreatedAt.Before(since) {
-			return r, true
+	for i := len(rows) - 1; i >= 0; i-- {
+		if rows[i].Source == db.DecisionManual {
+			return rows[i], true, nil
 		}
 	}
-	return db.TodoDecisionRow{}, false
+	return db.TodoDecisionRow{}, false, nil
+}
+
+// askerCloseKey marks the context of the asking conversation's own close of a question's to-do: askTodoClosed, which
+// runs exactly when that edit turned the to-do from open to done, records it there instead of telling a drop.
+type askerCloseKey struct{}
+
+// askerCloseMark is what askerCloseKey carries: the to-do, and whether this edit closed it.
+type askerCloseMark struct {
+	id     string
+	closed bool
 }
 
 // userWroteSince: the owner wrote in conversation machine/session (or answered a card there) after at, as the session
@@ -632,6 +645,15 @@ func (s *Service) userWroteSince(ctx context.Context, machine, session string, a
 	s.fleet.mu.Lock()
 	defer s.fleet.mu.Unlock()
 	return s.fleet.engagement[[2]string{machine, session}].LastUserMsgAt.After(at)
+}
+
+// askerToJudge is the session whose snapshot marks question a its own to judge: none once its asker closed it and the
+// owner reopened it (the owner wants it back; an old answer in the chat no longer closes it on its own).
+func askerToJudge(a askTodo) string {
+	if !a.AskerClosedAt.IsZero() {
+		return ""
+	}
+	return a.SessionID
 }
 
 // snapshotAsked are the open to-dos that came from questions, for the live snapshot, the oldest first.
@@ -653,7 +675,7 @@ func (s *Service) snapshotAsked(ctx context.Context) []prompts.SnapshotAsked {
 			continue // over, or its answer is on its way (the to-do closes once it went)
 		}
 		out = append(out, prompts.SnapshotAsked{TodoID: a.TodoID, Question: clip(oneLine(strings.Join(a.Questions, " / ")), 160),
-			At: a.AskedAt.In(loc), AskerMachine: a.MachineID, Asker: a.SessionID, UserSince: s.userWroteSince(ctx, a.MachineID, a.SessionID, a.AskedAt),
+			At: a.AskedAt.In(loc), AskerMachine: a.MachineID, Asker: askerToJudge(a), UserSince: s.userWroteSince(ctx, a.MachineID, a.SessionID, a.AskedAt),
 			Irreversible: a.irreversible()})
 	}
 	slices.SortStableFunc(out, func(x, y prompts.SnapshotAsked) int { return x.At.Compare(y.At) })
