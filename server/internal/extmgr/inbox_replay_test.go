@@ -39,7 +39,7 @@ func (c *replayInboxConnector) Collect(context.Context) ([]connector.InboxThing,
 func (*replayInboxConnector) Reply(context.Context, connector.InboxReply) error { return nil }
 func (c *replayInboxConnector) ReplayMessages(_ context.Context, chat, start, end string, ids []string) ([]connector.InboxThing, error) {
 	c.replays.Add(1)
-	c.got = assistantwire.InboxLarkReplay{ChatID: chat, Start: start, End: end, MessageIDs: ids}
+	c.got = assistantwire.InboxLarkReplay{ChatID: assistantwire.InboxReplayChatID(chat), Start: start, End: end, MessageIDs: ids}
 	if c.err != nil {
 		return nil, c.err
 	}

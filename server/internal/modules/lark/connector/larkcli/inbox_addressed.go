@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/cliwire"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	adapter "github.com/nwverse/persona/server/internal/modules/lark/larkcli"
 )
@@ -23,7 +24,7 @@ func mentionsIdentity(message adapter.Message, id string) bool {
 }
 
 func mentionsBot(message adapter.Message, auth adapter.AuthStatus) bool {
-	return mentionsIdentity(message, auth.AppID) || mentionsIdentity(message, auth.BotOpenID)
+	return mentionsIdentity(message, auth.AppID) || mentionsIdentity(message, string(auth.BotOpenID))
 }
 
 func (c *Connector) inboxAuth(ctx context.Context) (adapter.AuthStatus, error) {
@@ -33,12 +34,12 @@ func (c *Connector) inboxAuth(ctx context.Context) (adapter.AuthStatus, error) {
 	}
 	c.inboxMu.Lock()
 	if c.inboxBotAppID == auth.AppID {
-		auth.BotOpenID = c.inboxBotOpenID
+		auth.BotOpenID = cliwire.BotOpenID(c.inboxBotOpenID)
 	}
 	c.inboxMu.Unlock()
 	if auth.BotOpenID == "" {
 		if id, err := c.runner.BotOpenID(ctx); err == nil {
-			auth.BotOpenID = id
+			auth.BotOpenID = cliwire.BotOpenID(id)
 			c.inboxMu.Lock()
 			c.inboxBotAppID, c.inboxBotOpenID = auth.AppID, id
 			c.inboxMu.Unlock()
