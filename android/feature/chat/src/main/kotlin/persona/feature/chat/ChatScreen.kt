@@ -145,6 +145,27 @@ fun ChatScreen(
     }
 }
 
+@Composable
+private fun ChatCanSendState(canSend: Boolean) = rememberUpdatedState(canSend)
+
+@Composable
+private fun ChatReadOnlyState(readOnly: Boolean) = rememberUpdatedState(readOnly)
+
+@Composable
+private fun ChatUserSendStarted(sendFlight: ChatSendFlightController): (String, ChatComposerDraft, List<ChatLinkContext>, String) -> Unit =
+    remember(sendFlight) {
+        { id: String, draft: ChatComposerDraft, contexts: List<ChatLinkContext>, wireText: String ->
+            sendFlight.beginSend(
+                clientMessageId = id,
+                displayText = draft.text,
+                wireText = wireText,
+                hasAttachments = draft.attachments.isNotEmpty(),
+                hasLinkContexts = contexts.isNotEmpty(),
+            )
+            Unit
+        }
+    }
+
 @OptIn(ExperimentalMaterial3Api::class, FlowPreview::class)
 @Composable
 private fun ChatPage(
@@ -309,22 +330,11 @@ private fun ChatPage(
     val timelineFollow = flags.timelineFollow
     val submittedContextState = flags.submittedContexts
     val sendFlight = rememberChatSendFlightController(key)
-    val onUserSendStarted = remember(sendFlight) {
-        { id: String, draft: ChatComposerDraft, contexts: List<ChatLinkContext>, wireText: String ->
-            sendFlight.beginSend(
-                clientMessageId = id,
-                displayText = draft.text,
-                wireText = wireText,
-                hasAttachments = draft.attachments.isNotEmpty(),
-                hasLinkContexts = contexts.isNotEmpty(),
-            )
-            Unit
-        }
-    }
+    val onUserSendStarted = ChatUserSendStarted(sendFlight)
     val onUserSendCancelled = remember(sendFlight) { { id: String -> sendFlight.cancelSend(id) } }
     val interactionController = rememberChatInteractionController(key, sender, interactions, sessions, composer,
-        composerService, scope, res, feedback, haptics, pageRequests, pageTrays, rememberUpdatedState(canSend),
-        rememberUpdatedState(readOnly), statusSheetState,
+        composerService, scope, res, feedback, haptics, pageRequests, pageTrays, ChatCanSendState(canSend),
+        ChatReadOnlyState(readOnly), statusSheetState,
         deliveryActions, clearingPaneState, pageCloseout.drawnSwitch, switchSession, tasks, timelineFollow, submittedContextState,
         onUserSendStarted = onUserSendStarted, onUserSendCancelled = onUserSendCancelled)
     var notice by interactionController.notice
