@@ -64,11 +64,20 @@ internal fun outboxMarkActions(mark: OutboxMark, canSend: Boolean = true): List<
  * null: a read-only chat, the mark has no menu.
  */
 @Composable
-internal fun OutboxBubble(text: String, id: String, state: DeliveryState, busy: Boolean, canSend: Boolean = true, onAction: ((DeliveryAction) -> Unit)?) {
+internal fun OutboxBubble(
+    text: String,
+    id: String,
+    state: DeliveryState,
+    busy: Boolean,
+    canSend: Boolean = true,
+    bubbleModifier: Modifier = Modifier,
+    onAction: ((DeliveryAction) -> Unit)?,
+) {
     val mark = outboxMark(state)
     Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
         UserBubble(text, id, state, faded = mark == OutboxMark.Waiting || mark == OutboxMark.Failed,
-            leading = mark?.let { { OutboxMarkButton(it, busy, canSend, onAction) } })
+            leading = mark?.let { { OutboxMarkButton(it, busy, canSend, onAction) } },
+            bubbleModifier = bubbleModifier)
         if (mark == OutboxMark.Waiting) Text(PendingStatus.Waiting.localizedLabel, style = PersonaTheme.type.caption,
             color = PersonaTheme.palette.ink2, maxLines = 1)
     }

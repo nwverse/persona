@@ -441,7 +441,7 @@ describe("Assistant Needs you / In progress trays", () => {
     return titles;
   };
 
-  it("says Not started, with a still mark and no dock pill, on a to-do nobody dispatched (#7552)", async () => {
+  it("says Queued, with a still mark and no dock pill, on a to-do nobody dispatched (#7552)", async () => {
     // a to-do of this conversation (a leader's piece, a todo_create) with no Agent, no plan and no start: nothing is starting
     moreTodos = [{ id: "own-todo", title: "Decide the release", origin: conversation, created_at: at, updated_at: at, agents: [] }];
     await act(async () => {
@@ -449,8 +449,8 @@ describe("Assistant Needs you / In progress trays", () => {
     });
     act(() => entry("running").click());
     const row = trayRow("Decide the release")!;
-    expect(row.querySelector("[data-task-status]")!.textContent).toBe(stateName("not_started"));
-    expect(row.querySelector(".status-mark")!.getAttribute("data-state")).toBe("offline");
+    expect(row.querySelector("[data-task-status]")!.textContent).toBe(t("assistant-tasks.overview_status_queued"));
+    expect(row.querySelector(".status-mark")!.getAttribute("data-state")).toBe("idle");
     // still a row of In progress, counted open as the To-dos page counts it (#3331)
     expect(row.getAttribute("data-counts-open")).toBe("true");
     expect(dockTitles()).not.toContain("Decide the release");
@@ -505,7 +505,7 @@ describe("Assistant Needs you / In progress trays", () => {
     }
   });
 
-  it("says Not started on the owner's own to-do in the main conversation's In progress (#7552)", async () => {
+  it("says Queued on the owner's own to-do in the main conversation's In progress (#7552)", async () => {
     mainChat = conversation;
     moreTodos = [{ id: "owner-todo", title: "Book the dentist", created_at: at, updated_at: at, agents: [] }];
     await act(async () => {
@@ -514,7 +514,7 @@ describe("Assistant Needs you / In progress trays", () => {
     });
     act(() => entry("running").click());
     const row = trayRow("Book the dentist")!;
-    expect(row.querySelector("[data-task-status]")!.textContent).toBe(stateName("not_started"));
+    expect(row.querySelector("[data-task-status]")!.textContent).toBe(t("assistant-tasks.overview_status_queued"));
     expect(row.querySelector(".status-mark")!.getAttribute("data-state")).not.toBe("working");
   });
 

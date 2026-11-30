@@ -50,3 +50,26 @@ func TestToolsListSanitizesRequiredMissingFromPropertiesForGemini(t *testing.T) 
 		t.Fatalf("the listed schema still has %q: %s", p, schema)
 	}
 }
+
+func TestToolsListPreservesDefaultsAndUsableUnionBranches(t *testing.T) {
+	t.Setenv("PERSONA_ASSISTANT", "0")
+	fakeNode(t, func(int) ([]byte, error) {
+		return []byte(`{"tools":[{"name":"fixture_search","description":"Search","input_schema":{"type":"object","properties":{` +
+			`"options":{"type":"object","default":{"required":["keep"]}},` +
+			`"filter":{"type":"object","oneOf":[{"required":["goal"]},{"properties":{"query":{"type":"string"}},"required":["query"]}]}}}}]}`), nil
+	})
+	res, rerr := handle(context.Background(), "test", listRequest())
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	tools := res.(map[string]any)["tools"].([]map[string]any)
+	if len(tools) != 1 || tools[0]["name"] != "fixture_search" {
+		t.Fatalf("unexpected tools: %+v", tools)
+	}
+	schema, _ := tools[0]["inputSchema"].(json.RawMessage)
+	const want = `{"properties":{"filter":{"type":"object"},` +
+		`"options":{"default":{"required":["keep"]},"type":"object"}},"type":"object"}`
+	if string(schema) != want || len(toolschema.Problems(schema)) != 0 {
+		t.Fatalf("listed schema = %s, want %s", schema, want)
+	}
+}
