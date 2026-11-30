@@ -29,7 +29,13 @@ func TestLogicalConversationsOneSnapshot(t *testing.T) {
 	if err := d.BeginConversationSwitch(ctx, "machine-0", "chat-6", op); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.PrepareConversationSegment(ctx, "machine-0", "chat-6", op.OperationID, conversationlog.Segment{ID: "seg-0b", MachineID: "machine-9", SessionID: "chat-x", Engine: "codex", SourceHistory: "h-0b"}, SegmentRoute{Runtime: "codex", Channel: "stable"}, 0); err != nil {
+	var seg conversationlog.Segment
+	seg.ID = "seg-0b"
+	seg.MachineID = "machine-9"
+	seg.SessionID = "chat-x"
+	seg.Engine = "codex"
+	seg.SourceHistory = "h-0b"
+	if err := d.PrepareConversationSegment(ctx, "machine-0", "chat-6", op.OperationID, seg, SegmentRoute{Runtime: "codex", Channel: "stable"}, 0); err != nil {
 		t.Fatal(err)
 	}
 	// One deleted: not listed.
