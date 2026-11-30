@@ -5,10 +5,11 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
-
-	"github.com/nwverse/persona/server/internal/i18n"
+	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // The inbox is the manager's (internal/assistant's inbox*.go), its sources too (internal/extmgr inbox.go): the hub
@@ -110,11 +111,12 @@ func answerMayReply(w http.ResponseWriter, r *http.Request) bool {
 	}
 	r.Body = io.NopCloser(bytes.NewReader(raw))
 	var in struct {
-		Text    string            `json:"text"`
-		Changes []json.RawMessage `json:"changes"`
+		Text           string            `json:"text"`
+		Changes        []json.RawMessage `json:"changes"`
+		SelectedSender proto.SenderKey   `json:"selected_sender"`
 	}
 	_ = json.Unmarshal(raw, &in)
-	if len(in.Changes) > 0 || assistantwire.AsksAgent(in.Text) {
+	if len(in.Changes) > 0 || assistantwire.AsksAgent(in.Text) || strings.TrimSpace(string(in.SelectedSender)) != "" {
 		writeErr(w, http.StatusForbidden, i18n.ErrEnglish("inbox-errors.reply_text_only"))
 		return false
 	}

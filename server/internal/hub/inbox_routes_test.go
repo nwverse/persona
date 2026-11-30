@@ -25,7 +25,7 @@ import (
 func TestInboxRoutesWithoutTheManager(t *testing.T) {
 	h := newTestHub(t)
 	mux := h.routes()
-	for _, path := range []string{"/api/v1/inbox", "/api/v1/inbox/x", "/api/v1/inbox/mutes"} {
+	for _, path := range []string{"/api/v1/inbox", "/api/v1/inbox/x", "/api/v1/inbox/x/senders", "/api/v1/inbox/mutes"} {
 		if code, out := call(t, mux, "GET", path, h.cfg.Token, ""); code != http.StatusServiceUnavailable || out["code"] != "assistant_offline" {
 			t.Fatalf("%s without the manager: %d %v", path, code, out)
 		}
@@ -145,7 +145,7 @@ func TestInboxReplyFromTheWatchIsTextOnly(t *testing.T) {
 		api.ServeHTTP(w, r)
 		return w.Code
 	}
-	for _, body := range []string{`{"text":"/agent 看看构建"}`, `{"text":"好","changes":[{"ref":"r1","field":"状态","value":"完成"}]}`} {
+	for _, body := range []string{`{"text":"/agent 看看构建"}`, `{"text":"好","changes":[{"ref":"r1","field":"状态","value":"完成"}]}`, `{"text":"好的","selected_sender":"larkcli:bot"}`} {
 		if code := reply(body); code != http.StatusForbidden || relayed.Load() != 0 {
 			t.Fatalf("%s from the watch: %d, %d relayed", body, code, relayed.Load())
 		}

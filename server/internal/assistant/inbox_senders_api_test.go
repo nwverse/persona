@@ -1,0 +1,828 @@
+package assistant
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/db"
+)
+
+func inboxCallWithRole(t *testing.T, h http.Handler, method, path, body, role string) (int, map[string]any) {
+	t.Helper()
+	r := httptest.NewRequest(method, path, strings.NewReader(body))
+	if role != "" {
+		r.Header.Set("X-Persona-Role", role)
+	}
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	var out map[string]any
+	_ = json.Unmarshal(w.Body.Bytes(), &out)
+	return w.Code, out
+}
+
+func makeLarkDualConnectors(t *testing.T) (larkPlug, larkCLI *stubSenderConnector, state *struct {
+	mu            sync.Mutex
+	acct2Disabled bool
+	botDisabled   bool
+	botOutcome    connector.OutboundOutcome
+	userOutcome   connector.OutboundOutcome
+	userErr       error
+}) {
+	t.Helper()
+	st := &struct {
+		mu            sync.Mutex
+		acct2Disabled bool
+		botDisabled   bool
+		botOutcome    connector.OutboundOutcome
+		userOutcome   connector.OutboundOutcome
+		userErr       error
+	}{
+		botOutcome:  connector.OutboundOutcomeSent,
+		userOutcome: connector.OutboundOutcomeSent,
+	}
+
+	larkPlug = &stubSenderConnector{
+		id: "lark", name: "Lark Plugin",
+		prepareFn: func(_ context.Context, req connector.OutboundPrepare) (connector.OutboundPrepareResult, error) {
+			st.mu.Lock()
+			a2Off := st.acct2Disabled
+			st.mu.Unlock()
+			if req.Target != "700123456" && req.Target != "oc_example_group" {
+				return connector.OutboundPrepareResult{Supported: true}, nil
+			}
+			canonical := ""
+			resolved := req.Target
+			if req.Target == "700123456" {
+				canonical = "oc_example_group"
+			} else {
+				resolved = "700123456"
+			}
+			disabledCrossThread := req.ReplyInThread && strings.HasPrefix(req.ReplyTo, "om_")
+			return connector.OutboundPrepareResult{
+				Supported:       true,
+				CanonicalTarget: canonical,
+				Options: []connector.OutboundOption{
+					{
+						OptionKey:      "acct:1:user",
+						Label:          "Alice (Personal)",
+						Identity:       connector.OutboundIdentityUser,
+						ChatScope:      connector.OutboundChatScopeGroup,
+						ResolvedTarget: resolved,
+						Disabled:       disabledCrossThread,
+					},
+					{
+						OptionKey:         "acct:2:user",
+						Label:             "Alice (Work)",
+						Identity:          connector.OutboundIdentityUser,
+						ChatScope:         connector.OutboundChatScopeGroup,
+						ResolvedTarget:    resolved,
+						Disabled:          a2Off || disabledCrossThread,
+						UnavailableReason: "session expired",
+					},
+				},
+			}, nil
+		},
+		sendFn: func(_ context.Context, req connector.OutboundSend) (connector.OutboundSendResult, error) {
+			return connector.OutboundSendResult{
+				Outcome:      connector.OutboundOutcomeSent,
+				MessageRef:   "700888999",
+				RecallAction: "outbound_send",
+				Target: map[string]string{
+					"conversation": "700123456",
+					"account":      "2",
+					"open_chat_id": "oc_example_group",
+				},
+			}, nil
+		},
+	}
+
+	larkCLI = &stubSenderConnector{
+		id: "larkcli", name: "Lark via lark-cli",
+		prepareFn: func(_ context.Context, req connector.OutboundPrepare) (connector.OutboundPrepareResult, error) {
+			st.mu.Lock()
+			botOff := st.botDisabled
+			st.mu.Unlock()
+			if !strings.HasPrefix(req.Target, "oc_") {
+				return connector.OutboundPrepareResult{Supported: true}, nil
+			}
+			return connector.OutboundPrepareResult{
+				Supported: true,
+				Options: []connector.OutboundOption{
+					{
+						OptionKey:         "bot",
+						Label:             "Bot (lark-cli)",
+						Identity:          connector.OutboundIdentityBot,
+						ChatScope:         connector.OutboundChatScopeGroup,
+						ResolvedTarget:    req.Target,
+						Disabled:          botOff,
+						UnavailableReason: "bot not in chat",
+					},
+					{
+						OptionKey:      "user",
+						Label:          "Me (lark-cli)",
+						Identity:       connector.OutboundIdentityUser,
+						ChatScope:      connector.OutboundChatScopeGroup,
+						ResolvedTarget: req.Target,
+					},
+				},
+			}, nil
+		},
+		sendFn: func(_ context.Context, req connector.OutboundSend) (connector.OutboundSendResult, error) {
+			st.mu.Lock()
+			bo, uo, uerr := st.botOutcome, st.userOutcome, st.userErr
+			st.mu.Unlock()
+			if req.OptionKey == "bot" {
+				return connector.OutboundSendResult{
+					Outcome:      bo,
+					Reason:       "bot not in chat",
+					MessageRef:   "om_example_bot_1",
+					RecallAction: "message_send",
+					Target:       map[string]string{"chat": req.Target, "identity": "bot"},
+				}, nil
+			}
+			if uerr != nil {
+				return connector.OutboundSendResult{}, uerr
+			}
+			return connector.OutboundSendResult{
+				Outcome:      uo,
+				MessageRef:   "om_example_user_1",
+				RecallAction: "message_send",
+				Target:       map[string]string{"chat": req.Target, "identity": "user"},
+			}, nil
+		},
+	}
+	return larkPlug, larkCLI, st
+}
+
+func TestInboxSendersRouteLazyResolutionAndDefaultPolicy(t *testing.T) {
+	h, st, _, _ := outboundTestHub(t)
+	larkPlug, larkCLI, connState := makeLarkDualConnectors(t)
+	h.in.conns = []connector.Connector{larkPlug, larkCLI}
+	mux := h.routes()
+	now := time.Now().UTC()
+
+	h.inbox.mu.Lock()
+	h.inbox.items["mail:1"] = &InboxItem{ID: "mail:1", Source: "mail", Kind: KindMail, Last: "u1", UpdatedAt: now, Mail: &InboxMail{AccountID: "a1", Mailbox: "INBOX", UIDs: []uint32{1}}}
+	h.inbox.items["doc:1"] = &InboxItem{ID: "doc:1", Source: "lark", Kind: KindDoc, Last: "d1", UpdatedAt: now, Doc: &InboxDoc{NoticeID: "n1"}}
+	h.inbox.items["moment:1"] = &InboxItem{ID: "moment:1", Source: "lark", Kind: KindMoment, Last: "m1", UpdatedAt: now, Moment: &InboxMoment{PostID: "p1"}}
+	h.inbox.items["gh:1"] = &InboxItem{ID: "gh:1", Source: "github", Kind: KindGroup, Last: "g1", UpdatedAt: now, Connector: &InboxConnector{Thread: "org/repo#1", CanReply: true}}
+	h.inbox.items["ro:1"] = &InboxItem{ID: "ro:1", Source: "larkcli", Kind: KindGroup, Last: "om_1", UpdatedAt: now, Connector: &InboxConnector{Thread: "larkcli:chat:oc_example_group", CanReply: false}}
+	h.inbox.items["lark:plain"] = &InboxItem{
+		ID: "lark:plain", Source: "lark", Kind: KindGroup, Last: "700999", UpdatedAt: now,
+		Lark: &InboxLark{AccountID: 2, FeedID: "700123456", ReplyTo: "700999"},
+	}
+	h.inbox.items["lark:topic"] = &InboxItem{
+		ID: "lark:topic", Source: "lark", Kind: KindGroup, Last: "700999", UpdatedAt: now,
+		Lark: &InboxLark{AccountID: 2, FeedID: "700123456", ReplyTo: "700999", ThreadKind: LarkThreadTopic},
+	}
+	h.inbox.items["lark:missingacct"] = &InboxItem{
+		ID: "lark:missingacct", Source: "lark", Kind: KindGroup, Last: "700999", UpdatedAt: now,
+		Lark: &InboxLark{AccountID: 99, FeedID: "700123456", ReplyTo: "700999"},
+	}
+	h.inbox.items["lark:merged"] = &InboxItem{
+		ID: "lark:merged", Source: "lark", Kind: KindGroup, Last: "700998", UpdatedAt: now, MergedInto: "lark:plain",
+	}
+	h.inbox.items["cli:plain"] = &InboxItem{
+		ID: "cli:plain", Source: "larkcli", Kind: KindGroup, Last: "om_100", UpdatedAt: now,
+		Connector:  &InboxConnector{Thread: "larkcli:chat:oc_example_group", CanReply: true},
+		Suggestion: &InboxSuggestion{Version: 3, Kind: SuggestTodo, Text: "Follow up"},
+	}
+	h.inbox.mu.Unlock()
+
+	t.Run("non-IM, read-only, and non-reply version return empty list with zero prepare calls", func(t *testing.T) {
+		for _, path := range []string{
+			"/api/v1/inbox/mail:1/senders",
+			"/api/v1/inbox/doc:1/senders",
+			"/api/v1/inbox/moment:1/senders",
+			"/api/v1/inbox/gh:1/senders",
+			"/api/v1/inbox/ro:1/senders",
+			"/api/v1/inbox/cli:plain/senders?version=3", // version 3 is SuggestTodo, not SuggestReply
+		} {
+			code, out := inboxCall(t, mux, "GET", path, "")
+			opts, _ := out["options"].([]any)
+			if code != http.StatusOK || len(opts) != 0 {
+				t.Fatalf("%s: got %d %v, want 200 []", path, code, out)
+			}
+		}
+		if larkPlug.prepares() != 0 || larkCLI.prepares() != 0 {
+			t.Fatalf("non-IM items must not trigger prepare: plug=%d cli=%d", larkPlug.prepares(), larkCLI.prepares())
+		}
+	})
+
+	t.Run("lark item resolves two-phase canonical target, locks default to AccountID, and never switches accounts", func(t *testing.T) {
+		code, out := inboxCall(t, mux, "GET", "/api/v1/inbox/lark:plain/senders", "")
+		if code != http.StatusOK || out["default_sender"] != "lark:acct:2:user" {
+			t.Fatalf("lark:plain senders = %d %v, want default lark:acct:2:user", code, out)
+		}
+		opts, _ := out["options"].([]any)
+		if len(opts) != 4 {
+			t.Fatalf("lark:plain options = %d (%v), want 4", len(opts), opts)
+		}
+
+		// Merged item resolves survivor.
+		code, out = inboxCall(t, mux, "GET", "/api/v1/inbox/lark:merged/senders", "")
+		if code != http.StatusOK || out["default_sender"] != "lark:acct:2:user" {
+			t.Fatalf("lark:merged senders = %d %v", code, out)
+		}
+
+		// Disabled account stays default (never silently switches to acct:1 or bot).
+		connState.mu.Lock()
+		connState.acct2Disabled = true
+		connState.mu.Unlock()
+		code, out = inboxCall(t, mux, "GET", "/api/v1/inbox/lark:plain/senders", "")
+		if code != http.StatusOK || out["default_sender"] != "lark:acct:2:user" {
+			t.Fatalf("disabled account default = %d %v, want lark:acct:2:user", code, out)
+		}
+		connState.mu.Lock()
+		connState.acct2Disabled = false
+		connState.mu.Unlock()
+
+		// Missing account yields empty default (never switches to another account).
+		code, out = inboxCall(t, mux, "GET", "/api/v1/inbox/lark:missingacct/senders", "")
+		if code != http.StatusOK {
+			t.Fatalf("missingacct senders = %d %v", code, out)
+		}
+		if def, _ := out["default_sender"].(string); def != "" {
+			t.Fatalf("missingacct default_sender = %q, want empty", def)
+		}
+
+		// Topic item disables cross-channel phase-2 larkcli options.
+		code, out = inboxCall(t, mux, "GET", "/api/v1/inbox/lark:topic/senders", "")
+		if code != http.StatusOK {
+			t.Fatalf("lark:topic senders = %d %v", code, out)
+		}
+		for _, raw := range out["options"].([]any) {
+			m, _ := raw.(map[string]any)
+			if m["connector"] == "larkcli" && m["disabled"] != true {
+				t.Fatalf("topic cross-channel larkcli option must be disabled: %v", m)
+			}
+		}
+	})
+
+	t.Run("larkcli item honors outbound identity and never auto-promotes disabled bot to user", func(t *testing.T) {
+		connState.mu.Lock()
+		connState.botDisabled = true
+		connState.mu.Unlock()
+		if err := st.PutSetting(context.Background(), outboundIdentityKey, "bot"); err != nil {
+			t.Fatal(err)
+		}
+		code, out := inboxCall(t, mux, "GET", "/api/v1/inbox/cli:plain/senders", "")
+		if code != http.StatusOK || out["default_sender"] != "larkcli:bot" {
+			t.Fatalf("disabled bot default = %d %v, want larkcli:bot", code, out)
+		}
+		if err := st.PutSetting(context.Background(), outboundIdentityKey, "user"); err != nil {
+			t.Fatal(err)
+		}
+		code, out = inboxCall(t, mux, "GET", "/api/v1/inbox/cli:plain/senders", "")
+		if code != http.StatusOK || out["default_sender"] != "larkcli:user" {
+			t.Fatalf("user identity default = %d %v, want larkcli:user", code, out)
+		}
+	})
+
+	t.Run("answer-only device gets 403 and missing item gets 404", func(t *testing.T) {
+		if code, _ := inboxCallWithRole(t, mux, "GET", "/api/v1/inbox/lark:plain/senders", "", "answer"); code != http.StatusForbidden {
+			t.Fatalf("answer-only senders = %d, want 403", code)
+		}
+		if code, _ := inboxCall(t, mux, "GET", "/api/v1/inbox/does-not-exist/senders", ""); code != http.StatusNotFound {
+			t.Fatalf("missing item senders = %d, want 404", code)
+		}
+	})
+}
+
+func TestInboxSuggestionSelectedSenderDispatchRetryAndGuards(t *testing.T) {
+	h, st, _, _ := outboundTestHub(t)
+	larkPlug, larkCLI, connState := makeLarkDualConnectors(t)
+	h.in.conns = []connector.Connector{larkPlug, larkCLI}
+	mux := h.routes()
+	now := time.Now().UTC()
+
+	h.inbox.mu.Lock()
+	h.inbox.items["lark:s1"] = &InboxItem{
+		ID: "lark:s1", Source: "lark", Kind: KindGroup, Last: "700999", UpdatedAt: now,
+		Lark: &InboxLark{AccountID: 2, FeedID: "700123456", ReplyTo: "700999"},
+		Suggestion: &InboxSuggestion{
+			Version: 1, Kind: SuggestReply, Text: "Hi @Alice and @Bob",
+			Mentions: []InboxMention{{ID: "ou_alice_1", Name: "Alice"}, {ID: "700111", Name: "Bob"}},
+		},
+	}
+	h.inbox.items["lark:s2"] = &InboxItem{
+		ID: "lark:s2", Source: "lark", Kind: KindGroup, Last: "700999", UpdatedAt: now,
+		Lark: &InboxLark{AccountID: 2, FeedID: "700123456", ReplyTo: "700999"},
+		Suggestion: &InboxSuggestion{
+			Version: 1, Kind: SuggestReply, Text: "Plugin mention @Alice and @Bob",
+			Mentions: []InboxMention{{ID: "ou_alice_1", Name: "Alice"}, {ID: "700111", Name: "Bob"}},
+		},
+	}
+	h.inbox.items["lark:unknown"] = &InboxItem{
+		ID: "lark:unknown", Source: "lark", Kind: KindGroup, Last: "700999", UpdatedAt: now,
+		Lark:       &InboxLark{AccountID: 2, FeedID: "700123456", ReplyTo: "700999"},
+		Suggestion: &InboxSuggestion{Version: 1, Kind: SuggestReply, Text: "Uncertain"},
+	}
+	h.inbox.items["mail:s1"] = &InboxItem{
+		ID: "mail:s1", Source: "mail", Kind: KindMail, Last: "u1", UpdatedAt: now,
+		Mail:       &InboxMail{AccountID: "a1", Mailbox: "INBOX", UIDs: []uint32{1}},
+		Suggestion: &InboxSuggestion{Version: 1, Kind: SuggestReply, Text: "Mail reply"},
+	}
+	h.inbox.mu.Unlock()
+
+	t.Run("answer-only, unknown/disabled sender, non-IM, and non-confirm reject fail-closed without mutating attempts", func(t *testing.T) {
+		connState.mu.Lock()
+		connState.acct2Disabled = true
+		connState.mu.Unlock()
+		defer func() {
+			connState.mu.Lock()
+			connState.acct2Disabled = false
+			connState.mu.Unlock()
+		}()
+
+		if code, _ := inboxCallWithRole(t, mux, "POST", "/api/v1/inbox/lark:s1/suggestion",
+			`{"version":1,"action":"confirm","selected_sender":"larkcli:user"}`, "answer"); code != http.StatusForbidden {
+			t.Fatalf("answer-only confirm with selected_sender = %d, want 403", code)
+		}
+		for _, tc := range []struct {
+			name, path, body string
+		}{
+			{"unknown sender", "/api/v1/inbox/lark:s1/suggestion", `{"version":1,"action":"confirm","selected_sender":"evil:user"}`},
+			{"disabled sender", "/api/v1/inbox/lark:s1/suggestion", `{"version":1,"action":"confirm","selected_sender":"lark:acct:2:user"}`},
+			{"non-confirm action", "/api/v1/inbox/lark:s1/suggestion", `{"version":1,"action":"reject","selected_sender":"larkcli:user"}`},
+			{"non-IM mail item", "/api/v1/inbox/mail:s1/suggestion", `{"version":1,"action":"confirm","selected_sender":"larkcli:user"}`},
+			{"structured changes", "/api/v1/inbox/lark:s1/suggestion", `{"version":1,"action":"confirm","changes":[{"ref":"r1","field":"Status","value":"Done"}],"selected_sender":"larkcli:user"}`},
+		} {
+			code, out := inboxCall(t, mux, "POST", tc.path, tc.body)
+			if code != http.StatusBadRequest || out["code"] != "invalid_sender_selection" || out["delivered"] != "none" || out["retryable"] != false {
+				t.Fatalf("%s: got %d %v, want 400 invalid_sender_selection", tc.name, code, out)
+			}
+		}
+		h.inbox.mu.Lock()
+		attempts := len(h.inbox.items["lark:s1"].SuggestionAttempts)
+		h.inbox.mu.Unlock()
+		if attempts != 0 || len(larkCLI.sentList()) != 0 || len(larkPlug.sentList()) != 0 {
+			t.Fatalf("rejected confirms mutated state: attempts=%d cli=%d plug=%d",
+				attempts, len(larkCLI.sentList()), len(larkPlug.sentList()))
+		}
+	})
+
+	t.Run("refused attempt is retryable with switched selected_sender and settles SentAsUser", func(t *testing.T) {
+		connState.mu.Lock()
+		connState.botOutcome = connector.OutboundOutcomeRefused
+		connState.mu.Unlock()
+
+		// 1) Confirm with larkcli:bot -> refused (confirmed delivered: "none", retryable: true), zero fallback.
+		code, out := inboxCall(t, mux, "POST", "/api/v1/inbox/lark:s1/suggestion",
+			`{"version":1,"action":"confirm","selected_sender":"larkcli:bot"}`)
+		if code != http.StatusBadGateway || out["delivered"] != "none" || out["retryable"] != true {
+			t.Fatalf("refused suggestion confirm = %d %v", code, out)
+		}
+		if len(larkCLI.sentList()) != 1 || len(larkPlug.sentList()) != 0 {
+			t.Fatalf("refused must not fall back: cli=%d plug=%d", len(larkCLI.sentList()), len(larkPlug.sentList()))
+		}
+
+		// 2) Switch to larkcli:user -> succeeds with SAME intent-level RequestKey, clears foreign reply_to, formats XML <at>.
+		code, out = inboxCall(t, mux, "POST", "/api/v1/inbox/lark:s1/suggestion",
+			`{"version":1,"action":"confirm","selected_sender":"larkcli:user"}`)
+		if code != http.StatusOK {
+			t.Fatalf("switched suggestion confirm = %d %v", code, out)
+		}
+		sent := larkCLI.sentList()
+		if len(sent) != 2 {
+			t.Fatalf("cli sent count = %d, want 2", len(sent))
+		}
+		if sent[0].RequestKey != sent[1].RequestKey {
+			t.Fatalf("switched retry changed RequestKey: %q vs %q", sent[0].RequestKey, sent[1].RequestKey)
+		}
+		if sent[1].Target != "oc_example_group" || sent[1].OptionKey != "user" || sent[1].ReplyTo != "" {
+			t.Fatalf("cross-channel suggestion req = %+v", sent[1])
+		}
+		if sent[1].Text != `Hi <at user_id="ou_alice_1">Alice</at> and @Bob` {
+			t.Fatalf("larkcli mention formatting = %q", sent[1].Text)
+		}
+
+		// Verify SentAsUser ledger settlement.
+		st.auditMu.Lock()
+		lastRow := st.audit[len(st.audit)-1]
+		st.auditMu.Unlock()
+		var lt map[string]string
+		_ = json.Unmarshal(lastRow.LetThrough, &lt)
+		if lastRow.Connector != "larkcli" || lastRow.Action != "message_send" || lastRow.MessageRef != "om_example_user_1" ||
+			lt["kind"] != "user_direct" || lt["surface"] != inboxSurfaceSuggestion || lt["selected_sender"] != "larkcli:user" || lt["outcome"] != "sent" {
+			t.Fatalf("suggestion SentAsUser row = %+v let_through=%v", lastRow, lt)
+		}
+	})
+
+	t.Run("same-channel plugin suggestion keeps XML-free text, surviving structured mentions, and native reply_to", func(t *testing.T) {
+		code, out := inboxCall(t, mux, "POST", "/api/v1/inbox/lark:s2/suggestion",
+			`{"version":1,"action":"confirm","selected_sender":"lark:acct:2:user"}`)
+		if code != http.StatusOK {
+			t.Fatalf("plugin suggestion confirm = %d %v", code, out)
+		}
+		plugSent := larkPlug.sentList()
+		if len(plugSent) != 1 {
+			t.Fatalf("plug sent = %d, want 1", len(plugSent))
+		}
+		got := plugSent[0]
+		if got.Target != "700123456" || got.OptionKey != "acct:2:user" || got.ReplyTo != "700999" ||
+			got.Text != "Plugin mention @Alice and @Bob" || len(got.Mentions) != 2 {
+			t.Fatalf("plugin suggestion req = %+v", got)
+		}
+		st.auditMu.Lock()
+		lastRow := st.audit[len(st.audit)-1]
+		st.auditMu.Unlock()
+		var target map[string]string
+		_ = json.Unmarshal(lastRow.Target, &target)
+		if lastRow.Connector != "lark" || lastRow.Action != "outbound_send" || lastRow.MessageRef != "700888999" ||
+			target["conversation"] != "700123456" || target["account"] != "2" {
+			t.Fatalf("plugin suggestion SentAsUser row = %+v target=%v", lastRow, target)
+		}
+	})
+
+	t.Run("unknown attempt stays locked against switching selected_sender", func(t *testing.T) {
+		connState.mu.Lock()
+		connState.userErr = errors.New("connection reset")
+		connState.mu.Unlock()
+		defer func() {
+			connState.mu.Lock()
+			connState.userErr = nil
+			connState.mu.Unlock()
+		}()
+
+		beforePlug := len(larkPlug.sentList())
+		code, out := inboxCall(t, mux, "POST", "/api/v1/inbox/lark:unknown/suggestion",
+			`{"version":1,"action":"confirm","selected_sender":"larkcli:user"}`)
+		if code != http.StatusBadGateway || out["code"] != assistantwire.CodeAssistantInDoubt || out["delivered"] != "unknown" {
+			t.Fatalf("unknown suggestion confirm = %d %v", code, out)
+		}
+		// Switching sender while unknown MUST stay locked with zero second transport call.
+		code, out = inboxCall(t, mux, "POST", "/api/v1/inbox/lark:unknown/suggestion",
+			`{"version":1,"action":"confirm","selected_sender":"lark:acct:2:user"}`)
+		if code != http.StatusBadGateway || out["code"] != assistantwire.CodeAssistantInDoubt || out["delivered"] != "unknown" {
+			t.Fatalf("switched confirm while unknown = %d %v", code, out)
+		}
+		if len(larkPlug.sentList()) != beforePlug {
+			t.Fatalf("unknown suggestion allowed second send on switched connector")
+		}
+	})
+}
+
+func TestInboxReplySelectedSenderDispatchAndLegacyCompat(t *testing.T) {
+	h, st, legacyCLI, _ := outboundTestHub(t)
+	larkPlug, larkCLI, _ := makeLarkDualConnectors(t)
+	// Keep legacyCLI for selected_sender=="" compatibility and add outbound connectors.
+	h.in.conns = []connector.Connector{larkPlug, larkCLI}
+	mux := h.routes()
+	now := time.Now().UTC()
+
+	h.inbox.mu.Lock()
+	h.inbox.items["lark:r1"] = &InboxItem{
+		ID: "lark:r1", Source: "lark", Kind: KindGroup, Last: "700999", UpdatedAt: now,
+		Lark: &InboxLark{AccountID: 2, FeedID: "700123456", ReplyTo: "700999"},
+	}
+	h.inbox.items["mail:r1"] = &InboxItem{
+		ID: "mail:r1", Source: "mail", Kind: KindMail, Last: "u1", UpdatedAt: now,
+		Mail: &InboxMail{AccountID: "a1", Mailbox: "INBOX", UIDs: []uint32{1}},
+	}
+	h.inbox.mu.Unlock()
+
+	t.Run("guards: answer-only 403, invalid/non-IM/changes 400, expected_sender_identity 409", func(t *testing.T) {
+		if code, _ := inboxCallWithRole(t, mux, "POST", "/api/v1/inbox/lark:r1/reply",
+			`{"text":"hi","selected_sender":"larkcli:user"}`, "answer"); code != http.StatusForbidden {
+			t.Fatalf("answer-only reply with selected_sender = %d, want 403", code)
+		}
+		for _, tc := range []struct {
+			name, path, body string
+		}{
+			{"unknown sender", "/api/v1/inbox/lark:r1/reply", `{"text":"hi","selected_sender":"evil:user"}`},
+			{"non-IM mail", "/api/v1/inbox/mail:r1/reply", `{"text":"hi","selected_sender":"larkcli:user"}`},
+			{"with changes", "/api/v1/inbox/lark:r1/reply", `{"text":"hi","changes":[{"ref":"r1","field":"Status","value":"Done"}],"selected_sender":"larkcli:user"}`},
+		} {
+			code, out := inboxCall(t, mux, "POST", tc.path, tc.body)
+			if code != http.StatusBadRequest || out["code"] != "invalid_sender_selection" || out["delivered"] != "none" || out["retryable"] != false {
+				t.Fatalf("%s: got %d %v, want 400 invalid_sender_selection", tc.name, code, out)
+			}
+		}
+		// expected_sender_identity mismatch against chosen option identity -> 409 outbound_sender_changed.
+		code, out := inboxCall(t, mux, "POST", "/api/v1/inbox/lark:r1/reply",
+			`{"text":"hi","selected_sender":"larkcli:user","expected_sender_identity":"bot"}`)
+		if code != http.StatusConflict || out["code"] != "outbound_sender_changed" {
+			t.Fatalf("expected_sender_identity mismatch = %d %v, want 409", code, out)
+		}
+		if len(larkCLI.sentList()) != 0 || len(larkPlug.sentList()) != 0 {
+			t.Fatalf("guards failed to block transport")
+		}
+	})
+
+	t.Run("valid selected_sender dispatches cross-channel and records inbox_reply SentAsUser", func(t *testing.T) {
+		code, out := inboxCall(t, mux, "POST", "/api/v1/inbox/lark:r1/reply",
+			`{"text":"Manual cross-channel reply","client_id":"6f1c2b9e-4d3a-4c5b-8e7f-0a1b2c3d4e51","selected_sender":"larkcli:user"}`)
+		if code != http.StatusOK || out["done_by"] != "replied" {
+			t.Fatalf("reply with selected_sender = %d %v", code, out)
+		}
+		sent := larkCLI.sentList()
+		if len(sent) != 1 || sent[0].Target != "oc_example_group" || sent[0].OptionKey != "user" || sent[0].ReplyTo != "" {
+			t.Fatalf("reply outbound req = %+v", sent)
+		}
+		st.auditMu.Lock()
+		lastRow := st.audit[len(st.audit)-1]
+		st.auditMu.Unlock()
+		var lt map[string]string
+		_ = json.Unmarshal(lastRow.LetThrough, &lt)
+		if lt["kind"] != "user_direct" || lt["surface"] != inboxSurfaceReply || lt["selected_sender"] != "larkcli:user" || lt["outcome"] != "sent" {
+			t.Fatalf("reply SentAsUser let_through = %v", lt)
+		}
+	})
+
+	t.Run("empty selected_sender preserves legacy connectorReply path", func(t *testing.T) {
+		h.in.conns = []connector.Connector{legacyCLI}
+		h.inbox.mu.Lock()
+		h.inbox.items["cli:legacy"] = &InboxItem{
+			ID: "cli:legacy", Source: "larkcli", Kind: KindGroup, Last: "om_1", UpdatedAt: now,
+			Connector: &InboxConnector{Thread: "larkcli:chat:oc_example_group", CanReply: true},
+		}
+		h.inbox.mu.Unlock()
+		code, out := inboxCall(t, mux, "POST", "/api/v1/inbox/cli:legacy/reply", `{"text":"Legacy path"}`)
+		if code != http.StatusOK || out["done_by"] != "replied" || len(legacyCLI.got) != 1 || legacyCLI.got[0].Text != "Legacy path" {
+			t.Fatalf("legacy reply = %d %v got=%+v", code, out, legacyCLI.got)
+		}
+	})
+}
+
+func TestInboxHandoffCardSelectedSender(t *testing.T) {
+	h, _, it := handoffHub(t)
+	st := &outboundMemoryStore{inboxMemStore: h.st}
+	h.setStore(func() Store { return st })
+	larkPlug, larkCLI, _ := makeLarkDualConnectors(t)
+	h.in.conns = []connector.Connector{larkPlug, larkCLI}
+
+	h.inbox.mu.Lock()
+	it.Lark = &InboxLark{AccountID: 2, FeedID: "700123456", ReplyTo: "700999"}
+	it.Suggestion = &InboxSuggestion{
+		Version:      1,
+		Kind:         SuggestReply,
+		Text:         "Quote will arrive Friday.",
+		Conversation: &SessionRef{MachineID: "server", SessionID: "m1"},
+	}
+	h.inbox.mu.Unlock()
+
+	mux := h.routes()
+	// Invalid selected_sender fails closed without closing item or notifying m1.
+	code, out := inboxCall(t, mux, "POST", "/api/v1/inbox/"+it.ID+"/suggestion",
+		`{"version":1,"action":"confirm","selected_sender":"evil:user"}`)
+	if code != http.StatusBadRequest || out["code"] != "invalid_sender_selection" {
+		t.Fatalf("invalid handoff selected_sender = %d %v", code, out)
+	}
+	if len(larkCLI.sentList()) != 0 {
+		t.Fatalf("invalid handoff confirm called transport")
+	}
+
+	// Valid selected_sender dispatches via InboxOutboundSend, records handoff_card surface, closes item, notifies m1.
+	code, out = inboxCall(t, mux, "POST", "/api/v1/inbox/"+it.ID+"/suggestion",
+		`{"version":1,"action":"confirm","selected_sender":"larkcli:user"}`)
+	if code != http.StatusOK || out["done_by"] != "replied" {
+		t.Fatalf("handoff confirm with selected_sender = %d %v", code, out)
+	}
+	sent := larkCLI.sentList()
+	if len(sent) != 1 || sent[0].Target != "oc_example_group" || sent[0].OptionKey != "user" {
+		t.Fatalf("handoff outbound req = %+v", sent)
+	}
+	st.auditMu.Lock()
+	lastRow := st.audit[len(st.audit)-1]
+	st.auditMu.Unlock()
+	var lt map[string]string
+	_ = json.Unmarshal(lastRow.LetThrough, &lt)
+	if lt["kind"] != "user_direct" || lt["surface"] != inboxSurfaceHandoff || lt["selected_sender"] != "larkcli:user" || lt["outcome"] != "sent" {
+		t.Fatalf("handoff SentAsUser let_through = %v", lt)
+	}
+	toldMain(t, h, "Quote will arrive Friday.")
+}
+
+type taskCardOutboundStore struct {
+	*outboundMemoryStore
+	pmu   sync.Mutex
+	plans map[string]db.TaskPlanRow
+}
+
+func (s *taskCardOutboundStore) CreateTaskPlan(_ context.Context, p db.TaskPlanRow) error {
+	s.pmu.Lock()
+	defer s.pmu.Unlock()
+	if s.plans == nil {
+		s.plans = map[string]db.TaskPlanRow{}
+	}
+	s.plans[p.ID] = p
+	return nil
+}
+
+func (s *taskCardOutboundStore) TaskPlan(_ context.Context, id string) (*db.TaskPlanRow, error) {
+	s.pmu.Lock()
+	defer s.pmu.Unlock()
+	p, ok := s.plans[id]
+	if !ok {
+		return nil, db.ErrTaskPlanNotFound
+	}
+	return &p, nil
+}
+
+func (s *taskCardOutboundStore) TaskPlans(_ context.Context, conversation string) ([]db.TaskPlanRow, error) {
+	s.pmu.Lock()
+	defer s.pmu.Unlock()
+	var out []db.TaskPlanRow
+	for _, p := range s.plans {
+		if p.Conversation == conversation {
+			out = append(out, p)
+		}
+	}
+	return out, nil
+}
+
+func (s *taskCardOutboundStore) TaskPlansByID(_ context.Context, ids []string) ([]db.TaskPlanRow, error) {
+	s.pmu.Lock()
+	defer s.pmu.Unlock()
+	var out []db.TaskPlanRow
+	for _, id := range ids {
+		if p, ok := s.plans[id]; ok {
+			out = append(out, p)
+		}
+	}
+	return out, nil
+}
+
+func (s *taskCardOutboundStore) UpdateTaskPlan(_ context.Context, id, from, to string, tasks json.RawMessage, _ time.Time) (bool, error) {
+	s.pmu.Lock()
+	defer s.pmu.Unlock()
+	p, ok := s.plans[id]
+	if !ok || p.State != from {
+		return false, nil
+	}
+	p.State, p.Tasks = to, tasks
+	s.plans[id] = p
+	return true, nil
+}
+
+func (s *taskCardOutboundStore) FeedItem(_ context.Context, id string) (*db.FeedRow, error) {
+	s.imu.Lock()
+	defer s.imu.Unlock()
+	for i := len(s.feed) - 1; i >= 0; i-- {
+		if s.feed[i].ID == id {
+			r := s.feed[i]
+			return &r, nil
+		}
+	}
+	return nil, nil
+}
+
+func (s *taskCardOutboundStore) MarkFeedSent(_ context.Context, kind, ref string, at time.Time, patch json.RawMessage) ([]db.FeedRow, error) {
+	s.imu.Lock()
+	defer s.imu.Unlock()
+	var p map[string]any
+	_ = json.Unmarshal(patch, &p)
+	var changed []db.FeedRow
+	for i := range s.feed {
+		r := &s.feed[i]
+		if r.Kind != kind || r.Ref != ref || r.At.After(at) {
+			continue
+		}
+		var body map[string]any
+		_ = json.Unmarshal(r.Body, &body)
+		if body == nil {
+			body = map[string]any{}
+		}
+		if _, already := body["sent_at"]; already {
+			continue
+		}
+		for k, v := range p {
+			body[k] = v
+		}
+		r.Body, _ = json.Marshal(body)
+		changed = append(changed, *r)
+	}
+	return changed, nil
+}
+
+func TestInboxTaskDraftCardSelectedSender(t *testing.T) {
+	base := &outboundMemoryStore{inboxMemStore: newInboxMemStore()}
+	st := &taskCardOutboundStore{outboundMemoryStore: base}
+	s, f := newTaskServiceOn(t, st)
+	in := newFakeInbox()
+	f.inbox, in.svc = in, s
+	h := &inboxHub{Service: s, f: f, in: in, st: base.inboxMemStore}
+	h.inboxReady(context.Background())
+	larkPlug, larkCLI, _ := makeLarkDualConnectors(t)
+	h.in.conns = []connector.Connector{larkPlug, larkCLI}
+	todo := startedTask(t, s, f)
+	it := &InboxItem{
+		ID: "lark:card1", Source: "lark", Kind: KindGroup, Last: "700999", UpdatedAt: time.Now().UTC(),
+		Lark:  &InboxLark{AccountID: 2, FeedID: "700123456", ReplyTo: "700999"},
+		Agent: &InboxAgent{State: AgentRunning, SessionID: "s1", TodoID: todo.ID},
+	}
+	h.inbox.mu.Lock()
+	h.inbox.items[it.ID] = it
+	h.inbox.mu.Unlock()
+
+	mux := h.routes()
+	draft(t, h, "Fix is live, please verify.")
+	list := cards(t, h, time.Time{})
+	if len(list) != 1 {
+		t.Fatalf("draft cards = %+v, want 1", list)
+	}
+	card := list[0]
+
+	// Invalid selected_sender fails closed without marking the card sent or calling transport.
+	badBody, _ := json.Marshal(map[string]any{"text": "Fix is live, please verify.", "card": card.ID, "selected_sender": "evil:user"})
+	code, out := inboxCall(t, mux, "POST", "/api/v1/inbox/"+it.ID+"/reply", string(badBody))
+	if code != http.StatusBadRequest || out["code"] != "invalid_sender_selection" {
+		t.Fatalf("invalid card selected_sender = %d %v", code, out)
+	}
+	if cardSentAt(cards(t, h, time.Time{})[0]) != nil || len(larkCLI.sentList()) != 0 {
+		t.Fatalf("invalid card reply marked sent or called transport")
+	}
+
+	// Valid selected_sender sends via InboxOutboundSend, marks card sent, records task_draft surface.
+	goodBody, _ := json.Marshal(map[string]any{"text": "Fix is live, please verify.", "card": card.ID, "selected_sender": "larkcli:user"})
+	code, out = inboxCall(t, mux, "POST", "/api/v1/inbox/"+it.ID+"/reply", string(goodBody))
+	if code != http.StatusOK || out["done_by"] != "replied" {
+		t.Fatalf("card reply with selected_sender = %d %v", code, out)
+	}
+	if len(larkCLI.sentList()) != 1 || cardSentAt(cards(t, h, time.Time{})[0]) == nil {
+		t.Fatalf("card reply did not send or mark card sent: sent=%d", len(larkCLI.sentList()))
+	}
+	st.auditMu.Lock()
+	lastRow := st.audit[len(st.audit)-1]
+	st.auditMu.Unlock()
+	var lt map[string]string
+	_ = json.Unmarshal(lastRow.LetThrough, &lt)
+	if lt["kind"] != "user_direct" || lt["surface"] != inboxSurfaceTaskDraft || lt["selected_sender"] != "larkcli:user" || lt["outcome"] != "sent" {
+		t.Fatalf("task_draft SentAsUser let_through = %v", lt)
+	}
+
+	// Repeat with same card ID is idempotent (zero second send).
+	code, _ = inboxCall(t, mux, "POST", "/api/v1/inbox/"+it.ID+"/reply", string(goodBody))
+	if code != http.StatusOK || len(larkCLI.sentList()) != 1 {
+		t.Fatalf("repeat card reply sent again: code=%d sent=%d", code, len(larkCLI.sentList()))
+	}
+}
+
+func TestInboxLegacyReplyPolicyPassthroughWithSelectedSender(t *testing.T) {
+	h, st, _, _ := outboundTestHub(t)
+	larkPlug, larkCLI, _ := makeLarkDualConnectors(t)
+	h.in.conns = []connector.Connector{larkPlug, larkCLI}
+	now := time.Now().UTC()
+
+	h.inbox.mu.Lock()
+	it := &InboxItem{
+		ID: "lark:rp1", Source: "lark", Kind: KindGroup, Last: "700999", UpdatedAt: now,
+		Preview: "Please confirm ETA",
+		Lark:    &InboxLark{AccountID: 2, FeedID: "700123456", ReplyTo: "700999"},
+		Agent:   &InboxAgent{State: AgentDrafted, Draft: "ETA is tomorrow morning."},
+	}
+	replyPolicyReview8OrdinaryItemLegacy(h, it)
+	it.Suggestion = &InboxSuggestion{
+		Version:           1,
+		Kind:              SuggestReply,
+		Text:              "ETA is tomorrow morning.",
+		ReplyCategory:     "ordinary_coordination",
+		ReplyMode:         "owner_draft",
+		ReplyClassifiedOf: it.ReplyClassifiedOf,
+		ReplyPolicyRev:    it.ReplyPolicyRev,
+		ReplyReviewed:     it.ReplyReviewed,
+		SourceOf:          suggestionReplyTarget(it),
+	}
+	h.inbox.items[it.ID] = it
+	h.inbox.mu.Unlock()
+
+	mux := h.routes()
+	// 1) Invalid selected_sender through /reply -> routeLegacyReplyConfirmation -> actOnSuggestion fails closed 400.
+	codeBad, outBad := inboxCall(t, mux, "POST", "/api/v1/inbox/lark:rp1/reply",
+		`{"text":"ETA is tomorrow morning.","selected_sender":"evil:user"}`)
+	if codeBad != http.StatusBadRequest || outBad["code"] != "invalid_sender_selection" {
+		t.Fatalf("invalid selected_sender on policy mirror = %d %v, want 400 invalid_sender_selection", codeBad, outBad)
+	}
+	if len(larkCLI.sentList()) != 0 {
+		t.Fatalf("invalid selected_sender on policy mirror called transport")
+	}
+
+	// 2) Valid selected_sender flows through routeLegacyReplyConfirmation -> actOnSuggestion -> InboxOutboundSend.
+	code, out := inboxCall(t, mux, "POST", "/api/v1/inbox/lark:rp1/reply",
+		`{"text":"ETA is tomorrow morning.","selected_sender":"larkcli:user"}`)
+	if code != http.StatusOK {
+		t.Fatalf("policy mirror /reply with selected_sender = %d %v", code, out)
+	}
+	sent := larkCLI.sentList()
+	if len(sent) != 1 || sent[0].Target != "oc_example_group" || sent[0].OptionKey != "user" {
+		t.Fatalf("policy mirror outbound req = %+v", sent)
+	}
+	st.auditMu.Lock()
+	lastRow := st.audit[len(st.audit)-1]
+	st.auditMu.Unlock()
+	var lt map[string]string
+	_ = json.Unmarshal(lastRow.LetThrough, &lt)
+	if lt["kind"] != "user_direct" || lt["surface"] != inboxSurfaceReply || lt["selected_sender"] != "larkcli:user" || lt["outcome"] != "sent" {
+		t.Fatalf("policy mirror SentAsUser let_through = %v", lt)
+	}
+}

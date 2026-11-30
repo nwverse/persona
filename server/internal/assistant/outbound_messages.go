@@ -147,7 +147,7 @@ func (s *Service) messageGrant(ctx context.Context, channel, target, scenario, i
 }
 
 type outboundApproval struct {
-	ID, Kind, Scenario, Identity, Machine, Session, Thread, EditedFrom, SelectedSender string
+	ID, Kind, Surface, Scenario, Identity, Machine, Session, Thread, EditedFrom, SelectedSender string
 }
 type outboundApprovalKey struct{}
 
@@ -167,10 +167,12 @@ type outboundAuditSettlementStore interface {
 }
 
 type outboundSendSettlement struct {
-	already      bool
-	messageRef   string
-	recallAction string
-	target       map[string]string
+	already          bool
+	messageRef       string
+	recallAction     string
+	target           map[string]string
+	auditOutcome     string
+	releaseSendClaim bool
 }
 
 func outboundAuditText(s string) string {
@@ -202,17 +204,33 @@ func (s *Service) auditedOutboundMessage(ctx context.Context, source, target, te
 		return false, fmt.Errorf("%w: claim attempt: %w", errOutboundAuditUnrecorded, err)
 	}
 	if state != "" {
+		if a.Kind == "user_direct" {
+			if state == db.SendStateDelivered {
+				return true, nil
+			}
+			return false, unknownSuggestionReply()
+		}
 		return false, errOutboundAlreadyAttempted
 	}
 	marshal := func(v any) json.RawMessage { raw, _ := json.Marshal(v); return raw }
-	through := map[string]string{"kind": a.Kind, "authorization_id": a.ID, "scenario": a.Scenario, "outcome": "pending"}
-	if a.Kind == "card" {
-		through["interaction_id"] = a.ID
-		if a.SelectedSender != "" {
-			through["selected_sender"] = a.SelectedSender
+	var through map[string]string
+	if a.Kind == "user_direct" {
+		through = map[string]string{
+			"kind":            "user_direct",
+			"surface":         a.Surface,
+			"selected_sender": a.SelectedSender,
+			"outcome":         "pending",
 		}
-		if editedFrom := outboundAuditText(a.EditedFrom); editedFrom != "" {
-			through["edited_from"] = editedFrom
+	} else {
+		through = map[string]string{"kind": a.Kind, "authorization_id": a.ID, "scenario": a.Scenario, "outcome": "pending"}
+		if a.Kind == "card" {
+			through["interaction_id"] = a.ID
+			if a.SelectedSender != "" {
+				through["selected_sender"] = a.SelectedSender
+			}
+			if editedFrom := outboundAuditText(a.EditedFrom); editedFrom != "" {
+				through["edited_from"] = editedFrom
+			}
 		}
 	}
 	targetMeta := map[string]string{"chat": target, "identity": a.Identity}
@@ -239,6 +257,9 @@ func (s *Service) auditedOutboundMessage(ctx context.Context, source, target, te
 	var targetMerge map[string]string
 	if err != nil {
 		outcome = "failed_or_unknown"
+		if settled.auditOutcome != "" {
+			outcome = settled.auditOutcome
+		}
 	} else {
 		if settled.already {
 			outcome = "already_delivered"
@@ -262,7 +283,11 @@ func (s *Service) auditedOutboundMessage(ctx context.Context, source, target, te
 	}
 	state = db.SendStateDelivered
 	if err != nil {
-		state = db.SendStateUnknown // even a known failure needs a deliberate, manual retry
+		if a.Kind == "user_direct" && settled.releaseSendClaim {
+			state = ""
+		} else {
+			state = db.SendStateUnknown // even a known failure needs a deliberate, manual retry
+		}
 	}
 	if settleErr := st.SettleSend(saveCtx, attempt, state); settleErr != nil {
 		return false, fmt.Errorf("delivery may have occurred; inspect audit %d before retrying: %w", id, settleErr)
