@@ -308,16 +308,15 @@ export function Settings({ onToggleSidebar }: { onToggleSidebar: () => void }) {
   useLayoutEffect(() => (
     !restoreHref && ASSISTANT_TABS.has(tab) && canShowIntegration ? pinManagerAt(ASSISTANT_PREFIXES, manager) : undefined
   ), [tab, manager, canShowIntegration, restoreHref]);
-  // Another assistant made current with one of the group's items open (a connector, an extension, a channel, a model
-  // purpose): that item is the last assistant's, so the page goes back to its list, which then lists the new one's.
+  // A new assistant starts at the current category's top level, even when the previous page named an owner.
   const pickSeen = useRef(picked);
   useLayoutEffect(() => {
     if (pickSeen.current === picked) return;
     pickSeen.current = picked;
-    if (restoreHref || !ASSISTANT_TABS.has(tab) || !sub || namedManager) return;
+    if (!ASSISTANT_TABS.has(tab)) return;
     history.replaceState(categoryState(history.state), "", BASE + settingsHref(tab, null, phone));
     setAddress(readSettingsLocation());
-  }, [tab, sub, phone, picked, namedManager, restoreHref]);
+  }, [tab, phone, picked]);
   const settled = !restoreHref && !redirect && !modePending && offered;
   useEffect(() => {
     if (!settled) return;

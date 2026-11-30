@@ -945,10 +945,7 @@ function IntegrationsForManager({
                 tone="secondary"
                 size="sm"
                 testId="integrations-switch-assistant"
-                onClick={() => {
-                  chooseManager(otherManager(named) ?? null);
-                  onOpen({ scope: integrationScope(), view: { kind: "list" }, filter }, "root");
-                }}
+                onClick={() => chooseManager(otherManager(named) ?? null)}
               >
                 {t("settings-integrations.switch_assistant_integrations", { name: targetAssistantName })}
               </Button>
@@ -1242,11 +1239,8 @@ function IntegrationsForManager({
   const pendingBack = detailBack ?? (detailError && !headerBack ? onBack : undefined);
 
   const detailOwner = managerId;
-  const switchDetailAssistant = detailOwner && detailOwner !== current
-    ? () => {
-        chooseManager(otherManager(detailOwner) ?? null);
-        onOpen({ scope: integrationScope(), view: { kind: "list" }, filter }, "root");
-      }
+  const switchDetailAssistant = detailOwner !== current
+    ? () => chooseManager(otherManager(detailOwner) ?? null)
     : undefined;
 
   const openSourceDataFlow = !compactList && hasInboxSources && parentView?.kind !== "data-flow"
