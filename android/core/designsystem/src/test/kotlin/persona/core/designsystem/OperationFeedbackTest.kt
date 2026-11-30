@@ -105,4 +105,38 @@ class OperationFeedbackTest {
         val bare = operationFeedback(HubFailure(HubError.Server, "HTTP 409", status = 409, code = "launcher_own_service", retryable = false))
         assertEquals(UiText.Res(R.string.designsystem_feedback_provider_out_of_scope), bare.text)
     }
+
+    @Test fun hubUserMessageOverridesGeneric5xxAndKeepsStatusAndRequestIdAsDetails() {
+        val um = "Studio couldn’t complete this request. Check the Agent or terminal on Studio, then try again."
+        val withReq = HubFailure(
+            HubError.Server, "Request failed", status = 502, code = "internal", retryable = true,
+            requestId = "84907326", userMessage = um, machineName = "Studio",
+        )
+        val feedback = operationFeedback(withReq)
+        assertEquals(UiText.Plain("$um (HTTP 502, 84907326)"), feedback.text)
+        assertEquals(UiText.Plain("$um (HTTP 502, 84907326)"), failureReasonText(withReq))
+        assertEquals(FailureAction.Retry, feedback.action)
+        assertTrue(failureDetail(withReq).contains(um))
+        assertTrue(failureDetail(withReq).contains("HTTP 502"))
+        assertTrue(failureDetail(withReq).contains("Request: 84907326"))
+
+        val noReq = HubFailure(
+            HubError.Server, "rpc: closed", status = 503, code = "node_unreachable", retryable = true,
+            delivered = "none", userMessage = "Studio is offline.", machineName = "Studio",
+        )
+        val offlineFeedback = operationFeedback(noReq)
+        assertEquals(UiText.Plain("Studio is offline. (HTTP 503)"), offlineFeedback.text)
+        assertEquals(FailureAction.WakeComputer, offlineFeedback.action)
+
+        val mode409 = HubFailure(
+            HubError.Server, "This agent isn’t running.", status = 409, code = "modes_not_running",
+            retryable = false, delivered = "none",
+            userMessage = "This Agent on Studio has exited. Resume it first, then switch its permission mode.",
+            machineName = "Studio",
+        )
+        assertEquals(
+            UiText.Plain("This Agent on Studio has exited. Resume it first, then switch its permission mode."),
+            operationFeedback(mode409).text,
+        )
+    }
 }

@@ -72,7 +72,18 @@ fun operationFeedback(error: Throwable): OperationFeedback {
     val mapped = operationFeedback(mapOperationFailure(code, delivered, failure.retryable, category), words)
     // A provider outside that computer's scope: the hub names the provider and the computer, which the app's words cannot.
     if (code in ProviderScopeCodes && words != null && mapped.action == FailureAction.EditProvider) return mapped.copy(text = UiText.Plain(words))
+    // Prefer the hub's localized, computer-named explanation on 5xx failures and mode refusals (keeping action/offline/hubWords).
+    formatHubUserMessage(failure)?.let { return mapped.copy(text = UiText.Plain(it)) }
     return mapped
+}
+
+internal fun formatHubUserMessage(failure: HubFailure): String? {
+    val msg = failure.userMessage?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    val status = failure.status ?: return msg
+    if (status !in 500..599) return msg
+    val suffix = failure.requestId?.trim()?.takeIf { it.isNotEmpty() }
+        ?.let { "HTTP $status, $it" } ?: "HTTP $status"
+    return "$msg ($suffix)"
 }
 
 /**

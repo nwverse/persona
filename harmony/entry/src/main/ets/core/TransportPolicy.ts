@@ -33,6 +33,25 @@ export function publicMutationError(method: string, path: string, status: number
   }
 }
 
+/** Localized, plain-language explanation written by the Hub (`user_message`) for 5xx failures and computer-named refusals. */
+export function hubUserMessage(status: number, body: string, requestId = ""): string {
+  if (!body || body.length >= 65536 || status < 400) return "";
+  try {
+    const response = JSON.parse(body) as Record<string, Object>;
+    const raw = response["user_message"];
+    if (typeof raw !== "string") return "";
+    const text = raw.trim().slice(0, 512);
+    if (!text) return "";
+    if (status >= 500 && status < 600) {
+      const rid = requestId.trim().slice(0, 64);
+      return rid ? `${text} (HTTP ${status}, ${rid})` : `${text} (HTTP ${status})`;
+    }
+    return text;
+  } catch {
+    return "";
+  }
+}
+
 /** Only explicit refusal evidence permits replacing a dispatched write. */
 export function writeResultUnknown(status: number, body = "", gitPull = false): boolean {
   if (body) {
