@@ -146,7 +146,7 @@ func (s *Service) unattendedAssistantPermission(ctx context.Context, ix proto.In
 				continue
 			}
 		}
-		if it.ClientMsgID != "" || it.From != "" || prompts.UserAuthoredContext(it.Text) {
+		if it.ClientMsgID != "" && !strings.HasPrefix(it.ClientMsgID, proto.A2ADeliveryPrefix) || prompts.UserAuthoredContext(it.Text) {
 			return false, nil
 		}
 		return true, errors.New("unattended permission input provenance unavailable")
