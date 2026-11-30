@@ -100,24 +100,19 @@ struct TodoCalendarTests {
         #expect(TodoCalendar.on(at(9, 12), entries, calendar: cal).map(\.title) == ["rent", "open", "done", "late"])
     }
 
-    @Test func overlappingBlocksSideBySide() {
-        // A block is 50 minutes: two at 18:00 and one at 18:30 share a cluster of three lanes; 20:00 is on its own.
+    @Test func overlappingLinesFold() {
+        // A to-do's line is half an hour (#18857): two at 18:00 overlap and fold into one; 18:30 starts where they end and
+        // has its own line, as 20:00 does.
         let a = entry("a", at(9, 18)), b = entry("b", at(9, 18)), c = entry("c", at(9, 18, 30)), d = entry("d", at(9, 20))
-        let placed = TodoCalendar.lanes([d, c, b, a], minutes: 50)
-        let byID = Dictionary(uniqueKeysWithValues: placed.map { ($0.entry.title, $0) })
-        #expect(byID["a"]?.lane == 0 && byID["b"]?.lane == 1 && byID["c"]?.lane == 2)
-        #expect(byID["a"]?.lanes == 3 && byID["c"]?.lanes == 3)
-        #expect(byID["d"]?.lane == 0 && byID["d"]?.lanes == 1)
-        // 18:50 starts where 18:00's block ends: a lane is free again.
-        let e = entry("e", at(9, 18, 50))
-        let again = Dictionary(uniqueKeysWithValues: TodoCalendar.lanes([a, e], minutes: 50).map { ($0.entry.title, $0) })
-        #expect(again["e"]?.lane == 0 && again["e"]?.lanes == 1)
-
-        #expect(TodoCalendar.clusters([a, b, c, d], minutes: 50).map { $0.map(\.title) } == [["a", "b", "c"], ["d"]])
+        let rows = Theme.CalendarGrid.rowMinutes
+        #expect(TodoCalendar.clusters([d, c, b, a], minutes: rows).map { $0.map(\.title) } == [["a", "b"], ["c"], ["d"]])
+        // 18:15 starts inside 18:00's line: the three fold together, in drawing order.
+        let e = entry("e", at(9, 18, 15))
+        #expect(TodoCalendar.clusters([e, b, a], minutes: rows).map { $0.map(\.title) } == [["a", "b", "e"]])
         // An entry with an end (a calendar event, later) is as long as it lasts.
         var long = entry("long", at(9, 9))
         long.end = at(9, 12)
-        #expect(TodoCalendar.clusters([long, entry("x", at(9, 11))], minutes: 50).count == 1)
+        #expect(TodoCalendar.clusters([long, entry("x", at(9, 11))], minutes: rows).count == 1)
     }
 
     @Test func aMonthDayFits() {
@@ -134,10 +129,11 @@ struct TodoCalendarTests {
         #expect(TodoCalendar.slot(day: at(9, 0), minutes: 24 * 60 + 10, snap: 30, calendar: cal) == at(9, 23, 30))
         #expect(TodoCalendar.minutes(at(9, 14, 20), in: at(9, 0), calendar: cal) == 14 * 60 + 20)
 
-        // The axis opens where the moment and the first to-do are in sight, else the morning.
+        // Today opens two hours before the moment, its line in the upper third (#18857), whatever is due earlier;
+        // another day an hour before its first to-do, else the morning.
         #expect(TodoCalendar.firstHour(days: [at(9, 0)], timed: [], now: at(9, 14, 20), calendar: cal) == 12)
         #expect(TodoCalendar.firstHour(days: [at(9, 0)], timed: [], now: at(9, 1), calendar: cal) == 0)
-        #expect(TodoCalendar.firstHour(days: [at(9, 0)], timed: [entry("x", at(9, 10))], now: at(9, 14, 20), calendar: cal) == 9)
+        #expect(TodoCalendar.firstHour(days: [at(9, 0)], timed: [entry("x", at(9, 10))], now: at(9, 18, 50), calendar: cal) == 16)
         #expect(TodoCalendar.firstHour(days: [at(10, 0)], timed: [entry("x", at(10, 9, 30))], now: at(9, 14), calendar: cal) == 8)
         let week = TodoCalendar.days(.week, anchor: at(11, 0), calendar: cal)
         #expect(TodoCalendar.firstHour(days: week, timed: [entry("x", at(12, 7)), entry("y", at(20, 3))], now: at(1, 9), calendar: cal) == 6)
