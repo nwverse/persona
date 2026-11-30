@@ -1028,7 +1028,12 @@ test('interrupt refuses with turn_over_background when only background work rema
   // A native foreground turn (outside Persona's activeTurns/queuedTurns/autonomousTurns) with
   // background work still running is cancelled rather than refused as turn_over_background.
   nativeSummary(agyDir, 'CASCADE_RUN_STATUS_RUNNING', 2)
-  assert.equal(await refresh(pid), 'working')
+  // An older cancellation inventory may arrive before the renamed native snapshot.
+  const foreground = await until('native foreground inventory is working', async () => {
+    const status = await refresh(pid)
+    return status === 'working' ? status : undefined
+  }, SLOW)
+  assert.equal(foreground, 'working')
   await n.peer.call('session.interrupt', { session_id: pid })
   assert.ok(received(record).filter((m) => m.method === 'session/cancel').length >= 2)
 })
