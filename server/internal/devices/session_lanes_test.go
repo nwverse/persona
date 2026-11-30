@@ -21,6 +21,7 @@ import (
 type laneTestHarness struct {
 	d        *Devices
 	m        *Machine
+	nodePeer *rpc.Peer
 	mu       sync.Mutex
 	handlers map[string]func(ctx context.Context, params json.RawMessage) (any, error)
 }
@@ -38,6 +39,7 @@ func startLaneTestHarness(t *testing.T) *laneTestHarness {
 
 	h := &laneTestHarness{
 		d:        d,
+		nodePeer: nodePeer,
 		handlers: map[string]func(ctx context.Context, params json.RawMessage) (any, error){},
 	}
 	nodePeer.OnRequest = func(ctx context.Context, method string, params json.RawMessage) (any, error) {
@@ -619,6 +621,497 @@ func TestSessionLanesExternalTurnWaitOrSteer(t *testing.T) {
 	}
 	if got := <-sentCh; got != "s-term" {
 		t.Fatalf("sent = %q, want s-term", got)
+	}
+}
+
+func TestSessionLanesAliasCanonicalizationAndRouteLease(t *testing.T) {
+	h := startLaneTestHarness(t)
+
+	row := proto.Session{SessionID: "canon-1", Status: proto.StatusWorking}
+	row.SetAliases([]string{"alias-1"})
+	row.SetRoutes([]proto.SessionRoute{
+		{Kind: proto.SessionRouteAppServer, ID: "inst-a", Live: true, Loaded: true},
+		{Kind: proto.SessionRouteAppServer, ID: "inst-b", Live: true, Loaded: true},
+	})
+	pushSessions(t, h.m, row)
+
+	send1Started := make(chan struct{})
+	releaseSend1 := make(chan struct{})
+	var mu sync.Mutex
+	var seenRoutes []proto.SessionRouteRef
+	var seenEpochs []proto.SessionRouteEpoch
+	h.on("session.send", func(_ context.Context, params json.RawMessage) (any, error) {
+		var p struct {
+			Text       string                  `json:"text"`
+			Route      proto.SessionRouteRef   `json:"route"`
+			RouteEpoch proto.SessionRouteEpoch `json:"route_epoch"`
+		}
+		_ = json.Unmarshal(params, &p)
+		mu.Lock()
+		seenRoutes = append(seenRoutes, p.Route)
+		seenEpochs = append(seenEpochs, p.RouteEpoch)
+		mu.Unlock()
+		if p.Text == "via-canon" {
+			close(send1Started)
+			<-releaseSend1
+		}
+		return map[string]any{"ok": true}, nil
+	})
+
+	err1 := make(chan error, 1)
+	go func() {
+		_, err := h.d.Call(context.Background(), devicewire.NodeCall{
+			MachineID: "box",
+			Method:    "session.send",
+			Params:    json.RawMessage(`{"session_id":"canon-1","text":"via-canon","client_msg_id":"op-shared"}`),
+		})
+		err1 <- err
+	}()
+	<-send1Started
+
+	// Same op_id sent under alias-1 hits the SAME canonical lane and is refused immediately with duplicate_op.
+	_, dupErr := h.d.Call(context.Background(), devicewire.NodeCall{
+		MachineID: "box",
+		Method:    "session.send",
+		Params:    json.RawMessage(`{"session_id":"alias-1","text":"dup-via-alias","client_msg_id":"op-shared"}`),
+	})
+	var re *rpc.Error
+	if !errors.As(dupErr, &re) || re.Code != proto.CodeDuplicateOp {
+		t.Fatalf("alias duplicate op err = %v, want %s", dupErr, proto.CodeDuplicateOp)
+	}
+
+	// A second distinct op sent under alias-1 queues behind canon-1 in FIFO order and carries the leased route+epoch.
+	err2 := make(chan error, 1)
+	go func() {
+		_, err := h.d.Call(context.Background(), devicewire.NodeCall{
+			MachineID: "box",
+			Method:    "session.send",
+			Params:    json.RawMessage(`{"session_id":"alias-1","text":"via-alias","client_msg_id":"op-2"}`),
+		})
+		err2 <- err
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		h.m.lanes.mu.Lock()
+		e := h.m.lanes.sessions["canon-1"]
+		q := 0
+		if e != nil {
+			q = len(e.msgQueue)
+		}
+		_, separateAlias := h.m.lanes.sessions["alias-1"]
+		h.m.lanes.mu.Unlock()
+		if separateAlias {
+			t.Fatal("alias-1 created a separate lane entry instead of canonical canon-1")
+		}
+		if q == 1 {
+			break
+		}
+		runtime.Gosched()
+	}
+
+	close(releaseSend1)
+	if err := <-err1; err != nil {
+		t.Fatalf("canon send failed: %v", err)
+	}
+	if err := <-err2; err != nil {
+		t.Fatalf("alias send failed: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seenRoutes) != 2 || !seenRoutes[0].Valid() || seenRoutes[0] != seenRoutes[1] {
+		t.Fatalf("routes = %+v, want matching leased route on both canon and alias sends", seenRoutes)
+	}
+	if seenEpochs[0] == "" || seenEpochs[0] != seenEpochs[1] {
+		t.Fatalf("epochs = %+v, want matching non-empty route_epoch on both canon and alias sends", seenEpochs)
+	}
+}
+
+func TestSessionLanesHeldExternalTurnTimeoutIsNotSent(t *testing.T) {
+	h := startLaneTestHarness(t)
+
+	var nodeCalls atomic.Int32
+	h.on("session.send", func(_ context.Context, _ json.RawMessage) (any, error) {
+		nodeCalls.Add(1)
+		return map[string]any{"ok": true}, nil
+	})
+
+	row := proto.Session{SessionID: "s-held", Host: "herdr", Status: proto.StatusWorking}
+	row.SetExternalTurn(true)
+	pushSessions(t, h.m, row)
+
+	raw, _ := json.Marshal(devicewire.NodeCall{
+		MachineID: "box",
+		Method:    "session.send",
+		Params:    json.RawMessage(`{"session_id":"s-held","text":"wait for ext","client_msg_id":"op-held-1"}`),
+	})
+
+	// Simulate heldDeliver's timeout firing while blocked in the lane before any RPC leaves the manager.
+	try := &heldTry{}
+	tctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	_, err := h.d.callNode(context.WithValue(tctx, heldDeliveryKey{}, try), devicewire.NodeCall{
+		MachineID: "box",
+		Method:    "session.send",
+		Params:    json.RawMessage(`{"session_id":"s-held","text":"wait for ext","client_msg_id":"op-held-1"}`),
+	})
+	if err == nil {
+		t.Fatal("expected deadline error while external turn held the lane")
+	}
+	if try.called {
+		t.Fatal("try.called = true on lane-wait timeout before node dispatch, want false")
+	}
+	if !errors.Is(err, errLaneNotDispatched) || !heldNotWritten(err) {
+		t.Fatalf("err = %v, want errLaneNotDispatched and heldNotWritten=true", err)
+	}
+	if outcome, _ := heldOutcomeOf(err); outcome != heldNotSent {
+		t.Fatalf("heldOutcomeOf = %v, want heldNotSent (never heldUnclear)", outcome)
+	}
+	if heldSettles(context.WithValue(context.Background(), heldDeliveryKey{}, try), err) {
+		t.Fatal("heldSettles = true on lane-wait timeout, want false")
+	}
+	if nodeCalls.Load() != 0 {
+		t.Fatalf("nodeCalls = %d, want 0", nodeCalls.Load())
+	}
+
+	// Verify heldDeliver itself returns heldNotSent when its context expires while waiting for external turn.
+	prevTimeout := heldSendTimeout
+	heldSendTimeout = 20 * time.Millisecond
+	t.Cleanup(func() { heldSendTimeout = prevTimeout })
+	outcome, reason := h.d.heldDeliver(context.Background(), raw, "en", false)
+	if outcome != heldNotSent {
+		t.Fatalf("heldDeliver outcome = %v (reason=%q), want heldNotSent", outcome, reason)
+	}
+
+	// Once the external turn clears, heldDeliver delivers cleanly.
+	heldSendTimeout = 5 * time.Second
+	pushSessions(t, h.m, proto.Session{SessionID: "s-held", Host: "herdr", Status: proto.StatusDone})
+	outcome, reason = h.d.heldDeliver(context.Background(), raw, "en", false)
+	if outcome != heldDelivered {
+		t.Fatalf("heldDeliver after external turn ended = %v (reason=%q), want heldDelivered", outcome, reason)
+	}
+	if nodeCalls.Load() != 1 {
+		t.Fatalf("nodeCalls = %d, want 1", nodeCalls.Load())
+	}
+}
+
+func TestSessionLanesResumedStartAndA2AWakeFencedAndExclusive(t *testing.T) {
+	h := startLaneTestHarness(t)
+
+	row := proto.Session{SessionID: "s-res", Status: proto.StatusDone}
+	row.SetRoutes([]proto.SessionRoute{
+		{Kind: proto.SessionRouteAppServer, ID: "inst-a", Live: true, Loaded: true},
+		{Kind: proto.SessionRouteAppServer, ID: "inst-b", Live: true, Loaded: true},
+	})
+	pushSessions(t, h.m, row)
+
+	msgStarted := make(chan struct{})
+	releaseMsg := make(chan struct{})
+	var mu sync.Mutex
+	var events []string
+	var startRoute, wakeRoute proto.SessionRouteRef
+	var startEpoch, wakeEpoch proto.SessionRouteEpoch
+
+	h.on("session.send", func(_ context.Context, _ json.RawMessage) (any, error) {
+		mu.Lock()
+		events = append(events, "msg:start")
+		mu.Unlock()
+		close(msgStarted)
+		<-releaseMsg
+		mu.Lock()
+		events = append(events, "msg:end")
+		mu.Unlock()
+		return map[string]any{"ok": true}, nil
+	})
+	h.on("session.start", func(_ context.Context, params json.RawMessage) (any, error) {
+		var p struct {
+			Route      proto.SessionRouteRef   `json:"route"`
+			RouteEpoch proto.SessionRouteEpoch `json:"route_epoch"`
+		}
+		_ = json.Unmarshal(params, &p)
+		mu.Lock()
+		events = append(events, "start")
+		startRoute, startEpoch = p.Route, p.RouteEpoch
+		mu.Unlock()
+		return map[string]any{"ok": true}, nil
+	})
+	h.on("session.a2a.wake", func(_ context.Context, params json.RawMessage) (any, error) {
+		var p struct {
+			Route      proto.SessionRouteRef   `json:"route"`
+			RouteEpoch proto.SessionRouteEpoch `json:"route_epoch"`
+		}
+		_ = json.Unmarshal(params, &p)
+		mu.Lock()
+		events = append(events, "wake")
+		wakeRoute, wakeEpoch = p.Route, p.RouteEpoch
+		mu.Unlock()
+		return map[string]any{"ok": true}, nil
+	})
+
+	msgDone := make(chan error, 1)
+	go func() {
+		_, err := h.d.Call(context.Background(), devicewire.NodeCall{
+			MachineID: "box",
+			Method:    "session.send",
+			Params:    json.RawMessage(`{"session_id":"s-res","text":"in-flight"}`),
+		})
+		msgDone <- err
+	}()
+	<-msgStarted
+
+	startDone := make(chan error, 1)
+	go func() {
+		_, err := h.d.Call(context.Background(), devicewire.NodeCall{
+			MachineID: "box",
+			Method:    "session.start",
+			Params:    json.RawMessage(`{"resume_session_id":"s-res","prompt":"resume"}`),
+		})
+		startDone <- err
+	}()
+	wakeDone := make(chan error, 1)
+	go func() {
+		_, err := h.d.Call(context.Background(), devicewire.NodeCall{
+			MachineID: "box",
+			Method:    "session.a2a.wake",
+			Params:    json.RawMessage(`{"session_id":"s-res","text":"wake"}`),
+		})
+		wakeDone <- err
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		h.m.lanes.mu.Lock()
+		e := h.m.lanes.sessions["s-res"]
+		n := 0
+		if e != nil {
+			n = len(e.lifeQueue)
+		}
+		h.m.lanes.mu.Unlock()
+		if n == 2 {
+			break
+		}
+		runtime.Gosched()
+	}
+
+	close(releaseMsg)
+	for _, ch := range []chan error{msgDone, startDone, wakeDone} {
+		if err := <-ch; err != nil {
+			t.Fatalf("call failed: %v", err)
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if slices.Index(events, "start") < slices.Index(events, "msg:end") || slices.Index(events, "wake") < slices.Index(events, "msg:end") {
+		t.Fatalf("lifecycle calls overlapped active message: %v", events)
+	}
+	if !startRoute.Valid() || startEpoch == "" {
+		t.Fatalf("resumed session.start missing lease fence: route=%+v epoch=%q", startRoute, startEpoch)
+	}
+	if !wakeRoute.Valid() || wakeEpoch == "" {
+		t.Fatalf("session.a2a.wake missing lease fence: route=%+v epoch=%q", wakeRoute, wakeEpoch)
+	}
+}
+
+func TestParseLaneTargetAlternateKeySpellingsAndRouteStrip(t *testing.T) {
+	// Uppercase / mixed-case keys match encoding/json's case-insensitive decoding.
+	upper := parseLaneTarget("session.send", json.RawMessage(`{"SESSION_ID":"s-up","CLIENT_MSG_ID":"op-up"}`))
+	if upper.lane != sessionLaneMessage || upper.sessionID != "s-up" || upper.opID != "op-up" {
+		t.Fatalf("uppercase keys = %+v, want sessionID=s-up opID=op-up", upper)
+	}
+	// Exact lowercase key wins over uppercase key, matching encoding/json precedence.
+	both := parseLaneTarget("session.send", json.RawMessage(`{"SESSION_ID":"wrong","session_id":"exact","OP_ID":"op-fold","op_id":"op-exact"}`))
+	if both.sessionID != "exact" || both.opID != "op-exact" {
+		t.Fatalf("exact-over-fold = %+v, want sessionID=exact opID=op-exact", both)
+	}
+	// JSON-escaped top-level keys fall back to encoding/json and still classify cleanly.
+	escapedJSON := json.RawMessage("{\"session\\u005fid\":\"s-esc\",\"\\u0069d\":\"ix-esc\"}")
+	escaped := parseLaneTarget("codex.answer", escapedJSON)
+	if escaped.lane != sessionLaneControl || escaped.sessionID != "s-esc" || escaped.interactionID != "ix-esc" {
+		t.Fatalf("escaped keys = %+v, want control s-esc ix-esc", escaped)
+	}
+	// Uppercase / escaped client-supplied route & route_epoch are stripped on single-route calls.
+	routeRaw := json.RawMessage("{\"session_id\":\"s1\",\"ROUTE\":{\"kind\":\"terminal\",\"id\":\"p1\"},\"\\u0072oute_epoch\":\"fake:1\"}")
+	if !hasRouteParamKeys(routeRaw) {
+		t.Fatalf("hasRouteParamKeys(%s) = false, want true", string(routeRaw))
+	}
+	stripped := stripRouteFields(routeRaw)
+	var m map[string]any
+	if err := json.Unmarshal(stripped, &m); err != nil {
+		t.Fatal(err)
+	}
+	for k := range m {
+		if k != "session_id" {
+			t.Fatalf("unexpected key %q left after stripRouteFields: %s", k, string(stripped))
+		}
+	}
+}
+
+func TestSessionLanesBlockedExternalTurnWaitsWhileControlBypasses(t *testing.T) {
+	h := startLaneTestHarness(t)
+
+	sentCh := make(chan string, 2)
+	var answerCalls atomic.Int32
+	h.on("session.send", func(_ context.Context, _ json.RawMessage) (any, error) {
+		sentCh <- "sent"
+		return map[string]any{"ok": true}, nil
+	})
+	h.on("codex.answer", func(_ context.Context, _ json.RawMessage) (any, error) {
+		answerCalls.Add(1)
+		return map[string]any{"ok": true}, nil
+	})
+
+	// Even on codex_app_server, a Blocked external turn cannot be steered: message waits, control answers immediately.
+	blocked := proto.Session{SessionID: "s-blk", SourceKind: "codex_app_server", Status: proto.StatusBlocked}
+	blocked.SetExternalTurn(true)
+	pushSessions(t, h.m, blocked)
+
+	sendDone := make(chan error, 1)
+	go func() {
+		_, err := h.d.Call(context.Background(), devicewire.NodeCall{
+			MachineID: "box",
+			Method:    "session.send",
+			Params:    json.RawMessage(`{"session_id":"s-blk","text":"wait behind blocked ext"}`),
+		})
+		sendDone <- err
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		h.m.lanes.mu.Lock()
+		e := h.m.lanes.sessions["s-blk"]
+		q := 0
+		if e != nil {
+			q = len(e.msgQueue)
+		}
+		h.m.lanes.mu.Unlock()
+		if q == 1 {
+			break
+		}
+		runtime.Gosched()
+	}
+	select {
+	case <-sentCh:
+		t.Fatal("session.send dispatched while external turn was Blocked")
+	default:
+	}
+
+	// Control lane (codex.answer) still bypasses immediately.
+	if _, err := h.d.Call(context.Background(), devicewire.NodeCall{
+		MachineID: "box",
+		Method:    "codex.answer",
+		Params:    json.RawMessage(`{"session_id":"s-blk","id":"ix-blk"}`),
+	}); err != nil {
+		t.Fatalf("codex.answer while blocked external turn active failed: %v", err)
+	}
+	if answerCalls.Load() != 1 {
+		t.Fatalf("answerCalls = %d, want 1", answerCalls.Load())
+	}
+
+	// Once external turn completes, queued send dispatches.
+	pushSessions(t, h.m, proto.Session{SessionID: "s-blk", SourceKind: "codex_app_server", Status: proto.StatusDone})
+	if err := <-sendDone; err != nil {
+		t.Fatalf("send after blocked external turn cleared failed: %v", err)
+	}
+	<-sentCh
+}
+
+func TestSessionLanesSettledInteractionsReclaimedWhenSessionDisappears(t *testing.T) {
+	h := startLaneTestHarness(t)
+
+	pushSessions(t, h.m, proto.Session{SessionID: "s-gone", Status: proto.StatusBlocked, PendingInteractions: 1})
+	if _, err := h.d.Call(context.Background(), devicewire.NodeCall{
+		MachineID: "box",
+		Method:    "codex.answer",
+		Params:    json.RawMessage(`{"session_id":"s-gone","id":"ix-1"}`),
+	}); err != nil {
+		t.Fatalf("codex.answer failed: %v", err)
+	}
+
+	h.m.lanes.mu.Lock()
+	_, presentWhileListed := h.m.lanes.sessions["s-gone"]
+	h.m.lanes.mu.Unlock()
+	if !presentWhileListed {
+		t.Fatal("expected settled interaction entry while session is still listed")
+	}
+
+	// Session leaves the node's session list: settledIx is cleared and the lane entry is reclaimed.
+	pushSessions(t, h.m)
+	h.m.lanes.mu.Lock()
+	_, presentAfterGone := h.m.lanes.sessions["s-gone"]
+	h.m.lanes.mu.Unlock()
+	if presentAfterGone {
+		t.Fatal("lane entry with settled interactions leaked after session disappeared from sessions.changed")
+	}
+}
+
+func TestSessionLanesEndToEndSessionsChangedWakeup(t *testing.T) {
+	h := startLaneTestHarness(t)
+
+	sentCh := make(chan string, 2)
+	h.on("session.send", func(_ context.Context, params json.RawMessage) (any, error) {
+		var p struct {
+			Text string `json:"text"`
+		}
+		_ = json.Unmarshal(params, &p)
+		sentCh <- p.Text
+		return map[string]any{"ok": true}, nil
+	})
+
+	// Real node -> manager RPC sessions.changed event setting external_turn: true.
+	extRow := proto.Session{SessionID: "s-e2e", Host: "herdr", Status: proto.StatusWorking}
+	extRow.SetExternalTurn(true)
+	if err := h.nodePeer.Notify("sessions.changed", map[string]any{"sessions": []proto.Session{extRow}}); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		h.m.lanes.mu.Lock()
+		e := h.m.lanes.sessions["s-e2e"]
+		ext := e != nil && e.externalWorking
+		h.m.lanes.mu.Unlock()
+		if ext {
+			break
+		}
+		runtime.Gosched()
+	}
+
+	sendDone := make(chan error, 1)
+	go func() {
+		_, err := h.d.Call(context.Background(), devicewire.NodeCall{
+			MachineID: "box",
+			Method:    "session.send",
+			Params:    json.RawMessage(`{"session_id":"s-e2e","text":"e2e-wakeup"}`),
+		})
+		sendDone <- err
+	}()
+	for time.Now().Before(deadline) {
+		h.m.lanes.mu.Lock()
+		e := h.m.lanes.sessions["s-e2e"]
+		q := 0
+		if e != nil {
+			q = len(e.msgQueue)
+		}
+		h.m.lanes.mu.Unlock()
+		if q == 1 {
+			break
+		}
+		runtime.Gosched()
+	}
+	select {
+	case got := <-sentCh:
+		t.Fatalf("unexpected send %q before node sessions.changed cleared external_turn", got)
+	default:
+	}
+
+	// Real node -> manager RPC sessions.changed event clearing external_turn wakes the queued message.
+	doneRow := proto.Session{SessionID: "s-e2e", Host: "herdr", Status: proto.StatusDone}
+	if err := h.nodePeer.Notify("sessions.changed", map[string]any{"sessions": []proto.Session{doneRow}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-sendDone; err != nil {
+		t.Fatalf("e2e send failed: %v", err)
+	}
+	if got := <-sentCh; got != "e2e-wakeup" {
+		t.Fatalf("sent text = %q, want e2e-wakeup", got)
 	}
 }
 

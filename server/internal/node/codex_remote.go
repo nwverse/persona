@@ -802,6 +802,7 @@ dispatch:
 	// Preserve events that arrived during metadata RPCs; metadata never overwrites a joined thread's current turn.
 	for raw, t := range next {
 		if old, ok := c.threads[raw]; ok {
+			t.personaTurn, t.startingPersonaTurn, t.externalTurn = old.personaTurn, old.startingPersonaTurn, old.externalTurn
 			if old.revision != seenRevision[raw] || old.provisional {
 				t.joined, t.turn, t.partial, t.files, t.status, t.revision, t.buffer, t.lastDelta = old.joined, old.turn, old.partial, old.files, old.status, old.revision, old.buffer, old.lastDelta
 				t.failure, t.failureKind, t.ended = old.failure, old.failureKind, old.ended
@@ -813,7 +814,6 @@ dispatch:
 			if old.status == proto.StatusBlocked && t.turn != "" && t.turn == old.turn {
 				t.status = proto.StatusBlocked
 			}
-			next[raw] = t
 		} else if t.provisional || t.joined || t.ready != nil {
 			// A provisional pre-registration rolled back while this refresh was in flight: keep only the
 			// server-confirmed loaded thread as non-provisional and unjoined.
@@ -821,8 +821,16 @@ dispatch:
 			t.joined = false
 			t.pinnedSeq = 0
 			t.ready = nil
-			next[raw] = t
 		}
+		if t.status == proto.StatusWorking || t.status == proto.StatusBlocked {
+			if !t.startingPersonaTurn && (t.personaTurn == "" || (t.turn != "" && t.turn != t.personaTurn)) {
+				t.externalTurn = true
+			}
+		} else {
+			t.externalTurn = false
+			t.personaTurn = ""
+		}
+		next[raw] = t
 	}
 	// A local start after this snapshot owns the first turn and its settings. A cold resume also
 	// stays in the registry when an older loaded list omits it or the resume is still provisional.
@@ -1105,11 +1113,11 @@ func (c *codexRemote) coldResume(ctx context.Context, id string, src codexSource
 			t.turn = turn.ID
 		}
 	}
-	if t.status == proto.StatusWorking {
+	if t.status == proto.StatusWorking || t.status == proto.StatusBlocked {
 		if !t.startingPersonaTurn && (t.personaTurn == "" || (t.turn != "" && t.turn != t.personaTurn)) {
 			t.externalTurn = true
 		}
-	} else if t.status != proto.StatusBlocked {
+	} else {
 		t.externalTurn = false
 		t.personaTurn = ""
 	}
@@ -1536,10 +1544,20 @@ func (c *codexRemote) message(m codexMessage) {
 	switch m.Method {
 	case "thread/status/changed":
 		t.status = ev.Status.sessionStatus()
+		if t.status == proto.StatusWorking || t.status == proto.StatusBlocked {
+			if !t.startingPersonaTurn && (t.personaTurn == "" || (t.turn != "" && t.turn != t.personaTurn)) {
+				t.externalTurn = true
+			}
+		} else {
+			t.externalTurn = false
+			t.personaTurn = ""
+			t.startingPersonaTurn = false
+		}
 		refresh = true
 	case "thread/closed":
 		t.ended = firstNonEmpty(t.turn, t.ended)
 		t.status, t.turn, t.partial, t.buffer = proto.StatusDone, "", "", nil
+		t.externalTurn, t.personaTurn, t.startingPersonaTurn = false, "", false
 		emit, refresh = true, true
 	case "thread/name/updated":
 		if ev.ThreadName != nil && *ev.ThreadName != "" {

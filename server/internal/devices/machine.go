@@ -159,10 +159,11 @@ type Machine struct {
 	// presence: what its Persona Link last said about the user (presence.go).
 	presence *presence
 	// routeLeases holds soft multi-route write leases and owner pins for this computer (route_leases.go, #12604).
-	routeLeases routeLeaseState
-	routeNow    func() time.Time // injectable clock for route lease hold-down tests; nil uses time.Now
-	routeHold   time.Duration    // injectable hold-down for tests; 0 uses defaultRouteSwitchHold
-	lanes       sessionLanes     // per-session message/control/lifecycle write lanes (session_lanes.go, #12604)
+	routeLeases    routeLeaseState
+	routeNow       func() time.Time  // injectable clock for route lease hold-down tests; nil uses time.Now
+	routeHold      time.Duration     // injectable hold-down for tests; 0 uses defaultRouteSwitchHold
+	sessionAliases map[string]string // session alias -> canonical SessionID from listed rows (#12604); guarded by m.mu
+	lanes          sessionLanes      // per-session message/control/lifecycle write lanes (session_lanes.go, #12604)
 	// herdrAsked: when the node last said whether herdr's server answers (herdr.go, its row).
 	herdrAsked time.Time
 	// herdrInstall: what the node last said of installing herdr (herdr.go).

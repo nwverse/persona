@@ -363,6 +363,19 @@ func TestNodeReportsExternalTurnOnCodexAppServer(t *testing.T) {
 		return row.Status == proto.StatusWorking && row.ExternalTurn()
 	})
 
+	// External turn enters StatusBlocked (e.g. waitingOnApproval): ExternalTurn remains true.
+	f.push(map[string]any{
+		"method": "thread/status/changed",
+		"params": map[string]any{
+			"threadId": remoteRaw,
+			"status":   map[string]any{"type": "active", "activeFlags": []string{"waitingOnApproval"}},
+		},
+	})
+	waitFor(t, "blocked external turn still reports external_turn", func() bool {
+		row := listed(t, n)[id]
+		return row.Status == proto.StatusBlocked && row.ExternalTurn()
+	})
+
 	// When the external turn finishes, ExternalTurn clears.
 	f.push(map[string]any{
 		"method": "turn/completed",
@@ -375,6 +388,65 @@ func TestNodeReportsExternalTurnOnCodexAppServer(t *testing.T) {
 		row := listed(t, n)[id]
 		return row.Status == proto.StatusDone && !row.ExternalTurn()
 	})
+}
+
+func TestNodeRouteEpochFencingOnResumeWakeAndAlias(t *testing.T) {
+	n, _, _, _ := setNode(t)
+	n.noteRouteEpochPrefix("mgrA")
+
+	canonical := "canon-fence-1"
+	alias := "alias-fence-1"
+	n.mu.Lock()
+	if n.idAlias == nil {
+		n.idAlias = map[string]paneAlias{}
+	}
+	n.idAlias[alias] = paneAlias{id: canonical}
+	n.mu.Unlock()
+
+	routeA := proto.SessionRouteRef{Kind: proto.SessionRouteAppServer, ID: "inst-a"}
+	n.advanceRouteFence(canonical, routeA, "mgrA:5")
+
+	for _, tc := range []struct {
+		name   string
+		method string
+		params map[string]any
+	}{
+		{
+			name:   "stale resumed session.start",
+			method: "session.start",
+			params: map[string]any{"resume_session_id": canonical, "route": routeA, "route_epoch": "mgrA:4"},
+		},
+		{
+			name:   "stale session.a2a.wake",
+			method: "session.a2a.wake",
+			params: map[string]any{"session_id": canonical, "text": "hi", "route": routeA, "route_epoch": "mgrA:4"},
+		},
+		{
+			name:   "stale aliased session.send",
+			method: "session.send",
+			params: map[string]any{"session_id": alias, "text": "hi", "route": routeA, "route_epoch": "mgrA:4"},
+		},
+		{
+			name:   "stale aliased resumed session.start",
+			method: "session.start",
+			params: map[string]any{"resume_session_id": alias, "route": routeA, "route_epoch": "mgrA:4"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, _ := json.Marshal(tc.params)
+			_, err := n.handle(context.Background(), tc.method, raw)
+			var re *rpc.Error
+			if !errors.As(err, &re) || re.Code != proto.CodeStaleRoute {
+				t.Fatalf("err = %v, want rpc.Error %s", err, proto.CodeStaleRoute)
+			}
+			var data struct {
+				Delivered string `json:"delivered"`
+			}
+			if json.Unmarshal(re.Data, &data) != nil || data.Delivered != "none" {
+				t.Fatalf("data = %s, want delivered:none", string(re.Data))
+			}
+		})
+	}
 }
 
 func TestRouteDispatchContestedTerminalHosts(t *testing.T) {

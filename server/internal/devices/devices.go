@@ -792,6 +792,7 @@ func (d *Devices) callNode(ctx context.Context, p devicewire.NodeCall) (json.Raw
 	var out json.RawMessage
 	var err error
 	var routeMeta routeWriteMeta
+	invoked := false
 	if p.Method == devicewire.MethodPortDial {
 		var dial devicewire.PortDial
 		if err := json.Unmarshal(params, &dial); err != nil {
@@ -801,15 +802,17 @@ func (d *Devices) callNode(ctx context.Context, p devicewire.NodeCall) (json.Raw
 		if p.StreamVersion == devicewire.PortStreamHalfCloseV1 {
 			dial.StreamVersion = p.StreamVersion
 		}
+		invoked = true
 		err = m.callWithSnapshot(ctx, p.Method, dial, &out, snapshot)
 	} else {
 		params, routeMeta, err = m.callWithSessionLane(ctx, p.Method, params, func(callParams json.RawMessage) error {
+			invoked = true
 			out = nil
 			return m.callWithSnapshot(ctx, p.Method, callParams, &out, snapshot)
 		})
 	}
 	if try, ok := ctx.Value(heldDeliveryKey{}).(*heldTry); ok {
-		try.called, try.err = true, err // a held delivery is judged on this call alone (held.go)
+		try.called, try.err = invoked, err // a held delivery is judged on this call alone (held.go)
 	}
 	if err == nil && routeMeta.route.Valid() {
 		m.recordRouteWriteSuccess(routeMeta.sessionID, routeMeta.route)

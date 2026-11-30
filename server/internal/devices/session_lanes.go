@@ -3,6 +3,7 @@ package devices
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"slices"
 	"sync"
 
@@ -11,6 +12,16 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
+
+// errLaneNotDispatched marks a context cancellation or deadline that fired while waiting to acquire a per-session
+// write lane, before any RPC left the manager. Held-message delivery treats it as heldNotSent (never heldUnclear).
+var errLaneNotDispatched = errors.New("lane wait ended before dispatch")
+
+type laneWaitError struct{ err error }
+
+func (e laneWaitError) Error() string        { return e.err.Error() }
+func (e laneWaitError) Unwrap() error        { return e.err }
+func (e laneWaitError) Is(target error) bool { return target == errLaneNotDispatched }
 
 // sessionLane classifies a session-scoped write into one of the three manager-side ordering lanes (#12604):
 //   - message: FIFO, one in flight per session, op-id deduplication while active, waits behind non-steerable external turns;
@@ -94,7 +105,7 @@ func laneForMethod(method string) sessionLane {
 		"session.rewind", "session.keys", "session.rename":
 		return sessionLaneControl
 	case "session.close", "session.archive", "session.unarchive", "session.retire", "session.retire_guarded",
-		"session.stop", nodeproto.StopIfIdle, "session.attach":
+		"session.stop", nodeproto.StopIfIdle, "session.attach", "session.a2a.wake":
 		return sessionLaneLifecycle
 	default:
 		if devicewire.IsSessionStart(method) {
@@ -180,21 +191,67 @@ func isJSONSpace(b byte) bool {
 	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
 }
 
-func bytesEqualString(b []byte, s string) bool {
-	if len(b) != len(s) {
-		return false
+// matchKeyASCII compares JSON object key bytes against an all-lowercase ASCII field name, reporting whether it matched
+// case-insensitively and whether it was an exact lowercase match (matching encoding/json's exact-over-fold precedence).
+func matchKeyASCII(b []byte, lower string) (matched bool, exact bool) {
+	if len(b) != len(lower) {
+		return false, false
 	}
+	exact = true
 	for i := range b {
-		if b[i] != s[i] {
-			return false
+		c := b[i]
+		if c == lower[i] {
+			continue
 		}
+		if c >= 'A' && c <= 'Z' && c+('a'-'A') == lower[i] {
+			exact = false
+			continue
+		}
+		return false, false
 	}
-	return true
+	return true, exact
 }
 
-// parseLaneTarget inspects only top-level JSON object keys in one zero-allocation pass (falling back to
-// json.Unmarshal only for escaped string values), so nested objects or message text mentioning "session_id"
-// cannot spoof the lane target.
+func parseLaneTargetFallback(method string, lane sessionLane, params json.RawMessage) laneTarget {
+	var p struct {
+		SessionID       string `json:"session_id"`
+		ResumeSessionID string `json:"resume_session_id"`
+		ClientMsgID     string `json:"client_msg_id"`
+		OpID            string `json:"op_id"`
+		ExpectedTurnID  string `json:"expected_turn_id"`
+		ID              string `json:"id"`
+	}
+	if json.Unmarshal(params, &p) != nil {
+		return laneTarget{}
+	}
+	sid := p.SessionID
+	if devicewire.IsSessionStart(method) {
+		sid = p.ResumeSessionID
+	}
+	if sid == "" {
+		return laneTarget{}
+	}
+	t := laneTarget{
+		lane:           lane,
+		sessionID:      sid,
+		expectedTurnID: p.ExpectedTurnID,
+	}
+	if lane == sessionLaneMessage {
+		if p.ClientMsgID != "" {
+			t.opID = p.ClientMsgID
+		} else {
+			t.opID = p.OpID
+		}
+	}
+	if method == "codex.answer" {
+		t.interactionID = p.ID
+	}
+	return t
+}
+
+// parseLaneTarget inspects only top-level JSON object keys in one zero-allocation pass matching encoding/json's
+// case-insensitive key rules (with exact-case precedence) and falling back to json.Unmarshal when any top-level key
+// uses JSON escapes, so nested objects, message text, or alternate key spellings cannot bypass lane classification.
 func parseLaneTarget(method string, params json.RawMessage) laneTarget {
 	lane := laneForMethod(method)
 	if lane == sessionLaneNone || len(params) == 0 {
@@ -204,6 +261,7 @@ func parseLaneTarget(method string, params json.RawMessage) laneTarget {
 	needAnswerID := method == "codex.answer"
 
 	var sid, clientMsgID, opID, expectedTurnID, interactionID string
+	var sidExact, clientMsgExact, opExact, turnExact, ixExact bool
 	i, n := 0, len(params)
 	for i < n && isJSONSpace(params[i]) {
 		i++
@@ -226,6 +284,9 @@ func parseLaneTarget(method string, params json.RawMessage) laneTarget {
 		if !ok {
 			return laneTarget{}
 		}
+		if keyEscaped {
+			return parseLaneTargetFallback(method, lane, params)
+		}
 		keyBytes := params[i+1 : keyEnd-1]
 		i = keyEnd
 		for i < n && isJSONSpace(params[i]) {
@@ -242,20 +303,33 @@ func parseLaneTarget(method string, params json.RawMessage) laneTarget {
 			return laneTarget{}
 		}
 		var dst *string
-		if !keyEscaped {
+		var exactFlag *bool
+		var isExact bool
+		if isStart {
+			if m, ex := matchKeyASCII(keyBytes, "resume_session_id"); m {
+				dst, exactFlag, isExact = &sid, &sidExact, ex
+			}
+		} else {
+			if m, ex := matchKeyASCII(keyBytes, "session_id"); m {
+				dst, exactFlag, isExact = &sid, &sidExact, ex
+			}
+		}
+		if dst == nil {
 			switch {
-			case isStart && bytesEqualString(keyBytes, "resume_session_id"):
-				dst = &sid
-			case !isStart && bytesEqualString(keyBytes, "session_id"):
-				dst = &sid
-			case lane == sessionLaneMessage && bytesEqualString(keyBytes, "client_msg_id"):
-				dst = &clientMsgID
-			case lane == sessionLaneMessage && bytesEqualString(keyBytes, "op_id"):
-				dst = &opID
-			case lane == sessionLaneControl && bytesEqualString(keyBytes, "expected_turn_id"):
-				dst = &expectedTurnID
-			case needAnswerID && bytesEqualString(keyBytes, "id"):
-				dst = &interactionID
+			case lane == sessionLaneMessage:
+				if m, ex := matchKeyASCII(keyBytes, "client_msg_id"); m {
+					dst, exactFlag, isExact = &clientMsgID, &clientMsgExact, ex
+				} else if m, ex := matchKeyASCII(keyBytes, "op_id"); m {
+					dst, exactFlag, isExact = &opID, &opExact, ex
+				}
+			case lane == sessionLaneControl:
+				if m, ex := matchKeyASCII(keyBytes, "expected_turn_id"); m {
+					dst, exactFlag, isExact = &expectedTurnID, &turnExact, ex
+				} else if needAnswerID {
+					if m, ex := matchKeyASCII(keyBytes, "id"); m {
+						dst, exactFlag, isExact = &interactionID, &ixExact, ex
+					}
+				}
 			}
 		}
 		if dst != nil && params[i] == '"' {
@@ -263,12 +337,17 @@ func parseLaneTarget(method string, params json.RawMessage) laneTarget {
 			if !ok {
 				return laneTarget{}
 			}
-			if !valEscaped {
-				*dst = string(params[i+1 : valEnd-1])
-			} else {
-				var unescaped string
-				if json.Unmarshal(params[i:valEnd], &unescaped) == nil {
-					*dst = unescaped
+			if isExact || !*exactFlag {
+				if !valEscaped {
+					*dst = string(params[i+1 : valEnd-1])
+				} else {
+					var unescaped string
+					if json.Unmarshal(params[i:valEnd], &unescaped) == nil {
+						*dst = unescaped
+					}
+				}
+				if isExact {
+					*exactFlag = true
 				}
 			}
 			i = valEnd
@@ -493,7 +572,7 @@ func (l *sessionLanes) waitGrant(ctx context.Context, t laneTarget, w *laneWaite
 		case <-w.ready:
 			l.mu.Unlock()
 			l.release(t, false)
-			return ctx.Err()
+			return laneWaitError{err: ctx.Err()}
 		default:
 		}
 		if e := l.sessions[t.sessionID]; e != nil {
@@ -510,7 +589,7 @@ func (l *sessionLanes) waitGrant(ctx context.Context, t laneTarget, w *laneWaite
 			l.maybeReclaimLocked(t.sessionID, e)
 		}
 		l.mu.Unlock()
-		return ctx.Err()
+		return laneWaitError{err: ctx.Err()}
 	}
 }
 
@@ -564,6 +643,10 @@ func (l *sessionLanes) release(t laneTarget, settled bool) {
 }
 
 func sessionSupportsSteering(s *proto.Session) bool {
+	// Steering only applies to an active working turn; a blocked turn waits for its approval/answer first.
+	if s.Status != proto.StatusWorking {
+		return false
+	}
 	if s.SourceKind == "codex_app_server" {
 		return true
 	}
@@ -573,8 +656,9 @@ func sessionSupportsSteering(s *proto.Session) bool {
 	return false
 }
 
-// observeSessions updates tracked external-turn metadata from a node session list and wakes any message waiters
-// whose external turn just ended. Touches zero entries for ordinary single-route rows with no active lane.
+// observeSessions updates tracked external-turn metadata from a node session list, wakes any message waiters whose
+// external turn just ended, and reclaims settled-interaction state for sessions that have left the node's list.
+// Touches zero entries for ordinary single-route rows with no active lane.
 func (l *sessionLanes) observeSessions(list []proto.Session) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -594,7 +678,7 @@ func (l *sessionLanes) observeSessions(list []proto.Session) {
 	for i := range list {
 		s := &list[i]
 		sid := s.SessionID
-		ext := s.ExternalTurn() && s.Status == proto.StatusWorking
+		ext := s.ExternalTurn() && (s.Status == proto.StatusWorking || s.Status == proto.StatusBlocked)
 		e := l.sessions[sid]
 		if e == nil && !ext {
 			continue
@@ -609,15 +693,20 @@ func (l *sessionLanes) observeSessions(list []proto.Session) {
 		l.maybeReclaimLocked(sid, e)
 	}
 	for sid, e := range l.sessions {
-		if !seen[sid] && e.externalWorking {
-			e.externalWorking = false
-			l.dispatchLocked(e)
+		if !seen[sid] {
+			if e.externalWorking {
+				e.externalWorking = false
+				l.dispatchLocked(e)
+			}
+			clear(e.settledIx)
+			e.settledOrder = e.settledOrder[:0]
 			l.maybeReclaimLocked(sid, e)
 		}
 	}
 }
 
-// clearExternal releases any message-lane waiters waiting on an external turn when a machine's connection truly ends.
+// clearExternal releases any message-lane waiters waiting on an external turn and drops retained settled-interaction
+// state when a machine's connection truly ends.
 func (l *sessionLanes) clearExternal() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -626,6 +715,8 @@ func (l *sessionLanes) clearExternal() {
 			e.externalWorking = false
 			l.dispatchLocked(e)
 		}
+		clear(e.settledIx)
+		e.settledOrder = e.settledOrder[:0]
 		l.maybeReclaimLocked(sid, e)
 	}
 }
@@ -641,9 +732,9 @@ func (m *Machine) cachedSessionStatus(sessionID string) string {
 	return ""
 }
 
-// callWithSessionLane acquires the appropriate per-session lane (message, control or lifecycle), checks control
-// target freshness against the machine's live session status, and runs callWithRouteFence inside the lane so single
-// stale_route retries preserve ordering (#12604).
+// callWithSessionLane resolves any session alias to its canonical session ID, acquires the appropriate per-session
+// lane (message, control or lifecycle), checks control target freshness against the machine's live session status, and
+// runs callWithRouteFence inside the lane so single stale_route retries preserve ordering (#12604).
 func (m *Machine) callWithSessionLane(
 	ctx context.Context,
 	method string,
@@ -654,6 +745,7 @@ func (m *Machine) callWithSessionLane(
 	if target.lane == sessionLaneNone {
 		return m.callWithRouteFence(ctx, method, baseParams, invoke)
 	}
+	target.sessionID = m.canonicalSessionID(target.sessionID)
 	if err := m.lanes.acquire(ctx, target); err != nil {
 		return baseParams, routeWriteMeta{}, err
 	}
