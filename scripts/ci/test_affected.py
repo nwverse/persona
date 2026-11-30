@@ -58,6 +58,15 @@ class FullTests(unittest.TestCase):
         self.assertFalse(plan["full"])
         self.assertEqual(affected.gate_groups(plan), [])
 
+    def test_deploy_only_change_selects_the_matrix_parity_suite(self):
+        plan = affected.make_plan(["scripts/deploy/deploy.sh"], graph=GRAPH)
+        self.assertIn("queued: scripts/ci/test_server_module_steps.py", plan["check_fast"])
+        self.assertFalse(plan["full"])
+        self.assertFalse(plan["deploy_build"])
+        self.assertEqual(plan["go_packages"], [])
+        self.assertFalse(plan["go_guards"])
+        self.assertEqual(affected.gate_groups(plan), ["scripts"])
+
 
 class GoPackageTests(unittest.TestCase):
     def test_a_changed_file_belongs_to_its_nearest_package(self):

@@ -29,7 +29,7 @@ if [ "$full" = 1 ]; then
   exec bash scripts/ci/full.sh
 fi
 [ "$nothing" = 0 ] || exit 0
-python3 -c 'import json,sys; print("\n".join(json.load(open(sys.argv[1]))["go_packages"]))' "$work/plan.json" > "$work/packages.txt"
+python3 -c 'import json,sys; sys.stdout.writelines(pkg + "\n" for pkg in json.load(open(sys.argv[1]))["go_packages"])' "$work/plan.json" > "$work/packages.txt"
 guards=()
 if python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1]))["go_guards"] else 1)' "$work/plan.json"; then
   guards=(--guards)

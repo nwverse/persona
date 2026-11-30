@@ -244,6 +244,7 @@ TABLE = (
     (
         (("scripts/hooks/*",), ("scripts/test/test_privacy_check.py", "scripts/test/test_check_deno_adapter_sh.py")),
         (("scripts/gen/deno_adapter.sh",), ("scripts/test/test_check_deno_adapter_sh.py",)),
+        (("scripts/deploy/deploy.sh",), ("scripts/ci/test_server_module_steps.py",)),
         (("scripts/privacy_check.py",),
          ("scripts/release/test_check_bundle_privacy.py", "scripts/test/test_merge_pr_sh.py")),
         (("scripts/operations/pr_watch_merge.py", "scripts/ci/changed_ratchets.py"),
