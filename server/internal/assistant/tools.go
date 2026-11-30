@@ -1802,6 +1802,7 @@ func (s *Service) Action(ctx context.Context, a Action) (ActionResult, error) {
 			return ActionResult{}, err
 		}
 	}
+	r.Pending, r.ApprovalID = false, "" // only internal detachable-hook release sets pending/approval_id
 	if mine, err := s.sessionReviewAction(ctx, a.InteractionID, r); mine {
 		return ActionResult{OK: err == nil}, err
 	}
@@ -1830,6 +1831,9 @@ func (s *Service) Action(ctx context.Context, a Action) (ActionResult, error) {
 	}
 	if r.Cancel && (q.ix.Kind != proto.IxQuestion || !q.ix.CanCancel || !r.IsQuestionCancel()) {
 		return ActionResult{}, errInvalidQuestionCancel
+	}
+	if !editedAnswerAllowed(q.ix, r) {
+		return ActionResult{}, errInvalidEditedAnswer
 	}
 	r = honest(q.ix, r)
 	if err := s.ledgerCardDecisions(ctx, q.ix, r, "resolved"); err != nil {

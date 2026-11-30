@@ -262,6 +262,7 @@ export const TodoDirectionSection = memo(function TodoDirectionSection({
   mergeTrainByTodo,
   completedCount = 0,
   onReviewCompleted,
+  onOpenDirectionSources,
   selectedId,
   onSelect,
   onToggleDone,
@@ -281,6 +282,7 @@ export const TodoDirectionSection = memo(function TodoDirectionSection({
   mergeTrainByTodo?: Readonly<Record<string, MergeTrainTodoBadge>>;
   completedCount?: number;
   onReviewCompleted?: (directionKey: string) => void;
+  onOpenDirectionSources?: (directionId: string) => void;
   selectedId: string | undefined;
   onSelect: (id: string) => void;
   onToggleDone: (todo: Todo, open?: boolean) => void;
@@ -332,6 +334,22 @@ export const TodoDirectionSection = memo(function TodoDirectionSection({
           >
             <Icon name="check" size={10} stroke={2.2} className="shrink-0" />
             <span>{t("todos.direction_done_count", { count: completedCount })}</span>
+          </button>
+        )}
+        {slim && !direction.secretary && onOpenDirectionSources && (
+          <button
+            type="button"
+            data-testid="todo-direction-sources"
+            data-direction-id={direction.id}
+            aria-label={t("todos.direction_sources_label", { direction: title })}
+            title={t("todos.direction_sources_label", { direction: title })}
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpenDirectionSources(direction.id);
+            }}
+            className="touch-hit inline-flex size-6 shrink-0 items-center justify-center rounded-chip text-ink-3 transition-colors hover:bg-hover hover:text-ink-2 focus-visible:outline-2 focus-visible:outline-accent"
+          >
+            <Icon name="sliders" size={11} stroke={2} className="shrink-0" />
           </button>
         )}
       </div>

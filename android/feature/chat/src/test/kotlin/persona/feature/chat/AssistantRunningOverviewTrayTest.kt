@@ -49,6 +49,9 @@ import persona.core.contracts.TodoPRStatus
 import persona.core.contracts.api.ConnectionState
 import persona.core.contracts.api.HubConnection
 import persona.core.contracts.api.TasksApi
+import persona.core.contracts.generated.TodoListSection
+import persona.core.contracts.generated.TodoReason
+import persona.core.contracts.generated.TodoSummary
 import persona.core.designsystem.AppStyleStore
 import persona.core.designsystem.LocalAppStyleStore
 import persona.core.designsystem.PersonaTheme
@@ -396,17 +399,25 @@ class AssistantRunningOverviewTrayTest {
     }
 
     @Test
-    fun `single-step queued overview card without summary renders Queued label only once`() {
-        val plainQueuedTask = Todo(
+    fun `single-step tasks distinguish projected queue from Not started`() {
+        val projectedQueuedTask = Todo(
             id = "todo-queued-plain",
             title = "Prepare release checklist",
+            origin = "main",
+            view = TodoSummary(section = TodoListSection.Waiting, reason = TodoReason.Queued),
+            createdAt = nowIso,
+            updatedAt = nowIso,
+        )
+        val undispatchedTask = Todo(
+            id = "todo-undispatched",
+            title = "Draft release notes",
             origin = "main",
             createdAt = nowIso,
             updatedAt = nowIso,
         )
 
         val host = hostFor(
-            todos = listOf(plainQueuedTask),
+            todos = listOf(projectedQueuedTask, undispatchedTask),
             sessions = emptyList(),
             onOpen = {},
         )
@@ -427,9 +438,18 @@ class AssistantRunningOverviewTrayTest {
 
         rule.onNodeWithTag("assistant-entry-running").performClick()
         rule.waitForIdle()
+        val detailsTag = "assistant-progress-todo:todo-undispatched"
+        rule.onNode(hasScrollToNodeAction()).performScrollToNode(hasTestTag(detailsTag))
+        rule.onAllNodes(hasText("Not started") and hasAnyAncestor(hasTestTag(detailsTag)), useUnmergedTree = true)
+            .assertCountEquals(1)
         rule.onNodeWithText("Overview", useUnmergedTree = true).performClick()
         rule.waitForIdle()
 
+        val overviewTag = "assistant-overview-item-todo-undispatched"
+        rule.onNode(hasScrollToNodeAction()).performScrollToNode(hasTestTag(overviewTag))
+        rule.onAllNodes(hasText("Not started") and hasAnyAncestor(hasTestTag(overviewTag)), useUnmergedTree = true)
+            .assertCountEquals(1)
+        rule.onNode(hasScrollToNodeAction()).performScrollToNode(hasTestTag("assistant-overview-item-todo-queued-plain"))
         rule.onNodeWithTag("assistant-overview-item-todo-queued-plain").assertIsDisplayed()
         rule.onAllNodes(
             hasText("Queued") and hasAnyAncestor(hasTestTag("assistant-overview-item-todo-queued-plain")),

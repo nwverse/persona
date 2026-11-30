@@ -110,7 +110,7 @@ func TestNorthStarInterruptionsAndAvailability(t *testing.T) {
 		mustDo(t, database.AddWorkEvent(ctx, e))
 	}
 
-	ns, err := s.northStarAt(ctx, midnight, now, at(12), loc)
+	ns, err := s.northStarAt(ctx, midnight, now, at(12), loc, time.Time{})
 	mustDo(t, err)
 	in := ns.Interruptions
 	if in.Total != 5 || in.Partial {
@@ -267,7 +267,7 @@ func TestNorthStarRecording(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.waitWorkEvents()
-	ns, err := s.northStarAt(ctx, before, time.Now(), time.Time{}, time.UTC)
+	ns, err := s.northStarAt(ctx, before, time.Now(), time.Time{}, time.UTC, time.Time{})
 	mustDo(t, err)
 	av := ns.Availability
 	if av.Attempts != 4 || av.OK != 1 || av.Failed != 2 || av.Unknown != 1 || av.ByOp["start"].Failed != 1 || av.ByOrigin[originApp].Attempts != 2 ||
@@ -318,6 +318,7 @@ func TestNorthStarBriefingOpensWithIt(t *testing.T) {
 	want := []string{
 		"Interruptions today: 1 (0 questions · 0 cards to act on · 1 notifications · 0 authorization cards); yesterday by this time 3, -2",
 		"Availability today (main and leader conversations): 75% (3 of 4 starts and resumes worked); yesterday by this time 50%, +25 pp",
+		"Proactive direction updates in the last 24h: unknown (directions not recorded yet)",
 		"Failures by reason: conversation not found 1",
 		"Source: Persona's own records: cards and notifications that reached you (cards a supervisor took, standing authorizations and test probes excluded), and every start and resume of the main and leader conversations.",
 	}
@@ -327,7 +328,7 @@ func TestNorthStarBriefingOpensWithIt(t *testing.T) {
 	f.ConfirmationLines = s.confirmationLines(i18n.En, s.briefConfirmationsAt(ctx, now, s.location(ctx)))
 	card, plain, _ := s.briefCard(f, "Daily report", "")
 	head := strings.Index(plain, "North star")
-	if head < 0 || head > strings.Index(plain, want[0]) || strings.Index(plain, want[3]) > strings.Index(plain, "Today's confirmation cards") {
+	if head < 0 || head > strings.Index(plain, want[0]) || strings.Index(plain, want[4]) > strings.Index(plain, "Today's confirmation cards") {
 		t.Fatalf("the card does not open with the north star:\n%s", plain)
 	}
 	if !strings.Contains(card.JSON(), "75%") {
@@ -598,7 +599,7 @@ func TestNorthStarRecordingStartIsSavedByTheFirstRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.waitWorkEvents()
-	ns, err := s.northStarAt(ctx, before.Add(-time.Second), time.Now(), time.Time{}, time.UTC)
+	ns, err := s.northStarAt(ctx, before.Add(-time.Second), time.Now(), time.Time{}, time.UTC, time.Time{})
 	mustDo(t, err)
 	if ns.RecordingSince == nil || ns.RecordingSince.Before(before.Add(-time.Second)) || ns.RecordingBuild != "b9" {
 		t.Fatalf("recording start: %v %q", ns.RecordingSince, ns.RecordingBuild)
