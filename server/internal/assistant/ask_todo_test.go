@@ -408,7 +408,9 @@ func TestGoldenAskTodo(t *testing.T) {
 	golden(t, "ask_todo.answer_thread", renderAskAnswer(askTodo{TodoID: "todo_ask_0a1b2c", Questions: []string{"Merge the release PR now?", "Tag it?"}, AskedAt: at},
 		time.UTC, []askChoice{{Choice: "Merge it, no tag"}}, true, false))
 	golden(t, "assistant_snapshot.asked", prompts.RenderSnapshot(prompts.Snapshot{Now: at, Zone: "UTC",
-		Asked: []prompts.SnapshotAsked{{TodoID: "todo_ask_0a1b2c", Question: "Merge the release PR now?", At: at.Add(-3 * time.Hour)}}}))
+		Asked: []prompts.SnapshotAsked{{TodoID: "todo_ask_0a1b2c", Question: "Merge the release PR now?", At: at.Add(-3 * time.Hour)},
+			{TodoID: "todo_ask_3d4e5f", Question: "Delete the old bucket?", At: at.Add(-2 * time.Hour), Mine: true, UserSince: true, Irreversible: true},
+			{TodoID: "todo_ask_6a7b8c", Question: "Rename the project?", At: at.Add(-time.Hour), UserSince: true}}}))
 	golden(t, "ask_todo.dropped", renderAskAnswer(askTodo{TodoID: "todo_ask_0a1b2c", Questions: []string{"Merge the release PR now?"}, AskedAt: at},
 		time.UTC, nil, false, true))
 }

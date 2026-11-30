@@ -15,6 +15,7 @@
   "remind_late": "{when} の予定でした",
   "delete_card": "ToDo「{title}」を削除",
   "complete_card": "タスク「{title}」を完了にする（エージェントは止まったあと閉じられます）",
+  "question_close_card": "質問「{title}」をToDoで回答せずに閉じる",
   "reopen_card": "タスク「{title}」を再開",
   "supervision_needs_deployment": "マージ済み。デプロイと実環境での検証がまだ必要です",
   "someday_closed": "未完了のToDoだけを「いつか」に回せます",

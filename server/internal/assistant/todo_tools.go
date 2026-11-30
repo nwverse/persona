@@ -607,16 +607,36 @@ func (s *Service) toolTodoDone(ctx context.Context, machine, self, name string, 
 		return "", fmt.Errorf("%s is a concern: it closes only when you report its outcome to the user with concern_report", t.ID)
 	}
 	needsConfirm := todoHasWork(t, s.settings(ctx).todosV2On())
+	// A question's to-do (#18759): the conversation that asked it closes it itself when the user answered in the chat
+	// or later work overtook it, and is not told the question was dropped. One asked as irreversible is confirmed by
+	// the owner whoever closes it here; a record that can't be read changes nothing rather than skip that.
+	askerClose, questionCard := false, false
 	if complete {
 		if err := s.taskCloseActivityError(ctx, t, now); err != nil {
 			return "", s.taskCloseToolError(ctx, err, taskCloseGuideComplete)
 		}
 		needsConfirm = s.todoCompleteNeedsConfirm(ctx, t, self)
+		if isAskTodo(t.ID) {
+			a, ok, err := s.askTodoLookup(ctx, t.ID)
+			if err != nil {
+				return "", fmt.Errorf("the question's record can't be read, nothing changed: %w", err)
+			}
+			// answered or dropped already (the owner reopened it): an ordinary close, nothing to claim or tell
+			if ok && a.AnsweredAt.IsZero() && a.DroppedAt.IsZero() {
+				askerClose = self != "" && a.MachineID == machine && a.SessionID == self
+				if a.irreversible() {
+					needsConfirm, questionCard = true, true
+				}
+			}
+		}
 	}
 	if needsConfirm {
 		key := "assistant-todos.reopen_card"
 		if complete {
 			key = "assistant-todos.complete_card"
+			if questionCard && !todoHasWork(t, s.settings(ctx).todosV2On()) {
+				key = "assistant-todos.question_close_card"
+			}
 		}
 		said, err := s.confirmTodoCard(ctx, machine, self, name, i18n.T(s.lang(ctx), key, i18n.Args{"title": clip(t.Title, 80)}), args, t.ID)
 		if err != nil || said != "" {
@@ -625,7 +645,39 @@ func (s *Service) toolTodoDone(ctx context.Context, machine, self, name string, 
 	} else if ok, outcome, err := s.confirmOutbound(ctx, machine, self, name, "", t.Title, args); err != nil || !ok {
 		return todoNotAllowed(outcome, err)
 	}
+	claimedAt := time.Now()
+	if askerClose {
+		// Claimed as an answer is: the deadline default, the owner's answer and this close go one at a time, and the
+		// close's own "dropped" notice is not told (an answer in flight owns the question's last message).
+		if _, claimed, err := s.claimAskTodoChecked(ctx, t.ID, true, false); err != nil {
+			return "", fmt.Errorf("the question's record can't be written, nothing changed: %w", err)
+		} else if !claimed {
+			return "Nothing changed: the question " + t.ID + " is being answered or was handled already.", nil
+		}
+	}
+	editAt, askerNote := time.Now().UTC(), ""
 	out, err := s.editTodoWithCloseActivity(ctx, t.ID, db.TodoEdit{Done: &complete}, complete)
+	if askerClose {
+		bg := context.WithoutCancel(ctx)
+		closedHere := err == nil && out.DoneAt != nil && !out.DoneAt.Before(editAt)
+		decision, decided := s.decidedDuring(bg, t.ID, claimedAt)
+		switch {
+		case closedHere && !decided:
+			s.askerClosed(bg, t.ID)
+			askerNote = ` (your own question: no "dropped" message follows)`
+		case decided:
+			askerNote = " (the owner decided meanwhile: their answer comes to you as a new message)"
+			// the owner decided while the claim held: their answer goes, not the asker's close
+			s.settleAskClaim(bg, t.ID, false)
+			s.relayAskDecision(bg, decision, t.Title)
+		default:
+			// the close failed, or someone else closed or deleted it first: the claim kept that close from telling
+			s.settleAskClaim(bg, t.ID, false)
+			if cur, ok := s.todoNow(t.ID); !ok || cur.DoneAt != nil {
+				s.askTodoClosed(bg, t.ID, t.Title)
+			}
+		}
+	}
 	if err != nil {
 		return "", fmt.Errorf("the change could not be saved, nothing changed: %w", s.taskCloseToolError(ctx, err, taskCloseGuideComplete))
 	}
@@ -635,7 +687,7 @@ func (s *Service) toolTodoDone(ctx context.Context, machine, self, name string, 
 		}
 	}
 	if complete {
-		return "Completed: " + todoLine(out, now, loc) + s.supervisorBacklogHint(ctx, self, out.ID), nil
+		return "Completed: " + todoLine(out, now, loc) + askerNote + s.supervisorBacklogHint(ctx, self, out.ID), nil
 	}
 	return "Reopened: " + todoLine(out, now, loc), nil
 }
