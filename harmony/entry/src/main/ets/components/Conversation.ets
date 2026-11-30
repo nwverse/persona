@@ -1528,7 +1528,6 @@ export struct Conversation {
   }
   private inlineEditNoticeText(): string {
     const isAssistant = this.revisions.editConfirmNotice === 'assistant_baseline' ||
-      this.revisions.editConfirmNotice === 'assistant_impact_preview' ||
       this.model.selected.kind === 'conversation';
     const count = this.revisions.editTurnsAfter;
     const baseKey = isAssistant
@@ -1620,7 +1619,7 @@ export struct Conversation {
     if (!this.revisionLeaseCurrent(lease, message) || !this.revisions.canRewind(id)) return;
     if (restore === 'code_and_conversation' && !this.revisions.canRewindCode(id)) return;
     const notice = this.revisions.confirmNotice(id);
-    const isAssistant = notice === 'assistant_baseline' || notice === 'assistant_impact_preview' || this.model.selected.kind === 'conversation';
+    const isAssistant = notice === 'assistant_baseline' || this.model.selected.kind === 'conversation';
     const counts = this.revisions.laterTurnCounts(id);
     const titleKey = restore === 'code_and_conversation' ? 'rewind_code_chat' : 'rewind_to_here';
     const consequenceKey = restore === 'code_and_conversation' ? 'rewind_code_consequence' :

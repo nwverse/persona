@@ -119,7 +119,6 @@ function extractCapabilities(data: Record<string, Object>): RewindCapabilities |
     rewind: Wire.has(caps, 'rewind') ? Wire.bool(caps, 'rewind') : null,
     rewindCode: Wire.has(caps, 'rewind_code') ? Wire.bool(caps, 'rewind_code') : null,
     editInPlace: Wire.bool(caps, 'edit_in_place'),
-    rewindImpact: Wire.bool(caps, 'rewind_impact'),
   };
 }
 
