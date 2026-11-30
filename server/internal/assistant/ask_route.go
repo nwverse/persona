@@ -714,7 +714,8 @@ func (s *Service) toolAskEscalate(ctx context.Context, self string, args json.Ra
 	if a.WhyOwner != "" && !slices.Contains(whyOwners, a.WhyOwner) {
 		return "", fmt.Errorf("why_owner is one of %s", strings.Join(whyOwners, ", "))
 	}
-	reason, recommend := clip(oneLine(a.Reason), 120), clip(oneLine(a.Recommend), 120)
+	const escalateReasonMaxRunes = 600
+	reason, recommend := clip(cleanDecisionText(a.Reason), escalateReasonMaxRunes), clip(oneLine(a.Recommend), 120)
 	if reason == "" {
 		return "", errors.New("reason is required: in a sentence, what the user is to decide")
 	}
