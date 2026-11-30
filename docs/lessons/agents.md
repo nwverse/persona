@@ -1013,6 +1013,10 @@ Quota can recover before the reported reset. Skipping every on-demand probe unti
   start then runs on fallback metadata with no list at all. A 200 whose body does not arrive whole says nothing about
   the catalog. `$CODEX_HOME/models_cache.json` is one file for every provider in that home, used only for its writer,
   the same version and 5 minutes (#8814).
+- `model/list` can mark a catalog recommendation as `isDefault` while a fresh conversation uses the launcher's
+  configured model. Read the effective `CODEX_HOME` and command-line overrides before looking up the cached list.
+  Project the configured default only onto a unique catalog match, and use the configured effort only if that entry
+  supports it.
 - Observe Codex against a local fake gateway with a temporary `CODEX_HOME`: the requests it makes (path, query,
   `Authorization`), what `model/list` returns and whether `codex exec` warns about fallback metadata. Never point the
   experiment at a real gateway with the user's key. See `docs/integrations/codex.md` ("Gateway model catalog").
@@ -1504,6 +1508,13 @@ freshness window kept such history working for hours. Working requires an owned 
 Apply that native activity before internal-metadata filtering and history limits, and discover running native summaries even
 before a brain directory or transcript is exported. Read titles, workspaces and update times from the native summary when
 the legacy JSON cache is incomplete. Cover these cases through the runtime inventory protocol.
+
+## Antigravity compaction recovery follows checkpoint identities (#18823)
+
+The first readable transcript seeds the node's checkpoint cursor. Later refreshes look for new checkpoint identities so
+replaying a checkpoint cannot arm recovery again. An accepted `/compact` already arms recovery, and its checkpoint can
+reach the export after a later input uses that recovery. Match it to the explicit command. Check the transcript under
+the typing lock before rendering input so delayed row updates cannot leave the next message on the old snapshot baseline.
 
 ## Antigravity model directories and ACP acknowledgements (#3716)
 

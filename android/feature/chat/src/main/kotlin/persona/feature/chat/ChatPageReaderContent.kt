@@ -185,12 +185,12 @@ internal fun ChatPageReaderContent(
                     verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs),
                 ) {
                     // Glass: iOS's bubble, its mark and small menu in place of the status line, which still says why
-                    // one did not go (#4339 C9); a delivery to check keeps the status line.
+                    // one did not go (#4339 C9); a delivery to check keeps the status line. Render raw message text so
+                    // contexts, files, quotes, and images match the transcript bubble with zero reflow on echo.
                     if (glass && drawsAsPendingBubble(deliveryState)) {
-                        // A forward keeps its block here: the bubble draws it as its card (#3901).
-                        val shown = if (carriesForward(message.text)) message.text else composerMessagePreview(message.text)
-                        OutboxBubble(shown, message.clientMessageId, deliveryState, busy,
-                            canSend = canSend, onAction = onAction, bubbleModifier = targetBounds)
+                        OutboxBubble(message.text, message.clientMessageId, deliveryState, busy,
+                            canSend = canSend, accepted = receipt?.processing == true,
+                            bubbleModifier = targetBounds, onAction = onAction)
                         if (failed) PendingBadge(PendingStatus.Refused, Modifier.align(Alignment.End),
                             reason = message.copy(error = delivery?.refusal?.code ?: message.error).refusalReason())
                     } else {

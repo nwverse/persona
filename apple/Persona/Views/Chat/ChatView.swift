@@ -3301,7 +3301,12 @@ struct ChatView: View {
 
     /// A message sent from here, not in the transcript yet: its bubble with Retry / Discard when it failed.
     private func pendingBubble(_ msg: PendingMessage) -> some View {
-        PendingBubble(msg: msg, retry: { model.retry(key, msg) }, discard: { model.discard(key, msg) })
+        PendingBubble(
+            msg: msg,
+            sendPhase: PendingBubble.scopedSendPhase(for: msg.id, feedbackID: store.sendFeedback?.id, phase: sendPhase),
+            retry: { model.retry(key, msg) },
+            discard: { model.discard(key, msg) }
+        )
             .chatMark("chat.outbox.\(msg.state).\(msg.id.uuidString)")
             .flippedBack()
             .id(msg.id.uuidString)

@@ -9,7 +9,9 @@ import type { ConfigurationGuidance } from "../../lib/configuration/guidance";
 import { ASSISTANT_LABS, TERMINAL_LABS_ID, type LabId } from "../../lib/labs-catalog";
 import { useLabsState } from "../../lib/labs-seen";
 import { markLabsSeen } from "../../lib/labs-seen-write";
+import { agentsHighlightsLabsSource } from "../../lib/labs-agents-highlights";
 import { integrationsV2LabsSource } from "../../lib/labs-integrations-v2";
+import { timelineHighlightsLabsSource } from "../../lib/labs-timeline-highlights";
 import { todosV2LabsSource } from "../../lib/labs-todos-v2";
 import { workGuideLabsSource } from "../../lib/labs-work-guide";
 import { useChosenManager, useKnownDefault } from "../../lib/manager-choice";
@@ -29,6 +31,8 @@ const assistantSources = {
   work_guide: workGuideLabsSource,
   todos_v2: todosV2LabsSource,
   integrations_v2: integrationsV2LabsSource,
+  timeline_highlights: timelineHighlightsLabsSource,
+  agents_highlights: agentsHighlightsLabsSource,
 };
 
 function LabCards({ manager, newIds = [] }: { manager: string; newIds?: readonly LabId[] }) {

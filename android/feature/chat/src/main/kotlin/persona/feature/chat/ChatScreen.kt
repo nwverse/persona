@@ -433,9 +433,19 @@ private fun ChatPage(
     val compactGlassAgent = glass && agentChat && !embedded && !LocalLargeWindowInput.current &&
         !window.expanded && !window.tabletop && LocalSplitDetail.current == null
     val errorLine = snapshot.error?.takeIf { glass && agentChat }
-    // Persona's conversation says it too, by Persona's name (#4339 C18): a new conversation's first message waits there.
+    val status = chatStatusState(res, snapshot, session, machine, messages, requests, taps.busy || controls.busy,
+        operationUnknown = taps.uncertain.isNotEmpty() || controls.pending != null, awaiting = awaitingStatus,
+        submittingId = sendingId.takeIf { sending } ?: submittedDraft?.first, receipts = sendReceipts)
+    val assistantFooterStatus = if (renderStyle == ChatRenderStyle.Assistant) {
+        assistantChatFooterStatus(status, messages, composerDeliveries, sendReceipts, keptMessages, glass)
+    } else null
+    // Only Assistant renders a footer StatusLine with sayState = true; Agent chat passes sayState = false
+    // to ChatSessionStatusLine, so its inline readyLine remains the single message-stream progress row.
+    val footerShowsSendProgress = assistantFooterStatus != null
+    // Persona's conversation says it too, by Persona's name (#4339 C18): a new conversation's first message waits there,
+    // except while footer send progress already holds the single active status slot.
     val personaName = persona.core.designsystem.LocalPersonaName.current
-    val readyLine = if (readOnly) null else gettingReady(res, session, messages, liveWork = liveWorkLines.isNotEmpty(),
+    val readyLine = if (readOnly || footerShowsSendProgress) null else gettingReady(res, session, messages, liveWork = liveWorkLines.isNotEmpty(),
         name = if (agentChat) chatAgentName(session) else personaName)
     val tailRows = listOfNotNull(ERROR_ROW.takeIf { errorLine != null }, READY_ROW.takeIf { readyLine != null })
     // Rows before the lines in the list: the tail rows and the unsent messages.
@@ -682,9 +692,6 @@ private fun ChatPage(
             chatList.programmaticScroll || overlay || chromeOverlay || fullText != null || linkVisible || statusSheet ||
             terminalHelp || taskPageVisible || pushedDetail != null || lifecycle != Lifecycle.State.RESUMED || !snapshot.verified,
         currentLinesByKey = pageReader.currentLinesByKey, reportedSeen = pageReader.reportedSeen)
-    val status = chatStatusState(res, snapshot, session, machine, messages, requests, taps.busy || controls.busy,
-        operationUnknown = taps.uncertain.isNotEmpty() || controls.pending != null, awaiting = awaitingStatus,
-        submittingId = sendingId.takeIf { sending } ?: submittedDraft?.first, receipts = sendReceipts)
     val replacement = if (snapshot.replaced) sessionList.firstOrNull { candidate ->
         session != null && candidate.key != key && SessionRuntimeState.map(session, listOf(candidate), true).replaced
     } else null
@@ -897,8 +904,7 @@ private fun ChatPage(
                         }
                         ChatFooterColumn(trayFooterBudget, Modifier.onSizeChanged { footerHeight = it.height }) {
                             if (renderStyle == ChatRenderStyle.Assistant) {
-                                assistantChatFooterStatus(status, messages, composerDeliveries, sendReceipts, keptMessages, glass)
-                                    ?.let { StatusLine(it) }
+                                assistantFooterStatus?.let { StatusLine(it) }
                             }
                             if (renderStyle != ChatRenderStyle.Assistant) ChatSessionStatusLine(status, session, snapshot.turnDurationSeconds, projection.turns.lastOrNull()?.toolCount ?: 0,
                                 onDetails = { statusSheet = true }, terminal = terminal, draftSaveError = statusBindings.draftSaveError,

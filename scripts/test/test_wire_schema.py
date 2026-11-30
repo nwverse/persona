@@ -146,6 +146,39 @@ def todo_waits():
         wait = c["expected"].get("wait")
         if wait is not None:
             yield "TodoWait", f"{where}.expected.wait", wait
+    for where, c in domain_cases("todo-board"):
+        for row in c["expected"].get("list", {}).get("todos", []):
+            if "primary_wait" in row:
+                yield "TodoPrimaryWait", f"{where}.{row['id']}.primary_wait", row["primary_wait"]
+
+
+def todo_boards():
+    """Current manager and hub responses. The future-enum input is tested by consumers."""
+    for where, c in domain_cases("todo-board"):
+        expected = c["expected"]
+        if "list" not in expected:
+            continue
+        replies = {"merged": expected["list"], **c["input"].get("managers", {})}
+        for name, reply in replies.items():
+            for definition, keys in [
+                ("TodoBoardRead", ("board", "shared_blockers", "closed_cursors", "count_revision",
+                                   "count_revisions_by_manager", "settings_revisions_by_manager")),
+                ("TodoReadMetadata", ("settings_revision", "todo_contract")),
+            ]:
+                yield definition, f"{where}.{name}", {k: reply[k] for k in keys if k in reply}
+            for row in reply["todos"]:
+                for key, definition in (("child_summary", "TodoChildSummary"), ("repo_gate", "RepoGate")):
+                    if key in row:
+                        yield definition, f"{where}.{row['id']}.{key}", row[key]
+                for blocker in row.get("active_blockers", []):
+                    yield "TodoActiveBlocker", f"{where}.{row['id']}.active_blockers", blocker
+        if page := expected.get("page"):
+            yield "TodoPageMetadata", f"{where}.page", {k: v for k, v in page.items() if k != "todos"}
+            cursor = expected["list"]["closed_cursors"]["assistant"]
+            yield "TodoClosedWindow", f"{where}.window", {"closed_" + k: v for k, v in cursor.items()}
+        for key, definition in (("decision_groups", "TodoDecisionGroupsResponse"), ("write", "TodoWriteDelta")):
+            if key in expected:
+                yield definition, f"{where}.{key}", expected[key]
 
 
 def todo_external_runs():
@@ -187,39 +220,51 @@ SAMPLES = {"agent-view.schema.json": agent_views, "counts.schema.json": counts_v
            "inbox-sources.schema.json": inbox_sources, "integrations-projection.schema.json": integrations_projections,
            "machine-handoff.schema.json": machine_handoffs, "plan-start.schema.json": plan_starts, "prompt-cache.schema.json": prompt_caches,
            "recents.schema.json": recent_setups,
+           "todo-board.schema.json": todo_boards,
            "todo-external-run.schema.json": todo_external_runs,
            "todo-view.schema.json": todo_views, "todo-wait.schema.json": todo_waits}
 
 
-def walk(doc, schema, value, at, reached):
+def walk(validator, here, schema, value, at, reached):
     """The fields value names that schema lacks, at any depth; every definition value reaches goes into reached."""
     if "$ref" in schema:
-        name = schema["$ref"].rsplit("/", 1)[1]
-        reached.add(name)
-        return walk(doc, doc["$defs"][name], value, at, reached)
+        ref = schema["$ref"]
+        resolved, filename = validator.resolve(ref, here)
+        reached[filename].add(ref.rsplit("/", 1)[1])
+        return walk(validator, filename, resolved, value, at, reached)
+    if "anyOf" in schema and "type" not in schema:
+        for option in schema["anyOf"]:
+            if not validator.errors(option, value, here, at):
+                return walk(validator, here, option, value, at, reached)
     unknown = []
     if isinstance(value, dict) and "oneOf" in schema and schema.get("x-discriminator"):
         disc = schema["x-discriminator"]  # a tagged union: the variant its tag names
         for option in schema["oneOf"]:
-            variant = doc["$defs"][option["$ref"].rsplit("/", 1)[1]]
+            variant, _ = validator.resolve(option["$ref"], here)
             if variant.get("properties", {}).get(disc, {}).get("const") == value.get(disc):
-                return walk(doc, option, value, at, reached)
+                return walk(validator, here, option, value, at, reached)
         return [f"{at}.{disc}"]
     if isinstance(value, dict) and "properties" in schema:
+        properties = schema["properties"]
+        if schema.get("x-embed"):
+            ref = schema["allOf"][0]["$ref"]
+            base, _ = validator.resolve(ref, here)
+            reached[here].add(ref.rsplit("/", 1)[1])
+            properties = base["properties"] | properties
         for k, v in value.items():
-            if k in schema["properties"]:
-                unknown += walk(doc, schema["properties"][k], v, f"{at}.{k}", reached)
+            if k in properties:
+                unknown += walk(validator, here, properties[k], v, f"{at}.{k}", reached)
             else:
                 unknown.append(f"{at}.{k}")
     elif isinstance(value, dict):
         for k, v in value.items():
             if isinstance(schema.get("propertyNames"), dict):
-                walk(doc, schema["propertyNames"], k, f"{at}.<key>", reached)
+                walk(validator, here, schema["propertyNames"], k, f"{at}.<key>", reached)
             if isinstance(schema.get("additionalProperties"), dict):
-                unknown += walk(doc, schema["additionalProperties"], v, f"{at}.{k}", reached)
+                unknown += walk(validator, here, schema["additionalProperties"], v, f"{at}.{k}", reached)
     elif isinstance(value, list) and isinstance(schema.get("items"), dict):
         for i, v in enumerate(value):
-            unknown += walk(doc, schema["items"], v, f"{at}[{i}]", reached)
+            unknown += walk(validator, here, schema["items"], v, f"{at}[{i}]", reached)
     return unknown
 
 
@@ -352,20 +397,22 @@ class WireSchema(unittest.TestCase):
             self.assertLessEqual(set(doc.get("x-guard-keys", [])), schema_words(doc), f"{name}: x-guard-keys")
 
     def test_samples_are_exactly_the_schema(self):
+        docs = wire_schemas()
+        validator = ext.Validator(docs)
+        reached = {name: set() for name in docs}
         for fname, source in SAMPLES.items():
-            doc = json.loads((WIRE / fname).read_text())
-            v = ext.Validator({fname: doc})
-            count, reached = 0, set()
+            count = 0
             for definition, where, sample in source():
                 count += 1
-                reached.add(definition)
-                schema = doc["$defs"][definition]
-                errs = v.errors(schema, sample, fname)
-                unknown = walk(doc, schema, sample, "$", reached)
+                reached[fname].add(definition)
+                schema = docs[fname]["$defs"][definition]
+                errs = validator.errors(schema, sample, fname)
+                unknown = walk(validator, fname, schema, sample, "$", reached)
                 self.assertEqual(errs, [], f"{fname} {where}")
                 self.assertEqual(unknown, [], f"{fname} {where}: fields the schema lacks")
             self.assertGreater(count, 0, fname)
-            self.assertEqual(sorted(set(doc["$defs"]) - reached), [], f"{fname}: definitions no sample reaches")
+        for fname, doc in docs.items():
+            self.assertEqual(sorted(set(doc["$defs"]) - reached[fname]), [], f"{fname}: definitions no sample reaches")
 
     def test_places_carry_the_list_counts(self):
         for where, c in domain_cases("todo-counts"):

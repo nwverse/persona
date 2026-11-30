@@ -1759,9 +1759,10 @@ if os.environ.get("MOCK_TERMINAL_ONLY") == "1":
     SESSIONS.append(sess("macbook", TERMINAL_ONLY, "kiro-demo", "/Users/me/code/kiro-demo", "idle", "idle", "kiro-demo", 8, "kiro", 1, 1,
                          "", agent="kiro", launcher="kiro", read_only_reason="Persona 还不能读 kiro 的对话：手机上只能看终端、按键盘"))  # i18n-ignore
 
-# MOCK_OMP=1 (docs/integrations/omp.md): every computer lists the omp launcher, which takes no model, mode, effort or
-# ultracode (omp's own config decides) and starts with its first message, as the node does (control.go): a start that
-# is async or sets any of those is refused (omp_options), else it answers with omp's session, the first message in it.
+# MOCK_OMP=1 (docs/integrations/omp.md): every computer lists the omp launcher, which takes no mode, effort or ultracode
+# (omp's own config decides; a model picked for it goes, #11964) and starts with its first message, as the node does
+# (control.go): a start that is async or sets any of those is refused (omp_options), else it answers with omp's session,
+# the first message in it.
 MOCK_OMP = os.environ.get("MOCK_OMP") == "1"
 OMP_LAUNCHER = {"name": "omp", "model": "", "agent": "omp", "agent_type": "omp"}
 
@@ -2785,6 +2786,8 @@ ASSISTANT_CONFIG = {"machine_id": "server", "launcher": "claude", "timezone": "A
                     "task_lessons": False,
                     # Memory dreaming (#18472), off by default.
                     "memory_dreaming": False,
+                    # Task orchestration policy: guided (default) or model_led.
+                    "orchestration_policy": "guided",
                     # The manager's next-message suggestions (#4644), off by default; MOCK_NEXT_SUGGESTIONS=1 starts on.
                     "next_suggestions": os.environ.get("MOCK_NEXT_SUGGESTIONS") == "1",
                     # Claude chats in interactive Claude Code (#10058), off by default; MOCK_CLAUDE_INTERACTIVE=on starts on,
@@ -2842,8 +2845,9 @@ def assistant_state(space="", archived=False):
         out["machine_handoffs"] = True
     if not os.environ.get("MOCK_LEGACY_HUB"):
         out.update(dictation_transcription_mode=cfg["dictation_transcription_mode"], dictation_transcription_extension=cfg["dictation_transcription_extension"], dictation_transcription_ready=True)
+        out["work_guide"] = MANAGER_WORK_GUIDES.get(MANAGERS["default"], WORK_GUIDE_DEFAULT)
         out["integrations_v2"] = MANAGER_INTEGRATIONS_V2.get(MANAGERS["default"], INTEGRATIONS_V2_DEFAULT)
-        out.update(work_guide=MANAGER_WORK_GUIDES.get(MANAGERS["default"], False), agent_tasks=cfg["agent_tasks"], task_lessons=cfg["task_lessons"], memory_dreaming=cfg["memory_dreaming"], close_ended_terminals=cfg["close_ended_terminals"], inbox_signals=cfg["inbox_signals"], archive_closed_days=cfg["archive_closed_days"],
+        out.update(agent_tasks=cfg["agent_tasks"], task_lessons=cfg["task_lessons"], memory_dreaming=cfg["memory_dreaming"], orchestration_policy=cfg["orchestration_policy"], close_ended_terminals=cfg["close_ended_terminals"], inbox_signals=cfg["inbox_signals"], archive_closed_days=cfg["archive_closed_days"],
                    idle_close_hours=cfg["idle_close_hours"], kb_topics=cfg["kb_topics"],
                    main_supervises_own_tasks=cfg["main_supervises_own_tasks"], next_suggestions=cfg["next_suggestions"],
                    auto_supervision_mode=cfg["auto_supervision_mode"], auto_supervision_messages=cfg["auto_supervision_mode"] != "off",
@@ -4903,10 +4907,12 @@ def assistant_for_manager(h):
                                                            "meeting_transcription_default", "meeting_glossary", "meeting_transcription_extension", "meeting_transcription_ready",
                                                            "dictation_transcription_mode", "dictation_transcription_extension", "dictation_transcription_ready")}
     if "work_guide" in st:
-        st["work_guide"] = MANAGER_WORK_GUIDES.get(mid, False)
+        st["work_guide"] = MANAGER_WORK_GUIDES.get(mid, WORK_GUIDE_DEFAULT)
         st["integrations_v2"] = MANAGER_INTEGRATIONS_V2.get(mid, INTEGRATIONS_V2_DEFAULT)
     if "memory_dreaming" in st:
         st["memory_dreaming"] = MANAGER_MEMORY_DREAMING.get(mid, False)
+    if "orchestration_policy" in st:
+        st["orchestration_policy"] = MANAGER_ORCHESTRATION_POLICY.get(mid, "guided")
     return (dict(st, manager=mid, conversations=[], tasks=[], notes=notes, notes_effective=notes), 200)
 
 
@@ -4914,7 +4920,7 @@ def update_labs(h, body):
     if os.environ.get("MOCK_LEGACY_HUB"):
         return None
     labs = [(key, state, default) for key, state, default in (
-        ("work_guide", MANAGER_WORK_GUIDES, False),
+        ("work_guide", MANAGER_WORK_GUIDES, WORK_GUIDE_DEFAULT),
         ("integrations_v2", MANAGER_INTEGRATIONS_V2, INTEGRATIONS_V2_DEFAULT),
     ) if body.get(key) is not None]
     if labs:
@@ -4950,11 +4956,31 @@ def other_manager(h):
 
 # Each other manager's own 说明 (设置 › 助手 with its X-Persona-Manager): a whole assistant has its own.
 MANAGER_WORK_GUIDES = {}
+WORK_GUIDE_DEFAULT = True
 MANAGER_INTEGRATIONS_V2 = {}
 INTEGRATIONS_V2_DEFAULT = True
 MANAGER_LABS_LOCK = threading.Lock()
 MANAGER_NOTES = {"m-3fa21c": "这是「工作」管理者：只管工作电脑上的事和工作邮箱。"}
 MANAGER_MEMORY_DREAMING = {}
+MANAGER_ORCHESTRATION_POLICY = {}
+
+
+def validate_orchestration_policy_put(h, body):
+    """Matches hub explicitSettingsTarget, role, and enum validation for orchestration_policy."""
+    if "orchestration_policy" not in body:
+        return None
+    val = body["orchestration_policy"]
+    if type(val) is not str or val not in ("guided", "model_led"):
+        return ({"error": "Task orchestration policy must be guided or model_led.", "code": "bad_request"}, 400)
+    header = h.headers.get("X-Persona-Manager")
+    query = (parse_qs(urlparse(h.path).query).get("manager") or [None])[0]
+    if not (header or query):
+        return ({"error": "Name the assistant this setting is for.", "code": "manager_required"}, 400)
+    if header and query and header != query:
+        return ({"code": "bad_request"}, 400)
+    if is_read_only(h):
+        return ({"error": "only devices with full credentials can do this", "code": "forbidden"}, 403)
+    return None
 
 
 def validate_memory_dreaming_put(h, body):
@@ -29945,10 +29971,13 @@ class H(BaseHTTPRequestHandler):
             body = json.loads(self.last_body or b"{}")
             if error := update_labs(self, body): return self.send_json(*error)
             if error := validate_memory_dreaming_put(self, body): return self.send_json(*error)
+            if error := validate_orchestration_policy_put(self, body): return self.send_json(*error)
             mid = other[0]["manager"]
             if body.get("notes") is not None: MANAGER_NOTES[mid] = body["notes"]
             if body.get("memory_dreaming") is not None and not os.environ.get("MOCK_LEGACY_HUB"):
                 MANAGER_MEMORY_DREAMING[mid] = body["memory_dreaming"]
+            if body.get("orchestration_policy") is not None and not os.environ.get("MOCK_LEGACY_HUB"):
+                MANAGER_ORCHESTRATION_POLICY[mid] = body["orchestration_policy"]
             return self.send_json(assistant_for_manager(self)[0])
         if p == "/api/v1/assistant" and self.command == "PUT":  # Settings › Assistant: only the fields sent change
             body = json.loads(self.last_body or b"{}")
@@ -29991,6 +30020,8 @@ class H(BaseHTTPRequestHandler):
                 return self.send_json({"error": "Name the assistant this setting is for.", "code": "manager_required"}, 400)
             if error := validate_memory_dreaming_put(self, body):
                 return self.send_json(*error)
+            if error := validate_orchestration_policy_put(self, body):
+                return self.send_json(*error)
             for key, (low, high) in (("agent_auto_naming_max", (1, 1000)), ("agent_auto_naming_interval_hours", (0, 8760))):
                 if key in body and (type(body[key]) is not int or not low <= body[key] <= high):
                     return self.send_json({"error": "%s must be %d–%d" % (key, low, high)}, 400)
@@ -30022,6 +30053,8 @@ class H(BaseHTTPRequestHandler):
                 ASSISTANT_CONFIG["task_lessons"] = body["task_lessons"]
             if isinstance(body.get("memory_dreaming"), bool) and not os.environ.get("MOCK_LEGACY_HUB"):
                 ASSISTANT_CONFIG["memory_dreaming"] = body["memory_dreaming"]
+            if body.get("orchestration_policy") in ("guided", "model_led") and not os.environ.get("MOCK_LEGACY_HUB"):
+                ASSISTANT_CONFIG["orchestration_policy"] = body["orchestration_policy"]
             if isinstance(body.get("inbox_signals"), bool):
                 ASSISTANT_CONFIG["inbox_signals"] = body["inbox_signals"]
             if body.get("auto_supervision_mode") in ("all", "outcomes", "off"):
@@ -30150,7 +30183,7 @@ class H(BaseHTTPRequestHandler):
                 push_machine(w["machine_id"])
                 return self.send_json({"session": decorated_session(w)})
             omp = MOCK_OMP and body.get("launcher") == "omp"
-            if omp and (body.get("async") or any(body.get(k) for k in ("model", "permission_mode", "effort", "ultracode"))):
+            if omp and (body.get("async") or any(body.get(k) for k in ("permission_mode", "effort", "ultracode"))):
                 return self.send_json({"error": "omp 的模型和思考强度由 omp 自己的配置决定，这次没有启动。", "code": "omp_options"}, 400)
             n = len(STARTED)
             START_IDS[0] += 1
