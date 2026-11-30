@@ -33,7 +33,7 @@ func githubParkPRURL(raw string) string {
 
 // A PR may be the reference for a different external dependency. Only an explicit PR event enrolls the link.
 func externalParkPRURL(r *TaskReview) string {
-	if r == nil || r.Handoff != nil || r.Evidence == nil || parkPREvent(r) == "" ||
+	if r == nil || r.Handoff != nil || r.Evidence == nil || !externalPREvent(parkPREvent(r)) ||
 		!(r.WaitingOn == parkExternalEvent && r.Evidence.Kind == parkExternalEvent ||
 			r.WaitingOn == parkSomeoneElse && r.Evidence.Kind == "merge_review" && r.Evidence.PREvent == prEventMerged) {
 		return ""
@@ -41,18 +41,11 @@ func externalParkPRURL(r *TaskReview) string {
 	return githubParkPRURL(r.Evidence.URL)
 }
 
-// Older automatic closeouts already recorded one exact PR after checking its live delivery facts.
 func parkPREvent(r *TaskReview) string {
 	if r == nil || r.Evidence == nil {
 		return ""
 	}
-	if externalPREvent(r.Evidence.PREvent) {
-		return r.Evidence.PREvent
-	}
-	if r.Automatic != nil && r.Evidence.Kind == parkExternalEvent && r.Evidence.PREvent == "" && mergeCloseout(r.Reason) {
-		return prEventMerged
-	}
-	return ""
+	return r.Evidence.PREvent
 }
 
 // externalPRObservation travels with the park even when the task has no stage PR.

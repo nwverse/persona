@@ -1245,9 +1245,9 @@ action is confirmed complete or its handoff is moved. Ordinary tasks keep their 
 `merge_review` park to wait for this exact GitHub PR to merge. For other `external_event` waits, use `terminal` when merge or
 closure ends the wait, or to `terminal_or_review` when a new submitted review also ends it. Set `evidence.url`
 to that GitHub PR. A PR link used as context for another dependency keeps its timed recheck. Existing records
-without `pr_event` can opt in when the supervisor confirms the condition and records a new park. Older automatic
-closeouts already bound to one GitHub PR and waiting for merge are reconciled as exact merge waits. Reference associations do not enter
-delivery or runtime waits. An explicitly bound external object is observed independently of its association role.
+without `pr_event` can opt in when the supervisor confirms the condition and records a new park. Automatic closeouts
+bound to one delivery PR request review when that PR merges or closes, even if another delivery is outstanding.
+Current-head changes requested can also return the task to review. Reference associations stay out of delivery and runtime waits. An explicitly bound external object is observed independently of its association role.
 
 The existing minute PR pass can add this exact source to its bounded sample even for a task with no stage PR.
 It uses the ten-minute attempt/fact throttle. Terminal state can be confirmed on the first fresh read.

@@ -1061,9 +1061,15 @@ func (s *Service) stageFollows(id, url string) bool {
 	return st.PR == url || slices.Contains(st.PRs, url)
 }
 
-// parkPRsResolved retains the multi-PR gate, using current facts under the supervision write lock. A bound earlier
-// PR may already be terminal and no longer polled: keep its source available when the last other PR resolves.
+// parkPRsResolved matches a terminal observation to the current wait under the supervision write lock.
+// Legacy aggregate waits still need the sampled delivery set to resolve.
 func parkPRsResolved(t Todo, r *TaskReview, observed string, excluded map[string]bool) bool {
+	// Automatic closeouts with one exact GitHub source ask for review when that source
+	// becomes terminal. Delivery acceptance checks the rest of the task separately.
+	if r.Automatic != nil && r.WaitingOn == parkExternalEvent && r.Evidence != nil &&
+		r.Evidence.Kind == parkExternalEvent && r.Evidence.PREvent == "" && githubParkPRURL(r.Evidence.URL) != "" {
+		return !excluded[normalizePRKey(observed)] && parkWaitsOnPR(r, observed)
+	}
 	for _, u := range polledPRsExcept(t, excluded) {
 		if f := prFacts(t, u); f == nil || f.State != "merged" && f.State != "closed" {
 			return false
