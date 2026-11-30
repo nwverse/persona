@@ -170,6 +170,10 @@ func (n *Node) assistantSegment(ctx context.Context, method string, raw json.Raw
 			process := n.procs[id]
 			n.mu.Unlock()
 			if process != nil {
+				process.refreshIdleCodexTasks(ctx)
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
 				process.mu.Lock()
 				busy := process.busy || process.compacting || len(process.tasks) > 0
 				process.mu.Unlock()

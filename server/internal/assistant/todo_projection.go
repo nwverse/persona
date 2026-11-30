@@ -107,6 +107,9 @@ func (s *Service) populateTodoReadiness(ctx context.Context, list []listedTodo, 
 	for i := range list {
 		row := &list[i]
 		row.ActiveBlockers, row.readinessWaits = nil, nil
+		if v2 && s.todoBlockerDB() != nil {
+			row.ActiveBlockers = []assistantwire.TodoActiveBlocker{}
+		}
 		if row.DoneAt != nil && row.StartError == "" {
 			continue
 		}
@@ -207,11 +210,20 @@ func (s *Service) applyTodoReadiness(ctx context.Context, row *listedTodo, readi
 	slices.SortFunc(readiness.active, func(a, b db.TodoBlockerRow) int {
 		return strings.Compare(a.ID, b.ID)
 	})
+	if v2 && s.todoBlockerDB() != nil {
+		row.After = nil
+		for _, blocker := range readiness.active {
+			if blocker.Kind == todoBlockerKindTodoDone {
+				row.After = append(row.After, blocker.TargetRef)
+			}
+		}
+		row.After = cleanIDs(row.After)
+	}
 	var waitedOn map[wireids.TodoID]bool
 	for _, b := range readiness.active {
 		view := assistantwire.TodoActiveBlocker{
 			ID:        assistantwire.TodoBlockerID(b.ID),
-			Kind:      assistantwire.TodoActiveBlockerKind(b.Kind),
+			Kind:      wireBlockerKind(b.Kind),
 			TargetRef: b.TargetRef,
 			State:     assistantwire.TodoBlockerState(b.State),
 			Attempts:  b.Attempts,
@@ -240,11 +252,6 @@ func (s *Service) applyTodoReadiness(ctx context.Context, row *listedTodo, readi
 		}
 		row.readinessWaits = append(row.readinessWaits, activeBlockerWait(view))
 	}
-	for _, ref := range readiness.missingPRs {
-		row.readinessWaits = append(row.readinessWaits, activeBlockerWait(assistantwire.TodoActiveBlocker{
-			Kind: assistantwire.TodoActiveBlockerKindExternalPR, TargetRef: ref,
-		}))
-	}
 	for _, depID := range readiness.after {
 		if v2 {
 			row.readinessWaits = append(row.readinessWaits, projection.PrerequisiteWait(targets[wireids.TodoID(depID)]))
@@ -261,7 +268,7 @@ func (s *Service) applyTodoReadiness(ctx context.Context, row *listedTodo, readi
 
 func blockerTodoID(kind, ref string) wireids.TodoID {
 	ref = strings.TrimSpace(ref)
-	if kind == todoBlockerKindTodoDone || kind == todoBlockerKindTodoStage ||
+	if kind == todoBlockerKindTodoDone ||
 		strings.HasPrefix(ref, "todo_") && len(ref) > len("todo_") && !strings.ContainsAny(ref, " \t\r\n/:\\?#") {
 		return wireids.TodoID(ref)
 	}
@@ -666,7 +673,7 @@ func projectionFacts(t listedTodo, sessions map[[2]string]proto.Session, loc *ti
 		CancelledAt: t.CancelledAt, CancelledReason: t.CancelledReason, Quiet: t.Quiet, PRURL: t.PRURL,
 		Phase: t.Phase, WaitState: t.WaitState, RuntimeAt: t.runtimeAt, ObservedWait: t.runtimeObservedWait,
 		DueAt: t.DueAt, DueDate: t.DueDate, Priority: t.Priority, Project: t.Project, Kind: t.Kind, SeenAt: t.SeenAt,
-		PartOf: t.PartOf, After: slices.Clone(t.After), Loc: loc}
+		PartOf: t.PartOf, After: slices.Clone(t.After), ExternalRun: cloneExternalRun(t.ExternalRun), Loc: loc}
 	f.RepoGate = repoGateProjection(t.RepoGate)
 	f.ActiveBlockers = t.ActiveBlockers
 	f.BlockerWaits = t.readinessWaits

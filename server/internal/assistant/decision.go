@@ -378,6 +378,86 @@ const (
 	decisionTextRecorded decisionTextDelivery = "recorded_for_supervisor"
 )
 
+type ownerFindingDropContextKey struct{}
+
+func withOwnerFindingDrop(ctx context.Context) context.Context {
+	return context.WithValue(ctx, ownerFindingDropContextKey{}, true)
+}
+
+func ownerFindingDropRequested(ctx context.Context) bool {
+	allowed, _ := ctx.Value(ownerFindingDropContextKey{}).(bool)
+	return allowed
+}
+
+func findingDropProvenance(ctx context.Context, question, choice, leadsTo string) (string, string) {
+	if _, ok := findingDropID(question); !ok || choice != "Drop" || !ownerFindingDropRequested(ctx) {
+		return "", ""
+	}
+	reason := clip(oneLine(leadsTo), 600)
+	if reason == "" {
+		reason = "The owner chose Drop for this investigation finding."
+	}
+	return findingOwnerDecisionPrefix, reason
+}
+
+func (s *Service) recordFindingDropDecision(ctx context.Context, id string, a *acceptAsk, choice, leadsTo string) (string, error) {
+	st := s.todoDB()
+	if st == nil {
+		return "", errNoDecisionStore
+	}
+	at := decisionNow()
+	row := db.TodoDecisionRow{
+		ID: "dec_" + randomHex(8), TodoID: id,
+		Question: decisionText(cmp.Or(a.Reason, i18n.T(s.botLang(ctx), "assistant-reports.verdict_decide"))),
+		Choice:   decisionText(choice), Reason: clip(oneLine(leadsTo), 600),
+		Source: db.DecisionManual, CreatedAt: at,
+	}
+	if source, reason := findingDropProvenance(ctx, a.Reason, choice, leadsTo); source != "" {
+		row.SourceMessage, row.Reason = source+row.ID, reason
+	}
+	ok, err := s.insertDecision(ctx, st, row)
+	if err != nil {
+		return "", err
+	}
+	if !ok {
+		return "", errors.New("the finding-drop decision was already recorded")
+	}
+	s.ownerDecided(id, row.ID, a.WhyOwner)
+	s.decisionsChanged(ctx, id, at)
+	if err := s.userDecided(ctx, id, a.AskedAt); err != nil {
+		return "", err
+	}
+	finding, _ := findingDropID(a.Reason)
+	l := s.botLang(ctx)
+	s.signal(superviseSignal{
+		Todo: id, Kind: sigIdle, Key: "finding-drop|" + a.AskedAt.UTC().Format(time.RFC3339Nano), Handoff: true,
+		Detail: i18n.T(l, "assistant-reports.finding_drop_to_supervisor", i18n.Args{
+			"finding": finding, "decision": row.ID, "option": clip(oneLine(choice), 120),
+		}),
+	})
+	return row.ID, nil
+}
+
+func (s *Service) markFindingDropSupervisorHandled(ctx context.Context, id string, asked time.Time, choice string) {
+	b := &s.accept
+	b.mu.Lock()
+	if !s.loadAcceptLocked(ctx) {
+		b.mu.Unlock()
+		return
+	}
+	a := b.asks[id]
+	if a == nil || !a.AskedAt.Equal(asked) {
+		b.mu.Unlock()
+		return
+	}
+	a.TextDelivery, a.Chosen, a.OptionTaken = decisionTextRecorded, decisionText(choice), false
+	s.saveAcceptLocked(ctx)
+	cp := *a
+	b.mu.Unlock()
+	s.askChanged(ctx)
+	s.updateAskCards(ctx, id, cp)
+}
+
 // errDecisionOption: the option named is none of the decision's.
 var errDecisionOption = errors.New("option is not one of the decision's options")
 
@@ -451,6 +531,22 @@ func (s *Service) chooseOptionLocked(ctx context.Context, id, asked, label strin
 	t, _ := s.todoNow(id)
 	if i >= 0 && terminalResumeLabel(label, t.Agents) {
 		return acceptResult{}, i18n.Err("assistant-reports.manual_terminal_resume")
+	}
+	if _, findingDrop := findingDropID(a.Reason); findingDrop {
+		if i < 0 {
+			return acceptResult{}, errDecisionOption
+		}
+		completeDismissal, err := s.prepareDismissalForAnswer(ctx, t)
+		if err != nil {
+			return acceptResult{}, err
+		}
+		s.deadlineAnswered(ctx, id, a.AskedAt)
+		if _, err := s.recordFindingDropDecision(ctx, id, a, label, a.Options[i].LeadsTo); err != nil {
+			return acceptResult{}, err
+		}
+		s.endAskWithTextDelivery(ctx, id, a.AskedAt, "", label, decisionTextRecorded)
+		completeDismissal()
+		return acceptResult{taken: true, supervisorHandled: true}, nil
 	}
 	switch {
 	case label == a.Recommend && label != "":
@@ -614,6 +710,18 @@ func (s *Service) answerDecisionTextLocked(ctx context.Context, st todoStore, t 
 		return FeedItem{}, acceptResult{}, err
 	}
 	s.deadlineAnswered(ctx, id, a.AskedAt)
+	if _, findingDrop := findingDropID(a.Reason); findingDrop {
+		leadsTo := ""
+		if option := slices.IndexFunc(a.Options, func(option DecisionOption) bool { return option.Label == decisionText(text) }); option >= 0 {
+			leadsTo = a.Options[option].LeadsTo
+		}
+		if _, err := s.recordFindingDropDecision(ctx, id, a, decisionText(text), leadsTo); err != nil {
+			return FeedItem{}, acceptResult{}, err
+		}
+		completeDismissal()
+		s.endAskWithTextDelivery(ctx, id, a.AskedAt, "", decisionText(text), decisionTextRecorded)
+		return FeedItem{}, acceptResult{taken: true, supervisorHandled: true}, nil
+	}
 	item, sendErr := s.routeToTaskChecked(ctx, t.Origin, id, text, func(cur Todo) bool {
 		return cur.DoneAt == nil && !acceptAskStale(a, cur)
 	})

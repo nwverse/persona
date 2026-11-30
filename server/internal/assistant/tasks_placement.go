@@ -111,6 +111,9 @@ func checkAliasAgent(aliases proto.ModelAliases, agent startAgent) error {
 }
 
 func (s *Service) fitTaskLauncher(ctx context.Context, t *PlanTask, m Device, own startPick, params map[string]any) (startAgent, error) {
+	if t.Pool != "" {
+		params["require_launcher"] = true // the pool's launcher, named or chosen by it, is never swapped for another
+	}
 	note, agent, err := s.fitNewLauncher(ctx, m, own, params)
 	if err != nil {
 		return agent, err
@@ -525,8 +528,19 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	}
 	prompt := t.Prompt
 	if t.HandoffID != "" {
-		if handoffSummary := strings.TrimSpace(s.todoHandoffSummary(ctx, t.HandoffID)); handoffSummary != "" {
-			prompt = agentprompt.WithContext(fit.agent, prompt, handoffSummary)
+		handoff, err := s.getTodoContextHandoff(ctx, t.HandoffID)
+		if err != nil {
+			return "", "", err
+		}
+		if handoff == nil || handoff.TodoID != t.TodoID {
+			return "", "", errors.New("the saved handoff for this to-do is unavailable")
+		}
+		if err := checkHandoffBrief(t, *handoff); err != nil {
+			return "", "", err
+		}
+		prompt = agentprompt.WithContext(fit.agent, prompt, strings.TrimSpace(handoff.Summary))
+		if !retry {
+			params["op_id"] = handoff.ID
 		}
 	}
 	if t.usesPreparedWorkspace() && len(t.WorkspaceResolved.Repositories) > 0 {

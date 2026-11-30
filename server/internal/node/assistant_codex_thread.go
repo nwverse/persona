@@ -261,13 +261,29 @@ func (c *codexConn) interrupt(ctx context.Context) error {
 			return err
 		}
 	}
+	c.cleanBackgroundTerminals(ctx)
+	return nil
+}
+
+// cleanBackgroundTerminals asks Codex to stop PTY-hosted background terminals before the thread stops or restarts.
+func (c *codexConn) cleanBackgroundTerminals(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	c.mu.Lock()
+	thread := c.threadID
+	c.mu.Unlock()
+	if thread == "" {
+		return
+	}
 	if err := c.call(ctx, "thread/backgroundTerminals/clean", map[string]any{"threadId": thread}, nil); err != nil {
 		c.p.ownerOr(c.n).logger.Printf("assistant codex %s: clean background terminals: %v", short(thread), err)
 	}
 	c.p.mu.Lock()
 	c.p.tasks = nil
 	c.p.mu.Unlock()
-	return nil
 }
 
 // compact asks Codex to compact the thread (the user's compaction, assistant_compact.go); it reports the end with
@@ -295,18 +311,27 @@ func (c *codexConn) compacted() {
 // syncTasks reads the thread's background terminals (commands the model left running, Codex's background tasks) into
 // the process's task list: while there are some the process is not reaped, and a restart tells the conversation what
 // it lost (recoverAssistantTasks). Unlike Claude's, a finishing one does not start a turn by itself.
-func (c *codexConn) syncTasks() {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+func (c *codexConn) syncTasks(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	c.mu.Lock()
 	thread := c.threadID
 	c.mu.Unlock()
+	if thread == "" {
+		return
+	}
 	var res struct {
 		Data *[]struct {
 			Command string `json:"command"`
 		} `json:"data"`
 	}
 	if err := c.call(ctx, "thread/backgroundTerminals/list", map[string]any{"threadId": thread}, &res); err != nil {
+		if !errors.Is(err, context.Canceled) {
+			c.p.ownerOr(c.n).logger.Printf("assistant codex %s: list background terminals: %v", short(thread), err)
+		}
 		c.p.invalidateUpdateTasks()
 		return
 	}
@@ -323,4 +348,16 @@ func (c *codexConn) syncTasks() {
 	c.p.tasksRevision++
 	c.p.mu.Unlock()
 	c.p.ownerOr(c.n).rememberTasks(c.p.id, tasks)
+}
+
+// refreshIdleCodexTasks refreshes a live, idle Codex process's cached background terminals.
+// Codex app-server emits no push notification when a background terminal exits, so callers
+// refresh before letting stale tasks block a restart or segment retirement.
+func (p *assistantProc) refreshIdleCodexTasks(ctx context.Context) {
+	p.mu.Lock()
+	refresh := p.cx != nil && !p.busy && !p.compacting && len(p.tasks) > 0
+	p.mu.Unlock()
+	if refresh && p.alive() {
+		p.cx.syncTasks(ctx)
+	}
 }

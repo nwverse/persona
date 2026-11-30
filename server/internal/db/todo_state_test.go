@@ -17,15 +17,14 @@ func TestTodoStateMigrationUpgrade(t *testing.T) {
 	}
 	t.Cleanup(d.Close)
 
-	before := buildOf(t, func(v int64) bool { return v != 20261129171134 }, nil)
+	before := buildOf(t, func(v int64) bool { return v < 20261129171134 }, nil)
 	if err := d.migrateFrom(t.Context(), before); err != nil {
 		t.Fatal(err)
 	}
 
 	at := time.Date(2026, 11, 29, 9, 0, 0, 0, time.UTC)
-	if err := d.CreateTodo(t.Context(), TodoRow{
-		ID: "legacy", Title: "Existing task", DoneAt: &at, DoneBy: DoneByReview, CreatedAt: at, UpdatedAt: at,
-	}); err != nil {
+	if _, err := d.pool.Exec(t.Context(), `INSERT INTO todos (id, title, done_at, done_by, created_at, updated_at)
+		VALUES ('legacy', 'Existing task', $1, $2, $1, $1)`, at, DoneByReview); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := d.pool.Exec(t.Context(), `UPDATE todos SET seen_at = $2 WHERE id = $1`, "legacy", at); err != nil {
